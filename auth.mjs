@@ -1,22 +1,16 @@
 import { betterAuth } from "better-auth";
 import { admin, genericOAuth, jwt, organization } from "better-auth/plugins";
 import { oauthProvider } from "@better-auth/oauth-provider";
-import pg from "pg";
+import { pool } from "./db.mjs";
+import { ac, roles, roleGuard, orgClaims } from "./acl.mjs";
 
 const env = process.env;
 const list = (v) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : []);
 
-export const pool = new pg.Pool({ connectionString: env.DATABASE_URL });
+export { pool };
 
-// Org memberships go into tokens so each service can map them to its own casbin policy.
-async function orgs(userId) {
-  const { rows } = await pool.query(
-    `select o.id, o.slug, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1`,
-    [userId],
-  );
-  return rows;
-}
-const claims = async ({ user }) => (user ? { role: user.role ?? "user", orgs: await orgs(user.id) } : {});
+// Per org: role names + resolved permissions for the app(s) the token is for (aud = registered app audience).
+const claims = async ({ user, resources }) => (user ? { role: user.role ?? "user", orgs: await orgClaims(user.id, resources) } : {});
 
 const authentik = env.AUTHENTIK_ISSUER
   ? [genericOAuth({ config: [{
@@ -37,10 +31,11 @@ export const auth = betterAuth({
   disabledPaths: ["/token"], // jwt plugin's session->JWT endpoint; services use OAuth tokens instead
   // Fail closed: no self sign-up. Accounts are minted by admins (cli.mjs / admin API) or come via Authentik.
   emailAndPassword: { enabled: true, disableSignUp: true, minPasswordLength: 12 },
+  hooks: { before: roleGuard },
   plugins: [
     jwt(),
     admin(),
-    organization({ allowUserToCreateOrganization: (u) => u.role === "admin" }),
+    organization({ allowUserToCreateOrganization: (u) => u.role === "admin", ac, roles, dynamicAccessControl: { enabled: true } }),
     oauthProvider({
       loginPage: "/sign-in",
       consentPage: "/consent",
