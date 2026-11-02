@@ -1,0 +1,20 @@
+{
+  "name": "noovoleum-auth",
+  "version": "1.0.0",
+  "description": "Noovoleum external auth sidecar (Better Auth OIDC provider)",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "smoke": "node smoke.mjs"
+  },
+  "type": "module",
+  "dependencies": {
+    "@better-auth/oauth-provider": "^1.7.15",
+    "better-auth": "^1.7.15",
+    "pg": "^8.23.1"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  }
+}
