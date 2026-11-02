@@ -40,3 +40,7 @@ Effective permissions in a token = member's roles ∩ registered catalog ∩ org
 
 ## Run
 `node server.mjs` or the Dockerfile. `node smoke.mjs <client_id> <secret>` runs the end-to-end flow check.
+
+## Hosted demo (Terminus)
+`sh deploy-demo.sh` → postgres container `noov-auth-demo-pg` (:55440), `noov-auth-demo-auth.service` (:3998), `noov-auth-demo-mock.service` (:4001, `mock-apps.mjs`: Nexus, Warden, Wellspring, ucoapp admin as real OIDC clients that register their permissions at start-up and enforce token permissions per org).
+Secrets + demo password: `~/.config/noov/noov-auth-demo.env` (0600). Public: https://noov-auth.entelechia.cloud (`/apps/` → mocks, rest → auth), behind Cloudflare Access (NevrLabs infra admins). `node demo-check.mjs` = 8 end-to-end checks against the local ports.

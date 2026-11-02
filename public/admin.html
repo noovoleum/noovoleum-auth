@@ -12,7 +12,7 @@ h3{margin:.2rem 0 .6rem;font-size:15px}table{border-collapse:collapse;width:100%
 </style>
 <form id="login" hidden><h2>Noovoleum access</h2><input name="email" type="email" placeholder="Email" required><input name="password" type="password" placeholder="Password" required><button>Sign in</button><div id="lerr" class="bad"></div></form>
 <div id="app" hidden>
-<header><b>Access control</b><span id="me"></span><select id="org"></select></header>
+<header><b>Access control</b><a href="/apps/" style="color:#fff">Services</a><a href="#" id="out" style="color:#fff">Sign out</a><span id="me"></span><select id="org"></select></header>
 <main>
   <section><h3>Members</h3><table id="members"></table></section>
   <section><h3>Roles <small>(this org)</small></h3><table id="roles"></table>
@@ -83,5 +83,6 @@ function drawCatalog() {
     `<tr><td><b>${esc(app)}</b></td><td><small>${esc(v.audience)}</small></td><td>${v.p.map((p) => `<span class="tag app">${esc(p)}</span>`).join("")}</td></tr>`).join("");
 }
 $("login").onsubmit = async (e) => { e.preventDefault(); try { await api("/api/auth/sign-in/email", { method: "POST", body: Object.fromEntries(new FormData($("login"))) }); location.reload(); } catch (x) { $("lerr").textContent = x.message; } };
+$("out").onclick = async (e) => { e.preventDefault(); await api("/api/auth/sign-out", { method: "POST", body: {} }); location.reload(); };
 boot();
 </script>

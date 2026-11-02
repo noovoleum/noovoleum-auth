@@ -10,7 +10,7 @@ const list = (v) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
 export { pool };
 
 // Per org: role names + resolved permissions for the app(s) the token is for (aud = registered app audience).
-const claims = async ({ user, resources }) => (user ? { role: user.role ?? "user", orgs: await orgClaims(user.id, resources) } : {});
+const claims = async ({ user, resources }) => (user ? { email: user.email, name: user.name, role: user.role ?? "user", orgs: await orgClaims(user.id, resources) } : {});
 
 const authentik = env.AUTHENTIK_ISSUER
   ? [genericOAuth({ config: [{
@@ -38,6 +38,7 @@ export const auth = betterAuth({
     organization({ allowUserToCreateOrganization: (u) => u.role === "admin", ac, roles, dynamicAccessControl: { enabled: true } }),
     oauthProvider({
       loginPage: "/sign-in",
+      accessTokenExpiresIn: Number(env.ACCESS_TOKEN_TTL ?? 600), // short: role changes apply on refresh
       consentPage: "/consent",
       scopes: ["openid", "profile", "email", "offline_access"],
       resources: list(env.RESOURCES), // API audiences that get JWT access tokens, e.g. https://nexus.noovoleum.com
