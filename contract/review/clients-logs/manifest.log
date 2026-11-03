@@ -1,4 +1,4 @@
-MANIFEST PASS 192 vectors 65 rules
+MANIFEST PASS 254 vectors 94 rules
 C1-critical 6
 C1-duplicate-json 3
 C1-nv 2
@@ -64,3 +64,32 @@ C5-machine-sid 2
 C9-rotation 2
 C9-signature 2
 C9-time 2
+R-audience-exact 3
+R-cursor-empty 2
+R-cursor-loop 2
+R-cursor-missing 2
+R-duplicate-kid 3
+R-eddsa-opt-in 2
+R-facts-id 2
+R-facts-path-depth 2
+R-facts-path-duplicate 2
+R-facts-path-ending 2
+R-key-curve 2
+R-machine-email_verified 2
+R-machine-orgs_overflow 2
+R-machine-scope 2
+R-machine-scope-missing 2
+R-machine-sub 2
+R-numeric-integer 4
+R-optional-present 2
+R-overflow-expiry 2
+R-unknown-claims 2
+R-webhook-boundary--1 2
+R-webhook-boundary-1 2
+R-webhook-decimal 2
+R-webhook-id 2
+R-webhook-order 2
+R-webhook-secret-invalid 2
+R-webhook-secret-newline 2
+R-webhook-secret-unpadded 2
+R-webhook-signature-base64 2
