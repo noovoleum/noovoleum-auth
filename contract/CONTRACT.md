@@ -1,6 +1,6 @@
 # noovoleum-auth contract v1 (DRAFT R1)
 
-Status: DRAFT R1.6 (app onboarding + integration library §8.0, §8.6). Previously R1.5 (claim table + facts audience + wire types, from CLIENTS-Q1..Q3). Previously R1.4 (R4 narrow-delta findings applied; review loop closed, remaining items are spike-proven per §15). It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
+Status: DRAFT R1.7 (decisions credential + replica race, from R-clients). Previously R1.6 (app onboarding + integration library §8.0, §8.6). Previously R1.5 (claim table + facts audience + wire types, from CLIENTS-Q1..Q3). Previously R1.4 (R4 narrow-delta findings applied; review loop closed, remaining items are spike-proven per §15). It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
 shows where each finding went. It becomes normative once tagged `contract-v1.0.0`, and the tag is gated
 on §15. Keywords per RFC 2119.
 Companion: `CONSOLE.md` (system console). §11 replaces `REGISTRATION.md`.
@@ -319,8 +319,11 @@ the issuer is identical everywhere.
 4. **Permission changes and sensitive actions.** Authorization changes reach tokens at the next refresh
    (≤ 300 s). **Introspection is not an authorization check.** Sensitive actions (firmware deploy, box
    command, dispatch, approvals) MUST call `POST /v1/decisions`:
-   - client-authenticated; the body carries the **user's current access token** plus `{org, permission}`
-     (no free-form `sub`);
+   - authenticated with the calling app's **machine token** (§5) whose `aud` is exactly
+     `https://auth.noovoleum.com/v1/decisions` and whose `scope` contains `decisions`; the body carries
+     the **user's current access token** plus `{org, permission}` (no free-form `sub`);
+   - machine tokens are cached per resource until `exp − 30 s`; one token is never sent to another
+     resource;
    - the server verifies that the token was issued to this client, that its `sid` session is still
      live, that the user is not banned, that no `act` is present, and that the §11.2 guard holds;
      then it evaluates P on `org` with current data;
@@ -339,7 +342,7 @@ the issuer is identical everywhere.
 ### 8.0 Onboarding a new app
 1. A platform admin creates the app in the console (page 7) or with `cli app create <app> --audience <url>`.
    This creates the app id, its immutable audience, and one confidential OAuth client bound to it, with
-   machine scope `apps:register`. The secret is shown once.
+   machine scopes `apps:register` and `decisions`. The secret is shown once.
 2. The app's operator stores the credential as deployment secrets (§8.6). Nothing else is configured
    by hand: the app pushes its own permission list on deploy.
 3. Secret rotation: a client can hold two active secrets, so the new one is deployed before the old one
@@ -350,7 +353,8 @@ the issuer is identical everywhere.
 `{ manifest_version, display_name, permissions: { "<resource>": { actions[], description? } } }`.
 `GET /v1/apps/{app}` returns the stored body plus its `ETag`.
 
-1. **Auth.** A machine token with scope `apps:register` and audience `https://auth.noovoleum.com/v1/apps`.
+1. **Auth.** A machine token with scope `apps:register` and audience `https://auth.noovoleum.com/v1/apps`
+   (audiences are derived from the configured issuer origin, never hardcoded).
    The server authorizes by the client's own app binding (`azp` ↔ `{app}`), so app A can never
    register app B. Tokens carrying `orgs` or `sid` are rejected.
 2. **Audience.** A platform admin sets `audience` once, when the app is created, and it is immutable.
@@ -369,6 +373,9 @@ the issuer is identical everywhere.
      version with different content → 409 `manifest_conflict`. So old pods can never undo new ones,
      and a boot-time conflict is logged, never fatal.
    - Omitted optional fields keep their stored values.
+   - Concurrent replicas: on 412 the client re-reads and retries (≤ 5 times, with jitter). If the stored
+     manifest already equals its own normalized manifest, or carries a higher `manifest_version`, that is
+     success.
 4. **Removing and restoring permissions.**
    - Removing a permission tombstones it: tokens drop it at the next refresh, and role grants are kept
      but inert.
