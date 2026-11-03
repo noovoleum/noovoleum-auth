@@ -79,7 +79,7 @@ Ground rules:
 | 3 | **Org detail**: profile, owners, members, roles, ceiling, children, apps, that org's audit | `auth:org:read` | org-owner actions + ceiling (`auth:org.ceiling:manage`) | as 2 |
 | 4 | **Users**: search, memberships, last sign-in, MFA, status | `auth:user:read` | invite, send reset link (never set a password), ban/unban, soft-delete / restore (`auth:user:manage`) | platform only |
 | 5 | **User detail**: memberships, sessions, linked IdPs, that user's audit | `auth:user:read` | revoke sessions, remove from org, change role per org | platform only |
-| 6 | **Platform staff**: members, platform roles, owners, pending approvals | `auth:platform:read` | add/remove staff, change role (`auth:platform.staff:manage`); owner changes (`owner` only) | platform only |
+| 6 | **Platform staff**: members, platform roles, owners, pending approvals | `auth:platform:read` | add/remove staff, change role (`auth:platform.staff:manage`); owner changes (`platform_owner` only) | platform only |
 | 7 | **Apps & clients**: catalog + which roles use each permission, tombstones, OAuth clients (redirect URIs, registration policy, first-party, contract majors, last used) | `auth:app:read` | create/disable client, rotate secret (shown once), edit redirect URIs, set registration policy (`auth:app:manage`) | platform only |
 | 8 | **Sessions**: browser sessions + the OAuth grants (apps) hanging off each, residual token lifetime, back-channel delivery state (C14) | `auth:session:read` | Platform only: end session (ends all its app grants; the affected apps are shown before confirming), revoke one shared app grant (`auth:session:revoke`) | platform: all. Org admin: "revoke this org's app access" for a member, which writes a per-user/org/app revocation record that issuance, refresh, overflow and decisions all honour. It never touches the shared refresh token or session, and shows the remaining token lifetime (≤ 300 s). No IP/UA without `auth:audit.pii:read` (N15, R3-M4) |
 | 9 | **Audit log**: filters on time, actor, org (+ descendants), app, action, outcome, IP | `auth:audit:read` | export (`auth:audit:export`, step-up; exports are audited) | platform: all. Org admin: only events whose `org_path` **as stored at write time** is within their current subtree; never user-level events; a re-parent never reveals events from before the move (N15). IP/email masked unless `auth:audit.pii:read` |
@@ -104,7 +104,7 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
 - **CSRF and rate limits:** every cookie-authenticated mutation (including `/v1/*`) checks `Origin` /
   `Sec-Fetch-Site`. Step-up challenges are rate-limited.
 - **Impersonation** is off by default.
-  - Turning it on is a `security` setting with its own alert.
+  - Turning it on is a `platform_security` setting with its own alert.
   - Starting it needs a separate `auth:impersonation:execute` permission, and it can never target
     platform staff or owners.
   - When on, a session lasts 15 minutes (`impersonationSessionDuration: 900`), requires step-up and a
