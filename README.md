@@ -22,25 +22,33 @@ Services (Nexus, Warden, ucoapp admin, …) are plain OIDC clients:
 ## Admin
 No self sign-up. Passwords go via env, never argv.
 ```sh
-PASSWORD=… node cli.mjs user ops@partner.com "Partner Ops" [admin]
-node cli.mjs org agrinas Agrinas ops@partner.com
-ADMIN_EMAIL=… PASSWORD=… RESOURCE=https://nexus-api… node cli.mjs client nexus https://nexus…/callback
+PASSWORD=… node dist/server/server/cli.js user ops@partner.com "Partner Ops" [admin]
+node dist/server/server/cli.js org agrinas Agrinas ops@partner.com
+ADMIN_EMAIL=… PASSWORD=… RESOURCE=https://nexus-api… node dist/server/server/cli.js client nexus https://nexus…/callback   # prints {"client_id","client_secret"}
 ```
 Org members/invites/roles afterwards: Better Auth organization + admin APIs.
 
 ## Access control (database-backed, spike)
 Effective permissions in a token = member's roles ∩ registered catalog ∩ org ceiling. No redeploy for any of it.
-- **Apps register** their permission list (desired state, replaces previous): `POST /acl/apps` with `Authorization: Bearer $ACL_REGISTER_TOKEN`,
-  body `{"app":"nexus","audience":"https://nexus-api…","permissions":{"box":["read","command"]}}` → stored as `nexus:box:read`, `nexus:box:command`.
-- **Org ceiling** (platform admin only): what an org may ever grant. `PUT /acl/orgs/<id>/ceiling` or `node cli.mjs ceiling <slug> '<json>'`; `{"*":["*"]}` for the Noovoleum org.
+- **Apps register** their permission list (desired state, replaces previous): `PUT /v1/apps/{app}` with `Authorization: Bearer $ACL_REGISTER_TOKEN`,
+  body `{"audience":"https://nexus-api…","permissions":{"box":["read","command"]}}` → stored as `nexus:box:read`, `nexus:box:command`.
+- **Org ceiling** (platform admin only): what an org may ever grant. `PUT /v1/orgs/<id>/ceiling` (`{"permissions":{…}}`) or `node dist/server/server/cli.js ceiling <slug> '<json>'`; `{"*":["*"]}` for the Noovoleum org.
 - **Roles** are per-org data (Better Auth dynamic access control): `/api/auth/organization/{create,update,delete,list}-role`. Writes outside the catalog → 400, outside the ceiling → 403, above the editor's own permissions → 403 (Better Auth).
 - **Tokens**: `orgs: [{id, slug, role, permissions}]`; `permissions` only for the app whose audience the token is for. Edits apply at next refresh.
-- **UI**: `/admin` (members, roles, ceiling, registered apps, audit). Audit: `GET /acl/audit` (platform admin).
-- `sh acl-smoke.sh` runs a fresh Postgres + server + 13 checks (`KEEP=1` leaves it up for `/admin`).
+- **Console** at `/` (org overview, members, roles, ceiling, registered apps, audit). Audit: `GET /v1/audit` (platform admin).
+- `sh acl-smoke.sh` runs a fresh Postgres + server + 13 checks (`KEEP=1` leaves it up).
 
-## Run
-`node server.mjs` or the Dockerfile. `node smoke.mjs <client_id> <secret>` runs the end-to-end flow check.
+## Stack and layout
+Effect 4 `HttpApi` server on Node (bundled by bun), Better Auth mounted at `/api/auth/*`, React 19 + TanStack Router + shadcn/Tailwind v4 console, Scalar API docs.
+- `shared/api.ts`: the `/v1` contract. Server handlers, the console's typed client (AtomHttpApi) and `/v1/openapi.json` all come from it.
+- `shared/guide.ts`: the integration guide shown at the top of `/docs` (login, session renewal, logout, which flow to use).
+- `server/`: `main.ts` (HTTP), `auth.ts` (Better Auth config), `acl.ts` (catalog, ceiling, role guard, token claims), `cli.ts`.
+- `demo/bff.ts`: the reference backend-for-frontend every real app should copy (confidential client, PKCE, server-side tokens, single-flight refresh with rotation, revoke + end-session on logout).
+- `web/`: two SPAs, the console (`index.html`) and the demo services (`apps.html`).
+
+## Build and run
+`bun install && bun run build`, then `node dist/server/server/main.js` (or the Dockerfile). Docs at `/docs`.
 
 ## Hosted demo (Terminus)
-`sh deploy-demo.sh` → postgres container `noov-auth-demo-pg` (:55440), `noov-auth-demo-auth.service` (:3998), `noov-auth-demo-mock.service` (:4001, `mock-apps.mjs`: Nexus, Warden, Wellspring, ucoapp admin as real OIDC clients that register their permissions at start-up and enforce token permissions per org).
-Secrets + demo password: `~/.config/noov/noov-auth-demo.env` (0600). Public: https://noov-auth.entelechia.cloud (`/apps/` → mocks, rest → auth), behind Cloudflare Access (NevrLabs infra admins). `node demo-check.mjs` = 8 end-to-end checks against the local ports.
+`sh deploy-demo.sh` → postgres container `noov-auth-demo-pg` (:55440), `noov-auth-demo-auth.service` (:3998), `noov-auth-demo-mock.service` (:4001, `demo/bff.ts`: Nexus, Warden, Wellspring, ucoapp admin as real OIDC clients that register their permissions at start-up and enforce token permissions per org).
+Secrets + demo password: `~/.config/noov/noov-auth-demo.env` (0600). Public: https://noov-auth.entelechia.cloud (`/apps/` → mocks, rest → auth), public (no Cloudflare Access; demo accounts only). `node demo-check.mjs` = 21 end-to-end checks against the local ports (login, permissions, org scoping, refresh rotation, logout revocation, docs).

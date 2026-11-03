@@ -1,4 +1,4 @@
-// Seed the hosted demo over HTTP (needs the server running and the users/orgs created by cli.mjs, see deploy-demo.sh).
+// Seed the hosted demo over HTTP (needs the server running and the users/orgs created by the cli, see deploy-demo.sh).
 // Creates Agrinas/Bangchak dynamic roles and assigns them. Idempotent enough for a demo: existing roles are updated.
 const B = process.env.AUTH_INTERNAL ?? "http://127.0.0.1:3998", PW = process.env.PASSWORD, ORIGIN = process.env.BETTER_AUTH_URL;
 const J = { "content-type": "application/json", origin: ORIGIN };

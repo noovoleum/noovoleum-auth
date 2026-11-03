@@ -34,31 +34,32 @@ until docker exec noov-auth-demo-pg pg_isready -U postgres >/dev/null 2>&1; do s
 
 # Accounts, orgs, ceilings, OAuth clients (only once).
 if ! docker exec noov-auth-demo-pg psql -U postgres -tAc "select 1 from \"user\" where email='admin@noovoleum.test'" 2>/dev/null | grep -q 1; then
-  $NODE cli.mjs user admin@noovoleum.test "Noovoleum Admin" admin >/dev/null
-  $NODE cli.mjs user owner@agrinas.test "Agrinas Owner" >/dev/null
-  $NODE cli.mjs user staff@agrinas.test "Agrinas Site Staff" >/dev/null
-  $NODE cli.mjs user owner@bangchak.test "Bangchak Owner" >/dev/null
-  $NODE cli.mjs org noovoleum Noovoleum admin@noovoleum.test >/dev/null
-  $NODE cli.mjs org agrinas Agrinas owner@agrinas.test >/dev/null
-  $NODE cli.mjs org bangchak Bangchak owner@bangchak.test >/dev/null
-  $NODE cli.mjs member agrinas staff@agrinas.test member >/dev/null
-  $NODE cli.mjs member agrinas admin@noovoleum.test admin >/dev/null
-  $NODE cli.mjs member bangchak admin@noovoleum.test admin >/dev/null
-  $NODE cli.mjs ceiling noovoleum '{"*":["*"]}' >/dev/null
-  $NODE cli.mjs ceiling agrinas '{"nexus:box":["read","command"],"nexus:telemetry":["read"],"ucoapp:station":["read"],"wellspring:report":["read","export"],"warden:run":["read","dispatch"],"warden:invoice":["read"]}' >/dev/null
-  $NODE cli.mjs ceiling bangchak '{"nexus:box":["read"],"wellspring:report":["read"]}' >/dev/null
+  $NODE dist/server/server/cli.js user admin@noovoleum.test "Noovoleum Admin" admin >/dev/null
+  $NODE dist/server/server/cli.js user owner@agrinas.test "Agrinas Owner" >/dev/null
+  $NODE dist/server/server/cli.js user staff@agrinas.test "Agrinas Site Staff" >/dev/null
+  $NODE dist/server/server/cli.js user owner@bangchak.test "Bangchak Owner" >/dev/null
+  $NODE dist/server/server/cli.js org noovoleum Noovoleum admin@noovoleum.test >/dev/null
+  $NODE dist/server/server/cli.js org agrinas Agrinas owner@agrinas.test >/dev/null
+  $NODE dist/server/server/cli.js org bangchak Bangchak owner@bangchak.test >/dev/null
+  $NODE dist/server/server/cli.js member agrinas staff@agrinas.test member >/dev/null
+  $NODE dist/server/server/cli.js member agrinas admin@noovoleum.test admin >/dev/null
+  $NODE dist/server/server/cli.js member bangchak admin@noovoleum.test admin >/dev/null
+  $NODE dist/server/server/cli.js ceiling noovoleum '{"*":["*"]}' >/dev/null
+  $NODE dist/server/server/cli.js ceiling agrinas '{"nexus:box":["read","command"],"nexus:telemetry":["read"],"ucoapp:station":["read"],"wellspring:report":["read","export"],"warden:run":["read","dispatch"],"warden:invoice":["read"]}' >/dev/null
+  $NODE dist/server/server/cli.js ceiling bangchak '{"nexus:box":["read"],"wellspring:report":["read"]}' >/dev/null
   for app in nexus warden wellspring ucoapp; do
-    OUT=$(ADMIN_EMAIL=admin@noovoleum.test RESOURCE=$PUB/apps/$app $NODE cli.mjs client "$app (demo)" "$PUB/apps/$app/cb")
+    OUT=$(ADMIN_EMAIL=admin@noovoleum.test RESOURCE=$PUB/apps/$app $NODE dist/server/server/cli.js client "$app (demo)" "$PUB/apps/$app/cb")
     U=$(echo "$app" | tr a-z A-Z)
-    printf 'CLIENT_%s_ID=%s\nCLIENT_%s_SECRET=%s\n' "$U" "$(printf '%s' "$OUT" | grep -o "client_id: '[^']*'" | cut -d"'" -f2)" \
-      "$U" "$(printf '%s' "$OUT" | grep -o "client_secret: '[^']*'" | cut -d"'" -f2)" >> "$ENVF"
+    J='const o=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(o.client_id+" "+o.client_secret)'
+    read -r CID CSEC < <(printf '%s' "$OUT" | tail -1 | $NODE -e "$J")
+    printf 'CLIENT_%s_ID=%s\nCLIENT_%s_SECRET=%s\n' "$U" "$CID" "$U" "$CSEC" >> "$ENVF"
   done
   SEED=1
 fi
 
 UD=$HOME/.config/systemd/user
 mkdir -p "$UD"
-for u in auth:server.mjs mock:mock-apps.mjs; do
+for u in auth:dist/server/server/main.js mock:dist/server/demo/bff.js; do
   n=${u%%:*}; f=${u#*:}
   cat > "$UD/noov-auth-demo-$n.service" <<EOF
 [Unit]

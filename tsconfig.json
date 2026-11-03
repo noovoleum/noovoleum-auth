@@ -1,0 +1,34 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "lib": [
+      "ES2023",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [
+      "node"
+    ],
+        "paths": {
+      "@/*": [
+        "./web/src/*"
+      ]
+    },
+    "verbatimModuleSyntax": true
+  },
+  "include": [
+    "server",
+    "demo",
+    "shared",
+    "web/src",
+    "vite.config.ts"
+  ]
+}

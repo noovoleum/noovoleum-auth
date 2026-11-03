@@ -13,10 +13,10 @@ const call = (cookie, path, body) => fetch(`${B}${path}`, { method: body === und
 const PW = "correct-horse-battery";
 
 // 1. app registration needs the token, then lands in the catalog with no restart
-let r = await fetch(`${B}/acl/apps`, { method: "POST", headers: J, body: JSON.stringify({ app: "nexus", audience: AUD, permissions: {} }) });
+let r = await fetch(`${B}/v1/apps/nexus`, { method: "PUT", headers: J, body: JSON.stringify({ audience: AUD, permissions: {} }) });
 check("register without token -> 401", r.status === 401, r.status);
-const reg = (permissions) => fetch(`${B}/acl/apps`, { method: "POST", headers: { ...J, authorization: `Bearer ${process.env.ACL_REGISTER_TOKEN}` },
-  body: JSON.stringify({ app: "nexus", audience: AUD, permissions }) });
+const reg = (permissions) => fetch(`${B}/v1/apps/nexus`, { method: "PUT", headers: { ...J, authorization: `Bearer ${process.env.ACL_REGISTER_TOKEN}` },
+  body: JSON.stringify({ audience: AUD, permissions }) });
 r = await reg({ box: ["read", "command"], firmware: ["deploy"] });
 check("register nexus -> 200", r.status === 200, JSON.stringify(await r.json()));
 r = await reg({ "Box!": ["read"] }); check("bad permission name -> 400", r.status === 400, r.status);
@@ -33,7 +33,7 @@ r = await call(owner, "/api/auth/organization/create-role", { organizationId: ag
 check("role outside org ceiling -> 403", r.status === 403, `${r.status} ${(await r.json()).message}`);
 r = await call(owner, "/api/auth/organization/create-role", { organizationId: agr, role: "ghost", permission: { "nexus:ghost": ["x"] } });
 check("unregistered permission -> 400", r.status === 400, r.status);
-r = await fetch(`${B}/acl/orgs/${agr}/ceiling`, { method: "PUT", headers: { ...J, cookie: owner }, body: JSON.stringify({ "*": ["*"] }) });
+r = await fetch(`${B}/v1/orgs/${agr}/ceiling`, { method: "PUT", headers: { ...J, cookie: owner }, body: JSON.stringify({ permissions: { "*": ["*"] } }) });
 check("partner owner cannot raise own ceiling -> 403", r.status === 403, r.status);
 
 // 3. assign the dynamic role to a member
@@ -72,7 +72,7 @@ check("unregistered permission dropped from token", JSON.stringify(p.permissions
 
 // 7. audit trail
 const admin = await signIn("admin@noov.test", PW);
-const audit = await (await fetch(`${B}/acl/audit`, { headers: { cookie: admin } })).json();
+const audit = await (await fetch(`${B}/v1/audit`, { headers: { cookie: admin } })).json();
 check("audit has register + ceiling rows", audit.some((a) => a.what === "register") && audit.some((a) => a.what === "ceiling"), audit.length);
 console.log(fail ? `${fail} FAILED` : "ALL PASS");
 process.exit(fail ? 1 : 0);

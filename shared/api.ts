@@ -1,0 +1,98 @@
+// The noovoleum-auth HTTP contract. Shared by the server (handlers), the console (typed client) and the docs.
+import { Context, Schema } from "effect"
+import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiMiddleware, HttpApiSecurity, OpenApi } from "effect/http-api"
+import { guide } from "./guide.ts"
+
+export class Unauthorized extends Schema.TaggedError<Unauthorized>()("Unauthorized", { message: Schema.String }, { httpApiStatus: 401 }) {}
+export class Forbidden extends Schema.TaggedError<Forbidden>()("Forbidden", { message: Schema.String }, { httpApiStatus: 403 }) {}
+export class InvalidRequest extends Schema.TaggedError<InvalidRequest>()("InvalidRequest", { message: Schema.String }, { httpApiStatus: 400 }) {}
+
+/** `{ "<resource>": ["<action>", ...] }`, e.g. `{ "box": ["read", "command"] }`. */
+export const PermissionMap = Schema.Record(Schema.String, Schema.Array(Schema.String))
+
+export const Meta = Schema.Struct({
+  issuer: Schema.String,
+  sso: Schema.Boolean,
+  accessTokenTtlSeconds: Schema.Number,
+  refreshTokenTtlSeconds: Schema.Number,
+})
+export const OrgAccess = Schema.Struct({
+  id: Schema.String,
+  slug: Schema.String,
+  name: Schema.String,
+  role: Schema.String,
+  /** Effective permissions in this org across every registered app (`app:resource:action`). */
+  permissions: Schema.Array(Schema.String),
+})
+export const Me = Schema.Struct({
+  user: Schema.Struct({ id: Schema.String, email: Schema.String, name: Schema.String, platformAdmin: Schema.Boolean }),
+  orgs: Schema.Array(OrgAccess),
+})
+export const RegisteredApp = Schema.Struct({
+  app: Schema.String,
+  audience: Schema.String,
+  permissions: Schema.Array(Schema.String),
+  updatedAt: Schema.String,
+})
+export const RegisterApp = Schema.Struct({ audience: Schema.String, permissions: PermissionMap })
+export const Registered = Schema.Struct({ app: Schema.String, registered: Schema.Number })
+export const Ceiling = Schema.Struct({ everything: Schema.Boolean, permissions: Schema.Array(Schema.String) })
+export const SetCeiling = Schema.Struct({ permissions: PermissionMap })
+export const AuditEntry = Schema.Struct({ at: Schema.String, actor: Schema.String, what: Schema.String, detail: Schema.Unknown })
+
+export class CurrentUser extends Context.Service<CurrentUser, {
+  readonly id: string
+  readonly email: string
+  readonly name: string
+  readonly platformAdmin: boolean
+}>()("noovoleum-auth/CurrentUser") {}
+
+/** Console calls: the Better Auth session cookie set by `/api/auth/sign-in/*`. */
+export class SessionAuth extends HttpApiMiddleware.Service<SessionAuth, { provides: CurrentUser }>()("noovoleum-auth/SessionAuth", {
+  security: { session: HttpApiSecurity.apiKey({ key: "__Secure-better-auth.session_token", in: "cookie" }) },
+  error: Unauthorized,
+}) {}
+
+/** App CI: registration token (one per environment today; per-app client_credentials later). */
+export class RegistrationAuth extends HttpApiMiddleware.Service<RegistrationAuth>()("noovoleum-auth/RegistrationAuth", {
+  security: { bearer: HttpApiSecurity.bearer },
+  error: Unauthorized,
+}) {}
+
+const OrgId = { orgId: Schema.String }
+
+export class MetaGroup extends HttpApiGroup.make("meta")
+  .add(HttpApiEndpoint.get("meta", "/v1/meta", { success: Meta }).annotate(OpenApi.Summary, "Issuer and token lifetimes"))
+  .annotateMerge(OpenApi.annotations({ title: "Meta", description: "Public, no auth." })) {}
+
+export class ConsoleGroup extends HttpApiGroup.make("console")
+  .add(
+    HttpApiEndpoint.get("me", "/v1/me", { success: Me }).annotate(OpenApi.Summary, "Signed-in user, orgs, roles and effective permissions"),
+    HttpApiEndpoint.get("apps", "/v1/apps", { success: Schema.Array(RegisteredApp) }).annotate(OpenApi.Summary, "Permission catalog registered by every app"),
+    HttpApiEndpoint.get("ceiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, success: Ceiling })
+      .annotate(OpenApi.Summary, "What an org may ever grant"),
+    HttpApiEndpoint.put("setCeiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, payload: SetCeiling, success: Ceiling, error: Forbidden })
+      .annotate(OpenApi.Summary, "Replace an org ceiling (platform admin)"),
+    HttpApiEndpoint.get("audit", "/v1/audit", { success: Schema.Array(AuditEntry), error: Forbidden })
+      .annotate(OpenApi.Summary, "Last 200 access-control changes (platform admin)"),
+  )
+  .middleware(SessionAuth)
+  .annotateMerge(OpenApi.annotations({
+    title: "Console",
+    description: "Used by the noovoleum-auth console. Members and roles themselves are Better Auth endpoints (see the Better Auth source in the switcher).",
+  })) {}
+
+export class RegistryGroup extends HttpApiGroup.make("registry")
+  .add(
+    HttpApiEndpoint.put("register", "/v1/apps/:app", { params: { app: Schema.String }, payload: RegisterApp, success: Registered, error: InvalidRequest })
+      .annotate(OpenApi.Summary, "Register (replace) an app's permission list")
+      .annotate(OpenApi.Description, "Desired state: the body replaces everything previously registered for `app`. Call it from the app's deploy pipeline. A permission the app drops disappears from tokens on the next refresh; roles that still reference it show it as stale."),
+  )
+  .middleware(RegistrationAuth)
+  .annotateMerge(OpenApi.annotations({ title: "App registry", description: "Called by each app at deploy." })) {}
+
+export class Api extends HttpApi.make("noovoleum-auth")
+  .add(MetaGroup)
+  .add(ConsoleGroup)
+  .add(RegistryGroup)
+  .annotateMerge(OpenApi.annotations({ title: "noovoleum-auth", version: "0.2.0", description: guide })) {}

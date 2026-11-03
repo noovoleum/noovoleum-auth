@@ -10,17 +10,17 @@ until docker exec acl-spike-pg pg_isready -U postgres >/dev/null 2>&1; do sleep 
 export DATABASE_URL=postgres://postgres:pw@127.0.0.1:$PORT_PG/postgres BETTER_AUTH_URL=http://localhost:3999 PORT=3999 \
   BETTER_AUTH_SECRET=$(head -c 32 /dev/urandom | base64) RESOURCES=http://localhost:4000 TRUSTED_ORIGINS=http://localhost:3999 \
   ACL_REGISTER_TOKEN=$(head -c 24 /dev/urandom | base64 | tr -d '/+=') PASSWORD=correct-horse-battery
-node cli.mjs user admin@noov.test "Platform Admin" admin >/dev/null
-node cli.mjs user owner@agrinas.test "Agrinas Owner" >/dev/null
-node cli.mjs user staff@agrinas.test "Agrinas Staff" >/dev/null
-node cli.mjs org noovoleum Noovoleum admin@noov.test >/dev/null
-node cli.mjs org agrinas Agrinas owner@agrinas.test >/dev/null
-node cli.mjs member agrinas staff@agrinas.test member >/dev/null
-node cli.mjs ceiling noovoleum '{"*":["*"]}' >/dev/null
-node cli.mjs ceiling agrinas '{"nexus:box":["read","command"]}' >/dev/null
-CLIENT=$(ADMIN_EMAIL=admin@noov.test RESOURCE=http://localhost:4000 node cli.mjs client nexus https://nexus.test/cb)
-CID=$(printf '%s' "$CLIENT" | grep -o "client_id: '[^']*'" | cut -d"'" -f2)
-CS=$(printf '%s' "$CLIENT" | grep -o "client_secret: '[^']*'" | cut -d"'" -f2)
-node server.mjs > "${TMPDIR:-/tmp}/acl-spike-server.log" 2>&1 & SRV=$!
+node dist/server/server/cli.js user admin@noov.test "Platform Admin" admin >/dev/null
+node dist/server/server/cli.js user owner@agrinas.test "Agrinas Owner" >/dev/null
+node dist/server/server/cli.js user staff@agrinas.test "Agrinas Staff" >/dev/null
+node dist/server/server/cli.js org noovoleum Noovoleum admin@noov.test >/dev/null
+node dist/server/server/cli.js org agrinas Agrinas owner@agrinas.test >/dev/null
+node dist/server/server/cli.js member agrinas staff@agrinas.test member >/dev/null
+node dist/server/server/cli.js ceiling noovoleum '{"*":["*"]}' >/dev/null
+node dist/server/server/cli.js ceiling agrinas '{"nexus:box":["read","command"]}' >/dev/null
+CLIENT=$(ADMIN_EMAIL=admin@noov.test RESOURCE=http://localhost:4000 node dist/server/server/cli.js client nexus https://nexus.test/cb)
+CID=$(printf '%s' "$CLIENT" | tail -1 | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).client_id)')
+CS=$(printf '%s' "$CLIENT" | tail -1 | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).client_secret)')
+node dist/server/server/main.js > "${TMPDIR:-/tmp}/acl-spike-server.log" 2>&1 & SRV=$!
 until curl -sf localhost:3999/healthz >/dev/null; do sleep 0.5; done
 node acl-smoke.mjs "$CID" "$CS"
