@@ -1,6 +1,6 @@
 # noovoleum-auth contract v1 (DRAFT R1)
 
-Status: DRAFT R1.3 (R3 closure findings applied). It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
+Status: DRAFT R1.4 (R4 narrow-delta findings applied; review loop closed, remaining items are spike-proven per §15). It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
 shows where each finding went. It becomes normative once tagged `contract-v1.0.0`, and the tag is gated
 on §15. Keywords per RFC 2119.
 Companion: `CONSOLE.md` (system console). §11 replaces `REGISTRATION.md`.
@@ -79,7 +79,10 @@ org; no other org's ceiling may contain them.
      suspends its whole subtree, without rewriting the descendants' stored status.
    - **Origin:** `admin` | `self_serve` | `invite`. For audit and display only.
 5. **Effective permissions** of a membership for audience app X =
-   (union of its roles' grants) ∩ (X's registered catalog) ∩ (every ceiling on the org's `path`).
+   (union of its roles' grants) ∩ (X's registered catalog) ∩ (every ceiling on the org's `path`),
+   minus everything when an **org-access revocation** exists for (user, org, app). An org admin writes
+   that record ("revoke this org's app access") and lifts it by deleting it; both are audited. Token
+   `orgs[]` (§4.3.2), `/v1/me/orgs`, `/v1/decisions` and refresh all apply this rule.
    - An absent or empty ceiling grants **nothing**. The only stored wildcards are `*:*` and `<app>:*`.
      They are expanded against the current catalog at evaluation and never include reserved apps
      outside the platform org.
@@ -122,15 +125,17 @@ Lifetime is 300 s. Consumers use `exp`, never a constant.
 - **JWKS:** at `{issuer}/jwks`.
 - Consumers pin `iss` from their own config, never from the token.
 - **Key rotation:** at least every 90 days. A new key is published ≥ 24 h before first use; old keys
-  stay published ≥ max token lifetime + 24 h. Implementation (no fork), using the jwt plugin's two
-  separate seams:
-  - **Publication:** the custom JWKS adapter (`getJwks`) returns every retained public key, including
-    ones not yet in use.
-  - **Signing:** the custom signer (`jwt.jwt.sign`, BA plugins/jwt/sign.mjs:24–25) picks the newest key
-    with `not_before ≤ now`, keeps `typ`, issuer and payload unchanged, and fails closed if no key is
-    eligible.
+  stay published ≥ max token lifetime + 24 h. Implementation (no fork):
+  - **Publication:** our own route serves `{issuer}/jwks` from our key table: every retained public
+    key, including ones not yet in use. The jwt plugin's `jwks.remoteUrl` points at this route (which
+    disables the built-in JWKS endpoint), and `keyPairConfig.alg = "ES256"`. The provider verifies its
+    own tokens and logout hints against the same URL.
+  - **Signing:** the custom signer (`jwt.jwt.sign`, BA plugins/jwt/sign.mjs:24–25; it requires
+    `remoteUrl`) picks the newest key with `not_before ≤ now`, keeps `typ`, issuer and payload
+    unchanged, and fails closed if no key is eligible.
   - Automatic rotation and fallback minting are disabled; bootstrap provisions one eligible key.
     "Rotate key" schedules a new key with `not_before = now + 24 h`.
+  - Spike-proven before freeze (§15).
 
 ### 4.3 Claims
 ```json
@@ -160,7 +165,8 @@ Lifetime is 300 s. Consumers use `exp`, never a constant.
    org with `scope: "subtree"` (e.g. `dashboard:org:read` in `noovoleum`).
 5. **ID token:** the OIDC Core required and conditional claims, plus `email`, `email_verified`, `name`,
    `sid` and `auth_time`. It never carries `orgs`, roles or permissions. The provider's standard ID-token
-   builder is used unchanged.
+   builder is used unchanged; it emits `sid` only for clients with end-session or back-channel logout
+   configured (OP:1581, 1594), so **every first-party client registers a back-channel logout URI**.
 6. **Impersonation:** v1 servers refuse OAuth issuance from impersonation sessions. If it is ever
    enabled, tokens MUST carry `act: {"sub": <admin sub>}` and list `act` in `nv_crit`.
 
@@ -241,7 +247,7 @@ The complete signed compact JWT MUST be ≤ 6144 bytes. If `orgs` would exceed t
 | `jwt.jwt.issuer` | pinned to the §4.2 issuer (never derived from the request) |
 | `basePath` | `/api/auth` on the canonical host |
 | Service alias | ingress rewrites `{service}/auth/*` → noovoleum-auth `/api/auth/*` (API) and `/auth/ui/*` (template); exact host allow-list, HTTPS only; `Host` is trusted only from the edge |
-| Login / consent / onboarding / reset pages | all under `/auth/` (e.g. `/auth/sign-in`), so they stay on the service domain; signed `oauth_query` is carried across every factor step and continuation |
+| Login / consent / onboarding / reset pages | all under `/auth/ui/` (e.g. `/auth/ui/sign-in`), so they stay on the service domain; signed `oauth_query` is carried across every factor step and continuation |
 | Token, userinfo, discovery, JWKS | **canonical host only** (`auth.noovoleum.com`). BFFs call them server-to-server, so the userinfo audience is always the canonical one |
 | Cookies | `crossSubDomainCookies: { enabled: true, domain: "noovoleum.com" }`, `__Secure-` prefix, `Secure`, `HttpOnly`, `SameSite=Lax` |
 
@@ -269,9 +275,10 @@ the issuer is identical everywhere.
 ## 7. Sessions, refresh, revocation
 
 1. **Lifetimes.** Refresh tokens are opaque and rotate on every use. They have a 30-day sliding idle
-   lifetime and a **90-day absolute** lifetime. Each refresh row stores an immutable `family_created_at`,
-   copied on every rotation; the `/oauth2/token` hook refuses refresh when it is older than 90 days, or
-   missing. Vectors gate the release, including a concurrent reuse-versus-revoke race.
+   lifetime and a **90-day absolute** lifetime, measured from the original `authTime` that the provider
+   already carries through every rotation (OP:2359). The `/oauth2/token` hook refuses refresh when
+   `authTime` is older than 90 days, or missing. Vectors gate the release, including a concurrent
+   reuse-versus-revoke race.
 2. **Reuse.** Presenting an already-rotated refresh token (after a 10 s grace) revokes **all refresh
    tokens of that user for that client**. `sid` is the browser session id, not a token-family id.
 3. **Revocation.** The token endpoint MUST refuse `refresh_token` grants (`invalid_grant`), whatever
@@ -386,11 +393,12 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
 
    The service shows its own no-access or onboarding screen. Implementation (no fork):
    - **Before any code exists:** a `hooks.before` wrapper on every code-producing route (`/oauth2/authorize`,
-     `/oauth2/consent`, `/oauth2/continue`). It resolves the session, validates client, `redirect_uri` and
-     `resource` with the provider's own validation routine, then runs the membership check before the
-     provider can emit a redirect.
+     `/oauth2/consent`, `/oauth2/continue`; consent, continue and post-sign-in all re-enter
+     `/oauth2/authorize`). It resolves the session and validates client, `redirect_uri` and `resource`
+     with our own copy of the provider's checks (the provider's routine is not exported; a vector pins
+     equivalence), then runs the membership check before the provider can emit a redirect.
    - **Exchange and refresh:** a `hooks.before` on `/oauth2/token` re-checks the same thing, including
-     the code-replay path.
+     the refresh-rotation replay path.
    - The claims extension only supplies claims; it is never the gate. `postLogin` may route onboarding
      but is not the gate either, and a cleared continuation never exempts the guard.
 

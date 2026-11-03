@@ -1,4 +1,4 @@
-# noovoleum-auth system console (DRAFT R1.3)
+# noovoleum-auth system console (DRAFT R1.4)
 
 This is the platform-admin half of the console. The org-admin half (members, roles, ceiling) already
 exists. R1 folds in the R1-console review; finding ids (C01…C15) are cited inline.
@@ -9,7 +9,7 @@ Ground rules:
   self-service. Every other native path is listed in `disabledPaths`, including all `/admin/*`, org
   create/delete, role CRUD, member and invitation mutations, and `/oauth2/*-client*`. Org deletion is
   also disabled (`disableOrganizationDeletion: true`).
-- The service-domain ingress (option B) forwards only the template and the sign-in subset.
+- The service-domain ingress (option B) forwards only the `public-alias` paths in §5.
 - A CI route-inventory test asserts the allow-list, so any newly mounted mutating route fails CI.
 
 ## 0. Who is a platform admin
@@ -25,6 +25,10 @@ Ground rules:
    - Org admins get their console powers from a fixed **tenant-admin capability set**: manage members,
      roles and invitations of their own org, read their own org's audit. This set is tied to the
      tenant `owner`/`admin` roles in code, not to `auth:*` grants.
+   - **Tenant roles never apply in the platform org (R4-M1).** Better Auth makes an org's creator its
+     `owner`; in the platform org that membership grants nothing. Assigning, removing or inviting any
+     `platform_*` role requires `auth:platform.staff:manage` plus step-up, and `platform_owner` changes
+     also follow §1.
 
    | Role | `auth:` permissions (summary) | Can never |
    |---|---|---|
@@ -91,7 +95,8 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
 
 ## 3. Step-up and dangerous actions (C11, C12, C13)
 
-- **Step-up actions:** owner changes, staff role changes, delete/restore org or user, re-parent,
+- **Step-up actions:** owner changes, adding/removing staff and staff role changes, ban/unban, session
+  end and bulk revoke, delete/restore org or user, re-parent, ceilings on pool orgs,
   ceilings on partner orgs, approving `pending_review` orgs, registration-policy changes, signing keys,
   security settings, sink changes, audit export, client creation and secret rotation, redirect-URI
   edits, impersonation start, recovery.
@@ -204,7 +209,9 @@ exactly one of:
   sign-up, factor steps, password reset, email verification, OAuth authorize/consent/continue and their
   callbacks, sign-out, get-session);
 - `server-only`: reachable only from the cluster network (`/v1/decisions`, `/v1/sessions/{sid}/end`,
-  `/v1/apps/*`);
+  `PUT /v1/apps/*`);
+- `public-v1`: bearer- or cookie-authenticated `/v1` routes on the canonical host (`/v1/me*`,
+  `GET /v1/orgs/{id}`, `GET /v1/apps/*`, console `/v1/admin/*` and org-admin `/v1/*`);
 - `disabled`: listed as **exact paths** in `disabledPaths`, because Better Auth matches exact normalized
   paths, not globs. This covers every `/admin/*` route, org create/delete, role and member mutations,
   invitation routes (acceptance goes through a guarded `/v1` adapter), and every `/oauth2/*client*`
