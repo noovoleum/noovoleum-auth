@@ -1,6 +1,6 @@
 # noovoleum-auth contract v1 (DRAFT R1)
 
-Status: DRAFT R1.7 (decisions credential + replica race, from R-clients). Previously R1.6 (app onboarding + integration library §8.0, §8.6). Previously R1.5 (claim table + facts audience + wire types, from CLIENTS-Q1..Q3). Previously R1.4 (R4 narrow-delta findings applied; review loop closed, remaining items are spike-proven per §15). It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
+Status: DRAFT R1.8 (lexical integer rule, R-clients-delta MINOR-D1). Previously R1.7 (decisions credential + replica race, from R-clients). Previously R1.6 (app onboarding + integration library §8.0, §8.6). Previously R1.5 (claim table + facts audience + wire types, from CLIENTS-Q1..Q3). Previously R1.4 (R4 narrow-delta findings applied; review loop closed, remaining items are spike-proven per §15). It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
 shows where each finding went. It becomes normative once tagged `contract-v1.0.0`, and the tag is gated
 on §15. Keywords per RFC 2119.
 Companion: `CONSOLE.md` (system console). §11 replaces `REGISTRATION.md`.
@@ -186,6 +186,9 @@ Lifetime is 300 s. Consumers use `exp`, never a constant.
 | `scope` | optional | required | space-separated string |
 | `act`, `cnf` | optional, critical (§1.3) | optional, critical | object |
 | `nv_crit` | optional | optional | array of strings |
+
+"Integer" means a JSON number whose literal matches `-?(0|[1-9][0-9]*)` (no fraction, no exponent, no
+leading zeros) and lies within ±(2^53−1). `1.0`, `1e3` and `01` are not integers and invalidate the token.
 
 Org entry: `id`, `slug`, `name`, `kind`, `path`, `scope`, `roles`, `permissions` are required;
 `parent_id` is required and is a string or `null`. An optional claim that is present but `null` or of
