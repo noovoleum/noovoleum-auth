@@ -490,6 +490,14 @@ The tag requires all of:
   reserved apps, a missing `nv_crit` check.
 - The manifest records the exact `better-auth` / `@better-auth/*` versions; any version bump re-runs
   the full gate.
+- **Spike proofs** (Better Auth integration points that only running code can settle), each a passing
+  test in the repo:
+  1. Own JWKS route + `remoteUrl` + custom signer with `not_before` (§4.2).
+  2. Pre-code app-access guard: no code row is created without membership (§11.2).
+  3. Pooled-connection audit attribution under concurrency (CONSOLE §4.2).
+  4. Shared cookie + `/auth/*` alias across two hosts with one issuer (§6.1a).
+  5. Refresh refusal after ban, session end and 90-day `authTime` (§7.1, §7.3).
+  6. Reserved `platform_*` roles rejected outside the platform org (§3.6).
 
 ## Appendix A. R1 review disposition
 | Finding | Disposition |
