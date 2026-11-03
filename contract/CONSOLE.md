@@ -1,4 +1,4 @@
-# noovoleum-auth system console (DRAFT R1.2)
+# noovoleum-auth system console (DRAFT R1.3)
 
 This is the platform-admin half of the console. The org-admin half (members, roles, ceiling) already
 exists. R1 folds in the R1-console review; finding ids (C01…C15) are cited inline.
@@ -28,17 +28,18 @@ Ground rules:
 
    | Role | `auth:` permissions (summary) | Can never |
    |---|---|---|
-   | `owner` | everything | — |
-   | `admin` | `auth:org:*`, `auth:user:*`, `auth:app:*`, `auth:org.ceiling:manage`, `auth:session:*`, `auth:audit:read` | change owners, security settings, signing keys, audit export |
-   | `security` | `auth:settings:*`, `auth:system:*`, `auth:session:*`, `auth:audit:read`, `auth:audit:export`, `auth:audit.pii:read` | create orgs/users, grant roles |
-   | `auditor` | every `…:read` | any write |
-   | `support` | `auth:user:read`, `auth:org:read`, `auth:invitation:resend`, `auth:session:revoke` | role, ceiling, client or settings changes |
+   | `platform_owner` | everything | — |
+   | `platform_admin` | `auth:org:*`, `auth:user:*`, `auth:app:*`, `auth:org.ceiling:manage`, `auth:session:*`, `auth:audit:read` | change owners, security settings, signing keys, audit export |
+   | `platform_security` | `auth:settings:*`, `auth:system:*`, `auth:session:*`, `auth:audit:read`, `auth:audit:export`, `auth:audit.pii:read` | create orgs/users, grant roles |
+   | `platform_auditor` | every `…:read` except `auth:audit.pii:read` and secret/recovery material; PII needs a separate grant | any write, test or retry action |
+   | `platform_support` | `auth:user:read`, `auth:org:read`, `auth:invitation:resend`, `auth:session:revoke` | role, ceiling, client or settings changes |
 
-   All strings follow contract §2 (`app:resource:action`); a release vector validates this catalog
-   against the grammar (N2).
+   All strings follow contract §2 (`app:resource:action`). Wildcards in this table are documentation
+   shorthand, expanded into exact catalog strings in code, never stored. A release vector validates the
+   catalog against the grammar (N2). Tenant `owner`/`admin` are different roles and remain tenant-only.
 
-3. **Separation of duties.** `owner` and `security` cannot be held by the same person while there are
-   ≥ 2 owners. Nobody can grant a role to themselves.
+3. **Separation of duties.** `platform_owner` and `platform_security` cannot be held by the same
+   person while there are ≥ 2 owners. Nobody can grant a role to themselves.
 4. **No flag in tokens.** Platform powers never appear as a token flag (contract §4.3.4, C03). Every
    `/v1/admin/*` request recomputes the caller's current permissions from the database. A missing
    membership, catalog entry or ceiling, or a lookup error, means deny.
@@ -80,7 +81,7 @@ Ground rules:
 | 5 | **User detail**: memberships, sessions, linked IdPs, that user's audit | `auth:user:read` | revoke sessions, remove from org, change role per org | platform only |
 | 6 | **Platform staff**: members, platform roles, owners, pending approvals | `auth:platform:read` | add/remove staff, change role (`auth:platform.staff:manage`); owner changes (`owner` only) | platform only |
 | 7 | **Apps & clients**: catalog + which roles use each permission, tombstones, OAuth clients (redirect URIs, registration policy, first-party, contract majors, last used) | `auth:app:read` | create/disable client, rotate secret (shown once), edit redirect URIs, set registration policy (`auth:app:manage`) | platform only |
-| 8 | **Sessions**: browser sessions + the OAuth grants (apps) hanging off each, residual token lifetime, back-channel delivery state (C14) | `auth:session:read` | end session (ends all its app grants; the affected apps are shown before confirming), revoke one app grant (`auth:session:revoke`) | platform: all. Org admin: only their org's **grants** for apps in their ceiling; they never end a whole session, and see no IP/UA without `auth:audit.pii:read` (N15) |
+| 8 | **Sessions**: browser sessions + the OAuth grants (apps) hanging off each, residual token lifetime, back-channel delivery state (C14) | `auth:session:read` | Platform only: end session (ends all its app grants; the affected apps are shown before confirming), revoke one shared app grant (`auth:session:revoke`) | platform: all. Org admin: "revoke this org's app access" for a member, which writes a per-user/org/app revocation record that issuance, refresh, overflow and decisions all honour. It never touches the shared refresh token or session, and shows the remaining token lifetime (≤ 300 s). No IP/UA without `auth:audit.pii:read` (N15, R3-M4) |
 | 9 | **Audit log**: filters on time, actor, org (+ descendants), app, action, outcome, IP | `auth:audit:read` | export (`auth:audit:export`, step-up; exports are audited) | platform: all. Org admin: only events whose `org_path` **as stored at write time** is within their current subtree; never user-level events; a re-parent never reveals events from before the move (N15). IP/email masked unless `auth:audit.pii:read` |
 | 10 | **Security settings**: password + MFA policy (platform / per org), lifetimes, email domains, rate limits, IdP connections, impersonation switch | `auth:settings:read` | edit (`auth:settings:manage`, step-up, before/after audited) | platform only |
 | 11 | **System**: signing keys (`not_before`, age, next rotation), version/migrations, webhook endpoints + delivery log, audit sink and archive status, last checkpoint verification | `auth:system:read` | schedule key rotation (`not_before = now + 24 h`, contract §4.2), retry webhook, test sink (`auth:system:manage`, step-up) | platform only |
@@ -90,8 +91,10 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
 
 ## 3. Step-up and dangerous actions (C11, C12, C13)
 
-- **Step-up actions:** owner changes, delete/restore org, re-parent, ceilings on partner orgs, signing
-  keys, security settings, audit export, client secret rotation, impersonation start, recovery.
+- **Step-up actions:** owner changes, staff role changes, delete/restore org or user, re-parent,
+  ceilings on partner orgs, approving `pending_review` orgs, registration-policy changes, signing keys,
+  security settings, sink changes, audit export, client creation and secret rotation, redirect-URI
+  edits, impersonation start, recovery.
 - **What step-up means:** a fresh password + MFA (or a passkey) within the last 5 minutes, bound to the
   session.
   - Refreshing the session does not reset the clock, and neither does impersonation or a "remember this
@@ -102,7 +105,10 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
   `Sec-Fetch-Site`. Step-up challenges are rate-limited.
 - **Impersonation** is off by default.
   - Turning it on is a `security` setting with its own alert.
-  - When on, a session lasts 15 minutes, requires step-up and a reason/ticket, and shows a banner.
+  - Starting it needs a separate `auth:impersonation:execute` permission, and it can never target
+    platform staff or owners.
+  - When on, a session lasts 15 minutes (`impersonationSessionDuration: 900`), requires step-up and a
+    reason/ticket, and shows a banner.
   - It can never issue OAuth tokens (contract §4.3.6).
   - It can never perform step-up actions, grants or exports.
   - Every audit row carries both the real actor and the impersonated user.
@@ -122,7 +128,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 | Family | Events |
 |---|---|
 | Sign-in | `auth.signup`, `auth.login.succeeded\|failed`, `auth.mfa.challenged\|failed`, `auth.password.reset_requested\|reset`, `auth.email.verified`, `auth.logout`, `auth.stepup` |
-| OAuth | `oauth.consent`, `oauth.code.issued`, `oauth.token.issued` (sampled payload-free counter, not per token), `oauth.refresh.reuse_detected`, `oauth.token.revoked`, `oauth.denied.no_app_access` |
+| OAuth | `oauth.consent`, `oauth.code.issued`, `oauth.refresh.reuse_detected`, `oauth.refresh.failed`, `oauth.token.revoked`, `oauth.denied.no_app_access` (all unsampled). Token issuance counts are **metrics**, not audit events, and carry an explicit route-inventory exemption |
 | Sessions | `session.ended`, `session.grant_revoked` |
 | Users | `user.created\|updated\|banned\|unbanned\|deleted\|restored` |
 | Orgs | `org.created\|renamed\|reparented\|status_changed\|deleted\|restored`, `org.ceiling.updated` |
@@ -141,10 +147,14 @@ Auth, oauth-provider or `/v1` route has no mapping.
 
   Better Auth writes outside our transactions, so wrapping its calls cannot achieve this; triggers can,
   with no fork.
-- **Attribution.** The `/v1/admin/*` adapter records an attempt row with an `operation_id` before
-  calling Better Auth. The trigger picks up that id (and actor) from a `SET LOCAL` on the same
-  connection, or from a request-scoped column. A change without attribution is still audited, as
-  `actor_type: unknown`, and it raises an alert.
+- **Attribution (R3-M1).** Better Auth's database adapter is wrapped so that connection acquisition
+  carries authenticated request-local context (AsyncLocalStorage). Each physical mutation runs in a
+  transaction on the acquired connection: it first runs `set_config('noov.actor', …, true)` and
+  `set_config('noov.op', …, true)`, then the mutation, on that same connection, so pooled connections
+  can never leak context between requests. This covers base-adapter and transaction-adapter writes and
+  deletes, the CLI and jobs. Privileged writes without context fail closed. `actor_type: unknown` is
+  allowed only for operations classified as anonymous or system (sign-up, sign-in), never for admin
+  paths. Vector: concurrent, differently attributed requests reusing pooled connections.
 - Attempts that are denied or fail are separate event types and never imply a change happened. One
   `operation_id` ties an attempt to its result.
 - If the audit write fails, the privileged change fails. Sign-in still works while the external sink is
@@ -172,15 +182,43 @@ Auth, oauth-provider or `/v1` route has no mapping.
 - **Retention:** 400 days in the database. Monthly NDJSON archives go to R2 (object lock, 5 years),
   with a checksum verified before rows are purged. If archiving fails, nothing is purged. Legal hold
   blocks purge, and retention changes cannot bypass existing holds.
-- **Personal data (PII):** `detail` uses per-event field allowlists; there are never secrets, tokens or
-  passwords in it. IP and email are masked without `auth:audit.pii:read`. When an account is deleted, its
-  audit rows keep `actor_id`, while email and name move to a separate erasable table (pseudonymization
-  that preserves the evidence).
+- **Personal data (PII):** audit rows are pseudonymous **from creation**: they hold ids only, and email,
+  name and IP live in a separate erasable table joined at read time. `detail` uses per-event field
+  allowlists, never secrets, tokens or passwords. IP and email are masked without
+  `auth:audit.pii:read`. Erasure removes the joined PII; legal hold still applies, and no erasure
+  guarantee is claimed beyond the retention policy.
+- **Sinks:** each sink keeps its own acknowledged cursor, an external watchdog checks lag, and
+  archiving/purging runs under a separate role. Every archive is read back before purge, and a restore
+  drill is part of the release gate.
 - **Exports:** filters are frozen to the caller's authorized scope, the export is audited, and CSV cells
   are escaped against formula injection.
 - The v0 `acl_audit` table is migrated once, then dropped.
 
-## 5. Not in scope
+## 5. Route inventory (R3-m9)
+The repo keeps one version-pinned file, `contract/routes.json`, generated from the pinned Better Auth
+and oauth-provider route table. CI regenerates it and fails on any diff. It classifies every path as
+exactly one of:
+- `public-canonical`: served on `auth.noovoleum.com` only (token, userinfo, discovery, JWKS,
+  back-channel/end-session, revoke, introspect);
+- `public-alias`: also served under `{service}/auth/*` (template pages under `/auth/ui/*`, sign-in,
+  sign-up, factor steps, password reset, email verification, OAuth authorize/consent/continue and their
+  callbacks, sign-out, get-session);
+- `server-only`: reachable only from the cluster network (`/v1/decisions`, `/v1/sessions/{sid}/end`,
+  `/v1/apps/*`);
+- `disabled`: listed as **exact paths** in `disabledPaths`, because Better Auth matches exact normalized
+  paths, not globs. This covers every `/admin/*` route, org create/delete, role and member mutations,
+  invitation routes (acceptance goes through a guarded `/v1` adapter), and every `/oauth2/*client*`
+  route.
+
+Ingress precedence: `/auth/ui/*` → template; any other `/auth/*` → rewritten to `/api/auth/*`, but only
+when it is a `public-alias` path; everything else under `/auth/*` → 404.
+
+## 6. Settings semantics (R3-m4)
+Each setting in page 10 declares its configured value, effective value and pending state, and whether
+it applies live, on next sign-in, or after a rolling restart. Controls the stack cannot honour live are
+shown read-only with that note. This is one table in code, rendered by the page and tested by vectors.
+
+## 7. Not in scope
 - Billing.
 - Per-org login branding beyond what the client metadata themes.
 - A user self-service profile beyond Better Auth basics.

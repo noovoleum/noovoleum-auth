@@ -1,6 +1,6 @@
 # noovoleum-auth contract v1 (DRAFT R1)
 
-Status: DRAFT R1.2 (both R2 reviews applied; R2-evolution-console N1–N16). It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
+Status: DRAFT R1.3 (R3 closure findings applied). It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
 shows where each finding went. It becomes normative once tagged `contract-v1.0.0`, and the tag is gated
 on §15. Keywords per RFC 2119.
 Companion: `CONSOLE.md` (system console). §11 replaces `REGISTRATION.md`.
@@ -89,9 +89,12 @@ org; no other org's ceiling may contain them.
    - Rename updates every member reference in the same transaction.
    - Deleting a role is rejected while it is assigned. Deleted role names are tombstoned, so they are
      never re-bound to old memberships.
-   - Platform roles (CONSOLE §0) are not Better Auth predefined roles. Their names are reserved, and
-     before-hooks on add-member, update-member-role, invitation create/accept and create-role reject
-     them in every org except the platform org. Tenant default roles carry no reserved-app permission.
+   - Platform roles (CONSOLE §0) are `platform_owner`, `platform_admin`, `platform_security`,
+     `platform_auditor` and `platform_support`. They are not Better Auth predefined roles. The
+     `platform_` prefix is reserved: role creation, rename, member assignment and invitation
+     create/accept reject it in every org except the platform org, at the shared write boundary.
+     Role names outside the §2 grammar are rejected before Better Auth case-folds them.
+   - Tenant roles `owner` / `admin` / `member` stay tenant-only and carry no reserved-app permission.
 
 ## 4. Access tokens (users)
 
@@ -119,10 +122,15 @@ Lifetime is 300 s. Consumers use `exp`, never a constant.
 - **JWKS:** at `{issuer}/jwks`.
 - Consumers pin `iss` from their own config, never from the token.
 - **Key rotation:** at least every 90 days. A new key is published ≥ 24 h before first use; old keys
-  stay published ≥ max token lifetime + 24 h. Implementation: the jwt plugin's custom key adapter
-  stores `not_before` on each key. Keys appear in the JWKS from creation, signing picks only keys with
-  `not_before ≤ now`, and automatic rotation is disabled. "Rotate key" schedules a new key with
-  `not_before = now + 24 h`.
+  stay published ≥ max token lifetime + 24 h. Implementation (no fork), using the jwt plugin's two
+  separate seams:
+  - **Publication:** the custom JWKS adapter (`getJwks`) returns every retained public key, including
+    ones not yet in use.
+  - **Signing:** the custom signer (`jwt.jwt.sign`, BA plugins/jwt/sign.mjs:24–25) picks the newest key
+    with `not_before ≤ now`, keeps `typ`, issuer and payload unchanged, and fails closed if no key is
+    eligible.
+  - Automatic rotation and fallback minting are disabled; bootstrap provisions one eligible key.
+    "Rotate key" schedules a new key with `not_before = now + 24 h`.
 
 ### 4.3 Claims
 ```json
@@ -142,13 +150,17 @@ Lifetime is 300 s. Consumers use `exp`, never a constant.
 }
 ```
 1. `aud` is a string or an array. It names exactly one application resource; the OIDC userinfo audience
-   MAY also be present. `permissions` belong only to that application.
+   MAY also be present. `permissions` belong only to that application. Audiences are absolute HTTPS
+   URIs compared byte-for-byte, with no URL normalization. A request naming more than one
+   non-userinfo resource is rejected before authorization and before exchange.
 2. `orgs[]` lists every `active` org where the user's membership has ≥ 1 effective permission for the
    audience. Entries are sorted by `id`; each `permissions` list is sorted and de-duplicated.
 3. `roles` is an array, for display only. **Authorize on `permissions` only.**
 4. There is no `platform_admin` claim. Platform-wide powers are ordinary permissions held in the root
    org with `scope: "subtree"` (e.g. `dashboard:org:read` in `noovoleum`).
-5. **ID token:** identity claims only (`sub`, `email`, `name`, `sid`, `auth_time`); never `orgs` or roles.
+5. **ID token:** the OIDC Core required and conditional claims, plus `email`, `email_verified`, `name`,
+   `sid` and `auth_time`. It never carries `orgs`, roles or permissions. The provider's standard ID-token
+   builder is used unchanged.
 6. **Impersonation:** v1 servers refuse OAuth issuance from impersonation sessions. If it is ever
    enabled, tokens MUST carry `act: {"sub": <admin sub>}` and list `act` in `nv_crit`.
 
@@ -169,10 +181,16 @@ A consumer authorizes "permission P on org X" iff:
   X's path are `active` and P is within X's effective ceiling (every ceiling on X's path).
 
 For the subtree case the consumer needs X's facts. They come from `GET /v1/orgs/{id}` (bearer token,
-audience-bound), which returns `{ id, path, status, ceiling: [permissions for this audience],
-revision, expires_at }`, cached no longer than `expires_at` (≤ 300 s). The packages expose
-`can(claims, X, P, orgFacts)`. They fail closed if the facts are missing or expired, and they never
-fall back to "the user's first org".
+audience-bound), which returns `{ id, path, status, eligible, ceiling, revision, expires_at }`:
+- `eligible` is true only if X and every org on its path are `active` and not deleted, all computed
+  from one revision. `status` is X's own stored status, for display only.
+- `ceiling` is the effective intersection of every ceiling on X's path, limited to this audience.
+- Cache it no longer than `expires_at` (≤ 300 s).
+
+The packages expose `can(orgSet, X, P, orgFacts)`, which requires `eligible`, P within `ceiling`, and
+unexpired facts for this audience. It fails closed if the facts are missing or expired, and it never
+falls back to "the user's first org". The server computes ancestor eligibility once per snapshot over
+the bounded-depth ancestor set, not with one query per membership.
 
 ### 4.5 Size budget
 The complete signed compact JWT MUST be ≤ 6144 bytes. If `orgs` would exceed that, the server emits
@@ -251,8 +269,9 @@ the issuer is identical everywhere.
 ## 7. Sessions, refresh, revocation
 
 1. **Lifetimes.** Refresh tokens are opaque and rotate on every use. They have a 30-day sliding idle
-   lifetime and a **90-day absolute** lifetime counted from the original `auth_time`. The server
-   enforces the absolute limit with a `/oauth2/token` hook; a test vector gates the release.
+   lifetime and a **90-day absolute** lifetime. Each refresh row stores an immutable `family_created_at`,
+   copied on every rotation; the `/oauth2/token` hook refuses refresh when it is older than 90 days, or
+   missing. Vectors gate the release, including a concurrent reuse-versus-revoke race.
 2. **Reuse.** Presenting an already-rotated refresh token (after a 10 s grace) revokes **all refresh
    tokens of that user for that client**. `sid` is the browser session id, not a token-family id.
 3. **Revocation.** The token endpoint MUST refuse `refresh_token` grants (`invalid_grant`), whatever
@@ -297,7 +316,9 @@ the issuer is identical everywhere.
    - Updates require `If-Match`: missing → 428, mismatch → 412.
    - Arrays are normalized (sorted, de-duplicated). The same normalized state keeps the same ETag and
      writes no audit row.
-   - **Rolling deploys.** `manifest_version` is monotonic (an integer or the app build version). A PUT
+   - **Rolling deploys.** `manifest_version` is a non-negative integer (≤ 2^53−1), compared
+     numerically (9 < 10). The version and the ETag update atomically, and a version-only advance does
+     change the ETag. A PUT
      with a lower version than the stored one → 409 `stale_manifest`, and nothing changes. An equal
      version with different content → 409 `manifest_conflict`. So old pods can never undo new ones,
      and a boot-time conflict is logged, never fatal.
@@ -363,11 +384,19 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
      original `state` and `iss`; `prompt=none` also fails closed;
    - on code exchange and refresh, the response is `invalid_grant`.
 
-   The service shows its own no-access or onboarding screen. It is implemented as an oauth-provider
-   extension, which receives the validated client and resources (OP:405–417), plus `/oauth2/token`
-   hooks; no fork. `postLogin` may route onboarding but is **not** the security gate, and a cleared
-   continuation never exempts the guard. Vectors: already signed in, direct authorize, continuation,
-   consent, membership removed before code exchange, membership removed before refresh.
+   The service shows its own no-access or onboarding screen. Implementation (no fork):
+   - **Before any code exists:** a `hooks.before` wrapper on every code-producing route (`/oauth2/authorize`,
+     `/oauth2/consent`, `/oauth2/continue`). It resolves the session, validates client, `redirect_uri` and
+     `resource` with the provider's own validation routine, then runs the membership check before the
+     provider can emit a redirect.
+   - **Exchange and refresh:** a `hooks.before` on `/oauth2/token` re-checks the same thing, including
+     the code-replay path.
+   - The claims extension only supplies claims; it is never the gate. `postLogin` may route onboarding
+     but is not the gate either, and a cleared continuation never exempts the guard.
+
+   Vectors assert that **no code row was created**, not only that tokens were refused: already signed
+   in, direct authorize, continuation, consent, membership removed before code exchange, membership
+   removed before refresh.
 3. **The apps an org can use are set by its ceiling.** Self-serve orgs are created under the app's
    `pool` org (e.g. `traceability-customers`, ceiling `traceability:*` only). Because ceilings nest
    (§3.5), other apps are structurally unreachable.
