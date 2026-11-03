@@ -9,7 +9,7 @@ docker run -d --name acl-spike-pg -e POSTGRES_PASSWORD=pw -p 127.0.0.1:$PORT_PG:
 until docker exec acl-spike-pg pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done; sleep 1
 export DATABASE_URL=postgres://postgres:pw@127.0.0.1:$PORT_PG/postgres BETTER_AUTH_URL=http://localhost:3999 PORT=3999 \
   BETTER_AUTH_SECRET=$(head -c 32 /dev/urandom | base64) RESOURCES=http://localhost:4000 TRUSTED_ORIGINS=http://localhost:3999 \
-  PASSWORD=correct-horse-battery ADMIN_EMAIL=admin@noov.test
+  PASSWORD=correct-horse-battery ADMIN_EMAIL=admin@noov.test ALLOW_DB_OWNER=1
 ${NODE:-node} dist/server/server/cli.js user admin@noov.test "Platform Admin" admin >/dev/null
 ${NODE:-node} dist/server/server/cli.js user owner@agrinas.test "Agrinas Owner" >/dev/null
 ${NODE:-node} dist/server/server/cli.js user staff@agrinas.test "Agrinas Staff" >/dev/null

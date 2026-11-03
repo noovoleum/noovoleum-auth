@@ -21,8 +21,11 @@ MOCK_PORT=4001
 AUTH_INTERNAL=http://127.0.0.1:3998
 ACCESS_TOKEN_TTL=300
 RESOURCES=$PUB/apps/nexus,$PUB/apps/warden,$PUB/apps/wellspring,$PUB/apps/ucoapp
+ALLOW_DB_OWNER=1
 EOF
 fi
+# ponytail: demo runs as the postgres owner (ALLOW_DB_OWNER=1); production uses APP_DB_ROLE + RUN_MIGRATIONS=0.
+grep -q "^ALLOW_DB_OWNER=" "$ENVF" || echo ALLOW_DB_OWNER=1 >> "$ENVF"
 set -a; . "$ENVF"; set +a
 PGPW=$(printf '%s' "$DATABASE_URL" | sed 's#.*postgres:\([^@]*\)@.*#\1#')
 if ! docker ps -a --format '{{.Names}}' | grep -qx noov-auth-demo-pg; then
@@ -56,6 +59,8 @@ if ! docker exec noov-auth-demo-pg psql -U postgres -tAc "select 1 from \"user\"
   done
   SEED=1
 fi
+# Upgrade path for pre-pin databases (N1): pin the existing platform org; same id again is a no-op.
+$NODE dist/server/server/cli.js platform noovoleum >/dev/null
 
 UD=$HOME/.config/systemd/user
 mkdir -p "$UD"

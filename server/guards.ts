@@ -7,7 +7,7 @@ import { createHash, timingSafeEqual } from "node:crypto"
 import { createLocalJWKSet, jwtVerify } from "jose"
 import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api"
 import { pool, actorCtx } from "./db.ts"
-import { orgAccess, roleGuard, platformOrgId, PLATFORM_ROLES } from "./acl.ts"
+import { orgAccess, roleGuard, platformOrgId } from "./acl.ts"
 import { issuer, jwks, origin } from "./keys.ts"
 
 const sha = (v: string) => createHash("sha256").update(v).digest("base64url") // = provider defaultHasher (utils:451)
@@ -131,28 +131,29 @@ const forbidden = (message: string) => new APIError("FORBIDDEN", { message })
 
 const isPlatformOrg = async (orgId: string | undefined | null) => !!orgId && orgId === (await platformOrgId())
 
-/** May this actor assign/invite platform_* roles? CLI/system actions: yes. People: a platform role holding
- *  auth:platform.staff:manage (CONSOLE §0, code-defined; tenant roles never count). */
-async function canManageStaff(userId: string | undefined) {
-  if (actorCtx.getStore()?.system) return true
-  const pid = await platformOrgId()
-  if (!userId || !pid) return false
-  const m = await one<{ role: string }>(`select role from member where "organizationId" = $1 and "userId" = $2`, [pid, userId])
-  return !!m && roleList(m.role).some((r) => PLATFORM_ROLES[r]?.includes("auth:platform.staff:manage"))
-}
-
-/** Shared write boundary for every role a member/invitation can receive. */
-export async function assertAssignable(orgId: string | undefined, roles: string[], actorUserId: string | undefined) {
+/** Shared write boundary for every role a member/invitation can receive. platform_* roles exist only in the platform org,
+ *  and only the platform admin path (system actor: CLI now, /v1/admin later with auth:platform.staff:manage + step-up)
+ *  assigns them; native session routes on the platform org are locked anyway (N2: no role-name shortcut). */
+export async function assertAssignable(orgId: string | undefined, roles: string[]) {
   if (!reserved(roles)) return
   if (!(await isPlatformOrg(orgId))) throw forbidden("reserved_role: platform_* roles exist only in the platform org")
-  if (!(await canManageStaff(actorUserId))) throw forbidden("reserved_role: requires auth:platform.staff:manage")
+  if (!actorCtx.getStore()?.system) throw forbidden("reserved_role: assigned through the platform admin path only")
 }
 
-/** The org a native /organization/* call acts on. */
-async function targetOrg(body: Record<string, any>, activeOrg: string | null | undefined) {
-  if (body.organizationId) return String(body.organizationId)
-  if (body.invitationId) return (await one<{ o: string }>(`select "organizationId" o from invitation where id = $1`, [body.invitationId]))?.o
-  return activeOrg ?? undefined
+/** The org(s) a native /organization/* call may act on. Better Auth picks by endpoint (invitationId for accept/reject/
+ *  cancel/get-invitation, else organizationId ?? organizationSlug ?? active org) and ignores the rest; hooks see the raw
+ *  body before validation strips it. So every selector present is resolved and ALL count (B1): a platform invitation,
+ *  slug or active org anywhere in the body marks the call as touching the platform org. Unresolvable ids resolve to
+ *  undefined and the provider 404s them. */
+async function targetOrgs(body: Record<string, any>, activeOrg: string | null | undefined) {
+  const orgs = new Set<string | undefined>()
+  const explicit = body.organizationId != null || body.organizationSlug != null
+  if (body.organizationId != null) orgs.add(String(body.organizationId))
+  if (body.organizationSlug != null) orgs.add((await one<{ id: string }>(`select id from organization where slug = $1`, [String(body.organizationSlug)]))?.id)
+  if (body.invitationId != null) orgs.add((await one<{ o: string }>(`select "organizationId" o from invitation where id = $1`, [String(body.invitationId)]))?.o)
+  if (body.memberId != null) orgs.add((await one<{ o: string }>(`select "organizationId" o from member where id = $1`, [String(body.memberId)]))?.o)
+  if (!explicit) orgs.add(activeOrg ?? undefined) // BA's fallback whenever no org selector is given
+  return [...orgs].filter((o) => o !== undefined)
 }
 /** Native org POSTs a session actor may still make on the platform org (B1): everything else goes through the CLI/
  *  /v1/admin adapter, so tenant owner/admin of the platform org can neither rename/delete it nor edit its roles/members. */
@@ -161,10 +162,13 @@ const PLATFORM_ORG_SESSION_OK = new Set(["/organization/set-active", "/organizat
 async function roleNameGuard(ctx: Ctx) {
   const body = (ctx.body ?? {}) as Record<string, any>
   const session = await getSessionFromCtx(ctx as never).catch(() => null)
-  const orgId = await targetOrg(body, session?.session.activeOrganizationId)
-  if (ctx.method !== "GET" && !PLATFORM_ORG_SESSION_OK.has(ctx.path ?? "") && !actorCtx.getStore()?.system && (await isPlatformOrg(orgId))) {
+  const orgs = await targetOrgs(body, session?.session.activeOrganizationId)
+  const touchesPlatform = (await Promise.all(orgs.map(isPlatformOrg))).some(Boolean)
+  if (ctx.method !== "GET" && !PLATFORM_ORG_SESSION_OK.has(ctx.path ?? "") && !actorCtx.getStore()?.system && touchesPlatform) {
     throw forbidden("platform_org: managed through the platform admin path only")
   }
+  // Role assignment: the explicit selector wins in Better Auth, else the active org.
+  const orgId = body.organizationId != null ? String(body.organizationId) : orgs[0]
   if (["/organization/create-role", "/organization/update-role", "/organization/delete-role"].includes(ctx.path ?? "")) {
     // Platform roles are code constants (CONSOLE §0), never organizationRole rows, in ANY org.
     const names = [body.role, body.roleName, body.data?.roleName].filter((n) => n !== undefined).map(String)
@@ -172,18 +176,28 @@ async function roleNameGuard(ctx: Ctx) {
     if (reserved(names)) throw forbidden("reserved_role: platform_* roles are defined in code")
   }
   if (ctx.path === "/organization/update-member-role" || ctx.path === "/organization/invite-member") {
-    await assertAssignable(orgId, roleList(body.role), session?.user.id)
+    await assertAssignable(orgId, roleList(body.role))
   }
 }
 
-/** organizationHooks for the paths that have no HTTP route (addMember is server-only) or whose role comes from storage. */
+/** organizationHooks: Better Auth hands these the RESOLVED organization, so they re-check the platform-org lock (B1) after
+ *  selector resolution, independent of what the raw body said. */
+const lockPlatform = async ({ organization }: { organization?: { id: string } | null }) => {
+  if (!actorCtx.getStore()?.system && (await isPlatformOrg(organization?.id))) throw forbidden("platform_org: managed through the platform admin path only")
+}
 export const organizationHooks = {
+  beforeUpdateOrganization: async ({ member }: { member?: { organizationId: string } }) => lockPlatform({ organization: member ? { id: member.organizationId } : null }),
+  beforeRemoveMember: lockPlatform,
+  beforeUpdateMemberRole: lockPlatform,
+  beforeCreateInvitation: lockPlatform,
+  beforeRejectInvitation: lockPlatform,
+  beforeCancelInvitation: lockPlatform,
   beforeAddMember: async ({ member, organization }: { member: { role: string }; organization: { id: string } }) => {
-    const s = actorCtx.getStore()
-    await assertAssignable(organization.id, roleList(member.role), s?.userId)
+    await assertAssignable(organization.id, roleList(member.role))
   },
   beforeAcceptInvitation: async ({ invitation, organization }: { invitation: { role: string; inviterId: string }; organization: { id: string } }) => {
-    await assertAssignable(organization.id, roleList(invitation.role), invitation.inviterId)
+    await lockPlatform({ organization })
+    await assertAssignable(organization.id, roleList(invitation.role))
   },
 }
 

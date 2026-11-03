@@ -12,7 +12,7 @@ until docker exec $PG pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; do sl
 PUB=https://noov-auth.entelechia.cloud # same public URL as the hosted demo; demo-check maps it to local ports
 export DATABASE_URL=postgres://postgres:pw@127.0.0.1:$PORT_PG/postgres BETTER_AUTH_URL=$PUB PUBLIC_URL=$PUB TRUSTED_ORIGINS=$PUB \
   BETTER_AUTH_SECRET=$(head -c 32 /dev/urandom | base64) PASSWORD=demo-local-pass1 PORT=3998 MOCK_PORT=4001 \
-  AUTH_INTERNAL=http://127.0.0.1:3998 ACCESS_TOKEN_TTL=300 ADMIN_EMAIL=admin@noovoleum.test CHECK_PUBLIC=0 \
+  AUTH_INTERNAL=http://127.0.0.1:3998 ACCESS_TOKEN_TTL=300 ADMIN_EMAIL=admin@noovoleum.test CHECK_PUBLIC=0 ALLOW_DB_OWNER=1 \
   RESOURCES=$PUB/apps/nexus,$PUB/apps/warden,$PUB/apps/wellspring,$PUB/apps/ucoapp
 C="$NODE dist/server/server/cli.js"
 $C user admin@noovoleum.test "Noovoleum Admin" admin >/dev/null

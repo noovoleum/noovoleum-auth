@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, refreshTokenTtl, ssoEnabled } from "./auth.ts"
-import { AclInputError, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, setCeiling } from "./acl.ts"
+import { AclInputError, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling } from "./acl.ts"
 import { asActor, pool } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin } from "./keys.ts"
 import { verifyClientBasic, verifyMachineToken } from "./guards.ts"
@@ -126,9 +126,9 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
 
 const aliasHosts = new Set((env.ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean))
 if ([...aliasHosts].some((h) => h.includes("*"))) throw new Error("ALLOWED_HOSTS: wildcards are not allowed (exact hosts only)")
-/** CONSOLE §5 public-alias class: sign-in UI flows + OAuth front-channel. Token/userinfo/discovery/JWKS/admin stay canonical. */
+/** CONSOLE §5 public-alias class: sign-in UI flows + OAuth front-channel. Token/userinfo/discovery/JWKS/admin stay canonical (m7). */
 const PUBLIC_ALIAS = [/^\/sign-in\//, /^\/sign-out$/, /^\/get-session$/, /^\/forget-password$/, /^\/reset-password(\/|$)/, /^\/verify-email$/,
-  /^\/oauth2\/(authorize|consent|continue)$/, /^\/oauth2\/public-client(-prelogin)?$/, /^\/oauth2\/callback\//, /^\/callback\//, /^\/\.well-known\/openid-configuration$/]
+  /^\/oauth2\/(authorize|consent|continue)$/, /^\/oauth2\/public-client(-prelogin)?$/, /^\/oauth2\/callback\//, /^\/callback\//]
 const isPublicAlias = (p: string) => PUBLIC_ALIAS.some((r) => r.test(p))
 const json = (status: number, body: unknown) => HttpServerResponse.jsonUnsafe(body, { status })
 
@@ -199,6 +199,8 @@ const boot = Effect.promise(async () => {
   if (ddl) await (await getMigrations(auth.options)).runMigrations()
   await asActor({ actor: "system", op: "boot", system: true }, async () => {
     if (ddl) { await migrate(); await migrateKeys(); await grantRuntime() }
+    await requireRestrictedRole()
+    await requirePlatformOrg()
     await loadCatalog()
     await audit("system", "boot", { version: "0.2.0" })
   })

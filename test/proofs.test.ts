@@ -2,7 +2,7 @@
 // Starts a throwaway postgres:16 container (unique port) and the built server (dist/), removes both afterwards.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { createHash, randomBytes } from "node:crypto"
-import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, jwtVerify } from "jose"
+import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, SignJWT } from "jose"
 import pg from "pg"
 
 const PG_PORT = 56000 + Math.floor(Math.random() * 900)
@@ -354,10 +354,9 @@ describe("P4 two hosts, one issuer (§6.1a)", () => {
     const r = await token(warden, { grant_type: "refresh_token", refresh_token: t.body.refresh_token, resource: AUD_B })
     expect(r.status).toBe(200)
     expect(decodeJwt(r.body.access_token).iss).toBe(ISSUER)
-    const discA = await (await req(A_HOST, "/auth/.well-known/openid-configuration")).json()
-    const discB = await (await req(B_HOST, "/auth/.well-known/openid-configuration")).json()
-    expect(discA.issuer).toBe(ISSUER)
-    expect(discB.issuer).toBe(ISSUER)
+    // §6.1a: discovery is canonical-only; both hosts' tokens name that one issuer.
+    const disc = await (await req(new URL(ORIGIN).host, "/api/auth/.well-known/openid-configuration")).json()
+    expect(disc.issuer).toBe(ISSUER)
   })
   test("a host outside the allow-list is not served as an alias (404, no cookie)", async () => {
     const r = await req(`evil.localhost:${PORT}`, "/auth/sign-in/email", { method: "POST", headers: { ...json(0), origin: `http://evil.localhost:${PORT}` }, body: JSON.stringify({ email: "staff@agrinas.test", password: PW }) })
@@ -658,8 +657,9 @@ describe("P8 review closures (R-proofs)", () => {
       expect(got).toBeTruthy()
       expect(decodeProtectedHeader(got!).typ).toBe("logout+jwt")
       expect(decodeJwt(got!).sid).toBe(sid)
-      const revoked = await q(`select count(*)::int n from "oauthAccessToken" where "sessionId" = $1 and revoked is null`, [sid]).catch(() => [{ n: 0 }])
-      expect(revoked[0].n).toBe(0)
+      // Real oracle: the session row is gone and the (offline) refresh grant is refused.
+      expect((await q(`select count(*)::int n from session where id = $1`, [sid]))[0].n).toBe(0)
+      expect((await token(nexus, { grant_type: "refresh_token", refresh_token: t.refresh_token, resource: AUD })).body.error).toBe("invalid_grant")
     } finally {
       stub.stop(true)
       await qa(`update "oauthClient" set "backchannelLogoutUri" = null where "clientId" = $1`, [nexus.id])
@@ -670,5 +670,109 @@ describe("P8 review closures (R-proofs)", () => {
       const r = await req(A_HOST, path, { method: path.endsWith("token") ? "POST" : "GET" })
       expect([path, r.status]).toEqual([path, 404])
     }
+  })
+})
+
+// ---- P9: R-proofs delta closures ------------------------------------------------------------------------------------
+describe("P9 delta closures (R-proofs-delta)", () => {
+  const H = () => new URL(ORIGIN).host
+  const post = (jar: Jar, path: string, body: unknown) =>
+    req(A_HOST, `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body) })
+
+  test("B1: conflicting selectors cannot reach the platform org (active-platform rename, foreign invitation)", async () => {
+    const noov = await ORG("noovoleum"), agr = await ORG("agrinas")
+    const owner = await signIn(A_HOST, "owner@noov.test")
+    // owner@noov is also invited into agrinas: a tenant invitation id to smuggle.
+    const agrOwner = await signIn(A_HOST, "owner@agrinas.test")
+    let r = await post(agrOwner, "invite-member", { organizationId: agr, email: "owner@noov.test", role: "member" })
+    expect(r.status).toBe(200)
+    const tenantInv = (await r.json()).id as string
+    expect((await post(owner, "set-active", { organizationId: noov })).status).toBe(200)
+    r = await post(owner, "update", { data: { slug: "changed" }, invitationId: tenantInv })
+    expect(r.status).toBe(403)
+    // platform invitation (fixture) + tenant org selector on accept/reject/cancel
+    const [pinv] = await qa<{ id: string }>(`insert into invitation (id, "organizationId", email, role, status, "inviterId", "expiresAt", "createdAt")
+      values ('pinv-' || md5(random()::text), $1, 'staff@agrinas.test', 'member', 'pending', $2, now() + interval '1 day', now()) returning id`, [noov, ids["owner@noov.test"]])
+    const staff = await signIn(A_HOST, "nobody@agrinas.test")
+    await qa(`update invitation set email = 'nobody@agrinas.test' where id = $1`, [pinv!.id])
+    for (const path of ["accept-invitation", "reject-invitation"]) {
+      r = await post(staff, path, { invitationId: pinv!.id, organizationId: agr })
+      expect([path, r.status]).toEqual([path, 403])
+    }
+    r = await post(owner, "cancel-invitation", { invitationId: pinv!.id, organizationId: agr })
+    expect(r.status).toBe(403)
+    expect((await q(`select slug from organization where id = $1`, [noov]))[0].slug).toBe("noovoleum")
+    expect((await q(`select status from invitation where id = $1`, [pinv!.id]))[0].status).toBe("pending")
+    expect((await q(`select count(*)::int n from member where "organizationId" = $1 and "userId" = $2`, [noov, ids["nobody@agrinas.test"]]))[0].n).toBe(0)
+  })
+  test("N2: platform roles pass catalog + ceiling (empty platform ceiling -> no auth:* permissions)", async () => {
+    const t = await token(warden, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
+    // register a tiny 'auth' catalog through a dedicated app (code-defined roles reference auth:*)
+    const authApp = JSON.parse(await cli("app", "create", "auth", "--audience", `${ORIGIN}/console`))
+    const at = await token({ id: authApp.client_id, secret: authApp.client_secret } as Client, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
+    let r = await req(H(), "/v1/apps/auth", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${at.body.access_token}` }, body: JSON.stringify({ permissions: { org: ["read", "manage"] } }) })
+    expect(r.status).toBe(200)
+    void t
+    const me = async () => {
+      const jar = await signIn(A_HOST, "admin@noov.test")
+      const body = await (await req(H(), "/v1/me", { jar })).json()
+      return (body.orgs.find((o: any) => o.slug === "noovoleum")?.permissions ?? []) as string[]
+    }
+    await qa(`delete from acl_org_ceiling where org_id = $1`, [await ORG("noovoleum")])
+    expect(await me()).toEqual([]) // empty ceiling: nothing
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["read"] }))
+    expect(await me()).toEqual(["auth:org:read"]) // in ceiling AND catalog; auth:user:* not in catalog
+  })
+  test("N3: sign-in after an expired temporary ban works (Better Auth's anonymous auto-unban is allowed)", async () => {
+    await qa(`update "user" set banned = true, "banExpires" = now() - interval '1 minute' where id = $1`, [ids["staff2@agrinas.test"]])
+    await signIn(A_HOST, "staff2@agrinas.test")
+    expect((await q(`select banned from "user" where id = $1`, [ids["staff2@agrinas.test"]]))[0].banned).toBe(false)
+    // ...but an anonymous privilege change is still refused
+    await expect(db.query(`update "user" set role = 'admin' where id = $1`, [ids["staff2@agrinas.test"]])).rejects.toThrow(/unattributed/)
+  })
+  test("M8: future ban with the session kept -> refresh refused", async () => {
+    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+    await qa(`update "user" set banned = true, "banExpires" = now() + interval '1 day' where id = $1`, [ids["staff@agrinas.test"]])
+    try {
+      const x = await token(nexus, { grant_type: "refresh_token", refresh_token: t.refresh_token, resource: AUD })
+      expect(x.body.error).toBe("invalid_grant")
+    } finally { await qa(`update "user" set banned = false, "banExpires" = null where id = $1`, [ids["staff@agrinas.test"]]) }
+  })
+  test("M8: machine token shape — validly signed, right aud/scope; orgs, sid or sub!=azp each -> 401; control -> 200", async () => {
+    const pk = await q<{ kid: string; private_jwk: string }>(`select kid, private_jwk from signing_key where not_before <= now() order by not_before desc limit 1`)
+    const { symmetricDecrypt } = await import("better-auth/crypto")
+    const key = await importJWK(JSON.parse(await symmetricDecrypt({ key: env.BETTER_AUTH_SECRET!, data: pk[0]!.private_jwk })), "ES256")
+    const mint = (extra: Record<string, unknown>) => new SignJWT({ scope: "apps:register", azp: nexus.id, sub: nexus.id, ...extra })
+      .setProtectedHeader({ alg: "ES256", kid: pk[0]!.kid, typ: "at+jwt" }).setIssuer(ISSUER).setAudience(`${ORIGIN}/v1/apps`).setIssuedAt().setExpirationTime("2m").sign(key)
+    const put = async (tok: string) => (await req(H(), "/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${tok}` }, body: JSON.stringify({ permissions: { box: ["read", "command"] } }) })).status
+    expect(await put(await mint({}))).toBe(200)
+    for (const [why, extra] of [["orgs", { orgs: [] }], ["sid", { sid: "s" }], ["sub!=azp", { sub: "user-1" }]] as const) {
+      expect([why, await put(await mint(extra))]).toEqual([why, 401])
+    }
+  })
+  test("N1: the server refuses to boot without a pinned platform org", async () => {
+    const pin = (await q(`select org_id from noov_platform`))[0].org_id
+    await qa(`delete from noov_platform`)
+    try {
+      const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(PORT + 1) }, stdout: "pipe", stderr: "pipe" })
+      const code = await Promise.race([p.exited, Bun.sleep(15000).then(() => { p.kill(); return "timeout" })])
+      expect(code).not.toBe("timeout")
+      expect(await new Response(p.stderr).text() + await new Response(p.stdout).text()).toMatch(/platform org not pinned/)
+    } finally { await qa(`insert into noov_platform (one, org_id) values (true, $1)`, [pin]) }
+  })
+  test("M6: the server refuses to boot as a schema owner / superuser", async () => {
+    const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, RUN_MIGRATIONS: "0", PORT: String(PORT + 2) }, stdout: "pipe", stderr: "pipe" })
+    const code = await Promise.race([p.exited, Bun.sleep(15000).then(() => { p.kill(); return "timeout" })])
+    expect(code).not.toBe("timeout")
+    expect(await new Response(p.stderr).text() + await new Response(p.stdout).text()).toMatch(/superuser or owns audited tables/)
+  })
+  test("m4: acl_audit is append-only for the runtime role too", async () => {
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try {
+      for (const sql of [`update acl_audit set actor = 'x'`, `delete from acl_audit`]) await expect(app.query(sql)).rejects.toThrow(/permission denied|append-only/)
+    } finally { await app.end() }
+  })
+  test("m7: discovery is canonical-only (not on the /auth alias)", async () => {
+    expect((await req(A_HOST, "/auth/.well-known/openid-configuration")).status).toBe(404)
   })
 })

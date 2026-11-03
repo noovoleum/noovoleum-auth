@@ -30,15 +30,30 @@ export const PLATFORM_ROLES: Record<string, string[]> = {
   platform_support: ["auth:user:read", "auth:org:read", "auth:invitation:resend", "auth:session:revoke"],
 }
 /** The platform org is pinned by immutable id (one-row config written at bootstrap), never by slug. */
-let platformId: string | null | undefined
+// The pin is write-once (runtime role has no write grant), so a found id is cached; absence never is (N1).
+let platformId: string | undefined
 export async function platformOrgId() {
-  if (platformId === undefined) platformId = (await pool.query<{ org_id: string }>(`select org_id from noov_platform limit 1`)).rows[0]?.org_id ?? null
-  return platformId
+  platformId ??= (await pool.query<{ org_id: string }>(`select org_id from noov_platform limit 1`)).rows[0]?.org_id
+  return platformId ?? null
 }
 export async function setPlatformOrg(orgId: string) {
   await pool.query(`insert into noov_platform (one, org_id) values (true, $1) on conflict (one) do nothing`, [orgId])
-  platformId = undefined
   return platformOrgId()
+}
+/** M6 boot check: the runtime role must not own the audited schema or be superuser (it could drop the triggers).
+ *  ALLOW_DB_OWNER=1 is the explicit dev/demo opt-out. */
+export async function requireRestrictedRole() {
+  if (process.env.ALLOW_DB_OWNER === "1") return
+  const { rows: [r] } = await pool.query<{ su: boolean; owns: number }>(
+    `select (select rolsuper from pg_roles where rolname = current_user) su,
+            (select count(*)::int from pg_tables where schemaname = 'public' and tableowner = current_user and tablename = any($1)) owns`,
+    [[...Object.keys(AUDITED), "audit_event", "acl_audit"]])
+  if (r!.su || r!.owns) throw new Error("runtime DB role is superuser or owns audited tables: run the server as APP_DB_ROLE (or ALLOW_DB_OWNER=1 for dev)")
+}
+/** Server boot: refuse to serve without a pinned, existing platform org (N1: no silent fallback to tenant powers). */
+export async function requirePlatformOrg() {
+  const { rows } = await pool.query(`select 1 from noov_platform p join organization o on o.id = p.org_id`)
+  if (!rows.length) throw new Error("platform org not pinned (or pinned org missing): run `cli platform <slug>` as the migration role")
 }
 
 export async function migrate() {
@@ -76,7 +91,9 @@ const AUDIT_TRIGGERS = `
   -- m4: user.role / banned are the root privileges; their changes must be attributed.
   create or replace function noov_user_priv() returns trigger language plpgsql as $$
   begin
-    if coalesce(current_setting('noov.actor', true), '') = '' and (NEW.role is distinct from OLD.role or NEW.banned is distinct from OLD.banned) then
+    if coalesce(current_setting('noov.actor', true), '') = '' and (NEW.role is distinct from OLD.role or NEW.banned is distinct from OLD.banned)
+      -- N3: the one anonymous transition allowed is Better Auth clearing an already-expired ban at sign-in.
+      and not (OLD.banned and not coalesce(NEW.banned, false) and OLD."banExpires" < now() and NEW."banExpires" is null and NEW.role is not distinct from OLD.role) then
       raise exception 'unattributed privilege change on user'; end if;
     return NEW;
   end $$;
@@ -87,6 +104,8 @@ const AUDIT_TRIGGERS = `
   begin raise exception 'audit_event is append-only'; end $$;
   drop trigger if exists noov_audit_immutable on audit_event;
   create trigger noov_audit_immutable before update or delete or truncate on audit_event for each statement execute function noov_audit_immutable();
+  drop trigger if exists noov_audit_immutable on acl_audit; -- m4: the console's audit view is append-only too
+  create trigger noov_audit_immutable before update or delete or truncate on acl_audit for each statement execute function noov_audit_immutable();
   ${Object.entries(AUDITED).map(([t, k]) => `drop trigger if exists noov_audit on "${t}";
   create trigger noov_audit after insert or update or delete on "${t}" for each row execute function noov_audit('${k}');`).join("\n")}`
 
@@ -100,7 +119,7 @@ export async function grantRuntime() {
     grant usage on schema public to ${role};
     grant select, insert, update, delete on all tables in schema public to ${role};
     grant usage, select on all sequences in schema public to ${role};
-    revoke update, delete, truncate on audit_event from ${role};
+    revoke update, delete, truncate on audit_event, acl_audit from ${role};
     revoke insert, update, delete, truncate on noov_platform, signing_key from ${role};
     grant insert on signing_key to ${role};`)
 }
@@ -216,8 +235,11 @@ export async function orgAccess(userId: string, audiences: string[] | null) {
   for (const m of mem) {
     const names = m.role.split(",").map((s) => s.trim())
     // B1: in the platform org only code-defined platform roles count; tenant owner/admin/member/dynamic roles grant nothing.
+    // N2: code-defined grants still pass the same catalog + ceiling filters as everything else (§3.5).
     if (m.id === pid) {
-      const permissions = [...new Set(names.flatMap((n) => PLATFORM_ROLES[n] ?? []))].filter((p) => prefixes.some((x) => p.startsWith(x))).sort()
+      const { allowed } = await ceiling(m.id)
+      const permissions = [...new Set(names.flatMap((n) => PLATFORM_ROLES[n] ?? []))]
+        .filter((p) => known.has(p) && prefixes.some((x) => p.startsWith(x)) && allowed(...split(p))).sort()
       out.push({ id: m.id, slug: m.slug, name: m.name, role: m.role, permissions })
       continue
     }

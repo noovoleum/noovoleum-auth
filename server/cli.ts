@@ -46,6 +46,7 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
       client_name: a[0]!, redirect_uris: a.slice(1), post_logout_redirect_uris: a.slice(1).map((u) => new URL("/apps/", u).toString()),
       skip_consent: env.SKIP_CONSENT !== "0", enable_end_session: true, token_endpoint_auth_method: "client_secret_basic",
       grant_types: ["authorization_code", "refresh_token"], ...(env.RESOURCE && { resources: [env.RESOURCE] }),
+      scope: "openid profile email offline_access", // m9: machine scopes never requestable in user flows
     } as never }) as { client_id: string; client_secret: string }
     console.log(JSON.stringify({ client_id: c.client_id, client_secret: c.client_secret }))
   } else if (cmd === "app" && a[0] === "create") {
@@ -99,7 +100,15 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     await setCeiling(await orgId(a[0]!), JSON.parse(a[1]!), "cli")
     console.log("ok")
   } else if (cmd === "migrate") {
+    // m9 backfill: user-flow clients with no explicit scope inherit the global list (machine scopes included).
+    await pool.query(`update "oauthClient" set scopes = '["openid","profile","email","offline_access"]' where scopes is null`)
     console.log("ok")
+  } else if (cmd === "platform") {
+    // N1 upgrade path: pin an EXISTING org as the platform org (write-once; run as the migration role).
+    const id = await orgId(a[0]!)
+    const pid = await setPlatformOrg(id)
+    if (pid !== id) throw new Error(`platform org already pinned: ${pid}`)
+    console.log(pid) // idempotent for the same org
   } else {
     console.log("commands: migrate | user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling")
   }

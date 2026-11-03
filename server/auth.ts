@@ -33,6 +33,9 @@ const endSessionPlugin = {
   },
 } as const
 
+const m2mTtl = Number(env.M2M_TOKEN_TTL ?? 300)
+if (!Number.isInteger(m2mTtl) || m2mTtl < 60 || m2mTtl > 600) throw new Error("M2M_TOKEN_TTL must be an integer in [60, 600] seconds (§5)")
+
 const authentik = ssoEnabled
   ? [genericOAuth({ config: [{
       providerId: "authentik",
@@ -89,7 +92,7 @@ export const auth = betterAuth({
       // App audiences + the two machine audiences (§8.1, §7.4).
       resources: [...list(env.RESOURCES), `${origin}/v1/apps`, `${origin}/v1/decisions`],
       accessTokenExpiresIn: accessTokenTtl,
-      m2mAccessTokenExpiresIn: Number(env.M2M_TOKEN_TTL ?? 300), // §5: machine tokens <= 600 s (M5a)
+      m2mAccessTokenExpiresIn: m2mTtl, // §5: machine tokens <= 600 s (M5a)
       refreshTokenExpiresIn: refreshTokenTtl,
       refreshTokenReuseInterval: 10, // multi-tab / multi-pod refresh races get the same response replayed
       // Only platform admins manage clients (also required before machine scopes can be granted).
