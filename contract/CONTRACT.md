@@ -1,6 +1,6 @@
 # noovoleum-auth contract v1 (DRAFT R1)
 
-Status: DRAFT R1.4 (R4 narrow-delta findings applied; review loop closed, remaining items are spike-proven per §15). It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
+Status: DRAFT R1.6 (app onboarding + integration library §8.0, §8.6). Previously R1.5 (claim table + facts audience + wire types, from CLIENTS-Q1..Q3). Previously R1.4 (R4 narrow-delta findings applied; review loop closed, remaining items are spike-proven per §15). It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
 shows where each finding went. It becomes normative once tagged `contract-v1.0.0`, and the tag is gated
 on §15. Keywords per RFC 2119.
 Companion: `CONSOLE.md` (system console). §11 replaces `REGISTRATION.md`.
@@ -170,6 +170,28 @@ Lifetime is 300 s. Consumers use `exp`, never a constant.
 6. **Impersonation:** v1 servers refuse OAuth issuance from impersonation sessions. If it is ever
    enabled, tokens MUST carry `act: {"sub": <admin sub>}` and list `act` in `nv_crit`.
 
+### 4.3a Claim table (normative; CLIENTS-Q1)
+| Claim | User access token | Machine token | Type |
+|---|---|---|---|
+| `iss`, `sub`, `jti`, `nv` | required | required | non-empty string |
+| `aud` | required | required | string, or non-empty array of strings |
+| `client_id`, `azp` | required, equal | required, equal (= `sub`) | non-empty string |
+| `iat`, `exp` | required | required | integer seconds |
+| `nbf`, `auth_time` | optional | optional (`auth_time` absent) | integer seconds |
+| `orgs` | required (may be `[]`) | **forbidden** | array of §4.3 org entries |
+| `orgs_overflow` | optional | forbidden | boolean |
+| `sid` | optional | forbidden | non-empty string |
+| `email`, `name` | optional | forbidden | string |
+| `email_verified` | optional | forbidden | boolean |
+| `scope` | optional | required | space-separated string |
+| `act`, `cnf` | optional, critical (§1.3) | optional, critical | object |
+| `nv_crit` | optional | optional | array of strings |
+
+Org entry: `id`, `slug`, `name`, `kind`, `path`, `scope`, `roles`, `permissions` are required;
+`parent_id` is required and is a string or `null`. An optional claim that is present but `null` or of
+the wrong type invalidates the token, exactly as a required one does. Unknown non-critical claims are
+ignored (§1.2).
+
 ### 4.4 Scope across the org tree (staff access to child orgs)
 Each org entry has a `scope`:
 - `org`: this org only.
@@ -187,7 +209,9 @@ A consumer authorizes "permission P on org X" iff:
   X's path are `active` and P is within X's effective ceiling (every ceiling on X's path).
 
 For the subtree case the consumer needs X's facts. They come from `GET /v1/orgs/{id}` (bearer token,
-audience-bound), which returns `{ id, path, status, eligible, ceiling, revision, expires_at }`:
+audience-bound), which returns `{ id, audience, path, status, eligible, ceiling, revision, expires_at }`:
+- `audience` is the application resource the facts were computed for. `can()` rejects facts whose
+  `audience` is not the verified token's application audience (CLIENTS-Q2).
 - `eligible` is true only if X and every org on its path are `active` and not deleted, all computed
   from one revision. `status` is X's own stored status, for display only.
 - `ceiling` is the effective intersection of every ceiling on X's path, limited to this audience.
@@ -197,6 +221,11 @@ The packages expose `can(orgSet, X, P, orgFacts)`, which requires `eligible`, P 
 unexpired facts for this audience. It fails closed if the facts are missing or expired, and it never
 falls back to "the user's first org". The server computes ancestor eligibility once per snapshot over
 the bounded-depth ancestor set, not with one query per membership.
+
+**Wire types (CLIENTS-Q3).** Every `revision` (org facts, `/v1/me/orgs`, `/v1/decisions`) is a
+non-empty opaque string. Every `expires_at` is integer Unix seconds. `next_cursor` is `null` or a
+non-empty opaque string. Consumers reject expired facts or pages, discard an org-list walk at
+`min(token.exp, every page's expires_at)`, and cache the resolved set no longer than that bound.
 
 ### 4.5 Size budget
 The complete signed compact JWT MUST be ≤ 6144 bytes. If `orgs` would exceed that, the server emits
@@ -307,6 +336,16 @@ the issuer is identical everywhere.
 
 ## 8. App registration
 
+### 8.0 Onboarding a new app
+1. A platform admin creates the app in the console (page 7) or with `cli app create <app> --audience <url>`.
+   This creates the app id, its immutable audience, and one confidential OAuth client bound to it, with
+   machine scope `apps:register`. The secret is shown once.
+2. The app's operator stores the credential as deployment secrets (§8.6). Nothing else is configured
+   by hand: the app pushes its own permission list on deploy.
+3. Secret rotation: a client can hold two active secrets, so the new one is deployed before the old one
+   is revoked (console "rotate secret", step-up).
+
+### 8.1 Registration API
 `PUT /v1/apps/{app}`, body
 `{ manifest_version, display_name, permissions: { "<resource>": { actions[], description? } } }`.
 `GET /v1/apps/{app}` returns the stored body plus its `ETag`.
@@ -337,6 +376,26 @@ the issuer is identical everywhere.
      otherwise → 409 `removal_unconfirmed`, listing the affected permissions.
    - Re-adding a tombstoned permission requires `confirm_restores` (otherwise 409
      `restore_unconfirmed`) and is audited.
+
+### 8.6 Integration library (app side)
+Both packages ship the same integration entry point, configured only from the environment:
+
+| Variable | Meaning |
+|---|---|
+| `NOOV_AUTH_ISSUER` | the §4.2 issuer |
+| `NOOV_AUTH_APP` | the app id |
+| `NOOV_AUTH_CLIENT_ID` | the app's client id |
+| `NOOV_AUTH_CLIENT_SECRET` | its secret (or `NOOV_AUTH_CLIENT_KEY` for `private_key_jwt`) |
+
+- TS: `NoovAuth.fromEnv()`; Go: `noovauth.FromEnv()`. Missing variables are a startup error.
+- `registerPermissions(manifest)` gets a machine token (`client_credentials`, `resource` =
+  registration audience), then `GET` + conditional `PUT` per §8.3. It is idempotent, so it can run on every
+  boot or as a deploy step. `stale_manifest` (an older pod) is logged and ignored; any other error fails
+  the deploy step, but never the running app.
+- The same client also verifies user tokens and calls `/v1/decisions`, so an app has exactly one
+  credential for everything noovoleum-auth does for it.
+- **Future (billing, usage, plans):** these arrive as new machine scopes on the same client and new
+  `/v1` endpoints. They are additive under §1, so apps upgrade the library, not their credentials.
 
 ## 9. Events (webhooks)
 - **Writing and delivery.** Events are written atomically with the change (transactional outbox) and
