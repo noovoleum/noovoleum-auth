@@ -1,70 +1,148 @@
-# noovoleum-auth system console (DRAFT R0)
+# noovoleum-auth system console (DRAFT R1)
 
-Scope: the platform-admin half of the console (the org-admin half — members, roles, ceiling — exists).
-Built on Better Auth's admin + organization endpoints wherever they exist; new code only where marked **new**.
+This is the platform-admin half of the console. The org-admin half (members, roles, ceiling) already
+exists. R1 folds in the R1-console review; finding ids (C01…C15) are cited inline.
+Ground rule: every console action goes through **new** `/v1/admin/*` endpoints that check our
+permissions first. Better Auth's native admin and organization endpoints are never exposed to the
+browser directly (C02).
 
 ## 0. Who is a platform admin
 
-One model, no second permission system: the **platform org** (`kind: platform`, slug `noovoleum`)
-is an ordinary org. Platform staff are its members; their platform powers are permissions of the
-registered app `auth` (`auth:org:manage`, `auth:user:manage`, `auth:audit:read`, …) granted through
-ordinary roles in that org.
+1. **The platform org.** It is the root org (`kind: platform`, slug `noovoleum`). It cannot be deleted or
+   re-classified. Platform staff are members of it.
+2. **Platform roles are fixed, not editable (C01).** Their permissions on the `auth` app are defined in
+   code and versioned with the contract; they are not stored as editable custom roles. Org-level
+   custom roles cannot hold any `auth:platform.*` permission. A role edit can never exceed the editor's
+   own permissions or the platform role boundaries.
 
-| Platform role (seeded, editable) | Holds |
-|---|---|
-| `owner` | everything; at least 1 and at most 3 owners; ownership transfer needs a second owner's approval |
-| `admin` | orgs, users, apps/clients, ceilings, sessions; not owner management, not security settings |
-| `security` | security settings, sessions, IdP connections, audit read/export |
-| `auditor` | read-only on everything incl. audit; no writes |
-| `support` | read users/orgs, resend invites, revoke a user's sessions; no role/ceiling changes |
+   | Role | `auth:` permissions (summary) | Can never |
+   |---|---|---|
+   | `owner` | everything | — |
+   | `admin` | orgs, users, apps/clients, ceilings, sessions, audit read | change owners, security settings, signing keys, audit export |
+   | `security` | security settings, IdP connections, sessions, keys, audit read + export | create orgs/users, grant roles |
+   | `auditor` | read everything, including audit | any write |
+   | `support` | read users/orgs, resend invites, revoke a user's sessions | role, ceiling, client or settings changes |
 
-`platform_admin` in tokens (contract §4.7) becomes derived: true iff the user is a member of the platform
-org. Better Auth's global `user.role = "admin"` is used only as the bootstrap break-glass account.
+3. **Separation of duties.** `owner` and `security` cannot be held by the same person while there are
+   ≥ 2 owners. Nobody can grant a role to themselves.
+4. **No flag in tokens.** Platform powers never appear as a token flag (contract §4.3.4, C03). Every
+   `/v1/admin/*` request recomputes the caller's current permissions from the database. A missing
+   membership, catalog entry or ceiling, or a lookup error, means deny.
+5. **Better Auth's global `user.role = "admin"`** is not used for people. It is held by no account in
+   normal operation (see §3, recovery).
 
-## 1. Pages
+## 1. Owners and recovery (C04)
 
-| # | Page | Shows | Actions | Source |
+- **Owner count.** There must be 1–3 *usable* owners: not banned, not deleted, with MFA enrolled. Every
+  path that could drop below 1 is rejected in the same database transaction as the change (row lock
+  on the platform-org owner set). This covers role change, leave, removal, ban, deletion and IdP
+  unlink.
+- **Adding an owner or transferring ownership** needs the approval of a second owner, when one exists.
+  With exactly 1 owner, the owner can add a second owner alone (step-up + external alert). It can
+  never deadlock.
+- **Break-glass recovery,** for when every owner is lost:
+  - A local recovery account, disabled by default and outside SSO and Authentik.
+  - It is enabled only by a host-level CLI on the auth server (`cli recovery enable --ticket …`), so
+    shell access plus a ticket is the second factor.
+  - Valid for 60 minutes; it fires an out-of-band alert (email + Teams to all security contacts).
+  - Its only power is to appoint one owner.
+  - Afterwards it disables itself, and its credentials are rotated.
+
+## 2. Pages
+
+| # | Page | Read needs | Write actions (permission) | Scope rule (C05) |
 |---|---|---|---|---|
-| 1 | **Platform overview** | orgs / users / active sessions / apps counts, logins 24h (ok vs failed), refresh-reuse detections, webhook failures, key age | — | **new** `/v1/admin/stats` |
-| 2 | **Organisations** | tree view (parent → children), kind, owners, member count, ceiling %, apps used, created | create (incl. child), rename, re-parent, suspend, delete (soft, 30-day restore) | BA `organization/*` + **new** parent/kind/suspend fields |
-| 3 | **Org detail** | profile, owners, members, roles, ceiling, child orgs, apps, sessions, that org's audit | everything an org owner can do, plus ceiling | existing pages, admin-scoped |
-| 4 | **Users** | all users, search, orgs + roles per user, last sign-in, MFA status, status (active/banned) | create/invite, reset password (sends link, never sets one), revoke sessions, ban/unban, delete (soft) | BA `admin/*` |
-| 5 | **User detail** | profile, memberships across orgs, sessions (device, IP, last seen, service), linked IdPs, that user's audit | revoke one/all sessions, remove from org, change role per org | BA `admin/list-user-sessions` etc. |
-| 6 | **Platform staff** | platform org members + platform roles; who is owner | add/remove staff, change platform role, transfer ownership (two-owner approval) | platform org = §0 |
-| 7 | **Apps & clients** | registered apps + catalog (+ which roles use each permission), OAuth clients (redirect URIs, first-party flag, last used), registration credentials | create/disable client, rotate secret (shown once), edit redirect URIs, revoke registration credential | `/v1/apps` + oauth-provider admin endpoints |
-| 8 | **Sessions** | live sessions across all users/services, filter by org/app/IP | revoke, revoke all for org | BA sessions + **new** list-all |
-| 9 | **Audit log** | every event (§2), filters: time, actor, org (incl. descendants), app, action, outcome, IP; detail drawer with before/after | export CSV/NDJSON (export is itself audited) | **new** `/v1/admin/audit` |
-| 10 | **Security settings** | password policy, MFA required (platform-wide / per org), session + token lifetimes, allowed email domains per org, rate limits, IdP connections (Authentik) | edit (security role, re-auth required, audited with before/after) | **new** `/v1/admin/settings` |
-| 11 | **System** | signing keys (age, next rotation), version, DB/migrations, webhook endpoints + delivery log, SIEM sink status | rotate key now, retry webhook, test SIEM | **new** |
+| 1 | **Platform overview**: counts, logins 24 h ok/failed, refresh-reuse detections, webhook failures, audit-sink lag, key age | `auth:platform.read` | — | platform only |
+| 2 | **Organisations**: tree, kind, status, owners, member count, ceiling %, apps, origin | `auth:org.read` | create (incl. child), rename, re-parent, suspend, approve `pending_review`, soft-delete / restore (`auth:org.manage`) | platform: all; org admin: own subtree only if the role is `subtree` |
+| 3 | **Org detail**: profile, owners, members, roles, ceiling, children, apps, that org's audit | `auth:org.read` | org-owner actions + ceiling (`auth:org.ceiling`) | as 2 |
+| 4 | **Users**: search, memberships, last sign-in, MFA, status | `auth:user.read` | invite, send reset link (never set a password), ban/unban, soft-delete / restore (`auth:user.manage`) | platform only |
+| 5 | **User detail**: memberships, sessions, linked IdPs, that user's audit | `auth:user.read` | revoke sessions, remove from org, change role per org | platform only |
+| 6 | **Platform staff**: members, platform roles, owners, pending approvals | `auth:platform.read` | add/remove staff, change role (`auth:platform.staff`); owner changes (`owner` only) | platform only |
+| 7 | **Apps & clients**: catalog + which roles use each permission, tombstones, OAuth clients (redirect URIs, registration policy, first-party, contract majors, last used) | `auth:app.read` | create/disable client, rotate secret (shown once), edit redirect URIs, set registration policy (`auth:app.manage`) | platform only |
+| 8 | **Sessions**: browser sessions + the OAuth grants (apps) hanging off each, residual token lifetime, back-channel delivery state (C14) | `auth:session.read` | end session (ends all its app grants; the affected apps are shown before confirming), revoke one app grant (`auth:session.revoke`) | platform: all; org admin: sessions of their members, own subtree |
+| 9 | **Audit log**: filters on time, actor, org (+ descendants), app, action, outcome, IP | `auth:audit.read` | export (`auth:audit.export`, step-up; exports are audited) | platform: all; org admin: events whose `org_path` is within their subtree; IP/email masked unless `auth:audit.pii` |
+| 10 | **Security settings**: password + MFA policy (platform / per org), lifetimes, email domains, rate limits, IdP connections, impersonation switch | `auth:settings.read` | edit (`auth:settings.manage`, step-up, before/after audited) | platform only |
+| 11 | **System**: signing keys, version/migrations, webhook endpoints + delivery log, audit sink and archive status, last checkpoint verification | `auth:system.read` | rotate key, retry webhook, test sink (`auth:system.manage`, step-up) | platform only |
 
-Every write action: requires the matching `auth:*` permission, writes an audit event, and for
-destructive/privilege actions (delete org, transfer ownership, rotate keys, security settings,
-impersonation) requires re-authentication within the last 5 minutes.
+## 3. Step-up and dangerous actions (C11, C12, C13)
 
-**Impersonation is OFF by default** (setting, security role to enable; every session banner-marked,
-time-boxed 15 min, audited with reason). Matches the "sensitive capabilities off by default" rule.
+- **Step-up actions:** owner changes, delete/restore org, re-parent, ceilings on partner orgs, signing
+  keys, security settings, audit export, client secret rotation, impersonation start, recovery.
+- **What step-up means:** a fresh password + MFA (or a passkey) within the last 5 minutes, bound to the
+  session.
+  - Refreshing the session does not reset the clock, and neither does impersonation or a "remember this
+    device" cookie.
+  - Permission and target revision are rechecked when the action executes.
+  - Unknown assurance means deny.
+- **CSRF and rate limits:** every cookie-authenticated mutation (including `/v1/*`) checks `Origin` /
+  `Sec-Fetch-Site`. Step-up challenges are rate-limited.
+- **Impersonation** is off by default.
+  - Turning it on is a `security` setting with its own alert.
+  - When on, a session lasts 15 minutes, requires step-up and a reason/ticket, and shows a banner.
+  - It can never issue OAuth tokens (contract §4.3.6).
+  - It can never perform step-up actions, grants or exports.
+  - Every audit row carries both the real actor and the impersonated user.
+- **Deletion is soft, for both users and orgs:**
+  - Sessions and grants are revoked, memberships frozen, and the email/slug reserved for 30 days.
+  - Restoring revalidates everything; old invitations and grants are not revived.
+  - The final purge is a separate reviewed job that never deletes audit evidence.
+- **Password resets:** staff never see a reset token and never choose a password. Reset links go only to
+  allow-listed callback origins, and their delivery is visible.
 
-## 2. Audit log (one table, append-only)
+## 4. Audit log (C06–C10)
 
-`audit_event`: `id` (ULID), `at`, `actor_type` (user|app|system), `actor_id`, `actor_email` (snapshot),
-`acting_org_id`, `target_type`, `target_id`, `org_id` + `org_path` (for "this org and descendants"),
-`app`, `action`, `outcome` (success|failure|denied), `ip`, `user_agent`, `request_id`, `session_id`,
-`detail` jsonb (before/after for changes; never secrets, never passwords, never full tokens).
+### 4.1 Coverage (C06)
+Every write path emits an event. CI enforces this: a route-inventory test fails when a mutating Better
+Auth, oauth-provider or `/v1` route has no mapping.
 
-- Append-only: no UPDATE/DELETE grant for the app role + reject-mutation trigger (same pattern as traceability).
-- Action names are dotted and versioned with the contract (additive only): `auth.login.succeeded`,
-  `auth.login.failed`, `auth.mfa.challenged`, `auth.logout`, `token.refresh.reuse_detected`,
-  `session.revoked`, `user.created|banned|deleted`, `member.added|removed|role_changed`,
-  `role.created|updated|deleted`, `org.created|renamed|reparented|suspended|deleted`,
-  `org.ceiling.updated`, `app.registered`, `client.created|secret_rotated|disabled`,
-  `settings.updated`, `key.rotated`, `impersonation.started|ended`, `audit.exported`.
-- Org admins see their org's (and descendants') events only; platform `auditor`/`security` see all.
-- Retention: 400 days hot (setting); older rows archived monthly (NDJSON, write-once bucket) before purge.
-- Streaming: every event also goes out as an OTel log record (→ Maple / SIEM) so detection does not depend
-  on this database. Failed logins and reuse detections are the first alert rules.
-- Replaces the v0 `acl_audit` table (migrated once).
+| Family | Events |
+|---|---|
+| Sign-in | `auth.signup`, `auth.login.succeeded\|failed`, `auth.mfa.challenged\|failed`, `auth.password.reset_requested\|reset`, `auth.email.verified`, `auth.logout`, `auth.stepup` |
+| OAuth | `oauth.consent`, `oauth.code.issued`, `oauth.token.issued` (sampled payload-free counter, not per token), `oauth.refresh.reuse_detected`, `oauth.token.revoked`, `oauth.denied.no_app_access` |
+| Sessions | `session.ended`, `session.grant_revoked` |
+| Users | `user.created\|updated\|banned\|unbanned\|deleted\|restored` |
+| Orgs | `org.created\|renamed\|reparented\|status_changed\|deleted\|restored`, `org.ceiling.updated` |
+| Members / roles | `member.added\|removed\|role_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
+| Apps / clients | `app.registered\|permission_removed\|permission_restored`, `client.created\|updated\|secret_rotated\|disabled` |
+| Platform | `platform.staff_changed`, `platform.owner_change_requested\|approved`, `recovery.enabled\|used`, `settings.updated`, `key.rotated`, `impersonation.enabled\|started\|ended` |
+| Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed` |
 
-## 3. Not in scope (say so, add later when asked)
+### 4.2 Correctness (C07)
+- A change and its success event are written **in the same transaction**. Where Better Auth performs the
+  write itself, the `/v1/admin/*` adapter wraps it in that transaction, or the action stays disabled
+  until it does.
+- Attempts that are denied or fail are separate event types and never imply a change happened. One
+  `operation_id` ties an attempt to its result.
+- If the audit write fails, the privileged change fails. Sign-in still works while the external sink is
+  down (§4.4).
 
-Billing, per-org branding of the login template (lives in each service), user self-service profile page
-(Better Auth basics only), SCIM provisioning (add when a partner asks for directory sync).
+### 4.3 Tamper evidence (C08)
+- **Append-only:** the app role has no UPDATE/DELETE grant, and a reject-mutation trigger backs that up.
+- **Sequence:** every row has a gap-free `seq`.
+- **Hourly checkpoint:** a job signs a checkpoint `{seq range, count, sha256 of rows}` with a key the app
+  does not hold, and writes it to the R2 archive bucket with object lock.
+- **Daily verification:** a job verifies continuity against the checkpoints and alerts on any gap or
+  mismatch.
+- **Schema changes:** who can alter the triggers or schema is limited to the migration role, and every
+  migration is itself logged outside the database.
+
+### 4.4 Streaming and retention (C09, C10)
+- **Delivery to the security-log system (SIEM):** an outbox table feeds a shipper. It sends OTLP logs to
+  Maple and the SIEM, with no sampling for audit records. Sink acknowledgements advance a cursor, and
+  lag over 10 minutes or a stopped shipper triggers an out-of-band alert.
+- **Retention:** 400 days in the database. Monthly NDJSON archives go to R2 (object lock, 5 years),
+  with a checksum verified before rows are purged. If archiving fails, nothing is purged. Legal hold
+  blocks purge, and retention changes cannot bypass existing holds.
+- **Personal data (PII):** `detail` uses per-event field allowlists; there are never secrets, tokens or
+  passwords in it. IP and email are masked without `auth:audit.pii`. When an account is deleted, its
+  audit rows keep `actor_id`, while email and name move to a separate erasable table (pseudonymization
+  that preserves the evidence).
+- **Exports:** filters are frozen to the caller's authorized scope, the export is audited, and CSV cells
+  are escaped against formula injection.
+- The v0 `acl_audit` table is migrated once, then dropped.
+
+## 5. Not in scope
+- Billing.
+- Per-org login branding beyond what the client metadata themes.
+- A user self-service profile beyond Better Auth basics.
+- SCIM (add it when a partner asks for directory sync).

@@ -1,222 +1,385 @@
-# noovoleum-auth contract v1 (DRAFT, under review)
+# noovoleum-auth contract v1 (DRAFT R1)
 
-Status: DRAFT R0. Normative once tagged `contract-v1.0.0`. Every consumer (dashboard.noovoleum.com,
-traceability, warden, then the rest) builds against this file and the test vectors in `contract/vectors/`.
+Status: DRAFT R1. It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
+shows where each finding went. It becomes normative once tagged `contract-v1.0.0`, and the tag is gated
+on §15. Keywords per RFC 2119.
+Companion: `CONSOLE.md` (system console). §11 replaces `REGISTRATION.md`.
 
-Keywords MUST / SHOULD / MAY per RFC 2119.
-
-## 0. Decisions this contract encodes (user-ratified 2026-11-03)
+## 0. Decisions (user-ratified)
 
 | # | Decision |
 |---|---|
-| D1 | noovoleum-auth is its own repo (`noovoleum/noovoleum-auth`); packages ship on GitHub Packages (npm `@noovoleum/auth`, Go module `github.com/noovoleum/noovoleum-auth/clients/go`). |
+| D1 | Own repo `noovoleum/noovoleum-auth`. Packages ship on GitHub Packages: npm `@noovoleum/auth`, Go `github.com/noovoleum/noovoleum-auth/clients/go`. |
 | D2 | First production consumers: dashboard.noovoleum.com and traceability, then warden. |
-| D3 | Tokens carry the **parent organisation id** of every org. |
-| D4 | **The login UI lives inside each service** (operations.noovoleum.com, dashboard.noovoleum.com, traceability.noovoleum.com, ...), built from one shared login template. Users never see an auth-server domain. |
-| D5 | ucoapp consumers (app users) stay in ucollect-backend-go; noovoleum-auth is for staff and partner-org users. |
+| D3 | Tokens carry each org's parent id and ancestry. |
+| D4 | **Login option B.** One shared login template, served by noovoleum-auth itself under each service's own domain: the ingress routes `{service}/auth/*` to noovoleum-auth. Service code never sees credentials. One sign-in works across `*.noovoleum.com`. |
+| D5 | ucoapp end users stay in ucollect-backend-go. |
+| D6 | An account grants nothing; app access comes only through org membership (§11). |
 
-## 1. Versioning and compatibility (the future-proofing rules)
+## 1. Versioning and compatibility
 
-1. **Additive-only within a major.** v1 may add claims, fields, endpoints, error codes, permission
-   actions and org kinds. It MUST NOT remove or rename them, change a type, or change a meaning.
-2. **Consumers MUST ignore unknown** claims, JSON fields, enum values and error codes, and MUST
-   NOT fail closed on unknown *additional* data (they fail closed on *missing* required data).
-3. A token declares its contract version: claim `nv` (string, `"1"`). A consumer that sees a
-   major it does not support MUST reject the token (401) and log it. Breaking changes ship as
-   `nv: "2"` with a dual-issue window ≥ 90 days (the auth server can mint either per client).
-4. HTTP APIs are path-versioned (`/v1/...`). `/v2` would run beside `/v1` for ≥ 90 days.
-5. Deprecations are announced in `CHANGELOG.md` and as a `Deprecation`/`Sunset` header (RFC 9745/8594)
-   on the affected endpoint, never silently.
-6. The npm and Go packages follow semver; their **major tracks the contract major**.
-7. Every normative rule below has at least one test vector; both packages run all vectors in CI.
+1. **Additive-only within a major.** v1 may add claims, fields, endpoints, error codes, enum values,
+   actions and org kinds. It MUST NOT remove, rename, retype or change the meaning of anything.
+2. **Unknown data.** Consumers MUST ignore unknown *non-critical* fields, claims and event types.
+   Unknown values MUST NEVER grant access:
+   - an unknown permission grants nothing;
+   - an unknown org `kind` grants no kind-based privilege;
+   - an unknown `scope` on an org entry is treated as `org` (§4.4);
+   - an unknown enum value in a policy field is treated as its most restrictive value.
 
-## 2. Identifiers
+   Missing, `null` or wrong-type required fields invalidate the whole token or response (fail closed).
+3. **Critical claims.** A token MAY carry `nv_crit`: an array of claim names, like JWS `crit`. A consumer
+   MUST reject a token that lists a claim it does not implement. v1 defines `act` and `cnf` as critical
+   whenever present. New semantics that restrict or extend authority MUST arrive as critical claims,
+   never as silently ignorable ones.
+4. **Version claim.** `nv` = `"1"`. An unsupported major → 401, and the consumer logs it.
+5. **Majors are opt-in per client.** Each OAuth client records the contract majors it supports, and the
+   server never silently switches a client. Retiring a major requires published dates, named client
+   owners, and either observed migration or explicit disabling of unmigrated clients. 90 days is a
+   minimum.
+6. HTTP APIs are path-versioned (`/v1`). Deprecations are announced with `Deprecation` and `Sunset`
+   headers and in the CHANGELOG.
+7. Packages follow their own semver and declare which wire majors they support. A package API break
+   does not force a wire major, and a wire major does not force a package major.
 
-| Thing | Format | Stability |
-|---|---|---|
-| User id (`sub`) | opaque string, ≤ 64 chars | Never reused, never changes. Consumers key users by `sub`, never by email. |
-| Org id | opaque string, ≤ 64 chars | Never reused, never changes. |
-| Org slug | `^[a-z0-9][a-z0-9-]{1,62}$` | MAY change (rename). Display/URLs only. Never authorise on slug. |
-| App id | `^[a-z][a-z0-9_-]{1,31}$` | Fixed at first registration. |
-| Permission | `<app>:<resource>:<action>`; each segment `^[a-z][a-z0-9_-]{0,31}$`; resource MAY contain `.` for nesting (`box.firmware`) | A permission string never changes meaning. |
+## 2. Identifiers and grammar
 
-All ids are opaque: consumers MUST NOT parse them or assume a prefix, length or alphabet beyond the above.
+| Thing | Rule |
+|---|---|
+| User id (`sub`), org id, client id | Opaque ASCII, 1–64 bytes, `[A-Za-z0-9_-]`. Never reused. Compared byte-for-byte; never trimmed, case-folded or parsed. Consumers key users by `sub`, never by email. |
+| Org slug | `^[a-z0-9][a-z0-9-]{1,62}$`. MAY change. For display and URLs only; **never** an authorization or data key. |
+| App id | `^[a-z][a-z0-9_-]{1,31}$`. Never reassigned, even after deletion. |
+| Action | `^[a-z][a-z0-9_-]{0,31}$` |
+| Resource | One or more dot-separated segments, each `^[a-z][a-z0-9_-]{0,31}$` (`box`, `box.firmware`, `admin.menus`). Dots are a namespace only, never a wildcard. |
+| Permission | Exactly `app:resource:action`, ≤ 128 bytes, matched exactly and case-sensitively. Tokens contain exact strings only (no `*`). A permission string never changes meaning; a new meaning needs a new string. |
+| Role name | `^[a-z][a-z0-9_-]{0,63}$` (no commas). For display and audit only; never authority. |
 
-## 3. Organisations and hierarchy
+Reserved app ids: `auth`, `platform`, `system`.
 
-- Every org has an optional **parent** (`parent_id`). Depth is unbounded in the model; v1 servers
-  MAY cap depth (current cap: 8) and MUST reject cycles.
-- Example: `noovoleum` (root, platform) → `agrinas` → `agrinas-west-java` (a region).
-- An org has a `kind`: `platform` | `partner` | `unit` (extensible: consumers MUST treat unknown
-  kinds as `unit`).
-- **Membership is not inherited.** A member of `agrinas` is not a member of `agrinas-west-java`
-  unless the org grants it explicitly (v1 has no implicit inheritance; a later minor MAY add an
-  opt-in `inherit` flag on a role, signalled by a new claim field).
-- **Ceilings nest.** A child's effective ceiling = its own ceiling ∩ its parent's effective ceiling.
-  A parent change narrows children at the next token refresh.
-- Re-parenting an org is a platform-admin action, audited, and takes effect at the next refresh.
+## 3. Organisations
 
-## 4. Access tokens
+1. **Tree.**
+   - `parent_id` is `null` (root) or an existing, non-deleted org.
+   - Depth: the root is 0; the cap is 8.
+   - `path` lists ids root-first, all distinct, ending with the org itself. Its second-to-last id
+     equals `parent_id`.
+2. **Who writes it.** `parent_id`, `kind` and `status` are writable only through the platform API
+   (Better Auth schema `input: false`). Org-owner endpoints cannot change them.
+3. **Re-parenting** is atomic. It validates the whole resulting subtree (depth, cycles) even under
+   concurrent writes, and on failure nothing changes. It never creates or removes memberships.
+   Deleting an org that has children is rejected. Every token and org-list snapshot uses one
+   consistent revision of the tree.
+4. **Org attributes.**
+   - **Kind:** `platform` | `partner` | `pool` | `self_serve` | `unit`.
+   - **Status:** `active` | `pending_review` | `suspended`. Only `active` orgs contribute permissions.
+   - **Origin:** `admin` | `self_serve` | `invite`. For audit and display only.
+5. **Effective permissions** of a membership for audience app X =
+   (union of its roles' grants) ∩ (X's registered catalog) ∩ (every ceiling on the org's `path`).
+   - An absent or empty ceiling grants **nothing**. Unrestricted access must be explicit: `*:*` is
+     stored, then expanded against the current catalog at issuance.
+   - There are no deny rules in v1.
 
-JWT, signed by the server's current key (JWKS at `{issuer}/jwks`, `alg` in `EdDSA` | `ES256`; v1
-servers sign with EdDSA, consumers MUST accept both and reject `none`/HS*). Lifetime 300 s
-(server MAY lower; consumers MUST use `exp`, never assume a number).
+## 4. Access tokens (users)
 
+### 4.1 Format and verification
+Access tokens are JWTs with header `typ: at+jwt` and `alg` **ES256**, the v1 default. A server MAY add
+EdDSA, but only for clients that opt in.
+
+Consumers MUST check, in order:
+1. `typ`
+2. `alg` is in the accepted set and equals the JWK's `alg`
+3. the key, selected by `kid`
+4. the signature
+5. `iss` equals the configured issuer exactly
+6. their own audience is in `aud`
+7. `exp` and `nbf`, with ≤ 30 s leeway
+8. `nv`
+9. `nv_crit`
+
+Lifetime is 300 s. Consumers use `exp`, never a constant.
+
+### 4.2 Issuer and keys
+- **Production issuer:** `https://auth.noovoleum.com/api/auth`. It is one value, whichever domain served
+  the login page.
+- **Discovery:** at `{issuer}/.well-known/openid-configuration` and at the origin-root alias.
+- **JWKS:** at `{issuer}/jwks`.
+- Consumers pin `iss` from their own config, never from the token.
+- **Key rotation:** at least every 90 days. A new key is published ≥ 24 h before first use; old keys
+  stay published ≥ max token lifetime + 24 h.
+
+### 4.3 Claims
 ```json
 {
-  "iss": "https://auth.noovoleum.com",
-  "aud": "https://dashboard.noovoleum.com",
-  "sub": "usr_8f2c…",
-  "azp": "client_dashboard",
-  "iat": 1762140000, "exp": 1762140300, "jti": "…",
-  "nv": "1",
-  "sid": "ses_41a…",
+  "iss": "https://auth.noovoleum.com/api/auth",
+  "aud": ["https://dashboard.noovoleum.com", "https://auth.noovoleum.com/api/auth/oauth2/userinfo"],
+  "sub": "u_8f2c", "azp": "c_dashboard", "client_id": "c_dashboard",
+  "iat": 1762140000, "exp": 1762140300, "jti": "t_91a", "auth_time": 1762139000,
+  "nv": "1", "sid": "s_41a",
   "email": "staff@agrinas.co.id", "email_verified": true, "name": "Siti A.",
-  "platform_admin": false,
   "orgs": [
-    {
-      "id": "org_19…", "slug": "agrinas", "name": "Agrinas", "kind": "partner",
-      "parent_id": "org_00…",
-      "path": ["org_00…", "org_19…"],
+    { "id": "o_agr", "slug": "agrinas", "name": "Agrinas", "kind": "partner",
+      "parent_id": "o_noov", "path": ["o_noov", "o_agr"], "scope": "org",
       "roles": ["site_manager"],
-      "permissions": ["dashboard:box:read", "dashboard:station:restrict"]
-    }
+      "permissions": ["dashboard:box:read", "dashboard:station:restrict"] }
   ]
 }
 ```
+1. `aud` is a string or an array. It names exactly one application resource; the OIDC userinfo audience
+   MAY also be present. `permissions` belong only to that application.
+2. `orgs[]` lists every `active` org where the user's membership has ≥ 1 effective permission for the
+   audience. Entries are sorted by `id`; each `permissions` list is sorted and de-duplicated.
+3. `roles` is an array, for display only. **Authorize on `permissions` only.**
+4. There is no `platform_admin` claim. Platform-wide powers are ordinary permissions held in the root
+   org with `scope: "subtree"` (e.g. `dashboard:org:read` in `noovoleum`).
+5. **ID token:** identity claims only (`sub`, `email`, `name`, `sid`, `auth_time`); never `orgs` or roles.
+6. **Impersonation:** v1 servers refuse OAuth issuance from impersonation sessions. If it is ever
+   enabled, tokens MUST carry `act: {"sub": <admin sub>}` and list `act` in `nv_crit`.
 
-Rules:
+### 4.4 Scope across the org tree (staff access to child orgs)
+Each org entry has a `scope`:
+- `org`: this org only.
+- `subtree`: this org and all its descendants.
 
-1. `aud` is exactly one string: the app's registered audience. Consumers MUST check `iss`, `aud`,
-   `exp` (≤ 60 s leeway), `nbf` if present, signature, and `nv`.
-2. `orgs[]` lists every org the user is a member of **that has at least one permission for this
-   audience**, plus orgs where the user holds a role and the app opted in to empty memberships
-   (registration flag `include_empty_orgs`).
-3. `parent_id` is `null` for a root org. `path` is root-first, ends with the org's own id, and is
-   the authoritative ancestry (consumers needing "is X under Y" use `path`, never repeated
-   lookups).
-4. `roles` is an array (multiple roles per membership are allowed; the v0 comma string is gone).
-   Role names are display/audit data only. **Authorise on `permissions`, never on role names.**
-5. `permissions` contains only permissions of the app named by `aud`, already intersected with
-   the registered catalog and the org's effective ceiling. Sorted, de-duplicated.
-6. Token size budget: if `orgs` would push the token past 6 KiB the server MUST instead emit
-   `"orgs_overflow": true` with `orgs` limited to the user's active org, and consumers MUST fetch
-   the full list from `GET /v1/me/orgs?aud=…` with the access token. (Protects header-size limits
-   at 10k-box / many-site partners.)
-7. `platform_admin: true` means Noovoleum staff with global scope. Consumers MUST still check a
-   permission; the flag only lets apps show platform-wide views.
+The scope comes from the role's `applies_to_descendants` flag. It is off by default, and only platform
+admins can set it, on roles in `platform` or `partner` orgs. If a membership mixes both kinds of role,
+the token carries two entries for the same org id: one `org`, one `subtree`.
 
-The ID token carries the same identity claims (`sub`, `email`, `name`, `sid`) and NO `orgs`
-(ID tokens are for the client UI, not for authorisation).
+A consumer authorizes "permission P on org X" iff:
+- some entry has `id == X` and contains P; **or**
+- some entry with `scope: "subtree"` contains P, and its `id` is in X's path.
 
-## 5. Login inside each service (D4)
+X's path comes from the consumer's own org data, or from `GET /v1/orgs/{id}` (bearer token,
+audience-bound). The packages expose `can(claims, X, P, pathOf)`; they never fall back to "the user's
+first org".
 
-Each service hosts its own login page from the shared template (`@noovoleum/auth/login`), on its
-own domain. The OAuth 2.1 / OIDC authorization-code flow still runs underneath so sessions,
-SSO between services, MFA and revocation stay central:
+### 4.5 Size budget
+The complete signed compact JWT MUST be ≤ 6144 bytes. If `orgs` would exceed that, the server emits
+`"orgs": []` and `"orgs_overflow": true`. Consumers then resolve the orgs through `GET /v1/me/orgs`:
+- Auth is the bearer token; the audience comes from the token, and there is no `aud` parameter.
+- Response: `{ items, next_cursor, revision, expires_at }`, in a stable order, page size ≤ 200.
+- The list is complete only when `next_cursor` is null.
+- Cache it no longer than the token's `exp`.
+- Errors fail closed.
 
-```
-browser → https://dashboard.noovoleum.com/login            (service-hosted template)
-        → POST https://dashboard.noovoleum.com/auth/login   (service BFF, same origin)
-        → BFF → POST {issuer}/v1/login/password             (server-to-server, client-authenticated)
-        ← BFF ← { login_ticket }                            (short-lived, one-time, bound to client + PKCE)
-        → BFF → {issuer}/oauth2/authorize?…&login_ticket=…  (back-channel, no browser redirect)
-        ← BFF ← code → token exchange → app session cookie
-```
+## 5. Machine tokens (client_credentials)
+- `sub` = `client_id` = `azp`.
+- `scope` = a space-joined subset of the client's registered machine scopes.
+- `nv`, `iss`, `aud`, `exp` as in §4.1; header `typ: at+jwt`; lifetime ≤ 600 s.
+- **No** `orgs`, `email` or `sid`. Machine tokens never imply membership.
+- Consumers that need per-tenant rules key their own tables by `sub` (traceability's `api_credentials`
+  pattern).
+- Scope grammar: `^[a-z][a-z0-9_.:-]{0,63}$`, independent of the permission grammar.
 
-Rules:
+## 6. Login (option B)
 
-1. Credentials are entered on the service's domain and sent **only** to that service's own
-   backend (BFF). The BFF relays them to noovoleum-auth server-to-server over mTLS-or-client-auth.
-   The browser never talks to the auth server for password login.
-2. This is a **first-party-only** privilege: a client registration flag `first_party_login: true`,
-   granted by a platform admin, only to Noovoleum-operated services. Third-party/partner apps MUST
-   use the standard redirect flow (the auth server's hosted page), because a third party collecting
-   passwords is exactly what OAuth exists to prevent.
-3. `login_ticket`: opaque, ≤ 60 s, single use, bound to `client_id` and the PKCE challenge of the
-   authorization request it is redeemed in. Replay → `invalid_grant` + audit event.
-4. Brute-force controls run in the auth server keyed by account AND by the end-user IP the BFF
-   forwards (`X-Noov-Client-IP`, trusted only from authenticated first-party clients).
-5. MFA / step-up: `/v1/login/password` MAY answer `{ "next": "totp" | "webauthn" | "password_reset", "challenge": … }`;
-   the template renders the step and the BFF calls `/v1/login/{step}`. Unknown `next` values MUST
-   make the template fall back to the redirect flow (future-proof against new factors).
-6. SSO between services: the BFF sets nothing cross-domain. Each service keeps its own session.
-   "Already signed in elsewhere" works only through the redirect flow; embedded login is a fresh
-   login per service. (Trade-off accepted: no shared cookie across `*.noovoleum.com` is required,
-   so services on other domains, e.g. a partner-branded host, work identically.)
-7. Staff SSO (Authentik) button: the template starts the redirect flow with
-   `idp_hint=authentik`; the user returns to the service. No credentials touch the service.
-8. The template is theme-able per service (logo, product name, accent) but MUST keep: the domain
-   shown in the address bar = the service, a visible "Signed in with Noovoleum" mark, no
-   remember-password checkbox (session lifetime is the server's), and the error texts from §9.
+### 6.1 Routing
+- Each service routes `https://{service}/auth/*` to noovoleum-auth **at its ingress** (a Traefik or
+  Cloudflare rule with the anchored path `^/auth(/|$)`), not through application code. The service
+  never logs or traces bodies on that route.
+- noovoleum-auth serves the login template and Better Auth on that path for allow-listed hosts
+  (`baseURL.allowedHosts`). The token issuer stays the single value in §4.2.
+- Session cookie: `__Secure-`, `HttpOnly`, `SameSite=Lax`, `Domain=noovoleum.com`, so one sign-in covers
+  every `*.noovoleum.com` service.
+- Hosts outside `noovoleum.com` (e.g. a partner-branded domain) use the standard redirect to
+  `auth.noovoleum.com`. Nothing else differs.
+- Passkeys use WebAuthn RP ID `noovoleum.com`, so one passkey works on every service.
 
-## 6. Session renewal and logout (unchanged from the published guide, now normative)
+### 6.2 Flow
+- Authorization code + PKCE (S256), started by the service BFF.
+- `redirect_uri` is on the service's own domain; `resource` is the service audience.
+- Because the login page sits on the same domain, the user never leaves it.
+- Template steps: password, TOTP, passkey, email OTP, password reset, staff SSO (an Authentik button →
+  `idp=authentik`), and consent. First-party clients skip consent.
+- The template is themed per client (logo, product name, accent) from client metadata, and is served
+  only on allow-listed Noovoleum hosts.
 
-1. Refresh tokens are opaque, rotate on every use, 30-day idle lifetime, absolute lifetime 90 days.
-2. Reuse after the 10 s grace window revokes the whole token family (`sid`).
-3. Refresh is lazy (< 60 s left, or after a 401) and single-flight per app session.
-4. Role, permission, ceiling, parent and membership changes are visible at the next refresh
-   (≤ access-token lifetime). Actions that need instant cut-off call
-   `POST {issuer}/oauth2/introspect` (RFC 7662) or subscribe to §8 events.
-5. Logout: revoke refresh token (RFC 7009), drop app session, then front-channel
-   `end-session` or back-channel logout (`sid` in the logout token) for other services.
-6. Admin "sign out everywhere" / user deactivation revokes all families of the user and emits
-   `session.revoked` events.
+### 6.3 Protections
+- Rate limits live in shared storage, keyed by account, by IP, and globally per client. They use
+  progressive delay or a Turnstile challenge, never a hard lockout. An unknown email and a wrong
+  password get the same response.
+- Login and sign-up POSTs check `Origin` / `Sec-Fetch-Site: same-origin`. The session id is rotated on
+  login.
+- BFFs authenticate to the token endpoint with `private_key_jwt` (first-party clients) or
+  `client_secret_basic`.
 
-## 7. App registration (`PUT /v1/apps/{app}`)
+## 7. Sessions, refresh, revocation
 
-```json
-{
-  "audience": "https://dashboard.noovoleum.com",
-  "display_name": "Dashboard",
-  "permissions": {
-    "box":     { "actions": ["read", "command"], "description": "UCO boxes" },
-    "station": { "actions": ["read", "restrict"] }
-  },
-  "include_empty_orgs": false
-}
-```
+1. **Lifetimes.** Refresh tokens are opaque and rotate on every use. They have a 30-day sliding idle
+   lifetime and a **90-day absolute** lifetime counted from the original `auth_time`. The server
+   enforces the absolute limit with a `/oauth2/token` hook; a test vector gates the release.
+2. **Reuse.** Presenting an already-rotated refresh token (after a 10 s grace) revokes **all refresh
+   tokens of that user for that client**. `sid` is the browser session id, not a token-family id.
+3. **Revocation.** The token endpoint MUST refuse `refresh_token` grants (`invalid_grant`), whatever
+   `offline_access` says, when:
+   - the user is banned or deactivated, or
+   - the session the grant came from has ended (logout, sign-out-everywhere, expiry, admin revoke).
 
-1. Desired-state replace, idempotent. Same body twice = no change, no audit row.
-2. Authenticated by the app's own `client_credentials` token with scope `apps:register:{app}`
-   (per-app credential; the v0 shared bearer token is removed before production).
-3. Removing a permission: tokens drop it at the next refresh; roles keep the stale entry
-   (shown as stale in the console) so re-adding restores grants. A registration that removes a
-   permission granted to > 0 roles MUST pass `"confirm_removals": ["box:command"]` or get 409.
-4. The audience MUST be an https URL (http only for `localhost` in non-production servers).
-5. Response: the full registered catalog + `etag`. `If-Match` supported for CI races.
+   Ending a session revokes its refresh tokens. Introspection returns `active:false` in those cases.
+4. **Permission changes and sensitive actions.** Authorization changes reach tokens at the next refresh
+   (≤ 300 s). **Introspection is not an authorization check.** Sensitive actions (firmware deploy, box
+   command, dispatch, approvals) MUST call `POST /v1/decisions` with `{sub, org, permission}`:
+   - client-authenticated, with the audience taken from the client;
+   - response `{allow, revision}`;
+   - an outage or error means deny.
+5. **Logout.** The service:
+   1. drops its own session;
+   2. revokes its refresh token (RFC 7009);
+   3. calls `POST /v1/sessions/{sid}/end` (client-authenticated).
 
-## 8. Events (outbound webhooks, additive)
+   That ends the shared session, fires back-channel logout to other clients holding that `sid`, and
+   triggers rule 3.
 
-Signed with HMAC-SHA256 per subscription (`Noov-Signature: t=…,v1=…`), at-least-once, ordered per
-`subject`, each with a unique `id` for dedup. v1 event types: `membership.added`, `membership.removed`,
-`role.updated`, `org.ceiling.updated`, `org.reparented`, `session.revoked`, `user.deactivated`.
-Consumers MUST ignore unknown types.
+## 8. App registration
 
-## 9. Errors
+`PUT /v1/apps/{app}`, body `{ display_name, permissions: { "<resource>": { actions[], description? } },
+include_empty_orgs? }`.
 
-- `/v1/*`: RFC 9457 problem details, `application/problem+json`:
-  `{ "type": "https://auth.noovoleum.com/problems/<code>", "title", "status", "code", "detail" }`.
-  `code` is stable (`unauthorized`, `forbidden`, `invalid_request`, `conflict`, `rate_limited`, …).
-- OAuth endpoints: RFC 6749 `{ "error", "error_description" }`.
-- Login template messages are fixed strings keyed by `code` (no account-existence oracle:
-  wrong email and wrong password give the same text).
+1. **Auth.** A machine token with scope `apps:register`. The server authorizes by the client's own app
+   binding (`azp` ↔ `{app}`), so app A can never register app B.
+2. **Audience.** A platform admin sets `audience` once, when the app is created, and it is immutable.
+   Moving an app means a new app binding plus an overlap plan. The audience is not part of the PUT body.
+3. **Concurrency.**
+   - Create with `If-None-Match: *`.
+   - Updates require `If-Match`: missing → 428, mismatch → 412.
+   - Arrays are normalized (sorted, de-duplicated). The same normalized state keeps the same ETag and
+     writes no audit row.
+4. **Removing and restoring permissions.**
+   - Removing a permission tombstones it: tokens drop it at the next refresh, and role grants are kept
+     but inert.
+   - Removing a permission that roles still grant requires `confirm_removals: ["app:res:act", …]`;
+     otherwise → 409.
+   - Re-adding a tombstoned permission requires `confirm_restores` and is audited.
 
-## 10. Consumer obligations (what the packages implement)
+## 9. Events (webhooks)
+- **Writing and delivery.** Events are written atomically with the change (transactional outbox) and
+  delivered at least once.
+- **Signing.**
+  - Standard Webhooks headers: `webhook-id`, `webhook-timestamp`, `webhook-signature`.
+  - HMAC-SHA256 over `id.timestamp.raw_body`, with a ±5 min window.
+  - Consumers dedupe ids for ≥ 24 h.
+  - Several signatures are allowed during secret rotation.
+- **Envelope:** `{ id, type, schema: 1, subject, subject_version, occurred_at, data }`.
+- **Events are hints.**
+  - Consumers re-read state (API or next token) and ignore events with an older `subject_version`.
+  - On gaps, they resync from the `GET /v1/...` state endpoints.
+  - A lost event never keeps a grant alive, because tokens expire anyway.
+- **v1 types:** `membership.added|removed|changed`, `role.updated`, `org.ceiling.updated`,
+  `org.reparented`, `org.status_changed`, `session.ended`, `user.deactivated`. Unknown types are ignored.
 
-1. Verify tokens locally (JWKS cached; refetch on unknown `kid` at most once per 60 s).
-2. `can(claims, orgId, "app:resource:action")` — exact string match against
-   `orgs[i].permissions`; no wildcards in tokens.
-3. Scope every data query by the org id the request acts for, taken from a request parameter and
-   validated against `orgs[].id` — never "the user's first org".
-4. Hierarchy checks use `path` (`isWithin(claims, orgId, ancestorId)`).
-5. Keep tokens server-side (BFF). Browser-only SPAs are not supported clients.
+## 10. Errors
+`/v1/*` errors use RFC 9457 `application/problem+json`: `{type, title, status, code, detail, errors?}`.
+Clients act on the HTTP status plus `code`, never on the text.
 
-## 11. Open questions (for review)
+| Status | `code` | Notes |
+|---|---|---|
+| 400 | `invalid_request` | with `errors[]` JSON-pointer locations |
+| 401 | `unauthorized` | with `WWW-Authenticate` |
+| 403 | `forbidden` | |
+| 404 | `not_found` | |
+| 409 | `conflict` | |
+| 412 | `precondition_failed` | |
+| 428 | `precondition_required` | |
+| 429 | `rate_limited` | with `Retry-After` |
+| 503 | `unavailable` | with `Retry-After` |
 
-- Q1: Should membership inheritance down the org tree be in v1 (opt-in per role) or deferred?
-- Q2: Is 6 KiB the right overflow threshold, and is `GET /v1/me/orgs` the right fallback?
-- Q3: Do we need per-resource-instance scoping (one site within an org) in the token, or is that
-  the consuming app's own data (recommended: the app's own data, keyed by org/unit ids)?
-- Q4: Embedded login relays passwords through the service BFF. Accept for first-party, or require
-  the hosted redirect page and only theme it to look embedded?
+An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 6749
+`{error, error_description}`, and authorize adds `no_app_access` (§11).
+
+## 11. Accounts, registration, app access
+
+1. **An account is not access.** One identity per person: a verified email and a stable `sub`. Access to
+   app X exists only through an `active` org membership with ≥ 1 effective permission for X.
+2. **Authorize gate.** Without such a membership, no tokens are issued. The flow redirects back with
+   `error=access_denied&error_description=no_app_access`, and the service shows its own no-access or
+   onboarding screen. This uses the Better Auth oauth-provider `postLogin.shouldRedirect` hook; no fork.
+3. **The apps an org can use are set by its ceiling.** Self-serve orgs are created under the app's
+   `pool` org (e.g. `traceability-customers`, ceiling `traceability:*` only). Because ceilings nest
+   (§3.5), other apps are structurally unreachable.
+4. **Registration policy per client.** A platform admin sets it; the default is `closed`, and an
+   unknown value is treated as `closed`.
+   - `closed`: invitation only.
+   - `self_serve_org`: anyone with a verified email creates their own org under the pool and becomes
+     its owner.
+
+   It is enforced server-side on `/sign-up/*`, never only in the template: sign-up requires an
+   invitation token or a `self_serve_org` client context. Initial settings: traceability =
+   `self_serve_org`; dashboard, operations, warden and nexus = `closed`.
+5. **Invitations** are single-use, expire after 7 days, are bound to the email, revocable and audited.
+   People with an existing account accept by signing in, so no second account is created. Accepting
+   proves the email.
+6. **Self-serve flow:**
+   1. Sign-up, with Turnstile and rate limits.
+   2. The email is verified before any org exists.
+   3. The user creates an org (name, country, company id).
+   4. The user becomes its owner.
+
+   Max 3 self-serve orgs per account. New self-serve orgs start as `pending_review`, with no
+   permissions in tokens, until a platform admin approves them. **[open: Q-R1]**
+7. Staff SSO (Authentik) creates the account on first login, with no memberships.
+8. `GET /v1/me/apps` lists the apps the user can open (for a launcher).
+9. Account self-deletion (required by UU PDP) must exist before the public self-serve launch; it is
+   designed separately.
+
+## 12. Consumer obligations (what the packages implement)
+- Verify tokens per §4.1: cache the JWKS, and refetch on an unknown `kid` at most once per 60 s.
+- Implement `can()` per §4.4.
+- Scope every query by an org **id** from the request, validated by `can()`.
+- Keep tokens server-side (BFF); no browser storage.
+- Call `/v1/decisions` for sensitive actions.
+- Resolve overflow per §4.5.
+- Handle `no_app_access`.
+
+## 13. Migration (informative)
+1. **Dual acceptance per app.** For a transition window, the BFF verifies tokens from the legacy issuer
+   and from noovoleum-auth side by side.
+2. **Tokens move with the cutover.** Tokens move from browser storage to the BFF in the same cutover,
+   not before.
+3. **Casbin stays in backend-go.** It remains the local enforcer, and its policy input becomes the
+   token's `permissions` for the request's org, so no role-sync job is needed. Existing catalog names
+   map 1:1 (`admin.menus:read` → `dashboard:admin.menus:read`).
+4. **Email OTP from day one.** It is a supported login step from the start (§6.2).
+5. **Demo BFF uses org ids.** It switches from slugs to org ids, so it teaches the right pattern.
+
+## 14. Open questions
+- **Q-R1:** Do self-serve traceability orgs go live immediately, or stay `pending_review` until checked?
+  Default: review.
+
+## 15. Release gate for `contract-v1.0.0`
+The tag requires all of:
+- JSON Schemas for the access token, machine token, ID token and all `/v1` bodies.
+- A golden-vector manifest mapping every MUST to accept and reject cases. Each vector includes the
+  issuer, audience, JWKS, encoded token, verification time, lookups and expected result, written out in
+  full (no ellipses).
+- CI showing the TS and Go packages agree on every vector.
+- Server vectors for §7.1, §7.3, §8, §11.2 and §11.4 passing against a real instance.
+
+## Appendix A. R1 review disposition
+| Finding | Disposition |
+|---|---|
+| SEC B1, CONSOLE C14 revocation | §7.3, §7.5 |
+| SEC B2, EVO E04 login_ticket | removed; option B §6 |
+| SEC M1, M11, CONS m6 password relay / passkeys | option B §6.1 |
+| SEC M2, EVO E01 aud | §4.3.1 |
+| SEC M3, CONS B1, CONSOLE C03 platform_admin / staff scope | removed; §4.3.4, §4.4 |
+| SEC M4, CONSOLE C12 impersonation | §4.3.6 |
+| SEC M5, EVO E05 unknown claims | §1.2, §1.3 |
+| SEC M6, m8 brute force / CSRF | §6.3 |
+| SEC M7, EVO E13 webhooks | §9 |
+| SEC M8, EVO E07 hierarchy authority / invariants | §3.1–3.3 |
+| SEC M9, EVO E11 audience mutation | §8.2, §8.4 |
+| SEC M10, EVO E03, CONS M2 refresh lifetime / family | §7.1, §7.2 |
+| EVO E02 instant cut-off | §7.4 `/v1/decisions` |
+| EVO E06, CONS M4 grammar / dotted resources | §2 (+ server regex fix) |
+| EVO E08 composition | §3.5 |
+| EVO E09, SEC m4, m10 overflow | §4.5 |
+| EVO E10 registration concurrency | §8.3 |
+| EVO E12, CONS M3, m5 machine tokens | §5, §8.1 |
+| EVO E14 errors | §10 |
+| EVO E15 major opt-in / SDK semver | §1.5, §1.7 |
+| EVO E16, SEC m1, m2, m5, m6, m12, CONS m2 schema / issuer / keys / typ / leeway | §4.1–4.3 |
+| EVO E17 vectors | §15 |
+| CONS M1 EdDSA vs traceability | §4.1 ES256 |
+| CONS M5, M6 slug BFF / migration | §13 |
+| SEC m7 client auth | §6.3 |
+| SEC m3, m9, m11, m13; CONS m1, m3, m4 | absorbed in §6, §7.2, §8.4, §4.5 |
+| CONSOLE C01–C15 | CONSOLE.md R1 (next) |
