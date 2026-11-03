@@ -435,8 +435,11 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
    3. The user creates an org (name, country, company id).
    4. The user becomes its owner.
 
-   Max 3 self-serve orgs per account. New self-serve orgs start as `pending_review`, with no
-   permissions in tokens, until a platform admin approves them. **[open: Q-R1]**
+   Max 3 self-serve orgs per account. New self-serve orgs go live immediately (`active`) with the
+   pool's default ceiling (user decision). Data limits (record counts, storage) are enforced by the
+   consuming app against its own data, not by noovoleum-auth. Plans will later arrive as an additive
+   org attribute and plan-specific pool ceilings; `pending_review` stays available for platform
+   admins to apply manually.
 7. Staff SSO (Authentik) creates the account on first login, with no memberships.
 8. `GET /v1/me/apps` lists the apps the user can open (for a launcher).
 9. Account self-deletion (required by UU PDP) must exist before the public self-serve launch; it is
@@ -473,8 +476,7 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
    cross-tenant and concurrent-user vectors must pass. They are not assumed done.
 
 ## 14. Open questions
-- **Q-R1:** Do self-serve traceability orgs go live immediately, or stay `pending_review` until checked?
-  Default: review.
+- None. (Q-R1 resolved: self-serve orgs go live immediately.)
 
 ## 15. Release gate for `contract-v1.0.0`
 The tag requires all of:

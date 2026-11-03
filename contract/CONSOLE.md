@@ -79,7 +79,7 @@ Ground rules:
 | # | Page | Read needs | Write actions (permission) | Scope rule (C05) |
 |---|---|---|---|---|
 | 1 | **Platform overview**: counts, logins 24 h ok/failed, refresh-reuse detections, webhook failures, audit-sink lag, key age | `auth:platform:read` | — | platform only |
-| 2 | **Organisations**: tree, kind, status, owners, member count, ceiling %, apps, origin | `auth:org:read` | create (incl. child), rename, re-parent, suspend, approve `pending_review`, soft-delete / restore (`auth:org:manage`) | platform: all; org admin: own subtree only if the role is `subtree` |
+| 2 | **Organisations**: tree, kind, status, owners, member count, ceiling %, apps, origin | `auth:org:read` | create (incl. child), rename, re-parent, suspend, set / clear `pending_review`, soft-delete / restore (`auth:org:manage`) | platform: all; org admin: own subtree only if the role is `subtree` |
 | 3 | **Org detail**: profile, owners, members, roles, ceiling, children, apps, that org's audit | `auth:org:read` | org-owner actions + ceiling (`auth:org.ceiling:manage`) | as 2 |
 | 4 | **Users**: search, memberships, last sign-in, MFA, status | `auth:user:read` | invite, send reset link (never set a password), ban/unban, soft-delete / restore (`auth:user:manage`) | platform only |
 | 5 | **User detail**: memberships, sessions, linked IdPs, that user's audit | `auth:user:read` | revoke sessions, remove from org, change role per org | platform only |
@@ -97,7 +97,7 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
 
 - **Step-up actions:** owner changes, adding/removing staff and staff role changes, ban/unban, session
   end and bulk revoke, delete/restore org or user, re-parent, ceilings on pool orgs,
-  ceilings on partner orgs, approving `pending_review` orgs, registration-policy changes, signing keys,
+  ceilings on partner orgs, setting or clearing `pending_review`, registration-policy changes, signing keys,
   security settings, sink changes, audit export, client creation and secret rotation, redirect-URI
   edits, impersonation start, recovery.
 - **What step-up means:** a fresh password + MFA (or a passkey) within the last 5 minutes, bound to the
