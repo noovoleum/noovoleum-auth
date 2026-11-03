@@ -80,6 +80,40 @@ caught: each one turns at least one test red, and the failing tests are listed i
 M3 and M5 are not caught by the HTTP-level P3 test alone. The server's own requests rarely queue for a connection,
 so the dedicated in-process test with a one-connection pool (same `server/db.ts`) is what kills them. Keep it.
 
+## Review fix rounds (R-proofs → R-proofs-delta → R-proofs-delta2)
+
+Commits 7ee6b22 (R-proofs B1, M1–M8, m1–m11) and 5c35cf7 (delta: B1 selector confusion, N1–N3, M5/M6/M8, m4/m7/m9).
+The server now runs as a DML-only runtime role (`APP_DB_ROLE`, `RUN_MIGRATIONS=0`) and refuses to boot as owner/superuser
+or without a pinned platform org. Suite: **P1–P9, 45 tests, 0 fail**, typecheck clean; acl-smoke ALL PASS; demo-local
+demo-check ALL PASS (fxbuilder).
+
+### Guard mutation runs (`~/ws/noov-mut.py`, each guard deleted alone, full suite re-run)
+
+| Mutant | Result | Killing test |
+|---|---|---|
+| authorize: resource required | KILLED | P8 M1 authorize without resource |
+| authorize: machine audience | KILLED | P8 M1 authorize without resource / machine audience |
+| authorize: redirect_uri | KILLED | P8 M8 unregistered redirect_uri |
+| authorize: client↔resource | KILLED | P8 M8 unlinked resource |
+| authorize: POST body branch | KILLED | P8 M8 POST /oauth2/authorize |
+| token: client_credentials resource required | KILLED | P8 M5 |
+| token: banExpires | KILLED | P8 M8 session expiry / expired ban |
+| token: session expiry | KILLED | P8 M8 session expiry / expired ban |
+| machine: disabled client | KILLED | P8 M8/m6 |
+| machine: orgs / sid / sub≠azp | KILLED | P9 machine token shape (validly signed vectors) |
+| platform-org session lock | KILLED | P6 tenant owner of platform org; P9 N2 |
+| N2 platform catalog + ceiling | KILLED | P9 N2 |
+| N1 boot requires pin | KILLED | P9 N1 |
+| M6 boot refuses owner role | KILLED | P9 M6 |
+| B1 selector union **and** resolved-org hook removed together | KILLED | P9 B1 conflicting selectors |
+
+Equivalent mutants, removed from the code rather than kept as dead guards:
+- token "machine audience" re-checks at exchange/refresh: unreachable; authorize refuses machine audiences and
+  `target()` refuses swapping to an ungranted resource (deleted in the follow-up commit; suite re-run 45/45).
+- token "requested ?? stored" fallback: identical for single-audience grants (§4.3 rule 1), so it cannot be observed.
+- B1's two layers (raw-selector union in the before-hook, resolved-org check in organizationHooks) each cover the other
+  alone, by design; the combined mutant is the meaningful one.
+
 ## Per proof
 
 | Proof | Status | Test (`describe`) | Mechanism |

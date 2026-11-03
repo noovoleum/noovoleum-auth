@@ -85,12 +85,12 @@ async function authorizeGuard(ctx: Ctx) {
  *  m1 (reviewed, kept): a lookup MISS falls through on purpose. A replayed code has no verification row and the provider
  *  must still see it to revoke the tokens that code issued (OP:2072-2077); a reused refresh token likewise reaches the
  *  provider's family invalidation (OP:2348). Our hash matches the provider's default (no storeTokens/prefix configured);
- *  P2 "hash parity" proves a fresh code and refresh token are found, so a miss can only be an unknown/replayed token. */
+ *  the P2 code-exchange test asserts hash parity for a fresh code, so a miss can only be an unknown/replayed token. */
 async function tokenGuard(ctx: Ctx) {
   const b = (ctx.body ?? {}) as Record<string, unknown>
   const requested = input(b.resource)
   const target = (stored: string[]) => {
-    const t = requested.length ? requested : stored
+    const t = requested.length ? requested : stored // equal for single-audience grants (§4.3 rule 1)
     if (!t.length) throw invalidTarget("resource is required")
     if (requested.some((r) => stored.length > 0 && !stored.includes(r))) throw invalidTarget("resource not granted")
     return t
@@ -103,8 +103,8 @@ async function tokenGuard(ctx: Ctx) {
     const v = await one<{ value: string }>(`select value from verification where identifier = $1`, [sha(String(b.code ?? ""))])
     if (!v) return // unknown or replayed: the provider refuses it and revokes what a replayed code issued
     const val = JSON.parse(v.value) as { userId: string; resource?: unknown; query: { client_id: string; resource?: unknown } }
+    // Machine audiences can't get here: authorize refuses them and target() refuses swapping to them.
     const aud = target(col(val.resource).length ? col(val.resource) : input(val.query.resource))
-    if (aud.some((r) => MACHINE_AUDIENCES.includes(r))) throw invalidTarget("machine audience")
     if (!(await hasAppAccess(val.userId, aud))) throw invalidGrant("no_app_access")
   }
   if (b.grant_type === "refresh_token") {
@@ -118,7 +118,6 @@ async function tokenGuard(ctx: Ctx) {
     if (!s || s.expiresAt <= new Date()) throw invalidGrant("session_ended")
     if (!rt.authTime || Date.now() - new Date(rt.authTime).getTime() > MAX_AUTH_AGE_MS) throw invalidGrant("max_auth_age")
     const aud = target(col(rt.resources))
-    if (aud.some((r) => MACHINE_AUDIENCES.includes(r))) throw invalidTarget("machine audience")
     if (!(await hasAppAccess(rt.userId, aud))) throw invalidGrant("no_app_access")
   }
 }

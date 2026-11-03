@@ -256,6 +256,8 @@ describe("P2 pre-code app-access guard (§11.2)", () => {
     const { verifier, challenge } = pkce()
     const code = (await authorize(A_HOST, jar, nexus, challenge)).searchParams.get("code")!
     expect(code).toBeTruthy()
+    // Hash parity (m1): the guard finds a fresh code by sha256-base64url, as the provider stores it.
+    expect((await q(`select count(*)::int n from verification where identifier = $1`, [createHash("sha256").update(code).digest("base64url")]))[0].n).toBe(1)
     const role = (await q(`select role from member where "userId" = $1`, [ids["staff2@agrinas.test"]]))[0].role
     await qa(`update member set role = 'member' where "userId" = $1`, [ids["staff2@agrinas.test"]]) // loses nexus permission
     const t = await token(nexus, { grant_type: "authorization_code", code, redirect_uri: nexus.redirect, code_verifier: verifier, resource: AUD })
