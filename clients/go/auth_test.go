@@ -3,6 +3,7 @@ package noovauth
 import (
 	"context"
 	"encoding/json"
+	jose "github.com/go-jose/go-jose/v4"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,8 @@ func TestVectors(t *testing.T) {
 	}
 	var vs []struct {
 		ID, Rule, Profile, Issuer, Audience, Token, RawBody string
+		CanNow                                              int64                     `json:"can_now"`
+		Algorithms                                          []jose.SignatureAlgorithm `json:"algorithms"`
 		Now                                                 int64
 		JWKS                                                json.RawMessage
 		Headers                                             map[string]string
@@ -44,7 +47,7 @@ func TestVectors(t *testing.T) {
 				json.Unmarshal(raws[i]["raw_body"], &raw)
 				_, err = VerifyWebhook([]byte(raw), v.Headers, v.Secrets, v.Now)
 			} else {
-				opt := Options{Issuer: v.Issuer, Audience: v.Audience, JWKS: v.JWKS, Now: v.Now}
+				opt := Options{Issuer: v.Issuer, Audience: v.Audience, JWKS: v.JWKS, Now: v.Now, Algorithms: v.Algorithms}
 				if v.Profile == "machine" {
 					c, err = VerifyMachineToken(v.Token, opt)
 				} else {
@@ -78,7 +81,11 @@ func TestVectors(t *testing.T) {
 				if set != nil {
 					input = set
 				}
-				allow := resolved && Can(input, v.Query.Org, v.Query.Permission, v.OrgFacts, v.Now)
+				at := v.CanNow
+				if at == 0 {
+					at = v.Now
+				}
+				allow := resolved && Can(input, v.Query.Org, v.Query.Permission, v.OrgFacts, at)
 				if allow != v.Expect.Allow {
 					t.Fatalf("allow=%v want %v", allow, v.Expect.Allow)
 				}

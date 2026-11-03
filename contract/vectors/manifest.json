@@ -1,5 +1,5 @@
 {
-  "contract": "R1.6",
+  "contract": "R1.7",
   "seed": "noovoleum-auth-v1-fixtures-test-only-seed",
   "versions": {
     "better-auth": "1.7.15",
@@ -327,6 +327,126 @@
     "C9-rotation": [
       "C9-rotation-accept",
       "C9-rotation-reject"
+    ],
+    "R-facts-id": [
+      "R-facts-id-accept",
+      "R-facts-id-reject"
+    ],
+    "R-overflow-expiry": [
+      "R-overflow-expiry-accept",
+      "R-overflow-expiry-reject"
+    ],
+    "R-audience-exact": [
+      "R-audience-exact-accept",
+      "R-audience-exact-reject",
+      "R-audience-exact-case"
+    ],
+    "R-machine-scope-missing": [
+      "R-machine-scope-missing-accept",
+      "R-machine-scope-missing-reject"
+    ],
+    "R-machine-scope": [
+      "R-machine-scope-accept",
+      "R-machine-scope-reject"
+    ],
+    "R-machine-sub": [
+      "R-machine-sub-accept",
+      "R-machine-sub-reject"
+    ],
+    "R-machine-orgs_overflow": [
+      "R-machine-orgs_overflow-accept",
+      "R-machine-orgs_overflow-reject"
+    ],
+    "R-machine-email_verified": [
+      "R-machine-email_verified-accept",
+      "R-machine-email_verified-reject"
+    ],
+    "R-duplicate-kid": [
+      "R-duplicate-kid-accept",
+      "R-duplicate-kid-reject",
+      "R-duplicate-kid-different-alg"
+    ],
+    "R-numeric-integer": [
+      "R-numeric-integer-decimal",
+      "R-numeric-integer-exponent",
+      "R-numeric-integer-fractional",
+      "R-numeric-integer-accept"
+    ],
+    "R-optional-present": [
+      "R-optional-present-accept",
+      "R-optional-present-reject"
+    ],
+    "R-unknown-claims": [
+      "R-unknown-claims-accept",
+      "R-unknown-claims-reject"
+    ],
+    "R-cursor-missing": [
+      "R-cursor-missing-accept",
+      "R-cursor-missing-reject"
+    ],
+    "R-cursor-empty": [
+      "R-cursor-empty-accept",
+      "R-cursor-empty-reject"
+    ],
+    "R-cursor-loop": [
+      "R-cursor-loop-accept",
+      "R-cursor-loop-reject"
+    ],
+    "R-facts-path-ending": [
+      "R-facts-path-ending-accept",
+      "R-facts-path-ending-reject"
+    ],
+    "R-facts-path-duplicate": [
+      "R-facts-path-duplicate-accept",
+      "R-facts-path-duplicate-reject"
+    ],
+    "R-facts-path-depth": [
+      "R-facts-path-depth-accept",
+      "R-facts-path-depth-reject"
+    ],
+    "R-key-curve": [
+      "R-key-curve-accept",
+      "R-key-curve-reject"
+    ],
+    "R-eddsa-opt-in": [
+      "R-eddsa-opt-in-accept",
+      "R-eddsa-opt-in-reject"
+    ],
+    "R-webhook-id": [
+      "R-webhook-id-accept",
+      "R-webhook-id-reject"
+    ],
+    "R-webhook-boundary--1": [
+      "R-webhook-boundary--1-accept",
+      "R-webhook-boundary--1-reject"
+    ],
+    "R-webhook-boundary-1": [
+      "R-webhook-boundary-1-accept",
+      "R-webhook-boundary-1-reject"
+    ],
+    "R-webhook-order": [
+      "R-webhook-order-accept",
+      "R-webhook-order-reject"
+    ],
+    "R-webhook-decimal": [
+      "R-webhook-decimal-accept",
+      "R-webhook-decimal-reject"
+    ],
+    "R-webhook-secret-newline": [
+      "R-webhook-secret-newline-accept",
+      "R-webhook-secret-newline-reject"
+    ],
+    "R-webhook-secret-invalid": [
+      "R-webhook-secret-invalid-accept",
+      "R-webhook-secret-invalid-reject"
+    ],
+    "R-webhook-secret-unpadded": [
+      "R-webhook-secret-unpadded-accept",
+      "R-webhook-secret-unpadded-reject"
+    ],
+    "R-webhook-signature-base64": [
+      "R-webhook-signature-base64-accept",
+      "R-webhook-signature-base64-reject"
     ]
   }
 }

@@ -3,7 +3,7 @@ set -uo pipefail
 export PATH="$HOME/.local/bin:$HOME/go/bin:$PATH"
 cd "$HOME/ws/noov-auth-clients/clients/go"
 command -v go || exit 90
-gofmt -w ./*.go
+test -z "$(gofmt -l .)" || exit 91
 timeout 120 go mod tidy
 timeout 120 go test -count=1 -v ./...
 rc=$?

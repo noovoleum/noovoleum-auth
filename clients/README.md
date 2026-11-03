@@ -2,9 +2,13 @@
 
 TS package: `@noovoleum/auth` (GitHub Packages). Go module: `github.com/noovoleum/noovoleum-auth/clients/go` (`GOPRIVATE=github.com/noovoleum/*`). Neither is published by this change.
 
+R1.7 integration derives API resources from the configured issuer origin, requests `decisions` scope for decisions and `apps:register` for registration, and caches each machine token until the earlier token `exp`/metadata expiry minus 30 seconds. Concurrent requests share acquisition. Registration retries HTTP 412 at most five times with jitter and treats stored equal-or-higher manifest versions as converged success.
+
+Integer wire fields use decimal integer lexemes (`-?(0|[1-9][0-9]*)`); fractional/exponent spellings are rejected for integer fields even when mathematically integral. Unknown noncritical numeric data remains ignorable. Webhook timestamps use canonical nonnegative decimal without leading zeroes; secrets/signatures require canonical padded base64. Webhook verifiers accept an optional synchronous `seen(id)` callback after MAC/envelope validation; it must atomically check-and-record durably for ≥72 hours (return true for an existing id). Go claim accessors return copies. The SDK formatting/serialization surface redacts credentials.
+
 ## Boot registration
 
-Set `NOOV_AUTH_ISSUER`, `NOOV_AUTH_APP`, `NOOV_AUTH_CLIENT_ID`, and either `NOOV_AUTH_CLIENT_SECRET` or `NOOV_AUTH_CLIENT_KEY`. Keys are private JWK JSON (include `alg` and `kid`) or PKCS8 PEM (ES256). Missing configuration fails startup. The integration object obtains a machine token, reads the stored ETag, then conditionally writes the manifest. Only HTTP 409 `stale_manifest` is logged and ignored. Treat other registration errors as deploy failures, not reasons to kill an already-running service.
+Set `NOOV_AUTH_ISSUER`, `NOOV_AUTH_APP`, `NOOV_AUTH_CLIENT_ID`, and either `NOOV_AUTH_CLIENT_SECRET` or `NOOV_AUTH_CLIENT_KEY`. Keys are private JWK JSON (include `alg` and `kid`) or PKCS8 PEM (ES256). Missing configuration fails startup. The integration object obtains a machine token, reads the stored ETag, then conditionally writes the manifest. HTTP 409 `stale_manifest` is logged and ignored; converged manifests are already success. Treat other registration errors as deploy failures, not reasons to kill an already-running service.
 
 ```ts
 import { NoovAuth, can, resolveOrgs } from '@noovoleum/auth';

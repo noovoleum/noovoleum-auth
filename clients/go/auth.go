@@ -3,6 +3,9 @@ package noovauth
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,12 +17,15 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 var rejected = errors.New("noovauth: rejected")
+var ErrVersion = errors.New("noovauth: unsupported version")
+var ErrExpired = errors.New("noovauth: expired")
 var ident = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 var perm = regexp.MustCompile(`^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$`)
 var role = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
@@ -64,6 +70,50 @@ func (c *Claims) Subject() string {
 	}
 	s, _ := c.raw["sub"].(string)
 	return s
+}
+
+func (c *Claims) Scope() string    { v, _ := c.Claim("scope"); s, _ := v.(string); return s }
+func (c *Claims) ClientID() string { v, _ := c.Claim("client_id"); s, _ := v.(string); return s }
+func (c *Claims) Claim(name string) (any, bool) {
+	if c == nil {
+		return nil, false
+	}
+	v, ok := c.raw[name]
+	return copyClaim(v), ok
+}
+func copyClaim(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		r := map[string]any{}
+		for k, v := range x {
+			r[k] = copyClaim(v)
+		}
+		return r
+	case []any:
+		r := make([]any, len(x))
+		for i, v := range x {
+			r[i] = copyClaim(v)
+		}
+		return r
+	default:
+		return v
+	}
+}
+func (c *Claims) Orgs() []Org {
+	if c == nil {
+		return nil
+	}
+	r := append([]Org(nil), c.orgs...)
+	for i := range r {
+		r[i].Path = append([]string(nil), r[i].Path...)
+		r[i].Roles = append([]string(nil), r[i].Roles...)
+		r[i].Permissions = append([]string(nil), r[i].Permissions...)
+		if r[i].ParentID != nil {
+			p := *r[i].ParentID
+			r[i].ParentID = &p
+		}
+	}
+	return r
 }
 
 type OrgSet struct {
@@ -255,45 +305,73 @@ func parseOrgs(v any) ([]Org, error) {
 	return out, nil
 }
 
+// Per-URL singleflight. Network I/O never holds the cache registry mutex.
 var keyCache = struct {
 	sync.Mutex
-	m map[string]cacheEntry
-}{m: map[string]cacheEntry{}}
+	m map[string]*cacheEntry
+}{m: map[string]*cacheEntry{}}
 
 type cacheEntry struct {
-	set jose.JSONWebKeySet
-	at  time.Time
+	sync.Mutex
+	set              jose.JSONWebKeySet
+	attempt, success time.Time
+	err              error
 }
 
 func keys(o Options, kid string) (jose.JSONWebKeySet, error) {
-	var s jose.JSONWebKeySet
+	var set jose.JSONWebKeySet
 	if o.JWKSURL == "" {
-		e := json.Unmarshal(o.JWKS, &s)
-		return s, e
+		e := json.Unmarshal(o.JWKS, &set)
+		return set, e
 	}
 	keyCache.Lock()
-	defer keyCache.Unlock()
-	c, exists := keyCache.m[o.JWKSURL]
-	if exists && (time.Since(c.at) < 60*time.Second || len(c.set.Key(kid)) > 0 && time.Since(c.at) < 5*time.Minute) {
-		return c.set, nil
+	c := keyCache.m[o.JWKSURL]
+	if c == nil {
+		c = &cacheEntry{}
+		keyCache.m[o.JWKSURL] = c
 	}
+	keyCache.Unlock()
+	c.Lock()
+	defer c.Unlock()
+	known := len(c.set.Key(kid)) > 0
+	if time.Since(c.attempt) < 60*time.Second || known && time.Since(c.success) < 5*time.Minute {
+		if known && time.Since(c.success) < time.Hour {
+			return c.set, nil
+		}
+		if c.err != nil {
+			return jose.JSONWebKeySet{}, c.err
+		}
+		return jose.JSONWebKeySet{}, rejected
+	}
+	c.attempt = time.Now()
 	cl := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return rejected }}
 	r, e := cl.Get(o.JWKSURL)
-	if e != nil {
-		return s, e
+	if e == nil {
+		defer r.Body.Close()
+		if r.StatusCode != 200 {
+			e = rejected
+		} else {
+			var b []byte
+			b, e = io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+			if e == nil {
+				if len(b) > 1<<20 {
+					e = rejected
+				} else {
+					e = json.Unmarshal(b, &set)
+				}
+			}
+		}
 	}
-	defer r.Body.Close()
-	if r.StatusCode != 200 {
-		return s, rejected
+	c.err = e
+	if e == nil {
+		c.set = set
+		c.success = time.Now()
+		return set, nil
 	}
-	b, e := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if e != nil {
-		return s, e
+	if known && time.Since(c.success) < time.Hour {
+		return c.set, nil
 	}
-	if e = json.Unmarshal(b, &s); e == nil {
-		keyCache.m[o.JWKSURL] = cacheEntry{s, time.Now()}
-	}
-	return s, e
+	return jose.JSONWebKeySet{}, e
 }
 func VerifyAccessToken(token string, o Options) (*Claims, error)  { return verify(token, o, false) }
 func VerifyMachineToken(token string, o Options) (*Claims, error) { return verify(token, o, true) }
@@ -320,6 +398,9 @@ func verify(token string, o Options, machine bool) (*Claims, error) {
 	}
 	allowed := false
 	for _, a := range algs {
+		if a != jose.ES256 && a != jose.EdDSA {
+			return nil, rejected
+		}
 		if string(a) == alg {
 			allowed = true
 		}
@@ -335,6 +416,16 @@ func verify(token string, o Options, machine bool) (*Claims, error) {
 	matched := ks.Key(kid)
 	if len(matched) != 1 || matched[0].Algorithm != alg {
 		return nil, rejected
+	}
+	if alg == "ES256" {
+		k, ok := matched[0].Key.(*ecdsa.PublicKey)
+		if !ok || k.Curve != elliptic.P256() {
+			return nil, rejected
+		}
+	} else if alg == "EdDSA" {
+		if _, ok := matched[0].Key.(ed25519.PublicKey); !ok {
+			return nil, rejected
+		}
 	}
 	sig, e := jose.ParseSigned(token, algs)
 	if e != nil {
@@ -376,7 +467,7 @@ func verify(token string, o Options, machine bool) (*Claims, error) {
 	}
 	exp, ok := number(c["exp"])
 	if !ok || now(o.Now) >= exp+30 {
-		return nil, rejected
+		return nil, ErrExpired
 	}
 	if v, exists := c["nbf"]; exists {
 		n, ok := number(v)
@@ -385,7 +476,7 @@ func verify(token string, o Options, machine bool) (*Claims, error) {
 		}
 	}
 	if c["nv"] != "1" {
-		return nil, rejected
+		return nil, ErrVersion
 	}
 	for _, k := range []string{"iss", "sub", "jti", "nv", "client_id", "azp"} {
 		if !text(c[k]) {
@@ -664,6 +755,9 @@ func OrgFactsClient(ctx context.Context, t Transport, c *Claims, id string) (*Or
 	if !ok || ex <= time.Now().Unix() || m["id"] != id || m["audience"] != c.audience {
 		return nil, rejected
 	}
+	if ex > time.Now().Unix()+300 {
+		ex = time.Now().Unix() + 300
+	}
 	return &OrgFacts{id, c.audience, p, m["status"].(string), m["eligible"].(bool), ceiling, m["revision"].(string), ex}, nil
 }
 
@@ -697,24 +791,25 @@ func RegisterPermissions(ctx context.Context, t Transport, app string, manifest 
 	_, tag, e := request(ctx, t, "/v1/apps/"+app, "PUT", manifest, h)
 	return tag, e
 }
-func VerifyWebhook(raw []byte, headers map[string]string, secrets []string, at int64) (map[string]any, error) {
+func VerifyWebhook(raw []byte, headers map[string]string, secrets []string, at int64, seen ...func(string) bool) (map[string]any, error) {
 	stamp, id, sigs := headers["webhook-timestamp"], headers["webhook-id"], headers["webhook-signature"]
-	if id == "" || !regexp.MustCompile(`^[0-9]+$`).MatchString(stamp) {
+	if id == "" || !regexp.MustCompile(`^(0|[1-9][0-9]*)$`).MatchString(stamp) {
 		return nil, rejected
 	}
-	var ts int64
-	if _, e := fmt.Sscan(stamp, &ts); e != nil || ts > now(at)+300 || ts < now(at)-300 {
+	ts, e := strconv.ParseInt(stamp, 10, 64)
+	if e != nil || ts > 9007199254740991 || ts > now(at)+300 || ts < now(at)-300 {
 		return nil, rejected
 	}
-	valid := false
+	valid, usable := false, false
 	for _, secret := range secrets {
 		if !strings.HasPrefix(secret, "whsec_") {
 			continue
 		}
-		key, e := base64.StdEncoding.DecodeString(secret[6:])
+		key, e := strictBase64(secret[6:])
 		if e != nil || len(key) < 16 {
 			continue
 		}
+		usable = true
 		mac := hmac.New(sha256.New, key)
 		mac.Write([]byte(id + "." + stamp + "."))
 		mac.Write(raw)
@@ -724,12 +819,15 @@ func VerifyWebhook(raw []byte, headers map[string]string, secrets []string, at i
 			if len(parts) != 2 || parts[0] != "v1" {
 				continue
 			}
-			actual, e := base64.StdEncoding.DecodeString(parts[1])
+			actual, e := strictBase64(parts[1])
 			if e == nil {
 				equal := hmac.Equal(actual, expected)
 				valid = equal || valid
 			}
 		}
+	}
+	if !usable {
+		return nil, errors.New("noovauth: no usable secret")
 	}
 	if !valid {
 		return nil, rejected
@@ -744,21 +842,37 @@ func VerifyWebhook(raw []byte, headers map[string]string, secrets []string, at i
 	if m["id"] != id || !text(m["type"]) || !text(m["subject"]) || !text(m["occurred_at"]) || !ok || version < 0 || !sok || schema != 1 || !dok {
 		return nil, rejected
 	}
+	if len(seen) > 0 && seen[0] != nil && seen[0](id) {
+		return nil, errors.New("noovauth: replay")
+	}
 	return m, nil
+}
+
+func strictBase64(s string) ([]byte, error) {
+	b, e := base64.StdEncoding.Strict().DecodeString(s)
+	if e != nil || base64.StdEncoding.EncodeToString(b) != s {
+		return nil, rejected
+	}
+	return b, nil
 }
 
 type claimsKey struct{}
 
 func Middleware(o Options, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h := r.Header.Get("Authorization")
-		if !strings.HasPrefix(h, "Bearer ") {
-			http.Error(w, "unauthorized", 401)
-			return
+		parts := strings.Fields(r.Header.Get("Authorization"))
+		var c *Claims
+		var e error
+		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			c, e = VerifyAccessToken(parts[1], o)
+		} else {
+			e = rejected
 		}
-		c, e := VerifyAccessToken(strings.TrimPrefix(h, "Bearer "), o)
 		if e != nil {
-			http.Error(w, "unauthorized", 401)
+			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(401)
+			json.NewEncoder(w).Encode(map[string]any{"type": "about:blank", "title": "Unauthorized", "status": 401, "code": "unauthorized", "detail": "Invalid bearer token"})
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), claimsKey{}, c)))

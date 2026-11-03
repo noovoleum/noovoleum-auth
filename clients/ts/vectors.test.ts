@@ -7,6 +7,6 @@ for(const v of vectors as any[]) test(v.id,async()=>{
  expect(valid).toBe(v.expect.valid);
  if(valid&&v.query){let set=claims;let resolved=true;if(v.orgs_pages){let n=0;try{set=await resolveOrgs(claims,{baseURL:v.issuer,token:v.token,fetch:async()=>new Response(JSON.stringify(v.orgs_pages[n++]))},()=>v.now);}catch{resolved=false;}}
  if('resolved'in v.expect)expect(resolved).toBe(v.expect.resolved);
- expect(resolved&&can(set,v.query.org,v.query.permission,v.org_facts,v.now)).toBe(v.expect.allow);}
+ expect(resolved&&can(set,v.query.org,v.query.permission,v.org_facts,v.can_now??v.now)).toBe(v.expect.allow);}
  console.log('VECTOR',v.id);
 });

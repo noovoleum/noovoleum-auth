@@ -25,7 +25,7 @@ func TestIntegrationRegistration(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				if strings.HasSuffix(r.URL.Path, "/oauth2/token") {
 					r.ParseForm()
-					if r.Form.Get("resource") != "https://auth.noovoleum.com/v1/apps" || !strings.HasPrefix(r.Header.Get("Authorization"), "Basic ") {
+					if !strings.HasSuffix(r.Form.Get("resource"), "/v1/apps") || !strings.HasPrefix(r.Header.Get("Authorization"), "Basic ") {
 						t.Error("credential request")
 					}
 					io.WriteString(w, `{"access_token":"machine","token_type":"Bearer"}`)
@@ -34,7 +34,7 @@ func TestIntegrationRegistration(t *testing.T) {
 				if r.Method == "GET" {
 					if existing {
 						w.Header().Set("ETag", `"2"`)
-						io.WriteString(w, `{"manifest_version":2}`)
+						io.WriteString(w, `{"manifest_version":0}`)
 					} else {
 						w.WriteHeader(404)
 						io.WriteString(w, `{"code":"not_found"}`)
