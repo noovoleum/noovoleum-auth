@@ -25,7 +25,7 @@ Apps check the permission in the token and filter data by the org id. They never
 | Browser-only SPA | Not supported. Put a small BFF in front: tokens in JS are stealable by any XSS | n/a |
 | Mobile / desktop | Authorization Code + PKCE, public client (\`application_type: native\`) | OS secure storage |
 | Service to service, CI jobs | \`client_credentials\` (no user, no org claims) | Memory |
-| App deploy | \`PUT /v1/apps/{app}\` with the registration token | CI secret |
+| App deploy | \`client_credentials\` (scope \`apps:register\`) then \`PUT /v1/apps/{app}\` | the app's own client secret |
 
 ## Sign-in (Authorization Code + PKCE)
 
@@ -86,12 +86,15 @@ Back-channel logout (\`backchannel_logout_uri\`) is supported for clients reacha
 
 ## App registration
 
-At every deploy, register the full permission list (desired state, replaces the previous one):
+A platform admin creates the app once: \`cli app create nexus --audience https://nexus.noovoleum.com\` (one client, secret shown once).
+At every deploy, the app registers its full permission list (desired state, replaces the previous one) with its own
+machine token. An app can only register itself.
 
 \`\`\`bash
-curl -X PUT {origin}/v1/apps/nexus \\
-  -H "authorization: Bearer $ACL_REGISTER_TOKEN" -H "content-type: application/json" \\
-  -d '{"audience":"https://nexus.noovoleum.com","permissions":{"box":["read","command"],"firmware":["deploy"]}}'
+TOKEN=$(curl -s -u "$NOOV_AUTH_CLIENT_ID:$NOOV_AUTH_CLIENT_SECRET" {origin}/api/auth/oauth2/token \\
+  -d grant_type=client_credentials -d scope=apps:register -d resource={origin}/v1/apps | jq -r .access_token)
+curl -X PUT {origin}/v1/apps/nexus -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \\
+  -d '{"permissions":{"box":["read","command"],"firmware":["deploy"]}}'
 \`\`\`
 
 A permission the app stops registering disappears from tokens at the next refresh. Roles that still list it show it as stale.

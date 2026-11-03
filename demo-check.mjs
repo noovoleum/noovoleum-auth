@@ -17,6 +17,7 @@ async function login(app, email) {
   r = await fetch(local(cb), { redirect: "manual", headers: { cookie: ck(cj) } }); jar(r, cj);
   const call = (path, body) => fetch(`${M}/apps/${app}/api/${path}`, { method: body ? "POST" : "GET", headers: { cookie: ck(cj), "content-type": "application/json" }, body: body && JSON.stringify(body) });
   call.json = async (path, body) => { const r = await call(path, body); return [r.status, await r.json()]; };
+  call.cb = cb;
   return call;
 }
 
@@ -39,7 +40,10 @@ let [, lo] = await s.json("logout", {}); check("logout returns end-session redir
 r = await s("session"); check("after logout: 401", r.status === 401);
 
 s = await login("warden", "staff@agrinas.test");
-r = await s("data?org=agrinas"); check("staff has no Warden access (role lacks it)", r.status === 403);
+// Contract §11.2: no app permission -> no code at all; the callback carries access_denied/no_app_access.
+const denied = new URL(s.cb);
+check("staff has no Warden access: no_app_access, no code", denied.searchParams.get("error_description") === "no_app_access" && !denied.searchParams.get("code"));
+r = await s("data?org=agrinas"); check("staff has no Warden session (401)", r.status === 401);
 
 s = await login("nexus", "owner@bangchak.test");
 [, d] = await s.json("data?org=bangchak"); check("bangchak owner sees only Bangchak", JSON.stringify(d).includes("BCP-0007"));
@@ -57,6 +61,6 @@ if (process.env.CHECK_PUBLIC !== "0") {
     const pr = await fetch(PUB + p, { redirect: "manual" }); check(`public GET ${p} -> ${want}`, pr.status === want, `got ${pr.status}`);
   }
 }
-r = await fetch(`${A}/v1/apps/evil`, { method: "PUT", headers: { "content-type": "application/json", authorization: "Bearer nope" }, body: '{"audience":"x","permissions":{}}' });
+r = await fetch(`${A}/v1/apps/evil`, { method: "PUT", headers: { "content-type": "application/json", authorization: "Bearer nope" }, body: '{"permissions":{}}' });
 check("registry rejects bad token 401", r.status === 401);
 console.log(fail ? `${fail} FAILED` : "ALL PASS"); process.exit(fail ? 1 : 0);

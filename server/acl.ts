@@ -2,7 +2,7 @@
 // Effective permission in a token = (member's role permissions) ∩ (registered catalog) ∩ (org ceiling).
 import { createAccessControl } from "better-auth/plugins/access"
 import { defaultStatements, ownerAc, adminAc, memberAc } from "better-auth/plugins/organization/access"
-import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api"
+import { APIError, getSessionFromCtx } from "better-auth/api"
 import { pool } from "./db.ts"
 
 type Perms = Record<string, string[]>
@@ -25,8 +25,31 @@ export async function migrate() {
     create table if not exists acl_app (app text primary key, audience text unique not null, updated_at timestamptz not null default now());
     create table if not exists acl_permission (app text not null references acl_app on delete cascade, resource text not null, action text not null, primary key (resource, action));
     create table if not exists acl_org_ceiling (org_id text not null, resource text not null, action text not null, primary key (org_id, resource, action));
-    create table if not exists acl_audit (at timestamptz not null default now(), actor text not null, what text not null, detail jsonb);`)
+    create table if not exists acl_audit (at timestamptz not null default now(), actor text not null, what text not null, detail jsonb);
+    alter table acl_app add column if not exists client_id text unique;`)
+  await pool.query(AUDIT_TRIGGERS)
 }
+
+// CONSOLE §4.2: the change and its audit row commit together, by construction. The actor/op come from the
+// transaction-local settings db.ts writes on the same connection. Privileged tables refuse unattributed writes.
+const AUDITED: Record<string, "privileged" | "open"> = {
+  user: "open", session: "open", organization: "privileged", member: "privileged", invitation: "privileged",
+  organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthRefreshToken: "open",
+  acl_app: "privileged", acl_permission: "privileged", acl_org_ceiling: "privileged",
+}
+const AUDIT_TRIGGERS = `
+  create table if not exists audit_event (id bigserial primary key, at timestamptz not null default clock_timestamp(),
+    tbl text not null, op text not null, actor text, operation text, row_id text);
+  create or replace function noov_audit() returns trigger language plpgsql as $$
+  declare a text := coalesce(current_setting('noov.actor', true), '');
+  begin
+    if a = '' and TG_ARGV[0] = 'privileged' then raise exception 'unattributed write to %', TG_TABLE_NAME; end if;
+    insert into audit_event (tbl, op, actor, operation, row_id) values (TG_TABLE_NAME, TG_OP, nullif(a, ''),
+      nullif(current_setting('noov.op', true), ''), (select coalesce(j->>'id', j->>'org_id', j->>'app') from (select case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end j) x));
+    return null;
+  end $$;
+  ${Object.entries(AUDITED).map(([t, k]) => `drop trigger if exists noov_audit on "${t}";
+  create trigger noov_audit after insert or update or delete on "${t}" for each row execute function noov_audit('${k}');`).join("\n")}`
 
 export async function audit(actor: string, what: string, detail: unknown) {
   await pool.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, what, JSON.stringify(detail)])
@@ -47,10 +70,15 @@ export async function loadCatalog() {
 const NAME = /^[a-z][a-z0-9_-]{1,31}$/
 export class AclInputError extends Error {}
 
-/** Desired-state registration: the app's full permission list replaces its previous one. */
-export async function registerApp(app: string, audience: string, permissions: Perms) {
+/** Create the app binding (§8.0): immutable audience, exactly one client. Called by `cli app create`. */
+export async function createApp(app: string, audience: string, clientId: string) {
   if (!NAME.test(app)) throw new AclInputError("bad app name")
   if (!/^https?:\/\//.test(audience)) throw new AclInputError("audience must be an http(s) URL")
+  await pool.query(`insert into acl_app (app, audience, client_id) values ($1,$2,$3)`, [app, audience, clientId])
+}
+
+/** Desired-state registration: the app's full permission list replaces its previous one. The app must exist (§8.0). */
+export async function registerApp(app: string, permissions: Perms) {
   const rows: Array<[string, string]> = []
   for (const [res, acts] of Object.entries(permissions)) {
     if (!NAME.test(res) || !acts.every((a) => NAME.test(a))) throw new AclInputError(`bad permission ${res}`)
@@ -59,10 +87,11 @@ export async function registerApp(app: string, audience: string, permissions: Pe
   const c = await pool.connect()
   try {
     await c.query("begin")
-    await c.query(`insert into acl_app (app, audience) values ($1,$2) on conflict (app) do update set audience = $2, updated_at = now()`, [app, audience])
+    const { rowCount } = await c.query(`update acl_app set updated_at = now() where app = $1`, [app])
+    if (!rowCount) throw new AclInputError(`unknown app ${app}`)
     await c.query(`delete from acl_permission where app = $1`, [app])
     for (const [r, a] of rows) await c.query(`insert into acl_permission values ($1,$2,$3)`, [app, r, a])
-    await c.query(`insert into acl_audit (actor, what, detail) values ($1,'register',$2)`, [`app:${app}`, JSON.stringify({ audience, permissions })])
+    await c.query(`insert into acl_audit (actor, what, detail) values ($1,'register',$2)`, [`app:${app}`, JSON.stringify({ permissions })])
     await c.query("commit")
   } catch (e) {
     await c.query("rollback")
@@ -98,8 +127,9 @@ export async function ceiling(orgId: string) {
 
 const split = (p: string) => [p.slice(0, p.lastIndexOf(":")), p.slice(p.lastIndexOf(":") + 1)] as const
 
-/** Role writes: only registered permissions, only within the org ceiling. Better Auth blocks self-escalation itself. */
-export const roleGuard = createAuthMiddleware(async (ctx) => {
+/** Role writes: only registered permissions, only within the org ceiling. Better Auth blocks self-escalation itself.
+ *  Called from guards.ts beforeHook (the single hooks.before). */
+export async function roleGuard(ctx: any) {
   if (!["/organization/create-role", "/organization/update-role"].includes(ctx.path)) return
   await loadCatalog()
   const perm: Perms = ctx.body?.permission ?? ctx.body?.data?.permission ?? {}
@@ -115,7 +145,7 @@ export const roleGuard = createAuthMiddleware(async (ctx) => {
   await audit(session?.user.email ?? "unknown", ctx.path === "/organization/create-role" ? "role.create" : "role.update", {
     orgId, role: ctx.body?.role ?? ctx.body?.roleName, permission: perm,
   })
-})
+}
 
 /** Per org: role names and effective permissions. `audiences` limits permissions to those apps (tokens); null = all apps. */
 export async function orgAccess(userId: string, audiences: string[] | null) {

@@ -2,7 +2,9 @@ import { betterAuth } from "better-auth"
 import { admin, genericOAuth, jwt, openAPI, organization } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
 import { pool } from "./db.ts"
-import { ac, roles, roleGuard, orgAccess } from "./acl.ts"
+import { ac, roles, orgAccess } from "./acl.ts"
+import { issuer, origin, sign as signWithKeyTable } from "./keys.ts"
+import { beforeHook, hashSecret, organizationHooks, verifySecret } from "./guards.ts"
 
 const env = process.env
 const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
@@ -26,8 +28,14 @@ const authentik = ssoEnabled
     }] })]
   : []
 
+// Option B (§6.1a): the same Better Auth serves every allow-listed service host under /auth/*; the issuer stays pinned.
+const allowedHosts = list(env.ALLOWED_HOSTS)
+const baseURL = allowedHosts.length
+  ? { allowedHosts, fallback: env.BETTER_AUTH_URL, protocol: (env.BASE_PROTOCOL ?? "https") as "https" | "http" }
+  : env.BETTER_AUTH_URL
+
 export const auth = betterAuth({
-  baseURL: env.BETTER_AUTH_URL,
+  baseURL,
   secret: env.BETTER_AUTH_SECRET,
   database: pool,
   trustedOrigins: list(env.TRUSTED_ORIGINS),
@@ -36,20 +44,30 @@ export const auth = betterAuth({
   emailAndPassword: { enabled: true, disableSignUp: true, minPasswordLength: 12 },
   // Browser session at noovoleum-auth: 7 days, extended once a day while used.
   session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600 },
-  hooks: { before: roleGuard },
+  ...(env.COOKIE_DOMAIN && { advanced: { crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN } } }),
+  hooks: { before: beforeHook },
   plugins: [
-    jwt(),
+    // §4.2: our key table + our JWKS route (remoteUrl disables the built-in one) + our signer (not_before aware).
+    jwt({ jwks: { remoteUrl: `${issuer}/jwks`, keyPairConfig: { alg: "ES256" } }, jwt: { issuer, sign: signWithKeyTable } }),
     admin(),
     openAPI({ disableDefaultReference: true }),
-    organization({ allowUserToCreateOrganization: (u) => u.role === "admin", ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true } }),
+    organization({
+      allowUserToCreateOrganization: (u) => u.role === "admin", ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true },
+      organizationHooks: organizationHooks as never,
+    }),
     oauthProvider({
       loginPage: "/sign-in",
       consentPage: "/consent",
-      scopes: ["openid", "profile", "email", "offline_access"],
-      resources: list(env.RESOURCES),
+      scopes: ["openid", "profile", "email", "offline_access", "apps:register", "decisions"],
+      // App audiences + the two machine audiences (§8.1, §7.4).
+      resources: [...list(env.RESOURCES), `${origin}/v1/apps`, `${origin}/v1/decisions`],
       accessTokenExpiresIn: accessTokenTtl,
       refreshTokenExpiresIn: refreshTokenTtl,
       refreshTokenReuseInterval: 10, // multi-tab / multi-pod refresh races get the same response replayed
+      // Only platform admins manage clients (also required before machine scopes can be granted).
+      clientPrivileges: ({ user }) => (user as { role?: string } | undefined)?.role === "admin",
+      // Two concurrently valid secrets for rotation (§8.0.3): the column holds "new [old]" hashes.
+      storeClientSecret: { hash: hashSecret, verify: verifySecret },
       customIdTokenClaims: claims,
       customAccessTokenClaims: claims,
       customUserInfoClaims: claims,

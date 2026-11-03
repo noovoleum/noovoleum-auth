@@ -8,6 +8,7 @@
     "build:server": "bun build server/main.ts server/cli.ts demo/bff.ts --root . --target=node --outdir dist/server --external pg-native",
     "build": "bun run build:web && bun run build:server",
     "typecheck": "tsc --noEmit",
+    "proofs": "bun run build:server && bun test test/proofs.test.ts --timeout 60000",
     "start": "node dist/server/server/main.js"
   },
   "dependencies": {

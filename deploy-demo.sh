@@ -15,7 +15,6 @@ BETTER_AUTH_URL=$PUB
 PUBLIC_URL=$PUB
 TRUSTED_ORIGINS=$PUB
 BETTER_AUTH_SECRET=$(rnd 40)
-ACL_REGISTER_TOKEN=$(rnd 32)
 PASSWORD=demo-$(rnd 12)
 PORT=3998
 MOCK_PORT=4001
@@ -48,7 +47,8 @@ if ! docker exec noov-auth-demo-pg psql -U postgres -tAc "select 1 from \"user\"
   $NODE dist/server/server/cli.js ceiling agrinas '{"nexus:box":["read","command"],"nexus:telemetry":["read"],"ucoapp:station":["read"],"wellspring:report":["read","export"],"warden:run":["read","dispatch"],"warden:invoice":["read"]}' >/dev/null
   $NODE dist/server/server/cli.js ceiling bangchak '{"nexus:box":["read"],"wellspring:report":["read"]}' >/dev/null
   for app in nexus warden wellspring ucoapp; do
-    OUT=$(ADMIN_EMAIL=admin@noovoleum.test RESOURCE=$PUB/apps/$app $NODE dist/server/server/cli.js client "$app (demo)" "$PUB/apps/$app/cb")
+    # §8.0: one app = one confidential client (login + machine scopes apps:register, decisions); secret shown once.
+    OUT=$(ADMIN_EMAIL=admin@noovoleum.test $NODE dist/server/server/cli.js app create "$app" --audience "$PUB/apps/$app" --redirect "$PUB/apps/$app/cb")
     U=$(echo "$app" | tr a-z A-Z)
     J='const o=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(o.client_id+" "+o.client_secret)'
     read -r CID CSEC < <(printf '%s' "$OUT" | tail -1 | $NODE -e "$J")

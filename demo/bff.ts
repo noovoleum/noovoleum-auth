@@ -199,14 +199,27 @@ const Routes = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("POST", "/apps/:app/api/logout", logout)
 }))
 
+const PUB_ORIGIN = new URL(PUB).origin
+async function machineToken(app: string, resource: string) {
+  const [id, secret] = creds(app)
+  const r = await fetch(`${INT}/api/auth/oauth2/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", authorization: "Basic " + Buffer.from(`${id}:${secret}`).toString("base64") },
+    body: new URLSearchParams({ grant_type: "client_credentials", scope: "apps:register", resource }),
+  })
+  if (!r.ok) throw new Error(`machine token ${app}: ${r.status}`)
+  return ((await r.json()) as { access_token: string }).access_token
+}
+
 async function registerAll() {
   for (const [app, a] of Object.entries(APPS)) {
     for (let i = 0; ; i++) {
-      const r = await fetch(`${INT}/v1/apps/${app}`, {
+      // §8.6: the app's own client gets a machine token for the registration audience, then PUTs its manifest.
+      const r = await machineToken(app, `${PUB_ORIGIN}/v1/apps`).then((t) => fetch(`${INT}/v1/apps/${app}`, {
         method: "PUT",
-        headers: { "content-type": "application/json", authorization: `Bearer ${env.ACL_REGISTER_TOKEN}` },
-        body: JSON.stringify({ audience: aud(app), permissions: a.permissions }),
-      }).catch(() => null)
+        headers: { "content-type": "application/json", authorization: `Bearer ${t}` },
+        body: JSON.stringify({ permissions: a.permissions }),
+      })).catch(() => null)
       if (r?.ok) { console.log(`registered ${app}`); break }
       if (i > 30) throw new Error(`register ${app} failed: ${r?.status}`)
       await new Promise((ok) => setTimeout(ok, 1000))

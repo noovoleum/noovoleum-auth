@@ -2,6 +2,10 @@
 // Proves: runtime app registration, per-org dynamic roles, org ceiling, permissions in the access token, live role edits.
 import crypto from "node:crypto";
 const B = process.env.AUTH_URL ?? "http://localhost:3999", [cid, cs] = process.argv.slice(2), AUD = "http://localhost:4000";
+// §8.0/§8.1: the app's own client (from `cli app create`) gets a machine token for the registration audience.
+const machine = async () => (await (await fetch(`${B}/api/auth/oauth2/token`, { method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded", authorization: "Basic " + Buffer.from(`${cid}:${cs}`).toString("base64") },
+  body: new URLSearchParams({ grant_type: "client_credentials", scope: "apps:register", resource: `${B}/v1/apps` }) })).json()).access_token;
 let fail = 0;
 const check = (name, ok, extra = "") => { console.log(`${ok ? "PASS" : "FAIL"} ${name} ${extra}`); if (!ok) fail++; };
 const J = { "content-type": "application/json", origin: B };
@@ -12,11 +16,12 @@ async function signIn(email, password) {
 const call = (cookie, path, body) => fetch(`${B}${path}`, { method: body === undefined ? "GET" : "POST", headers: { ...J, cookie }, body: body && JSON.stringify(body) });
 const PW = "correct-horse-battery";
 
-// 1. app registration needs the token, then lands in the catalog with no restart
-let r = await fetch(`${B}/v1/apps/nexus`, { method: "PUT", headers: J, body: JSON.stringify({ audience: AUD, permissions: {} }) });
+// 1. app registration needs the app's machine token, then lands in the catalog with no restart
+let r = await fetch(`${B}/v1/apps/nexus`, { method: "PUT", headers: J, body: JSON.stringify({ permissions: {} }) });
 check("register without token -> 401", r.status === 401, r.status);
-const reg = (permissions) => fetch(`${B}/v1/apps/nexus`, { method: "PUT", headers: { ...J, authorization: `Bearer ${process.env.ACL_REGISTER_TOKEN}` },
-  body: JSON.stringify({ audience: AUD, permissions }) });
+const mt = await machine();
+const reg = (permissions) => fetch(`${B}/v1/apps/nexus`, { method: "PUT", headers: { ...J, authorization: `Bearer ${mt}` },
+  body: JSON.stringify({ permissions }) });
 r = await reg({ box: ["read", "command"], firmware: ["deploy"] });
 check("register nexus -> 200", r.status === 200, JSON.stringify(await r.json()));
 r = await reg({ "Box!": ["read"] }); check("bad permission name -> 400", r.status === 400, r.status);

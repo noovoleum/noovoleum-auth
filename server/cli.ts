@@ -1,44 +1,95 @@
 // Admin bootstrap. Secrets via env only, never argv.
 //   PASSWORD=... cli user <email> <name> [admin]
 //   ADMIN_EMAIL=... PASSWORD=... RESOURCE=<audience> cli client <name> <redirect_uri>...   -> {"client_id","client_secret"}
+//   ADMIN_EMAIL=... PASSWORD=... cli app create <app> --audience <url> [--redirect <uri>]...  -> {"app","client_id","client_secret"}
+//   ADMIN_EMAIL=... PASSWORD=... cli app rotate-secret <app>   -> {"client_secret"}; old secret stays valid until `app revoke-old <app>`
 //   cli org <slug> <name> <owner-email> | cli member <org-slug> <email> <role> | cli ceiling <org-slug> <json>
 import { getMigrations } from "better-auth/db/migration"
+import { generateRandomString } from "better-auth/crypto"
 import { auth } from "./auth.ts"
-import { pool } from "./db.ts"
-import { migrate, loadCatalog, setCeiling } from "./acl.ts"
+import { asActor, pool } from "./db.ts"
+import { migrate, loadCatalog, setCeiling, createApp } from "./acl.ts"
+import { addKey, migrateKeys, origin } from "./keys.ts"
+import { hashSecret } from "./guards.ts"
 
 const [cmd, ...a] = process.argv.slice(2)
 const env = process.env
-await (await getMigrations(auth.options)).runMigrations()
-await migrate()
-await loadCatalog()
-const one = async (sql: string, v: string) => (await pool.query<{ id: string }>(sql, [v])).rows[0]?.id ?? (() => { throw new Error(`not found: ${v}`) })()
-const orgId = (slug: string) => one(`select id from organization where slug = $1`, slug)
-const userId = (email: string) => one(`select id from "user" where email = $1`, email)
+const flag = (name: string) => a.flatMap((v, i) => (v === name && a[i + 1] ? [a[i + 1]!] : []))
 
-if (cmd === "user") {
-  if (!env.PASSWORD) throw new Error("set PASSWORD env")
-  const { user } = await auth.api.createUser({ body: { email: a[0]!, name: a[1]!, password: env.PASSWORD, role: (a[2] ?? "user") as "user" } })
-  console.log(user.id)
-} else if (cmd === "client") {
-  // Clients are owned by a user: act as an admin session. First-party clients skip consent; the secret is shown once.
-  const res = await auth.api.signInEmail({ body: { email: env.ADMIN_EMAIL!, password: env.PASSWORD! }, asResponse: true })
-  if (!res.ok) throw new Error(`admin sign-in failed: ${res.status}`)
-  const headers = new Headers({ cookie: res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ") })
-  const c = await auth.api.adminCreateOAuthClient({ headers, body: {
-    client_name: a[0]!, redirect_uris: a.slice(1), post_logout_redirect_uris: a.slice(1).map((u) => new URL("/apps/", u).toString()),
-    skip_consent: true, enable_end_session: true, token_endpoint_auth_method: "client_secret_basic",
-    grant_types: ["authorization_code", "refresh_token"], ...(env.RESOURCE && { resources: [env.RESOURCE] }),
-  } as never }) as { client_id: string; client_secret: string }
-  console.log(JSON.stringify({ client_id: c.client_id, client_secret: c.client_secret }))
-} else if (cmd === "org") {
-  console.log((await auth.api.createOrganization({ body: { slug: a[0]!, name: a[1]!, userId: await userId(a[2]!) } }))?.id)
-} else if (cmd === "member") {
-  console.log((await auth.api.addMember({ body: { organizationId: await orgId(a[0]!), userId: await userId(a[1]!), role: a[2]! as "member" } }))?.id)
-} else if (cmd === "ceiling") {
-  await setCeiling(await orgId(a[0]!), JSON.parse(a[1]!), "cli")
-  console.log("ok")
-} else {
-  console.log("commands: user | client | org | member | ceiling")
-}
+// CLI writes are attributed (CONSOLE §4.2) and count as platform-admin actions.
+await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a[0] ?? ""}`.trim(), system: true }, async () => {
+  await (await getMigrations(auth.options)).runMigrations()
+  await migrate()
+  await migrateKeys()
+  await loadCatalog()
+  const one = async (sql: string, v: string) => (await pool.query<{ id: string }>(sql, [v])).rows[0]?.id ?? (() => { throw new Error(`not found: ${v}`) })()
+  const orgId = (slug: string) => one(`select id from organization where slug = $1`, slug)
+  const userId = (email: string) => one(`select id from "user" where email = $1`, email)
+  // Clients are owned by a user: act as an admin session.
+  const adminHeaders = async () => {
+    const res = await auth.api.signInEmail({ body: { email: env.ADMIN_EMAIL!, password: env.PASSWORD! }, asResponse: true })
+    if (!res.ok) throw new Error(`admin sign-in failed: ${res.status}`)
+    return new Headers({ cookie: res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ") })
+  }
+
+  if (cmd === "user") {
+    if (!env.PASSWORD) throw new Error("set PASSWORD env")
+    const { user } = await auth.api.createUser({ body: { email: a[0]!, name: a[1]!, password: env.PASSWORD, role: (a[2] ?? "user") as "user" } })
+    console.log(user.id)
+  } else if (cmd === "client") {
+    // First-party clients skip consent; the secret is shown once.
+    const c = await auth.api.adminCreateOAuthClient({ headers: await adminHeaders(), body: {
+      client_name: a[0]!, redirect_uris: a.slice(1), post_logout_redirect_uris: a.slice(1).map((u) => new URL("/apps/", u).toString()),
+      skip_consent: env.SKIP_CONSENT !== "0", enable_end_session: true, token_endpoint_auth_method: "client_secret_basic",
+      grant_types: ["authorization_code", "refresh_token"], ...(env.RESOURCE && { resources: [env.RESOURCE] }),
+    } as never }) as { client_id: string; client_secret: string }
+    console.log(JSON.stringify({ client_id: c.client_id, client_secret: c.client_secret }))
+  } else if (cmd === "app" && a[0] === "create") {
+    // §8.0: app id + immutable audience + ONE confidential client bound to it, machine scopes apps:register + decisions.
+    const app = a[1]!, audience = flag("--audience")[0]
+    if (!audience) throw new Error("--audience <url> is required")
+    const redirects = flag("--redirect")
+    // The app's audience must be an OAuth resource the client is linked to (§8.1.2); create it if the config didn't.
+    const headers = await adminHeaders()
+    await auth.api.adminCreateOAuthResource({ headers, body: { identifier: audience, name: app } as never }).catch((e: Error) => {
+      if (!/already exists/.test(String((e as { body?: { error_description?: string } }).body?.error_description ?? e.message))) throw e
+    })
+    const c = await auth.api.adminCreateOAuthClient({ headers, body: {
+      client_name: app, token_endpoint_auth_method: "client_secret_basic",
+      grant_types: ["client_credentials", ...(redirects.length ? ["authorization_code", "refresh_token"] : [])],
+      ...(redirects.length && { redirect_uris: redirects, skip_consent: true, enable_end_session: true,
+        post_logout_redirect_uris: redirects.map((u) => new URL("/apps/", u).toString()) }),
+      client_credentials_scopes: ["apps:register", "decisions"],
+      resources: [audience, `${origin}/v1/apps`, `${origin}/v1/decisions`],
+    } as never }) as { client_id: string; client_secret: string }
+    await createApp(app, audience, c.client_id)
+    console.log(JSON.stringify({ app, client_id: c.client_id, client_secret: c.client_secret }))
+  } else if (cmd === "app" && (a[0] === "rotate-secret" || a[0] === "revoke-old")) {
+    // §8.0.3: two concurrently valid secrets. The column stores "<new hash> <old hash>" (guards.ts verifySecret).
+    const { rows: [row] } = await pool.query<{ client_id: string; secret: string }>(
+      `select c."clientId" client_id, c."clientSecret" secret from acl_app a join "oauthClient" c on c."clientId" = a.client_id where a.app = $1`, [a[1]])
+    if (!row) throw new Error(`unknown app ${a[1]}`)
+    const current = row.secret.split(" ")[0]!
+    if (a[0] === "revoke-old") {
+      await pool.query(`update "oauthClient" set "clientSecret" = $1, "updatedAt" = now() where "clientId" = $2`, [current, row.client_id])
+      console.log("ok")
+    } else {
+      const secret = generateRandomString(32, "a-z", "A-Z")
+      await pool.query(`update "oauthClient" set "clientSecret" = $1, "updatedAt" = now() where "clientId" = $2`, [`${hashSecret(secret)} ${current}`, row.client_id])
+      console.log(JSON.stringify({ client_secret: secret }))
+    }
+  } else if (cmd === "key" && a[0] === "rotate") {
+    // §4.2: publish now, sign from not_before (default 24 h).
+    console.log(await addKey(Number(a[1] ?? 86400)))
+  } else if (cmd === "org") {
+    console.log((await auth.api.createOrganization({ body: { slug: a[0]!, name: a[1]!, userId: await userId(a[2]!) } }))?.id)
+  } else if (cmd === "member") {
+    console.log((await auth.api.addMember({ body: { organizationId: await orgId(a[0]!), userId: await userId(a[1]!), role: a[2]! as "member" } }))?.id)
+  } else if (cmd === "ceiling") {
+    await setCeiling(await orgId(a[0]!), JSON.parse(a[1]!), "cli")
+    console.log("ok")
+  } else {
+    console.log("commands: user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling")
+  }
+})
 await pool.end()
