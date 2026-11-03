@@ -1,6 +1,6 @@
 # noovoleum-auth contract v1 (DRAFT R1)
 
-Status: DRAFT R1. It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
+Status: DRAFT R1.1 (R2 security+consumers fixes applied). It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
 shows where each finding went. It becomes normative once tagged `contract-v1.0.0`, and the tag is gated
 on §15. Keywords per RFC 2119.
 Companion: `CONSOLE.md` (system console). §11 replaces `REGISTRATION.md`.
@@ -146,11 +146,14 @@ the token carries two entries for the same org id: one `org`, one `subtree`.
 
 A consumer authorizes "permission P on org X" iff:
 - some entry has `id == X` and contains P; **or**
-- some entry with `scope: "subtree"` contains P, and its `id` is in X's path.
+- some entry with `scope: "subtree"` contains P, its `id` is in X's path, **and** X is `active` and P
+  is within X's effective ceiling (every ceiling on X's path).
 
-X's path comes from the consumer's own org data, or from `GET /v1/orgs/{id}` (bearer token,
-audience-bound). The packages expose `can(claims, X, P, pathOf)`; they never fall back to "the user's
-first org".
+For the subtree case the consumer needs X's facts. They come from `GET /v1/orgs/{id}` (bearer token,
+audience-bound), which returns `{ id, path, status, ceiling: [permissions for this audience],
+revision, expires_at }`, cached no longer than `expires_at` (≤ 300 s). The packages expose
+`can(claims, X, P, orgFacts)`. They fail closed if the facts are missing or expired, and they never
+fall back to "the user's first org".
 
 ### 4.5 Size budget
 The complete signed compact JWT MUST be ≤ 6144 bytes. If `orgs` would exceed that, the server emits
@@ -182,7 +185,22 @@ The complete signed compact JWT MUST be ≤ 6144 bytes. If `orgs` would exceed t
   every `*.noovoleum.com` service.
 - Hosts outside `noovoleum.com` (e.g. a partner-branded domain) use the standard redirect to
   `auth.noovoleum.com`. Nothing else differs.
-- Passkeys use WebAuthn RP ID `noovoleum.com`, so one passkey works on every service.
+- Passkeys use WebAuthn RP ID `noovoleum.com`, so one passkey works on every service. Verification
+  checks the RP ID **and** that the origin is one of the exact allow-listed HTTPS service origins;
+  other origins use the canonical redirect.
+
+### 6.1a Server configuration (normative, so two implementers build the same thing)
+| Setting | Value |
+|---|---|
+| `jwt.jwt.issuer` | pinned to the §4.2 issuer (never derived from the request) |
+| `basePath` | `/api/auth` on the canonical host |
+| Service alias | ingress rewrites `{service}/auth/*` → noovoleum-auth `/api/auth/*` (API) and `/auth/ui/*` (template); exact host allow-list, HTTPS only; `Host` is trusted only from the edge |
+| Login / consent / onboarding / reset pages | all under `/auth/` (e.g. `/auth/sign-in`), so they stay on the service domain; signed `oauth_query` is carried across every factor step and continuation |
+| Token, userinfo, discovery, JWKS | **canonical host only** (`auth.noovoleum.com`). BFFs call them server-to-server, so the userinfo audience is always the canonical one |
+| Cookies | `crossSubDomainCookies: { enabled: true, domain: "noovoleum.com" }`, `__Secure-` prefix, `Secure`, `HttpOnly`, `SameSite=Lax` |
+
+Release vector: sign in on service A, authorize and refresh on service B, use one passkey on both;
+the issuer is identical everywhere.
 
 ### 6.2 Flow
 - Authorization code + PKCE (S256), started by the service BFF.
@@ -217,14 +235,18 @@ The complete signed compact JWT MUST be ≤ 6144 bytes. If `orgs` would exceed t
    Ending a session revokes its refresh tokens. Introspection returns `active:false` in those cases.
 4. **Permission changes and sensitive actions.** Authorization changes reach tokens at the next refresh
    (≤ 300 s). **Introspection is not an authorization check.** Sensitive actions (firmware deploy, box
-   command, dispatch, approvals) MUST call `POST /v1/decisions` with `{sub, org, permission}`:
-   - client-authenticated, with the audience taken from the client;
-   - response `{allow, revision}`;
-   - an outage or error means deny.
+   command, dispatch, approvals) MUST call `POST /v1/decisions`:
+   - client-authenticated; the body carries the **user's current access token** plus `{org, permission}`
+     (no free-form `sub`);
+   - the server verifies that the token was issued to this client, that its `sid` session is still
+     live, that the user is not banned, that no `act` is present, and that the §11.2 guard holds;
+     then it evaluates P on `org` with current data;
+   - response `{allow, revision}`; an outage or error means deny.
 5. **Logout.** The service:
    1. drops its own session;
    2. revokes its refresh token (RFC 7009);
-   3. calls `POST /v1/sessions/{sid}/end` (client-authenticated).
+   3. calls `POST /v1/sessions/{sid}/end` (client-authenticated). The server accepts it only if this
+      client holds a grant (refresh token or recent ID token) bound to that `sid`; otherwise → 403.
 
    That ends the shared session, fires back-channel logout to other clients holding that `sid`, and
    triggers rule 3.
@@ -238,6 +260,8 @@ include_empty_orgs? }`.
    binding (`azp` ↔ `{app}`), so app A can never register app B.
 2. **Audience.** A platform admin sets `audience` once, when the app is created, and it is immutable.
    Moving an app means a new app binding plus an overlap plan. The audience is not part of the PUT body.
+   Creating or changing a client/app binding MUST validate that the app's audience is exactly the
+   client's linked OAuth resource and that the binding is unique; mismatches fail before activation.
 3. **Concurrency.**
    - Create with `If-None-Match: *`.
    - Updates require `If-Match`: missing → 428, mismatch → 412.
@@ -256,7 +280,8 @@ include_empty_orgs? }`.
 - **Signing.**
   - Standard Webhooks headers: `webhook-id`, `webhook-timestamp`, `webhook-signature`.
   - HMAC-SHA256 over `id.timestamp.raw_body`, with a ±5 min window.
-  - Consumers dedupe ids for ≥ 24 h.
+  - Retries stop after 72 h. Consumers dedupe ids for ≥ 72 h and compare signatures in constant
+    time.
   - Several signatures are allowed during secret rotation.
 - **Envelope:** `{ id, type, schema: 1, subject, subject_version, occurred_at, data }`.
 - **Events are hints.**
@@ -289,9 +314,18 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
 
 1. **An account is not access.** One identity per person: a verified email and a stable `sub`. Access to
    app X exists only through an `active` org membership with ≥ 1 effective permission for X.
-2. **Authorize gate.** Without such a membership, no tokens are issued. The flow redirects back with
-   `error=access_denied&error_description=no_app_access`, and the service shows its own no-access or
-   onboarding screen. This uses the Better Auth oauth-provider `postLogin.shouldRedirect` hook; no fork.
+2. **App-access guard.** A server-side guard evaluates current effective membership for the
+   provider-validated client and its application resource **before code issuance, before code
+   exchange, and before every refresh**. Without such a membership, no tokens are issued:
+   - on authorize, the redirect carries `error=access_denied&error_description=no_app_access` plus the
+     original `state` and `iss`; `prompt=none` also fails closed;
+   - on code exchange and refresh, the response is `invalid_grant`.
+
+   The service shows its own no-access or onboarding screen. It is implemented as an oauth-provider
+   extension, which receives the validated client and resources (OP:405–417), plus `/oauth2/token`
+   hooks; no fork. `postLogin` may route onboarding but is **not** the security gate, and a cleared
+   continuation never exempts the guard. Vectors: already signed in, direct authorize, continuation,
+   consent, membership removed before code exchange, membership removed before refresh.
 3. **The apps an org can use are set by its ceiling.** Self-serve orgs are created under the app's
    `pool` org (e.g. `traceability-customers`, ceiling `traceability:*` only). Because ceilings nest
    (§3.5), other apps are structurally unreachable.
@@ -301,8 +335,17 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
    - `self_serve_org`: anyone with a verified email creates their own org under the pool and becomes
      its owner.
 
-   It is enforced server-side on `/sign-up/*`, never only in the template: sign-up requires an
-   invitation token or a `self_serve_org` client context. Initial settings: traceability =
+   It is enforced server-side, never only in the template, at **one account-creation choke point**:
+   the `databaseHooks.user.create.before` hook. Every path that creates a user (email sign-up, social
+   or IdP link, admin create, invitation accept) passes through it. A creation is allowed only with
+   one of:
+   - a valid invitation token;
+   - a signed, server-issued sign-up context naming a `self_serve_org` client;
+   - the Authentik IdP (staff JIT, §11.7);
+   - a platform-admin action.
+
+   The sign-up context is signed by the server when the template starts the flow; a client id taken
+   from the request is never trusted. Vectors cover each path plus a forged context. Initial settings: traceability =
    `self_serve_org`; dashboard, operations, warden and nexus = `closed`.
 5. **Invitations** are single-use, expire after 7 days, are bound to the email, revocable and audited.
    People with an existing account accept by signing in, so no second account is created. Accepting
@@ -334,11 +377,21 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
    and from noovoleum-auth side by side.
 2. **Tokens move with the cutover.** Tokens move from browser storage to the BFF in the same cutover,
    not before.
-3. **Casbin stays in backend-go.** It remains the local enforcer, and its policy input becomes the
-   token's `permissions` for the request's org, so no role-sync job is needed. Existing catalog names
-   map 1:1 (`admin.menus:read` → `dashboard:admin.menus:read`).
-4. **Email OTP from day one.** It is a supported login step from the start (§6.2).
-5. **Demo BFF uses org ids.** It switches from slugs to org ids, so it teaches the right pattern.
+3. **backend-go authorization.** Per-token grants are never written into the shared persistent Casbin
+   enforcer, because that would mix users. Either the Go package's `can()` replaces the Casbin check on
+   migrated routes, or a request-local Casbin adapter is used. Existing catalog names map 1:1
+   (`admin.menus:read` → `dashboard:admin.menus:read`). backend-go's `noov` / `noov/<country>` domains
+   map to org ids through a table it owns. Subtree data-scope widening replaces `IsSuperadmin` checks.
+   Legacy authority stays isolated during dual acceptance.
+4. **traceability** changes before it counts as a conforming consumer:
+   - add the `typ`, `nv` and `nv_crit` checks;
+   - leeway ≤ 30 s;
+   - refetch on an unknown `kid` at most once per 60 s;
+   - audience = its resource URL (not the string `traceability`).
+5. **Email OTP from day one.** It is a supported login step from the start (§6.2).
+6. **Demo BFF uses org ids.** It switches from slugs to org ids, so it teaches the right pattern.
+7. **Evidence gate.** Items 3, 4 and 6 are evidence gates for claiming a first consumer under §15:
+   cross-tenant and concurrent-user vectors must pass. They are not assumed done.
 
 ## 14. Open questions
 - **Q-R1:** Do self-serve traceability orgs go live immediately, or stay `pending_review` until checked?
