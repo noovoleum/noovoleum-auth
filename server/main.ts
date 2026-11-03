@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, refreshTokenTtl, ssoEnabled } from "./auth.ts"
-import { AclInputError, audit, ceiling, loadCatalog, migrate, orgAccess, registerApp, setCeiling } from "./acl.ts"
+import { AclInputError, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, setCeiling } from "./acl.ts"
 import { asActor, pool } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin } from "./keys.ts"
 import { verifyClientBasic, verifyMachineToken } from "./guards.ts"
@@ -110,8 +110,9 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
     let web = yield* HttpServerRequest.toWeb(req)
     const url = new URL(web.url)
     if (url.pathname.startsWith("/auth/")) {
-      // §5/§6.1a: the alias exists only on allow-listed service hosts; anything else under /auth/* is 404.
+      // §5/§6.1a: the alias exists only on allow-listed service hosts, and only for public-alias paths (CONSOLE §5, m7).
       if (!aliasHosts.has((req.headers["host"] ?? "").toLowerCase())) return HttpServerResponse.empty({ status: 404 })
+      if (!isPublicAlias(url.pathname.slice("/auth".length))) return HttpServerResponse.empty({ status: 404 })
       url.pathname = `/api${url.pathname}`
       web = new Request(url, web)
     }
@@ -124,6 +125,11 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
   }).pipe(Effect.orDie)
 
 const aliasHosts = new Set((env.ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean))
+if ([...aliasHosts].some((h) => h.includes("*"))) throw new Error("ALLOWED_HOSTS: wildcards are not allowed (exact hosts only)")
+/** CONSOLE §5 public-alias class: sign-in UI flows + OAuth front-channel. Token/userinfo/discovery/JWKS/admin stay canonical. */
+const PUBLIC_ALIAS = [/^\/sign-in\//, /^\/sign-out$/, /^\/get-session$/, /^\/forget-password$/, /^\/reset-password(\/|$)/, /^\/verify-email$/,
+  /^\/oauth2\/(authorize|consent|continue)$/, /^\/oauth2\/public-client(-prelogin)?$/, /^\/oauth2\/callback\//, /^\/callback\//, /^\/\.well-known\/openid-configuration$/]
+const isPublicAlias = (p: string) => PUBLIC_ALIAS.some((r) => r.test(p))
 const json = (status: number, body: unknown) => HttpServerResponse.jsonUnsafe(body, { status })
 
 // §7.5.3: client-authenticated; only a client holding a grant bound to that sid may end it.
@@ -136,9 +142,10 @@ const endSession = (req: HttpServerRequest.HttpServerRequest) =>
       const grant = await pool.query(`select 1 from "oauthRefreshToken" where "clientId" = $1 and "sessionId" = $2 limit 1`, [clientId, sid])
       if (!grant.rowCount) return json(403, { error: "forbidden" })
       const s = await pool.query<{ token: string }>(`select token from session where id = $1`, [sid])
-      // internalAdapter.deleteSession runs the provider's session.delete hooks (back-channel logout) on the way.
-      if (s.rows[0]) await asActor({ actor: `client:${clientId}`, op: "sessions.end" }, async () =>
-        (await auth.$context).internalAdapter.deleteSession(s.rows[0]!.token))
+      // M3: delete inside a Better Auth endpoint context, so the provider's session.delete hooks run: access/refresh
+      // token revocation + back-channel logout to every client holding this sid (§7.5).
+      if (s.rows[0]) await asActor({ actor: `client:${clientId}`, op: "sessions.end" }, () =>
+        auth.api.noovEndSession({ body: { token: s.rows[0]!.token } }))
       return HttpServerResponse.empty({ status: 204 })
     })
   })
@@ -159,7 +166,7 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/api/auth/jwks", db(jwks).pipe(Effect.map((k) => json(200, k))))
   yield* router.add("*", "/api/auth/*", betterAuth)
   yield* router.add("*", "/auth/*", betterAuth)
-  yield* router.add("POST", "/v1/sessions/:sid/end", endSession)
+  yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
   // Lax OIDC clients look for discovery at the origin root.
   yield* router.add("GET", "/.well-known/openid-configuration", HttpServerResponse.redirect(`${issuer}/.well-known/openid-configuration`, { status: 307 }))
   yield* router.add("GET", "/healthz", HttpServerResponse.text("ok"))
@@ -186,11 +193,12 @@ const Main = HttpRouter.serve(Layer.mergeAll(ApiRoutes, Extra, Static, Security)
   Layer.provide(NodeHttpServer.layer(createServer, { port: Number(env.PORT ?? 3998) })),
 )
 
+// M6: in production the server runs as the runtime role with RUN_MIGRATIONS=0; `cli migrate` (owner role) did the DDL.
 const boot = Effect.promise(async () => {
-  await (await getMigrations(auth.options)).runMigrations()
+  const ddl = env.RUN_MIGRATIONS !== "0"
+  if (ddl) await (await getMigrations(auth.options)).runMigrations()
   await asActor({ actor: "system", op: "boot", system: true }, async () => {
-    await migrate()
-    await migrateKeys()
+    if (ddl) { await migrate(); await migrateKeys(); await grantRuntime() }
     await loadCatalog()
     await audit("system", "boot", { version: "0.2.0" })
   })

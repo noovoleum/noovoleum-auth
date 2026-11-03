@@ -16,7 +16,7 @@ Services (Nexus, Warden, ucoapp admin, …) are plain OIDC clients:
 | `BETTER_AUTH_SECRET` | `openssl rand -base64 32` |
 | `RESOURCES` | comma list of API audiences, e.g. `https://nexus-api.noovoleum.com` |
 | `TRUSTED_ORIGINS` | comma list of browser origins allowed to call the auth API |
-| `ACL_REGISTER_TOKEN` | shared secret for app permission registration (CI) |
+| `APP_DB_ROLE` / `RUN_MIGRATIONS` | runtime DB role granted DML only; `RUN_MIGRATIONS=0` when the server runs as it (`cli migrate` runs as the owner role) |
 | `AUTHENTIK_ISSUER`, `AUTHENTIK_CLIENT_ID`, `AUTHENTIK_CLIENT_SECRET` | optional staff SSO |
 
 ## Admin
@@ -30,7 +30,7 @@ Org members/invites/roles afterwards: Better Auth organization + admin APIs.
 
 ## Access control (database-backed, spike)
 Effective permissions in a token = member's roles ∩ registered catalog ∩ org ceiling. No redeploy for any of it.
-- **Apps register** their permission list (desired state, replaces previous): `PUT /v1/apps/{app}` with `Authorization: Bearer $ACL_REGISTER_TOKEN`,
+- **Apps register** their permission list (desired state, replaces previous): `PUT /v1/apps/{app}` with a machine token (`client_credentials`, scope `apps:register`, resource `{origin}/v1/apps`) from the client `cli app create` issued,
   body `{"audience":"https://nexus-api…","permissions":{"box":["read","command"]}}` → stored as `nexus:box:read`, `nexus:box:command`.
 - **Org ceiling** (platform admin only): what an org may ever grant. `PUT /v1/orgs/<id>/ceiling` (`{"permissions":{…}}`) or `node dist/server/server/cli.js ceiling <slug> '<json>'`; `{"*":["*"]}` for the Noovoleum org.
 - **Roles** are per-org data (Better Auth dynamic access control): `/api/auth/organization/{create,update,delete,list}-role`. Writes outside the catalog → 400, outside the ceiling → 403, above the editor's own permissions → 403 (Better Auth).

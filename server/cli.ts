@@ -3,12 +3,13 @@
 //   ADMIN_EMAIL=... PASSWORD=... RESOURCE=<audience> cli client <name> <redirect_uri>...   -> {"client_id","client_secret"}
 //   ADMIN_EMAIL=... PASSWORD=... cli app create <app> --audience <url> [--redirect <uri>]...  -> {"app","client_id","client_secret"}
 //   ADMIN_EMAIL=... PASSWORD=... cli app rotate-secret <app>   -> {"client_secret"}; old secret stays valid until `app revoke-old <app>`
-//   cli org <slug> <name> <owner-email> | cli member <org-slug> <email> <role> | cli ceiling <org-slug> <json>
+//   cli org <slug> <name> <owner-email> [--platform] | cli member <org-slug> <email> <role> | cli ceiling <org-slug> <json>
+//   cli key rotate [delaySeconds>=86400 | --force <n>]
 import { getMigrations } from "better-auth/db/migration"
 import { generateRandomString } from "better-auth/crypto"
 import { auth } from "./auth.ts"
 import { asActor, pool } from "./db.ts"
-import { migrate, loadCatalog, setCeiling, createApp } from "./acl.ts"
+import { migrate, loadCatalog, setCeiling, createApp, setPlatformOrg, grantRuntime } from "./acl.ts"
 import { addKey, migrateKeys, origin } from "./keys.ts"
 import { hashSecret } from "./guards.ts"
 
@@ -18,9 +19,12 @@ const flag = (name: string) => a.flatMap((v, i) => (v === name && a[i + 1] ? [a[
 
 // CLI writes are attributed (CONSOLE §4.2) and count as platform-admin actions.
 await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a[0] ?? ""}`.trim(), system: true }, async () => {
-  await (await getMigrations(auth.options)).runMigrations()
-  await migrate()
-  await migrateKeys()
+  if (env.RUN_MIGRATIONS !== "0") { // `cli migrate` = only this block (run as the owner/migration role, M6)
+    await (await getMigrations(auth.options)).runMigrations()
+    await migrate()
+    await migrateKeys()
+    await grantRuntime()
+  }
   await loadCatalog()
   const one = async (sql: string, v: string) => (await pool.query<{ id: string }>(sql, [v])).rows[0]?.id ?? (() => { throw new Error(`not found: ${v}`) })()
   const orgId = (slug: string) => one(`select id from organization where slug = $1`, slug)
@@ -60,6 +64,7 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
       ...(redirects.length && { redirect_uris: redirects, skip_consent: true, enable_end_session: true,
         post_logout_redirect_uris: redirects.map((u) => new URL("/apps/", u).toString()) }),
       client_credentials_scopes: ["apps:register", "decisions"],
+      scope: "openid profile email offline_access", // m9: machine scopes are not requestable in user flows
       resources: [audience, `${origin}/v1/apps`, `${origin}/v1/decisions`],
     } as never }) as { client_id: string; client_secret: string }
     await createApp(app, audience, c.client_id)
@@ -80,16 +85,23 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     }
   } else if (cmd === "key" && a[0] === "rotate") {
     // §4.2: publish now, sign from not_before (default 24 h).
-    console.log(await addKey(Number(a[1] ?? 86400)))
+    const force = a.includes("--force"), n = Number(a.filter((x) => x !== "--force")[1] ?? 86400)
+    if (n < 86400 && !force) throw new Error("key rotate: delay < 86400 s breaks 'published >= 24 h before first use'; pass --force")
+    console.log(await addKey(n))
   } else if (cmd === "org") {
-    console.log((await auth.api.createOrganization({ body: { slug: a[0]!, name: a[1]!, userId: await userId(a[2]!) } }))?.id)
+    const org = await auth.api.createOrganization({ body: { slug: a[0]!, name: a[1]!, userId: await userId(a[2]!) } })
+    // M7: the platform org is pinned by id at bootstrap; its slug is irrelevant afterwards.
+    if (a.includes("--platform") && org?.id) { const pid = await setPlatformOrg(org.id); if (pid !== org.id) throw new Error(`platform org already pinned: ${pid}`) }
+    console.log(org?.id)
   } else if (cmd === "member") {
     console.log((await auth.api.addMember({ body: { organizationId: await orgId(a[0]!), userId: await userId(a[1]!), role: a[2]! as "member" } }))?.id)
   } else if (cmd === "ceiling") {
     await setCeiling(await orgId(a[0]!), JSON.parse(a[1]!), "cli")
     console.log("ok")
+  } else if (cmd === "migrate") {
+    console.log("ok")
   } else {
-    console.log("commands: user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling")
+    console.log("commands: migrate | user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling")
   }
 })
 await pool.end()

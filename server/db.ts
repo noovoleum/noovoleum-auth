@@ -16,29 +16,38 @@ const connect = pool.connect.bind(pool) as (cb?: (...a: unknown[]) => void) => u
 // SAME connection, so the trigger-written audit row sees this request's actor and a pooled connection can never carry
 // it into another request. Explicit transactions (Better Auth/kysely, our own begin/commit) get it right after BEGIN.
 // ponytail: string queries only; pg QueryConfig objects pass through unattributed (nothing here writes with them).
-const BEGIN = /^\s*(begin|start transaction)\b/i, END = /^\s*(commit|rollback)\b/i, MUTATION = /^\s*(insert|update|delete|with)\b/i
+// One checked-out client is single-flight (pg's own rule); `inTx` is per connection on that basis.
+const LEAD = /^(?:\s+|--[^\n]*\n|\/\*[\s\S]*?\*\/)*/ // m3: leading whitespace and comments
+const head = (s: string) => s.replace(LEAD, "")
+const BEGIN = /^(begin|start transaction)\b/i, END = /^(commit|rollback|end|abort)\b/i
+const MUTATION = /^(insert|update|delete|with|merge|truncate|copy|call)\b/i
+const MULTI = /;\s*\S/ // a second statement after the first (string literals stripped before testing)
+const multi = (s: string) => MULTI.test(s.replace(/'(?:[^']|'')*'/g, "''"))
 pool.on("connect", (client) => {
   const raw = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>
   let inTx = false
-  const setCtx = () => {
+  const lit = (v: string) => (client as unknown as { escapeLiteral: (s: string) => string }).escapeLiteral(v)
+  const ctxSql = () => {
     const a = actorCtx.getStore()
-    return raw("select set_config('noov.actor', $1, true), set_config('noov.op', $2, true)", [a?.actor ?? "", a?.op ?? ""])
+    return `select set_config('noov.actor', ${lit(a?.actor ?? "")}, true), set_config('noov.op', ${lit(a?.op ?? "")}, true)`
   }
   const run = async (text: string, rest: unknown[]) => {
-    if (BEGIN.test(text)) {
+    const h = head(text)
+    if (BEGIN.test(h)) {
+      if (multi(text)) throw new Error("db: multi-statement text starting a transaction is not allowed")
       const r = await raw(text, ...rest)
       inTx = true
-      await setCtx()
+      await raw(ctxSql())
       return r
     }
-    if (END.test(text)) {
+    if (END.test(h)) {
       inTx = false
       return raw(text, ...rest)
     }
-    if (inTx || !MUTATION.test(text)) return raw(text, ...rest)
-    await raw("begin")
+    if (inTx || !MUTATION.test(h)) return raw(text, ...rest)
+    if (multi(text)) throw new Error("db: multi-statement mutation text is not allowed")
+    await raw(`begin; ${ctxSql()}`) // one round trip for begin + context
     try {
-      await setCtx()
       const r = await raw(text, ...rest)
       await raw("commit")
       return r

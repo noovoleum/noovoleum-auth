@@ -13,7 +13,7 @@ export DATABASE_URL=postgres://postgres:pw@127.0.0.1:$PORT_PG/postgres BETTER_AU
 ${NODE:-node} dist/server/server/cli.js user admin@noov.test "Platform Admin" admin >/dev/null
 ${NODE:-node} dist/server/server/cli.js user owner@agrinas.test "Agrinas Owner" >/dev/null
 ${NODE:-node} dist/server/server/cli.js user staff@agrinas.test "Agrinas Staff" >/dev/null
-${NODE:-node} dist/server/server/cli.js org noovoleum Noovoleum admin@noov.test >/dev/null
+${NODE:-node} dist/server/server/cli.js org noovoleum Noovoleum admin@noov.test --platform >/dev/null
 ${NODE:-node} dist/server/server/cli.js org agrinas Agrinas owner@agrinas.test >/dev/null
 ${NODE:-node} dist/server/server/cli.js member agrinas staff@agrinas.test member >/dev/null
 ${NODE:-node} dist/server/server/cli.js ceiling noovoleum '{"*":["*"]}' >/dev/null

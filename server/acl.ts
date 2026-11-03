@@ -20,21 +20,46 @@ export const roles = {
 }
 const builtin = new Set(Object.keys(defaultStatements))
 
+// ---- platform org + platform roles (CONSOLE §0, M7/B1) -------------------------------------------------------------
+/** Platform roles are code constants: their exact permission strings, never organizationRole rows. */
+export const PLATFORM_ROLES: Record<string, string[]> = {
+  platform_owner: ["auth:platform:read", "auth:platform.staff:manage", "auth:org:read", "auth:org:manage", "auth:org.ceiling:manage", "auth:user:read", "auth:user:manage", "auth:app:read", "auth:app:manage", "auth:session:read", "auth:session:revoke", "auth:audit:read", "auth:audit:export", "auth:settings:read", "auth:settings:manage", "auth:system:read", "auth:system:manage"],
+  platform_admin: ["auth:platform:read", "auth:org:read", "auth:org:manage", "auth:org.ceiling:manage", "auth:user:read", "auth:user:manage", "auth:app:read", "auth:app:manage", "auth:session:read", "auth:session:revoke", "auth:audit:read"],
+  platform_security: ["auth:platform:read", "auth:settings:read", "auth:settings:manage", "auth:system:read", "auth:system:manage", "auth:session:read", "auth:session:revoke", "auth:audit:read", "auth:audit:export", "auth:audit.pii:read"],
+  platform_auditor: ["auth:platform:read", "auth:org:read", "auth:user:read", "auth:app:read", "auth:session:read", "auth:audit:read", "auth:settings:read", "auth:system:read"],
+  platform_support: ["auth:user:read", "auth:org:read", "auth:invitation:resend", "auth:session:revoke"],
+}
+/** The platform org is pinned by immutable id (one-row config written at bootstrap), never by slug. */
+let platformId: string | null | undefined
+export async function platformOrgId() {
+  if (platformId === undefined) platformId = (await pool.query<{ org_id: string }>(`select org_id from noov_platform limit 1`)).rows[0]?.org_id ?? null
+  return platformId
+}
+export async function setPlatformOrg(orgId: string) {
+  await pool.query(`insert into noov_platform (one, org_id) values (true, $1) on conflict (one) do nothing`, [orgId])
+  platformId = undefined
+  return platformOrgId()
+}
+
 export async function migrate() {
   await pool.query(`
     create table if not exists acl_app (app text primary key, audience text unique not null, updated_at timestamptz not null default now());
     create table if not exists acl_permission (app text not null references acl_app on delete cascade, resource text not null, action text not null, primary key (resource, action));
     create table if not exists acl_org_ceiling (org_id text not null, resource text not null, action text not null, primary key (org_id, resource, action));
     create table if not exists acl_audit (at timestamptz not null default now(), actor text not null, what text not null, detail jsonb);
-    alter table acl_app add column if not exists client_id text unique;`)
+    alter table acl_app add column if not exists client_id text unique;
+    create table if not exists noov_platform (one boolean primary key default true check (one), org_id text not null unique);
+    create table if not exists signing_key (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
+      not_before timestamptz not null, created_at timestamptz not null default now());`)
   await pool.query(AUDIT_TRIGGERS)
 }
 
 // CONSOLE §4.2: the change and its audit row commit together, by construction. The actor/op come from the
 // transaction-local settings db.ts writes on the same connection. Privileged tables refuse unattributed writes.
 const AUDITED: Record<string, "privileged" | "open"> = {
-  user: "open", session: "open", organization: "privileged", member: "privileged", invitation: "privileged",
-  organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthRefreshToken: "open",
+  user: "open", session: "open", account: "open", organization: "privileged", member: "privileged", invitation: "privileged",
+  organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthResource: "privileged",
+  oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", noov_platform: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_org_ceiling: "privileged",
 }
 const AUDIT_TRIGGERS = `
@@ -48,8 +73,37 @@ const AUDIT_TRIGGERS = `
       nullif(current_setting('noov.op', true), ''), (select coalesce(j->>'id', j->>'org_id', j->>'app') from (select case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end j) x));
     return null;
   end $$;
+  -- m4: user.role / banned are the root privileges; their changes must be attributed.
+  create or replace function noov_user_priv() returns trigger language plpgsql as $$
+  begin
+    if coalesce(current_setting('noov.actor', true), '') = '' and (NEW.role is distinct from OLD.role or NEW.banned is distinct from OLD.banned) then
+      raise exception 'unattributed privilege change on user'; end if;
+    return NEW;
+  end $$;
+  drop trigger if exists noov_user_priv on "user";
+  create trigger noov_user_priv before update on "user" for each row execute function noov_user_priv();
+  -- CONSOLE §4.3: append-only, enforced in the DB, not by the app.
+  create or replace function noov_audit_immutable() returns trigger language plpgsql as $$
+  begin raise exception 'audit_event is append-only'; end $$;
+  drop trigger if exists noov_audit_immutable on audit_event;
+  create trigger noov_audit_immutable before update or delete or truncate on audit_event for each statement execute function noov_audit_immutable();
   ${Object.entries(AUDITED).map(([t, k]) => `drop trigger if exists noov_audit on "${t}";
   create trigger noov_audit after insert or update or delete on "${t}" for each row execute function noov_audit('${k}');`).join("\n")}`
+
+/** M6: the runtime role (APP_DB_ROLE) gets DML only. Schema, triggers and functions stay owned by the migration role
+ *  that runs migrate(); audit_event is INSERT/SELECT only. No-op when the runtime role IS the migration role (dev). */
+export async function grantRuntime() {
+  const role = process.env.APP_DB_ROLE
+  if (!role) return
+  if (!/^[a-z_][a-z0-9_]{0,62}$/.test(role)) throw new Error("APP_DB_ROLE: bad role name")
+  await pool.query(`
+    grant usage on schema public to ${role};
+    grant select, insert, update, delete on all tables in schema public to ${role};
+    grant usage, select on all sequences in schema public to ${role};
+    revoke update, delete, truncate on audit_event from ${role};
+    revoke insert, update, delete, truncate on noov_platform, signing_key from ${role};
+    grant insert on signing_key to ${role};`)
+}
 
 export async function audit(actor: string, what: string, detail: unknown) {
   await pool.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, what, JSON.stringify(detail)])
@@ -149,6 +203,7 @@ export async function roleGuard(ctx: any) {
 
 /** Per org: role names and effective permissions. `audiences` limits permissions to those apps (tokens); null = all apps. */
 export async function orgAccess(userId: string, audiences: string[] | null) {
+  const pid = await platformOrgId()
   const { rows: mem } = await pool.query<{ id: string; slug: string; name: string; role: string }>(
     `select o.id, o.slug, o.name, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [userId])
   const { rows: apps } = audiences === null
@@ -160,6 +215,12 @@ export async function orgAccess(userId: string, audiences: string[] | null) {
   const out = []
   for (const m of mem) {
     const names = m.role.split(",").map((s) => s.trim())
+    // B1: in the platform org only code-defined platform roles count; tenant owner/admin/member/dynamic roles grant nothing.
+    if (m.id === pid) {
+      const permissions = [...new Set(names.flatMap((n) => PLATFORM_ROLES[n] ?? []))].filter((p) => prefixes.some((x) => p.startsWith(x))).sort()
+      out.push({ id: m.id, slug: m.slug, name: m.name, role: m.role, permissions })
+      continue
+    }
     const { rows: dyn } = await pool.query<{ permission: string }>(
       `select permission from "organizationRole" where "organizationId" = $1 and role = any($2)`, [m.id, names])
     const perms = new Set<string>()

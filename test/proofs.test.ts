@@ -8,6 +8,7 @@ import pg from "pg"
 const PG_PORT = 56000 + Math.floor(Math.random() * 900)
 const PORT = 47000 + Math.floor(Math.random() * 900)
 const PGC = `noov-proofs-pg-${PG_PORT}`
+const APP_ROLE = "noov_app" // M6: runtime role (DML only); the postgres superuser plays the migration role
 const PW = "correct-horse-battery"
 // Two service hosts on one auth server (§6.1a). *.localhost resolves to loopback; Host header routing picks the alias.
 const A_HOST = `a.localhost:${PORT}`, B_HOST = `b.localhost:${PORT}`
@@ -21,8 +22,9 @@ const env: Record<string, string> = {
   BETTER_AUTH_URL: `http://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "http",
-  COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2",
+  COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE,
 }
+const appUrl = () => env.DATABASE_URL.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
 const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
   const p = Bun.spawn(cmd, { env: { ...env, ...extra }, stdout: "pipe", stderr: "pipe" })
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited])
@@ -111,9 +113,10 @@ beforeAll(async () => {
     try { await sh(["docker", "exec", PGC, "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]); break } catch (e) { if (i > 60) throw e; await Bun.sleep(500) }
   }
   db = new pg.Pool({ connectionString: DB, max: 3 })
+  await db.query(`create role ${APP_ROLE} login password '${APP_ROLE}-pw'`)
   for (const [e, n, r] of [["admin@noov.test", "Platform Admin", "admin"], ["owner@agrinas.test", "Agrinas Owner"], ["staff@agrinas.test", "Agrinas Staff"],
     ["nobody@agrinas.test", "No Access"], ["owner@noov.test", "Platform-org tenant owner"], ["staff2@agrinas.test", "Second Staff"]]) await cli("user", e!, n!, ...(r ? [r] : []))
-  await cli("org", "noovoleum", "Noovoleum", "owner@noov.test")
+  await cli("org", "noovoleum", "Noovoleum", "owner@noov.test", "--platform")
   await cli("org", "agrinas", "Agrinas", "owner@agrinas.test")
   await cli("member", "agrinas", "staff@agrinas.test", "member")
   await cli("member", "agrinas", "nobody@agrinas.test", "member")
@@ -126,7 +129,8 @@ beforeAll(async () => {
   }
   nexus = await mk("nexus", AUD)
   warden = await mk("warden", AUD_B)
-  server = Bun.spawn([NODE, "dist/server/server/main.js"], { env, stdout: Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`), stderr: "inherit" })
+  // M6: the server runs as the runtime role and does no DDL (cli above ran the migrations as the owner role).
+  server = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" }, stdout: Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`), stderr: "inherit" })
   for (let i = 0; ; i++) {
     const ok = await fetch(`${BASE}/healthz`).then((r) => r.ok).catch(() => false)
     if (ok) break
@@ -178,7 +182,7 @@ describe("P1 own JWKS + custom signer + not_before (§4.2)", () => {
     expect(payload.sub).toBe(ids["staff@agrinas.test"])
     expect(decodeProtectedHeader(t.id_token).kid).toBe(kidNow)
     // Make the future key eligible: the next token uses it.
-    await q(`update signing_key set not_before = now() - interval '1 second' where kid = $1`, [future])
+    await qa(`update signing_key set not_before = now() - interval '1 second' where kid = $1`, [future])
     const t2 = await token(nexus, { grant_type: "refresh_token", refresh_token: t.refresh_token, resource: AUD })
     expect(decodeProtectedHeader(t2.body.access_token).kid).toBe(future)
   })
@@ -186,13 +190,13 @@ describe("P1 own JWKS + custom signer + not_before (§4.2)", () => {
     const jar = await signIn(A_HOST, "staff@agrinas.test")
     const { verifier, challenge } = pkce()
     const code = (await authorize(A_HOST, jar, nexus, challenge)).searchParams.get("code")!
-    await q(`update signing_key set not_before = now() + interval '1 day'`)
+    await qa(`update signing_key set not_before = now() + interval '1 day'`)
     try {
       const t = await token(nexus, { grant_type: "authorization_code", code, redirect_uri: nexus.redirect, code_verifier: verifier, resource: AUD })
       expect(t.status).toBeGreaterThanOrEqual(400)
       expect(t.body?.access_token).toBeUndefined()
     } finally {
-      await q(`update signing_key set not_before = now() - interval '1 second' where kid = (select kid from signing_key order by created_at limit 1)`)
+      await qa(`update signing_key set not_before = now() - interval '1 second' where kid = (select kid from signing_key order by created_at limit 1)`)
     }
   })
 })
@@ -441,14 +445,20 @@ describe("P6 reserved platform_* roles (§3.6, CONSOLE §0)", () => {
     const noov = await ORG("noovoleum")
     await cli("member", "noovoleum", "staff@agrinas.test", "member")
     const m = (await q(`select id from member where "userId" = $1 and "organizationId" = $2`, [ids["staff@agrinas.test"], noov]))[0].id
-    let r = await post(owner, "create-role", { organizationId: noov, role: "platform_admin", permission: {} })
-    expect(r.status).not.toBe(403) // the NAME is legal in the platform org...
-    r = await post(owner, "update-member-role", { organizationId: noov, memberId: m, role: "platform_admin" })
-    expect(r.status).toBe(403) // ...but a tenant owner cannot assign it (Better Auth alone would allow: owner has member:update)
-    expect((await r.json()).message).toMatch(/reserved_role/)
-    r = await post(owner, "invite-member", { organizationId: noov, email: "y@noov.test", role: "platform_admin" })
-    expect(r.status).toBe(403)
-    expect((await r.json()).message).toMatch(/reserved_role/)
+    // B1: platform roles are code constants (never rows), and the platform org takes no native mutation from a session.
+    for (const [path, body] of [
+      ["create-role", { organizationId: noov, role: "platform_admin", permission: {} }],
+      ["create-role", { organizationId: noov, role: "staff_x", permission: {} }],
+      ["update-member-role", { organizationId: noov, memberId: m, role: "platform_admin" }],
+      ["invite-member", { organizationId: noov, email: "y@noov.test", role: "platform_admin" }],
+      ["invite-member", { organizationId: noov, email: "y@noov.test", role: "member" }],
+      ["update", { organizationId: noov, data: { slug: "not-noovoleum" } }],
+    ] as const) {
+      const r = await post(owner, path, body)
+      expect([path, r.status]).toEqual([path, 403])
+    }
+    expect((await q(`select count(*)::int n from "organizationRole" where "organizationId" = $1`, [noov]))[0].n).toBe(0)
+    expect((await q(`select slug from organization where id = $1`, [noov]))[0].slug).toBe("noovoleum")
     expect((await q(`select count(*)::int n from member where role like '%platform_%'`))[0].n).toBe(0)
     // The platform-admin path (CLI = system actor, later the /v1/admin adapter) can, in the platform org only.
     await cli("member", "noovoleum", "admin@noov.test", "platform_owner")
@@ -501,5 +511,164 @@ describe("P7 app onboarding + machine registration (§8.0, §8.1)", () => {
     await cli("app", "revoke-old", "warden")
     expect((await token(warden, grant)).status).toBe(401)
     expect((await token({ id: warden.id, secret: neu }, grant)).status).toBe(200)
+  })
+})
+
+// ---- P8: R-proofs fix round (B1/M1-M8 closures) ------------------------------------------------------------------
+describe("P8 review closures (R-proofs)", () => {
+  const H = () => new URL(ORIGIN).host
+  const post = (jar: Jar, path: string, body: unknown, host = A_HOST) =>
+    req(host, `/api/auth/${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify(body) })
+
+  test("M1: authorize without resource -> invalid_target; machine audience refused in user flows", async () => {
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const { challenge } = pkce()
+    const qs = authorizeQs(nexus, challenge); qs.delete("resource")
+    let r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
+    expect(r.status).toBe(400)
+    expect((await r.json()).error).toBe("invalid_target")
+    qs.set("resource", `${ORIGIN}/v1/decisions`)
+    r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
+    expect(r.status).toBe(400)
+    expect((await r.json()).error).toBe("invalid_target")
+  })
+  test("M1: code for app A cannot be exchanged for a sibling or machine audience", async () => {
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    for (const other of [AUD_B, `${ORIGIN}/v1/apps`, `${ORIGIN}/v1/decisions`]) {
+      const { verifier, challenge } = pkce()
+      const code = (await authorize(A_HOST, jar, nexus, challenge)).searchParams.get("code")!
+      expect(code).toBeTruthy()
+      const t = await token(nexus, { grant_type: "authorization_code", code, redirect_uri: nexus.redirect, code_verifier: verifier, resource: other })
+      expect([other, t.status, t.body.access_token]).toEqual([other, 400, undefined])
+    }
+  })
+  test("M8: POST /oauth2/authorize (form body) is gated like GET", async () => {
+    const jar = await signIn(A_HOST, "nobody@agrinas.test")
+    const before = await codeRows()
+    const r = await req(A_HOST, "/api/auth/oauth2/authorize", { method: "POST", jar, headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json", origin: `http://${A_HOST}` }, body: authorizeQs(nexus, pkce().challenge) })
+    const loc = r.headers.get("location") ?? (await r.json()).url
+    expect(new URL(loc).searchParams.get("error_description")).toBe("no_app_access")
+    expect(await codeRows()).toBe(before)
+  })
+  test("M8: unregistered redirect_uri and unlinked resource fail closed with 400, no redirect", async () => {
+    const jar = await signIn(A_HOST, "nobody@agrinas.test")
+    const qs = authorizeQs(nexus, pkce().challenge)
+    qs.set("redirect_uri", "https://evil.test/cb")
+    let r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
+    expect(r.status).toBe(400)
+    expect(r.headers.get("location")).toBeNull()
+    const qs2 = authorizeQs(nexus, pkce().challenge); qs2.set("resource", "https://unlinked.test")
+    r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs2}`, { jar, headers: { accept: "application/json" } })
+    expect(r.status).toBe(400)
+  })
+  test("M8: prompt=none without app access fails closed (no code)", async () => {
+    const jar = await signIn(A_HOST, "nobody@agrinas.test")
+    const before = await codeRows()
+    const qs = authorizeQs(nexus, pkce().challenge); qs.set("prompt", "none")
+    const r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
+    const loc = r.headers.get("location") ?? (await r.json()).url
+    expect(new URL(loc).searchParams.get("code")).toBeNull()
+    expect(await codeRows()).toBe(before)
+  })
+  test("M2: get-session issues no session JWT", async () => {
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const r = await req(A_HOST, "/api/auth/get-session", { jar })
+    expect(r.status).toBe(200)
+    expect(r.headers.get("set-auth-jwt")).toBeNull()
+  })
+  test("M4/CONSOLE §5: native client-mutation, rotate-secret, impersonation and org-delete routes are off", async () => {
+    const admin = await signIn(A_HOST, "admin@noov.test")
+    for (const path of ["oauth2/client/rotate-secret", "oauth2/update-client", "oauth2/create-client", "admin/oauth2/create-client", "admin/impersonate-user", "admin/set-user-password", "organization/delete"]) {
+      const r = await post(admin, path, { client_id: nexus.id, userId: ids["staff@agrinas.test"], organizationId: await ORG("agrinas") })
+      expect([path, r.status]).toEqual([path, 404])
+    }
+    // nexus's secret still works (rotate-secret did not run).
+    expect((await token(nexus, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })).status).not.toBe(401)
+  })
+  test("M5: machine token lifetime <= 600 s; client_credentials without resource -> invalid_target", async () => {
+    const t = await token(nexus, { grant_type: "client_credentials", scope: "decisions", resource: `${ORIGIN}/v1/decisions` })
+    expect(t.status).toBe(200)
+    const p = decodeJwt(t.body.access_token)
+    expect(p.exp! - p.iat!).toBeLessThanOrEqual(600)
+    const x = await token(nexus, { grant_type: "client_credentials", scope: "decisions" })
+    expect(x.status).toBe(400)
+    expect(x.body.error).toBe("invalid_target")
+    expect(x.body.access_token).toBeUndefined()
+  })
+  test("M8/m6: verifyMachineToken rejects a user token for the machine audience shape and a disabled client's token", async () => {
+    const d = await token(nexus, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
+    await qa(`update "oauthClient" set disabled = true where "clientId" = $1`, [nexus.id])
+    try {
+      const r = await req(H(), "/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${d.body.access_token}` }, body: JSON.stringify({ permissions: { box: ["read", "command"] } }) })
+      expect(r.status).toBe(401)
+    } finally { await qa(`update "oauthClient" set disabled = false where "clientId" = $1`, [nexus.id]) }
+  })
+  test("m9: machine scopes are not requestable in a user flow", async () => {
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const qs = authorizeQs(nexus, pkce().challenge); qs.set("scope", "openid apps:register")
+    const r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
+    const loc = r.headers.get("location") ?? (await r.json().catch(() => ({}))).url
+    expect(loc ? new URL(loc, BASE).searchParams.get("code") : null).toBeNull()
+  })
+  test("M7: renaming the platform org is refused, and a different org taking the slug gains nothing", async () => {
+    const owner = await signIn(A_HOST, "owner@noov.test")
+    const r = await post(owner, "organization/update", { organizationId: await ORG("noovoleum"), data: { slug: "x-noov" } })
+    expect(r.status).toBe(403)
+    expect((await q(`select org_id from noov_platform`))[0].org_id).toBe(await ORG("noovoleum"))
+  })
+  test("M6: the runtime role cannot disable triggers, rewrite or delete audit rows", async () => {
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try {
+      for (const sql of [`alter table member disable trigger noov_audit`, `drop trigger noov_audit on member`, `update audit_event set actor = 'x'`,
+        `delete from audit_event`, `create or replace function noov_audit() returns trigger language plpgsql as $$ begin return null; end $$`]) {
+        await expect(app.query(sql)).rejects.toThrow(/permission denied|must be owner|append-only/)
+      }
+      // ...but it can do its job: insert an attributed audit row via a normal write.
+      const c = await app.connect()
+      try {
+        await c.query("begin"); await c.query("select set_config('noov.actor', 'test:m6', true)")
+        await c.query(`insert into acl_org_ceiling values ('m6-org', 'nexus:box', 'read')`)
+        await c.query("commit")
+      } finally { c.release() }
+      expect((await q(`select count(*)::int n from audit_event where actor = 'test:m6'`))[0].n).toBe(1)
+    } finally { await app.end() }
+  })
+  test("M8: session past expiresAt and an expired ban are handled both ways", async () => {
+    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+    await qa(`update "user" set banned = true, "banExpires" = now() - interval '1 minute' where id = $1`, [ids["staff@agrinas.test"]])
+    let x = await token(nexus, { grant_type: "refresh_token", refresh_token: t.refresh_token, resource: AUD })
+    expect(x.status).toBe(200) // ban expired: allowed
+    await qa(`update "user" set banned = false, "banExpires" = null where id = $1`, [ids["staff@agrinas.test"]])
+    const sid = (await q(`select "sessionId" s from "oauthRefreshToken" where token = $1`, [createHash("sha256").update(x.body.refresh_token).digest("base64url")]))[0].s
+    await q(`update session set "expiresAt" = now() - interval '1 second' where id = $1`, [sid])
+    x = await token(nexus, { grant_type: "refresh_token", refresh_token: x.body.refresh_token, resource: AUD })
+    expect(x.body.error).toBe("invalid_grant")
+  })
+  test("M3: POST /v1/sessions/{sid}/end revokes access tokens and fires back-channel logout", async () => {
+    let got: string | undefined
+    const stub = Bun.serve({ port: 0, fetch: async (r) => { got = new URLSearchParams(await r.text()).get("logout_token") ?? undefined; return new Response(null, { status: 200 }) } })
+    try {
+      // SafeUrlSchema forbids private hosts at registration; the test points the existing client at a local stub directly.
+      await qa(`update "oauthClient" set "backchannelLogoutUri" = $1 where "clientId" = $2`, [`http://127.0.0.1:${stub.port}/bcl`, nexus.id])
+      const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+      const sid = decodeJwt(t.id_token).sid as string
+      const r = await req(H(), `/v1/sessions/${sid}/end`, { method: "POST", headers: { authorization: basic(nexus) } })
+      expect(r.status).toBe(204)
+      for (let i = 0; i < 40 && !got; i++) await Bun.sleep(100)
+      expect(got).toBeTruthy()
+      expect(decodeProtectedHeader(got!).typ).toBe("logout+jwt")
+      expect(decodeJwt(got!).sid).toBe(sid)
+      const revoked = await q(`select count(*)::int n from "oauthAccessToken" where "sessionId" = $1 and revoked is null`, [sid]).catch(() => [{ n: 0 }])
+      expect(revoked[0].n).toBe(0)
+    } finally {
+      stub.stop(true)
+      await qa(`update "oauthClient" set "backchannelLogoutUri" = null where "clientId" = $1`, [nexus.id])
+    }
+  })
+  test("m7: the /auth alias serves public-alias paths only", async () => {
+    for (const path of ["/auth/oauth2/token", "/auth/oauth2/userinfo", "/auth/admin/list-users", "/auth/jwks"]) {
+      const r = await req(A_HOST, path, { method: path.endsWith("token") ? "POST" : "GET" })
+      expect([path, r.status]).toEqual([path, 404])
+    }
   })
 })

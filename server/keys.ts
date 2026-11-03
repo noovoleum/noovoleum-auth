@@ -8,7 +8,11 @@ import { pool } from "./db.ts"
 
 export const issuer = process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`
 export const origin = new URL(issuer).origin
-const secret = () => process.env.BETTER_AUTH_SECRET!
+// m5: a dedicated secret, so rotating BETTER_AUTH_SECRET (cookies/HMAC) never makes signing keys undecryptable.
+const secret = () => process.env.KEY_ENCRYPTION_SECRET ?? process.env.BETTER_AUTH_SECRET!
+/** M2 belt: only token types we issue get signed (access, ID, logout). */
+const ISSUED_TYP = new Set(["at+jwt", "JWT", "logout+jwt", undefined])
+const imported = new Map<string, CryptoKey | Uint8Array>()
 
 export async function migrateKeys() {
   await pool.query(`create table if not exists signing_key (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
@@ -19,6 +23,7 @@ export async function migrateKeys() {
 
 /** Publish a new ES256 key, eligible for signing `delaySeconds` from now ("rotate key" = 24 h). Returns its kid. */
 export async function addKey(delaySeconds: number) {
+  if (!Number.isFinite(delaySeconds) || delaySeconds < 0) throw new Error("delay must be >= 0 seconds")
   const { publicKey, privateKey } = await generateKeyPair("ES256", { extractable: true })
   const kid = randomUUID()
   const pub = { ...(await exportJWK(publicKey)), kid, alg: "ES256", use: "sig" }
@@ -39,6 +44,8 @@ export async function sign(payload: JWTPayload, header?: { typ?: string; cty?: s
   const { rows: [k] } = await pool.query<{ kid: string; private_jwk: string }>(
     `select kid, private_jwk from signing_key where not_before <= now() order by not_before desc, created_at desc limit 1`)
   if (!k) throw new Error("no eligible signing key")
-  const key = await importJWK(JSON.parse(await symmetricDecrypt({ key: secret(), data: k.private_jwk })), "ES256")
+  if (!ISSUED_TYP.has(header?.typ)) throw new Error(`refusing to sign typ ${header?.typ}`)
+  let key = imported.get(k.kid)
+  if (!key) imported.set(k.kid, (key = await importJWK(JSON.parse(await symmetricDecrypt({ key: secret(), data: k.private_jwk })), "ES256")))
   return new SignJWT(payload).setProtectedHeader({ ...header, alg: "ES256", kid: k.kid }).sign(key)
 }

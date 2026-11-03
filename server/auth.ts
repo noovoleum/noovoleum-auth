@@ -1,4 +1,6 @@
 import { betterAuth } from "better-auth"
+import { createAuthEndpoint } from "better-auth/api"
+import { z } from "zod"
 import { admin, genericOAuth, jwt, openAPI, organization } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
 import { pool } from "./db.ts"
@@ -16,6 +18,20 @@ export const ssoEnabled = !!env.AUTHENTIK_ISSUER
 // Per org: role names + permissions for the app(s) the token is for (aud = registered app audience).
 const claims = async ({ user, resources }: { user?: { id: string; email: string; name: string; role?: string | null } | null; resources?: string[] }) =>
   user ? { email: user.email, name: user.name, role: user.role ?? "user", orgs: await orgAccess(user.id, resources ?? []) } : {}
+
+/** M3: server-only endpoint (no HTTP route, better-call router.mjs:22) so session deletion runs inside an endpoint
+ *  context and the oauth-provider's session.delete hooks fire (token revocation + back-channel logout, OP:7144-7170). */
+const endSessionPlugin = {
+  id: "noov-end-session",
+  endpoints: {
+    noovEndSession: createAuthEndpoint("/noov/end-session", {
+      method: "POST", body: z.object({ token: z.string().min(1) }), metadata: { SERVER_ONLY: true },
+    }, async (ctx) => {
+      await ctx.context.internalAdapter.deleteSession(ctx.body.token)
+      return ctx.json({ ok: true })
+    }),
+  },
+} as const
 
 const authentik = ssoEnabled
   ? [genericOAuth({ config: [{
@@ -39,7 +55,16 @@ export const auth = betterAuth({
   secret: env.BETTER_AUTH_SECRET,
   database: pool,
   trustedOrigins: list(env.TRUSTED_ORIGINS),
-  disabledPaths: ["/token"], // jwt plugin's session->JWT endpoint; services use OAuth tokens instead
+  // CONSOLE §0/§5: native routes outside the allow-list are off (exact paths; BA does not glob, api/index.mjs:169).
+  // Console/admin actions go through /v1 adapters or the CLI. /token = the jwt plugin's session->JWT endpoint.
+  disabledPaths: [
+    "/token",
+    "/oauth2/client/rotate-secret", "/oauth2/client/rotate-keys", // M4: would collapse the two-secret pair
+    "/oauth2/create-client", "/oauth2/update-client", "/oauth2/delete-client", "/oauth2/register",
+    "/admin/oauth2/create-client", "/admin/oauth2/update-client",
+    "/admin/set-user-password", "/admin/remove-user", "/admin/impersonate-user", "/admin/stop-impersonating",
+    "/organization/delete",
+  ],
   // Fail closed: no self sign-up. Accounts come from admins (cli) or Authentik.
   emailAndPassword: { enabled: true, disableSignUp: true, minPasswordLength: 12 },
   // Browser session at noovoleum-auth: 7 days, extended once a day while used.
@@ -48,11 +73,13 @@ export const auth = betterAuth({
   hooks: { before: beforeHook },
   plugins: [
     // §4.2: our key table + our JWKS route (remoteUrl disables the built-in one) + our signer (not_before aware).
-    jwt({ jwks: { remoteUrl: `${issuer}/jwks`, keyPairConfig: { alg: "ES256" } }, jwt: { issuer, sign: signWithKeyTable } }),
+    // disableSettingJwtHeader (M2): no session JWT on /get-session; the only tokens are OAuth tokens and logout tokens.
+    jwt({ disableSettingJwtHeader: true, jwks: { remoteUrl: `${issuer}/jwks`, keyPairConfig: { alg: "ES256" } }, jwt: { issuer, sign: signWithKeyTable } }),
     admin(),
     openAPI({ disableDefaultReference: true }),
     organization({
       allowUserToCreateOrganization: (u) => u.role === "admin", ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true },
+      disableOrganizationDeletion: true, // soft delete via the platform path only (CONSOLE §3)
       organizationHooks: organizationHooks as never,
     }),
     oauthProvider({
@@ -62,6 +89,7 @@ export const auth = betterAuth({
       // App audiences + the two machine audiences (§8.1, §7.4).
       resources: [...list(env.RESOURCES), `${origin}/v1/apps`, `${origin}/v1/decisions`],
       accessTokenExpiresIn: accessTokenTtl,
+      m2mAccessTokenExpiresIn: Number(env.M2M_TOKEN_TTL ?? 300), // §5: machine tokens <= 600 s (M5a)
       refreshTokenExpiresIn: refreshTokenTtl,
       refreshTokenReuseInterval: 10, // multi-tab / multi-pod refresh races get the same response replayed
       // Only platform admins manage clients (also required before machine scopes can be granted).
@@ -73,6 +101,7 @@ export const auth = betterAuth({
       customUserInfoClaims: claims,
       advertisedMetadata: { claims_supported: ["sub", "email", "email_verified", "name", "picture", "role", "orgs"] },
     }),
+    endSessionPlugin,
     ...authentik,
   ],
 })

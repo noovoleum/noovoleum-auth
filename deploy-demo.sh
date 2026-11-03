@@ -37,7 +37,7 @@ if ! docker exec noov-auth-demo-pg psql -U postgres -tAc "select 1 from \"user\"
   $NODE dist/server/server/cli.js user owner@agrinas.test "Agrinas Owner" >/dev/null
   $NODE dist/server/server/cli.js user staff@agrinas.test "Agrinas Site Staff" >/dev/null
   $NODE dist/server/server/cli.js user owner@bangchak.test "Bangchak Owner" >/dev/null
-  $NODE dist/server/server/cli.js org noovoleum Noovoleum admin@noovoleum.test >/dev/null
+  $NODE dist/server/server/cli.js org noovoleum Noovoleum admin@noovoleum.test --platform >/dev/null
   $NODE dist/server/server/cli.js org agrinas Agrinas owner@agrinas.test >/dev/null
   $NODE dist/server/server/cli.js org bangchak Bangchak owner@bangchak.test >/dev/null
   $NODE dist/server/server/cli.js member agrinas staff@agrinas.test member >/dev/null

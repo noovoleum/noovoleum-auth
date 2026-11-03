@@ -19,7 +19,7 @@ $C user admin@noovoleum.test "Noovoleum Admin" admin >/dev/null
 $C user owner@agrinas.test "Agrinas Owner" >/dev/null
 $C user staff@agrinas.test "Agrinas Site Staff" >/dev/null
 $C user owner@bangchak.test "Bangchak Owner" >/dev/null
-$C org noovoleum Noovoleum admin@noovoleum.test >/dev/null
+$C org noovoleum Noovoleum admin@noovoleum.test --platform >/dev/null
 $C org agrinas Agrinas owner@agrinas.test >/dev/null
 $C org bangchak Bangchak owner@bangchak.test >/dev/null
 $C member agrinas staff@agrinas.test member >/dev/null
