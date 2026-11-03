@@ -1,6 +1,6 @@
 # noovoleum-auth contract v1 (DRAFT R1)
 
-Status: DRAFT R1.1 (R2 security+consumers fixes applied). It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
+Status: DRAFT R1.2 (both R2 reviews applied; R2-evolution-console N1–N16). It folds in the four R1 reviews (security, evolution, consumers, console); Appendix A
 shows where each finding went. It becomes normative once tagged `contract-v1.0.0`, and the tag is gated
 on §15. Keywords per RFC 2119.
 Companion: `CONSOLE.md` (system console). §11 replaces `REGISTRATION.md`.
@@ -24,10 +24,12 @@ Companion: `CONSOLE.md` (system console). §11 replaces `REGISTRATION.md`.
    Unknown values MUST NEVER grant access:
    - an unknown permission grants nothing;
    - an unknown org `kind` grants no kind-based privilege;
-   - an unknown `scope` on an org entry is treated as `org` (§4.4);
-   - an unknown enum value in a policy field is treated as its most restrictive value.
+   - an org entry with an unknown `scope` grants nothing (it is ignored for authorization);
+   - unknown `status` → not active; unknown registration policy → `closed`.
 
-   Missing, `null` or wrong-type required fields invalidate the whole token or response (fail closed).
+   Missing, `null` or wrong-type required fields, and JSON objects with duplicate member names,
+   invalidate the whole token or response (fail closed). The §15 schemas name the fail-closed
+   reading of every enum.
 3. **Critical claims.** A token MAY carry `nv_crit`: an array of claim names, like JWS `crit`. A consumer
    MUST reject a token that lists a claim it does not implement. v1 defines `act` and `cnf` as critical
    whenever present. New semantics that restrict or extend authority MUST arrive as critical claims,
@@ -54,7 +56,8 @@ Companion: `CONSOLE.md` (system console). §11 replaces `REGISTRATION.md`.
 | Permission | Exactly `app:resource:action`, ≤ 128 bytes, matched exactly and case-sensitively. Tokens contain exact strings only (no `*`). A permission string never changes meaning; a new meaning needs a new string. |
 | Role name | `^[a-z][a-z0-9_-]{0,63}$` (no commas). For display and audit only; never authority. |
 
-Reserved app ids: `auth`, `platform`, `system`.
+Reserved app ids: `auth`, `platform`, `system`. Their permissions can be held only in the platform
+org; no other org's ceiling may contain them.
 
 ## 3. Organisations
 
@@ -71,13 +74,24 @@ Reserved app ids: `auth`, `platform`, `system`.
    consistent revision of the tree.
 4. **Org attributes.**
    - **Kind:** `platform` | `partner` | `pool` | `self_serve` | `unit`.
-   - **Status:** `active` | `pending_review` | `suspended`. Only `active` orgs contribute permissions.
+   - **Status:** `active` | `pending_review` | `suspended`. An org contributes permissions only if it
+     **and every org on its `path`** are `active`. Suspending or soft-deleting an org therefore
+     suspends its whole subtree, without rewriting the descendants' stored status.
    - **Origin:** `admin` | `self_serve` | `invite`. For audit and display only.
 5. **Effective permissions** of a membership for audience app X =
    (union of its roles' grants) ∩ (X's registered catalog) ∩ (every ceiling on the org's `path`).
-   - An absent or empty ceiling grants **nothing**. Unrestricted access must be explicit: `*:*` is
-     stored, then expanded against the current catalog at issuance.
+   - An absent or empty ceiling grants **nothing**. The only stored wildcards are `*:*` and `<app>:*`.
+     They are expanded against the current catalog at evaluation and never include reserved apps
+     outside the platform org.
    - There are no deny rules in v1.
+6. **Roles.**
+   - Role identity is the role row id, not its name.
+   - Rename updates every member reference in the same transaction.
+   - Deleting a role is rejected while it is assigned. Deleted role names are tombstoned, so they are
+     never re-bound to old memberships.
+   - Platform roles (CONSOLE §0) are not Better Auth predefined roles. Their names are reserved, and
+     before-hooks on add-member, update-member-role, invitation create/accept and create-role reject
+     them in every org except the platform org. Tenant default roles carry no reserved-app permission.
 
 ## 4. Access tokens (users)
 
@@ -105,7 +119,10 @@ Lifetime is 300 s. Consumers use `exp`, never a constant.
 - **JWKS:** at `{issuer}/jwks`.
 - Consumers pin `iss` from their own config, never from the token.
 - **Key rotation:** at least every 90 days. A new key is published ≥ 24 h before first use; old keys
-  stay published ≥ max token lifetime + 24 h.
+  stay published ≥ max token lifetime + 24 h. Implementation: the jwt plugin's custom key adapter
+  stores `not_before` on each key. Keys appear in the JWKS from creation, signing picks only keys with
+  `not_before ≤ now`, and automatic rotation is disabled. "Rotate key" schedules a new key with
+  `not_before = now + 24 h`.
 
 ### 4.3 Claims
 ```json
@@ -142,12 +159,14 @@ Each org entry has a `scope`:
 
 The scope comes from the role's `applies_to_descendants` flag. It is off by default, and only platform
 admins can set it, on roles in `platform` or `partner` orgs. If a membership mixes both kinds of role,
-the token carries two entries for the same org id: one `org`, one `subtree`.
+the token carries two entries for the same org id: one `org`, one `subtree`. There is at most one
+entry per `(id, scope)`, sorted by `(id, scope)` with `org` before `subtree`. Consumers evaluate each
+entry independently and never merge entries.
 
 A consumer authorizes "permission P on org X" iff:
 - some entry has `id == X` and contains P; **or**
-- some entry with `scope: "subtree"` contains P, its `id` is in X's path, **and** X is `active` and P
-  is within X's effective ceiling (every ceiling on X's path).
+- some entry with `scope: "subtree"` contains P, its `id` is in X's path, **and** X and every org on
+  X's path are `active` and P is within X's effective ceiling (every ceiling on X's path).
 
 For the subtree case the consumer needs X's facts. They come from `GET /v1/orgs/{id}` (bearer token,
 audience-bound), which returns `{ id, path, status, ceiling: [permissions for this audience],
@@ -159,10 +178,17 @@ fall back to "the user's first org".
 The complete signed compact JWT MUST be ≤ 6144 bytes. If `orgs` would exceed that, the server emits
 `"orgs": []` and `"orgs_overflow": true`. Consumers then resolve the orgs through `GET /v1/me/orgs`:
 - Auth is the bearer token; the audience comes from the token, and there is no `aud` parameter.
-- Response: `{ items, next_cursor, revision, expires_at }`, in a stable order, page size ≤ 200.
-- The list is complete only when `next_cursor` is null.
-- Cache it no longer than the token's `exp`.
+- Response: `{ items, next_cursor, revision, expires_at }`, in a stable order, page size ≤ 200. Each item
+  is exactly a §4.3 org entry.
+- `next_cursor` encodes the snapshot `revision`. Every page of one walk carries the same `revision`;
+  otherwise the server returns 409 `snapshot_expired` and the client restarts. A walk that does not
+  finish before the token's `exp` is discarded.
+- The list is complete only when `next_cursor` is null. Cache it no longer than the token's `exp`.
 - Errors fail closed.
+- Packages expose `resolveOrgs(token) → OrgSet` and `can(OrgSet, X, P, orgFacts)`. With
+  `orgs_overflow: true`, `can` over the raw claims fails closed.
+- If a token with `orgs: []` still exceeds the budget, issuance fails with `server_error` and an alert.
+  Other claims are never truncated.
 
 ## 5. Machine tokens (client_credentials)
 - `sub` = `client_id` = `azp`.
@@ -172,6 +198,8 @@ The complete signed compact JWT MUST be ≤ 6144 bytes. If `orgs` would exceed t
 - Consumers that need per-tenant rules key their own tables by `sub` (traceability's `api_credentials`
   pattern).
 - Scope grammar: `^[a-z][a-z0-9_.:-]{0,63}$`, independent of the permission grammar.
+- Requests MUST send `resource=<audience>`. A request without it is rejected with `invalid_target`,
+  never answered with an opaque token.
 
 ## 6. Login (option B)
 
@@ -253,11 +281,13 @@ the issuer is identical everywhere.
 
 ## 8. App registration
 
-`PUT /v1/apps/{app}`, body `{ display_name, permissions: { "<resource>": { actions[], description? } },
-include_empty_orgs? }`.
+`PUT /v1/apps/{app}`, body
+`{ manifest_version, display_name, permissions: { "<resource>": { actions[], description? } } }`.
+`GET /v1/apps/{app}` returns the stored body plus its `ETag`.
 
-1. **Auth.** A machine token with scope `apps:register`. The server authorizes by the client's own app
-   binding (`azp` ↔ `{app}`), so app A can never register app B.
+1. **Auth.** A machine token with scope `apps:register` and audience `https://auth.noovoleum.com/v1/apps`.
+   The server authorizes by the client's own app binding (`azp` ↔ `{app}`), so app A can never
+   register app B. Tokens carrying `orgs` or `sid` are rejected.
 2. **Audience.** A platform admin sets `audience` once, when the app is created, and it is immutable.
    Moving an app means a new app binding plus an overlap plan. The audience is not part of the PUT body.
    Creating or changing a client/app binding MUST validate that the app's audience is exactly the
@@ -267,12 +297,18 @@ include_empty_orgs? }`.
    - Updates require `If-Match`: missing → 428, mismatch → 412.
    - Arrays are normalized (sorted, de-duplicated). The same normalized state keeps the same ETag and
      writes no audit row.
+   - **Rolling deploys.** `manifest_version` is monotonic (an integer or the app build version). A PUT
+     with a lower version than the stored one → 409 `stale_manifest`, and nothing changes. An equal
+     version with different content → 409 `manifest_conflict`. So old pods can never undo new ones,
+     and a boot-time conflict is logged, never fatal.
+   - Omitted optional fields keep their stored values.
 4. **Removing and restoring permissions.**
    - Removing a permission tombstones it: tokens drop it at the next refresh, and role grants are kept
      but inert.
    - Removing a permission that roles still grant requires `confirm_removals: ["app:res:act", …]`;
-     otherwise → 409.
-   - Re-adding a tombstoned permission requires `confirm_restores` and is audited.
+     otherwise → 409 `removal_unconfirmed`, listing the affected permissions.
+   - Re-adding a tombstoned permission requires `confirm_restores` (otherwise 409
+     `restore_unconfirmed`) and is audited.
 
 ## 9. Events (webhooks)
 - **Writing and delivery.** Events are written atomically with the change (transactional outbox) and
@@ -284,9 +320,15 @@ include_empty_orgs? }`.
     time.
   - Several signatures are allowed during secret rotation.
 - **Envelope:** `{ id, type, schema: 1, subject, subject_version, occurred_at, data }`.
+  - `subject` = `<type>:<id>` (`org:o_x`, `user:u_x`, `membership:o_x/u_x`, `app:x`).
+  - `subject_version` is a per-subject integer, bumped in the writing transaction.
+- **Who receives what.** An app's endpoint receives only events for orgs whose effective ceiling
+  includes that app, carrying only that app's permissions. Re-parent and status events on an ancestor
+  are delivered once, with `data.affects_descendants: true`. Consumers then drop cached
+  `GET /v1/orgs/{id}` facts for every org whose cached `path` contains it.
 - **Events are hints.**
   - Consumers re-read state (API or next token) and ignore events with an older `subject_version`.
-  - On gaps, they resync from the `GET /v1/...` state endpoints.
+  - On gaps, they resync from `GET /v1/orgs/{id}` and `GET /v1/me/orgs`.
   - A lost event never keeps a grant alive, because tokens expire anyway.
 - **v1 types:** `membership.added|removed|changed`, `role.updated`, `org.ceiling.updated`,
   `org.reparented`, `org.status_changed`, `session.ended`, `user.deactivated`. Unknown types are ignored.
@@ -404,7 +446,13 @@ The tag requires all of:
   issuer, audience, JWKS, encoded token, verification time, lookups and expected result, written out in
   full (no ellipses).
 - CI showing the TS and Go packages agree on every vector.
-- Server vectors for §7.1, §7.3, §8, §11.2 and §11.4 passing against a real instance.
+- Server vectors for **every** MUST whose enforcement point is the server, each with a rule id in the
+  manifest, and for the CONSOLE §0–§4 invariants, passing against a real instance.
+- A mutation set that every release must kill (in the packages or the server suite): string-only `aud`,
+  merged duplicate entries, unknown `scope` treated as `org`, ancestor status ignored, `*:*` including
+  reserved apps, a missing `nv_crit` check.
+- The manifest records the exact `better-auth` / `@better-auth/*` versions; any version bump re-runs
+  the full gate.
 
 ## Appendix A. R1 review disposition
 | Finding | Disposition |
