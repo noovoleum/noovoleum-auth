@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://auth.noovoleum.com/contract/v1/org-facts.json",
+  "title": "org-facts",
+  "$comment": "Ignore unknown noncritical fields. Missing/null/wrong-type required fields and duplicate JSON object keys invalidate. Cross-field relationships, sorting, audience membership and JWT cryptographic checks are enforced by SDKs, not expressible here.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "audience": {
+      "type": "string",
+      "pattern": "^https://"
+    },
+    "path": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,64}$"
+      },
+      "minItems": 1,
+      "maxItems": 9,
+      "uniqueItems": true
+    },
+    "status": {
+      "type": "string",
+      "description": "Known values: active, pending_review, suspended. Unknown: not active; no authority."
+    },
+    "eligible": {
+      "type": "boolean"
+    },
+    "ceiling": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 128,
+        "pattern": "^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$"
+      }
+    },
+    "revision": {
+      "type": "string",
+      "minLength": 1
+    },
+    "expires_at": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    }
+  },
+  "required": [
+    "id",
+    "audience",
+    "path",
+    "status",
+    "eligible",
+    "ceiling",
+    "revision",
+    "expires_at"
+  ],
+  "additionalProperties": true
+}

@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://auth.noovoleum.com/contract/v1/me-orgs-response.json",
+  "title": "me-orgs-response",
+  "$comment": "Ignore unknown noncritical fields. Missing/null/wrong-type required fields and duplicate JSON object keys invalidate. Cross-field relationships, sorting, audience membership and JWT cryptographic checks are enforced by SDKs, not expressible here.",
+  "type": "object",
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "slug": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "Known values: platform, partner, pool, self_serve, unit. Unknown: no kind-based privilege."
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            "minItems": 1,
+            "maxItems": 9,
+            "uniqueItems": true
+          },
+          "scope": {
+            "type": "string",
+            "description": "Known values: org, subtree. Unknown: entry grants nothing; never treat as org."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+            }
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 128,
+              "pattern": "^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$"
+            },
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "name",
+          "kind",
+          "parent_id",
+          "path",
+          "scope",
+          "roles",
+          "permissions"
+        ],
+        "additionalProperties": true
+      },
+      "maxItems": 200
+    },
+    "next_cursor": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "revision": {
+      "type": "string",
+      "minLength": 1
+    },
+    "expires_at": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    }
+  },
+  "required": [
+    "items",
+    "next_cursor",
+    "revision",
+    "expires_at"
+  ],
+  "additionalProperties": true
+}

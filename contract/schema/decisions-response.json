@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://auth.noovoleum.com/contract/v1/decisions-response.json",
+  "title": "decisions-response",
+  "$comment": "Ignore unknown noncritical fields. Missing/null/wrong-type required fields and duplicate JSON object keys invalidate. Cross-field relationships, sorting, audience membership and JWT cryptographic checks are enforced by SDKs, not expressible here.",
+  "type": "object",
+  "properties": {
+    "allow": {
+      "type": "boolean"
+    },
+    "revision": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "allow",
+    "revision"
+  ],
+  "additionalProperties": true
+}

@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://auth.noovoleum.com/contract/v1/id-token.json",
+  "title": "id-token",
+  "$comment": "Ignore unknown noncritical fields. Missing/null/wrong-type required fields and duplicate JSON object keys invalidate. Cross-field relationships, sorting, audience membership and JWT cryptographic checks are enforced by SDKs, not expressible here.",
+  "type": "object",
+  "properties": {
+    "iss": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sub": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "aud": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^https://"
+          },
+          "minItems": 1
+        }
+      ]
+    },
+    "exp": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "iat": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "auth_time": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "nonce": {
+      "type": "string"
+    },
+    "acr": {
+      "type": "string"
+    },
+    "amr": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "azp": {
+      "type": "string"
+    },
+    "email": {
+      "type": "string"
+    },
+    "email_verified": {
+      "type": "boolean"
+    },
+    "name": {
+      "type": "string"
+    },
+    "sid": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "iss",
+    "sub",
+    "aud",
+    "exp",
+    "iat"
+  ],
+  "additionalProperties": true,
+  "not": {
+    "anyOf": [
+      {
+        "required": [
+          "orgs"
+        ]
+      },
+      {
+        "required": [
+          "roles"
+        ]
+      },
+      {
+        "required": [
+          "permissions"
+        ]
+      }
+    ]
+  }
+}

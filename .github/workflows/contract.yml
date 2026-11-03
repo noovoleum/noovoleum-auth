@@ -1,0 +1,34 @@
+name: Consumer contract
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  consumers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.5
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache-dependency-path: clients/go/go.sum
+      - name: Install TS package
+        run: cd clients/ts && bun install --frozen-lockfile
+      - name: TS full package suite
+        shell: bash
+        run: set -o pipefail; cd clients/ts; timeout 180 bun test 2>&1 | tee ../../ts-results.log
+      - name: Build publishable TS package
+        run: cd clients/ts && timeout 120 bun run build
+      - name: Go full package suite
+        shell: bash
+        run: set -o pipefail; cd clients/go; timeout 180 go test -count=1 -v ./... 2>&1 | tee ../../go-results.log
+      - name: Shared manifest and suite coverage
+        run: python3 contract/vectors/check.py ts-results.log go-results.log
+      - name: Deterministic generated artifacts
+        run: |
+          bun contract/vectors/gen.ts
+          python3 contract/schema/gen.py
+          git diff --exit-code -- contract/schema contract/vectors
