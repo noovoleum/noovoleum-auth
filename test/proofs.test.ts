@@ -543,6 +543,29 @@ describe("P8 review closures (R-proofs)", () => {
       expect([other, t.status, t.body.access_token]).toEqual([other, 400, undefined])
     }
   })
+  test("§4.3.1: more than one application resource -> invalid_target on authorize, code exchange and client_credentials", async () => {
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const before = await codeRows()
+    const qs = authorizeQs(nexus, pkce().challenge); qs.append("resource", AUD_B)
+    let r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
+    expect(r.status).toBe(400)
+    expect((await r.json()).error).toBe("invalid_target")
+    expect(await codeRows()).toBe(before)
+    const form = async (c: Client, pairs: Array<[string, string]>) => {
+      const res = await req(H(), "/api/auth/oauth2/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", authorization: basic(c) }, body: new URLSearchParams(pairs) })
+      return { status: res.status, body: (await res.json()) as Record<string, any> }
+    }
+    // Repeated form keys: better-call keeps only the last one, the provider re-parses all of them.
+    let t = await form(nexus, [["grant_type", "client_credentials"], ["scope", "apps:register"], ["resource", `${ORIGIN}/v1/apps`], ["resource", `${ORIGIN}/v1/decisions`]])
+    expect([t.status, t.body.error, t.body.access_token]).toEqual([400, "invalid_target", undefined])
+    const { verifier, challenge } = pkce()
+    const code = (await authorize(A_HOST, jar, nexus, challenge)).searchParams.get("code")!
+    t = await form(nexus, [["grant_type", "authorization_code"], ["code", code], ["redirect_uri", nexus.redirect], ["code_verifier", verifier], ["resource", AUD_B], ["resource", AUD]])
+    expect([t.status, t.body.error, t.body.access_token]).toEqual([400, "invalid_target", undefined])
+    // The same resource twice is still one application resource.
+    t = await form(nexus, [["grant_type", "client_credentials"], ["scope", "apps:register"], ["resource", `${ORIGIN}/v1/apps`], ["resource", `${ORIGIN}/v1/apps`]])
+    expect(t.status).toBe(200)
+  })
   test("M8: POST /oauth2/authorize (form body) is gated like GET", async () => {
     const jar = await signIn(A_HOST, "nobody@agrinas.test")
     const before = await codeRows()

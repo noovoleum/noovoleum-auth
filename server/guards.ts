@@ -16,6 +16,22 @@ const one = async <T>(sql: string, args: unknown[]) => (await pool.query(sql, ar
 const col = (v: unknown): string[] => (v == null ? [] : Array.isArray(v) ? v.map(String) : typeof v === "string" ? (v.startsWith("[") ? JSON.parse(v) : [v]) : [])
 /** Request input: string or repeated param; never JSON-parsed (m2). */
 const input = (v: unknown): string[] => (v == null || v === "" ? [] : Array.isArray(v) ? v.map(String) : [String(v)])
+/** All `resource` values of a request. better-call collapses repeated form keys (last wins); the provider re-reads the
+ *  raw form body (OP extractRepeatedResourceFromForm), so the guard must too, or it would check fewer than get issued. */
+async function resources(ctx: { request?: Request; headers?: Headers }, parsed: unknown) {
+  const out = input(parsed)
+  const r = ctx.request
+  if (r && !r.bodyUsed && (r.headers.get("content-type") ?? "").toLowerCase().includes("application/x-www-form-urlencoded")) {
+    const text = await r.clone().text().catch(() => "")
+    out.push(...new URLSearchParams(text).getAll("resource").filter(Boolean))
+  }
+  return [...new Set(out)]
+}
+/** §4.3.1: one application resource per request; the OIDC userinfo audience does not count. */
+const USERINFO = `${issuer}/oauth2/userinfo`
+const singleResource = (rs: string[]) => {
+  if (rs.filter((r) => r !== USERINFO).length > 1) throw invalidTarget("more than one application resource")
+}
 /** User flows may never target the two machine audiences (M1, §5). */
 const MACHINE_AUDIENCES = [`${origin}/v1/apps`, `${origin}/v1/decisions`]
 const MAX_AUTH_AGE_MS = 90 * 24 * 3600 * 1000
@@ -58,14 +74,15 @@ async function authorizeGuard(ctx: Ctx) {
   if (!client || client.disabled) throw badRequest("invalid client")
   const redirect = String(q.redirect_uri ?? "")
   if (!col(client.redirectUris).includes(redirect)) throw badRequest("invalid redirect_uri")
-  const resources = input(q.resource)
-  // §6.2: resource is required; user flows never target a machine audience (M1).
-  if (!resources.length) throw invalidTarget("resource is required")
-  if (resources.some((r) => MACHINE_AUDIENCES.includes(r))) throw invalidTarget("machine audience")
-  for (const r of resources) {
+  const requested = input(q.resource) // authorize has no cloneRequest: the provider sees exactly the parsed values
+  // §6.2: resource is required; user flows never target a machine audience (M1); one application resource (§4.3.1).
+  if (!requested.length) throw invalidTarget("resource is required")
+  singleResource(requested)
+  if (requested.some((r) => MACHINE_AUDIENCES.includes(r))) throw invalidTarget("machine audience")
+  for (const r of requested) {
     if (!(await one(`select 1 from "oauthClientResource" where "clientId" = $1 and "resourceId" = $2`, [q.client_id, r]))) throw badRequest("invalid resource")
   }
-  if (await hasAppAccess(session.user.id, resources)) return
+  if (await hasAppAccess(session.user.id, requested)) return
   // CONSOLE §4.1 oauth.denied.no_app_access (unsampled).
   await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.no_app_access', $1, 'authorize', $2)`,
     [`user:${session.user.id}`, String(q.client_id)])
@@ -88,7 +105,8 @@ async function authorizeGuard(ctx: Ctx) {
  *  the P2 code-exchange test asserts hash parity for a fresh code, so a miss can only be an unknown/replayed token. */
 async function tokenGuard(ctx: Ctx) {
   const b = (ctx.body ?? {}) as Record<string, unknown>
-  const requested = input(b.resource)
+  const requested = await resources(ctx, b.resource)
+  singleResource(requested)
   const target = (stored: string[]) => {
     const t = requested.length ? requested : stored // equal for single-audience grants (§4.3 rule 1)
     if (!t.length) throw invalidTarget("resource is required")
