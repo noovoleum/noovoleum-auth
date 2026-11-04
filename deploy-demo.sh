@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Hosted demo on Terminus: postgres container + auth (:3998) + mock apps (:4001) as systemd --user units.
 # First run creates ~/.config/noov/noov-auth-demo.env (0600) with fresh secrets. Re-runnable.
 set -eu
@@ -54,7 +54,7 @@ if ! docker exec noov-auth-demo-pg psql -U postgres -tAc "select 1 from \"user\"
     OUT=$(ADMIN_EMAIL=admin@noovoleum.test $NODE dist/server/server/cli.js app create "$app" --audience "$PUB/apps/$app" --redirect "$PUB/apps/$app/cb")
     U=$(echo "$app" | tr a-z A-Z)
     J='const o=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(o.client_id+" "+o.client_secret)'
-    read -r CID CSEC < <(printf '%s' "$OUT" | tail -1 | $NODE -e "$J")
+    read -r CID CSEC < <(printf '%s' "$OUT" | tail -1 | $NODE -e "$J"; echo) # trailing newline: read exits 1 at EOF under set -e
     printf 'CLIENT_%s_ID=%s\nCLIENT_%s_SECRET=%s\n' "$U" "$CID" "$U" "$CSEC" >> "$ENVF"
   done
   SEED=1

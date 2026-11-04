@@ -7,7 +7,7 @@ import { createServer } from "node:http"
 import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
-import { auth, accessTokenTtl, refreshTokenTtl, ssoEnabled } from "./auth.ts"
+import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled } from "./auth.ts"
 import { AclInputError, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling } from "./acl.ts"
 import { asActor, pool } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin } from "./keys.ts"
@@ -198,7 +198,7 @@ const boot = Effect.promise(async () => {
   const ddl = env.RUN_MIGRATIONS !== "0"
   if (ddl) await (await getMigrations(auth.options)).runMigrations()
   await asActor({ actor: "system", op: "boot", system: true }, async () => {
-    if (ddl) { await migrate(); await migrateKeys(); await grantRuntime() }
+    if (ddl) { await migrate(); await migrateKeys(); await seedResources(); await grantRuntime() }
     await requireRestrictedRole()
     await requirePlatformOrg()
     await loadCatalog()

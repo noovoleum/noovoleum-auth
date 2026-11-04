@@ -774,6 +774,14 @@ describe("P9 delta closures (R-proofs-delta)", () => {
       for (const sql of [`update acl_audit set actor = 'x'`, `delete from acl_audit`]) await expect(app.query(sql)).rejects.toThrow(/permission denied|append-only/)
     } finally { await app.end() }
   })
+  test("resource seed is attributed: rows exist, no unattributed-write errors from provider init", async () => {
+    const ids = (await q<{ identifier: string }>(`select identifier from "oauthResource"`)).map((r) => r.identifier)
+    expect(ids).toEqual(expect.arrayContaining([AUD, AUD_B, `${ORIGIN}/v1/apps`, `${ORIGIN}/v1/decisions`]))
+    const c = Bun.spawn([NODE, "dist/server/server/cli.js", "migrate"], { env, stdout: "pipe", stderr: "pipe" })
+    const [o, e, code] = await Promise.all([new Response(c.stdout).text(), new Response(c.stderr).text(), c.exited])
+    expect(code).toBe(0)
+    expect(o + e).not.toMatch(/unattributed write/)
+  })
   test("m7: discovery is canonical-only (not on the /auth alias)", async () => {
     expect((await req(A_HOST, "/auth/.well-known/openid-configuration")).status).toBe(404)
   })

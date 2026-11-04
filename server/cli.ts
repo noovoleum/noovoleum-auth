@@ -7,7 +7,7 @@
 //   cli key rotate [delaySeconds>=86400 | --force <n>]
 import { getMigrations } from "better-auth/db/migration"
 import { generateRandomString } from "better-auth/crypto"
-import { auth } from "./auth.ts"
+import { auth, seedResources } from "./auth.ts"
 import { asActor, pool } from "./db.ts"
 import { migrate, loadCatalog, setCeiling, createApp, setPlatformOrg, grantRuntime } from "./acl.ts"
 import { addKey, migrateKeys, origin } from "./keys.ts"
@@ -23,6 +23,7 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     await (await getMigrations(auth.options)).runMigrations()
     await migrate()
     await migrateKeys()
+    await seedResources()
     await grantRuntime()
   }
   await loadCatalog()

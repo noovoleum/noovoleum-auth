@@ -10,6 +10,15 @@ import { beforeHook, hashSecret, organizationHooks, verifySecret } from "./guard
 
 const env = process.env
 const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
+/** App audiences + the two machine audiences (§8.1, §7.4). */
+export const configuredResources = [...list(env.RESOURCES), `${origin}/v1/apps`, `${origin}/v1/decisions`]
+/** oauthResource is a privileged (audited) table. The provider seeds it from plugin init, outside any actor, which the
+ *  trigger refuses; so migration seeds it attributed and the provider's insertOnly seed finds the rows and writes nothing. */
+export async function seedResources() {
+  for (const id of configuredResources) await pool.query(
+    `insert into "oauthResource" (id, identifier, name, "dpopBoundAccessTokensRequired", disabled, "policyVersion", "createdAt", "updatedAt")
+     values (gen_random_uuid()::text, $1, $1, false, false, 1, now(), now()) on conflict (identifier) do nothing`, [id])
+}
 
 export const accessTokenTtl = Number(env.ACCESS_TOKEN_TTL ?? 300)
 export const refreshTokenTtl = Number(env.REFRESH_TOKEN_TTL ?? 30 * 24 * 3600)
@@ -90,7 +99,7 @@ export const auth = betterAuth({
       consentPage: "/consent",
       scopes: ["openid", "profile", "email", "offline_access", "apps:register", "decisions"],
       // App audiences + the two machine audiences (§8.1, §7.4).
-      resources: [...list(env.RESOURCES), `${origin}/v1/apps`, `${origin}/v1/decisions`],
+      resources: configuredResources,
       accessTokenExpiresIn: accessTokenTtl,
       m2mAccessTokenExpiresIn: m2mTtl, // §5: machine tokens <= 600 s (M5a)
       refreshTokenExpiresIn: refreshTokenTtl,
