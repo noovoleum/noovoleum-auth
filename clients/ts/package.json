@@ -1,5 +1,5 @@
 {
-  "name": "@noovoleum/auth", "version": "0.1.0", "type": "module",
+  "name": "@noovoleum/auth", "version": "1.0.0", "type": "module",
   "exports": {".": {"types":"./dist/index.d.ts","import":"./dist/index.js"}}, "files": ["dist"],
   "publishConfig": {"registry": "https://npm.pkg.github.com"},
   "scripts": {"test": "bun test", "build":"tsc -p tsconfig.json", "prepack":"bun run build"}, "dependencies": {"jose": "6.2.15"}, "devDependencies":{"typescript":"~6.0.3","@types/node":"^24.0.0"}
