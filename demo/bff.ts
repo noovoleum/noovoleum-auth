@@ -20,7 +20,7 @@ const appsHtml = fileURLToPath(new URL(env.WEB_ROOT ? `${env.WEB_ROOT}/apps.html
 const aud = (app: string) => `${PUB}/apps/${app}`
 const creds = (app: string) => [env[`CLIENT_${app.toUpperCase()}_ID`]!, env[`CLIENT_${app.toUpperCase()}_SECRET`]!] as const
 
-type Org = { id: string; slug: string; name: string; role: string; permissions: string[] }
+type Org = { id: string; slug: string; name: string; kind: string; parent_id: string | null; path: string[]; scope: string; roles: string[]; permissions: string[] }
 type Claims = JWTPayload & { email: string; name: string; orgs: Org[] }
 type Session = {
   app: string
@@ -150,9 +150,10 @@ const data = withSession((s) =>
     const req = yield* HttpServerRequest.HttpServerRequest
     const slug = new URL(req.url, PUB).searchParams.get("org") ?? ""
     const a = APPS[s.app]!
-    const org = s.claims.orgs.find((o) => o.slug === slug)
     const need = `${s.app}:${a.resource}:read`
-    if (!org?.permissions.includes(need)) return json(403, { _tag: "Forbidden", message: `token has no ${need} for ${slug}` })
+    // Each (org, scope) entry stands alone (§4.4): never merge entries, just ask whether one of them grants it.
+    const org = s.claims.orgs.find((o) => o.slug === slug && o.scope === "org" && o.permissions.includes(need))
+    if (!org) return json(403, { _tag: "Forbidden", message: `token has no ${need} for ${slug}` })
     return json(200, { columns: a.columns, rows: a.rows[org.slug] ?? [] })
   }))
 
@@ -160,10 +161,10 @@ const act = withSession((s) =>
   Effect.gen(function*() {
     const req = yield* HttpServerRequest.HttpServerRequest
     const b = (yield* Effect.orDie(req.json)) as { org?: string; permission?: string; id?: string }
-    const org = s.claims.orgs.find((o) => o.slug === b.org)
     const need = `${s.app}:${b.permission}`
+    const org = s.claims.orgs.find((o) => o.slug === b.org && o.scope === "org" && o.permissions.includes(need))
     const rowInOrg = (APPS[s.app]!.rows[org?.slug ?? ""] ?? []).some((r) => r[0] === b.id) // permission AND the row belongs to that org
-    if (!org?.permissions.includes(need) || !rowInOrg) return json(403, { _tag: "Forbidden", message: `token has no ${need} for ${b.org} on ${b.id}` })
+    if (!org || !rowInOrg) return json(403, { _tag: "Forbidden", message: `token has no ${need} for ${b.org} on ${b.id}` })
     return json(200, { ok: true, message: `Allowed: ${need} on ${b.id} (${org.slug}). Mock only, nothing changed.` })
   }))
 

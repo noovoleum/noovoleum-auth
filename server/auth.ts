@@ -24,9 +24,10 @@ export const accessTokenTtl = Number(env.ACCESS_TOKEN_TTL ?? 300)
 export const refreshTokenTtl = Number(env.REFRESH_TOKEN_TTL ?? 30 * 24 * 3600)
 export const ssoEnabled = !!env.AUTHENTIK_ISSUER
 
-// Per org: role names + permissions for the app(s) the token is for (aud = registered app audience).
-const claims = async ({ user, resources }: { user?: { id: string; email: string; name: string; role?: string | null } | null; resources?: string[] }) =>
-  user ? { email: user.email, name: user.name, role: user.role ?? "user", orgs: await orgAccess(user.id, resources ?? []) } : {}
+// §4.3 / §4.3a access-token claims. Machine tokens (no user) get only `nv`. Org entries are for the token's application
+// audience; the §4.5 size budget is enforced in the signer (keys.ts), which sees the final compact JWT.
+const claims = async ({ user, resources }: { user?: { id: string; email: string; name: string; emailVerified?: boolean } | null; resources?: string[] }) =>
+  user ? { nv: "1", email: user.email, email_verified: !!user.emailVerified, name: user.name, orgs: await orgAccess(user.id, resources ?? []) } : { nv: "1" }
 
 /** M3: server-only endpoint (no HTTP route, better-call router.mjs:22) so session deletion runs inside an endpoint
  *  context and the oauth-provider's session.delete hooks fire (token revocation + back-channel logout, OP:7144-7170). */
@@ -93,6 +94,15 @@ export const auth = betterAuth({
       allowUserToCreateOrganization: (u) => u.role === "admin", ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true },
       disableOrganizationDeletion: true, // soft delete via the platform path only (CONSOLE §3)
       organizationHooks: organizationHooks as never,
+      // §3.2 / §4.4: tree + scope columns, written only by the platform path (input: false; guards also refuse them).
+      schema: {
+        organization: { additionalFields: {
+          parentId: { type: "string", required: false, input: false, references: { model: "organization", field: "id" } },
+          kind: { type: "string", required: false, input: false, defaultValue: "partner" },
+          status: { type: "string", required: false, input: false, defaultValue: "active" },
+        } },
+        organizationRole: { additionalFields: { appliesToDescendants: { type: "boolean", required: false, input: false, defaultValue: false } } },
+      },
     }),
     oauthProvider({
       loginPage: "/sign-in",
@@ -108,10 +118,9 @@ export const auth = betterAuth({
       clientPrivileges: ({ user }) => (user as { role?: string } | undefined)?.role === "admin",
       // Two concurrently valid secrets for rotation (§8.0.3): the column holds "new [old]" hashes.
       storeClientSecret: { hash: hashSecret, verify: verifySecret },
-      customIdTokenClaims: claims,
+      // §4.3.5: the ID token and userinfo use the provider's standard builders unchanged (no orgs, roles, permissions).
       customAccessTokenClaims: claims,
-      customUserInfoClaims: claims,
-      advertisedMetadata: { claims_supported: ["sub", "email", "email_verified", "name", "picture", "role", "orgs"] },
+      advertisedMetadata: { claims_supported: ["sub", "email", "email_verified", "name", "picture", "sid", "auth_time"] },
     }),
     endSessionPlugin,
     ...authentik,

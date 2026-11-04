@@ -3,13 +3,14 @@
 //   ADMIN_EMAIL=... PASSWORD=... RESOURCE=<audience> cli client <name> <redirect_uri>...   -> {"client_id","client_secret"}
 //   ADMIN_EMAIL=... PASSWORD=... cli app create <app> --audience <url> [--redirect <uri>]...  -> {"app","client_id","client_secret"}
 //   ADMIN_EMAIL=... PASSWORD=... cli app rotate-secret <app>   -> {"client_secret"}; old secret stays valid until `app revoke-old <app>`
-//   cli org <slug> <name> <owner-email> [--platform] | cli member <org-slug> <email> <role> | cli ceiling <org-slug> <json>
+//   cli org <slug> <name> <owner-email> [--platform | --parent <slug>] [--kind <kind>] | cli member <org-slug> <email> <role>
+//   cli ceiling <org-slug> <json> | cli role-scope <org-slug> <role> org|subtree
 //   cli key rotate [delaySeconds>=86400 | --force <n>]
 import { getMigrations } from "better-auth/db/migration"
 import { generateRandomString } from "better-auth/crypto"
 import { auth, seedResources } from "./auth.ts"
 import { asActor, pool } from "./db.ts"
-import { migrate, loadCatalog, setCeiling, createApp, setPlatformOrg, grantRuntime } from "./acl.ts"
+import { migrate, loadCatalog, setCeiling, createApp, setPlatformOrg, grantRuntime, ORG_KINDS } from "./acl.ts"
 import { addKey, migrateKeys, origin } from "./keys.ts"
 import { hashSecret } from "./guards.ts"
 
@@ -91,10 +92,30 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     if (n < 86400 && !force) throw new Error("key rotate: delay < 86400 s breaks 'published >= 24 h before first use'; pass --force")
     console.log(await addKey(n))
   } else if (cmd === "org") {
+    // §3.1/§3.4: kind + parent are platform-path writes (input: false). Default kind: platform org = platform, else partner.
+    const platform = a.includes("--platform"), parentSlug = flag("--parent")[0], kind = flag("--kind")[0] ?? (platform ? "platform" : "partner")
+    if (!ORG_KINDS.includes(kind) || (kind === "platform") !== platform) throw new Error(`bad kind ${kind}`)
+    const parentId = parentSlug ? await orgId(parentSlug) : null
+    if (parentId) {
+      const { rows: [d] } = await pool.query<{ n: number }>(`with recursive up as (select id, "parentId" p, 0 d from organization where id = $1
+        union all select o.id, o."parentId", up.d + 1 from up join organization o on o.id = up.p where up.d < 9) select max(d)::int n from up`, [parentId])
+      if (d!.n + 1 > 8) throw new Error("org depth cap is 8")
+    }
     const org = await auth.api.createOrganization({ body: { slug: a[0]!, name: a[1]!, userId: await userId(a[2]!) } })
+    if (!org?.id) throw new Error("org create failed")
+    await pool.query(`update organization set kind = $2, status = 'active', "parentId" = $3 where id = $1`, [org.id, kind, parentId])
     // M7: the platform org is pinned by id at bootstrap; its slug is irrelevant afterwards.
-    if (a.includes("--platform") && org?.id) { const pid = await setPlatformOrg(org.id); if (pid !== org.id) throw new Error(`platform org already pinned: ${pid}`) }
-    console.log(org?.id)
+    if (platform) { const pid = await setPlatformOrg(org.id); if (pid !== org.id) throw new Error(`platform org already pinned: ${pid}`) }
+    console.log(org.id)
+  } else if (cmd === "role-scope") {
+    // §4.4: applies_to_descendants is a platform-admin write, only on roles in platform or partner orgs.
+    const id = await orgId(a[0]!), scope = a[2]
+    if (scope !== "org" && scope !== "subtree") throw new Error("scope must be org or subtree")
+    const { rows: [o] } = await pool.query<{ kind: string }>(`select kind from organization where id = $1`, [id])
+    if (scope === "subtree" && !["platform", "partner"].includes(o!.kind)) throw new Error("subtree roles exist only in platform or partner orgs")
+    const { rowCount } = await pool.query(`update "organizationRole" set "appliesToDescendants" = $3 where "organizationId" = $1 and role = $2`, [id, a[1], scope === "subtree"])
+    if (!rowCount) throw new Error(`not found: role ${a[1]}`)
+    console.log("ok")
   } else if (cmd === "member") {
     console.log((await auth.api.addMember({ body: { organizationId: await orgId(a[0]!), userId: await userId(a[1]!), role: a[2]! as "member" } }))?.id)
   } else if (cmd === "ceiling") {

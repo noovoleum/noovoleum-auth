@@ -809,3 +809,71 @@ describe("P9 delta closures (R-proofs-delta)", () => {
     expect((await req(A_HOST, "/auth/.well-known/openid-configuration")).status).toBe(404)
   })
 })
+
+// ---- P10: contract v1 claims (§3, §4.3, §4.4, §4.5) -----------------------------------------------------------------
+describe("P10 contract claims", () => {
+  const P = (jwt: string) => decodeJwt(jwt) as any
+  const KEYS = "id,kind,name,parent_id,path,permissions,roles,scope,slug"
+  test("§4.3/§4.3a: user token nv + org entries; ID token without orgs; machine token nv, no orgs", async () => {
+    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+    const p = P(t.access_token)
+    expect(p.nv).toBe("1")
+    expect("role" in p).toBe(false)
+    const agr = await ORG("agrinas")
+    expect(p.orgs.filter((o: any) => o.id === agr)).toEqual([{ id: agr, slug: "agrinas", name: "Agrinas", kind: "partner", parent_id: null, path: [agr], scope: "org", roles: ["site_manager"], permissions: ["nexus:box:read"] }])
+    // staff is also a plain member of the platform org (P6): zero effective permissions -> no entry.
+    expect(p.orgs.every((o: any) => o.permissions.length > 0 && Object.keys(o).sort().join() === KEYS)).toBe(true)
+    const id = P(t.id_token)
+    for (const k of ["orgs", "role", "roles", "permissions"]) expect([k, k in id]).toEqual([k, false])
+    expect(id.sid).toBeTruthy()
+    const m = P((await token(nexus, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })).body.access_token)
+    expect(m.nv).toBe("1")
+    for (const k of ["orgs", "orgs_overflow", "sid", "email", "name"]) expect([k, k in m]).toEqual([k, false])
+  })
+  test("§3/§4.4: path root-first, subtree scope as a second entry, ancestor status and path ceilings", async () => {
+    const agr = await ORG("agrinas")
+    await cli("user", "regional@agrinas.test", "Regional")
+    const north = await cli("org", "agr-north", "Agrinas North", "owner@agrinas.test", "--parent", "agrinas", "--kind", "unit")
+    const na = await cli("org", "agr-north-a", "Agrinas North A", "owner@agrinas.test", "--parent", "agr-north", "--kind", "unit")
+    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read"] }))
+    await cli("ceiling", "agr-north-a", JSON.stringify({ "nexus:box": ["read", "command"] }))
+    const owner = await signIn(A_HOST, "owner@agrinas.test")
+    const r = await req(A_HOST, "/api/auth/organization/create-role", { method: "POST", jar: owner, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ organizationId: agr, role: "regional", permission: { "nexus:box": ["command"] } }) })
+    expect(r.status).toBe(200)
+    await expect(cli("role-scope", "agr-north", "regional", "subtree")).rejects.toThrow(/platform or partner/) // unit org
+    await cli("role-scope", "agrinas", "regional", "subtree")
+    await cli("member", "agrinas", "regional@agrinas.test", "member")
+    await qa(`update member set role = 'site_manager,regional' where "organizationId" = $1 and "userId" = (select id from "user" where email = 'regional@agrinas.test')`, [agr])
+    await cli("member", "agr-north-a", "regional@agrinas.test", "owner")
+    const me = async () => P((await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)).access_token)
+    let p = await me()
+    expect(p.orgs.filter((o: any) => o.id === agr).map((o: any) => [o.scope, o.roles, o.permissions]))
+      .toEqual([["org", ["site_manager"], ["nexus:box:read"]], ["subtree", ["regional"], ["nexus:box:command"]]])
+    // owner holds the whole catalog; the grandchild gets it ∩ every ceiling on its path (read only).
+    expect(p.orgs.find((o: any) => o.id === na)).toEqual({ id: na, slug: "agr-north-a", name: "Agrinas North A", kind: "unit", parent_id: north, path: [agr, north, na], scope: "org", roles: ["owner"], permissions: ["nexus:box:read"] })
+    const keys = p.orgs.map((o: any) => `${o.id}\u0000${o.scope}`)
+    expect([...keys].sort()).toEqual(keys)
+    await qa(`update organization set status = 'suspended' where id = $1`, [north]) // ancestor suspended
+    p = await me()
+    expect([p.orgs.some((o: any) => o.id === na), p.orgs.some((o: any) => o.id === agr)]).toEqual([false, true])
+    await qa(`update organization set status = 'active' where id = $1`, [north])
+    await cli("ceiling", "agr-north", JSON.stringify({ "warden:run": ["read"] })) // parent ceiling no longer allows nexus
+    p = await me()
+    expect(p.orgs.some((o: any) => o.id === na)).toBe(false)
+    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read"] }))
+  })
+  test("§4.5: a token over 6144 bytes carries orgs: [] + orgs_overflow: true", async () => {
+    await cli("user", "many@agrinas.test", "Many Orgs")
+    const uid = (await q(`select id from "user" where email = 'many@agrinas.test'`))[0].id
+    for (let i = 0; i < 40; i++) {
+      const id = `ovf-${String(i).padStart(2, "0")}-${"x".repeat(40)}`
+      await qa(`insert into organization (id, name, slug, "createdAt") values ($1, $2, $3, now())`, [id, `Overflow org ${i} ${"y".repeat(30)}`, `ovf-${String(i).padStart(2, "0")}`])
+      await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'owner', now())`, [`m-${id}`, id, uid])
+      await qa(`insert into acl_org_ceiling values ($1, 'nexus:box', 'read'), ($1, 'nexus:box', 'command')`, [id])
+    }
+    const t = await login(await signIn(A_HOST, "many@agrinas.test"), nexus)
+    expect(t.access_token.length).toBeLessThanOrEqual(6144)
+    const p = P(t.access_token)
+    expect([p.orgs, p.orgs_overflow]).toEqual([[], true])
+  })
+})

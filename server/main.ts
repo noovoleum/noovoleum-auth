@@ -59,8 +59,15 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
     me: () =>
       Effect.gen(function*() {
         const user = yield* CurrentUser
-        const orgs = yield* db(() => orgAccess(user.id, null))
-        return { user, orgs }
+        // Console view: every membership (even with no app permission), role string as stored, permissions across all
+        // apps (union of the token's org/subtree entries).
+        return yield* db(async () => {
+          const entries = await orgAccess(user.id, null)
+          const { rows } = await pool.query<{ id: string; slug: string; name: string; role: string }>(
+            `select o.id, o.slug, o.name, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [user.id])
+          const orgs = rows.map((o) => ({ ...o, permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() }))
+          return { user, orgs }
+        })
       }),
     apps: () =>
       db(async () => {

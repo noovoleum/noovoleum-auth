@@ -67,6 +67,12 @@ export async function migrate() {
     create table if not exists signing_key (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
       not_before timestamptz not null, created_at timestamptz not null default now());`)
   await pool.query(AUDIT_TRIGGERS)
+  // §3.4 org tree columns (Better Auth additionalFields, input: false): DB defaults + backfill for pre-existing rows.
+  await pool.query(`alter table organization alter column kind set default 'partner', alter column status set default 'active'`)
+  await pool.query(`update organization set kind = 'partner' where kind is null`)
+  await pool.query(`update organization set status = 'active' where status is null`)
+  await pool.query(`update organization set kind = 'platform' where id = (select org_id from noov_platform) and kind is distinct from 'platform'`)
+  await pool.query(`update "organizationRole" set "appliesToDescendants" = false where "appliesToDescendants" is null`)
 }
 
 // CONSOLE §4.2: the change and its audit row commit together, by construction. The actor/op come from the
@@ -220,37 +226,65 @@ export async function roleGuard(ctx: any) {
   })
 }
 
-/** Per org: role names and effective permissions. `audiences` limits permissions to those apps (tokens); null = all apps. */
-export async function orgAccess(userId: string, audiences: string[] | null) {
+/** Org kinds (§3.4); `platform` is set only by the bootstrap pin. */
+export const ORG_KINDS = ["platform", "partner", "pool", "self_serve", "unit"]
+const ROLE_NAME = /^[a-z][a-z0-9_-]{0,63}$/
+export type OrgEntry = { id: string; slug: string; name: string; kind: string; parent_id: string | null; path: string[]; scope: "org" | "subtree"; roles: string[]; permissions: string[] }
+
+/** §4.3.2 / §4.4 org entries for one user: one per (org, scope) with >= 1 effective permission for `audiences`' apps
+ *  (null = every app), only when the org and every org on its path are `active`; permissions = role grants ∩ catalog ∩
+ *  every ceiling on the path. Sorted by (id, scope). One query resolves every membership's ancestor chain (depth cap 8);
+ *  a broken, cyclic or too-deep chain contributes nothing (fail closed). */
+export async function orgAccess(userId: string, audiences: string[] | null): Promise<OrgEntry[]> {
   const pid = await platformOrgId()
-  const { rows: mem } = await pool.query<{ id: string; slug: string; name: string; role: string }>(
-    `select o.id, o.slug, o.name, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [userId])
+  const { rows: mem } = await pool.query<{ id: string; slug: string; name: string; kind: string | null; parent_id: string | null; role: string; path: string[] | null; active: boolean; rooted: boolean }>(
+    `with recursive m as (
+       select o.id, o.slug, o.name, o.kind, o."parentId" parent_id, mm.role from member mm join organization o on o.id = mm."organizationId" where mm."userId" = $1),
+     up as (
+       select m.id leaf, o.id, o."parentId" parent, o.status, 0 d from m join organization o on o.id = m.id
+       union all select up.leaf, p.id, p."parentId", p.status, up.d + 1 from up join organization p on p.id = up.parent where up.d < 8)
+     select m.*, (select array_agg(u.id order by u.d desc) from up u where u.leaf = m.id) path,
+            (select bool_and(u.status is not distinct from 'active') from up u where u.leaf = m.id) active,
+            exists (select 1 from up u where u.leaf = m.id and u.parent is null) rooted
+     from m`, [userId])
   const { rows: apps } = audiences === null
     ? await pool.query<{ app: string }>(`select app from acl_app`)
     : await pool.query<{ app: string }>(`select app from acl_app where audience = any($1)`, [audiences])
   const prefixes = apps.map((a) => `${a.app}:`)
   const { rows: cat } = await pool.query<{ resource: string; action: string }>(`select resource, action from acl_permission`)
   const known = new Set(cat.map((x) => `${x.resource}:${x.action}`))
-  const out = []
-  for (const m of mem) {
-    const names = m.role.split(",").map((s) => s.trim())
-    // B1: in the platform org only code-defined platform roles count; tenant owner/admin/member/dynamic roles grant nothing.
-    // N2: code-defined grants still pass the same catalog + ceiling filters as everything else (§3.5).
-    if (m.id === pid) {
-      const { allowed } = await ceiling(m.id)
-      const permissions = [...new Set(names.flatMap((n) => PLATFORM_ROLES[n] ?? []))]
-        .filter((p) => known.has(p) && prefixes.some((x) => p.startsWith(x)) && allowed(...split(p))).sort()
-      out.push({ id: m.id, slug: m.slug, name: m.name, role: m.role, permissions })
-      continue
-    }
-    const { rows: dyn } = await pool.query<{ permission: string }>(
-      `select permission from "organizationRole" where "organizationId" = $1 and role = any($2)`, [m.id, names])
-    const perms = new Set<string>()
-    for (const n of names) for (const [r, acts] of Object.entries((roles as Record<string, { statements: Perms }>)[n]?.statements ?? {})) for (const a of acts) perms.add(`${r}:${a}`)
-    for (const d of dyn) for (const [r, acts] of Object.entries(JSON.parse(d.permission) as Perms)) for (const a of acts) perms.add(`${r}:${a}`)
-    const { allowed } = await ceiling(m.id)
-    const permissions = [...perms].filter((p) => known.has(p) && prefixes.some((x) => p.startsWith(x)) && allowed(...split(p))).sort()
-    out.push({ id: m.id, slug: m.slug, name: m.name, role: m.role, permissions })
+  const ceilings = new Map<string, Awaited<ReturnType<typeof ceiling>>>()
+  const onPath = async (path: string[]) => {
+    for (const id of path) if (!ceilings.has(id)) ceilings.set(id, await ceiling(id))
+    return (p: string) => path.every((id) => ceilings.get(id)!.allowed(...split(p)))
   }
-  return out
+  const out: OrgEntry[] = []
+  for (const m of mem) {
+    if (!m.active || !m.rooted || !m.path) continue
+    const names = m.role.split(",").map((s) => s.trim()).filter((n) => ROLE_NAME.test(n))
+    const groups: Record<"org" | "subtree", { roles: string[]; perms: Set<string> }> = { org: { roles: [], perms: new Set() }, subtree: { roles: [], perms: new Set() } }
+    const add = (scope: "org" | "subtree", role: string, perms: Iterable<string>) => {
+      groups[scope].roles.push(role)
+      for (const p of perms) groups[scope].perms.add(p)
+    }
+    if (m.id === pid) {
+      // B1: in the platform org only code-defined platform roles count (they carry no applies_to_descendants flag).
+      for (const n of names) if (PLATFORM_ROLES[n]) add("org", n, PLATFORM_ROLES[n]!)
+    } else {
+      const { rows: dyn } = await pool.query<{ role: string; permission: string; sub: boolean | null }>(
+        `select role, permission, "appliesToDescendants" sub from "organizationRole" where "organizationId" = $1 and role = any($2)`, [m.id, names])
+      for (const n of names) {
+        const st = (roles as Record<string, { statements: Perms }>)[n]?.statements
+        if (st) add("org", n, Object.entries(st).flatMap(([r, acts]) => acts.map((a) => `${r}:${a}`)))
+      }
+      for (const d of dyn) add(d.sub ? "subtree" : "org", d.role, Object.entries(JSON.parse(d.permission) as Perms).flatMap(([r, acts]) => acts.map((a) => `${r}:${a}`)))
+    }
+    const allowed = await onPath(m.path)
+    for (const scope of ["org", "subtree"] as const) {
+      const permissions = [...groups[scope].perms].filter((p) => known.has(p) && prefixes.some((x) => p.startsWith(x)) && allowed(p)).sort()
+      if (!permissions.length) continue
+      out.push({ id: m.id, slug: m.slug, name: m.name, kind: m.kind ?? "partner", parent_id: m.parent_id, path: m.path, scope, roles: [...new Set(groups[scope].roles)].sort(), permissions })
+    }
+  }
+  return out.sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : x.scope < y.scope ? -1 : x.scope > y.scope ? 1 : 0))
 }

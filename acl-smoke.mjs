@@ -60,7 +60,7 @@ const tok = async (body) => (await fetch(`${B}/api/auth/oauth2/token`, { method:
 let t = await tok({ grant_type: "authorization_code", code, redirect_uri: "https://nexus.test/cb", code_verifier: verifier, resource: AUD });
 const perms = (at) => JSON.parse(Buffer.from(at.split(".")[1], "base64url")).orgs.find((o) => o.slug === "agrinas");
 let p = perms(t.access_token);
-check("token: agrinas role + nexus:box:read", p.role === "site_manager" && JSON.stringify(p.permissions) === '["nexus:box:read"]', JSON.stringify(p));
+check("token: agrinas role + nexus:box:read", JSON.stringify(p.roles) === '["site_manager"]' && JSON.stringify(p.permissions) === '["nexus:box:read"]', JSON.stringify(p));
 
 // 5. edit the role live; next token refresh reflects it, no redeploy
 r = await call(owner, "/api/auth/organization/update-role", { organizationId: agr, roleName: "site_manager", data: { permission: { "nexus:box": ["read", "command"] } } });

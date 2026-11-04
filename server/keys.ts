@@ -39,8 +39,22 @@ export async function jwks() {
   return { keys: rows.map((r) => r.public_jwk) }
 }
 
-/** jwt.jwt.sign: payload and typ unchanged; newest key with not_before <= now; none eligible -> throw. */
+/** §4.5: a compact access token is at most 6144 bytes. Over budget, `orgs` becomes [] + `orgs_overflow: true`; still over
+ *  budget -> issuance fails (other claims are never truncated). */
+export const MAX_TOKEN_BYTES = 6144
 export async function sign(payload: JWTPayload, header?: { typ?: string; cty?: string }) {
+  const jwt = await signRaw(payload, header)
+  if (jwt.length <= MAX_TOKEN_BYTES) return jwt
+  if (header?.typ === "at+jwt" && Array.isArray(payload.orgs) && payload.orgs.length) {
+    const small = await signRaw({ ...payload, orgs: [], orgs_overflow: true }, header)
+    if (small.length <= MAX_TOKEN_BYTES) return small
+  }
+  console.error(`ALERT token over ${MAX_TOKEN_BYTES} bytes even with orgs: [] (sub ${payload.sub})`)
+  throw new Error("server_error: token exceeds the size budget")
+}
+
+/** jwt.jwt.sign: payload and typ unchanged; newest key with not_before <= now; none eligible -> throw. */
+async function signRaw(payload: JWTPayload, header?: { typ?: string; cty?: string }) {
   const { rows: [k] } = await pool.query<{ kid: string; private_jwk: string }>(
     `select kid, private_jwk from signing_key where not_before <= now() order by not_before desc, created_at desc limit 1`)
   if (!k) throw new Error("no eligible signing key")
