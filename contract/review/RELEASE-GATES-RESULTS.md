@@ -21,4 +21,6 @@ On fxbuilder, `~/ws/auth-release-gates.log`:
 - actionlint `.github/workflows/*.yml`: exit 0.
 - Terminal marker: `RELEASE_GATE_HARDENING_PASS`.
 
-The shell regression probe deliberately substitutes tool executables; it proves failure propagation, NOT the TS/Go suites. Full repository hosted CI is required separately. Publishing itself is intentionally NOT invoked before the full release gate.
+The shell regression probe deliberately substitutes tool executables; it proves failure propagation, NOT the TS/Go suites. Publishing itself is intentionally NOT invoked before the full release gate.
+
+Hosted readback: PR #2 head b756577053c04bfd0c5b9c35a613c9f3b7126bf1, run 41775882223: consumers, server-web and server-proofs all SUCCESS. Verbose logs confirm 270 TS tests / 0 fail, 46 base server proofs / 0 fail, all 21 behavioral mutants KILLED, 254-vector manifest coverage and all five shell propagation cases PASS. This base-only proof count does not include feat/conformance's P10–P12 work.
