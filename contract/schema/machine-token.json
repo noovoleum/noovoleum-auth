@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://auth.noovoleum.com/contract/v1/machine-token.json",
+  "title": "machine-token",
+  "$comment": "Ignore unknown noncritical fields. Missing/null/wrong-type required fields and duplicate JSON object keys invalidate. Cross-field relationships, sorting, audience membership and JWT cryptographic checks are enforced by SDKs, not expressible here.",
+  "type": "object",
+  "properties": {
+    "iss": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sub": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "jti": {
+      "type": "string",
+      "minLength": 1
+    },
+    "nv": {
+      "const": "1",
+      "description": "Unknown major rejects token."
+    },
+    "aud": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^https://"
+          },
+          "minItems": 1
+        }
+      ]
+    },
+    "client_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "azp": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "iat": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "exp": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "nbf": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "nv_crit": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Unsupported critical claims reject. act/cnf always critical; unsupported by these SDKs."
+    },
+    "act": {
+      "type": "object"
+    },
+    "cnf": {
+      "type": "object"
+    },
+    "scope": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "iss",
+    "sub",
+    "jti",
+    "nv",
+    "aud",
+    "client_id",
+    "azp",
+    "iat",
+    "exp",
+    "scope"
+  ],
+  "additionalProperties": true,
+  "not": {
+    "anyOf": [
+      {
+        "required": [
+          "orgs"
+        ]
+      },
+      {
+        "required": [
+          "orgs_overflow"
+        ]
+      },
+      {
+        "required": [
+          "sid"
+        ]
+      },
+      {
+        "required": [
+          "email"
+        ]
+      },
+      {
+        "required": [
+          "name"
+        ]
+      },
+      {
+        "required": [
+          "email_verified"
+        ]
+      },
+      {
+        "required": [
+          "auth_time"
+        ]
+      }
+    ]
+  }
+}
