@@ -1,9 +1,14 @@
 // TEST ONLY. Fixed scalar and signatures; never use this key outside fixtures.
 import { createPrivateKey, createPublicKey, createHmac } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const dir=dirname(fileURLToPath(import.meta.url));
+const contract=readFileSync(join(dir,'../CONTRACT.md'),'utf8').match(/^Status:.*?\b(R\d+\.\d+)\b/m)?.[1];
+if(!contract)throw new Error('missing contract revision');
+const dependencies=JSON.parse(readFileSync(join(dir,'../../package.json'),'utf8')).dependencies;
+const versions=Object.fromEntries(['better-auth','@better-auth/oauth-provider'].map(name=>[name,dependencies[name]]));
+if(Object.values(versions).some(version=>typeof version!=='string'||!/^\d+\.\d+\.\d+$/.test(version)))throw new Error('provider dependencies must be pinned exactly');
 const b64=(x:any)=>Buffer.from(typeof x==='string'?x:JSON.stringify(x)).toString('base64url');
 // RFC6979 signing implemented below to avoid randomized ECDSA fixture output.
 const P=BigInt('0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff');
@@ -98,4 +103,4 @@ hook('R-webhook-order','accept',true);hook('R-webhook-order','reject',false,{sec
 hook('R-webhook-decimal','accept',true);hook('R-webhook-decimal','reject',false,{stamp:'0'+now});
 for(const [suffix,bad] of [['newline',secret+'\n'],['invalid',secret+'!'],['unpadded',secret.replace(/=+$/,'')]] as const){hook('R-webhook-secret-'+suffix,'accept',true);hook('R-webhook-secret-'+suffix,'reject',false,{secrets:[bad]});}
 hook('R-webhook-signature-base64','accept',true);hook('R-webhook-signature-base64','reject',false,{headers:{'webhook-id':'evt1','webhook-timestamp':String(now),'webhook-signature':signature+'!'}});
-mkdirSync(dir,{recursive:true});writeFileSync(join(dir,'TEST-ONLY-private.jwk.json'),JSON.stringify(privateJWK,null,2)+'\n');writeFileSync(join(dir,'jwks.json'),JSON.stringify(jwks,null,2)+'\n');writeFileSync(join(dir,'vectors.json'),JSON.stringify(vectors,null,2)+'\n');const rules:any={};for(const v of vectors)(rules[v.rule]??=[]).push(v.id);writeFileSync(join(dir,'manifest.json'),JSON.stringify({contract:'R1.7',seed:'noovoleum-auth-v1-fixtures-test-only-seed',versions:{'better-auth':'1.7.15','@better-auth/oauth-provider':'1.7.15'},rules},null,2)+'\n');console.log('GENERATED',vectors.length,'vectors',Object.keys(rules).length,'rules');
+mkdirSync(dir,{recursive:true});writeFileSync(join(dir,'TEST-ONLY-private.jwk.json'),JSON.stringify(privateJWK,null,2)+'\n');writeFileSync(join(dir,'jwks.json'),JSON.stringify(jwks,null,2)+'\n');writeFileSync(join(dir,'vectors.json'),JSON.stringify(vectors,null,2)+'\n');const rules:any={};for(const v of vectors)(rules[v.rule]??=[]).push(v.id);writeFileSync(join(dir,'manifest.json'),JSON.stringify({contract,seed:'noovoleum-auth-v1-fixtures-test-only-seed',versions,rules},null,2)+'\n');console.log('GENERATED',vectors.length,'vectors',Object.keys(rules).length,'rules');

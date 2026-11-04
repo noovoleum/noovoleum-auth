@@ -399,7 +399,7 @@ Both packages ship the same integration entry point, configured only from the en
 
 - TS: `NoovAuth.fromEnv()`; Go: `noovauth.FromEnv()`. Missing variables are a startup error.
 - `registerPermissions(manifest)` gets a machine token (`client_credentials`, `resource` =
-  registration audience), then `GET` + conditional `PUT` per §8.3. It is idempotent, so it can run on every
+  registration audience), then `GET` + conditional `PUT` per §8.1 item 3. It is idempotent, so it can run on every
   boot or as a deploy step. `stale_manifest` (an older pod) is logged and ignored; any other error fails
   the deploy step, but never the running app.
 - The same client also verifies user tokens and calls `/v1/decisions`, so an app has exactly one
@@ -583,13 +583,13 @@ The tag requires all of:
 | SEC M6, m8 brute force / CSRF | §6.3 |
 | SEC M7, EVO E13 webhooks | §9 |
 | SEC M8, EVO E07 hierarchy authority / invariants | §3.1–3.3 |
-| SEC M9, EVO E11 audience mutation | §8.2, §8.4 |
+| SEC M9, EVO E11 audience mutation | §8.1 items 2, 4 |
 | SEC M10, EVO E03, CONS M2 refresh lifetime / family | §7.1, §7.2 |
 | EVO E02 instant cut-off | §7.4 `/v1/decisions` |
 | EVO E06, CONS M4 grammar / dotted resources | §2 (+ server regex fix) |
 | EVO E08 composition | §3.5 |
 | EVO E09, SEC m4, m10 overflow | §4.5 |
-| EVO E10 registration concurrency | §8.3 |
+| EVO E10 registration concurrency | §8.1 item 3 |
 | EVO E12, CONS M3, m5 machine tokens | §5, §8.1 |
 | EVO E14 errors | §10 |
 | EVO E15 major opt-in / SDK semver | §1.5, §1.7 |
@@ -598,5 +598,5 @@ The tag requires all of:
 | CONS M1 EdDSA vs traceability | §4.1 ES256 |
 | CONS M5, M6 slug BFF / migration | §13 |
 | SEC m7 client auth | §6.3 |
-| SEC m3, m9, m11, m13; CONS m1, m3, m4 | absorbed in §6, §7.2, §8.4, §4.5 |
-| CONSOLE C01–C15 | CONSOLE.md R1 (next) |
+| SEC m3, m9, m11, m13; CONS m1, m3, m4 | absorbed in §6, §7.2, §8.1 item 4, §4.5 |
+| CONSOLE C01–C15 | CONSOLE.md R1.4 §0–§4 |

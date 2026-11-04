@@ -6,9 +6,17 @@ on:
     tags: ["contract-v*"]
 permissions:
   contents: read
-  packages: write
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
+  contract:
+    uses: ./.github/workflows/contract.yml
   npm:
+    needs: contract
+    permissions:
+      contents: read
+      packages: write # Publish this package only after the same revision passes every contract job.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
