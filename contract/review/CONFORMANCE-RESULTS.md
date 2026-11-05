@@ -1,27 +1,46 @@
 # Server conformance results — in progress
 
-Branch: `feat/conformance`; target: `contract/v1`. No live-demo changes, restarts, tags or publishing.
+Branch: `feat/conformance`; target: `contract/v1`. No live-demo changes, restarts, tags, merges or publishing.
 
-## Recovered evidence
+## Proven slices
 
-- Committed slices: go-jose v4.1.8 (`cfc5544`), single application resource (`b30a8a7`), v1 claims (`5a31c3a`).
-- Recovered fxbuilder `~/ws/noov-conf.log`: typecheck exit 0; proofs 51 pass / 0 fail, 291 assertions, proofs exit 0, DONE. This receipt includes P11 problem responses but **does not cover the dirty P12 endpoints**.
-- Preserved dirty changes in `server/acl.ts`, `server/guards.ts`, `server/main.ts`, `test/proofs.test.ts`, and `web/src/console/data.ts`.
+- go-jose v4.1.8 (`cfc5544`), single application resource (`b30a8a7`), v1 claims (`5a31c3a`).
+- Items 3/4/5 and Q1: bearer org pagination, audience-bound org facts, current-data decisions and consistent read snapshots.
+- Item 7: `/v1` problem responses and the existing console typed-client content-type adapter.
+- CONTRACT.md §4.4 records Raisal's approved Q1 policy; CONFORMANCE-NOTES.md closes the question with historical red evidence.
 
-## Current verification and blocker
+## Verified P1–P12 receipt
 
-- Node 24.21.0 P12 run (`~/ws/noov-conf-p12.log`, 2026-11-04T04:46:04Z): typecheck exit 0; server build exit 0; **52 pass / 2 fail**, 311 assertions, 54 tests. No acceptance gate is claimed green for this dirty slice.
-- Primary failure: org facts returns 404 after ancestor suspension, whereas the inherited P12 proof expects `eligible: false`. The decisions test then fails at login because the failed facts assertion leaves the fixture suspended; decisions behavior is not yet proven by this run.
-- **Paused under the brief's ambiguity rule:** org-facts visibility is unspecified. See `CONFORMANCE-NOTES.md` Q1 for the exact policy choice. No tests or client expectations were relaxed.
-- Initial attempt used Node 22 from PATH and failed at health readiness; this is an environment failure, not a behavioral receipt. The pinned Node 24 rerun is the relevant evidence.
+fxbuilder `~/ws/noov-q1-green.log`, started **2026-11-05T15:06:48Z**:
 
-## Remaining acceptance gates
+| Gate | Actual result |
+|---|---|
+| Runtime | Node **24.21.0**, Bun 1.4.0 |
+| Full server/web typecheck | `TC_EXIT 0` |
+| Server/CLI/demo server build | `BUILD_EXIT 0` |
+| Full real-server P1–P12 proofs | **56 pass / 0 fail**, **338 assertions**, 84.75 s |
+| Proof process | `PROOFS_EXIT 0`, `DONE` |
 
-- Items 3/4/5: verify P12 org pagination, org facts and decisions against the real server; retain negative/security checks.
+The detached gate survived the Terminus gateway restart; no conformance process remained on recovery. Parsed pass/fail lines match the declared totals. SHA-256 comparisons verified that the tested remote server/db.ts, server/acl.ts, server/guards.ts, server/main.ts, test/proofs.test.ts and web/src/console/data.ts exactly match the local source being committed. The completed run was not repeated.
+
+Coverage added: ancestor suspension retains visibility with `eligible: false`; current membership without effective grants; removed membership despite stale token entries; overflow without embedded entries; unrelated, missing and deleted targets; fixture restoration in `finally`. P3 additionally proves repeatable-read/read-only isolation across a concurrent committed ancestor change, transaction rollback and one-connection pool reuse. Decisions share the read snapshot, and the session lookup binds `sid` to the user subject.
+
+The secret-rotation fixture now uses the newly active Warden credential after explicitly proving the old credential revoked. No client or shared vector was weakened.
+
+## Earlier receipts (not current results)
+
+- Recovered P11-only run: 51 pass / 0 fail, 291 assertions.
+- Initial P12 run: 52 pass / 2 fail, 311 assertions; suspension visibility failure plus fixture cascade.
+- Expanded Q1 red run: 53 pass / 3 fail, 325 assertions; suspension and zero-grant visibility fail, plus the stale rotation credential fixture.
+- An intermediate implementation run caught a shadowed database reader and a type-narrowing error; both were fixed before the green receipt above.
+- PATH's Node 22 caused an earlier readiness failure; it was an environment error, not endpoint-test evidence.
+
+## Remaining release gates
+
 - Item 6: conditional manifest registration, normalization, tombstones and confirmation protocol.
 - Item 8: unchanged TS SDK against the real server, including registration and decisions.
 - Item 10: derived platform-owner union, README example and SDK-specific publish tag.
-- Final full typecheck, build, proofs, TS vectors/mutations and Go gates; record actual counts and receipts here.
-- Push proven slices by explicit paths; open PR to `contract/v1` only when all acceptance criteria pass. Do not merge.
+- Final full build (including web), typecheck, proofs, TS vectors/mutations and Go gates after the remaining changes.
+- Open PR `feat/conformance` → `contract/v1` only once all acceptance criteria pass. Do not merge.
 
-No claim of completed conformance or release is made by this interim report.
+This slice is proven; overall conformance and contract-v1.0.0 release are **not complete**.

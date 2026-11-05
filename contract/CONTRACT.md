@@ -219,6 +219,13 @@ audience-bound), which returns `{ id, audience, path, status, eligible, ceiling,
   from one revision. `status` is X's own stored status, for display only.
 - `ceiling` is the effective intersection of every ceiling on X's path, limited to this audience.
 - Cache it no longer than `expires_at` (≤ 300 s).
+- **Visibility (CONFORMANCE-Q1, ratified):** a valid audience-bound user bearer may read X's facts
+  only if its subject has a **current server-side membership** in X or an ancestor on X's current
+  path. Visibility never comes from token-embedded entries, effective permissions or eligibility;
+  the same rule applies to overflow tokens. Ancestor suspension retains visibility and returns
+  `eligible: false` with an empty `ceiling` (X's own `status` remains unchanged). Removed membership,
+  unrelated trees and missing/deleted targets return 404. Visibility grants no action permission.
+  Membership, ancestry, eligibility and ceiling are read from one consistent snapshot/revision.
 
 The packages expose `can(orgSet, X, P, orgFacts)`, which requires `eligible`, P within `ceiling`, and
 unexpired facts for this audience. It fails closed if the facts are missing or expired, and it never

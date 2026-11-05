@@ -1,12 +1,21 @@
 // Console data layer: Effect HttpApi client for /v1 (types from shared/api.ts) + Better Auth endpoints.
-import { Effect, Schema } from "effect"
+import { Effect, Layer, Schema } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { AtomHttpApi, Atom } from "effect/reactivity"
 import { Api } from "../../../shared/api.ts"
 
+const problemAsJson: typeof fetch = async (input, init) => {
+  const r = await fetch(input, init)
+  if (!r.headers.get("content-type")?.startsWith("application/problem+json")) return r
+  const headers = new Headers(r.headers)
+  headers.set("content-type", "application/json")
+  return new Response(r.body, { status: r.status, statusText: r.statusText, headers })
+}
+
 export class AuthApi extends AtomHttpApi.Service<AuthApi>()("AuthApi", {
   api: Api,
-  httpClient: FetchHttpClient.layer,
+  // /v1 errors are application/problem+json (contract §10) carrying `_tag`/`message`; the typed client decodes JSON.
+  httpClient: FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch)(problemAsJson))),
   baseUrl: location.origin,
 }) {}
 

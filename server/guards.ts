@@ -6,8 +6,8 @@
 import { createHash, timingSafeEqual } from "node:crypto"
 import { createLocalJWKSet, jwtVerify } from "jose"
 import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api"
-import { pool, actorCtx } from "./db.ts"
-import { orgAccess, roleGuard, platformOrgId } from "./acl.ts"
+import { pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
+import { chains, orgAccess, pathCeiling, roleGuard, platformOrgId } from "./acl.ts"
 import { issuer, jwks, origin } from "./keys.ts"
 
 const sha = (v: string) => createHash("sha256").update(v).digest("base64url") // = provider defaultHasher (utils:451)
@@ -246,6 +246,33 @@ export async function verifyClientBasic(authorization: string | undefined) {
   try { [id, secret] = [decodeURIComponent(raw.slice(0, i)), decodeURIComponent(raw.slice(i + 1))] } catch { return null } // m11
   const c = await one<{ clientSecret: string | null; disabled: boolean | null }>(`select "clientSecret", disabled from "oauthClient" where "clientId" = $1`, [id])
   return c?.clientSecret && !c.disabled && verifySecret(secret, c.clientSecret) ? id : null
+}
+
+/** A user access token we issued (§4.1, §4.3a): signature, issuer, typ, nv, org claim present, exactly one application
+ *  audience, no critical claim we do not implement. Returns its payload + application audience, or null. */
+export async function verifyUserToken(token: string) {
+  try {
+    const { payload } = await jwtVerify(token, createLocalJWKSet(await jwks()), { issuer, algorithms: ["ES256"], typ: "at+jwt", clockTolerance: 30 })
+    const auds = (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).filter((a): a is string => typeof a === "string" && a !== USERINFO)
+    const crit = payload.nv_crit
+    if (payload.nv !== "1" || !Array.isArray(payload.orgs) || auds.length !== 1 || !payload.sub || !payload.azp || "act" in payload || (crit !== undefined && !(Array.isArray(crit) && !crit.length))) return null
+    return { payload: payload as typeof payload & { sub: string; azp: string; sid?: string }, audience: auds[0]! }
+  } catch {
+    return null
+  }
+}
+
+/** §4.4 / §7.4 server-side evaluation of "permission P on org X" for a user and one application audience, on current data:
+ *  an entry for X holding P, or a subtree entry on X's path holding P with X eligible and P within X's effective ceiling. */
+export async function evaluate(userId: string, audience: string, org: string, permission: string, tx?: Reader): Promise<boolean> {
+  if (!tx) return readSnapshot((c) => evaluate(userId, audience, org, permission, c))
+  const entries = await orgAccess(userId, [audience], tx)
+  if (entries.some((e) => e.id === org && e.permissions.includes(permission))) return true
+  const c = (await chains([org], tx)).get(org)
+  if (!c?.eligible) return false
+  if (!entries.some((e) => e.scope === "subtree" && c.path.includes(e.id) && e.permissions.includes(permission))) return false
+  const app = (await tx.query<{ app: string }>(`select app from acl_app where audience = $1`, [audience])).rows[0]?.app
+  return !!app && (await pathCeiling(c.path, app, tx)).includes(permission)
 }
 
 // ---- the one hooks.before -----------------------------------------------------------------------------------------

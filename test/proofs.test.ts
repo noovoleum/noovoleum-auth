@@ -327,6 +327,20 @@ describe("P3 pooled-connection audit attribution (CONSOLE §4.2)", () => {
     expect(rows.map((r) => r.actor).sort()).toEqual(Array.from({ length: N }, (_, i) => `p3:${i}`).sort())
     expect(rows.every((r) => r.operation === `op${r.actor.split(":")[1]}`)).toBe(true)
     expect(rows.every((r) => r.row_id === `p3-${r.actor.split(":")[1]}`)).toBe(true) // the actor of THIS row's writer
+    // §3.3/§4.4: a repeatable read sees one revision despite a committed concurrent tree mutation.
+    const { readSnapshot } = await import("../server/db.ts")
+    const agr = await ORG("agrinas")
+    try {
+      await readSnapshot(async (c) => {
+        expect((await c.query(`show transaction_isolation`)).rows[0].transaction_isolation).toBe("repeatable read")
+        expect((await c.query(`show transaction_read_only`)).rows[0].transaction_read_only).toBe("on")
+        expect((await c.query(`select status from organization where id = $1`, [agr])).rows[0].status).toBe("active")
+        await qa(`update organization set status = 'suspended' where id = $1`, [agr])
+        expect((await c.query(`select status from organization where id = $1`, [agr])).rows[0].status).toBe("active")
+      })
+      expect((await pool.query(`select status from organization where id = $1`, [agr])).rows[0].status).toBe("suspended")
+      await expect(readSnapshot(async () => { throw new Error("snapshot rollback") })).rejects.toThrow("snapshot rollback")
+    } finally { await qa(`update organization set status = 'active' where id = $1`, [agr]) }
     // Nothing survives the transaction on the (only) connection.
     expect((await pool.query(`select coalesce(current_setting('noov.actor', true), '') a`)).rows[0].a).toBe("")
     await pool.end()
@@ -512,6 +526,7 @@ describe("P7 app onboarding + machine registration (§8.0, §8.1)", () => {
     await cli("app", "revoke-old", "warden")
     expect((await token(warden, grant)).status).toBe(401)
     expect((await token({ id: warden.id, secret: neu }, grant)).status).toBe(200)
+    warden.secret = neu // later proofs must use the current credential, not the explicitly revoked one
   })
 })
 
@@ -875,5 +890,120 @@ describe("P10 contract claims", () => {
     expect(t.access_token.length).toBeLessThanOrEqual(6144)
     const p = P(t.access_token)
     expect([p.orgs, p.orgs_overflow]).toEqual([[], true])
+  })
+})
+
+// ---- P11: /v1 errors (§10) ------------------------------------------------------------------------------------------
+describe("P11 /v1 problem+json (§10)", () => {
+  const H = () => new URL(ORIGIN).host
+  test("401 is problem+json with WWW-Authenticate; 403 and 404 are problem+json", async () => {
+    for (const [path, init, status, code] of [
+      ["/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: "Bearer nope" }, body: "{}" }, 401, "unauthorized"],
+      ["/v1/me", {}, 401, "unauthorized"],
+      ["/v1/audit", { jar: {} as Jar }, 401, "unauthorized"],
+    ] as const) {
+      const r = await req(H(), path, init as RequestInit)
+      expect([path, r.status, r.headers.get("content-type")?.split(";")[0]]).toEqual([path, status, "application/problem+json"])
+      const b = await r.json()
+      expect([b.status, b.code, typeof b.type, typeof b.title, typeof b.detail]).toEqual([status, code, "string", "string", "string"])
+      if (status === 401) expect(r.headers.get("www-authenticate")).toMatch(/^Bearer/)
+    }
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const r = await req(H(), "/v1/audit", { jar })
+    expect([r.status, r.headers.get("content-type")?.split(";")[0], (await r.json()).code]).toEqual([403, "application/problem+json", "forbidden"])
+  })
+})
+
+// ---- P12: consumer endpoints (§4.4 facts, §4.5 /v1/me/orgs, §7.4 decisions) -----------------------------------------
+describe("P12 consumer endpoints", () => {
+  const H = () => new URL(ORIGIN).host
+  const get = async (path: string, tok: string) => {
+    const r = await req(H(), path, { headers: { authorization: `Bearer ${tok}` } })
+    return { status: r.status, body: (await r.json()) as any }
+  }
+  const machine = async (c: Client, scope: string, aud: string) => (await token(c, { grant_type: "client_credentials", scope, resource: aud })).body.access_token as string
+  test("/v1/me/orgs: token's org entries, paged under one revision; change mid-walk -> 409 snapshot_expired; overflow resolves", async () => {
+    const t = await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)
+    const all = await get("/v1/me/orgs", t.access_token)
+    expect(all.status).toBe(200)
+    expect(all.body.items).toEqual(decodeJwt(t.access_token).orgs)
+    expect([all.body.next_cursor, typeof all.body.revision, all.body.expires_at <= decodeJwt(t.access_token).exp!]).toEqual([null, "string", true])
+    const p1 = await get("/v1/me/orgs?limit=1", t.access_token)
+    expect([p1.body.items.length, typeof p1.body.next_cursor, p1.body.revision]).toEqual([1, "string", all.body.revision])
+    const p2 = await get(`/v1/me/orgs?limit=1&cursor=${encodeURIComponent(p1.body.next_cursor)}`, t.access_token)
+    expect([p2.status, p2.body.items[0], p2.body.revision]).toEqual([200, all.body.items[1], all.body.revision])
+    await cli("ceiling", "agr-north-a", JSON.stringify({ "nexus:box": ["command"] })) // snapshot changes
+    const p3 = await get(`/v1/me/orgs?limit=1&cursor=${encodeURIComponent(p2.body.next_cursor)}`, t.access_token)
+    expect([p3.status, p3.body.code]).toEqual([409, "snapshot_expired"])
+    await cli("ceiling", "agr-north-a", JSON.stringify({ "nexus:box": ["read", "command"] }))
+    const many = await login(await signIn(A_HOST, "many@agrinas.test"), nexus)
+    const m = await get("/v1/me/orgs", many.access_token)
+    expect([m.status, m.body.items.length, m.body.next_cursor]).toEqual([200, 40, null])
+    expect((await get("/v1/me/orgs", await machine(nexus, "decisions", `${ORIGIN}/v1/decisions`))).status).toBe(401)
+    expect((await req(H(), "/v1/me/orgs")).status).toBe(401)
+  })
+  test("/v1/orgs/{id}: facts for the token audience; ceiling = path intersection; suspended ancestor -> not eligible; foreign org 404", async () => {
+    const north = await ORG("agr-north"), agr = await ORG("agrinas")
+    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read", "command"] }))
+    const t = (await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)).access_token
+    let f = await get(`/v1/orgs/${north}`, t)
+    expect(f.status).toBe(200)
+    expect({ ...f.body, revision: 0, expires_at: 0 }).toEqual({ id: north, audience: AUD, path: [agr, north], status: "active", eligible: true, ceiling: ["box:command", "box:read"].map((p) => `nexus:${p}`), revision: 0, expires_at: 0 })
+    expect(f.body.expires_at - Math.floor(Date.now() / 1000)).toBeLessThanOrEqual(300)
+    await qa(`update organization set status = 'suspended' where id = $1`, [agr])
+    try {
+      f = await get(`/v1/orgs/${north}`, t)
+      expect([f.status, f.body.status, f.body.eligible, f.body.ceiling]).toEqual([200, "active", false, []])
+    } finally { await qa(`update organization set status = 'active' where id = $1`, [agr]) }
+    expect((await get(`/v1/orgs/${await ORG("ovf-00")}`, t)).status).toBe(404)
+    expect((await get(`/v1/orgs/${north}`, "nope")).status).toBe(401)
+  })
+  test("org-facts visibility uses current membership, not effective grants or stale token entries", async () => {
+    const agr = await ORG("agrinas"), north = await ORG("agr-north")
+    const t = (await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)).access_token
+    const uid = decodeJwt(t).sub!
+    const membership = (await q(`select id, role from member where "userId" = $1 and "organizationId" = $2`, [uid, agr]))[0]
+    await qa(`update member set role = 'member' where id = $1`, [membership.id])
+    try {
+      expect((await get(`/v1/orgs/${north}`, t)).status).toBe(200) // membership with zero effective grants
+      await qa(`delete from member where id = $1`, [membership.id])
+      expect((await get(`/v1/orgs/${north}`, t)).status).toBe(404) // stale token still embeds agr
+      expect((await get("/v1/orgs/does-not-exist", t)).status).toBe(404)
+    } finally {
+      await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1,$2,$3,$4,now()) on conflict (id) do update set role = excluded.role`, [membership.id, agr, uid, membership.role])
+    }
+  })
+  test("overflow token facts use current membership; unrelated and deleted targets stay hidden", async () => {
+    const t = (await login(await signIn(A_HOST, "many@agrinas.test"), nexus)).access_token
+    expect([decodeJwt(t).orgs, decodeJwt(t).orgs_overflow]).toEqual([[], true])
+    const target = await ORG("ovf-00")
+    expect((await get(`/v1/orgs/${target}`, t)).status).toBe(200)
+    expect((await get(`/v1/orgs/${await ORG("agrinas")}`, t)).status).toBe(404)
+    const org = (await q(`select * from organization where id = $1`, [target]))[0]
+    await qa(`delete from organization where id = $1`, [target])
+    try { expect((await get(`/v1/orgs/${target}`, t)).status).toBe(404) }
+    finally { await qa(`insert into organization (id, name, slug, "createdAt", kind, status) values ($1,$2,$3,$4,$5,$6)`, [org.id, org.name, org.slug, org.createdAt, org.kind, org.status]) }
+  })
+  test("POST /v1/decisions: machine token + user token of the same client; subtree evaluated on current data; deny paths", async () => {
+    const north = await ORG("agr-north")
+    const jar = await signIn(A_HOST, "regional@agrinas.test")
+    const u = (await login(jar, nexus)).access_token
+    const d = await machine(nexus, "decisions", `${ORIGIN}/v1/decisions`)
+    const decide = async (m: string, body: unknown) => {
+      const r = await req(H(), "/v1/decisions", { method: "POST", headers: { ...json(0), authorization: `Bearer ${m}` }, body: JSON.stringify(body) })
+      return { status: r.status, body: (await r.json()) as any }
+    }
+    let r = await decide(d, { token: u, org: north, permission: "nexus:box:command" })
+    expect([r.status, r.body.allow, typeof r.body.revision]).toEqual([200, true, "string"])
+    expect((await decide(d, { token: u, org: north, permission: "nexus:box:read" })).body.allow).toBe(false) // org-scoped grant only
+    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read"] })) // current data, same token
+    expect((await decide(d, { token: u, org: north, permission: "nexus:box:command" })).body.allow).toBe(false)
+    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read", "command"] }))
+    // another app's machine token cannot ask about nexus's user token
+    expect((await decide(await machine(warden, "decisions", `${ORIGIN}/v1/decisions`), { token: u, org: north, permission: "nexus:box:command" })).body.allow).toBe(false)
+    expect((await decide(await machine(nexus, "apps:register", `${ORIGIN}/v1/apps`), { token: u, org: north, permission: "nexus:box:command" })).status).toBe(401)
+    expect((await decide(d, { token: u, org: north })).status).toBe(400)
+    await req(A_HOST, "/api/auth/sign-out", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: "{}" })
+    expect((await decide(d, { token: u, org: north, permission: "nexus:box:command" })).body.allow).toBe(false) // session ended
   })
 })
