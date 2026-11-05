@@ -12,14 +12,15 @@ const APP_ROLE = "noov_app" // M6: runtime role (DML only); the postgres superus
 const PW = "correct-horse-battery"
 // Two service hosts on one auth server (§6.1a). *.localhost resolves to loopback; Host header routing picks the alias.
 const A_HOST = `a.localhost:${PORT}`, B_HOST = `b.localhost:${PORT}`
-const ISSUER = `http://auth.localhost:${PORT}/api/auth`
+// Production-shaped HTTPS issuer; req() is the loopback HTTP transport behind the simulated TLS ingress.
+const ISSUER = `https://auth.localhost:${PORT}/api/auth`
 const ORIGIN = new URL(ISSUER).origin
 const BASE = `http://127.0.0.1:${PORT}`
 const AUD = "https://nexus.test", AUD_B = "https://warden.test"
 const DB = `postgres://postgres:pw@127.0.0.1:${PG_PORT}/postgres`
 const env: Record<string, string> = {
   ...(process.env as Record<string, string>), DATABASE_URL: DB, PORT: String(PORT), PASSWORD: PW,
-  BETTER_AUTH_URL: `http://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
+  BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "http",
   COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE,
@@ -988,9 +989,13 @@ describe("P12 consumer endpoints", () => {
     expect((await get(`/v1/orgs/${target}`, t)).status).toBe(200)
     expect((await get(`/v1/orgs/${await ORG("agrinas")}`, t)).status).toBe(404)
     const org = (await q(`select * from organization where id = $1`, [target]))[0]
+    const members = await q(`select * from member where "organizationId" = $1`, [target])
     await qa(`delete from organization where id = $1`, [target])
     try { expect((await get(`/v1/orgs/${target}`, t)).status).toBe(404) }
-    finally { await qa(`insert into organization (id, name, slug, "createdAt", kind, status) values ($1,$2,$3,$4,$5,$6)`, [org.id, org.name, org.slug, org.createdAt, org.kind, org.status]) }
+    finally {
+      await qa(`insert into organization (id, name, slug, "createdAt", kind, status) values ($1,$2,$3,$4,$5,$6)`, [org.id, org.name, org.slug, org.createdAt, org.kind, org.status])
+      for (const m of members) await qa(`insert into member (id,"organizationId","userId",role,"createdAt") values ($1,$2,$3,$4,$5)`, [m.id, m.organizationId, m.userId, m.role, m.createdAt])
+    }
   })
   test("POST /v1/decisions: machine token + user token of the same client; subtree evaluated on current data; deny paths", async () => {
     const north = await ORG("agr-north")
@@ -1069,5 +1074,46 @@ describe("P13 manifest protocol", () => {
     expect(current.permissions["box.firmware"].description).toBe("Firmware") // omitted optional description retained
     expect("confirm_restores" in current).toBe(false)
     for (const v of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) expect((await put({ ...m, manifest_version: v }, { "if-match": r.headers.get("etag")! })).status).toBe(400)
+  })
+})
+
+// ---- P14: unchanged SDK against the real server (§15 release gate) -------------------------------------------------
+describe("P14 SDK/server interop", () => {
+  test("real credentials, manifest registration, verification, overflow, facts, can and current decisions", async () => {
+    const { NoovAuth, verifyAccessToken, resolveOrgs, orgFactsClient, can } = await import("../clients/ts/src/index.ts")
+    const wire: typeof fetch = async (input, init) => {
+      const u = new URL(String(input))
+      expect(u.origin).toBe(ORIGIN)
+      return req(u.host, u.pathname + u.search, init)
+    }
+    const sdk = (app: string, c: Client) => NoovAuth.fromEnv({ NOOV_AUTH_ISSUER: ISSUER, NOOV_AUTH_APP: app, NOOV_AUTH_CLIENT_ID: c.id, NOOV_AUTH_CLIENT_SECRET: c.secret }, { fetch: wire })
+    const auth = sdk("nexus", nexus)
+    await auth.registerPermissions({ manifest_version: 1, display_name: "Nexus", permissions: { box: { actions: ["command", "read"] } } })
+    await auth.registerPermissions({ manifest_version: 1, display_name: "Nexus", permissions: { box: { actions: ["read", "command"] } } })
+    const jwks = await (await req(new URL(ORIGIN).host, "/api/auth/jwks")).json()
+    const t = (await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)).access_token
+    const claims = await verifyAccessToken(t, { issuer: ISSUER, audience: AUD, jwks })
+    const transport = { baseURL: ORIGIN, token: t, fetch: wire }
+    const orgs = await resolveOrgs(claims, transport)
+    const north = await ORG("agr-north"), agr = await ORG("agrinas")
+    const facts = await orgFactsClient(transport, claims)(north)
+    expect(can(orgs, north, "nexus:box:command", facts)).toBe(true)
+    expect(can(orgs, north, "nexus:box:read", facts)).toBe(false)
+    expect((await auth.decide(t, north, "nexus:box:command")).allow).toBe(true)
+    await qa(`update organization set status = 'suspended' where id = $1`, [agr])
+    try {
+      const suspended = await orgFactsClient(transport, claims)(north)
+      expect([suspended.status, suspended.eligible, suspended.ceiling]).toEqual(["active", false, []])
+      expect(can(orgs, north, "nexus:box:command", suspended)).toBe(false)
+      expect((await auth.decide(t, north, "nexus:box:command")).allow).toBe(false)
+    } finally { await qa(`update organization set status = 'active' where id = $1`, [agr]) }
+    const many = (await login(await signIn(A_HOST, "many@agrinas.test"), nexus)).access_token
+    const overflow = await verifyAccessToken(many, { issuer: ISSUER, audience: AUD, jwks })
+    expect(overflow.orgs_overflow).toBe(true)
+    const resolved = await resolveOrgs(overflow, { baseURL: ORIGIN, token: many, fetch: wire })
+    expect(resolved.items.length).toBe(40)
+    expect(can(overflow, resolved.items[0]!.id, "nexus:box:read")).toBe(false)
+    expect(can(resolved, resolved.items[0]!.id, "nexus:box:read")).toBe(true)
+    expect((await sdk("warden", warden).decide(t, north, "nexus:box:command")).allow).toBe(false)
   })
 })

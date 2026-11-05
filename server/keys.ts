@@ -43,6 +43,18 @@ export async function jwks() {
  *  budget -> issuance fails (other claims are never truncated). */
 export const MAX_TOKEN_BYTES = 6144
 export async function sign(payload: JWTPayload, header?: { typ?: string; cty?: string }) {
+  // Better Auth's dynamic-host baseURL adds the serving alias's implicit userinfo audience.
+  // Canonicalize only our own userinfo endpoint; application resource audiences remain byte-for-byte unchanged.
+  if (header?.typ === "at+jwt" && Array.isArray(payload.orgs)) {
+    const aliases = new Set((process.env.ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim()).filter(Boolean))
+    const aud = typeof payload.aud === "string" ? [payload.aud] : payload.aud ?? []
+    payload = { ...payload, aud: [...new Set(aud.map((a) => {
+      try {
+        const u = new URL(a)
+        return aliases.has(u.host) && ["http:", "https:"].includes(u.protocol) && u.pathname === "/api/auth/oauth2/userinfo" && !u.search && !u.hash && !u.username && !u.password ? `${issuer}/oauth2/userinfo` : a
+      } catch { return a }
+    }))] }
+  }
   const jwt = await signRaw(payload, header)
   if (jwt.length <= MAX_TOKEN_BYTES) return jwt
   if (header?.typ === "at+jwt" && Array.isArray(payload.orgs) && payload.orgs.length) {

@@ -33,6 +33,12 @@ The secret-rotation fixture now uses the newly active Warden credential after ex
 
 GET returns normalized stored manifest + strong ETag; conditional PUT serializes on the app row. Equal normalized state preserves ETag and creates no audit row, numeric versions cannot roll back, concurrent writers yield one success/one 412. Removal confirmations, inert retained role grants, audited tombstones and confirmed restoration are covered; optional descriptions survive omission. Demo source, smoke source and typed API/docs now use the manifest protocol; live demo untouched.
 
+## Item 8 — real SDK/server interop proven
+
+`~/ws/noov-interop.log`: Node 24.21.0, verified local ext2/ext3 TMPDIR; full typecheck 0, server build 0, P1–P14 **58 pass / 0 fail**, **391 assertions**, 49.85 s, PROOFS_EXIT 0, DONE. The unchanged TS SDK performs real machine credential grants, NoovAuth.registerPermissions GET/conditional PUT, verifyAccessToken, resolveOrgs (40 overflow memberships), orgFactsClient, can and NoovAuth.decide against the proof server/database. Suspension and foreign-client decisions fail closed. Only network routing uses a loopback ingress adapter; no synthetic responses.
+
+Red interop caught the provider deriving userinfo audience from a serving alias. The signer now canonicalizes only our auth-owned implicit userinfo audience; application audiences remain unchanged. The harness uses an HTTPS issuer without weakening SDK validation. Deleted-org fixture restoration now also restores cascaded memberships. No SDK source or shared vector was changed.
+
 ## Earlier receipts (not current results)
 
 - Recovered P11-only run: 51 pass / 0 fail, 291 assertions.
@@ -43,7 +49,6 @@ GET returns normalized stored manifest + strong ETag; conditional PUT serializes
 
 ## Remaining release gates
 
-- Item 8: unchanged TS SDK against the real server, including registration and decisions.
 - Item 10: derived platform-owner union, README example and SDK-specific publish tag.
 - Final full build (including web), typecheck, proofs, TS vectors/mutations and Go gates after the remaining changes.
 - Latest user scope forbids PR/tag/merge/publish/live changes. Report READY FOR TAG only after all gates pass; tagging needs user approval.
