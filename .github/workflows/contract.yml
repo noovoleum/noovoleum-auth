@@ -18,6 +18,8 @@ jobs:
         with:
           go-version: '1.25'
           cache-dependency-path: clients/go/go.sum
+      - name: Release script failure propagation
+        run: python3 contract/build/gate-check.py
       - name: Install TS package
         run: cd clients/ts && bun install --frozen-lockfile
       - name: TS full package suite

@@ -1,5 +1,5 @@
 {
-  "contract": "R1.7",
+  "contract": "R1.8",
   "seed": "noovoleum-auth-v1-fixtures-test-only-seed",
   "versions": {
     "better-auth": "1.7.15",

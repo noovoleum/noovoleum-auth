@@ -6,6 +6,9 @@ on:
     tags: ["clients/ts/v*"]
 permissions:
   contents: read
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   verify:
     uses: ./.github/workflows/contract.yml
@@ -13,7 +16,7 @@ jobs:
     needs: verify
     permissions:
       contents: read
-      packages: write
+      packages: write # Publish only after this revision passes every contract job.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
