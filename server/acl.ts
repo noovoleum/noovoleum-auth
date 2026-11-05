@@ -24,12 +24,13 @@ const builtin = new Set(Object.keys(defaultStatements))
 // ---- platform org + platform roles (CONSOLE §0, M7/B1) -------------------------------------------------------------
 /** Platform roles are code constants: their exact permission strings, never organizationRole rows. */
 export const PLATFORM_ROLES: Record<string, string[]> = {
-  platform_owner: ["auth:platform:read", "auth:platform.staff:manage", "auth:org:read", "auth:org:manage", "auth:org.ceiling:manage", "auth:user:read", "auth:user:manage", "auth:app:read", "auth:app:manage", "auth:session:read", "auth:session:revoke", "auth:audit:read", "auth:audit:export", "auth:settings:read", "auth:settings:manage", "auth:system:read", "auth:system:manage"],
+  platform_owner: [], // derived below; never maintain a second permission list
   platform_admin: ["auth:platform:read", "auth:org:read", "auth:org:manage", "auth:org.ceiling:manage", "auth:user:read", "auth:user:manage", "auth:app:read", "auth:app:manage", "auth:session:read", "auth:session:revoke", "auth:audit:read"],
   platform_security: ["auth:platform:read", "auth:settings:read", "auth:settings:manage", "auth:system:read", "auth:system:manage", "auth:session:read", "auth:session:revoke", "auth:audit:read", "auth:audit:export", "auth:audit.pii:read"],
   platform_auditor: ["auth:platform:read", "auth:org:read", "auth:user:read", "auth:app:read", "auth:session:read", "auth:audit:read", "auth:settings:read", "auth:system:read"],
   platform_support: ["auth:user:read", "auth:org:read", "auth:invitation:resend", "auth:session:revoke"],
 }
+PLATFORM_ROLES.platform_owner = [...new Set(["auth:platform.staff:manage", ...Object.values(PLATFORM_ROLES).flat()])].sort()
 /** The platform org is pinned by immutable id (one-row config written at bootstrap), never by slug. */
 // The pin is write-once (runtime role has no write grant), so a found id is cached; absence never is (N1).
 let platformId: string | undefined

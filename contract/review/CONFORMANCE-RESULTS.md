@@ -39,6 +39,10 @@ GET returns normalized stored manifest + strong ETag; conditional PUT serializes
 
 Red interop caught the provider deriving userinfo audience from a serving alias. The signer now canonicalizes only our auth-owned implicit userinfo audience; application audiences remain unchanged. The harness uses an HTTPS issuer without weakening SDK validation. Deleted-org fixture restoration now also restores cascaded memberships. No SDK source or shared vector was changed.
 
+## Item 10 — owner union and package metadata proven
+
+`~/ws/noov-metadata.log`, START 2026-11-05T16:49:28Z, Node 24.21.0/local ext2/ext3 TMPDIR: typecheck 0, server build 0, P1–P15 **59 pass / 0 fail**, **413 assertions**, 53.27 s, PROOFS_EXIT 0, DONE. Red P15 (`~/ws/noov-meta-red.log`) caught missing auth:audit.pii:read in platform_owner. Owner permissions now derive from the union of other platform roles plus its staff-management permission. README reflects ES256/v1 claims and conditional manifests. TS publishing uses clients/ts/vX.Y.Z with the existing version guard; Go retains clients/go/vX.Y.Z. Publication depends on the reusable full contract workflow, package-write restricted to the publishing job. No publishing event was triggered.
+
 ## Earlier receipts (not current results)
 
 - Recovered P11-only run: 51 pass / 0 fail, 291 assertions.
@@ -49,7 +53,6 @@ Red interop caught the provider deriving userinfo audience from a serving alias.
 
 ## Remaining release gates
 
-- Item 10: derived platform-owner union, README example and SDK-specific publish tag.
 - Final full build (including web), typecheck, proofs, TS vectors/mutations and Go gates after the remaining changes.
 - Latest user scope forbids PR/tag/merge/publish/live changes. Report READY FOR TAG only after all gates pass; tagging needs user approval.
 

@@ -1117,3 +1117,16 @@ describe("P14 SDK/server interop", () => {
     expect((await sdk("warden", warden).decide(t, north, "nexus:box:command")).allow).toBe(false)
   })
 })
+
+describe("P15 release metadata", () => {
+  test("platform owner includes every platform role and publishing uses independent SDK tags", async () => {
+    const { PLATFORM_ROLES } = await import("../server/acl.ts")
+    const union = [...new Set(Object.entries(PLATFORM_ROLES).filter(([n]) => n !== "platform_owner").flatMap(([, p]) => p))]
+    for (const permission of union) expect(PLATFORM_ROLES.platform_owner).toContain(permission)
+    expect(PLATFORM_ROLES.platform_owner).toContain("auth:platform.staff:manage")
+    const publish = await Bun.file(".github/workflows/publish.yml").text()
+    expect(publish).toContain('tags: ["clients/ts/v*"]')
+    expect(publish).toContain('clients/ts/v$(node')
+    expect(publish).not.toContain('tags: ["contract-v*"]')
+  })
+})
