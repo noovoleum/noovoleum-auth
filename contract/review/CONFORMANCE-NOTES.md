@@ -22,6 +22,6 @@ Read-only repeatable-read transactions now cover orgAccess (token claims and org
 
 An earlier attempt selected PATH's Node 22.12.0 and failed health readiness with an Effect HTTP content-length error. It exercised no endpoint tests. Gates pin Node 24.21.0; that setup failure is not behavioral evidence.
 
-## Remaining release work
+## Final disposition
 
-Registration item 6, real SDK/server interop item 8, item 10 and the final full TS/Go gates remain outstanding. No tag, publish, merge or live-demo change has been made. The P1–P12 pass is not a claim that contract-v1.0.0 is releasable.
+Items 6, 8 and 10 are complete; the full web/server, typecheck, P1–P15 real-server proofs, TS/Go suites, 21 mutation kills, vector parity, deterministic generation and actionlint all passed on implementation `64324e949c3b154f4391964d650a89231b2a5e15`. See CONFORMANCE-RESULTS.md for exact counts and receipts. Q1 has no remaining ambiguity. READY FOR TAG for the assigned conformance scope; integration/tag approval remains with the user/coordinator. No PR, tag, publish, merge or live-demo change has been made.

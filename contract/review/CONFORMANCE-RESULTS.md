@@ -1,4 +1,4 @@
-# Server conformance results — in progress
+# Server conformance results — READY FOR TAG
 
 Branch: `feat/conformance`; target: `contract/v1`. No live-demo changes, restarts, tags, merges or publishing.
 
@@ -51,9 +51,31 @@ Red interop caught the provider deriving userinfo audience from a serving alias.
 - An intermediate implementation run caught a shadowed database reader and a type-narrowing error; both were fixed before the green receipt above.
 - PATH's Node 22 caused an earlier readiness failure; it was an environment error, not endpoint-test evidence.
 
-## Remaining release gates
+## Final full gate — PASS
 
-- Final full build (including web), typecheck, proofs, TS vectors/mutations and Go gates after the remaining changes.
-- Latest user scope forbids PR/tag/merge/publish/live changes. Report READY FOR TAG only after all gates pass; tagging needs user approval.
+Verified source revision: `64324e949c3b154f4391964d650a89231b2a5e15`. Final gate `~/ws/noov-final.log`, START **2026-11-05T16:51:13Z**, **FINAL_EXIT 0**, DONE. Node 24.21.0, Go 1.25.0, Bun 1.4.0. Temporary outputs used `/var/tmp/noov-conformance-rpw`, verified ext2/ext3 rather than the NFS-backed home/workspace.
 
-This slice is proven; overall conformance and contract-v1.0.0 release are **not complete**.
+| Gate | Actual result |
+|---|---|
+| Full repository server/web typecheck | exit 0 |
+| Full web + server/CLI/demo build | exit 0 |
+| Real-server P1–P15 proofs | **59 pass / 0 fail**, **413 assertions** |
+| TS full package suite | **270 pass / 0 fail**, **350 assertions**, 6 files |
+| Publishable TS package build | exit 0 |
+| Go full suite (`-count=1 -v ./...`) | **17 top-level tests + 256 subtests pass**, 0 failures, 1 package |
+| Go formatting and vet | exit 0 |
+| Behavioral mutation gate | **21/21 killed**, no compile-only kills |
+| Shared TS/Go vector parity | **254 vectors / 94 rules**, both suites complete |
+| Regenerated schemas/vectors | byte-identical to pre-generation inputs |
+| actionlint (all workflow files) | exit 0 |
+
+Pass/fail totals were parsed from actual logs, not inferred. All **50 source/artifact input hashes** captured before the final run match the local checkout. SDK implementation sources and shared vectors were not weakened or changed to fit the server. Mutation edits were restored by the runner. CI publication was not invoked; workflow validation is local actionlint plus runtime gate execution, not evidence of a release event.
+
+## Delivery and approval boundary
+
+- Item 6 checkpoint: `5f456ff1c7511f49a152a0088a7a7582f3e61c06`.
+- Item 8 checkpoint: `46aee14d258ec67993012b4f37cfebd0a4076ed1`.
+- Item 10 / verified implementation: `64324e949c3b154f4391964d650a89231b2a5e15`.
+- Every checkpoint was pushed only to `feat/conformance` and verified using origin readback.
+- No remaining blocker in the assigned conformance brief. **READY FOR TAG** means these assigned implementation gates pass; it does not mean a release has happened.
+- Latest user scope forbids PR/tag/merge/publish/live changes. **Tagging requires explicit user approval**; branch integration and release approval remain with the coordinator/user.
