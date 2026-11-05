@@ -27,6 +27,12 @@ Coverage added: ancestor suspension retains visibility with `eligible: false`; c
 
 The secret-rotation fixture now uses the newly active Warden credential after explicitly proving the old credential revoked. No client or shared vector was weakened.
 
+## Item 6 — manifest registration proven
+
+`~/ws/noov-registration.log`, START 2026-11-05T16:38:29Z, Node 24.21.0; verified local TMPDIR `/var/tmp/noov-conformance-rpw` on ext2/ext3 (not NFS). Full typecheck 0, server build 0, P1–P13 **57 pass / 0 fail**, **364 assertions**, 57.18 s, PROOFS_EXIT 0, DONE. Red receipt `~/ws/noov-red.log` first failed missing-precondition handling (400 instead of 428).
+
+GET returns normalized stored manifest + strong ETag; conditional PUT serializes on the app row. Equal normalized state preserves ETag and creates no audit row, numeric versions cannot roll back, concurrent writers yield one success/one 412. Removal confirmations, inert retained role grants, audited tombstones and confirmed restoration are covered; optional descriptions survive omission. Demo source, smoke source and typed API/docs now use the manifest protocol; live demo untouched.
+
 ## Earlier receipts (not current results)
 
 - Recovered P11-only run: 51 pass / 0 fail, 291 assertions.
@@ -37,10 +43,9 @@ The secret-rotation fixture now uses the newly active Warden credential after ex
 
 ## Remaining release gates
 
-- Item 6: conditional manifest registration, normalization, tombstones and confirmation protocol.
 - Item 8: unchanged TS SDK against the real server, including registration and decisions.
 - Item 10: derived platform-owner union, README example and SDK-specific publish tag.
 - Final full build (including web), typecheck, proofs, TS vectors/mutations and Go gates after the remaining changes.
-- Open PR `feat/conformance` → `contract/v1` only once all acceptance criteria pass. Do not merge.
+- Latest user scope forbids PR/tag/merge/publish/live changes. Report READY FOR TAG only after all gates pass; tagging needs user approval.
 
 This slice is proven; overall conformance and contract-v1.0.0 release are **not complete**.

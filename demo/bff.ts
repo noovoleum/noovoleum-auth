@@ -216,11 +216,17 @@ async function registerAll() {
   for (const [app, a] of Object.entries(APPS)) {
     for (let i = 0; ; i++) {
       // §8.6: the app's own client gets a machine token for the registration audience, then PUTs its manifest.
-      const r = await machineToken(app, `${PUB_ORIGIN}/v1/apps`).then((t) => fetch(`${INT}/v1/apps/${app}`, {
-        method: "PUT",
-        headers: { "content-type": "application/json", authorization: `Bearer ${t}` },
-        body: JSON.stringify({ permissions: a.permissions }),
-      })).catch(() => null)
+      const r = await machineToken(app, `${PUB_ORIGIN}/v1/apps`).then(async (t) => {
+        const headers = { "content-type": "application/json", authorization: `Bearer ${t}` }
+        const current = await fetch(`${INT}/v1/apps/${app}`, { headers })
+        if (!current.ok && current.status !== 404) return current
+        const stored = current.ok ? await current.json() as { manifest_version: number } : null
+        if (stored && stored.manifest_version >= 1) return current
+        return fetch(`${INT}/v1/apps/${app}`, { method: "PUT", headers: { ...headers,
+          ...(current.ok ? { "if-match": current.headers.get("etag")! } : { "if-none-match": "*" }) },
+          body: JSON.stringify({ manifest_version: 1, display_name: a.title, permissions: Object.fromEntries(Object.entries(a.permissions).map(([r, actions]) => [r, { actions }])) }),
+        })
+      }).catch(() => null)
       if (r?.ok) { console.log(`registered ${app}`); break }
       if (i > 30) throw new Error(`register ${app} failed: ${r?.status}`)
       await new Promise((ok) => setTimeout(ok, 1000))

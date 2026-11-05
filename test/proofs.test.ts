@@ -100,6 +100,14 @@ const login = async (jar: Jar, c: Client, host = A_HOST) => {
   expect(t.status).toBe(200)
   return t.body
 }
+const register = async (app: string, tok: string, permissions: Record<string, string[]>) => {
+  const headers = { ...json(0), authorization: `Bearer ${tok}` }
+  const current = await req(new URL(ORIGIN).host, `/v1/apps/${app}`, { headers })
+  const manifest = current.ok ? await current.json() : null
+  const body = { manifest_version: manifest?.manifest_version ?? 0, display_name: manifest?.display_name ?? app,
+    permissions: Object.fromEntries(Object.entries(permissions).map(([r, actions]) => [r, { actions }])) }
+  return req(new URL(ORIGIN).host, `/v1/apps/${app}`, { method: "PUT", headers: { ...headers, ...(current.ok ? { "if-match": current.headers.get("etag")! } : { "if-none-match": "*" }) }, body: JSON.stringify(body) })
+}
 const codeRows = async () => Number((await q(`select count(*)::int n from verification where value like '%"authorization_code"%'`))[0].n)
 
 // ---- fixtures ------------------------------------------------------------------------------------------------------
@@ -140,7 +148,7 @@ beforeAll(async () => {
   // Apps register their permissions over the real machine-token path.
   for (const [c, app, perms] of [[nexus, "nexus", { box: ["read", "command"] }], [warden, "warden", { run: ["read"] }]] as const) {
     const t = await token(c, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
-    const r = await req(new URL(ORIGIN).host, `/v1/apps/${app}`, { method: "PUT", headers: { ...json(0), authorization: `Bearer ${t.body.access_token}` }, body: JSON.stringify({ permissions: perms }) })
+    const r = await register(app, t.body.access_token, perms)
     expect(r.status).toBe(200)
   }
   // Role with nexus access for staff; nobody@ keeps the builtin member role (no app permission).
@@ -497,25 +505,25 @@ describe("P7 app onboarding + machine registration (§8.0, §8.1)", () => {
     expect(p.aud).toBe(`${ORIGIN}/v1/apps`)
     expect(p.scope).toBe("apps:register")
     expect(p.sub).toBe(o.client_id)
-    let r = await req(H(), "/v1/apps/ledger", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${t.body.access_token}` }, body: JSON.stringify({ permissions: { entry: ["read"] } }) })
+    let r = await register("ledger", t.body.access_token, { entry: ["read"] })
     expect(r.status).toBe(200)
     expect((await q(`select count(*)::int n from acl_permission where app = 'ledger'`))[0].n).toBe(1)
     // App A's client cannot register app B.
-    r = await req(H(), "/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${t.body.access_token}` }, body: JSON.stringify({ permissions: { box: ["read"] } }) })
+    r = await register("nexus", t.body.access_token, { box: ["read"] })
     expect(r.status).toBe(403)
     // A decisions-scoped token (other audience) is not a registration credential.
     const d = await token({ id: o.client_id, secret: o.client_secret }, { grant_type: "client_credentials", scope: "decisions", resource: `${ORIGIN}/v1/decisions` })
     expect(d.status).toBe(200)
     expect(decodeJwt(d.body.access_token).aud).toBe(`${ORIGIN}/v1/decisions`)
-    r = await req(H(), "/v1/apps/ledger", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${d.body.access_token}` }, body: JSON.stringify({ permissions: {} }) })
+    r = await register("ledger", d.body.access_token, {})
     expect(r.status).toBe(401)
   })
   test("the shared ACL_REGISTER_TOKEN path is gone", async () => {
-    const r = await req(H(), "/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${process.env.ACL_REGISTER_TOKEN ?? "anything"}` }, body: JSON.stringify({ permissions: {} }) })
+    const r = await register("nexus", process.env.ACL_REGISTER_TOKEN ?? "anything", {})
     expect(r.status).toBe(401)
     // A user access token (has orgs + sid) is rejected too.
     const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
-    const r2 = await req(H(), "/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${t.access_token}` }, body: JSON.stringify({ permissions: {} }) })
+    const r2 = await register("nexus", t.access_token, {})
     expect(r2.status).toBe(401)
   })
   test("secret rotation: two secrets valid at once, old one revocable", async () => {
@@ -638,7 +646,7 @@ describe("P8 review closures (R-proofs)", () => {
     const d = await token(nexus, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
     await qa(`update "oauthClient" set disabled = true where "clientId" = $1`, [nexus.id])
     try {
-      const r = await req(H(), "/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${d.body.access_token}` }, body: JSON.stringify({ permissions: { box: ["read", "command"] } }) })
+      const r = await register("nexus", d.body.access_token, { box: ["read", "command"] })
       expect(r.status).toBe(401)
     } finally { await qa(`update "oauthClient" set disabled = false where "clientId" = $1`, [nexus.id]) }
   })
@@ -750,7 +758,7 @@ describe("P9 delta closures (R-proofs-delta)", () => {
     // register a tiny 'auth' catalog through a dedicated app (code-defined roles reference auth:*)
     const authApp = JSON.parse(await cli("app", "create", "auth", "--audience", `${ORIGIN}/console`))
     const at = await token({ id: authApp.client_id, secret: authApp.client_secret } as Client, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
-    let r = await req(H(), "/v1/apps/auth", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${at.body.access_token}` }, body: JSON.stringify({ permissions: { org: ["read", "manage"] } }) })
+    let r = await register("auth", at.body.access_token, { org: ["read", "manage"] })
     expect(r.status).toBe(200)
     void t
     const me = async () => {
@@ -784,7 +792,7 @@ describe("P9 delta closures (R-proofs-delta)", () => {
     const key = await importJWK(JSON.parse(await symmetricDecrypt({ key: env.BETTER_AUTH_SECRET!, data: pk[0]!.private_jwk })), "ES256")
     const mint = (extra: Record<string, unknown>) => new SignJWT({ scope: "apps:register", azp: nexus.id, sub: nexus.id, ...extra })
       .setProtectedHeader({ alg: "ES256", kid: pk[0]!.kid, typ: "at+jwt" }).setIssuer(ISSUER).setAudience(`${ORIGIN}/v1/apps`).setIssuedAt().setExpirationTime("2m").sign(key)
-    const put = async (tok: string) => (await req(H(), "/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${tok}` }, body: JSON.stringify({ permissions: { box: ["read", "command"] } }) })).status
+    const put = async (tok: string) => (await register("nexus", tok, { box: ["read", "command"] })).status
     expect(await put(await mint({}))).toBe(200)
     for (const [why, extra] of [["orgs", { orgs: [] }], ["sid", { sid: "s" }], ["sub!=azp", { sub: "user-1" }]] as const) {
       expect([why, await put(await mint(extra))]).toEqual([why, 401])
@@ -1005,5 +1013,61 @@ describe("P12 consumer endpoints", () => {
     expect((await decide(d, { token: u, org: north })).status).toBe(400)
     await req(A_HOST, "/api/auth/sign-out", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: "{}" })
     expect((await decide(d, { token: u, org: north, permission: "nexus:box:command" })).body.allow).toBe(false) // session ended
+  })
+})
+
+// ---- P13: manifest registration (§8.1) -----------------------------------------------------------------------------
+describe("P13 manifest protocol", () => {
+  test("conditional manifests, normalized idempotence, version races and permission tombstones", async () => {
+    const a = JSON.parse(await cli("app", "create", "manifest", "--audience", "https://manifest.test"))
+    const t = (await token({ id: a.client_id, secret: a.client_secret }, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })).body.access_token
+    const headers = { ...json(0), authorization: `Bearer ${t}` }
+    const get = () => req(new URL(ORIGIN).host, "/v1/apps/manifest", { headers })
+    const put = (body: unknown, condition: Record<string, string> = {}) => req(new URL(ORIGIN).host, "/v1/apps/manifest", { method: "PUT", headers: { ...headers, ...condition }, body: JSON.stringify(body) })
+    const m = { manifest_version: 9, display_name: "Manifest", permissions: { "box.firmware": { actions: ["read", "deploy", "read"], description: "Firmware" } } }
+    expect((await get()).status).toBe(404)
+    expect((await put(m)).status).toBe(428)
+    let r = await put(m, { "if-none-match": "*" })
+    expect(r.status).toBe(200)
+    const etag = r.headers.get("etag")!
+    expect(etag).toMatch(/^".+"$/)
+    r = await get()
+    expect(r.headers.get("etag")).toBe(etag)
+    expect(await r.json()).toEqual({ ...m, permissions: { "box.firmware": { actions: ["deploy", "read"], description: "Firmware" } } })
+    const audits = () => q(`select count(*)::int n from audit_event where tbl in ('acl_app','acl_permission','acl_tombstone')`)
+    const before = (await audits())[0].n
+    r = await put(m, { "if-match": etag })
+    expect([r.status, r.headers.get("etag"), (await audits())[0].n]).toEqual([200, etag, before])
+    expect((await put(m, { "if-none-match": "*" })).status).toBe(412)
+    expect((await put(m, { "if-match": '"wrong"' })).status).toBe(412)
+    expect((await put(m, { "if-match": `W/${etag}` })).status).toBe(412)
+    expect((await put(m, { "if-match": etag, "if-none-match": "*" })).status).toBe(400)
+    r = await put({ ...m, manifest_version: 8 }, { "if-match": etag })
+    expect([r.status, (await r.json()).code]).toEqual([409, "stale_manifest"])
+    expect((await (await put({ ...m, display_name: "Changed" }, { "if-match": etag })).json()).code).toBe("manifest_conflict")
+    // Numeric 9 -> 10 and two writers with one ETag: exactly one commits.
+    const race = await Promise.all([10, 11].map((v) => put({ ...m, manifest_version: v }, { "if-match": etag })))
+    expect(race.map((x) => x.status).sort()).toEqual([200, 412])
+    r = await get(); let current = await r.json(); let e = r.headers.get("etag")!
+    expect(e).not.toBe(etag)
+    const agr = await ORG("agrinas")
+    await qa(`insert into "organizationRole" (id, "organizationId", role, permission, "createdAt") values ('manifest-role',$1,'manifest_role',$2,now())`, [agr, JSON.stringify({ "manifest:box.firmware": ["deploy"] })])
+    const removed = { ...current, manifest_version: current.manifest_version + 1, permissions: { "box.firmware": { actions: ["read"] } } }
+    r = await put(removed, { "if-match": e })
+    expect([r.status, (await r.json()).code]).toEqual([409, "removal_unconfirmed"])
+    r = await put({ ...removed, confirm_removals: ["manifest:box.firmware:deploy"] }, { "if-match": e })
+    expect(r.status).toBe(200)
+    expect((await q(`select count(*)::int n from acl_permission where app = 'manifest' and action = 'deploy'`))[0].n).toBe(0)
+    expect((await q(`select permission from "organizationRole" where id = 'manifest-role'`))[0].permission).toContain("deploy")
+    e = r.headers.get("etag")!
+    const restore = { ...m, manifest_version: removed.manifest_version + 1, permissions: { "box.firmware": { actions: ["read", "deploy"] } } }
+    r = await put(restore, { "if-match": e })
+    expect([r.status, (await r.json()).code]).toEqual([409, "restore_unconfirmed"])
+    r = await put({ ...restore, confirm_restores: ["manifest:box.firmware:deploy"] }, { "if-match": e })
+    expect(r.status).toBe(200)
+    r = await get(); current = await r.json()
+    expect(current.permissions["box.firmware"].description).toBe("Firmware") // omitted optional description retained
+    expect("confirm_restores" in current).toBe(false)
+    for (const v of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) expect((await put({ ...m, manifest_version: v }, { "if-match": r.headers.get("etag")! })).status).toBe(400)
   })
 })

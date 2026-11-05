@@ -20,8 +20,14 @@ const PW = "correct-horse-battery";
 let r = await fetch(`${B}/v1/apps/nexus`, { method: "PUT", headers: J, body: JSON.stringify({ permissions: {} }) });
 check("register without token -> 401", r.status === 401, r.status);
 const mt = await machine();
-const reg = (permissions) => fetch(`${B}/v1/apps/nexus`, { method: "PUT", headers: { ...J, authorization: `Bearer ${mt}` },
-  body: JSON.stringify({ permissions }) });
+let version = 0;
+const reg = async (permissions, confirm_removals) => {
+  const headers = { ...J, authorization: `Bearer ${mt}` };
+  const current = await fetch(`${B}/v1/apps/nexus`, { headers });
+  return fetch(`${B}/v1/apps/nexus`, { method: "PUT", headers: { ...headers,
+    ...(current.ok ? { "if-match": current.headers.get("etag") } : { "if-none-match": "*" }) },
+    body: JSON.stringify({ manifest_version: ++version, display_name: "Nexus", permissions: Object.fromEntries(Object.entries(permissions).map(([r, actions]) => [r, { actions }])), ...(confirm_removals && { confirm_removals }) }) });
+};
 r = await reg({ box: ["read", "command"], firmware: ["deploy"] });
 check("register nexus -> 200", r.status === 200, JSON.stringify(await r.json()));
 r = await reg({ "Box!": ["read"] }); check("bad permission name -> 400", r.status === 400, r.status);
@@ -70,7 +76,7 @@ p = perms(t.access_token);
 check("refreshed token has nexus:box:command", JSON.stringify(p.permissions) === '["nexus:box:command","nexus:box:read"]', JSON.stringify(p.permissions));
 
 // 6. app drops a permission at re-registration; it disappears from tokens without touching roles
-await reg({ box: ["read"], firmware: ["deploy"] });
+await reg({ box: ["read"], firmware: ["deploy"] }, ["nexus:box:command"]);
 t = await tok({ grant_type: "refresh_token", refresh_token: t.refresh_token, resource: AUD });
 p = perms(t.access_token);
 check("unregistered permission dropped from token", JSON.stringify(p.permissions) === '["nexus:box:read"]', JSON.stringify(p.permissions));

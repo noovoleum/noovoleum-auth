@@ -6,9 +6,9 @@ import { HttpApiBuilder } from "effect/http-api"
 import { createServer } from "node:http"
 import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
-import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
+import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled } from "./auth.ts"
-import { AclInputError, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling } from "./acl.ts"
+import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling } from "./acl.ts"
 import { asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin } from "./keys.ts"
 import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
@@ -95,19 +95,22 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
       }),
   }))
 
+const manifestResponse = (result: { body: unknown; etag: string }) => HttpServerResponse.jsonUnsafe(result.body, { headers: { etag: result.etag, "cache-control": "no-store" } })
+const manifestError = (e: unknown) => {
+  if (e instanceof ManifestError) return problem(e.status, e.code, e.message, e.extra)
+  throw e // database failures are not mislabeled as bad client input
+}
 const RegistryLive = HttpApiBuilder.group(Api, "registry", (h) =>
-  h.handle("register", ({ params, payload }) =>
-    Effect.gen(function*() {
-      // azp <-> app binding: app A's client can never register app B.
-      const { clientId } = yield* CurrentClient
-      const bound = yield* db(() => pool.query(`select 1 from acl_app where app = $1 and client_id = $2`, [params.app, clientId]))
-      if (!bound.rowCount) return yield* new Forbidden({ message: `client is not bound to app ${params.app}` })
-      const registered = yield* Effect.tryPromise({
-        try: () => asActor({ actor: `client:${clientId}`, op: "apps.register" }, () => registerApp(params.app, payload.permissions as Record<string, string[]>)),
-        catch: (e) => new InvalidRequest({ message: e instanceof AclInputError ? e.message : String(e) }),
-      })
-      return { app: params.app, registered }
-    })))
+  h.handleRaw("register", ({ params }) => Effect.gen(function*() {
+    const { clientId } = yield* CurrentClient
+    const req = yield* HttpServerRequest.HttpServerRequest
+    const body = yield* Effect.orElseSucceed(req.json, () => null)
+    return yield* db(() => asActor({ actor: `client:${clientId}`, op: "apps.register" },
+      () => registerApp(params.app, clientId, body, req.headers).then(manifestResponse).catch(manifestError)))
+  })).handle("manifest", ({ params }) => Effect.gen(function*() {
+    const { clientId } = yield* CurrentClient
+    return yield* db(() => getManifest(params.app, clientId).then(manifestResponse).catch(manifestError))
+  })))
 
 // ---- routes outside the typed API -----------------------------------------------------------
 
