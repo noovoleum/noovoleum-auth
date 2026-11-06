@@ -22,7 +22,12 @@ export async function seedResources() {
 
 export const accessTokenTtl = Number(env.ACCESS_TOKEN_TTL ?? 300)
 export const refreshTokenTtl = Number(env.REFRESH_TOKEN_TTL ?? 30 * 24 * 3600)
-export const ssoEnabled = !!env.AUTHENTIK_ISSUER
+export const ssoProvider = env.ZITADEL_ISSUER ? "zitadel" : "authentik"
+export const ssoEnabled = !!(env.ZITADEL_ISSUER || env.AUTHENTIK_ISSUER)
+const ssoIssuer = env.ZITADEL_ISSUER || env.AUTHENTIK_ISSUER
+const ssoClientId = env.ZITADEL_ISSUER ? env.ZITADEL_CLIENT_ID : env.AUTHENTIK_CLIENT_ID
+const ssoClientSecret = env.ZITADEL_ISSUER ? env.ZITADEL_CLIENT_SECRET : env.AUTHENTIK_CLIENT_SECRET
+if (ssoEnabled && (!ssoClientId || !ssoClientSecret)) throw new Error("Federated login requires its provider client ID and secret")
 
 // §4.3 / §4.3a access-token claims. Machine tokens (no user) get only `nv`. Org entries are for the token's application
 // audience; the §4.5 size budget is enforced in the signer (keys.ts), which sees the final compact JWT.
@@ -46,13 +51,15 @@ const endSessionPlugin = {
 const m2mTtl = Number(env.M2M_TOKEN_TTL ?? 300)
 if (!Number.isInteger(m2mTtl) || m2mTtl < 60 || m2mTtl > 600) throw new Error("M2M_TOKEN_TTL must be an integer in [60, 600] seconds (§5)")
 
-const authentik = ssoEnabled
+const federation = ssoEnabled
   ? [genericOAuth({ config: [{
-      providerId: "authentik",
-      clientId: env.AUTHENTIK_CLIENT_ID!,
-      clientSecret: env.AUTHENTIK_CLIENT_SECRET!,
-      discoveryUrl: `${env.AUTHENTIK_ISSUER!.replace(/\/$/, "")}/.well-known/openid-configuration`,
+      providerId: ssoProvider,
+      clientId: ssoClientId!,
+      clientSecret: ssoClientSecret!,
+      discoveryUrl: `${ssoIssuer!.replace(/\/$/, "")}/.well-known/openid-configuration`,
       scopes: ["openid", "email", "profile"],
+      pkce: true,
+      requireEmailVerification: true,
       overrideUserInfo: true,
     }] })]
   : []
@@ -123,6 +130,6 @@ export const auth = betterAuth({
       advertisedMetadata: { claims_supported: ["sub", "email", "email_verified", "name", "picture", "sid", "auth_time"] },
     }),
     endSessionPlugin,
-    ...authentik,
+    ...federation,
   ],
 })

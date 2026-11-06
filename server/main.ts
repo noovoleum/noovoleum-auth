@@ -7,7 +7,7 @@ import { createServer } from "node:http"
 import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
-import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled } from "./auth.ts"
+import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoProvider } from "./auth.ts"
 import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling } from "./acl.ts"
 import { asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin } from "./keys.ts"
@@ -47,7 +47,7 @@ const RegistrationAuthLive = Layer.succeed(RegistrationAuth)({
 // ---- handlers ---------------------------------------------------------------------------------
 
 const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
-  h.handle("meta", () => Effect.succeed({ issuer, sso: ssoEnabled, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl })))
+  h.handle("meta", () => Effect.succeed({ issuer, sso: ssoEnabled, ssoProvider, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl })))
 
 const requireAdmin = Effect.gen(function*() {
   const me = yield* CurrentUser

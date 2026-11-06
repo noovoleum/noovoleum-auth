@@ -69,7 +69,7 @@ export function SignIn() {
                   <>
                     <Field>
                       <Button variant="outline" type="button" disabled={busy}
-                        onClick={() => run(() => post("/sign-in/oauth2", { providerId: "authentik", callbackURL: resumeAuthorize() }))}>
+                        onClick={() => run(() => post("/sign-in/social", { provider: AsyncResult.isSuccess(meta) ? meta.value.ssoProvider : "authentik", callbackURL: resumeAuthorize() }))}>
                         <ShieldCheck /> Noovoleum staff SSO
                       </Button>
                     </Field>
