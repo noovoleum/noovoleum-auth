@@ -1,7 +1,7 @@
 # noovoleum-auth
 
 External identity provider for partner orgs (Agrinas, Bangchak, …). Better Auth + OAuth 2.1/OIDC provider plugin.
-Authentik stays the internal SSO; staff can still sign in here via the "Noovoleum staff (SSO)" button (Authentik federated in).
+Staff can also sign in via the "Noovoleum staff (SSO)" button, federated from Zitadel or Authentik (whichever is configured by env; Zitadel wins if both).
 
 Services (Nexus, Warden, ucoapp admin, …) are plain OIDC clients:
 - discovery: `$BETTER_AUTH_URL/api/auth/.well-known/openid-configuration` (also served at `/.well-known/openid-configuration`)
@@ -17,7 +17,7 @@ Services (Nexus, Warden, ucoapp admin, …) are plain OIDC clients:
 | `RESOURCES` | comma list of API audiences, e.g. `https://nexus-api.noovoleum.com` |
 | `TRUSTED_ORIGINS` | comma list of browser origins allowed to call the auth API |
 | `APP_DB_ROLE` / `RUN_MIGRATIONS` | runtime DB role granted DML only; `RUN_MIGRATIONS=0` when the server runs as it (`cli migrate` runs as the owner role) |
-| `AUTHENTIK_ISSUER`, `AUTHENTIK_CLIENT_ID`, `AUTHENTIK_CLIENT_SECRET` | optional staff SSO |
+| `ZITADEL_ISSUER`, `ZITADEL_CLIENT_ID`, `ZITADEL_CLIENT_SECRET` or `AUTHENTIK_ISSUER`, `AUTHENTIK_CLIENT_ID`, `AUTHENTIK_CLIENT_SECRET` | optional staff SSO (Zitadel takes precedence; issuer without id/secret fails boot) |
 
 ## Admin
 No self sign-up. Passwords go via env, never argv.

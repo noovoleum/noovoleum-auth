@@ -297,8 +297,8 @@ the issuer is identical everywhere.
 - Authorization code + PKCE (S256), started by the service BFF.
 - `redirect_uri` is on the service's own domain; `resource` is the service audience.
 - Because the login page sits on the same domain, the user never leaves it.
-- Template steps: password, TOTP, passkey, email OTP, password reset, staff SSO (an Authentik button →
-  `idp=authentik`), and consent. First-party clients skip consent.
+- Template steps: password, TOTP, passkey, email OTP, password reset, staff SSO (one button →
+  `idp=authentik`, or the configured staff IdP, e.g. `zitadel` in dev), and consent. First-party clients skip consent.
 - The template is themed per client (logo, product name, accent) from client metadata, and is served
   only on allow-listed Noovoleum hosts.
 
@@ -496,7 +496,7 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
    one of:
    - a valid invitation token;
    - a signed, server-issued sign-up context naming a `self_serve_org` client;
-   - the Authentik IdP (staff JIT, §11.7);
+   - the staff IdP (Authentik, or Zitadel as configured; staff JIT, §11.7);
    - a platform-admin action.
 
    The sign-up context is signed by the server when the template starts the flow; a client id taken
@@ -516,7 +516,7 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
    consuming app against its own data, not by noovoleum-auth. Plans will later arrive as an additive
    org attribute and plan-specific pool ceilings; `pending_review` stays available for platform
    admins to apply manually.
-7. Staff SSO (Authentik) creates the account on first login, with no memberships.
+7. Staff SSO (the configured staff IdP: Authentik, or Zitadel in dev) creates the account on first login, with no memberships.
 8. `GET /v1/me/apps` lists the apps the user can open (for a launcher).
 9. Account self-deletion (required by UU PDP) must exist before the public self-serve launch; it is
    designed separately.

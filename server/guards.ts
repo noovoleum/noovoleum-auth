@@ -218,6 +218,10 @@ export const organizationHooks = {
   },
 }
 
+// v1 implements neither delegation nor proof-of-possession: presence is critical even without nv_crit (§1.3).
+const unsupportedCritical = (p: Record<string, unknown>) => "act" in p || "cnf" in p ||
+  (p.nv_crit !== undefined && !(Array.isArray(p.nv_crit) && p.nv_crit.length === 0))
+
 // ---- machine tokens (§5, §8.1) ---------------------------------------------------------------------------------------
 /** Verify a machine access token for one of our own /v1 audiences. Returns its client id, or null. */
 export async function verifyMachineToken(token: string, audience: string, scope: string) {
@@ -225,7 +229,7 @@ export async function verifyMachineToken(token: string, audience: string, scope:
     const { payload } = await jwtVerify(token, createLocalJWKSet(await jwks()), { issuer, audience, algorithms: ["ES256"], typ: "at+jwt" })
     const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud]
     const scopes = String(payload.scope ?? "").split(" ")
-    if (aud.length !== 1 || aud[0] !== audience) return null // R1.7: exactly this audience (m6)
+    if (unsupportedCritical(payload) || aud.length !== 1 || aud[0] !== audience) return null // R1.7: exactly this audience (m6)
     if (!scopes.includes(scope) || "orgs" in payload || "sid" in payload || !payload.azp || payload.sub !== payload.azp) return null
     const c = await one<{ disabled: boolean | null }>(`select disabled from "oauthClient" where "clientId" = $1`, [payload.azp])
     if (!c || c.disabled) return null
@@ -254,8 +258,7 @@ export async function verifyUserToken(token: string) {
   try {
     const { payload } = await jwtVerify(token, createLocalJWKSet(await jwks()), { issuer, algorithms: ["ES256"], typ: "at+jwt", clockTolerance: 30 })
     const auds = (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).filter((a): a is string => typeof a === "string" && a !== USERINFO)
-    const crit = payload.nv_crit
-    if (payload.nv !== "1" || !Array.isArray(payload.orgs) || auds.length !== 1 || !payload.sub || !payload.azp || "act" in payload || (crit !== undefined && !(Array.isArray(crit) && !crit.length))) return null
+    if (payload.nv !== "1" || !Array.isArray(payload.orgs) || auds.length !== 1 || !payload.sub || !payload.azp || unsupportedCritical(payload)) return null
     return { payload: payload as typeof payload & { sub: string; azp: string; sid?: string }, audience: auds[0]! }
   } catch {
     return null

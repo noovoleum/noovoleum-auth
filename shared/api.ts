@@ -13,6 +13,7 @@ export const PermissionMap = Schema.Record(Schema.String, Schema.Array(Schema.St
 export const Meta = Schema.Struct({
   issuer: Schema.String,
   sso: Schema.Boolean,
+  ssoProvider: Schema.String,
   accessTokenTtlSeconds: Schema.Number,
   refreshTokenTtlSeconds: Schema.Number,
 })
