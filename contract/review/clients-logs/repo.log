@@ -1,0 +1,40 @@
+bun install v1.4.4 (38afee6c8)
+
+Checked 447 installs across 493 packages (no changes) [3.27s]
+$ tsc --noEmit
+$ bun run build:web && bun run build:server
+$ vite build && cp node_modules/@scalar/api-reference/dist/browser/standalone.js dist/web/scalar.js
+vite v8.3.5 building client environment for production...
+transforming...
+✓ 2625 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/web/index.html                                              0.73 kB │ gzip:   0.41 kB
+dist/web/apps.html                                               0.74 kB │ gzip:   0.42 kB
+dist/web/assets/inter-vietnamese-wght-normal-CBcvBZtf.woff2     10.25 kB
+dist/web/assets/inter-greek-ext-wght-normal-DlzME5K_.woff2      11.23 kB
+dist/web/assets/inter-cyrillic-wght-normal-DqGufNeO.woff2       18.74 kB
+dist/web/assets/inter-greek-wght-normal-CkhJZR-_.woff2          18.99 kB
+dist/web/assets/inter-cyrillic-ext-wght-normal-BOeWTOD4.woff2   25.96 kB
+dist/web/assets/inter-latin-wght-normal-Dx4kXJAl.woff2          48.25 kB
+dist/web/assets/inter-latin-ext-wght-normal-DO1Apj_S.woff2      85.06 kB
+dist/web/assets/badge-Bfar1D_P.css                              83.46 kB │ gzip:  14.15 kB
+dist/web/assets/rolldown-runtime-WkwZ5CU-.js                     0.59 kB │ gzip:   0.36 kB
+dist/web/assets/apps-D0V7DQvN.js                                11.99 kB │ gzip:   4.19 kB
+dist/web/assets/console-C7px5RkJ.js                            243.27 kB │ gzip:  78.13 kB
+dist/web/assets/badge-BRIXl-Bu.js                              575.05 kB │ gzip: 182.45 kB
+
+[plugin builtin:vite-reporter] 
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rolldownOptions.output.codeSplitting to improve chunking: https://rolldown.rs/reference/OutputOptions.codeSplitting
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 6.47s
+$ bun build server/main.ts server/cli.ts demo/bff.ts --root . --target=node --outdir dist/server --external pg-native
+Bundled 1086 modules in 963ms
+
+  server/main.js  3.29 MB  (entry point)
+  server/cli.js  2.37 MB  (entry point)
+  demo/bff.js    0.87 MB  (entry point)
+
+REPO_GATE_PASS

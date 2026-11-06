@@ -33,7 +33,7 @@ const call = <A,>(path: string, body?: unknown) =>
   })
 
 type AppMeta = { title: string; tag: string; color: string; resource: string; actions: { permission: string; label: string }[]; permissions: Record<string, string[]> }
-type Org = { id: string; slug: string; name: string; role: string; permissions: string[] }
+type Org = { id: string; slug: string; name: string; scope: string; roles: string[]; permissions: string[] }
 type SessionView = { app: string; user: { email: string; name: string }; orgs: Org[]; token: { aud: string; azp?: string; iat: number; exp: number; sub: string }; refreshes: number; lastRefreshAt: string }
 
 const catalogAtom = Atom.make(call<Record<string, AppMeta>>("/apps/_catalog"))
@@ -131,7 +131,7 @@ function Service({ app }: { app: string }) {
 function ServiceView({ app, meta, s }: { app: string; meta: AppMeta; s: SessionView }) {
   const [org, setOrg] = useState(s.orgs[0]?.slug ?? "")
   const refreshSession = useAtomRefresh(sessionAtom(app))
-  const current = s.orgs.find((o) => o.slug === org)
+  const current = s.orgs.find((o) => o.slug === org && o.scope === "org")
   const perms = new Set(current?.permissions ?? [])
   const can = (p: string) => perms.has(`${app}:${p}`)
   const Icon = icons[app] ?? Boxes
@@ -149,7 +149,7 @@ function ServiceView({ app, meta, s }: { app: string; meta: AppMeta; s: SessionV
           <div className="mr-auto"><div className="font-heading font-semibold leading-tight">{meta.title}</div><div className="text-xs text-muted-foreground">{meta.tag} · mock service</div></div>
           <Select value={org} onValueChange={setOrg}>
             <SelectTrigger className="w-56" aria-label="Organisation"><SelectValue /></SelectTrigger>
-            <SelectContent>{s.orgs.map((o) => <SelectItem key={o.slug} value={o.slug}>{o.name} · {o.role}</SelectItem>)}</SelectContent>
+            <SelectContent>{s.orgs.filter((o) => o.scope === "org").map((o) => <SelectItem key={o.slug} value={o.slug}>{o.name} · {o.roles.join(", ")}</SelectItem>)}</SelectContent>
           </Select>
           <span className="hidden text-sm text-muted-foreground md:inline">{s.user.email}</span>
           <Button variant="ghost" size="sm" asChild><a href="/apps/">All apps</a></Button>
@@ -229,7 +229,7 @@ function TokenCard({ app, meta, s, current, onRefresh }: { app: string; meta: Ap
     <Card className="h-fit gap-4">
       <CardHeader>
         <CardTitle>Access token</CardTitle>
-        <CardDescription>What {meta.title} received from noovoleum-auth for <b className="text-foreground">{current?.name}</b> ({current?.role}).</CardDescription>
+        <CardDescription>What {meta.title} received from noovoleum-auth for <b className="text-foreground">{current?.name}</b> ({current?.roles.join(", ")}).</CardDescription>
       </CardHeader>
       <CardContent className="grid gap-4">
         <div>

@@ -1,0 +1,107 @@
+[
+  {
+    "mutation": "ts-facts-id",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-overflow-expiry",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-audience-normalized",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-machine-scope",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-machine-sub",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-machine-overflow",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-machine-email-verified",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-eddsa-opt-in",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-webhook-id",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-webhook-boundary",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-webhook-order",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-duplicate-kid",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-integer-lexeme",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-cursor-loop",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-cursor-missing",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "ts-facts-path",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "go-facts-id",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "go-overflow-expiry",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "go-webhook-id",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "go-webhook-order",
+    "killed": true,
+    "exit": 1
+  },
+  {
+    "mutation": "go-facts-path",
+    "killed": true,
+    "exit": 1
+  }
+]

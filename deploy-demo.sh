@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Hosted demo on Terminus: postgres container + auth (:3998) + mock apps (:4001) as systemd --user units.
 # First run creates ~/.config/noov/noov-auth-demo.env (0600) with fresh secrets. Re-runnable.
 set -eu
@@ -15,15 +15,17 @@ BETTER_AUTH_URL=$PUB
 PUBLIC_URL=$PUB
 TRUSTED_ORIGINS=$PUB
 BETTER_AUTH_SECRET=$(rnd 40)
-ACL_REGISTER_TOKEN=$(rnd 32)
 PASSWORD=demo-$(rnd 12)
 PORT=3998
 MOCK_PORT=4001
 AUTH_INTERNAL=http://127.0.0.1:3998
 ACCESS_TOKEN_TTL=300
 RESOURCES=$PUB/apps/nexus,$PUB/apps/warden,$PUB/apps/wellspring,$PUB/apps/ucoapp
+ALLOW_DB_OWNER=1
 EOF
 fi
+# ponytail: demo runs as the postgres owner (ALLOW_DB_OWNER=1); production uses APP_DB_ROLE + RUN_MIGRATIONS=0.
+grep -q "^ALLOW_DB_OWNER=" "$ENVF" || echo ALLOW_DB_OWNER=1 >> "$ENVF"
 set -a; . "$ENVF"; set +a
 PGPW=$(printf '%s' "$DATABASE_URL" | sed 's#.*postgres:\([^@]*\)@.*#\1#')
 if ! docker ps -a --format '{{.Names}}' | grep -qx noov-auth-demo-pg; then
@@ -38,7 +40,7 @@ if ! docker exec noov-auth-demo-pg psql -U postgres -tAc "select 1 from \"user\"
   $NODE dist/server/server/cli.js user owner@agrinas.test "Agrinas Owner" >/dev/null
   $NODE dist/server/server/cli.js user staff@agrinas.test "Agrinas Site Staff" >/dev/null
   $NODE dist/server/server/cli.js user owner@bangchak.test "Bangchak Owner" >/dev/null
-  $NODE dist/server/server/cli.js org noovoleum Noovoleum admin@noovoleum.test >/dev/null
+  $NODE dist/server/server/cli.js org noovoleum Noovoleum admin@noovoleum.test --platform >/dev/null
   $NODE dist/server/server/cli.js org agrinas Agrinas owner@agrinas.test >/dev/null
   $NODE dist/server/server/cli.js org bangchak Bangchak owner@bangchak.test >/dev/null
   $NODE dist/server/server/cli.js member agrinas staff@agrinas.test member >/dev/null
@@ -48,14 +50,17 @@ if ! docker exec noov-auth-demo-pg psql -U postgres -tAc "select 1 from \"user\"
   $NODE dist/server/server/cli.js ceiling agrinas '{"nexus:box":["read","command"],"nexus:telemetry":["read"],"ucoapp:station":["read"],"wellspring:report":["read","export"],"warden:run":["read","dispatch"],"warden:invoice":["read"]}' >/dev/null
   $NODE dist/server/server/cli.js ceiling bangchak '{"nexus:box":["read"],"wellspring:report":["read"]}' >/dev/null
   for app in nexus warden wellspring ucoapp; do
-    OUT=$(ADMIN_EMAIL=admin@noovoleum.test RESOURCE=$PUB/apps/$app $NODE dist/server/server/cli.js client "$app (demo)" "$PUB/apps/$app/cb")
+    # §8.0: one app = one confidential client (login + machine scopes apps:register, decisions); secret shown once.
+    OUT=$(ADMIN_EMAIL=admin@noovoleum.test $NODE dist/server/server/cli.js app create "$app" --audience "$PUB/apps/$app" --redirect "$PUB/apps/$app/cb")
     U=$(echo "$app" | tr a-z A-Z)
     J='const o=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(o.client_id+" "+o.client_secret)'
-    read -r CID CSEC < <(printf '%s' "$OUT" | tail -1 | $NODE -e "$J")
+    read -r CID CSEC < <(printf '%s' "$OUT" | tail -1 | $NODE -e "$J"; echo) # trailing newline: read exits 1 at EOF under set -e
     printf 'CLIENT_%s_ID=%s\nCLIENT_%s_SECRET=%s\n' "$U" "$CID" "$U" "$CSEC" >> "$ENVF"
   done
   SEED=1
 fi
+# Upgrade path for pre-pin databases (N1): pin the existing platform org; same id again is a no-op.
+$NODE dist/server/server/cli.js platform noovoleum >/dev/null
 
 UD=$HOME/.config/systemd/user
 mkdir -p "$UD"

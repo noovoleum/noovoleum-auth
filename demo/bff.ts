@@ -20,7 +20,7 @@ const appsHtml = fileURLToPath(new URL(env.WEB_ROOT ? `${env.WEB_ROOT}/apps.html
 const aud = (app: string) => `${PUB}/apps/${app}`
 const creds = (app: string) => [env[`CLIENT_${app.toUpperCase()}_ID`]!, env[`CLIENT_${app.toUpperCase()}_SECRET`]!] as const
 
-type Org = { id: string; slug: string; name: string; role: string; permissions: string[] }
+type Org = { id: string; slug: string; name: string; kind: string; parent_id: string | null; path: string[]; scope: string; roles: string[]; permissions: string[] }
 type Claims = JWTPayload & { email: string; name: string; orgs: Org[] }
 type Session = {
   app: string
@@ -150,9 +150,10 @@ const data = withSession((s) =>
     const req = yield* HttpServerRequest.HttpServerRequest
     const slug = new URL(req.url, PUB).searchParams.get("org") ?? ""
     const a = APPS[s.app]!
-    const org = s.claims.orgs.find((o) => o.slug === slug)
     const need = `${s.app}:${a.resource}:read`
-    if (!org?.permissions.includes(need)) return json(403, { _tag: "Forbidden", message: `token has no ${need} for ${slug}` })
+    // Each (org, scope) entry stands alone (§4.4): never merge entries, just ask whether one of them grants it.
+    const org = s.claims.orgs.find((o) => o.slug === slug && o.scope === "org" && o.permissions.includes(need))
+    if (!org) return json(403, { _tag: "Forbidden", message: `token has no ${need} for ${slug}` })
     return json(200, { columns: a.columns, rows: a.rows[org.slug] ?? [] })
   }))
 
@@ -160,10 +161,10 @@ const act = withSession((s) =>
   Effect.gen(function*() {
     const req = yield* HttpServerRequest.HttpServerRequest
     const b = (yield* Effect.orDie(req.json)) as { org?: string; permission?: string; id?: string }
-    const org = s.claims.orgs.find((o) => o.slug === b.org)
     const need = `${s.app}:${b.permission}`
+    const org = s.claims.orgs.find((o) => o.slug === b.org && o.scope === "org" && o.permissions.includes(need))
     const rowInOrg = (APPS[s.app]!.rows[org?.slug ?? ""] ?? []).some((r) => r[0] === b.id) // permission AND the row belongs to that org
-    if (!org?.permissions.includes(need) || !rowInOrg) return json(403, { _tag: "Forbidden", message: `token has no ${need} for ${b.org} on ${b.id}` })
+    if (!org || !rowInOrg) return json(403, { _tag: "Forbidden", message: `token has no ${need} for ${b.org} on ${b.id}` })
     return json(200, { ok: true, message: `Allowed: ${need} on ${b.id} (${org.slug}). Mock only, nothing changed.` })
   }))
 
@@ -199,13 +200,32 @@ const Routes = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("POST", "/apps/:app/api/logout", logout)
 }))
 
+const PUB_ORIGIN = new URL(PUB).origin
+async function machineToken(app: string, resource: string) {
+  const [id, secret] = creds(app)
+  const r = await fetch(`${INT}/api/auth/oauth2/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", authorization: "Basic " + Buffer.from(`${id}:${secret}`).toString("base64") },
+    body: new URLSearchParams({ grant_type: "client_credentials", scope: "apps:register", resource }),
+  })
+  if (!r.ok) throw new Error(`machine token ${app}: ${r.status}`)
+  return ((await r.json()) as { access_token: string }).access_token
+}
+
 async function registerAll() {
   for (const [app, a] of Object.entries(APPS)) {
     for (let i = 0; ; i++) {
-      const r = await fetch(`${INT}/v1/apps/${app}`, {
-        method: "PUT",
-        headers: { "content-type": "application/json", authorization: `Bearer ${env.ACL_REGISTER_TOKEN}` },
-        body: JSON.stringify({ audience: aud(app), permissions: a.permissions }),
+      // §8.6: the app's own client gets a machine token for the registration audience, then PUTs its manifest.
+      const r = await machineToken(app, `${PUB_ORIGIN}/v1/apps`).then(async (t) => {
+        const headers = { "content-type": "application/json", authorization: `Bearer ${t}` }
+        const current = await fetch(`${INT}/v1/apps/${app}`, { headers })
+        if (!current.ok && current.status !== 404) return current
+        const stored = current.ok ? await current.json() as { manifest_version: number } : null
+        if (stored && stored.manifest_version >= 1) return current
+        return fetch(`${INT}/v1/apps/${app}`, { method: "PUT", headers: { ...headers,
+          ...(current.ok ? { "if-match": current.headers.get("etag")! } : { "if-none-match": "*" }) },
+          body: JSON.stringify({ manifest_version: 1, display_name: a.title, permissions: Object.fromEntries(Object.entries(a.permissions).map(([r, actions]) => [r, { actions }])) }),
+        })
       }).catch(() => null)
       if (r?.ok) { console.log(`registered ${app}`); break }
       if (i > 30) throw new Error(`register ${app} failed: ${r?.status}`)

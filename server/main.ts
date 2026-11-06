@@ -4,17 +4,19 @@ import { Effect, Layer, Redacted } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse, HttpStaticServer } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { createServer } from "node:http"
-import { timingSafeEqual } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
-import { Api, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
-import { auth, accessTokenTtl, refreshTokenTtl, ssoEnabled } from "./auth.ts"
-import { AclInputError, audit, ceiling, loadCatalog, migrate, orgAccess, registerApp, setCeiling } from "./acl.ts"
-import { pool } from "./db.ts"
+import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
+import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled } from "./auth.ts"
+import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling } from "./acl.ts"
+import { asActor, pool, readSnapshot } from "./db.ts"
+import { issuer, jwks, migrateKeys, origin } from "./keys.ts"
+import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { chains, pathCeiling } from "./acl.ts"
+import { createHash } from "node:crypto"
 
 const env = process.env
 const webRoot = fileURLToPath(new URL(env.WEB_ROOT ?? "../../web", import.meta.url))
-const issuer = `${env.BETTER_AUTH_URL}/api/auth`
 
 const db = <A>(f: () => Promise<A>) => Effect.promise(f)
 
@@ -32,13 +34,14 @@ const SessionAuthLive = Layer.succeed(SessionAuth)({
     }),
 })
 
-const tokenOk = (token: string) => {
-  const want = Buffer.from(env.ACL_REGISTER_TOKEN ?? ""), got = Buffer.from(token)
-  return want.length > 0 && want.length === got.length && timingSafeEqual(want, got)
-}
+// §8.1: the app's own machine token (client_credentials, scope apps:register, aud {origin}/v1/apps). No shared token.
 const RegistrationAuthLive = Layer.succeed(RegistrationAuth)({
   bearer: (httpEffect, { credential }) =>
-    tokenOk(Redacted.value(credential)) ? httpEffect : Effect.fail(new Unauthorized({ message: "Missing or invalid registration token" })),
+    Effect.gen(function*() {
+      const clientId = yield* db(() => verifyMachineToken(Redacted.value(credential), `${origin}/v1/apps`, "apps:register"))
+      if (!clientId) return yield* new Unauthorized({ message: "Missing or invalid machine token" })
+      return yield* Effect.provideService(httpEffect, CurrentClient, { clientId })
+    }),
 })
 
 // ---- handlers ---------------------------------------------------------------------------------
@@ -58,8 +61,15 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
     me: () =>
       Effect.gen(function*() {
         const user = yield* CurrentUser
-        const orgs = yield* db(() => orgAccess(user.id, null))
-        return { user, orgs }
+        // Console view: every membership (even with no app permission), role string as stored, permissions across all
+        // apps (union of the token's org/subtree entries).
+        return yield* db(async () => {
+          const entries = await orgAccess(user.id, null)
+          const { rows } = await pool.query<{ id: string; slug: string; name: string; role: string }>(
+            `select o.id, o.slug, o.name, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [user.id])
+          const orgs = rows.map((o) => ({ ...o, permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() }))
+          return { user, orgs }
+        })
       }),
     apps: () =>
       db(async () => {
@@ -72,7 +82,8 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
     setCeiling: ({ params, payload }) =>
       Effect.gen(function*() {
         const me = yield* requireAdmin
-        yield* db(() => setCeiling(params.orgId, payload.permissions as Record<string, string[]>, me.email))
+        yield* db(() => asActor({ actor: `user:${me.id}`, op: "orgs.ceiling.set", userId: me.id },
+          () => setCeiling(params.orgId, payload.permissions as Record<string, string[]>, me.email)))
         const c = yield* db(() => ceiling(params.orgId))
         return { everything: c.everything, permissions: flat(c.rows) }
       }),
@@ -84,22 +95,144 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
       }),
   }))
 
+const manifestResponse = (result: { body: unknown; etag: string }) => HttpServerResponse.jsonUnsafe(result.body, { headers: { etag: result.etag, "cache-control": "no-store" } })
+const manifestError = (e: unknown) => {
+  if (e instanceof ManifestError) return problem(e.status, e.code, e.message, e.extra)
+  throw e // database failures are not mislabeled as bad client input
+}
 const RegistryLive = HttpApiBuilder.group(Api, "registry", (h) =>
-  h.handle("register", ({ params, payload }) =>
-    Effect.tryPromise({
-      try: () => registerApp(params.app, payload.audience, payload.permissions as Record<string, string[]>),
-      catch: (e) => (e instanceof AclInputError ? new InvalidRequest({ message: e.message }) : new InvalidRequest({ message: String(e) })),
-    }).pipe(Effect.map((registered) => ({ app: params.app, registered })))))
+  h.handleRaw("register", ({ params }) => Effect.gen(function*() {
+    const { clientId } = yield* CurrentClient
+    const req = yield* HttpServerRequest.HttpServerRequest
+    const body = yield* Effect.orElseSucceed(req.json, () => null)
+    return yield* db(() => asActor({ actor: `client:${clientId}`, op: "apps.register" },
+      () => registerApp(params.app, clientId, body, req.headers).then(manifestResponse).catch(manifestError)))
+  })).handle("manifest", ({ params }) => Effect.gen(function*() {
+    const { clientId } = yield* CurrentClient
+    return yield* db(() => getManifest(params.app, clientId).then(manifestResponse).catch(manifestError))
+  })))
 
 // ---- routes outside the typed API -----------------------------------------------------------
 
 // Better Auth owns /api/auth/* (OIDC, sign-in, orgs, roles). Bridge Effect request -> Web Request -> Response.
+// Every request runs with its own audit context (CONSOLE §4.2): the session user, or anonymous for sign-in/sign-up.
+// The service alias `{service}/auth/*` is the same handler, rewritten to /api/auth/* (§6.1a; the ingress does this in prod).
 const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
   Effect.gen(function*() {
-    const web = yield* HttpServerRequest.toWeb(req)
-    const res = yield* db(() => auth.handler(web))
+    let web = yield* HttpServerRequest.toWeb(req)
+    const url = new URL(web.url)
+    if (url.pathname.startsWith("/auth/")) {
+      // §5/§6.1a: the alias exists only on allow-listed service hosts, and only for public-alias paths (CONSOLE §5, m7).
+      if (!aliasHosts.has((req.headers["host"] ?? "").toLowerCase())) return HttpServerResponse.empty({ status: 404 })
+      if (!isPublicAlias(url.pathname.slice("/auth".length))) return HttpServerResponse.empty({ status: 404 })
+      url.pathname = `/api${url.pathname}`
+      web = new Request(url, web)
+    }
+    const res = yield* db(async () => {
+      const s = await auth.api.getSession({ headers: web.headers }).catch(() => null)
+      const actor = s ? `user:${s.user.id}` : "" // anonymous: allowed on open tables only (sign-in, token)
+      return asActor({ actor, op: `${web.method} ${url.pathname}`, userId: s?.user.id }, () => auth.handler(web))
+    })
     return HttpServerResponse.fromWeb(res)
   }).pipe(Effect.orDie)
+
+const aliasHosts = new Set((env.ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean))
+if ([...aliasHosts].some((h) => h.includes("*"))) throw new Error("ALLOWED_HOSTS: wildcards are not allowed (exact hosts only)")
+/** CONSOLE §5 public-alias class: sign-in UI flows + OAuth front-channel. Token/userinfo/discovery/JWKS/admin stay canonical (m7). */
+const PUBLIC_ALIAS = [/^\/sign-in\//, /^\/sign-out$/, /^\/get-session$/, /^\/forget-password$/, /^\/reset-password(\/|$)/, /^\/verify-email$/,
+  /^\/oauth2\/(authorize|consent|continue)$/, /^\/oauth2\/public-client(-prelogin)?$/, /^\/oauth2\/callback\//, /^\/callback\//]
+const isPublicAlias = (p: string) => PUBLIC_ALIAS.some((r) => r.test(p))
+const json = (status: number, body: unknown) => HttpServerResponse.jsonUnsafe(body, { status })
+
+// §7.5.3: client-authenticated; only a client holding a grant bound to that sid may end it.
+const endSession = (req: HttpServerRequest.HttpServerRequest) =>
+  Effect.gen(function*() {
+    const sid = decodeURIComponent(new URL(req.url, origin).pathname.split("/")[3] ?? "")
+    return yield* db(async () => {
+      const clientId = await verifyClientBasic(req.headers["authorization"])
+      if (!clientId) return json(401, { error: "invalid_client" })
+      const grant = await pool.query(`select 1 from "oauthRefreshToken" where "clientId" = $1 and "sessionId" = $2 limit 1`, [clientId, sid])
+      if (!grant.rowCount) return json(403, { error: "forbidden" })
+      const s = await pool.query<{ token: string }>(`select token from session where id = $1`, [sid])
+      // M3: delete inside a Better Auth endpoint context, so the provider's session.delete hooks run: access/refresh
+      // token revocation + back-channel logout to every client holding this sid (§7.5).
+      if (s.rows[0]) await asActor({ actor: `client:${clientId}`, op: "sessions.end" }, () =>
+        auth.api.noovEndSession({ body: { token: s.rows[0]!.token } }))
+      return HttpServerResponse.empty({ status: 204 })
+    })
+  })
+
+// ---- §4.4 / §4.5 / §7.4 consumer endpoints (bearer tokens) -----------------------------------------------------------
+const rev = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("base64url").slice(0, 22)
+const now = () => Math.floor(Date.now() / 1000)
+const bearer = (req: HttpServerRequest.HttpServerRequest) => /^Bearer\s+(\S+)$/i.exec(req.headers["authorization"] ?? "")?.[1]
+const url = (req: HttpServerRequest.HttpServerRequest) => new URL(req.url, origin)
+const ID = /^[A-Za-z0-9_-]{1,64}$/
+const PERMISSION = /^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$/
+
+/** GET /v1/me/orgs: the token's §4.3 org entries, paged. The revision is a digest of the whole snapshot, so a cursor
+ *  (revision + offset) from a changed snapshot is refused with 409 snapshot_expired and the client restarts the walk. */
+const meOrgs = (req: HttpServerRequest.HttpServerRequest) => db(async () => {
+  const t = await verifyUserToken(bearer(req) ?? "")
+  if (!t) return problem(401, "unauthorized", "missing or invalid user access token")
+  const items = await orgAccess(t.payload.sub, [t.audience])
+  const revision = rev([t.payload.sub, t.audience, items])
+  const q = url(req).searchParams
+  const limit = Math.min(200, Math.max(1, Number(q.get("limit") ?? 200) || 200))
+  let offset = 0
+  const cursor = q.get("cursor")
+  if (cursor) {
+    const [r, o] = cursor.split(".")
+    if (!/^\d+$/.test(o ?? "") || !r) return problem(400, "invalid_request", "bad cursor")
+    if (r !== revision) return problem(409, "snapshot_expired", "the org list changed; restart the walk")
+    offset = Number(o)
+  }
+  const next = offset + limit < items.length ? `${revision}.${offset + limit}` : null
+  return json(200, { items: items.slice(offset, offset + limit), next_cursor: next, revision, expires_at: Math.min(Number(t.payload.exp), now() + 300) })
+})
+
+/** §4.4/Q1: current membership on the current path gives visibility, independently of effective access.
+ *  Path, membership, eligibility and ceiling share one read-only repeatable-read snapshot. */
+const orgFacts = (req: HttpServerRequest.HttpServerRequest) => db(async () => {
+  const t = await verifyUserToken(bearer(req) ?? "")
+  if (!t) return problem(401, "unauthorized", "missing or invalid user access token")
+  return readSnapshot(async (tx) => {
+    const id = decodeURIComponent(url(req).pathname.split("/")[3] ?? "")
+    const c = ID.test(id) ? (await chains([id], tx)).get(id) : undefined
+    const mine = c ? (await tx.query(`select 1 from member where "userId" = $1 and "organizationId" = any($2) limit 1`, [t.payload.sub, c.path])).rowCount : 0
+    if (!c || !mine) return problem(404, "not_found", "unknown org")
+    const app = (await tx.query<{ app: string }>(`select app from acl_app where audience = $1`, [t.audience])).rows[0]?.app
+    const ceiling = app && c.eligible ? await pathCeiling(c.path, app, tx) : []
+    const facts = { id, audience: t.audience, path: c.path, status: c.status, eligible: c.eligible, ceiling }
+    return json(200, { ...facts, revision: rev(facts), expires_at: Math.min(Number(t.payload.exp), now() + 300) })
+  })
+})
+
+/** POST /v1/decisions (§7.4): the app's machine token (aud exactly {origin}/v1/decisions, scope decisions) + the user's
+ *  current token issued to that same client. Anything not provably allowed is {allow: false}. */
+const decisions = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(function*() {
+  const body = (yield* Effect.orElseSucceed(req.json, () => null)) as { token?: unknown; org?: unknown; permission?: unknown } | null
+  return yield* db(async () => {
+    const clientId = await verifyMachineToken(bearer(req) ?? "", `${origin}/v1/decisions`, "decisions")
+    if (!clientId) return problem(401, "unauthorized", "missing or invalid machine token")
+    if (!body || typeof body.token !== "string" || !body.token || typeof body.org !== "string" || !ID.test(body.org)
+      || typeof body.permission !== "string" || body.permission.length > 128 || !PERMISSION.test(body.permission)) return problem(400, "invalid_request", "body must be {token, org, permission}")
+    const { org, permission } = body
+    const deny = (why: string) => json(200, { allow: false, revision: rev([why, now()]) })
+    const t = await verifyUserToken(body.token)
+    if (!t || t.payload.azp !== clientId) return deny("token")
+    if (!t.payload.sid) return deny("sid")
+    return readSnapshot(async (tx) => {
+      const s = await tx.query(`select 1 from session where id = $1 and "userId" = $2 and "expiresAt" > now()`, [t.payload.sid, t.payload.sub])
+      if (!s.rowCount) return deny("session")
+      const u = (await tx.query<{ banned: boolean | null; banExpires: Date | null }>(`select banned, "banExpires" from "user" where id = $1`, [t.payload.sub])).rows[0]
+      if (!u || (u.banned && (!u.banExpires || u.banExpires > new Date()))) return deny("user")
+      // §11.2 guard (membership with >= 1 effective permission for this app) is implied by any allow below.
+      const allow = await evaluate(t.payload.sub, t.audience, org, permission, tx)
+      return json(200, { allow, revision: rev([t.payload.sub, t.audience, body.org, body.permission, allow, now()]) })
+    })
+  })
+})
 
 const docsHtml = `<!doctype html><html><head><meta charset="utf-8"><title>noovoleum-auth API</title>
 <meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="app"></div>
@@ -114,7 +247,13 @@ Scalar.createApiReference("#app", {
 })</script></body></html>`
 
 const Extra = HttpRouter.use(Effect.fn(function*(router) {
+  yield* router.add("GET", "/api/auth/jwks", db(jwks).pipe(Effect.map((k) => json(200, k))))
   yield* router.add("*", "/api/auth/*", betterAuth)
+  yield* router.add("*", "/auth/*", betterAuth)
+  yield* router.add("GET", "/v1/me/orgs", meOrgs)
+  yield* router.add("GET", "/v1/orgs/:id", orgFacts)
+  yield* router.add("POST", "/v1/decisions", decisions)
+  yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
   // Lax OIDC clients look for discovery at the origin root.
   yield* router.add("GET", "/.well-known/openid-configuration", HttpServerResponse.redirect(`${issuer}/.well-known/openid-configuration`, { status: 307 }))
   yield* router.add("GET", "/healthz", HttpServerResponse.text("ok"))
@@ -130,6 +269,34 @@ const Security = HttpRouter.middleware(
   { global: true },
 )
 
+// §10: every /v1 error is RFC 9457 problem+json {type, title, status, code, detail}; 401 carries WWW-Authenticate.
+// Handlers that know a specific code (stale_manifest, snapshot_expired, ...) write problem bodies themselves; anything else
+// (typed-API errors, schema failures, raw routes) is rewritten here. `_tag`/`message` stay as unknown extension members so
+// the console's typed client keeps decoding them.
+const CODES: Record<number, string> = { 400: "invalid_request", 401: "unauthorized", 403: "forbidden", 404: "not_found", 409: "conflict",
+  412: "precondition_failed", 428: "precondition_required", 429: "rate_limited", 503: "unavailable" }
+const TITLES: Record<number, string> = { 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 409: "Conflict",
+  412: "Precondition Failed", 428: "Precondition Required", 429: "Too Many Requests", 503: "Service Unavailable" }
+export const problem = (status: number, code = CODES[status] ?? (status >= 500 ? "unavailable" : "invalid_request"), detail = code, extra: Record<string, unknown> = {}) =>
+  HttpServerResponse.text(JSON.stringify({ type: "about:blank", title: TITLES[status] ?? "Error", status, code, detail, ...extra }), {
+    status, contentType: "application/problem+json",
+    headers: { "cache-control": "no-store", ...(status === 401 && { "www-authenticate": `Bearer realm="noovoleum-auth", error="invalid_token"` }) },
+  })
+const Problems = HttpRouter.middleware(
+  (app) => Effect.gen(function*() {
+    const req = yield* HttpServerRequest.HttpServerRequest
+    const res = yield* app
+    if (res.status < 400 || !new URL(req.url, origin).pathname.startsWith("/v1/")) return res
+    if (res.headers["content-type"]?.startsWith("application/problem+json")) return res
+    const text = yield* Effect.promise(() => HttpServerResponse.toWeb(res).text().catch(() => ""))
+    let body: Record<string, unknown> = {}
+    try { body = JSON.parse(text) ?? {} } catch { /* not JSON */ }
+    const detail = String(body.message ?? body.error_description ?? body.error ?? TITLES[res.status] ?? "error")
+    return problem(res.status, undefined, detail, { ...(body._tag !== undefined && { _tag: body._tag }), ...(body.message !== undefined && { message: body.message }) })
+  }),
+  { global: true },
+)
+
 const ApiRoutes = HttpApiBuilder.layer(Api, { openapiPath: "/v1/openapi.json" }).pipe(
   Layer.provide([MetaLive, ConsoleLive, RegistryLive]),
   Layer.provide([SessionAuthLive, RegistrationAuthLive]),
@@ -137,15 +304,21 @@ const ApiRoutes = HttpApiBuilder.layer(Api, { openapiPath: "/v1/openapi.json" })
 
 const Static = HttpStaticServer.layer({ root: webRoot, spa: true, index: "index.html", cacheControl: "no-cache" })
 
-const Main = HttpRouter.serve(Layer.mergeAll(ApiRoutes, Extra, Static, Security)).pipe(
+const Main = HttpRouter.serve(Layer.mergeAll(ApiRoutes, Extra, Static, Security, Problems)).pipe(
   Layer.provide(NodeHttpServer.layer(createServer, { port: Number(env.PORT ?? 3998) })),
 )
 
+// M6: in production the server runs as the runtime role with RUN_MIGRATIONS=0; `cli migrate` (owner role) did the DDL.
 const boot = Effect.promise(async () => {
-  await (await getMigrations(auth.options)).runMigrations()
-  await migrate()
-  await loadCatalog()
-  await audit("system", "boot", { version: "0.2.0" })
+  const ddl = env.RUN_MIGRATIONS !== "0"
+  if (ddl) await (await getMigrations(auth.options)).runMigrations()
+  await asActor({ actor: "system", op: "boot", system: true }, async () => {
+    if (ddl) { await migrate(); await migrateKeys(); await seedResources(); await grantRuntime() }
+    await requireRestrictedRole()
+    await requirePlatformOrg()
+    await loadCatalog()
+    await audit("system", "boot", { version: "0.2.0" })
+  })
 })
 
 boot.pipe(Effect.andThen(Layer.launch(Main)), NodeRuntime.runMain)

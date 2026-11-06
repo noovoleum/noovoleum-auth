@@ -25,7 +25,7 @@ Apps check the permission in the token and filter data by the org id. They never
 | Browser-only SPA | Not supported. Put a small BFF in front: tokens in JS are stealable by any XSS | n/a |
 | Mobile / desktop | Authorization Code + PKCE, public client (\`application_type: native\`) | OS secure storage |
 | Service to service, CI jobs | \`client_credentials\` (no user, no org claims) | Memory |
-| App deploy | \`PUT /v1/apps/{app}\` with the registration token | CI secret |
+| App deploy | \`client_credentials\` (scope \`apps:register\`) then \`PUT /v1/apps/{app}\` | the app's own client secret |
 
 ## Sign-in (Authorization Code + PKCE)
 
@@ -86,19 +86,22 @@ Back-channel logout (\`backchannel_logout_uri\`) is supported for clients reacha
 
 ## App registration
 
-At every deploy, register the full permission list (desired state, replaces the previous one):
+A platform admin creates the app once: \`cli app create nexus --audience https://nexus.noovoleum.com\` (one client, secret shown once).
+At every deploy, the app registers its full permission list (desired state, replaces the previous one) with its own
+machine token. An app can only register itself.
 
 \`\`\`bash
-curl -X PUT {origin}/v1/apps/nexus \\
-  -H "authorization: Bearer $ACL_REGISTER_TOKEN" -H "content-type: application/json" \\
-  -d '{"audience":"https://nexus.noovoleum.com","permissions":{"box":["read","command"],"firmware":["deploy"]}}'
+TOKEN=$(curl -s -u "$NOOV_AUTH_CLIENT_ID:$NOOV_AUTH_CLIENT_SECRET" {origin}/api/auth/oauth2/token \\
+  -d grant_type=client_credentials -d scope=apps:register -d resource={origin}/v1/apps | jq -r .access_token)
+curl -X PUT {origin}/v1/apps/nexus -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \\
+  -H "If-None-Match: *" -d '{"manifest_version":1,"display_name":"Nexus","permissions":{"box":{"actions":["read","command"]},"firmware":{"actions":["deploy"]}}}'
 \`\`\`
 
-A permission the app stops registering disappears from tokens at the next refresh. Roles that still list it show it as stale.
+GET the stored manifest and its ETag before updating; PUT updates with If-Match and an advancing manifest_version. Equal normalized state keeps its ETag and creates no audit row. Removal of role-granted permissions requires confirm_removals; tombstone restoration requires confirm_restores. Roles remain stored but removed grants are inert.
 
 ## Errors
 
-\`/v1/*\` errors are JSON \`{"_tag": "Unauthorized" | "Forbidden" | "InvalidRequest", "message": "..."}\` with status 401/403/400.
+\`/v1/*\` errors are application/problem+json with \`{type,title,status,code,detail}\`; 401 includes WWW-Authenticate.
 OAuth endpoints use RFC 6749 errors: \`{"error": "invalid_grant", "error_description": "..."}\`.
 
 Use the source switcher (top left) for the **Better Auth** endpoints: sign-in, organizations, members and roles.

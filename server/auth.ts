@@ -1,19 +1,50 @@
 import { betterAuth } from "better-auth"
+import { createAuthEndpoint } from "better-auth/api"
+import { z } from "zod"
 import { admin, genericOAuth, jwt, openAPI, organization } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
 import { pool } from "./db.ts"
-import { ac, roles, roleGuard, orgAccess } from "./acl.ts"
+import { ac, roles, orgAccess } from "./acl.ts"
+import { issuer, origin, sign as signWithKeyTable } from "./keys.ts"
+import { beforeHook, hashSecret, organizationHooks, verifySecret } from "./guards.ts"
 
 const env = process.env
 const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
+/** App audiences + the two machine audiences (§8.1, §7.4). */
+export const configuredResources = [...list(env.RESOURCES), `${origin}/v1/apps`, `${origin}/v1/decisions`]
+/** oauthResource is a privileged (audited) table. The provider seeds it from plugin init, outside any actor, which the
+ *  trigger refuses; so migration seeds it attributed and the provider's insertOnly seed finds the rows and writes nothing. */
+export async function seedResources() {
+  for (const id of configuredResources) await pool.query(
+    `insert into "oauthResource" (id, identifier, name, "dpopBoundAccessTokensRequired", disabled, "policyVersion", "createdAt", "updatedAt")
+     values (gen_random_uuid()::text, $1, $1, false, false, 1, now(), now()) on conflict (identifier) do nothing`, [id])
+}
 
 export const accessTokenTtl = Number(env.ACCESS_TOKEN_TTL ?? 300)
 export const refreshTokenTtl = Number(env.REFRESH_TOKEN_TTL ?? 30 * 24 * 3600)
 export const ssoEnabled = !!env.AUTHENTIK_ISSUER
 
-// Per org: role names + permissions for the app(s) the token is for (aud = registered app audience).
-const claims = async ({ user, resources }: { user?: { id: string; email: string; name: string; role?: string | null } | null; resources?: string[] }) =>
-  user ? { email: user.email, name: user.name, role: user.role ?? "user", orgs: await orgAccess(user.id, resources ?? []) } : {}
+// §4.3 / §4.3a access-token claims. Machine tokens (no user) get only `nv`. Org entries are for the token's application
+// audience; the §4.5 size budget is enforced in the signer (keys.ts), which sees the final compact JWT.
+const claims = async ({ user, resources }: { user?: { id: string; email: string; name: string; emailVerified?: boolean } | null; resources?: string[] }) =>
+  user ? { nv: "1", email: user.email, email_verified: !!user.emailVerified, name: user.name, orgs: await orgAccess(user.id, resources ?? []) } : { nv: "1" }
+
+/** M3: server-only endpoint (no HTTP route, better-call router.mjs:22) so session deletion runs inside an endpoint
+ *  context and the oauth-provider's session.delete hooks fire (token revocation + back-channel logout, OP:7144-7170). */
+const endSessionPlugin = {
+  id: "noov-end-session",
+  endpoints: {
+    noovEndSession: createAuthEndpoint("/noov/end-session", {
+      method: "POST", body: z.object({ token: z.string().min(1) }), metadata: { SERVER_ONLY: true },
+    }, async (ctx) => {
+      await ctx.context.internalAdapter.deleteSession(ctx.body.token)
+      return ctx.json({ ok: true })
+    }),
+  },
+} as const
+
+const m2mTtl = Number(env.M2M_TOKEN_TTL ?? 300)
+if (!Number.isInteger(m2mTtl) || m2mTtl < 60 || m2mTtl > 600) throw new Error("M2M_TOKEN_TTL must be an integer in [60, 600] seconds (§5)")
 
 const authentik = ssoEnabled
   ? [genericOAuth({ config: [{
@@ -26,35 +57,72 @@ const authentik = ssoEnabled
     }] })]
   : []
 
+// Option B (§6.1a): the same Better Auth serves every allow-listed service host under /auth/*; the issuer stays pinned.
+const allowedHosts = list(env.ALLOWED_HOSTS)
+const baseURL = allowedHosts.length
+  ? { allowedHosts, fallback: env.BETTER_AUTH_URL, protocol: (env.BASE_PROTOCOL ?? "https") as "https" | "http" }
+  : env.BETTER_AUTH_URL
+
 export const auth = betterAuth({
-  baseURL: env.BETTER_AUTH_URL,
+  baseURL,
   secret: env.BETTER_AUTH_SECRET,
   database: pool,
   trustedOrigins: list(env.TRUSTED_ORIGINS),
-  disabledPaths: ["/token"], // jwt plugin's session->JWT endpoint; services use OAuth tokens instead
+  // CONSOLE §0/§5: native routes outside the allow-list are off (exact paths; BA does not glob, api/index.mjs:169).
+  // Console/admin actions go through /v1 adapters or the CLI. /token = the jwt plugin's session->JWT endpoint.
+  disabledPaths: [
+    "/token",
+    "/oauth2/client/rotate-secret", "/oauth2/client/rotate-keys", // M4: would collapse the two-secret pair
+    "/oauth2/create-client", "/oauth2/update-client", "/oauth2/delete-client", "/oauth2/register",
+    "/admin/oauth2/create-client", "/admin/oauth2/update-client",
+    "/admin/set-user-password", "/admin/remove-user", "/admin/impersonate-user", "/admin/stop-impersonating",
+    "/organization/delete",
+  ],
   // Fail closed: no self sign-up. Accounts come from admins (cli) or Authentik.
   emailAndPassword: { enabled: true, disableSignUp: true, minPasswordLength: 12 },
   // Browser session at noovoleum-auth: 7 days, extended once a day while used.
   session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600 },
-  hooks: { before: roleGuard },
+  ...(env.COOKIE_DOMAIN && { advanced: { crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN } } }),
+  hooks: { before: beforeHook },
   plugins: [
-    jwt(),
+    // §4.2: our key table + our JWKS route (remoteUrl disables the built-in one) + our signer (not_before aware).
+    // disableSettingJwtHeader (M2): no session JWT on /get-session; the only tokens are OAuth tokens and logout tokens.
+    jwt({ disableSettingJwtHeader: true, jwks: { remoteUrl: `${issuer}/jwks`, keyPairConfig: { alg: "ES256" } }, jwt: { issuer, sign: signWithKeyTable } }),
     admin(),
     openAPI({ disableDefaultReference: true }),
-    organization({ allowUserToCreateOrganization: (u) => u.role === "admin", ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true } }),
+    organization({
+      allowUserToCreateOrganization: (u) => u.role === "admin", ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true },
+      disableOrganizationDeletion: true, // soft delete via the platform path only (CONSOLE §3)
+      organizationHooks: organizationHooks as never,
+      // §3.2 / §4.4: tree + scope columns, written only by the platform path (input: false; guards also refuse them).
+      schema: {
+        organization: { additionalFields: {
+          parentId: { type: "string", required: false, input: false, references: { model: "organization", field: "id" } },
+          kind: { type: "string", required: false, input: false, defaultValue: "partner" },
+          status: { type: "string", required: false, input: false, defaultValue: "active" },
+        } },
+        organizationRole: { additionalFields: { appliesToDescendants: { type: "boolean", required: false, input: false, defaultValue: false } } },
+      },
+    }),
     oauthProvider({
       loginPage: "/sign-in",
       consentPage: "/consent",
-      scopes: ["openid", "profile", "email", "offline_access"],
-      resources: list(env.RESOURCES),
+      scopes: ["openid", "profile", "email", "offline_access", "apps:register", "decisions"],
+      // App audiences + the two machine audiences (§8.1, §7.4).
+      resources: configuredResources,
       accessTokenExpiresIn: accessTokenTtl,
+      m2mAccessTokenExpiresIn: m2mTtl, // §5: machine tokens <= 600 s (M5a)
       refreshTokenExpiresIn: refreshTokenTtl,
       refreshTokenReuseInterval: 10, // multi-tab / multi-pod refresh races get the same response replayed
-      customIdTokenClaims: claims,
+      // Only platform admins manage clients (also required before machine scopes can be granted).
+      clientPrivileges: ({ user }) => (user as { role?: string } | undefined)?.role === "admin",
+      // Two concurrently valid secrets for rotation (§8.0.3): the column holds "new [old]" hashes.
+      storeClientSecret: { hash: hashSecret, verify: verifySecret },
+      // §4.3.5: the ID token and userinfo use the provider's standard builders unchanged (no orgs, roles, permissions).
       customAccessTokenClaims: claims,
-      customUserInfoClaims: claims,
-      advertisedMetadata: { claims_supported: ["sub", "email", "email_verified", "name", "picture", "role", "orgs"] },
+      advertisedMetadata: { claims_supported: ["sub", "email", "email_verified", "name", "picture", "sid", "auth_time"] },
     }),
+    endSessionPlugin,
     ...authentik,
   ],
 })

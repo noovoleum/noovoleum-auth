@@ -34,8 +34,11 @@ export const RegisteredApp = Schema.Struct({
   permissions: Schema.Array(Schema.String),
   updatedAt: Schema.String,
 })
-export const RegisterApp = Schema.Struct({ audience: Schema.String, permissions: PermissionMap })
-export const Registered = Schema.Struct({ app: Schema.String, registered: Schema.Number })
+export const RegisterApp = Schema.Struct({
+  manifest_version: Schema.Number, display_name: Schema.String,
+  permissions: Schema.Record(Schema.String, Schema.Struct({ actions: Schema.Array(Schema.String), description: Schema.optional(Schema.String) })),
+  confirm_removals: Schema.optional(Schema.Array(Schema.String)), confirm_restores: Schema.optional(Schema.Array(Schema.String)),
+})
 export const Ceiling = Schema.Struct({ everything: Schema.Boolean, permissions: Schema.Array(Schema.String) })
 export const SetCeiling = Schema.Struct({ permissions: PermissionMap })
 export const AuditEntry = Schema.Struct({ at: Schema.String, actor: Schema.String, what: Schema.String, detail: Schema.Unknown })
@@ -53,8 +56,11 @@ export class SessionAuth extends HttpApiMiddleware.Service<SessionAuth, { provid
   error: Unauthorized,
 }) {}
 
-/** App CI: registration token (one per environment today; per-app client_credentials later). */
-export class RegistrationAuth extends HttpApiMiddleware.Service<RegistrationAuth>()("noovoleum-auth/RegistrationAuth", {
+/** The OAuth client behind a verified machine token. */
+export class CurrentClient extends Context.Service<CurrentClient, { readonly clientId: string }>()("noovoleum-auth/CurrentClient") {}
+
+/** App deploy (§8.1): the app's own machine token, scope `apps:register`, audience `{issuer origin}/v1/apps`. */
+export class RegistrationAuth extends HttpApiMiddleware.Service<RegistrationAuth, { provides: CurrentClient }>()("noovoleum-auth/RegistrationAuth", {
   security: { bearer: HttpApiSecurity.bearer },
   error: Unauthorized,
 }) {}
@@ -84,10 +90,11 @@ export class ConsoleGroup extends HttpApiGroup.make("console")
 
 export class RegistryGroup extends HttpApiGroup.make("registry")
   .add(
-    HttpApiEndpoint.put("register", "/v1/apps/:app", { params: { app: Schema.String }, payload: RegisterApp, success: Registered, error: InvalidRequest })
+    HttpApiEndpoint.put("register", "/v1/apps/:app", { params: { app: Schema.String }, payload: RegisterApp, success: RegisterApp, error: [InvalidRequest, Forbidden] })
       .annotate(OpenApi.Summary, "Register (replace) an app's permission list")
-      .annotate(OpenApi.Description, "Desired state: the body replaces everything previously registered for `app`. Call it from the app's deploy pipeline. A permission the app drops disappears from tokens on the next refresh; roles that still reference it show it as stale."),
+      .annotate(OpenApi.Description, "Desired state: the body replaces everything previously registered for `app`. Call it from the app's deploy pipeline with the app's own machine token; an app can only register itself (403 otherwise). A permission the app drops disappears from tokens on the next refresh; roles that still reference it show it as stale."),
   )
+  .add(HttpApiEndpoint.get("manifest", "/v1/apps/:app", { params: { app: Schema.String }, success: RegisterApp, error: Forbidden }))
   .middleware(RegistrationAuth)
   .annotateMerge(OpenApi.annotations({ title: "App registry", description: "Called by each app at deploy." })) {}
 

@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://auth.noovoleum.com/contract/v1/webhook.json",
+  "title": "webhook",
+  "$comment": "Ignore unknown noncritical fields. Missing/null/wrong-type required fields and duplicate JSON object keys invalidate. Cross-field relationships, sorting, audience membership and JWT cryptographic checks are enforced by SDKs, not expressible here. Integer fields also require integer JSON lexemes: decimal and exponent forms (e.g. 1.0, 1e3) are rejected by SDKs even when JSON Schema considers their values integers; leading-zero forms (e.g. 01) are invalid JSON.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "type": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unknown event type ignored; never grants authority."
+    },
+    "schema": {
+      "const": 1
+    },
+    "subject": {
+      "type": "string",
+      "minLength": 1
+    },
+    "subject_version": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "data": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "id",
+    "type",
+    "schema",
+    "subject",
+    "subject_version",
+    "occurred_at",
+    "data"
+  ],
+  "additionalProperties": true
+}
