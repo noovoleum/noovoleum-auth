@@ -799,6 +799,23 @@ describe("P9 delta closures (R-proofs-delta)", () => {
       expect([why, await put(await mint(extra))]).toEqual([why, 401])
     }
   })
+  test("unsupported act/cnf claims fail closed on user and machine endpoints even without nv_crit", async () => {
+    const pk = await q<{ kid: string; private_jwk: string }>(`select kid, private_jwk from signing_key where not_before <= now() order by not_before desc limit 1`)
+    const { symmetricDecrypt } = await import("better-auth/crypto")
+    const key = await importJWK(JSON.parse(await symmetricDecrypt({ key: env.BETTER_AUTH_SECRET!, data: pk[0]!.private_jwk })), "ES256")
+    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+    const user = decodeJwt(t.access_token)
+    const machine = { scope: "apps:register", azp: nexus.id, sub: nexus.id, aud: `${ORIGIN}/v1/apps` }
+    const mint = (claims: Record<string, unknown>, extra: Record<string, unknown>) => new SignJWT({ ...claims, ...extra })
+      .setProtectedHeader({ alg: "ES256", kid: pk[0]!.kid, typ: "at+jwt" }).setIssuer(ISSUER).setIssuedAt().setExpirationTime("2m").sign(key)
+    const get = (path: string, tok: string) => req(new URL(ORIGIN).host, path, { headers: { authorization: `Bearer ${tok}` } })
+    for (const [claims, path] of [[user, "/v1/me/orgs"], [machine, "/v1/apps/nexus"]] as const) {
+      expect((await get(path, await mint(claims, {}))).status).toBe(200)
+      for (const extra of [{ act: { sub: "another-user" } }, { cnf: { jkt: "unsupported-key" } }, { cnf: null }, { nv_crit: ["future_claim"] }]) {
+        expect((await get(path, await mint(claims, extra))).status).toBe(401)
+      }
+    }
+  })
   test("N1: the server refuses to boot without a pinned platform org", async () => {
     const pin = (await q(`select org_id from noov_platform`))[0].org_id
     await qa(`delete from noov_platform`)
