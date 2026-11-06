@@ -1,6 +1,6 @@
 # Review revision results — R1.7
 
-Fix commit: `62e1c4b8928e8904f7bef3a987cb0c60153f2240`. All 4 major and 13 minor findings addressed; disposition appended to R-clients.md. No open contract ambiguities. No packages published; no server source modified.
+Fix commit: `62e1c4b8928e8904f7bef3a987cb0c60153f2240`. The independent delta review closed all 4 majors and 12 of 13 minors at that commit; MINOR-1 remained PARTIAL because the contract lacked its lexical integer rule. CONTRACT.md R1.8 §4.3a subsequently added that rule, closing the wording residue (MINOR-D1); the historical delta report is unchanged. No packages published; no server source modified.
 
 ## Current verified evidence
 

@@ -7,6 +7,20 @@ export const actorCtx = new AsyncLocalStorage<Actor>()
 export const asActor = <A>(a: Actor, f: () => Promise<A>) => actorCtx.run(a, f)
 
 export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: Number(process.env.DB_POOL_MAX ?? 10) })
+export type Reader = Pick<pg.PoolClient, "query">
+/** One tree/ACL revision for a token, org page, facts response or decision. Always release on failure. */
+export async function readSnapshot<A>(f: (c: Reader) => Promise<A>): Promise<A> {
+  const c = await pool.connect()
+  try {
+    await c.query("begin isolation level repeatable read read only")
+    const result = await f(c)
+    await c.query("commit")
+    return result
+  } catch (e) {
+    await c.query("rollback")
+    throw e
+  } finally { c.release() }
+}
 // pg-pool hands a freed client to the next waiter from inside the releasing request's callback, so a waiter's callback
 // would run in the RELEASER's AsyncLocalStorage context. Bind callbacks to the caller's context (pool.query uses this).
 const connect = pool.connect.bind(pool) as (cb?: (...a: unknown[]) => void) => unknown

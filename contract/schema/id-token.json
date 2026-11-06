@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://auth.noovoleum.com/contract/v1/id-token.json",
   "title": "id-token",
-  "$comment": "Ignore unknown noncritical fields. Missing/null/wrong-type required fields and duplicate JSON object keys invalidate. Cross-field relationships, sorting, audience membership and JWT cryptographic checks are enforced by SDKs, not expressible here.",
+  "$comment": "Ignore unknown noncritical fields. Missing/null/wrong-type required fields and duplicate JSON object keys invalidate. Cross-field relationships, sorting, audience membership and JWT cryptographic checks are enforced by SDKs, not expressible here. Integer fields also require integer JSON lexemes: decimal and exponent forms (e.g. 1.0, 1e3) are rejected by SDKs even when JSON Schema considers their values integers; leading-zero forms (e.g. 01) are invalid JSON.",
   "type": "object",
   "properties": {
     "iss": {

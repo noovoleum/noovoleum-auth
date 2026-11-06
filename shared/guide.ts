@@ -94,14 +94,14 @@ machine token. An app can only register itself.
 TOKEN=$(curl -s -u "$NOOV_AUTH_CLIENT_ID:$NOOV_AUTH_CLIENT_SECRET" {origin}/api/auth/oauth2/token \\
   -d grant_type=client_credentials -d scope=apps:register -d resource={origin}/v1/apps | jq -r .access_token)
 curl -X PUT {origin}/v1/apps/nexus -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \\
-  -d '{"permissions":{"box":["read","command"],"firmware":["deploy"]}}'
+  -H "If-None-Match: *" -d '{"manifest_version":1,"display_name":"Nexus","permissions":{"box":{"actions":["read","command"]},"firmware":{"actions":["deploy"]}}}'
 \`\`\`
 
-A permission the app stops registering disappears from tokens at the next refresh. Roles that still list it show it as stale.
+GET the stored manifest and its ETag before updating; PUT updates with If-Match and an advancing manifest_version. Equal normalized state keeps its ETag and creates no audit row. Removal of role-granted permissions requires confirm_removals; tombstone restoration requires confirm_restores. Roles remain stored but removed grants are inert.
 
 ## Errors
 
-\`/v1/*\` errors are JSON \`{"_tag": "Unauthorized" | "Forbidden" | "InvalidRequest", "message": "..."}\` with status 401/403/400.
+\`/v1/*\` errors are application/problem+json with \`{type,title,status,code,detail}\`; 401 includes WWW-Authenticate.
 OAuth endpoints use RFC 6749 errors: \`{"error": "invalid_grant", "error_description": "..."}\`.
 
 Use the source switcher (top left) for the **Better Auth** endpoints: sign-in, organizations, members and roles.

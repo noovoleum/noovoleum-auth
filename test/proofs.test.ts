@@ -12,14 +12,15 @@ const APP_ROLE = "noov_app" // M6: runtime role (DML only); the postgres superus
 const PW = "correct-horse-battery"
 // Two service hosts on one auth server (§6.1a). *.localhost resolves to loopback; Host header routing picks the alias.
 const A_HOST = `a.localhost:${PORT}`, B_HOST = `b.localhost:${PORT}`
-const ISSUER = `http://auth.localhost:${PORT}/api/auth`
+// Production-shaped HTTPS issuer; req() is the loopback HTTP transport behind the simulated TLS ingress.
+const ISSUER = `https://auth.localhost:${PORT}/api/auth`
 const ORIGIN = new URL(ISSUER).origin
 const BASE = `http://127.0.0.1:${PORT}`
 const AUD = "https://nexus.test", AUD_B = "https://warden.test"
 const DB = `postgres://postgres:pw@127.0.0.1:${PG_PORT}/postgres`
 const env: Record<string, string> = {
   ...(process.env as Record<string, string>), DATABASE_URL: DB, PORT: String(PORT), PASSWORD: PW,
-  BETTER_AUTH_URL: `http://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
+  BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "http",
   COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE,
@@ -100,6 +101,14 @@ const login = async (jar: Jar, c: Client, host = A_HOST) => {
   expect(t.status).toBe(200)
   return t.body
 }
+const register = async (app: string, tok: string, permissions: Record<string, string[]>) => {
+  const headers = { ...json(0), authorization: `Bearer ${tok}` }
+  const current = await req(new URL(ORIGIN).host, `/v1/apps/${app}`, { headers })
+  const manifest = current.ok ? await current.json() : null
+  const body = { manifest_version: manifest?.manifest_version ?? 0, display_name: manifest?.display_name ?? app,
+    permissions: Object.fromEntries(Object.entries(permissions).map(([r, actions]) => [r, { actions }])) }
+  return req(new URL(ORIGIN).host, `/v1/apps/${app}`, { method: "PUT", headers: { ...headers, ...(current.ok ? { "if-match": current.headers.get("etag")! } : { "if-none-match": "*" }) }, body: JSON.stringify(body) })
+}
 const codeRows = async () => Number((await q(`select count(*)::int n from verification where value like '%"authorization_code"%'`))[0].n)
 
 // ---- fixtures ------------------------------------------------------------------------------------------------------
@@ -140,7 +149,7 @@ beforeAll(async () => {
   // Apps register their permissions over the real machine-token path.
   for (const [c, app, perms] of [[nexus, "nexus", { box: ["read", "command"] }], [warden, "warden", { run: ["read"] }]] as const) {
     const t = await token(c, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
-    const r = await req(new URL(ORIGIN).host, `/v1/apps/${app}`, { method: "PUT", headers: { ...json(0), authorization: `Bearer ${t.body.access_token}` }, body: JSON.stringify({ permissions: perms }) })
+    const r = await register(app, t.body.access_token, perms)
     expect(r.status).toBe(200)
   }
   // Role with nexus access for staff; nobody@ keeps the builtin member role (no app permission).
@@ -327,6 +336,20 @@ describe("P3 pooled-connection audit attribution (CONSOLE §4.2)", () => {
     expect(rows.map((r) => r.actor).sort()).toEqual(Array.from({ length: N }, (_, i) => `p3:${i}`).sort())
     expect(rows.every((r) => r.operation === `op${r.actor.split(":")[1]}`)).toBe(true)
     expect(rows.every((r) => r.row_id === `p3-${r.actor.split(":")[1]}`)).toBe(true) // the actor of THIS row's writer
+    // §3.3/§4.4: a repeatable read sees one revision despite a committed concurrent tree mutation.
+    const { readSnapshot } = await import("../server/db.ts")
+    const agr = await ORG("agrinas")
+    try {
+      await readSnapshot(async (c) => {
+        expect((await c.query(`show transaction_isolation`)).rows[0].transaction_isolation).toBe("repeatable read")
+        expect((await c.query(`show transaction_read_only`)).rows[0].transaction_read_only).toBe("on")
+        expect((await c.query(`select status from organization where id = $1`, [agr])).rows[0].status).toBe("active")
+        await qa(`update organization set status = 'suspended' where id = $1`, [agr])
+        expect((await c.query(`select status from organization where id = $1`, [agr])).rows[0].status).toBe("active")
+      })
+      expect((await pool.query(`select status from organization where id = $1`, [agr])).rows[0].status).toBe("suspended")
+      await expect(readSnapshot(async () => { throw new Error("snapshot rollback") })).rejects.toThrow("snapshot rollback")
+    } finally { await qa(`update organization set status = 'active' where id = $1`, [agr]) }
     // Nothing survives the transaction on the (only) connection.
     expect((await pool.query(`select coalesce(current_setting('noov.actor', true), '') a`)).rows[0].a).toBe("")
     await pool.end()
@@ -483,25 +506,25 @@ describe("P7 app onboarding + machine registration (§8.0, §8.1)", () => {
     expect(p.aud).toBe(`${ORIGIN}/v1/apps`)
     expect(p.scope).toBe("apps:register")
     expect(p.sub).toBe(o.client_id)
-    let r = await req(H(), "/v1/apps/ledger", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${t.body.access_token}` }, body: JSON.stringify({ permissions: { entry: ["read"] } }) })
+    let r = await register("ledger", t.body.access_token, { entry: ["read"] })
     expect(r.status).toBe(200)
     expect((await q(`select count(*)::int n from acl_permission where app = 'ledger'`))[0].n).toBe(1)
     // App A's client cannot register app B.
-    r = await req(H(), "/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${t.body.access_token}` }, body: JSON.stringify({ permissions: { box: ["read"] } }) })
+    r = await register("nexus", t.body.access_token, { box: ["read"] })
     expect(r.status).toBe(403)
     // A decisions-scoped token (other audience) is not a registration credential.
     const d = await token({ id: o.client_id, secret: o.client_secret }, { grant_type: "client_credentials", scope: "decisions", resource: `${ORIGIN}/v1/decisions` })
     expect(d.status).toBe(200)
     expect(decodeJwt(d.body.access_token).aud).toBe(`${ORIGIN}/v1/decisions`)
-    r = await req(H(), "/v1/apps/ledger", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${d.body.access_token}` }, body: JSON.stringify({ permissions: {} }) })
+    r = await register("ledger", d.body.access_token, {})
     expect(r.status).toBe(401)
   })
   test("the shared ACL_REGISTER_TOKEN path is gone", async () => {
-    const r = await req(H(), "/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${process.env.ACL_REGISTER_TOKEN ?? "anything"}` }, body: JSON.stringify({ permissions: {} }) })
+    const r = await register("nexus", process.env.ACL_REGISTER_TOKEN ?? "anything", {})
     expect(r.status).toBe(401)
     // A user access token (has orgs + sid) is rejected too.
     const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
-    const r2 = await req(H(), "/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${t.access_token}` }, body: JSON.stringify({ permissions: {} }) })
+    const r2 = await register("nexus", t.access_token, {})
     expect(r2.status).toBe(401)
   })
   test("secret rotation: two secrets valid at once, old one revocable", async () => {
@@ -512,6 +535,7 @@ describe("P7 app onboarding + machine registration (§8.0, §8.1)", () => {
     await cli("app", "revoke-old", "warden")
     expect((await token(warden, grant)).status).toBe(401)
     expect((await token({ id: warden.id, secret: neu }, grant)).status).toBe(200)
+    warden.secret = neu // later proofs must use the current credential, not the explicitly revoked one
   })
 })
 
@@ -542,6 +566,29 @@ describe("P8 review closures (R-proofs)", () => {
       const t = await token(nexus, { grant_type: "authorization_code", code, redirect_uri: nexus.redirect, code_verifier: verifier, resource: other })
       expect([other, t.status, t.body.access_token]).toEqual([other, 400, undefined])
     }
+  })
+  test("§4.3.1: more than one application resource -> invalid_target on authorize, code exchange and client_credentials", async () => {
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const before = await codeRows()
+    const qs = authorizeQs(nexus, pkce().challenge); qs.append("resource", AUD_B)
+    let r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
+    expect(r.status).toBe(400)
+    expect((await r.json()).error).toBe("invalid_target")
+    expect(await codeRows()).toBe(before)
+    const form = async (c: Client, pairs: Array<[string, string]>) => {
+      const res = await req(H(), "/api/auth/oauth2/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", authorization: basic(c) }, body: new URLSearchParams(pairs) })
+      return { status: res.status, body: (await res.json()) as Record<string, any> }
+    }
+    // Repeated form keys: better-call keeps only the last one, the provider re-parses all of them.
+    let t = await form(nexus, [["grant_type", "client_credentials"], ["scope", "apps:register"], ["resource", `${ORIGIN}/v1/apps`], ["resource", `${ORIGIN}/v1/decisions`]])
+    expect([t.status, t.body.error, t.body.access_token]).toEqual([400, "invalid_target", undefined])
+    const { verifier, challenge } = pkce()
+    const code = (await authorize(A_HOST, jar, nexus, challenge)).searchParams.get("code")!
+    t = await form(nexus, [["grant_type", "authorization_code"], ["code", code], ["redirect_uri", nexus.redirect], ["code_verifier", verifier], ["resource", AUD_B], ["resource", AUD]])
+    expect([t.status, t.body.error, t.body.access_token]).toEqual([400, "invalid_target", undefined])
+    // The same resource twice is still one application resource.
+    t = await form(nexus, [["grant_type", "client_credentials"], ["scope", "apps:register"], ["resource", `${ORIGIN}/v1/apps`], ["resource", `${ORIGIN}/v1/apps`]])
+    expect(t.status).toBe(200)
   })
   test("M8: POST /oauth2/authorize (form body) is gated like GET", async () => {
     const jar = await signIn(A_HOST, "nobody@agrinas.test")
@@ -600,7 +647,7 @@ describe("P8 review closures (R-proofs)", () => {
     const d = await token(nexus, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
     await qa(`update "oauthClient" set disabled = true where "clientId" = $1`, [nexus.id])
     try {
-      const r = await req(H(), "/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${d.body.access_token}` }, body: JSON.stringify({ permissions: { box: ["read", "command"] } }) })
+      const r = await register("nexus", d.body.access_token, { box: ["read", "command"] })
       expect(r.status).toBe(401)
     } finally { await qa(`update "oauthClient" set disabled = false where "clientId" = $1`, [nexus.id]) }
   })
@@ -712,7 +759,7 @@ describe("P9 delta closures (R-proofs-delta)", () => {
     // register a tiny 'auth' catalog through a dedicated app (code-defined roles reference auth:*)
     const authApp = JSON.parse(await cli("app", "create", "auth", "--audience", `${ORIGIN}/console`))
     const at = await token({ id: authApp.client_id, secret: authApp.client_secret } as Client, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
-    let r = await req(H(), "/v1/apps/auth", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${at.body.access_token}` }, body: JSON.stringify({ permissions: { org: ["read", "manage"] } }) })
+    let r = await register("auth", at.body.access_token, { org: ["read", "manage"] })
     expect(r.status).toBe(200)
     void t
     const me = async () => {
@@ -746,7 +793,7 @@ describe("P9 delta closures (R-proofs-delta)", () => {
     const key = await importJWK(JSON.parse(await symmetricDecrypt({ key: env.BETTER_AUTH_SECRET!, data: pk[0]!.private_jwk })), "ES256")
     const mint = (extra: Record<string, unknown>) => new SignJWT({ scope: "apps:register", azp: nexus.id, sub: nexus.id, ...extra })
       .setProtectedHeader({ alg: "ES256", kid: pk[0]!.kid, typ: "at+jwt" }).setIssuer(ISSUER).setAudience(`${ORIGIN}/v1/apps`).setIssuedAt().setExpirationTime("2m").sign(key)
-    const put = async (tok: string) => (await req(H(), "/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: `Bearer ${tok}` }, body: JSON.stringify({ permissions: { box: ["read", "command"] } }) })).status
+    const put = async (tok: string) => (await register("nexus", tok, { box: ["read", "command"] })).status
     expect(await put(await mint({}))).toBe(200)
     for (const [why, extra] of [["orgs", { orgs: [] }], ["sid", { sid: "s" }], ["sub!=azp", { sub: "user-1" }]] as const) {
       expect([why, await put(await mint(extra))]).toEqual([why, 401])
@@ -784,5 +831,302 @@ describe("P9 delta closures (R-proofs-delta)", () => {
   })
   test("m7: discovery is canonical-only (not on the /auth alias)", async () => {
     expect((await req(A_HOST, "/auth/.well-known/openid-configuration")).status).toBe(404)
+  })
+})
+
+// ---- P10: contract v1 claims (§3, §4.3, §4.4, §4.5) -----------------------------------------------------------------
+describe("P10 contract claims", () => {
+  const P = (jwt: string) => decodeJwt(jwt) as any
+  const KEYS = "id,kind,name,parent_id,path,permissions,roles,scope,slug"
+  test("§4.3/§4.3a: user token nv + org entries; ID token without orgs; machine token nv, no orgs", async () => {
+    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+    const p = P(t.access_token)
+    expect(p.nv).toBe("1")
+    expect("role" in p).toBe(false)
+    const agr = await ORG("agrinas")
+    expect(p.orgs.filter((o: any) => o.id === agr)).toEqual([{ id: agr, slug: "agrinas", name: "Agrinas", kind: "partner", parent_id: null, path: [agr], scope: "org", roles: ["site_manager"], permissions: ["nexus:box:read"] }])
+    // staff is also a plain member of the platform org (P6): zero effective permissions -> no entry.
+    expect(p.orgs.every((o: any) => o.permissions.length > 0 && Object.keys(o).sort().join() === KEYS)).toBe(true)
+    const id = P(t.id_token)
+    for (const k of ["orgs", "role", "roles", "permissions"]) expect([k, k in id]).toEqual([k, false])
+    expect(id.sid).toBeTruthy()
+    const m = P((await token(nexus, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })).body.access_token)
+    expect(m.nv).toBe("1")
+    for (const k of ["orgs", "orgs_overflow", "sid", "email", "name"]) expect([k, k in m]).toEqual([k, false])
+  })
+  test("§3/§4.4: path root-first, subtree scope as a second entry, ancestor status and path ceilings", async () => {
+    const agr = await ORG("agrinas")
+    await cli("user", "regional@agrinas.test", "Regional")
+    const north = await cli("org", "agr-north", "Agrinas North", "owner@agrinas.test", "--parent", "agrinas", "--kind", "unit")
+    const na = await cli("org", "agr-north-a", "Agrinas North A", "owner@agrinas.test", "--parent", "agr-north", "--kind", "unit")
+    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read"] }))
+    await cli("ceiling", "agr-north-a", JSON.stringify({ "nexus:box": ["read", "command"] }))
+    const owner = await signIn(A_HOST, "owner@agrinas.test")
+    const r = await req(A_HOST, "/api/auth/organization/create-role", { method: "POST", jar: owner, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ organizationId: agr, role: "regional", permission: { "nexus:box": ["command"] } }) })
+    expect(r.status).toBe(200)
+    await expect(cli("role-scope", "agr-north", "regional", "subtree")).rejects.toThrow(/platform or partner/) // unit org
+    await cli("role-scope", "agrinas", "regional", "subtree")
+    await cli("member", "agrinas", "regional@agrinas.test", "member")
+    await qa(`update member set role = 'site_manager,regional' where "organizationId" = $1 and "userId" = (select id from "user" where email = 'regional@agrinas.test')`, [agr])
+    await cli("member", "agr-north-a", "regional@agrinas.test", "owner")
+    const me = async () => P((await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)).access_token)
+    let p = await me()
+    expect(p.orgs.filter((o: any) => o.id === agr).map((o: any) => [o.scope, o.roles, o.permissions]))
+      .toEqual([["org", ["site_manager"], ["nexus:box:read"]], ["subtree", ["regional"], ["nexus:box:command"]]])
+    // owner holds the whole catalog; the grandchild gets it ∩ every ceiling on its path (read only).
+    expect(p.orgs.find((o: any) => o.id === na)).toEqual({ id: na, slug: "agr-north-a", name: "Agrinas North A", kind: "unit", parent_id: north, path: [agr, north, na], scope: "org", roles: ["owner"], permissions: ["nexus:box:read"] })
+    const keys = p.orgs.map((o: any) => `${o.id}\u0000${o.scope}`)
+    expect([...keys].sort()).toEqual(keys)
+    await qa(`update organization set status = 'suspended' where id = $1`, [north]) // ancestor suspended
+    p = await me()
+    expect([p.orgs.some((o: any) => o.id === na), p.orgs.some((o: any) => o.id === agr)]).toEqual([false, true])
+    await qa(`update organization set status = 'active' where id = $1`, [north])
+    await cli("ceiling", "agr-north", JSON.stringify({ "warden:run": ["read"] })) // parent ceiling no longer allows nexus
+    p = await me()
+    expect(p.orgs.some((o: any) => o.id === na)).toBe(false)
+    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read"] }))
+  })
+  test("§4.5: a token over 6144 bytes carries orgs: [] + orgs_overflow: true", async () => {
+    await cli("user", "many@agrinas.test", "Many Orgs")
+    const uid = (await q(`select id from "user" where email = 'many@agrinas.test'`))[0].id
+    for (let i = 0; i < 40; i++) {
+      const id = `ovf-${String(i).padStart(2, "0")}-${"x".repeat(40)}`
+      await qa(`insert into organization (id, name, slug, "createdAt") values ($1, $2, $3, now())`, [id, `Overflow org ${i} ${"y".repeat(30)}`, `ovf-${String(i).padStart(2, "0")}`])
+      await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'owner', now())`, [`m-${id}`, id, uid])
+      await qa(`insert into acl_org_ceiling values ($1, 'nexus:box', 'read'), ($1, 'nexus:box', 'command')`, [id])
+    }
+    const t = await login(await signIn(A_HOST, "many@agrinas.test"), nexus)
+    expect(t.access_token.length).toBeLessThanOrEqual(6144)
+    const p = P(t.access_token)
+    expect([p.orgs, p.orgs_overflow]).toEqual([[], true])
+  })
+})
+
+// ---- P11: /v1 errors (§10) ------------------------------------------------------------------------------------------
+describe("P11 /v1 problem+json (§10)", () => {
+  const H = () => new URL(ORIGIN).host
+  test("401 is problem+json with WWW-Authenticate; 403 and 404 are problem+json", async () => {
+    for (const [path, init, status, code] of [
+      ["/v1/apps/nexus", { method: "PUT", headers: { ...json(0), authorization: "Bearer nope" }, body: "{}" }, 401, "unauthorized"],
+      ["/v1/me", {}, 401, "unauthorized"],
+      ["/v1/audit", { jar: {} as Jar }, 401, "unauthorized"],
+    ] as const) {
+      const r = await req(H(), path, init as RequestInit)
+      expect([path, r.status, r.headers.get("content-type")?.split(";")[0]]).toEqual([path, status, "application/problem+json"])
+      const b = await r.json()
+      expect([b.status, b.code, typeof b.type, typeof b.title, typeof b.detail]).toEqual([status, code, "string", "string", "string"])
+      if (status === 401) expect(r.headers.get("www-authenticate")).toMatch(/^Bearer/)
+    }
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const r = await req(H(), "/v1/audit", { jar })
+    expect([r.status, r.headers.get("content-type")?.split(";")[0], (await r.json()).code]).toEqual([403, "application/problem+json", "forbidden"])
+  })
+})
+
+// ---- P12: consumer endpoints (§4.4 facts, §4.5 /v1/me/orgs, §7.4 decisions) -----------------------------------------
+describe("P12 consumer endpoints", () => {
+  const H = () => new URL(ORIGIN).host
+  const get = async (path: string, tok: string) => {
+    const r = await req(H(), path, { headers: { authorization: `Bearer ${tok}` } })
+    return { status: r.status, body: (await r.json()) as any }
+  }
+  const machine = async (c: Client, scope: string, aud: string) => (await token(c, { grant_type: "client_credentials", scope, resource: aud })).body.access_token as string
+  test("/v1/me/orgs: token's org entries, paged under one revision; change mid-walk -> 409 snapshot_expired; overflow resolves", async () => {
+    const t = await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)
+    const all = await get("/v1/me/orgs", t.access_token)
+    expect(all.status).toBe(200)
+    expect(all.body.items).toEqual(decodeJwt(t.access_token).orgs)
+    expect([all.body.next_cursor, typeof all.body.revision, all.body.expires_at <= decodeJwt(t.access_token).exp!]).toEqual([null, "string", true])
+    const p1 = await get("/v1/me/orgs?limit=1", t.access_token)
+    expect([p1.body.items.length, typeof p1.body.next_cursor, p1.body.revision]).toEqual([1, "string", all.body.revision])
+    const p2 = await get(`/v1/me/orgs?limit=1&cursor=${encodeURIComponent(p1.body.next_cursor)}`, t.access_token)
+    expect([p2.status, p2.body.items[0], p2.body.revision]).toEqual([200, all.body.items[1], all.body.revision])
+    await cli("ceiling", "agr-north-a", JSON.stringify({ "nexus:box": ["command"] })) // snapshot changes
+    const p3 = await get(`/v1/me/orgs?limit=1&cursor=${encodeURIComponent(p2.body.next_cursor)}`, t.access_token)
+    expect([p3.status, p3.body.code]).toEqual([409, "snapshot_expired"])
+    await cli("ceiling", "agr-north-a", JSON.stringify({ "nexus:box": ["read", "command"] }))
+    const many = await login(await signIn(A_HOST, "many@agrinas.test"), nexus)
+    const m = await get("/v1/me/orgs", many.access_token)
+    expect([m.status, m.body.items.length, m.body.next_cursor]).toEqual([200, 40, null])
+    expect((await get("/v1/me/orgs", await machine(nexus, "decisions", `${ORIGIN}/v1/decisions`))).status).toBe(401)
+    expect((await req(H(), "/v1/me/orgs")).status).toBe(401)
+  })
+  test("/v1/orgs/{id}: facts for the token audience; ceiling = path intersection; suspended ancestor -> not eligible; foreign org 404", async () => {
+    const north = await ORG("agr-north"), agr = await ORG("agrinas")
+    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read", "command"] }))
+    const t = (await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)).access_token
+    let f = await get(`/v1/orgs/${north}`, t)
+    expect(f.status).toBe(200)
+    expect({ ...f.body, revision: 0, expires_at: 0 }).toEqual({ id: north, audience: AUD, path: [agr, north], status: "active", eligible: true, ceiling: ["box:command", "box:read"].map((p) => `nexus:${p}`), revision: 0, expires_at: 0 })
+    expect(f.body.expires_at - Math.floor(Date.now() / 1000)).toBeLessThanOrEqual(300)
+    await qa(`update organization set status = 'suspended' where id = $1`, [agr])
+    try {
+      f = await get(`/v1/orgs/${north}`, t)
+      expect([f.status, f.body.status, f.body.eligible, f.body.ceiling]).toEqual([200, "active", false, []])
+    } finally { await qa(`update organization set status = 'active' where id = $1`, [agr]) }
+    expect((await get(`/v1/orgs/${await ORG("ovf-00")}`, t)).status).toBe(404)
+    expect((await get(`/v1/orgs/${north}`, "nope")).status).toBe(401)
+  })
+  test("org-facts visibility uses current membership, not effective grants or stale token entries", async () => {
+    const agr = await ORG("agrinas"), north = await ORG("agr-north")
+    const t = (await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)).access_token
+    const uid = decodeJwt(t).sub!
+    const membership = (await q(`select id, role from member where "userId" = $1 and "organizationId" = $2`, [uid, agr]))[0]
+    await qa(`update member set role = 'member' where id = $1`, [membership.id])
+    try {
+      expect((await get(`/v1/orgs/${north}`, t)).status).toBe(200) // membership with zero effective grants
+      await qa(`delete from member where id = $1`, [membership.id])
+      expect((await get(`/v1/orgs/${north}`, t)).status).toBe(404) // stale token still embeds agr
+      expect((await get("/v1/orgs/does-not-exist", t)).status).toBe(404)
+    } finally {
+      await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1,$2,$3,$4,now()) on conflict (id) do update set role = excluded.role`, [membership.id, agr, uid, membership.role])
+    }
+  })
+  test("overflow token facts use current membership; unrelated and deleted targets stay hidden", async () => {
+    const t = (await login(await signIn(A_HOST, "many@agrinas.test"), nexus)).access_token
+    expect([decodeJwt(t).orgs, decodeJwt(t).orgs_overflow]).toEqual([[], true])
+    const target = await ORG("ovf-00")
+    expect((await get(`/v1/orgs/${target}`, t)).status).toBe(200)
+    expect((await get(`/v1/orgs/${await ORG("agrinas")}`, t)).status).toBe(404)
+    const org = (await q(`select * from organization where id = $1`, [target]))[0]
+    const members = await q(`select * from member where "organizationId" = $1`, [target])
+    await qa(`delete from organization where id = $1`, [target])
+    try { expect((await get(`/v1/orgs/${target}`, t)).status).toBe(404) }
+    finally {
+      await qa(`insert into organization (id, name, slug, "createdAt", kind, status) values ($1,$2,$3,$4,$5,$6)`, [org.id, org.name, org.slug, org.createdAt, org.kind, org.status])
+      for (const m of members) await qa(`insert into member (id,"organizationId","userId",role,"createdAt") values ($1,$2,$3,$4,$5)`, [m.id, m.organizationId, m.userId, m.role, m.createdAt])
+    }
+  })
+  test("POST /v1/decisions: machine token + user token of the same client; subtree evaluated on current data; deny paths", async () => {
+    const north = await ORG("agr-north")
+    const jar = await signIn(A_HOST, "regional@agrinas.test")
+    const u = (await login(jar, nexus)).access_token
+    const d = await machine(nexus, "decisions", `${ORIGIN}/v1/decisions`)
+    const decide = async (m: string, body: unknown) => {
+      const r = await req(H(), "/v1/decisions", { method: "POST", headers: { ...json(0), authorization: `Bearer ${m}` }, body: JSON.stringify(body) })
+      return { status: r.status, body: (await r.json()) as any }
+    }
+    let r = await decide(d, { token: u, org: north, permission: "nexus:box:command" })
+    expect([r.status, r.body.allow, typeof r.body.revision]).toEqual([200, true, "string"])
+    expect((await decide(d, { token: u, org: north, permission: "nexus:box:read" })).body.allow).toBe(false) // org-scoped grant only
+    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read"] })) // current data, same token
+    expect((await decide(d, { token: u, org: north, permission: "nexus:box:command" })).body.allow).toBe(false)
+    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read", "command"] }))
+    // another app's machine token cannot ask about nexus's user token
+    expect((await decide(await machine(warden, "decisions", `${ORIGIN}/v1/decisions`), { token: u, org: north, permission: "nexus:box:command" })).body.allow).toBe(false)
+    expect((await decide(await machine(nexus, "apps:register", `${ORIGIN}/v1/apps`), { token: u, org: north, permission: "nexus:box:command" })).status).toBe(401)
+    expect((await decide(d, { token: u, org: north })).status).toBe(400)
+    await req(A_HOST, "/api/auth/sign-out", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: "{}" })
+    expect((await decide(d, { token: u, org: north, permission: "nexus:box:command" })).body.allow).toBe(false) // session ended
+  })
+})
+
+// ---- P13: manifest registration (§8.1) -----------------------------------------------------------------------------
+describe("P13 manifest protocol", () => {
+  test("conditional manifests, normalized idempotence, version races and permission tombstones", async () => {
+    const a = JSON.parse(await cli("app", "create", "manifest", "--audience", "https://manifest.test"))
+    const t = (await token({ id: a.client_id, secret: a.client_secret }, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })).body.access_token
+    const headers = { ...json(0), authorization: `Bearer ${t}` }
+    const get = () => req(new URL(ORIGIN).host, "/v1/apps/manifest", { headers })
+    const put = (body: unknown, condition: Record<string, string> = {}) => req(new URL(ORIGIN).host, "/v1/apps/manifest", { method: "PUT", headers: { ...headers, ...condition }, body: JSON.stringify(body) })
+    const m = { manifest_version: 9, display_name: "Manifest", permissions: { "box.firmware": { actions: ["read", "deploy", "read"], description: "Firmware" } } }
+    expect((await get()).status).toBe(404)
+    expect((await put(m)).status).toBe(428)
+    let r = await put(m, { "if-none-match": "*" })
+    expect(r.status).toBe(200)
+    const etag = r.headers.get("etag")!
+    expect(etag).toMatch(/^".+"$/)
+    r = await get()
+    expect(r.headers.get("etag")).toBe(etag)
+    expect(await r.json()).toEqual({ ...m, permissions: { "box.firmware": { actions: ["deploy", "read"], description: "Firmware" } } })
+    const audits = () => q(`select count(*)::int n from audit_event where tbl in ('acl_app','acl_permission','acl_tombstone')`)
+    const before = (await audits())[0].n
+    r = await put(m, { "if-match": etag })
+    expect([r.status, r.headers.get("etag"), (await audits())[0].n]).toEqual([200, etag, before])
+    expect((await put(m, { "if-none-match": "*" })).status).toBe(412)
+    expect((await put(m, { "if-match": '"wrong"' })).status).toBe(412)
+    expect((await put(m, { "if-match": `W/${etag}` })).status).toBe(412)
+    expect((await put(m, { "if-match": etag, "if-none-match": "*" })).status).toBe(400)
+    r = await put({ ...m, manifest_version: 8 }, { "if-match": etag })
+    expect([r.status, (await r.json()).code]).toEqual([409, "stale_manifest"])
+    expect((await (await put({ ...m, display_name: "Changed" }, { "if-match": etag })).json()).code).toBe("manifest_conflict")
+    // Numeric 9 -> 10 and two writers with one ETag: exactly one commits.
+    const race = await Promise.all([10, 11].map((v) => put({ ...m, manifest_version: v }, { "if-match": etag })))
+    expect(race.map((x) => x.status).sort()).toEqual([200, 412])
+    r = await get(); let current = await r.json(); let e = r.headers.get("etag")!
+    expect(e).not.toBe(etag)
+    const agr = await ORG("agrinas")
+    await qa(`insert into "organizationRole" (id, "organizationId", role, permission, "createdAt") values ('manifest-role',$1,'manifest_role',$2,now())`, [agr, JSON.stringify({ "manifest:box.firmware": ["deploy"] })])
+    const removed = { ...current, manifest_version: current.manifest_version + 1, permissions: { "box.firmware": { actions: ["read"] } } }
+    r = await put(removed, { "if-match": e })
+    expect([r.status, (await r.json()).code]).toEqual([409, "removal_unconfirmed"])
+    r = await put({ ...removed, confirm_removals: ["manifest:box.firmware:deploy"] }, { "if-match": e })
+    expect(r.status).toBe(200)
+    expect((await q(`select count(*)::int n from acl_permission where app = 'manifest' and action = 'deploy'`))[0].n).toBe(0)
+    expect((await q(`select permission from "organizationRole" where id = 'manifest-role'`))[0].permission).toContain("deploy")
+    e = r.headers.get("etag")!
+    const restore = { ...m, manifest_version: removed.manifest_version + 1, permissions: { "box.firmware": { actions: ["read", "deploy"] } } }
+    r = await put(restore, { "if-match": e })
+    expect([r.status, (await r.json()).code]).toEqual([409, "restore_unconfirmed"])
+    r = await put({ ...restore, confirm_restores: ["manifest:box.firmware:deploy"] }, { "if-match": e })
+    expect(r.status).toBe(200)
+    r = await get(); current = await r.json()
+    expect(current.permissions["box.firmware"].description).toBe("Firmware") // omitted optional description retained
+    expect("confirm_restores" in current).toBe(false)
+    for (const v of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) expect((await put({ ...m, manifest_version: v }, { "if-match": r.headers.get("etag")! })).status).toBe(400)
+  })
+})
+
+// ---- P14: unchanged SDK against the real server (§15 release gate) -------------------------------------------------
+describe("P14 SDK/server interop", () => {
+  test("real credentials, manifest registration, verification, overflow, facts, can and current decisions", async () => {
+    const { NoovAuth, verifyAccessToken, resolveOrgs, orgFactsClient, can } = await import("../clients/ts/src/index.ts")
+    const wire: typeof fetch = async (input, init) => {
+      const u = new URL(String(input))
+      expect(u.origin).toBe(ORIGIN)
+      return req(u.host, u.pathname + u.search, init)
+    }
+    const sdk = (app: string, c: Client) => NoovAuth.fromEnv({ NOOV_AUTH_ISSUER: ISSUER, NOOV_AUTH_APP: app, NOOV_AUTH_CLIENT_ID: c.id, NOOV_AUTH_CLIENT_SECRET: c.secret }, { fetch: wire })
+    const auth = sdk("nexus", nexus)
+    await auth.registerPermissions({ manifest_version: 1, display_name: "Nexus", permissions: { box: { actions: ["command", "read"] } } })
+    await auth.registerPermissions({ manifest_version: 1, display_name: "Nexus", permissions: { box: { actions: ["read", "command"] } } })
+    const jwks = await (await req(new URL(ORIGIN).host, "/api/auth/jwks")).json()
+    const t = (await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)).access_token
+    const claims = await verifyAccessToken(t, { issuer: ISSUER, audience: AUD, jwks })
+    const transport = { baseURL: ORIGIN, token: t, fetch: wire }
+    const orgs = await resolveOrgs(claims, transport)
+    const north = await ORG("agr-north"), agr = await ORG("agrinas")
+    const facts = await orgFactsClient(transport, claims)(north)
+    expect(can(orgs, north, "nexus:box:command", facts)).toBe(true)
+    expect(can(orgs, north, "nexus:box:read", facts)).toBe(false)
+    expect((await auth.decide(t, north, "nexus:box:command")).allow).toBe(true)
+    await qa(`update organization set status = 'suspended' where id = $1`, [agr])
+    try {
+      const suspended = await orgFactsClient(transport, claims)(north)
+      expect([suspended.status, suspended.eligible, suspended.ceiling]).toEqual(["active", false, []])
+      expect(can(orgs, north, "nexus:box:command", suspended)).toBe(false)
+      expect((await auth.decide(t, north, "nexus:box:command")).allow).toBe(false)
+    } finally { await qa(`update organization set status = 'active' where id = $1`, [agr]) }
+    const many = (await login(await signIn(A_HOST, "many@agrinas.test"), nexus)).access_token
+    const overflow = await verifyAccessToken(many, { issuer: ISSUER, audience: AUD, jwks })
+    expect(overflow.orgs_overflow).toBe(true)
+    const resolved = await resolveOrgs(overflow, { baseURL: ORIGIN, token: many, fetch: wire })
+    expect(resolved.items.length).toBe(40)
+    expect(can(overflow, resolved.items[0]!.id, "nexus:box:read")).toBe(false)
+    expect(can(resolved, resolved.items[0]!.id, "nexus:box:read")).toBe(true)
+    expect((await sdk("warden", warden).decide(t, north, "nexus:box:command")).allow).toBe(false)
+  })
+})
+
+describe("P15 release metadata", () => {
+  test("platform owner includes every platform role and publishing uses independent SDK tags", async () => {
+    const { PLATFORM_ROLES } = await import("../server/acl.ts")
+    const union = [...new Set(Object.entries(PLATFORM_ROLES).filter(([n]) => n !== "platform_owner").flatMap(([, p]) => p))]
+    for (const permission of union) expect(PLATFORM_ROLES.platform_owner).toContain(permission)
+    expect(PLATFORM_ROLES.platform_owner).toContain("auth:platform.staff:manage")
+    const publish = await Bun.file(".github/workflows/publish.yml").text()
+    expect(publish).toContain('tags: ["clients/ts/v*"]')
+    expect(publish).toContain('clients/ts/v$(node')
+    expect(publish).not.toContain('tags: ["contract-v*"]')
   })
 })

@@ -5,8 +5,8 @@ Authentik stays the internal SSO; staff can still sign in here via the "Noovoleu
 
 Services (Nexus, Warden, ucoapp admin, …) are plain OIDC clients:
 - discovery: `$BETTER_AUTH_URL/api/auth/.well-known/openid-configuration` (also served at `/.well-known/openid-configuration`)
-- access tokens are EdDSA JWTs, verify against `/api/auth/jwks`, `aud` = the service's resource URL
-- claims: `sub`, `email`, `role` (global), `orgs: [{id, slug, role, permissions}]` → services check `permissions` and filter data by org id
+- access tokens are ES256 JWTs (`typ: at+jwt`, `nv: "1"`), verified against `/api/auth/jwks`; `aud` names one application resource (plus optional canonical OIDC userinfo)
+- user claims include `sub`, `azp`, `client_id` and `orgs: [{id, slug, name, kind, parent_id, path, scope, roles, permissions}]`; authorize on permissions and immutable org ids, never role names
 
 ## Env
 | var | |
@@ -31,10 +31,10 @@ Org members/invites/roles afterwards: Better Auth organization + admin APIs.
 ## Access control (database-backed, spike)
 Effective permissions in a token = member's roles ∩ registered catalog ∩ org ceiling. No redeploy for any of it.
 - **Apps register** their permission list (desired state, replaces previous): `PUT /v1/apps/{app}` with a machine token (`client_credentials`, scope `apps:register`, resource `{origin}/v1/apps`) from the client `cli app create` issued,
-  body `{"audience":"https://nexus-api…","permissions":{"box":["read","command"]}}` → stored as `nexus:box:read`, `nexus:box:command`.
+  body `{"manifest_version":1,"display_name":"Nexus","permissions":{"box":{"actions":["read","command"]}}}` with `If-None-Match: *` for the initial manifest. Read `GET /v1/apps/nexus` for its ETag; updates use `If-Match` plus an advancing numeric version. The audience is fixed by app onboarding, never accepted in PUT. Removal/restoration requires explicit confirmation when applicable.
 - **Org ceiling** (platform admin only): what an org may ever grant. `PUT /v1/orgs/<id>/ceiling` (`{"permissions":{…}}`) or `node dist/server/server/cli.js ceiling <slug> '<json>'`; `{"*":["*"]}` for the Noovoleum org.
 - **Roles** are per-org data (Better Auth dynamic access control): `/api/auth/organization/{create,update,delete,list}-role`. Writes outside the catalog → 400, outside the ceiling → 403, above the editor's own permissions → 403 (Better Auth).
-- **Tokens**: `orgs: [{id, slug, role, permissions}]`; `permissions` only for the app whose audience the token is for. Edits apply at next refresh.
+- **Tokens**: `orgs: [{id, slug, name, kind, parent_id, path, scope, roles, permissions}]`; `permissions` only for the app whose audience the token is for. Edits apply at next refresh.
 - **Console** at `/` (org overview, members, roles, ceiling, registered apps, audit). Audit: `GET /v1/audit` (platform admin).
 - `sh acl-smoke.sh` runs a fresh Postgres + server + 13 checks (`KEEP=1` leaves it up).
 
@@ -45,6 +45,10 @@ Effect 4 `HttpApi` server on Node (bundled by bun), Better Auth mounted at `/api
 - `server/`: `main.ts` (HTTP), `auth.ts` (Better Auth config), `acl.ts` (catalog, ceiling, role guard, token claims), `cli.ts`.
 - `demo/bff.ts`: the reference backend-for-frontend every real app should copy (confidential client, PKCE, server-side tokens, single-flight refresh with rotation, revoke + end-session on logout).
 - `web/`: two SPAs, the console (`index.html`) and the demo services (`apps.html`).
+
+## Package versions and publishing
+
+Contract tags (`contract-vX.Y.Z`) describe wire compatibility and never publish SDKs. TS packages use `clients/ts/vX.Y.Z`, with a version-match guard and full verification before publication; Go module releases use `clients/go/vX.Y.Z`. Do not tag or publish until the conformance release gates and user approval are complete.
 
 ## Build and run
 `bun install && bun run build`, then `node dist/server/server/main.js` (or the Dockerfile). Docs at `/docs`.

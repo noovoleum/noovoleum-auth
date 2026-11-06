@@ -48,7 +48,7 @@ Ground rules:
    `/v1/admin/*` request recomputes the caller's current permissions from the database. A missing
    membership, catalog entry or ceiling, or a lookup error, means deny.
 5. **Better Auth's global `user.role = "admin"`** is not used for people. It is held by no account in
-   normal operation (see §3, recovery).
+   normal operation (see §1, recovery).
 
 ## 1. Owners and recovery (C04)
 

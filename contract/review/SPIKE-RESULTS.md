@@ -4,8 +4,7 @@ Pins: `better-auth` 1.7.15 and `@better-auth/oauth-provider` 1.7.15. Nothing is 
 is patched; every mechanism below uses hooks, plugin options or our own routes and tables. Every line below comes from
 real runs on fxbuilder (bun 1.4.0, node 24.21.0, postgres:16). Nothing is projected.
 
-**Result: P1–P7 PASS.** 21 tests, 0 fail, 131 `expect()` calls. `tsc --noEmit` is clean. `acl-smoke` passes 13/13, and
-`demo-check` passes 23/23 against a local copy of the demo stack.
+**Latest recorded base result: P1–P9 PASS, 46 tests, 0 fail** after c2328b1's attributed resource-seed regression (hosted PR #1 checks green). The review-fix round below records the preceding 45-test run. The 21-test transcript is historical P1–P7 evidence, not the current suite count. New conformance evidence is reported separately in CONFORMANCE-RESULTS.md when available.
 
 ## How to run
 
@@ -29,7 +28,7 @@ No DNS is needed.
 `Response body's content-length of 2 byte(s) does not match the content-length of 2 byte(s)` on every response. The
 deploy target (Dockerfile) is `node:24`.
 
-### Final run (fxbuilder, `~/ws/noov-proofs-final.log`)
+### Historical P1–P7 run (fxbuilder, `~/ws/noov-proofs-final.log`)
 
 ```
 (pass) P1 own JWKS + custom signer + not_before (§4.2) > ES256 tokens verify against our JWKS; a published future key is never used before not_before [3735.63ms]
