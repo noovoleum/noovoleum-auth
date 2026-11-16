@@ -117,6 +117,7 @@ export class NoovAuth {
   #fills=new Map<string,{count:number;revision:bigint}>();
   #revision:string|undefined;
   #generation=0;
+  #syncVersion=0;
   private constructor(env:Record<string,string|undefined>,config:{fetch?:typeof fetch;log?:(message:string)=>void;jwks?:JSONWebKeySet}){this.#env=env;this.#config=config;}
   toJSON(){return {type:'NoovAuth',credentials:'[REDACTED]'};}
   [Symbol.for('nodejs.util.inspect.custom')](){return this.toJSON();}
@@ -193,11 +194,11 @@ export class NoovAuth {
     if(this.#authorization.size>=1024)this.#authorization.clear();
     this.#authorization.set(key,{permissions:Object.freeze([...b.permissions]),until,monotonicUntil:monotonicStart+Math.max(0,until-started)*1000,revision:b.revision});
     return b.permissions.includes(p);
-    } finally { if(--fill.count===0)this.#fills.delete(key); }
+    } finally { if(--fill.count===0&&this.#fills.get(key)===fill)this.#fills.delete(key); }
   }
   /** Immediate deterministic sync, or bounded wakeup when wait=true. Failure never renews authority. */
   async syncAuthorizationChanges(options:{wait?:boolean;signal?:AbortSignal}={}):Promise<void>{
-    const before=this.#revision??'0';
+    const before=this.#revision??'0',version=this.#syncVersion;
     const {body:b}=await request(await this.#credentials('/v1/decisions'),'/v1/engine/changes?after='+before+(options.wait?'&wait=8':''),{signal:options.signal});
     if(!revisionOK(b.revision)||b.app!==this.#env.NOOV_AUTH_APP||typeof b.reset!=='boolean'||!Array.isArray(b.events)||typeof b.notification!=='string')fail('change_response');
     // Authenticated transport is authoritative; signed envelope also binds issuer/client and the exact response.
@@ -207,7 +208,9 @@ export class NoovAuth {
     const n=strictJSON(Buffer.from(payload).toString('utf8')),now=Date.now()/1000;
     if(protectedHeader.typ!=='noov-invalidation+jwt'||n.iss!==this.#env.NOOV_AUTH_ISSUER||n.aud!==this.#env.NOOV_AUTH_CLIENT_ID||!integer(n.exp)||!integer(n.iat)||n.exp<=now||n.exp>n.iat+30||n.iat>now+5||n.app!==b.app||n.revision!==b.revision||n.reset!==b.reset||!sameChangeEvents(n.events,b.events))fail('change_signature');
     if(options.signal?.aborted)throw options.signal.reason;
-    if(this.#revision!==undefined&&BigInt(b.revision)<BigInt(this.#revision))fail('change_replay');
+    if(version!==this.#syncVersion||(this.#revision!==undefined&&BigInt(b.revision)<BigInt(this.#revision)&&!b.reset))fail('change_replay');
+    this.#syncVersion++;
+    if(b.reset)this.#fills.clear();
     if(this.#revision===undefined||b.reset||b.revision!==this.#revision){this.#authorization.clear();this.#generation++;}
     this.#revision=b.revision;
   }
@@ -231,7 +234,7 @@ export class NoovAuth {
   }
 }
 async function request(t:Transport,path:string,init:RequestInit={}) {
-  const r=await (t.fetch??fetch)(new URL(path,t.baseURL),{...init,redirect:'error',signal:init.signal??AbortSignal.timeout(10000),headers:{Authorization:`Bearer ${t.token}`,...init.headers}});
+  const r=await (t.fetch??fetch)(new URL(path,t.baseURL),{...init,redirect:'error',signal:init.signal?AbortSignal.any([init.signal,AbortSignal.timeout(10000)]):AbortSignal.timeout(10000),headers:{Authorization:`Bearer ${t.token}`,...init.headers}});
   const text=await boundedText(r,4<<20);
   if(!r.ok){let code='';try{code=strictJSON(text).code??'';}catch{}throw new HTTPError(r.status,code);}
   const body=strictJSON(text);return {body,etag:r.headers.get('etag')};

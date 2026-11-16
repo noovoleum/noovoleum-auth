@@ -73,11 +73,12 @@ type authorizationFill struct {
 }
 
 type AuthorizationCache struct {
-	mu         sync.Mutex
-	fills      map[string]*authorizationFill
-	entries    map[string]authorizationEntry
-	revision   string
-	generation uint64
+	mu          sync.Mutex
+	fills       map[string]*authorizationFill
+	entries     map[string]authorizationEntry
+	revision    string
+	generation  uint64
+	syncVersion uint64
 }
 
 func revisionNumber(v any) (int64, bool) {
@@ -133,7 +134,7 @@ func (c *Client) Authorize(ctx context.Context, cache *AuthorizationCache, token
 		cache.mu.Lock()
 		defer cache.mu.Unlock()
 		fill.count--
-		if fill.count == 0 {
+		if fill.count == 0 && cache.fills[key] == fill {
 			delete(cache.fills, key)
 		}
 	}()
@@ -156,15 +157,10 @@ func (c *Client) Authorize(ctx context.Context, cache *AuthorizationCache, token
 			return false, rejected
 		}
 	}
-	until := started.Add(30 * time.Second)
-	for _, expiry := range []int64{claims.exp, exp} {
-		if t := time.Unix(expiry, 0); t.Before(until) {
-			until = t
-		}
-	}
+	until, hardUntil := authorizationLease(started, claims.exp, exp)
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if !time.Now().Before(started.Add(30*time.Second)) || !time.Now().Before(until) || generation != cache.generation || responseRevision < fill.revision || ctx.Err() != nil {
+	if !time.Now().Before(hardUntil) || !time.Now().Before(until) || generation != cache.generation || responseRevision < fill.revision || ctx.Err() != nil {
 		return false, ErrExpired
 	}
 	if cache.revision != "" {
@@ -178,8 +174,20 @@ func (c *Client) Authorize(ctx context.Context, cache *AuthorizationCache, token
 		cache.entries = map[string]authorizationEntry{}
 	}
 	fill.revision = responseRevision
-	cache.entries[key] = authorizationEntry{append([]string(nil), permissions...), until, started.Add(30 * time.Second), responseRevision}
+	cache.entries[key] = authorizationEntry{append([]string(nil), permissions...), until, hardUntil, responseRevision}
 	return contains(permissions, permission), nil
+}
+
+// Project the wall-clock expiry onto started's monotonic clock. A later wall-clock
+// rollback must not extend a short server lease to the general 30-second ceiling.
+func authorizationLease(started time.Time, expiries ...int64) (time.Time, time.Time) {
+	until := started.Add(30 * time.Second)
+	for _, expiry := range expiries {
+		if t := time.Unix(expiry, 0); t.Before(until) {
+			until = t
+		}
+	}
+	return until, started.Add(until.Sub(started))
 }
 
 func sameChangeEvents(a, b any) bool {
@@ -215,6 +223,7 @@ func (c *Client) syncAuthorizationChanges(ctx context.Context, cache *Authorizat
 	}
 	cache.mu.Lock()
 	before := cache.revision
+	version := cache.syncVersion
 	cache.mu.Unlock()
 	if before == "" {
 		before = "0"
@@ -290,12 +299,21 @@ func (c *Client) syncAuthorizationChanges(ctx context.Context, cache *Authorizat
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	// A fully authenticated response may reset a cursor after restore. Only the
+	// first response from this sync version can apply, even if its cursor drops.
+	if cache.syncVersion != version {
+		return rejected
+	}
 	if cache.revision != "" {
 		previous, _ := revisionNumber(cache.revision)
-		if rev < previous {
+		if rev < previous && !reset {
 			return rejected
 		}
 	}
+	if reset {
+		cache.fills = map[string]*authorizationFill{}
+	}
+	cache.syncVersion++
 	if cache.revision == "" || reset || cache.revision != b["revision"] {
 		cache.entries = map[string]authorizationEntry{}
 		cache.generation++

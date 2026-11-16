@@ -4,6 +4,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { createHash, randomBytes } from "node:crypto"
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, SignJWT } from "jose"
 import pg from "pg"
+import { tmpdir } from "node:os"
+import { resolve } from "node:path"
 
 // External mode accepts only an owned, empty, loopback-forwarded disposable fixture descriptor.
 const externalFixture = process.env.PROOFS_PG_FIXTURE
@@ -24,7 +26,8 @@ const PG_PORT = 56000 + Math.floor(Math.random() * 900)
 const PORT = 47000 + Math.floor(Math.random() * 900)
 const REG_PORT = 49000 + Math.floor(Math.random() * 900)
 const REG_SOURCE = `https://registry.test:${REG_PORT}/.well-known/permissions.json`
-const REG_DIR = `${process.env.TMPDIR}/noov-registry-${REG_PORT}`
+const PROOF_TMP = resolve(process.env.TMPDIR ?? tmpdir())
+const REG_DIR = `${PROOF_TMP}/noov-registry-${REG_PORT}`
 let registryServer: ReturnType<typeof Bun.spawn> | undefined
 const registryMode = (mode: string, body: unknown) => Bun.write(`${REG_DIR}/mode.json`,JSON.stringify({mode,body}))
 const PGC = `noov-proofs-pg-${PG_PORT}`
@@ -1419,6 +1422,20 @@ describe("P16 engine vertical slices", () => {
     expect((await call(admin,"/apps/engineapp","POST",{audience:"https://engine-app.test",redirects:["http://evil.test/cb"]})).status).toBe(400)
     const app = await sdk.administer(headers(admin),"/apps/engineapp","POST",{audience:"https://engine-app.test",redirects:["https://engine-app.test/cb"]})
     expect(app.app).toBe("engineapp")
+    // Redirect lifecycle is atomic across login grants, response type and logout allow-list.
+    const clientShape = async () => (await q(`select "redirectUris", "grantTypes", "responseTypes", "postLogoutRedirectUris" from "oauthClient" where "clientId"=$1`, [app.client_id]))[0]
+    const listValue = (v: any) => typeof v === "string" ? JSON.parse(v) : v
+    for (const redirects of [[], ["https://new-engine.test/cb"], ["https://engine-app.test/cb"]]) {
+      await sdk.updateApp(headers(admin),"engineapp",{redirects})
+      const shape = await clientShape()
+      expect(listValue(shape.redirectUris)).toEqual(redirects)
+      expect(listValue(shape.grantTypes)).toEqual(["client_credentials",...(redirects.length?["authorization_code","refresh_token"]:[])])
+      expect(listValue(shape.responseTypes)).toEqual(redirects.length?["code"]:[])
+      expect(listValue(shape.postLogoutRedirectUris)).toEqual(redirects.map(u=>new URL("/apps/",u).toString()))
+    }
+    const originalShape = await clientShape()
+    expect((await call(admin,"/apps/engineapp","PATCH",{redirects:["http://bad.test/cb"]})).status).toBe(400)
+    expect(await clientShape()).toEqual(originalShape)
     // V-D: reject unsafe sources at registration/PATCH time, not only when pulled.
     for(const registry_url of ["http://registry.test/.well-known/permissions.json",REG_SOURCE+"?q=1",REG_SOURCE+"#frag",REG_SOURCE.replace("registry.test", "user@registry.test"),REG_SOURCE.replace("permissions.json","other.json"),"https://unpinned.test/.well-known/permissions.json"])
       expect((await call(admin,"/apps/engineapp","PATCH",{registry_url})).status).toBe(400)
@@ -1484,7 +1501,7 @@ describe("P16 engine vertical slices", () => {
     await sdk.syncAuthorizationChanges()
     expect(await sdk.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(true)
     // Go shipping SDK crosses the same real HTTP boundary (credentials are in a mode-0600 transient fixture only).
-    const fixture=`${process.env.TMPDIR}/noov-engine-live-${PORT}.json`
+    const fixture=`${PROOF_TMP}/noov-engine-live-${PORT}.json`
     await Bun.write(fixture,JSON.stringify({Issuer:ISSUER,App:"nexus",ClientID:nexus.id,Secret:nexus.secret,Token:userToken,Audience:AUD,Org:agr,Base:BASE,Cookie:cookie(owner),PolicyPath:path,Member:member,JWKS:jwks}))
     const { chmod,unlink }=await import("node:fs/promises")
     await chmod(fixture,0o600)

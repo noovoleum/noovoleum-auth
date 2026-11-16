@@ -185,7 +185,11 @@ export async function engine(r: Request) {
               if (typeof b.disabled !== "boolean") return err(400,"invalid_request")
               await c.query(`update "oauthClient" set disabled=$2,"updatedAt"=now() where "clientId"=$1`,[a.client_id,b.disabled])
             }
-            if ("redirects" in b) await c.query(`update "oauthClient" set "redirectUris"=$2,"updatedAt"=now() where "clientId"=$1`,[a.client_id,JSON.stringify(redirects(b.redirects))])
+            if ("redirects" in b) {
+              const rs = redirects(b.redirects)
+              await c.query(`update "oauthClient" set "redirectUris"=$2,"grantTypes"=$3,"responseTypes"=$4,"postLogoutRedirectUris"=$5,"updatedAt"=now() where "clientId"=$1`,
+                [a.client_id,JSON.stringify(rs),JSON.stringify(["client_credentials",...(rs.length?["authorization_code","refresh_token"]:[])]),JSON.stringify(rs.length?["code"]:[]),JSON.stringify(rs.map((u)=>new URL("/apps/",u).toString()))])
+            }
             if ("registry_url" in b) {
               if (b.registry_url !== null) registryTarget(String(b.registry_url))
               await c.query(`update acl_app set registry_url=$2,registry_hash=null,registry_fetched_at=null where app=$1`,[app,b.registry_url])

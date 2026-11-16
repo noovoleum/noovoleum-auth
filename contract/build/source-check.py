@@ -105,6 +105,31 @@ def main():
                                env={**os.environ, **env, 'GITHUB_RUN_ATTEMPT': '3'},
                                capture_output=True, timeout=5)
         assert stale.returncode != 0, 'previous-attempt artifact accepted'
+    # Exercise the actual engine snapshot CLI with additions/removals/modifications.
+    with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as tmp:
+        work = Path(tmp)
+        (work / 'server').mkdir()
+        original = work / 'server/input.ts'
+        original.write_text('baseline')
+        command = [sys.executable, str(root / 'contract/build/engine-inputs.py')]
+        subprocess.run(command + ['snapshot', 'before.json'], cwd=work, check=True, timeout=5)
+        subprocess.run(command + ['verify', 'before.json'], cwd=work, check=True, timeout=5)
+        added = work / 'server/added.ts'
+        for mutation in ('add', 'modify', 'remove'):
+            original.write_text('baseline')
+            if mutation == 'add':
+                added.write_text('added')
+            elif mutation == 'modify':
+                original.write_text('modified')
+            else:
+                original.unlink()
+            result = subprocess.run(command + ['verify', 'before.json'], cwd=work, capture_output=True, timeout=5)
+            assert result.returncode != 0, mutation + ' escaped snapshot'
+            added.unlink(missing_ok=True)
+    container_source = (root / 'contract/build/container-check.py').read_text()
+    assert "'pg_isready', '-h', '127.0.0.1'" in container_source
+    assert 'const PROOF_TMP = resolve(process.env.TMPDIR ?? tmpdir())' in proofs
+    assert '${PROOF_TMP}/noov-registry-' in proofs and '${PROOF_TMP}/noov-engine-live-' in proofs
     # Verify generator baseline shape without invoking generators or mutating source.
     generated = runpy.run_path(str(root / 'contract/build/generated.py'))['hashes']
     before = generated()

@@ -63,6 +63,19 @@ while (queue.length) {
 }
 for (const [page, states] of Object.entries(fx.STATES)) for (const s of states) ok([...seen].some(h => h.startsWith(page + ".html") && h.includes("state=" + s)), `state ${page}:${s} is not reachable from index.html`);
 
+// Review regressions: state precedence and notices only; no design approval claim.
+const disabledFresh = render("app.html", "app=wellspring&fresh=1&state=disabled");
+ok(disabledFresh.includes("This app is disabled") && disabledFresh.includes(">Enable app</a>"), "explicit disable overrides fresh registration");
+const enableLink = hrefs(render("app.html", "app=wellspring")).find(h => h.includes("state=enabled"));
+ok(enableLink && enableLink.includes("app=wellspring"), "enable retains selected app and explicit destination");
+const enabled = render("app.html", enableLink.split("?")[1]);
+ok(enabled.includes(">Disable app</a>") && !enabled.includes("This app is disabled"), "enable actually enables disabled fixture");
+for (const state of ["edit", "outside-ceiling", "version-conflict"]) {
+  const html = render("templates.html", "tpl=finance_read&state=" + state);
+  ok(html.includes("will be dropped"), "stale-action warning retained in " + state);
+  if (state !== "edit") ok(html.includes("Not saved"), "state error retained beside stale warning in " + state);
+}
+
 // 4. Design-system rules.
 const css = read("engine.css"), js = read("engine.js"), allHtml = [...files].filter(f => f.endsWith(".html")).map(read).join("\n");
 const sha = f => require("crypto").createHash("sha256").update(fs.readFileSync(path.join(dir, f))).digest("hex");

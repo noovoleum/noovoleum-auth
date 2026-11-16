@@ -107,7 +107,7 @@ const PEOPLE = {
 // A state either names a view of the page or the persona whose permissions produce it.
 const STATES = {
   apps: ["empty", "loading", "error", "readonly", "catalog-only"],
-  app: ["register", "register-invalid", "register-conflict", "created", "no-source", "edit-source", "pulling", "diff", "removal", "removal-confirmed", "restore", "applied", "pull-failed", "stale-version", "rotated", "rotation-pending", "disabled", "readonly", "forbidden", "not-found", "loading", "error"],
+  app: ["register", "register-invalid", "register-conflict", "created", "no-source", "edit-source", "pulling", "diff", "removal", "removal-confirmed", "restore", "applied", "pull-failed", "stale-version", "rotated", "rotation-pending", "disabled", "enabled", "readonly", "forbidden", "not-found", "loading", "error"],
   templates: ["edit", "new", "outside-ceiling", "version-conflict", "link", "copy", "delete", "empty", "loading", "error", "forbidden", "platform-org", "cross-org"],
   delegated: ["partner", "forbidden", "cross-org", "platform-org", "loading", "error"],
   feed: ["empty", "loading", "error", "forbidden"],
@@ -231,7 +231,7 @@ function pageApp() {
   const base = created ? app("wellspring") : state === "no-source" ? app("nexus") : app(params.get("app")) || app(state === "disabled" ? "wellspring" : "warden");
   const target = app(params.get("app")), firstPull = state === "pulling" && target && target.id !== "warden";
   const before = ["pulling", "diff", "removal", "removal-confirmed", "pull-failed", "stale-version"].includes(state) && !firstPull;
-  const a = before ? { ...app("warden"), ...WARDEN_BEFORE } : fresh ? { ...base, disabled: false } : state === "disabled" ? { ...base, disabled: true } : base;
+  const a = before ? { ...app("warden"), ...WARDEN_BEFORE } : state === "disabled" ? { ...base, disabled: true } : fresh || state === "enabled" ? { ...base, disabled: false } : base;
   const revision = before ? revisionOf(a.id, 4297) : revisionOf(a.id);
   const manage = me.appManage, self = o => url("app.html", { app: a.id, ...(fresh && { fresh: 1 }), ...o });
   const pullLabel = state === "pulling" && a.source ? "Pulling" : "Pull catalog";
@@ -277,7 +277,7 @@ function pageApp() {
   const pending = state === "rotated" || state === "rotation-pending";
   const side = `<aside class="stack"><section class="panel"><div class="panel-head"><h2>Registration</h2></div><div class="panel-body"><dl class="facts">${fact("App ID", mono(a.id))}${fact("Audience", `${mono(a.audience)}<span>Cannot be changed</span>`)}${fact("Client ID", mono(a.client))}${fact("Redirects", a.redirects.length ? a.redirects.map(mono).join("") : "None")}</dl>${manage ? `<a class="button" href="${self()}">Edit redirects</a>` : ""}</div></section>`
     + `<section class="panel"><div class="panel-head"><h2>Client secret</h2>${pending ? st("warning", "2 secrets valid") : ""}</div><div class="panel-body stack"><p>${pending ? "The new and the previous secret both work. Revoke the old one once the app is deployed with the new secret." : "Rotating issues a new secret and keeps the current one valid until you revoke it."}</p>${manage ? (pending ? `<a class="button" href="${self()}">Revoke old secret</a>` : `<a class="button" href="${self({ state: "rotated" })}">Rotate secret</a>`) : ""}</div></section>`
-    + `<section class="panel"><div class="panel-head"><h2>Lifecycle</h2>${appStatus(a)}</div><div class="panel-body stack"><p>${a.disabled ? "Enable the app to let its client get tokens again." : "Disabling stops the app's client from getting tokens and refuses its live access checks. Nothing is deleted."}</p>${manage ? (a.disabled ? `<a class="button" href="${url("app.html", { app: a.id })}">Enable app</a>` : `<a class="button danger-text" href="${self({ state: "disabled" })}">Disable app</a>`) : ""}</div></section></aside>`;
+    + `<section class="panel"><div class="panel-head"><h2>Lifecycle</h2>${appStatus(a)}</div><div class="panel-body stack"><p>${a.disabled ? "Enable the app to let its client get tokens again." : "Disabling stops the app's client from getting tokens and refuses its live access checks. Nothing is deleted."}</p>${manage ? (a.disabled ? `<a class="button" href="${self({ state: "enabled" })}">Enable app</a>` : `<a class="button danger-text" href="${self({ state: "disabled" })}">Disable app</a>`) : ""}</div></section></aside>`;
   return heading(title(a), [mono(a.id), a.disabled ? "Disabled" : "Active", `Revision ${revision}`], pull, back) + `<div class="detail"><div class="stack">${top}${review}${catalog}</div>${side}</div>`;
 }
 
@@ -317,8 +317,8 @@ function pageTemplates() {
   if (["edit", "new", "outside-ceiling", "version-conflict"].includes(state)) {
     const fresh = state === "new", selected = fresh ? [] : t.permissions.filter(inEffect), dropped = fresh ? 0 : t.permissions.length - selected.length;
     const stale = dropped ? notice("warning", "alert", `${plural(dropped, "action")} will be dropped`, `${t.name} lists ${plural(dropped, "action")} that the app no longer offers or the ceiling no longer allows. Saving removes ${dropped === 1 ? "it" : "them"} from the template.`) : "";
-    const top = stale + state === "outside-ceiling" ? notice("danger", "alert", "Not saved", `At least one selected action is no longer within the ceiling for ${org.name}. The ceiling was reloaded and those actions are now locked. Review the selection and save again.`)
-      : state === "version-conflict" ? notice("danger", "alert", "Not saved", `Someone else saved this template while you were editing. Your changes were not applied. <a href="${self({ state: "edit", tpl: t.id })}">Reload the latest version</a>`) : "";
+    const top = stale + (state === "outside-ceiling" ? notice("danger", "alert", "Not saved", `At least one selected action is no longer within the ceiling for ${org.name}. The ceiling was reloaded and those actions are now locked. Review the selection and save again.`)
+      : state === "version-conflict" ? notice("danger", "alert", "Not saved", `Someone else saved this template while you were editing. Your changes were not applied. <a href="${self({ state: "edit", tpl: t.id })}">Reload the latest version</a>`) : "");
     return heading(fresh ? "New template" : `Edit ${t.name}`, scope, "", `<a class="back" href="${self({ tpl: t.id })}">${icon("chevronLeft")}Templates</a>`)
       + `<div class="detail"><div class="stack">${top}<section class="panel"><div class="panel-body"><div class="field"><label for="tpl-name">Name</label><input id="tpl-name" value="${fresh ? "" : t.name}" placeholder="Site manager"></div><div class="field"><label for="tpl-id">ID</label><input id="tpl-id" class="mono" value="${fresh ? "" : t.id}" placeholder="site_manager" spellcheck="false" ${fresh ? "" : "readonly"}><small>${fresh ? "Lowercase letters, digits, dash or underscore. Cannot be changed later." : "Cannot be changed."}</small></div></div></section>${permissionGrid(selected)}</div>`
       + `<aside class="panel"><div class="panel-head"><h2>${fresh ? "Create version 1" : `Save as version ${t.version + 1}`}</h2></div><div class="panel-body"><dl class="facts">${fact("Scope", `${org.name} only<span>Never its child organisations</span>`)}${fact("Selected", `${selected.length} of ${grantable.length}<span>actions within the ceiling</span>`)}${fact("Linked members", fresh ? "None yet" : `${t.members.length}<span>follow this save within ${LEASE} seconds</span>`)}${fact("Copies", "Not affected<span>a copied role never follows a template</span>")}</dl>`

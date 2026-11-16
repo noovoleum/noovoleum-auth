@@ -13,13 +13,7 @@ done
 export PATH="$(dirname "$NODE_BIN"):$PATH"
 node --version; bun --version; go version
 [ "$(node -p 'process.versions.node.split(".")[0]')" = 24 ]
-python3 - <<'PY'
-from pathlib import Path
-import hashlib,json
-files=[p for d in ('server','shared','test','clients','contract/schema','contract/vectors','contract/build','.github/workflows') for p in Path(d).rglob('*') if p.is_file() and 'node_modules' not in p.parts and 'dist' not in p.parts]
-files += [Path(p) for p in ('package.json','bun.lock','tsconfig.json') if Path(p).is_file()]
-Path('engine-inputs.json').write_text(json.dumps({str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in files},indent=2)+'\n')
-PY
+python3 contract/build/engine-inputs.py snapshot engine-inputs.json
 timeout 300 bun run typecheck
 timeout 300 bun run build
 (cd clients/ts; timeout 180 bun run build)
@@ -32,13 +26,6 @@ mkdir -p contract/review/clients-logs
 timeout 400 python3 contract/build/mutations.py
 bun contract/vectors/gen.ts
 python3 contract/schema/gen.py
-python3 - <<'PY'
-from pathlib import Path
-import hashlib,json
-before=json.loads(Path('engine-inputs.json').read_text())
-changed=[p for p,h in before.items() if hashlib.sha256(Path(p).read_bytes()).hexdigest()!=h]
-assert not changed,changed
-print('INPUTS_UNCHANGED',len(before))
-PY
+python3 contract/build/engine-inputs.py verify engine-inputs.json
 actionlint .github/workflows/*.yml
 echo ENGINE_GATE_PASS

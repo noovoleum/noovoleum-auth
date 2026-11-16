@@ -35,7 +35,7 @@ def check(image, platform):
         run('docker', 'run', '-d', '--rm', '--name', pg, '--network', network,
             '-e', 'POSTGRES_PASSWORD=' + password, 'postgres:18')
         for _ in range(120):
-            p = subprocess.run(['docker', 'exec', pg, 'pg_isready', '-U', 'postgres'],
+            p = subprocess.run(['docker', 'exec', pg, 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres'],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
             if p.returncode == 0:
                 break
