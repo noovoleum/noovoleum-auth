@@ -1,6 +1,6 @@
 /* Noovoleum design system v0: shared primitives for the specimens.
    Every colour, size, radius and gap comes from tokens.css. tools/check.py enforces it. */
-@import url("../tokens/tokens.css");
+@import url("./tokens.css");
 
 *{box-sizing:border-box}
 html{background:var(--background)}

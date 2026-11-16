@@ -1,7 +1,6 @@
 import { Link, Outlet } from "@tanstack/react-router"
 import { useEffect, useState } from "react"
 import { ArrowLeft, BookOpen, Boxes, FileCode2, Palette, Sun, Moon } from "lucide-react"
-import { cn } from "@/lib/utils"
 
 // Nexus-parity dev shell: DEV-build only (see router.tsx). Theme toggle drives the
 // same `html.dark` class the console uses, so every component previews both themes.
@@ -15,7 +14,7 @@ function useTheme() {
 }
 
 const NAV = [
-  { to: "/dev", label: "Overview", icon: Boxes, end: true },
+  { to: "/dev", label: "Overview", icon: Boxes },
   { to: "/dev/design-system", label: "Design system", icon: Palette },
   { to: "/dev/docs", label: "Docs", icon: BookOpen },
 ] as const
@@ -38,11 +37,9 @@ export function DevLayout() {
         </span>
         <nav className="ml-6 flex items-center gap-1">
           {NAV.map((n) => (
-            <Link key={n.to} to={n.to} activeOptions={{ exact: "end" in n ? n.end : false }}
-              className={({ isActive }) => cn(
-                "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm",
-                isActive ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground",
-              )}>
+            <Link key={n.to} to={n.to} activeOptions={{ exact: n.to === "/dev" }}
+              className="flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground"
+              activeProps={{ className: "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm bg-accent font-medium text-foreground" }}>
               <n.icon className="size-4" /> {n.label}
             </Link>
           ))}
