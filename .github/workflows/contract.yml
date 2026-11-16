@@ -169,7 +169,7 @@ jobs:
             --build-arg "SOURCE_SHA=$GITHUB_SHA" --build-arg "CREATED=$(git show -s --format=%cI HEAD)" \
             --push -t "307946680298.dkr.ecr.ap-southeast-1.amazonaws.com/noovoleum-auth:$GITHUB_SHA" .
           aws ecr describe-images --repository-name noovoleum-auth \
-            --image-identifiers "imageTag=$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text
+            --image-ids "imageTag=$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text
   hygiene:
     name: hygiene
     runs-on: ubuntu-24.04
