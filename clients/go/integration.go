@@ -30,6 +30,7 @@ type Client struct {
 	tokens                             map[string]cachedToken
 	issuer, app, clientID, secret, key string
 	HTTPClient                         *http.Client
+	JWKS                               json.RawMessage // optional operator-pinned keys
 	Log                                func(string)
 }
 
@@ -54,7 +55,10 @@ func (c *Client) credentials(ctx context.Context, path string) (Transport, error
 	u, _ := url.Parse(c.issuer)
 	resource := u.Scheme + "://" + u.Host + path
 	if cache, ok := c.tokens[resource]; ok && time.Now().Before(cache.until) {
-		return cache.transport, nil
+		// Cache the credential lease, not a stale transport configuration.
+		t := cache.transport
+		t.Client = c.HTTPClient
+		return t, nil
 	}
 	endpoint := c.issuer + "/oauth2/token"
 	form := url.Values{"grant_type": {"client_credentials"}, "resource": {resource}}
@@ -232,7 +236,12 @@ func (c *Client) RegisterPermissions(ctx context.Context, manifest any) error {
 	return rejected
 }
 func (c *Client) VerifyAccessToken(token, audience string) (*Claims, error) {
-	return VerifyAccessToken(token, Options{Issuer: c.issuer, Audience: audience, JWKSURL: c.issuer + "/jwks"})
+	o := Options{Issuer: c.issuer, Audience: audience, JWKSURL: c.issuer + "/jwks"}
+	if len(c.JWKS) > 0 {
+		o.JWKS = c.JWKS
+		o.JWKSURL = ""
+	}
+	return VerifyAccessToken(token, o)
 }
 func (c *Client) Decide(ctx context.Context, token, org, p string) (Decision, error) {
 	t, e := c.credentials(ctx, "/v1/decisions")

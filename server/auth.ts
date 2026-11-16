@@ -4,7 +4,7 @@ import { z } from "zod"
 import { admin, genericOAuth, jwt, openAPI, organization } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
 import { pool } from "./db.ts"
-import { ac, roles, orgAccess } from "./acl.ts"
+import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { issuer, origin, sign as signWithKeyTable } from "./keys.ts"
 import { beforeHook, hashSecret, organizationHooks, verifySecret } from "./guards.ts"
 
@@ -74,6 +74,8 @@ export const auth = betterAuth({
   baseURL,
   secret: env.BETTER_AUTH_SECRET,
   database: pool,
+  // Verified email is not consent to merge two identities. Explicit linking remains supported.
+  account: { accountLinking: { disableImplicitLinking: true } },
   trustedOrigins: list(env.TRUSTED_ORIGINS),
   // CONSOLE §0/§5: native routes outside the allow-list are off (exact paths; BA does not glob, api/index.mjs:169).
   // Console/admin actions go through /v1 adapters or the CLI. /token = the jwt plugin's session->JWT endpoint.
@@ -98,7 +100,7 @@ export const auth = betterAuth({
     admin(),
     openAPI({ disableDefaultReference: true }),
     organization({
-      allowUserToCreateOrganization: (u) => u.role === "admin", ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true },
+      allowUserToCreateOrganization: (u) => providerCapability(u.id,"auth:org:manage"), ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true },
       disableOrganizationDeletion: true, // soft delete via the platform path only (CONSOLE §3)
       organizationHooks: organizationHooks as never,
       // §3.2 / §4.4: tree + scope columns, written only by the platform path (input: false; guards also refuse them).
@@ -122,7 +124,8 @@ export const auth = betterAuth({
       refreshTokenExpiresIn: refreshTokenTtl,
       refreshTokenReuseInterval: 10, // multi-tab / multi-pod refresh races get the same response replayed
       // Only platform admins manage clients (also required before machine scopes can be granted).
-      clientPrivileges: ({ user }) => (user as { role?: string } | undefined)?.role === "admin",
+      clientPrivileges: ({ user,action }) => !!user && providerCapability(user.id,["read","list"].includes(action)?"auth:app:read":"auth:app:manage"),
+      resourcePrivileges: ({ user,action }) => !!user && providerCapability(user.id,["read","list"].includes(action)?"auth:app:read":"auth:app:manage"),
       // Two concurrently valid secrets for rotation (§8.0.3): the column holds "new [old]" hashes.
       storeClientSecret: { hash: hashSecret, verify: verifySecret },
       // §4.3.5: the ID token and userinfo use the provider's standard builders unchanged (no orgs, roles, permissions).

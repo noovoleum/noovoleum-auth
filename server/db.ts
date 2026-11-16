@@ -6,7 +6,9 @@ export type Actor = { actor: string; op: string; userId?: string; system?: boole
 export const actorCtx = new AsyncLocalStorage<Actor>()
 export const asActor = <A>(a: Actor, f: () => Promise<A>) => actorCtx.run(a, f)
 
-export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: Number(process.env.DB_POOL_MAX ?? 10) })
+const poolMax = process.env.DB_POOL_MAX === undefined ? 10 : Number(process.env.DB_POOL_MAX)
+if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 100) throw new Error("DB_POOL_MAX must be an integer in [1, 100]")
+export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: poolMax })
 export type Reader = Pick<pg.PoolClient, "query">
 /** One tree/ACL revision for a token, org page, facts response or decision. Always release on failure. */
 export async function readSnapshot<A>(f: (c: Reader) => Promise<A>): Promise<A> {

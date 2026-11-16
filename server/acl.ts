@@ -4,9 +4,13 @@ import { createAccessControl } from "better-auth/plugins/access"
 import { defaultStatements, ownerAc, adminAc, memberAc } from "better-auth/plugins/organization/access"
 import { createHash } from "node:crypto"
 import { APIError, getSessionFromCtx } from "better-auth/api"
-import { pool, readSnapshot, type Reader } from "./db.ts"
+import { actorCtx, pool, readSnapshot, type Reader } from "./db.ts"
+import { migrateEngine } from "./engine-store.ts"
+import { ManifestError } from "./manifest-error.ts"
 
 type Perms = Record<string, string[]>
+/** Deferred application approval workflows: no tenant role/template implicitly enables these writes. */
+export const approvalOwnedWrite = (p: string) => /:(?:[^:]*\.)?(?:stations?|pric(?:e|es|ing))(?:\.[^:]*)?:/.test(p) && !/:(read|list|view)$/.test(p)
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -53,6 +57,22 @@ export async function requireRestrictedRole() {
   if (r!.su || r!.owns) throw new Error("runtime DB role is superuser or owns audited tables: run the server as APP_DB_ROLE (or ALLOW_DB_OWNER=1 for dev)")
 }
 /** Server boot: refuse to serve without a pinned, existing platform org (N1: no silent fallback to tenant powers). */
+/** One current platform authority derivation; system bypass is only explicit host CLI context. */
+export async function platformCapability(userId: string, permission: string, c?: Reader): Promise<boolean> {
+  if (!c) return readSnapshot((tx) => platformCapability(userId,permission,tx))
+  const active=(await c.query(`select 1 from "user" where id=$1 and (not coalesce(banned,false) or "banExpires"<=now())`,[userId])).rowCount
+  if (!active) return false
+  const pid=await platformOrgId(c)
+  return !!pid && (await orgAccess(userId,null,c)).some((o)=>o.id===pid&&o.permissions.includes(permission))
+}
+export async function providerCapability(userId: string, permission: string) {
+  return actorCtx.getStore()?.system === true || platformCapability(userId,permission)
+}
+export async function warnPlatformCeiling() {
+  const pid=await platformOrgId()
+  if (pid && !(await pool.query(`select 1 from acl_org_ceiling where org_id=$1 limit 1`,[pid])).rowCount)
+    console.warn("WARNING platform org ceiling is empty: platform management is disabled; an operator must explicitly configure its ceiling")
+}
 export async function requirePlatformOrg() {
   const { rows } = await pool.query(`select 1 from noov_platform p join organization o on o.id = p.org_id`)
   if (!rows.length) throw new Error("platform org not pinned (or pinned org missing): run `cli platform <slug>` as the migration role")
@@ -70,7 +90,11 @@ export async function migrate() {
     create table if not exists noov_platform (one boolean primary key default true check (one), org_id text not null unique);
     create table if not exists signing_key (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
       not_before timestamptz not null, created_at timestamptz not null default now());`)
+  await migrateEngine()
   await pool.query(AUDIT_TRIGGERS)
+  // System-owned capabilities are code-defined, never an application-supplied manifest.
+  await pool.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin])
+  for (const p of PLATFORM_ROLES.platform_owner!) await pool.query(`insert into acl_permission(app,resource,action) values('auth',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
   // §3.4 org tree columns (Better Auth additionalFields, input: false): DB defaults + backfill for pre-existing rows.
   await pool.query(`alter table organization alter column kind set default 'partner', alter column status set default 'active'`)
   await pool.query(`update organization set kind = 'partner' where kind is null`)
@@ -85,6 +109,7 @@ const AUDITED: Record<string, "privileged" | "open"> = {
   user: "open", session: "open", account: "open", organization: "privileged", member: "privileged", invitation: "privileged",
   organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthResource: "privileged",
   oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", noov_platform: "privileged",
+  acl_template: "privileged", acl_attachment: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged",
 }
 const AUDIT_TRIGGERS = `
@@ -129,7 +154,7 @@ export async function grantRuntime() {
     grant usage on schema public to ${role};
     grant select, insert, update, delete on all tables in schema public to ${role};
     grant usage, select on all sequences in schema public to ${role};
-    revoke update, delete, truncate on audit_event, acl_audit from ${role};
+    revoke update, delete, truncate on audit_event, acl_audit, acl_change from ${role};
     revoke insert, update, delete, truncate on noov_platform, signing_key from ${role};
     grant insert on signing_key to ${role};`)
 }
@@ -150,21 +175,8 @@ export async function loadCatalog(c: Reader = pool) {
   return cat
 }
 
-const NAME = /^[a-z][a-z0-9_-]{1,31}$/
-export class AclInputError extends Error {}
-
-/** Create the app binding (§8.0): immutable audience, exactly one client. Called by `cli app create`. */
-export async function createApp(app: string, audience: string, clientId: string) {
-  if (!NAME.test(app)) throw new AclInputError("bad app name")
-  if (!/^https?:\/\//.test(audience)) throw new AclInputError("audience must be an http(s) URL")
-  await pool.query(`insert into acl_app (app, audience, client_id)
-    select $1,$2,$3 where exists (select 1 from "oauthClientResource" where "clientId" = $3 and "resourceId" = $2)`, [app, audience, clientId]).then((r) => { if (!r.rowCount) throw new AclInputError("client is not linked to the application audience") })
-}
-
 /** §8.1 manifest protocol. The app row serializes conditional updates, catalog and tombstones atomically. */
-export class ManifestError extends Error {
-  constructor(readonly status: number, readonly code: string, detail = code, readonly extra: Record<string, unknown> = {}) { super(detail) }
-}
+export { ManifestError } from "./manifest-error.ts"
 export type Manifest = { manifest_version: number; display_name: string; permissions: Record<string, { actions: string[]; description?: string }> }
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v)
 const etag = (m: Manifest) => `"${createHash("sha256").update(JSON.stringify(m)).digest("base64url")}"`
@@ -184,18 +196,23 @@ function normalizeManifest(body: unknown, previous?: Manifest | null): Manifest 
   return { manifest_version: Number(body.manifest_version), display_name: body.display_name, permissions }
 }
 export async function getManifest(app: string, clientId: string) {
+  if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
   const row = (await pool.query<{ client_id: string; manifest: Manifest | null }>(`select client_id, manifest from acl_app where app = $1`, [app])).rows[0]
   if (!row || row.client_id !== clientId) throw new ManifestError(403, "forbidden")
   if (!row.manifest) throw new ManifestError(404, "not_found")
   const body = normalizeManifest(row.manifest)
   return { body, etag: etag(body) }
 }
-export async function registerApp(app: string, clientId: string, body: unknown, headers: Record<string, string | undefined>) {
+export async function registerApp(app: string, clientId: string, body: unknown, headers: Record<string, string | undefined>, expectedSource?: string, authorize?: (c: Reader) => Promise<boolean>) {
+  if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
   const c = await pool.connect()
   try {
     await c.query("begin")
-    const row = (await c.query<{ client_id: string; manifest: Manifest | null }>(`select client_id, manifest from acl_app where app = $1 for update`, [app])).rows[0]
+    await c.query(`select revision from acl_revision where one for update`)
+    const row = (await c.query<{ client_id: string; manifest: Manifest | null; registry_url: string | null }>(`select client_id, manifest, registry_url from acl_app where app = $1 for update`, [app])).rows[0]
     if (!row || row.client_id !== clientId) throw new ManifestError(403, "forbidden")
+    if (expectedSource !== undefined && row.registry_url !== expectedSource) throw new ManifestError(412, "registry_changed")
+    if (authorize && !await authorize(c)) throw new ManifestError(403,"forbidden")
     const previous = row.manifest ? normalizeManifest(row.manifest) : null
     const match = headers["if-match"], none = headers["if-none-match"]
     if (!match && !none) throw new ManifestError(428, "precondition_required")
@@ -212,7 +229,8 @@ export async function registerApp(app: string, clientId: string, body: unknown, 
     const grants = (await c.query<{ permission: string }>(`select permission from "organizationRole"`)).rows.map((r) => JSON.parse(r.permission) as Perms)
     // Tenant owners/admins grant the catalog implicitly; removal also affects those existing role grants.
     const builtinGranted = !!(await c.query(`select 1 from member where role ~ '(^|,)(owner|admin)(,|$)' limit 1`)).rowCount
-    const affected = removed.filter((p) => builtinGranted || grants.some((g) => g[p.slice(0, p.lastIndexOf(":"))]?.includes(p.slice(p.lastIndexOf(":") + 1))))
+    const templates = (await c.query<{ permissions: string[] }>(`select permissions from acl_template`)).rows
+    const affected = removed.filter((p) => builtinGranted || templates.some((t) => t.permissions.includes(p)) || grants.some((g) => g[p.slice(0, p.lastIndexOf(":"))]?.includes(p.slice(p.lastIndexOf(":") + 1))))
     const confirmations = body as { confirm_removals?: string[]; confirm_restores?: string[] }
     if (affected.some((p) => !confirmations.confirm_removals?.includes(p))) throw new ManifestError(409, "removal_unconfirmed", "permissions still granted by roles", { permissions: affected })
     const tombstones = (await c.query<{ permission: string }>(`select permission from acl_tombstone where app = $1`, [app])).rows.map((r) => r.permission)
@@ -230,14 +248,17 @@ export async function registerApp(app: string, clientId: string, body: unknown, 
   } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
 }
 
-export async function setCeiling(orgId: string, permissions: Perms, actor: string) {
+export async function setCeiling(orgId: string, permissions: Perms, actor: string, userId?: string) {
   const c = await pool.connect()
   try {
     await c.query("begin")
+    await c.query(`select revision from acl_revision where one for update`)
+    if (userId && !await platformCapability(userId,"auth:org.ceiling:manage",c)) { await c.query("rollback");return false }
     await c.query(`delete from acl_org_ceiling where org_id = $1`, [orgId])
     for (const [r, acts] of Object.entries(permissions)) for (const a of acts) await c.query(`insert into acl_org_ceiling values ($1,$2,$3)`, [orgId, r, a])
     await c.query(`insert into acl_audit (actor, what, detail) values ($1,'ceiling',$2)`, [actor, JSON.stringify({ orgId, permissions })])
     await c.query("commit")
+    return true
   } catch (e) {
     await c.query("rollback")
     throw e
@@ -336,14 +357,23 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
       const { rows: dyn } = await c.query<{ role: string; permission: string; sub: boolean | null }>(
         `select role, permission, "appliesToDescendants" sub from "organizationRole" where "organizationId" = $1 and role = any($2)`, [m.id, names])
       for (const n of names) {
-        const st = (roles as Record<string, { statements: Perms }>)[n]?.statements
-        if (st) add("org", n, Object.entries(st).flatMap(([r, acts]) => acts.map((a) => `${r}:${a}`)))
+        const st = ({ owner: ownerAc, admin: adminAc, member: memberAc } as Record<string, { statements: Record<string, readonly string[]> }>)[n]?.statements
+        if (st) {
+          add("org", n, Object.entries(st).flatMap(([r, acts]) => acts.map((a) => `${r}:${a}`)))
+          // Current application grants come from this same snapshot, never another process's role cache.
+          if (n === "owner" || n === "admin") add("org", n, known)
+        }
       }
       for (const d of dyn) add(d.sub ? "subtree" : "org", d.role, Object.entries(JSON.parse(d.permission) as Perms).flatMap(([r, acts]) => acts.map((a) => `${r}:${a}`)))
+      const { rows: linked } = await c.query<{ id: string; permissions: string[] }>(
+        `select t.id, t.permissions from acl_attachment a join acl_template t on t.org_id = a.org_id and t.id = a.template_id
+         join member m on m.id = a.member_id and m."organizationId" = a.org_id
+         where a.org_id = $1 and m."userId" = $2`, [m.id, userId])
+      for (const t of linked) add("org", `template_${t.id}`, t.permissions.filter((p) => !/^(auth|platform|system):/.test(p)))
     }
     const allowed = await onPath(ancestry.path)
     for (const scope of ["org", "subtree"] as const) {
-      const permissions = [...groups[scope].perms].filter((p) => known.has(p) && prefixes.some((x) => p.startsWith(x)) && allowed(p)).sort()
+      const permissions = [...groups[scope].perms].filter((p) => known.has(p) && (m.id === pid || (!/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p))) && prefixes.some((x) => p.startsWith(x)) && allowed(p)).sort()
       if (!permissions.length) continue
       out.push({ id: m.id, slug: m.slug, name: m.name, kind: m.kind ?? "partner", parent_id: m.parent_id, path: ancestry.path, scope, roles: [...new Set(groups[scope].roles)].sort(), permissions })
     }

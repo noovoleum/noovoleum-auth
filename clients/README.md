@@ -32,6 +32,16 @@ allowed := noovauth.Can(orgs, requestedOrgID, "dashboard:box:read", facts)
 
 Do not ignore errors (abbreviated Go fragment above demonstrates signatures only). Scope every data query by the requested org ID after authorization. No browser token storage. Roles and slugs are display data, never authority.
 
+## Current authorization engine extensions
+
+For ordinary protected operations use TS `NoovAuth.authorize(token, audience, org, permission)` or Go `Client.Authorize(ctx, cache, token, audience, org, permission)`. These fetch **current server authority**, then enforce locally for at most 30 seconds from request start and never beyond JWT expiry. They do not rebuild authority from JWT grants. Share one SDK/cache within a service instance; each replica owns its own cache. Start TS `watchAuthorizationChanges(onError)` (returns a shutdown function), or Go `WatchAuthorizationChanges(ctx, cache, onError)` in an application-owned goroutine. Signed app-scoped invalidations use authenticated bounded long-poll (8 seconds) woken by transactional PostgreSQL NOTIFY. Each server shares one ephemeral listener across at most 128 waits (4 per client); excess requests degrade to immediate polling. Explicit five-second polling fallback: TS watcher `{poll:true}` second argument, Go watcher final `true` argument. Sync methods remain immediate by default. Watcher cancellation aborts held requests and listeners close when idle. Changes/reset clear local authority and never renew leases. Restart starts empty. Outages after the hard lease expires return errors, never JWT fallback. Applications must treat errors as deny and scope every database query to the authorized org.
+
+Continue using `decide`/`Decide` for sensitive writes and execution boundaries: cached authorization does not promise immediate partition revocation. `can`/`Can` remains the explicit offline JWT-snapshot API, not a current-revocation API.
+
+Both SDKs expose `CreateApp`/`createApp`, `UpdateApp`/`updateApp`, rotation/revoke-old, template/attachment methods and the `Administer`/`administer` session adapter. Administrative calls require the actual operator session, not app credentials. For registry pull, pass the current manifest CAS header and explicit removal/restore confirmations through the adapter; source documents cannot confirm their own removals. Serve `protectedResourceMetadata`/`ProtectedResourceMetadata` on the application's RFC 9728 protected-resource metadata route; serve the separate Noovoleum manifest convention at `/.well-known/permissions.json`.
+
+See [engine interfaces and operator requirements](../contract/ENGINE-IMPLEMENTATION.md). Notifications are a Noovoleum extension, **not CAEP/SSF conformance**. Station/pricing approval workflows and values remain application-owned and deferred; no template bypasses their restriction.
+
 ## Verification and authorization
 
 - `verifyAccessToken` / `VerifyAccessToken` and machine counterparts accept pinned issuer, application audience, and local JWKS or canonical JWKS URL. ES256 only by default; EdDSA requires explicit opt-in.

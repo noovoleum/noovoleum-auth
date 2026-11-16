@@ -39,12 +39,12 @@ Apps check the permission in the token and filter data by the org id. They never
 5. Verify every access token locally: signature via JWKS (cache it; refetch once on an unknown \`kid\`),
    \`iss\` = issuer, \`aud\` = your audience, \`exp\` with ≤ 30 s leeway. Reject anything else with 401.
 
-Access token claims (per org, only the permissions **for the app the token is for**):
+Access token claims (per org, only the permissions **for the app the token is for**). The company nonprod origin below is an example target, **not live**:
 
 \`\`\`json
 {
-  "iss": "https://noov-auth.entelechia.cloud/api/auth",
-  "aud": "https://noov-auth.entelechia.cloud/apps/nexus",
+  "iss": "https://auth.noovoleum.dev/api/auth",
+  "aud": "https://auth.noovoleum.dev/apps/nexus",
   "sub": "u_8f2...", "azp": "nexus-client-id", "exp": 1762100000,
   "email": "staff@agrinas.test",
   "orgs": [
