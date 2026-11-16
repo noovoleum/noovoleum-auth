@@ -18,7 +18,10 @@ const NAV = [
   { to: "/dev", label: "Overview", icon: Boxes, end: true },
   { to: "/dev/design-system", label: "Design system", icon: Palette },
   { to: "/dev/docs", label: "Docs", icon: BookOpen },
-  { to: "/docs", label: "API reference", icon: FileCode2, external: true },
+] as const
+
+const EXTERNAL_NAV = [
+  { href: "/docs", label: "API reference", icon: FileCode2 },
 ] as const
 
 export function DevLayout() {
@@ -34,22 +37,21 @@ export function DevLayout() {
           <Boxes className="size-4 text-primary" /> Dev
         </span>
         <nav className="ml-6 flex items-center gap-1">
-          {NAV.map((n) =>
-            n.external ? (
-              <a key={n.to} href={n.to} target="_blank" rel="noreferrer"
-                className="flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground">
-                <n.icon className="size-4" /> {n.label}
-              </a>
-            ) : (
-              <Link key={n.to} to={n.to} activeOptions={{ exact: "end" in n ? n.end : false }}
-                className={({ isActive }) => cn(
-                  "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm",
-                  isActive ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                )}>
-                <n.icon className="size-4" /> {n.label}
-              </Link>
-            ),
-          )}
+          {NAV.map((n) => (
+            <Link key={n.to} to={n.to} activeOptions={{ exact: "end" in n ? n.end : false }}
+              className={({ isActive }) => cn(
+                "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm",
+                isActive ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground",
+              )}>
+              <n.icon className="size-4" /> {n.label}
+            </Link>
+          ))}
+          {EXTERNAL_NAV.map((n) => (
+            <a key={n.href} href={n.href} target="_blank" rel="noreferrer"
+              className="flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground">
+              <n.icon className="size-4" /> {n.label}
+            </a>
+          ))}
         </nav>
         <div className="ml-auto flex items-center gap-2">
           <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide text-muted-foreground">

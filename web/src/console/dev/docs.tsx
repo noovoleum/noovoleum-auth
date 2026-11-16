@@ -21,33 +21,33 @@ function parse(md: string): Block[] {
   const lines = md.split("\n")
   let i = 0
   while (i < lines.length) {
-    const line = lines[i]
+    const line = lines[i]!
     if (line.startsWith("```")) {
       const buf: string[] = []
       i++
-      while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++])
+      while (i < lines.length && !lines[i]!.startsWith("```")) buf.push(lines[i++]!)
       i++
       blocks.push({ kind: "code", text: buf.join("\n") })
       continue
     }
     const h = /^(#{1,4})\s+(.*)$/.exec(line)
-    if (h) { blocks.push({ kind: "h", level: h[1].length, text: h[2] }); i++; continue }
+    if (h) { blocks.push({ kind: "h", level: h[1]!.length, text: h[2]! }); i++; continue }
     if (/^(-{3,}|\*{3,})\s*$/.test(line)) { blocks.push({ kind: "hr" }); i++; continue }
     if (/^\s*[-*]\s+/.test(line)) {
       const items: string[] = []
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*[-*]\s+/, ""))
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i]!)) items.push(lines[i++]!.replace(/^\s*[-*]\s+/, ""))
       blocks.push({ kind: "ul", items })
       continue
     }
     if (/^\s*\d+[.)]\s+/.test(line)) {
       const items: string[] = []
-      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*\d+[.)]\s+/, ""))
+      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i]!)) items.push(lines[i++]!.replace(/^\s*\d+[.)]\s+/, ""))
       blocks.push({ kind: "ol", items })
       continue
     }
     if (line.trim() === "") { i++; continue }
     const buf: string[] = []
-    while (i < lines.length && lines[i].trim() !== "" && !/^(#{1,4}\s|```|\s*[-*]\s|\s*\d+[.)]\s)/.test(lines[i])) buf.push(lines[i++])
+    while (i < lines.length && lines[i]!.trim() !== "" && !/^(#{1,4}\s|```|\s*[-*]\s|\s*\d+[.)]\s)/.test(lines[i]!)) buf.push(lines[i++]!)
     blocks.push({ kind: "p", text: buf.join(" ") })
   }
   return blocks

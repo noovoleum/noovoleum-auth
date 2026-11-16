@@ -1,8 +1,8 @@
 import { useState } from "react"
 import type { ReactNode } from "react"
 import {
-  AlertCircle, ArrowRight, Bell, CheckCircle2, ChevronRight, Copy, Download,
-  Eye, Loader2, Pencil, Plus, RefreshCw, Search, Terminal, Trash2, Wifi, WifiOff,
+  AlertCircle, ArrowRight, Bell, Calendar, CheckCircle2, ChevronRight, Copy, Download,
+  Eye, Loader2, Pencil, Plus, RefreshCw, Search, Settings, Terminal, Trash2, Upload, Wifi, WifiOff,
 } from "lucide-react"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"

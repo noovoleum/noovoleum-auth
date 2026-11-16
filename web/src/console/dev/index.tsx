@@ -1,6 +1,5 @@
 import { Link } from "@tanstack/react-router"
 import { FileCode2, BookOpen, Palette, ImageIcon } from "lucide-react"
-
 const CARDS = [
   {
     to: "/dev/design-system",
@@ -59,5 +58,3 @@ export function DevIndex() {
   )
 }
 
-// Icon import kept for the layout nav; Boxes is used by DevLayout's header too.
-export { Boxes }
