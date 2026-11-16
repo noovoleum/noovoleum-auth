@@ -11,7 +11,7 @@ export const origin = new URL(issuer).origin
 // m5: a dedicated secret, so rotating BETTER_AUTH_SECRET (cookies/HMAC) never makes signing keys undecryptable.
 const secret = () => process.env.KEY_ENCRYPTION_SECRET ?? process.env.BETTER_AUTH_SECRET!
 /** M2 belt: only token types we issue get signed (access, ID, logout). */
-const ISSUED_TYP = new Set(["at+jwt", "JWT", "logout+jwt", undefined])
+const ISSUED_TYP = new Set(["at+jwt", "JWT", "logout+jwt", "noov-invalidation+jwt", undefined])
 const imported = new Map<string, CryptoKey | Uint8Array>()
 
 export async function migrateKeys() {
@@ -66,6 +66,8 @@ export async function sign(payload: JWTPayload, header?: { typ?: string; cty?: s
 }
 
 /** jwt.jwt.sign: payload and typ unchanged; newest key with not_before <= now; none eligible -> throw. */
+export const signNotification = (payload: JWTPayload) => signRaw(payload, { typ: "noov-invalidation+jwt" })
+
 async function signRaw(payload: JWTPayload, header?: { typ?: string; cty?: string }) {
   const { rows: [k] } = await pool.query<{ kid: string; private_jwk: string }>(
     `select kid, private_jwk from signing_key where not_before <= now() order by not_before desc, created_at desc limit 1`)

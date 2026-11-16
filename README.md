@@ -53,6 +53,15 @@ Contract tags (`contract-vX.Y.Z`) describe wire compatibility and never publish 
 ## Build and run
 `bun install && bun run build`, then `node dist/server/server/main.js` (or the Dockerfile). Docs at `/docs`.
 
-## Hosted demo (Terminus)
-`sh deploy-demo.sh` → postgres container `noov-auth-demo-pg` (:55440), `noov-auth-demo-auth.service` (:3998), `noov-auth-demo-mock.service` (:4001, `demo/bff.ts`: Nexus, Warden, Wellspring, ucoapp admin as real OIDC clients that register their permissions at start-up and enforce token permissions per org).
-Secrets + demo password: `~/.config/noov/noov-auth-demo.env` (0600). Public: https://noov-auth.entelechia.cloud (`/apps/` → mocks, rest → auth), public (no Cloudflare Access; demo accounts only). `node demo-check.mjs` = 21 end-to-end checks against the local ports (login, permissions, org scoping, refresh rotation, logout revocation, docs).
+## Company nonprod foundation (not live)
+`https://auth.noovoleum.dev` is the planned company target, not a deployed endpoint.
+See [foundation and release holds](contract/NONPROD-FOUNDATION.md). Bun 1.4.4 builds
+standalone Node 24 server/CLI and web assets. The container runs as `node`.
+`DB_POOL_MAX` defaults to 10 and accepts integers 1–100; the planned nonprod runtime
+uses 2 plus one dedicated LISTEN connection. Owner migrations use pool 1 while runtime is quiesced.
+
+The old demo scripts and `deploy/fxcluster` are historical, operator-only material,
+not the company deployment path. No development runtime is permitted on Terminus;
+fxbuilder/fxcompute remain suspended. Existing private runtime configuration must
+not be overwritten with examples or the planned company issuer. UI mockups remain
+unapproved concepts; dev API/design-board delivery is separate scope.

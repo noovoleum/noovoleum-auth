@@ -1,6 +1,9 @@
 import { compactVerify, createLocalJWKSet, createRemoteJWKSet, importJWK, importPKCS8, SignJWT, type JSONWebKeySet } from 'jose';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
+export type AppOnboarding = {audience:string;redirects:string[];registry_url?:string};
+export type AppUpdate = {disabled?:boolean;redirects?:string[];registry_url?:string|null};
+export type PolicyTemplate = {name:string;permissions:string[];version:number};
 export type Org = {id:string;slug:string;name:string;kind:string;parent_id:string|null;path:string[];scope:string;roles:string[];permissions:string[]};
 export type Claims = {iss:string;sub:string;aud:string|string[];azp:string;client_id:string;iat:number;exp:number;jti:string;nv:string;orgs?:Org[];orgs_overflow?:boolean;[key:string]:unknown};
 export type Options = {issuer:string;audience:string;jwks:JSONWebKeySet|URL;now?:number;algorithms?:('ES256'|'EdDSA')[]};
@@ -13,6 +16,7 @@ const fail = (code:string):never => { throw new Error(code); };
 const id = (x:unknown):x is string => typeof x==='string' && /^[A-Za-z0-9_-]{1,64}$/.test(x);
 const str = (x:unknown):x is string => typeof x==='string' && x.length>0;
 const integer = (x:unknown):x is number => Number.isSafeInteger(x);
+const revisionOK = (x:unknown):x is string => typeof x==='string' && /^(0|[1-9][0-9]{0,18})$/.test(x) && BigInt(x)<=9223372036854775807n;
 const strings = (x:unknown):x is string[] => Array.isArray(x) && x.every(y=>typeof y==='string');
 export const permission = (x:unknown):x is string => typeof x==='string' && Buffer.byteLength(x)<=128 && /^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$/.test(x);
 const uri = (x:unknown) => typeof x==='string' && /^https:\/\/[^\s]+$/.test(x);
@@ -99,15 +103,24 @@ async function boundedText(r:Response,limit:number):Promise<string>{
  try{for(;;){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>limit){await reader.cancel();fail('body_limit');}chunks.push(value);}}finally{reader.releaseLock();}
  return Buffer.concat(chunks).toString('utf8');
 }
+// Only security-relevant known event fields participate; object key order/extensions do not.
+export function sameChangeEvents(a:unknown,b:unknown):boolean {
+  return Array.isArray(a)&&Array.isArray(b)&&a.length===b.length&&a.every((e,i)=>
+    e&&b[i]&&revisionOK(e.revision)&&typeof e.kind==='string'&&e.revision===b[i].revision&&e.kind===b[i].kind);
+}
 export class NoovAuth {
   #env:Record<string,string|undefined>;
-  #config:{fetch?:typeof fetch;log?:(message:string)=>void};
+  #config:{fetch?:typeof fetch;log?:(message:string)=>void;jwks?:JSONWebKeySet};
   #tokens=new Map<string,{transport:Transport;until:number}>();
   #pending=new Map<string,Promise<Transport>>();
-  private constructor(env:Record<string,string|undefined>,config:{fetch?:typeof fetch;log?:(message:string)=>void}){this.#env=env;this.#config=config;}
+  #authorization=new Map<string,{permissions:readonly string[];until:number;monotonicUntil:number;revision:string}>();
+  #fills=new Map<string,{count:number;revision:bigint}>();
+  #revision:string|undefined;
+  #generation=0;
+  private constructor(env:Record<string,string|undefined>,config:{fetch?:typeof fetch;log?:(message:string)=>void;jwks?:JSONWebKeySet}){this.#env=env;this.#config=config;}
   toJSON(){return {type:'NoovAuth',credentials:'[REDACTED]'};}
   [Symbol.for('nodejs.util.inspect.custom')](){return this.toJSON();}
-  static fromEnv(env:Record<string,string|undefined>=process.env,config:{fetch?:typeof fetch;log?:(message:string)=>void}={}){
+  static fromEnv(env:Record<string,string|undefined>=process.env,config:{fetch?:typeof fetch;log?:(message:string)=>void;jwks?:JSONWebKeySet}={}){
     for(const k of ['ISSUER','APP','CLIENT_ID'])if(!str(env['NOOV_AUTH_'+k]))fail('missing_NOOV_AUTH_'+k);
     if(!env.NOOV_AUTH_CLIENT_SECRET&&!env.NOOV_AUTH_CLIENT_KEY)fail('missing_NOOV_AUTH_CLIENT_SECRET_or_KEY');
     if(!uri(env.NOOV_AUTH_ISSUER)||!id(env.NOOV_AUTH_CLIENT_ID)||!/^[a-z][a-z0-9_-]{1,31}$/.test(env.NOOV_AUTH_APP!))fail('environment');
@@ -153,8 +166,69 @@ export class NoovAuth {
       }
     }
   }
-  verifyAccessToken(token:string,audience:string){return verifyAccessToken(token,{issuer:this.#env.NOOV_AUTH_ISSUER!,audience,jwks:new URL(this.#env.NOOV_AUTH_ISSUER!+'/jwks')});}
+  verifyAccessToken(token:string,audience:string){return verifyAccessToken(token,{issuer:this.#env.NOOV_AUTH_ISSUER!,audience,jwks:this.#config.jwks??new URL(this.#env.NOOV_AUTH_ISSUER!+'/jwks')});}
   async decide(userToken:string,org:string,p:string){return decide(await this.#credentials('/v1/decisions'),userToken,org,p);}
+  /** Mount on the RESOURCE server's RFC 9728 well-known route; permissions manifest remains separate. */
+  protectedResourceMetadata(audience:string){if(!uri(audience))fail('audience');return {resource:audience,authorization_servers:[this.#env.NOOV_AUTH_ISSUER!],bearer_methods_supported:['header']};}
+  /** Instance-local enforcement: current server authority, never grants embedded in an old JWT. */
+  async authorize(userToken:string,audience:string,org:string,p:string):Promise<boolean>{
+    if(!id(org)||!permission(p))fail('authorization_input');
+    const started=Date.now()/1000,monotonicStart=performance.now(),generation=this.#generation;
+    const claims=await this.verifyAccessToken(userToken,audience);
+    if(claims.azp!==this.#env.NOOV_AUTH_CLIENT_ID)fail('client_binding');
+    const key=createHash('sha256').update(userToken).digest('hex')+':'+org;
+    const cached=this.#authorization.get(key);
+    if(cached&&performance.now()<cached.monotonicUntil&&Date.now()/1000<cached.until&&Date.now()/1000<claims.exp)return cached.permissions.includes(p);
+    let fill=this.#fills.get(key);
+    if(!fill){if(this.#fills.size>=1024)fail('authorization_capacity');fill={count:0,revision:BigInt(cached?.revision??'0')};this.#fills.set(key,fill);}
+    fill.count++;
+    this.#authorization.delete(key);
+    try {
+    const {body:b}=await request(await this.#credentials('/v1/decisions'),'/v1/engine/authorization',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token:userToken,org})});
+    if(b.subject!==claims.sub||b.client_id!==claims.azp||b.audience!==audience||b.org!==org||!strings(b.permissions)||!b.permissions.every(permission)||!integer(b.expires_at)||!revisionOK(b.revision))fail('authorization_response');
+    const until=Math.min(started+30,claims.exp,b.expires_at);
+    if(performance.now()>=monotonicStart+30000||Date.now()/1000>=until||generation!==this.#generation||BigInt(b.revision)<fill.revision||(this.#revision!==undefined&&BigInt(b.revision)<BigInt(this.#revision)))fail('authorization_expired');
+    fill.revision=BigInt(b.revision);
+    // No mutation of returned grants; bound memory independently of token churn.
+    if(this.#authorization.size>=1024)this.#authorization.clear();
+    this.#authorization.set(key,{permissions:Object.freeze([...b.permissions]),until,monotonicUntil:monotonicStart+Math.max(0,until-started)*1000,revision:b.revision});
+    return b.permissions.includes(p);
+    } finally { if(--fill.count===0)this.#fills.delete(key); }
+  }
+  /** Immediate deterministic sync, or bounded wakeup when wait=true. Failure never renews authority. */
+  async syncAuthorizationChanges(options:{wait?:boolean;signal?:AbortSignal}={}):Promise<void>{
+    const before=this.#revision??'0';
+    const {body:b}=await request(await this.#credentials('/v1/decisions'),'/v1/engine/changes?after='+before+(options.wait?'&wait=8':''),{signal:options.signal});
+    if(!revisionOK(b.revision)||b.app!==this.#env.NOOV_AUTH_APP||typeof b.reset!=='boolean'||!Array.isArray(b.events)||typeof b.notification!=='string')fail('change_response');
+    // Authenticated transport is authoritative; signed envelope also binds issuer/client and the exact response.
+    const jwksURL=this.#env.NOOV_AUTH_ISSUER!+'/jwks';
+    let keys=remote.get(jwksURL);if(!keys){keys=createRemoteJWKSet(new URL(jwksURL));remote.set(jwksURL,keys);}
+    const {payload,protectedHeader}=await compactVerify(b.notification,this.#config.jwks?createLocalJWKSet(this.#config.jwks):keys,{algorithms:['ES256']});
+    const n=strictJSON(Buffer.from(payload).toString('utf8')),now=Date.now()/1000;
+    if(protectedHeader.typ!=='noov-invalidation+jwt'||n.iss!==this.#env.NOOV_AUTH_ISSUER||n.aud!==this.#env.NOOV_AUTH_CLIENT_ID||!integer(n.exp)||!integer(n.iat)||n.exp<=now||n.exp>n.iat+30||n.iat>now+5||n.app!==b.app||n.revision!==b.revision||n.reset!==b.reset||!sameChangeEvents(n.events,b.events))fail('change_signature');
+    if(options.signal?.aborted)throw options.signal.reason;
+    if(this.#revision!==undefined&&BigInt(b.revision)<BigInt(this.#revision))fail('change_replay');
+    if(this.#revision===undefined||b.reset||b.revision!==this.#revision){this.#authorization.clear();this.#generation++;}
+    this.#revision=b.revision;
+  }
+  /** Start once at boot in every replica; stop during shutdown. Outages do not renew authority. */
+  watchAuthorizationChanges(onError:(error:unknown)=>void=()=>{},options:{poll?:boolean}={}){
+    let stopped=false,timer:ReturnType<typeof setTimeout>|undefined;
+    const controller=new AbortController();
+    const tick=async()=>{let failed=false;try{await this.syncAuthorizationChanges({wait:!options.poll,signal:controller.signal});}catch(e){failed=true;if(!stopped)onError(e);}finally{if(!stopped)timer=setTimeout(tick,failed||options.poll?5000:100);}};
+    void tick();return ()=>{stopped=true;controller.abort();if(timer)clearTimeout(timer);};
+  }
+  /** Session adapter for app administrative lifecycle/policies; caller supplies cookie and canonical Origin. */
+  createApp(headers:Record<string,string>,app:string,input:AppOnboarding){return this.administer(headers,'/apps/'+encodeURIComponent(app),'POST',input);}
+  updateApp(headers:Record<string,string>,app:string,input:AppUpdate){return this.administer(headers,'/apps/'+encodeURIComponent(app),'PATCH',input);}
+  rotateAppSecret(headers:Record<string,string>,app:string){return this.administer(headers,'/apps/'+encodeURIComponent(app)+'/rotate-secret','POST',{});}
+  revokeOldAppSecret(headers:Record<string,string>,app:string){return this.administer(headers,'/apps/'+encodeURIComponent(app)+'/revoke-old','POST',{});}
+  putPolicyTemplate(headers:Record<string,string>,org:string,id:string,input:PolicyTemplate){return this.administer(headers,'/orgs/'+encodeURIComponent(org)+'/templates/'+encodeURIComponent(id),'PUT',input);}
+  attachPolicyTemplate(headers:Record<string,string>,org:string,id:string,member:string,attached=true){return this.administer(headers,'/orgs/'+encodeURIComponent(org)+'/templates/'+encodeURIComponent(id)+'/members/'+encodeURIComponent(member),attached?'PUT':'DELETE',attached?{}:undefined);}
+  async administer(sessionHeaders:Record<string,string>,path:string,method='GET',body?:unknown,preconditions:Record<string,string>={}){
+    if(!/^\/(apps(?:\/|$)|orgs\/)/.test(path)||path.includes('..')||path.includes('?')||path.includes('#'))fail('admin_path');
+    return (await request({baseURL:new URL(this.#env.NOOV_AUTH_ISSUER!).origin,token:'',fetch:this.#config.fetch},'/v1/engine'+path,{method,headers:{...sessionHeaders,...preconditions,'content-type':'application/json',origin:new URL(this.#env.NOOV_AUTH_ISSUER!).origin},...(body!==undefined?{body:JSON.stringify(body)}:{})})).body;
+  }
 }
 async function request(t:Transport,path:string,init:RequestInit={}) {
   const r=await (t.fetch??fetch)(new URL(path,t.baseURL),{...init,redirect:'error',signal:init.signal??AbortSignal.timeout(10000),headers:{Authorization:`Bearer ${t.token}`,...init.headers}});

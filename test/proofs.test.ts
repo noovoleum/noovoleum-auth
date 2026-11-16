@@ -1,12 +1,32 @@
 // Contract §15 spike proofs P1..P7 against a real server + Postgres. Run: `bun run proofs`.
-// Starts a throwaway postgres:16 container (unique port) and the built server (dist/), removes both afterwards.
+// Starts PROOFS_PG_IMAGE (default postgres:16) on a unique port and the built server; removes both afterwards.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { createHash, randomBytes } from "node:crypto"
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, SignJWT } from "jose"
 import pg from "pg"
 
+// External mode accepts only an owned, empty, loopback-forwarded disposable fixture descriptor.
+const externalFixture = process.env.PROOFS_PG_FIXTURE
+  ? await (async()=>{
+      const {stat,readFile}=await import("node:fs/promises"),p=process.env.PROOFS_PG_FIXTURE!
+      const st=await stat(p)
+      if(st.uid!==process.getuid?.() || (st.mode&0o077)!==0)throw new Error("fixture descriptor must be owner-only")
+      const f=JSON.parse(await readFile(p,"utf8")),u=new URL(f.url)
+      if(f.kind!=="noov-auth-disposable-pg-v1" || !/^noov-auth-proof-[a-f0-9]{12}$/.test(f.namespace)
+        || !/^[a-f0-9-]{36}$/.test(f.namespace_uid) || !/^[a-f0-9]{32}$/.test(f.token)
+        || u.protocol!=="postgres:" || u.hostname!=="127.0.0.1" || !u.port || u.search || u.hash
+        || u.pathname!=="/noov_proofs_"+f.token || !/^\d+$/.test(f.system_identifier))throw new Error("unsafe fixture descriptor")
+      return f as {url:string;namespace:string;namespace_uid:string;token:string;system_identifier:string}
+    })() : undefined
+let externalValidated=false
+const PG_IMAGE = process.env.PROOFS_PG_IMAGE ?? "postgres:16"
 const PG_PORT = 56000 + Math.floor(Math.random() * 900)
 const PORT = 47000 + Math.floor(Math.random() * 900)
+const REG_PORT = 49000 + Math.floor(Math.random() * 900)
+const REG_SOURCE = `https://registry.test:${REG_PORT}/.well-known/permissions.json`
+const REG_DIR = `${process.env.TMPDIR}/noov-registry-${REG_PORT}`
+let registryServer: ReturnType<typeof Bun.spawn> | undefined
+const registryMode = (mode: string, body: unknown) => Bun.write(`${REG_DIR}/mode.json`,JSON.stringify({mode,body}))
 const PGC = `noov-proofs-pg-${PG_PORT}`
 const APP_ROLE = "noov_app" // M6: runtime role (DML only); the postgres superuser plays the migration role
 const PW = "correct-horse-battery"
@@ -17,13 +37,13 @@ const ISSUER = `https://auth.localhost:${PORT}/api/auth`
 const ORIGIN = new URL(ISSUER).origin
 const BASE = `http://127.0.0.1:${PORT}`
 const AUD = "https://nexus.test", AUD_B = "https://warden.test"
-const DB = `postgres://postgres:pw@127.0.0.1:${PG_PORT}/postgres`
+const DB = externalFixture?.url ?? `postgres://postgres:pw@127.0.0.1:${PG_PORT}/postgres`
 const env: Record<string, string> = {
   ...(process.env as Record<string, string>), DATABASE_URL: DB, PORT: String(PORT), PASSWORD: PW,
   BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "http",
-  COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE,
+  COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0",
 }
 const appUrl = () => env.DATABASE_URL.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
 const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
@@ -117,11 +137,24 @@ let ids: Record<string, string> = {}
 const ORG = (slug: string) => q<{ id: string }>(`select id from organization where slug = $1`, [slug]).then((r) => r[0]!.id)
 
 beforeAll(async () => {
-  await sh(["docker", "run", "-d", "--rm", "--name", PGC, "-e", "POSTGRES_PASSWORD=pw", "-p", `127.0.0.1:${PG_PORT}:5432`, "postgres:16"])
+  const hostNetwork = process.env.PROOFS_HOST_NETWORK === "1"
+  if (!externalFixture) {
+  await sh(["docker", "run", "-d", "--rm", "--name", PGC, "-e", "POSTGRES_PASSWORD=pw", ...(hostNetwork ? ["--network","host",PG_IMAGE,"-c",`port=${PG_PORT}`,"-c","listen_addresses=127.0.0.1"] : ["-p",`127.0.0.1:${PG_PORT}:5432`,PG_IMAGE])])
   for (let i = 0; ; i++) {
-    try { await sh(["docker", "exec", PGC, "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]); break } catch (e) { if (i > 60) throw e; await Bun.sleep(500) }
+    try { await sh(["docker", "exec", PGC, "pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-p", String(hostNetwork ? PG_PORT : 5432)]); break } catch (e) { if (i > 60) throw e; await Bun.sleep(500) }
+  }
   }
   db = new pg.Pool({ connectionString: DB, max: 3 })
+  if(externalFixture){
+    const f=externalFixture
+    const marker=(await db.query(`select token,namespace,namespace_uid from proof_fixture_owner`)).rows
+    const identity=(await db.query(`select system_identifier::text id from pg_control_system()`)).rows[0]
+    const tables=(await db.query(`select tablename from pg_tables where schemaname='public'`)).rows
+    if(marker.length!==1 || marker[0].token!==f.token || marker[0].namespace!==f.namespace || marker[0].namespace_uid!==f.namespace_uid
+      || identity.id!==f.system_identifier || tables.length!==1 || tables[0].tablename!=="proof_fixture_owner")throw new Error("fixture identity/empty database guard refused")
+    externalValidated=true
+    console.log("OWNED_PG_FIXTURE",f.namespace,f.namespace_uid,identity.id)
+  }
   await db.query(`create role ${APP_ROLE} login password '${APP_ROLE}-pw'`)
   for (const [e, n, r] of [["admin@noov.test", "Platform Admin", "admin"], ["owner@agrinas.test", "Agrinas Owner"], ["staff@agrinas.test", "Agrinas Staff"],
     ["nobody@agrinas.test", "No Access"], ["owner@noov.test", "Platform-org tenant owner"], ["staff2@agrinas.test", "Second Staff"]]) await cli("user", e!, n!, ...(r ? [r] : []))
@@ -138,6 +171,21 @@ beforeAll(async () => {
   }
   nexus = await mk("nexus", AUD)
   warden = await mk("warden", AUD_B)
+  // Real HTTPS catalog with a test-only CA. TLS verification remains enabled in the production fetcher.
+  const {mkdir}=await import("node:fs/promises")
+  await mkdir(REG_DIR,{recursive:true,mode:0o700})
+  await sh(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-keyout",`${REG_DIR}/key.pem`,"-out",`${REG_DIR}/cert.pem`,"-days","1","-subj","/CN=registry.test","-addext","subjectAltName=DNS:registry.test"])
+  await registryMode("ok",{})
+  await Bun.write(`${REG_DIR}/server.mjs`, `import https from 'node:https';import fs from 'node:fs';const dir=${JSON.stringify(REG_DIR)};
+    https.createServer({key:fs.readFileSync(dir+'/key.pem'),cert:fs.readFileSync(dir+'/cert.pem')},(req,res)=>{
+      const m=JSON.parse(fs.readFileSync(dir+'/mode.json','utf8'));
+      if(m.mode==='redirect'){res.writeHead(302,{location:'http://169.254.169.254/latest/meta-data/'});res.end();return;}
+      if(m.mode==='timeout')return;
+      res.setHeader('content-type','application/json');res.end(m.mode==='oversize'?'x'.repeat(300000):JSON.stringify(m.body));
+    }).listen(${REG_PORT},'127.0.0.1');`)
+  registryServer=Bun.spawn([NODE,`${REG_DIR}/server.mjs`],{stdout:"ignore",stderr:"inherit"})
+  env.NODE_EXTRA_CA_CERTS=`${REG_DIR}/cert.pem`
+  env.REGISTRY_EGRESS_PINS=JSON.stringify({[`registry.test:${REG_PORT}`]:"127.0.0.1"})
   // M6: the server runs as the runtime role and does no DDL (cli above ran the migrations as the owner role).
   server = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" }, stdout: Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`), stderr: "inherit" })
   for (let i = 0; ; i++) {
@@ -166,9 +214,38 @@ beforeAll(async () => {
 }, 180_000)
 
 afterAll(async () => {
+  registryServer?.kill()
+  await import("node:fs/promises").then(({rm})=>rm(REG_DIR,{recursive:true,force:true}))
   server?.kill()
   await db?.end()
-  await sh(["docker", "rm", "-f", PGC]).catch(() => {})
+  if(!externalFixture)await sh(["docker", "rm", "-f", PGC]).catch(() => {})
+  else if(externalValidated)console.log("OWNED_PG_FIXTURE_COMPLETE",externalFixture.namespace) // creator deletes exact namespace after evidence collection
+})
+
+test("federation verified-email-only collision leaves actual user/account rows unchanged", async () => {
+  const uid = ids["owner@agrinas.test"]!
+  const original = (await q(`select "emailVerified" from "user" where id=$1`, [uid]))[0].emailVerified
+  try {
+    await qa(`update "user" set "emailVerified"=true where id=$1`, [uid])
+    const before = { users: await q(`select * from "user" order by id`), accounts: await q(`select * from account order by id`) }
+    // New process avoids the deliberately ended one-connection attribution pool in P3.
+    const p = Bun.spawn([process.execPath, "-e", `
+      const {auth}=await import("./server/auth.ts");
+      const {pool}=await import("./server/db.ts");
+      const {handleOAuthUserInfo}=await import("better-auth/oauth2");
+      try {
+        const result=await handleOAuthUserInfo({context:await auth.$context}, {
+          userInfo:{id:"unlinked-upstream-sub",email:"owner@agrinas.test",emailVerified:true,name:"Unlinked provider"},
+          account:{providerId:"authentik",accountId:"unlinked-upstream-sub"}
+        });
+        if(result.error!=="account not linked"||result.data!==null)throw new Error("email-only merge accepted");
+      } finally {await pool.end()}
+    `], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", ALLOW_DB_OWNER: "0" }, stdout: "pipe", stderr: "pipe" })
+    const [code, out, error] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()])
+    expect({ code, out, error: code === 0 ? "" : error }).toEqual({ code: 0, out: "", error: "" })
+    expect(await q(`select * from "user" order by id`)).toEqual(before.users)
+    expect(await q(`select * from account order by id`)).toEqual(before.accounts)
+  } finally { await qa(`update "user" set "emailVerified"=$2 where id=$1`, [uid, original]) }
 })
 
 // ---- P1 ------------------------------------------------------------------------------------------------------------
@@ -289,6 +366,10 @@ describe("P3 pooled-connection audit attribution (CONSOLE §4.2)", () => {
     const owner = await signIn(A_HOST, "owner@agrinas.test")
     const admin = await signIn(A_HOST, "admin@noov.test")
     const agr = await ORG("agrinas")
+    // The attribution check needs actual current capability, not the legacy global admin flag.
+    const platform=await ORG("noovoleum")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt")values('p3-platform',$1,$2,'platform_admin',now())`,[platform,ids["admin@noov.test"]])
+    await cli("ceiling","noovoleum",JSON.stringify({"*":["*"]}))
     const N = 12
     const start = Number((await q(`select coalesce(max(id),0)::int m from audit_event`))[0].m)
     await Promise.all(Array.from({ length: N }, (_, i) => {
@@ -308,6 +389,8 @@ describe("P3 pooled-connection audit attribution (CONSOLE §4.2)", () => {
     expect(roleRows.every((r) => r.actor === `user:${ids["owner@agrinas.test"]}` && r.operation === "POST /api/auth/organization/create-role")).toBe(true)
     expect(ceilRows.length).toBeGreaterThan(0)
     expect(ceilRows.every((r) => r.actor === `user:${ids["admin@noov.test"]}` && r.operation === "orgs.ceiling.set")).toBe(true)
+    await qa(`delete from member where id='p3-platform'`)
+    await cli("ceiling","noovoleum","{}")
     // The connection never carries context out of its transaction.
     const c = await db.connect()
     expect((await c.query(`select coalesce(current_setting('noov.actor', true), '') a`)).rows[0].a).toBe("")
@@ -755,13 +838,9 @@ describe("P9 delta closures (R-proofs-delta)", () => {
     expect((await q(`select count(*)::int n from member where "organizationId" = $1 and "userId" = $2`, [noov, ids["nobody@agrinas.test"]]))[0].n).toBe(0)
   })
   test("N2: platform roles pass catalog + ceiling (empty platform ceiling -> no auth:* permissions)", async () => {
-    const t = await token(warden, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
-    // register a tiny 'auth' catalog through a dedicated app (code-defined roles reference auth:*)
-    const authApp = JSON.parse(await cli("app", "create", "auth", "--audience", `${ORIGIN}/console`))
-    const at = await token({ id: authApp.client_id, secret: authApp.client_secret } as Client, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
-    let r = await register("auth", at.body.access_token, { org: ["read", "manage"] })
-    expect(r.status).toBe(200)
-    void t
+    // System capabilities are migration-owned, never registered by an application client.
+    expect((await q(`select client_id from acl_app where app='auth'`))[0].client_id).toBeNull()
+    expect((await q(`select count(*)::int n from acl_permission where app='auth' and resource='auth:org' and action='read'`))[0].n).toBe(1)
     const me = async () => {
       const jar = await signIn(A_HOST, "admin@noov.test")
       const body = await (await req(H(), "/v1/me", { jar })).json()
@@ -1146,4 +1225,314 @@ describe("P15 release metadata", () => {
     expect(publish).toContain('clients/ts/v$(node')
     expect(publish).not.toContain('tags: ["contract-v*"]')
   })
+})
+
+// ---- Engine extensions: real HTTP/PG and the shipping SDK ----------------------------------------------------------
+describe("P17 wakeup, replicas and bounded contention", () => {
+  test("transactional notifications wake every server; cancellation closes listener; partition leases expire; reads and writes remain bounded", async () => {
+    const {NoovAuth}=await import("../clients/ts/src/index.ts")
+    const secondPort=PORT+1000, secondBase=`http://127.0.0.1:${secondPort}`, host=new URL(ORIGIN).host
+    const second=Bun.spawn([NODE,"dist/server/server/main.js"],{env:{...env,DATABASE_URL:appUrl(),RUN_MIGRATIONS:"0",PORT:String(secondPort)},stdout:"ignore",stderr:"inherit"})
+    try {
+      for(let n=0;;n++){if(await fetch(secondBase+"/healthz").then(r=>r.ok).catch(()=>false))break;if(n>120)throw new Error("second replica unavailable");await Bun.sleep(100)}
+      const agr=await ORG("agrinas"),userToken=(await login(await signIn(A_HOST,"owner@agrinas.test"),nexus)).access_token
+      const jwks=await(await req(host,"/api/auth/jwks")).json()
+      const machine=(await token(nexus,{grant_type:"client_credentials",scope:"decisions",resource:`${ORIGIN}/v1/decisions`})).body.access_token
+      const current=async(base=BASE)=>(await(await fetch(base+"/v1/engine/changes",{headers:{host,authorization:`Bearer ${machine}`}})).json()).revision as string
+      const cursor=await current()
+      const wait=(base:string,after:string,signal?:AbortSignal)=>fetch(base+`/v1/engine/changes?after=${after}&wait=8`,{headers:{host,authorization:`Bearer ${machine}`},signal}).then(async r=>({status:r.status,body:await r.json()}))
+      const began=performance.now(),a=wait(BASE,cursor),b=wait(secondBase,cursor)
+      await Bun.sleep(250)
+      let settled=false;void a.then(()=>{settled=true});await Bun.sleep(100);expect(settled).toBe(false)
+      await qa(`update organization set status='suspended' where id=$1`,[agr])
+      const results=await Promise.all([a,b]);expect(results.every(r=>r.status===200&&BigInt(r.body.revision)>BigInt(cursor))).toBe(true)
+      expect(performance.now()-began).toBeLessThan(3000)
+      await qa(`update organization set status='active' where id=$1`,[agr])
+      // Native mutations notify only after commit. A rollback must not emit a wakeup.
+      const next=await current(),cancel=new AbortController(),pending=wait(BASE,next,cancel.signal)
+      let rolledWake=false;void pending.then(()=>{rolledWake=true}).catch(()=>{})
+      const rollback=await db.connect()
+      try { await rollback.query("begin");await rollback.query("select set_config('noov.actor','test:rollback-wake',true)");await rollback.query(`update organization set name=name where id=$1`,[agr]);await rollback.query("rollback") }finally{rollback.release()}
+      await Bun.sleep(200);expect(rolledWake).toBe(false)
+      await Bun.sleep(250);cancel.abort();await expect(pending).rejects.toThrow()
+      for(let n=0;;n++){const count=(await q(`select count(*)::int n from pg_stat_activity where application_name='noov-authorization-wakeup'`))[0].n;if(count===0)break;if(n>30)throw new Error("cancelled long-poll leaked listener");await Bun.sleep(100)}
+      // D-02: one listener per process, no long-lived pooled transaction, per-client saturation polls immediately.
+      const controls=Array.from({length:4},()=>new AbortController())
+      const held=controls.map(c=>wait(BASE,next,c.signal).catch(()=>null))
+      await Bun.sleep(200)
+      expect((await q(`select count(*)::int n from pg_stat_activity where application_name='noov-authorization-wakeup'`))[0].n).toBe(1)
+      const excessStart=performance.now();expect((await wait(BASE,next)).status).toBe(200);expect(performance.now()-excessStart).toBeLessThan(2000)
+      for(const c of controls)c.abort();await Promise.all(held)
+      // E02: terminate only listeners connected to this disposable proof DB, then reconnect and wake.
+      const beforeDisconnect=await current(),disconnected=wait(BASE,beforeDisconnect)
+      let listenerPid=0
+      for(let n=0;;n++){const rows=await q(`select pid from pg_stat_activity where application_name='noov-authorization-wakeup' and datname=current_database()`);if(rows.length){listenerPid=rows[0].pid;break}if(n>30)throw new Error("listener not ready before disconnect");await Bun.sleep(100)}
+      expect((await q(`select pg_terminate_backend($1) stopped`,[listenerPid]))[0].stopped).toBe(true)
+      expect((await disconnected).status).toBe(200)
+      const reconnectCursor=await current(),reconnected=wait(BASE,reconnectCursor),reconnectStart=performance.now()
+      for(let n=0;;n++){if((await q(`select 1 from pg_stat_activity where application_name='noov-authorization-wakeup' and datname=current_database() and pid<>$1`,[listenerPid])).length)break;if(n>30)throw new Error("listener replacement missing");await Bun.sleep(100)}
+      await qa(`update organization set name=name where id=$1`,[agr])
+      expect(BigInt((await reconnected).body.revision)).toBeGreaterThan(BigInt(reconnectCursor));expect(performance.now()-reconnectStart).toBeLessThan(3000)
+      let partition=false
+      const wire=(base:string):typeof fetch=>async(input,init)=>{if(partition)throw new Error("partition");const u=new URL(String(input));return fetch(base+u.pathname+u.search,{...init,headers:{...Object.fromEntries(new Headers(init?.headers)),host}})}
+      const sdk=(base:string)=>NoovAuth.fromEnv({NOOV_AUTH_ISSUER:ISSUER,NOOV_AUTH_APP:"nexus",NOOV_AUTH_CLIENT_ID:nexus.id,NOOV_AUTH_CLIENT_SECRET:nexus.secret},{fetch:wire(base),jwks})
+      const x=sdk(BASE),y=sdk(secondBase)
+      // E01: both replicas booted before this new action; no role edit, restart or relogin.
+      const original=await(await req(host,"/v1/apps/nexus",{headers:{authorization:`Bearer ${(await token(nexus,{grant_type:"client_credentials",scope:"apps:register",resource:`${ORIGIN}/v1/apps`})).body.access_token}`}})).json()
+      const registration=(await token(nexus,{grant_type:"client_credentials",scope:"apps:register",resource:`${ORIGIN}/v1/apps`})).body.access_token
+      const putManifest=async(body:any)=>{const existing=await req(host,"/v1/apps/nexus",{headers:{authorization:`Bearer ${registration}`}});const r=await req(host,"/v1/apps/nexus",{method:"PUT",headers:{...json(0),authorization:`Bearer ${registration}`,"if-match":existing.headers.get("etag")!},body:JSON.stringify(body)});expect(r.status).toBe(200)}
+      await qa(`insert into acl_org_ceiling values($1,'nexus:box','delta_new') on conflict do nothing`,[agr])
+      try {
+        const added={...original,manifest_version:original.manifest_version+1,permissions:{...original.permissions,box:{...original.permissions.box,actions:[...original.permissions.box.actions,"delta_new"]}}}
+        await putManifest(added)
+        for(const base of [BASE,secondBase]) {
+          const r=await fetch(base+"/v1/engine/authorization",{method:"POST",headers:{...json(0),host,authorization:`Bearer ${machine}`},body:JSON.stringify({token:userToken,org:agr})});expect(r.status).toBe(200);expect((await r.json()).permissions).toContain("nexus:box:delta_new")
+        }
+        for(const local of [x,y]){await local.syncAuthorizationChanges();expect(await local.authorize(userToken,AUD,agr,"nexus:box:delta_new")).toBe(true)}
+      } finally {
+        const present=await(await req(host,"/v1/apps/nexus",{headers:{authorization:`Bearer ${registration}`}})).json()
+        if(present.permissions.box.actions.includes("delta_new"))await putManifest({...original,manifest_version:present.manifest_version+1,confirm_removals:["nexus:box:delta_new"]})
+        await qa(`delete from acl_org_ceiling where org_id=$1 and resource='nexus:box' and action='delta_new'`,[agr])
+      }
+      for(const base of [BASE,secondBase]){const r=await fetch(base+"/v1/engine/authorization",{method:"POST",headers:{...json(0),host,authorization:`Bearer ${machine}`},body:JSON.stringify({token:userToken,org:agr})});expect((await r.json()).permissions).not.toContain("nexus:box:delta_new")}
+      for(const local of [x,y]){await local.syncAuthorizationChanges();expect(await local.authorize(userToken,AUD,agr,"nexus:box:delta_new")).toBe(false)}
+      // Shipping watcher cancels its held HTTP request rather than merely stopping the next timer.
+      const stop=x.watchAuthorizationChanges(e=>{throw e})
+      await Bun.sleep(250);stop()
+      for(let n=0;;n++){if((await q(`select count(*)::int n from pg_stat_activity where application_name='noov-authorization-wakeup'`))[0].n===0)break;if(n>30)throw new Error("SDK watcher leaked listener");await Bun.sleep(100)}
+      await Promise.all([x.syncAuthorizationChanges(),y.syncAuthorizationChanges()])
+      expect(await x.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(true);expect(await y.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(true)
+      await qa(`update organization set status='suspended' where id=$1`,[agr]);await Promise.all([x.syncAuthorizationChanges(),y.syncAuthorizationChanges()])
+      expect(await x.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(false);expect(await y.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(false)
+      await qa(`update organization set status='active' where id=$1`,[agr]);await Promise.all([x.syncAuthorizationChanges(),y.syncAuthorizationChanges()])
+      expect(await x.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(true)
+      const restart=sdk(secondBase);await restart.syncAuthorizationChanges();expect(await restart.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(true)
+      partition=true;await Bun.sleep(30100)
+      await expect(x.authorize(userToken,AUD,agr,"nexus:box:read")).rejects.toThrow("partition")
+      await expect(restart.authorize(userToken,AUD,agr,"nexus:box:read")).rejects.toThrow("partition")
+      partition=false
+      // V-H: app-specific commits never leak into a different application's feed.
+      const otherMachine=(await token(warden,{grant_type:"client_credentials",scope:"decisions",resource:`${ORIGIN}/v1/decisions`})).body.access_token
+      const otherBefore=await(await req(host,"/v1/engine/changes",{headers:{authorization:`Bearer ${otherMachine}`}})).json()
+      await qa(`update acl_app set registry_hash=registry_hash where app='nexus'`)
+      const captured=await(await req(host,"/v1/engine/changes?after="+await current(),{headers:{authorization:`Bearer ${machine}`}})).json()
+      const otherAfter=await(await req(host,"/v1/engine/changes?after="+otherBefore.revision,{headers:{authorization:`Bearer ${otherMachine}`}})).json()
+      expect(otherAfter.revision).toBe(otherBefore.revision);expect(otherAfter.events).toEqual([])
+      const victim=NoovAuth.fromEnv({NOOV_AUTH_ISSUER:ISSUER,NOOV_AUTH_APP:"warden",NOOV_AUTH_CLIENT_ID:warden.id,NOOV_AUTH_CLIENT_SECRET:warden.secret},{jwks,fetch:async(input,init)=>{
+        const u=new URL(String(input));if(u.pathname==="/v1/engine/changes")return Response.json({...otherAfter,notification:captured.notification});return wire(BASE)(input,init)
+      }})
+      await expect(victim.syncAuthorizationChanges()).rejects.toThrow("change_signature")
+      const reset=await(await req(host,"/v1/engine/changes?after=9223372036854775807",{headers:{authorization:`Bearer ${machine}`}})).json();expect(reset.reset).toBe(true)
+      // V-G: an already-open repeatable-read may retain old authority; a post-commit snapshot denies.
+      const snapshot=await db.connect(),{orgAccess,loadCatalog}=await import("../server/acl.ts")
+      try {
+        await snapshot.query("begin isolation level repeatable read read only")
+        // This direct evaluator runs in the test process, not either bootstrapped HTTP server.
+        // Initialize its builtin role statements from this snapshot, exactly as server boot does.
+        await loadCatalog(snapshot)
+        const old=await orgAccess(ids["owner@agrinas.test"]!,[AUD],snapshot)
+        expect(old.some(e=>e.id===agr&&e.permissions.includes("nexus:box:read"))).toBe(true)
+        await qa(`update organization set status='suspended' where id=$1`,[agr])
+        expect((await orgAccess(ids["owner@agrinas.test"]!,[AUD],snapshot)).some(e=>e.id===agr)).toBe(true)
+        await snapshot.query("commit")
+        await x.syncAuthorizationChanges();expect(await x.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(false)
+      }finally{await snapshot.query("rollback");snapshot.release();await qa(`update organization set status='active' where id=$1`,[agr])}
+      // A bounded local-only workload: 2 mutation workers + 4 concurrent repeatable-read decision workers.
+      const end=performance.now()+5000,reads:number[]=[],writes:number[]=[]
+      await Promise.all(Array.from({length:6},(_,worker)=>(async()=>{while(performance.now()<end){const start=performance.now();if(worker<2){await qa(`update organization set name=name where id=$1`,[agr]);writes.push(performance.now()-start)}else{const r=await req(host,"/v1/decisions",{method:"POST",headers:{...json(0),authorization:`Bearer ${machine}`},body:JSON.stringify({token:userToken,org:agr,permission:"nexus:box:read"})});expect(r.status).toBe(200);reads.push(performance.now()-start)}}})()))
+      const stats=(xs:number[])=>{xs.sort((a,b)=>a-b);return {count:xs.length,per_second:xs.length/5,p50_ms:xs[Math.floor(xs.length*.5)],p95_ms:xs[Math.floor(xs.length*.95)],max_ms:xs.at(-1)}}
+      console.log("ENGINE_CONTENTION",JSON.stringify({duration_seconds:5,workers:6,reads:stats(reads),writes:stats(writes)}));expect(reads.length).toBeGreaterThan(0);expect(writes.length).toBeGreaterThan(0)
+    } finally {await qa(`update organization set status='active' where slug='agrinas'`);second.kill();await second.exited}
+  },120000)
+})
+
+describe("P18 architecture review capability convergence",()=>{
+ test("V-A: global admin is not authority; actual owner/auditor capabilities converge across console and provider hooks",async()=>{
+  const host=new URL(ORIGIN).host,platform=await ORG("noovoleum"),agr=await ORG("agrinas"),uid=ids["admin@noov.test"]
+  const original=(await q(`select * from member where "organizationId"=$1 and "userId"=$2`,[platform,uid]))[0]
+  const oldCeiling=await q(`select resource,action from acl_org_ceiling where org_id=$1`,[platform])
+  const oldRole=(await q(`select role from "user" where id=$1`,[uid]))[0].role
+  const jar=await signIn(host,"admin@noov.test")
+  const ceilingWrite=()=>req(host,`/v1/orgs/${agr}/ceiling`,{method:"PUT",jar,headers:{...json(0),origin:ORIGIN},body:JSON.stringify({permissions:{"nexus:box":["read","command"],"warden:run":["read"]}})})
+  const audit=()=>req(host,"/v1/audit",{jar})
+  const clients=()=>req(host,"/api/auth/oauth2/get-clients",{jar})
+  const orgCreate=()=>req(host,"/api/auth/organization/create",{method:"POST",jar,headers:{...json(0),origin:ORIGIN},body:JSON.stringify({name:"Review org",slug:"review-capability-org"})})
+  try {
+   await cli("ceiling","noovoleum",JSON.stringify({"*":["*"]}))
+   await qa(`delete from member where "organizationId"=$1 and "userId"=$2`,[platform,uid])
+   expect((await ceilingWrite()).status).toBe(403);expect((await audit()).status).toBe(403)
+   expect((await req(host,"/v1/engine/apps",{jar})).status).toBe(403)
+   expect((await clients()).status).toBe(401);expect((await orgCreate()).status).toBe(403)
+   await qa(`insert into member(id,"organizationId","userId",role,"createdAt")values($1,$2,$3,'platform_owner',now())`,[original.id,platform,uid])
+   await qa(`update "user" set role='user' where id=$1`,[uid])
+   // Global user role is irrelevant: true platform owner retains the right capabilities.
+   expect((await ceilingWrite()).status).toBe(200);expect((await audit()).status).toBe(200);expect((await clients()).status).toBe(200)
+   expect((await orgCreate()).status).toBe(200)
+   await qa(`update member set role='platform_auditor' where id=$1`,[original.id])
+   expect((await audit()).status).toBe(200);expect((await ceilingWrite()).status).toBe(403)
+   expect((await clients()).status).toBe(200);expect((await orgCreate()).status).toBe(403)
+   expect((await req(host,"/v1/engine/apps",{jar})).status).toBe(200)
+   await cli("ceiling","noovoleum",JSON.stringify({"auth:audit":["read"]}))
+   expect((await audit()).status).toBe(200);expect((await clients()).status).toBe(401)
+   await qa(`delete from acl_org_ceiling where org_id=$1`,[platform])
+   expect((await audit()).status).toBe(403)
+   // F-12: no-consumer system app receives no new rows from native/shared changes.
+   const before=(await q(`select count(*)::int n from acl_change where app='auth'`))[0].n
+   await qa(`update organization set name=name where id=$1`,[agr])
+   expect((await q(`select count(*)::int n from acl_change where app='auth'`))[0].n).toBe(before)
+  }finally{
+   await qa(`update "user" set role=$2 where id=$1`,[uid,oldRole])
+   await qa(`update member set role=$2 where id=$1`,[original.id,original.role])
+   await qa(`delete from organization where slug='review-capability-org'`)
+   const permissions:Record<string,string[]>={};for(const x of oldCeiling)(permissions[x.resource]??=[]).push(x.action)
+   await cli("ceiling","noovoleum",JSON.stringify(permissions))
+  }
+ })
+})
+
+describe("P16 engine vertical slices", () => {
+  test("operator lifecycle/rotation, scoped linked policy, native-write invalidation and stale-JWT cache refusal", async () => {
+    const { NoovAuth } = await import("../clients/ts/src/index.ts")
+    const host = new URL(ORIGIN).host
+    const admin = await signIn(host,"admin@noov.test"), owner = await signIn(host,"owner@agrinas.test")
+    const platform = await ORG("noovoleum"), agr = await ORG("agrinas")
+    // Explicit current platform capability, not the legacy global admin flag.
+    await cli("ceiling","noovoleum",JSON.stringify({"*": ["*"]}))
+    await qa(`insert into acl_app(app,audience) values('auth','https://auth-engine.test') on conflict do nothing`)
+    await qa(`insert into acl_permission(app,resource,action) values('auth','auth:app','manage') on conflict do nothing`)
+    const wire: typeof fetch = (input,init) => { const u=new URL(String(input)); return req(u.host,u.pathname+u.search,init) }
+    const jwks = await (await req(host,"/api/auth/jwks")).json()
+    const sdk = NoovAuth.fromEnv({ NOOV_AUTH_ISSUER:ISSUER,NOOV_AUTH_APP:"nexus",NOOV_AUTH_CLIENT_ID:nexus.id,NOOV_AUTH_CLIENT_SECRET:nexus.secret },{fetch:wire,jwks})
+    const headers = (jar: Jar) => ({cookie:cookie(jar)})
+    const call = (jar: Jar,path:string,method="GET",body?:unknown,extra:Record<string,string>={}) => req(host,"/v1/engine"+path,{method,jar,headers:{...json(0),origin:ORIGIN,...extra},...(body!==undefined?{body:JSON.stringify(body)}:{})})
+    expect((await call(owner,"/apps")).status).toBe(403)
+    // V-B/F-02: no duplicate-audience 503, no issuer-origin bindings (including userinfo).
+    for (const audience of [ORIGIN,ISSUER,ISSUER+"/oauth2/userinfo",ORIGIN+"/other"]) {
+      expect((await call(admin,"/apps/badaudience","POST",{audience})).status).toBe(400)
+      await expect(cli("app","create","badaudience","--audience",audience)).rejects.toThrow("invalid_audience")
+    }
+    expect((await call(admin,"/apps/duplicated","POST",{audience:AUD})).status).toBe(409)
+    await expect(cli("app","create","duplicatecli","--audience",AUD)).rejects.toThrow("conflict")
+    await expect(cli("app","create","badhttp","--audience","http://untrusted.test")).rejects.toThrow("invalid_url")
+    // Failed creations leave neither a client nor an app binding.
+    expect((await q(`select count(*)::int n from "oauthClient" where name in ('duplicated','duplicatecli','badaudience','badhttp')`))[0].n).toBe(0)
+    expect((await call(admin,"/apps/engineapp","POST",{audience:"https://engine-app.test",redirects:["http://evil.test/cb"]})).status).toBe(400)
+    const app = await sdk.administer(headers(admin),"/apps/engineapp","POST",{audience:"https://engine-app.test",redirects:["https://engine-app.test/cb"]})
+    expect(app.app).toBe("engineapp")
+    // V-D: reject unsafe sources at registration/PATCH time, not only when pulled.
+    for(const registry_url of ["http://registry.test/.well-known/permissions.json",REG_SOURCE+"?q=1",REG_SOURCE+"#frag",REG_SOURCE.replace("registry.test", "user@registry.test"),REG_SOURCE.replace("permissions.json","other.json"),"https://unpinned.test/.well-known/permissions.json"])
+      expect((await call(admin,"/apps/engineapp","PATCH",{registry_url})).status).toBe(400)
+    await sdk.administer(headers(admin),"/apps/engineapp","PATCH",{registry_url:REG_SOURCE})
+    const manifest={manifest_version:1,display_name:"Engine",permissions:{box:{actions:["read","write"]}}}
+    await registryMode("ok",manifest)
+    let pulled=await call(admin,"/apps/engineapp/pull","POST",{}, {"if-none-match":"*"})
+    expect(pulled.status).toBe(200)
+    let tag=(await pulled.json()).etag
+    await registryMode("ok",{...manifest,manifest_version:2,permissions:{box:{actions:["read"]}}})
+    expect((await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})).status).toBe(409)
+    pulled=await call(admin,"/apps/engineapp/pull","POST",{confirm_removals:["engineapp:box:write"]},{"if-match":tag})
+    expect(pulled.status).toBe(200);tag=(await pulled.json()).etag
+    await registryMode("ok",{...manifest,manifest_version:3})
+    expect((await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})).status).toBe(409)
+    pulled=await call(admin,"/apps/engineapp/pull","POST",{confirm_restores:["engineapp:box:write"]},{"if-match":tag})
+    expect(pulled.status).toBe(200);tag=(await pulled.json()).etag
+    await registryMode("ok",manifest)
+    expect((await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})).status).toBe(409)
+    for(const mode of ["redirect","oversize","timeout"]) {
+      await registryMode(mode,manifest)
+      expect((await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})).status).toBe(mode==="timeout"?503:400)
+      expect((await q(`select manifest->>'manifest_version' v from acl_app where app='engineapp'`))[0].v).toBe("3")
+    }
+    await registryMode("ok",manifest)
+    // V-E: template references participate in manifest removal confirmation, even without a member attachment.
+    await qa(`insert into acl_template(org_id,id,name,permissions,version)values($1,'review-removal','Review',$2,1)`,[agr,JSON.stringify(["engineapp:box:write"])])
+    await registryMode("ok",{...manifest,manifest_version:4,permissions:{box:{actions:["read"]}}})
+    const referenced=await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})
+    expect(referenced.status).toBe(409);expect((await referenced.json()).code).toBe("removal_unconfirmed")
+    await qa(`delete from acl_template where org_id=$1 and id='review-removal'`,[agr])
+    const creds={id:app.client_id,secret:app.client_secret}
+    const m2m = () => token(creds,{grant_type:"client_credentials",scope:"apps:register",resource:`${ORIGIN}/v1/apps`})
+    expect((await m2m()).status).toBe(200)
+    const rotated = await sdk.administer(headers(admin),"/apps/engineapp/rotate-secret","POST",{})
+    expect((await m2m()).status).toBe(200)
+    expect((await call(admin,"/apps/engineapp/rotate-secret","POST",{})).status).toBe(409)
+    await sdk.administer(headers(admin),"/apps/engineapp/revoke-old","POST",{})
+    expect((await m2m()).status).toBe(401)
+    creds.secret=rotated.client_secret
+    expect((await m2m()).status).toBe(200)
+    expect((await call(admin,"/apps/engineapp","PATCH",{audience:"https://changed.test"})).status).toBe(400)
+    expect((await call(admin,"/apps/engineapp","PATCH",{registry_url:"https://169.254.169.254/.well-known/permissions.json"})).status).toBe(400)
+    await sdk.administer(headers(admin),"/apps/engineapp","PATCH",{disabled:true})
+    expect((await m2m()).status).toBe(401)
+    await sdk.administer(headers(admin),"/apps/engineapp","PATCH",{disabled:false})
+    // A template is a linked org-scoped additive role, still catalog ∩ all ceilings.
+    const member=(await q(`select id from member where "organizationId"=$1 and "userId"=$2`,[agr,ids["nobody@agrinas.test"]]))[0].id
+    const path=`/orgs/${agr}/templates/engine_reader`
+    expect((await call(owner,path,"PUT",{name:"Reader",permissions:["auth:app:manage"],version:1})).status).toBe(400)
+    expect((await call(owner,path,"PUT",{name:"Reader",permissions:["nexus:unknown:write"],version:1})).status).toBe(403)
+    await sdk.administer(headers(owner),path,"PUT",{name:"Reader",permissions:["nexus:box:read"],version:1})
+    await sdk.administer(headers(owner),path+`/members/${member}`,"PUT",{})
+    expect((await call(owner,`/orgs/${platform}/templates`)).status).toBe(403)
+    const userToken=(await login(await signIn(A_HOST,"nobody@agrinas.test"),nexus)).access_token
+    await sdk.syncAuthorizationChanges()
+    expect(await sdk.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(true)
+    // Delete through explicit attachment route. Signed feed invalidates both cached additions and removals.
+    await sdk.administer(headers(owner),path+`/members/${member}`,"DELETE")
+    await sdk.syncAuthorizationChanges()
+    expect(await sdk.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(false)
+    await sdk.administer(headers(owner),path+`/members/${member}`,"PUT",{})
+    await sdk.syncAuthorizationChanges()
+    expect(await sdk.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(true)
+    // Go shipping SDK crosses the same real HTTP boundary (credentials are in a mode-0600 transient fixture only).
+    const fixture=`${process.env.TMPDIR}/noov-engine-live-${PORT}.json`
+    await Bun.write(fixture,JSON.stringify({Issuer:ISSUER,App:"nexus",ClientID:nexus.id,Secret:nexus.secret,Token:userToken,Audience:AUD,Org:agr,Base:BASE,Cookie:cookie(owner),PolicyPath:path,Member:member,JWKS:jwks}))
+    const { chmod,unlink }=await import("node:fs/promises")
+    await chmod(fixture,0o600)
+    try {
+      const g=Bun.spawn(["go","test","-count=1","-v","-run","^TestEngineLive$","."],{cwd:"clients/go",env:{...process.env,NOOV_ENGINE_LIVE:fixture},stdout:"pipe",stderr:"pipe"})
+      const [out,error,rc]=await Promise.all([new Response(g.stdout).text(),new Response(g.stderr).text(),g.exited])
+      console.log(out)
+      if(rc!==0) throw new Error(`Go live SDK failed (${rc}): ${error}`)
+    } finally { await unlink(fixture) }
+    // Native Better Auth role mutation is in the trigger-backed feed, not just wrapper writes.
+    const before=(await q(`select revision::text revision from acl_revision where one`))[0].revision
+    const response=await req(A_HOST,"/api/auth/organization/update-member-role",{method:"POST",jar:owner,headers:{...json(0),origin:`http://${A_HOST}`},body:JSON.stringify({organizationId:agr,memberId:member,role:"member"})})
+    expect(response.status).toBe(200)
+    expect(BigInt((await q(`select revision::text revision from acl_revision where one`))[0].revision)>BigInt(before)).toBe(true)
+    await qa(`update organization set status='suspended' where id=$1`,[agr])
+    try { await sdk.syncAuthorizationChanges(); expect(await sdk.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(false) }
+    finally { await qa(`update organization set status='active' where id=$1`,[agr]) }
+    // User/client/session changes cannot be resurrected by replaying a still-signed JWT.
+    await qa(`update "user" set banned=true where id=$1`,[ids["nobody@agrinas.test"]])
+    await sdk.syncAuthorizationChanges()
+    await expect(sdk.authorize(userToken,AUD,agr,"nexus:box:read")).rejects.toThrow()
+    await qa(`update "user" set banned=false where id=$1`,[ids["nobody@agrinas.test"]])
+    await sdk.syncAuthorizationChanges()
+    expect(await sdk.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(true)
+    await sdk.administer(headers(admin),"/apps/nexus","PATCH",{disabled:true})
+    await expect(sdk.syncAuthorizationChanges()).rejects.toThrow()
+    // Existing cache has a finite lease even when the disabled client cannot poll; strict mode refuses immediately.
+    await expect(sdk.decide(userToken,agr,"nexus:box:read")).rejects.toThrow()
+    await sdk.administer(headers(admin),"/apps/nexus","PATCH",{disabled:false})
+    await sdk.syncAuthorizationChanges()
+    // Revision is transactional, not a sequence allocated before commit.
+    const current=(await q(`select revision::text revision from acl_revision where one`))[0].revision
+    const c=await db.connect()
+    try { await c.query("begin"); await c.query("select set_config('noov.actor','test:rollback',true)"); await c.query(`update member set role='member' where id=$1`,[member]); await c.query("rollback") } finally { c.release() }
+    expect((await q(`select revision::text revision from acl_revision where one`))[0].revision).toBe(current)
+    // Session deletion is also a durable invalidation and rejects the still-signed token.
+    const sid=decodeJwt(userToken).sid as string
+    const ended=await req(host,`/v1/sessions/${sid}/end`,{method:"POST",headers:{authorization:basic(nexus)}})
+    expect(ended.status).toBe(204)
+    await sdk.syncAuthorizationChanges()
+    await expect(sdk.authorize(userToken,AUD,agr,"nexus:box:read")).rejects.toThrow()
+    await sdk.administer(headers(owner),path,"DELETE")
+    await sdk.syncAuthorizationChanges()
+    await expect(sdk.authorize(userToken,AUD,agr,"nexus:box:read")).rejects.toThrow()
+    const machine=(await token(nexus,{grant_type:"client_credentials",scope:"decisions",resource:`${ORIGIN}/v1/decisions`})).body.access_token
+    const cross=(await login(await signIn(A_HOST,"owner@agrinas.test"),warden)).access_token
+    const crossResponse=await req(host,"/v1/engine/authorization",{method:"POST",headers:{...json(0),authorization:`Bearer ${machine}`},body:JSON.stringify({token:cross,org:agr})})
+    expect(crossResponse.status).toBe(401)
+    expect((await q(`select count(*)::int n from audit_event where tbl in ('acl_template','acl_attachment') and actor=$1`,[`user:${ids["owner@agrinas.test"]}`]))[0].n).toBeGreaterThan(0)
+  },60000)
 })

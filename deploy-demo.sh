@@ -4,10 +4,11 @@
 set -eu
 cd "$(dirname "$0")"
 ENVF=$HOME/.config/noov/noov-auth-demo.env
-PUB=https://noov-auth.entelechia.cloud
+PUB=${PUBLIC_URL:-} # Historical operator-only bootstrap; never infer a deployment origin.
 NODE=$HOME/.local/bin/node
 rnd() { head -c 32 /dev/urandom | base64 | tr -d '/+=' | cut -c1-"$1"; }
 if [ ! -f "$ENVF" ]; then
+  : "${PUB:?Set PUBLIC_URL explicitly for a new historical demo; company target is not live}"
   umask 077
   cat > "$ENVF" <<EOF
 DATABASE_URL=postgres://postgres:$(rnd 24)@127.0.0.1:55440/postgres
@@ -27,6 +28,7 @@ fi
 # ponytail: demo runs as the postgres owner (ALLOW_DB_OWNER=1); production uses APP_DB_ROLE + RUN_MIGRATIONS=0.
 grep -q "^ALLOW_DB_OWNER=" "$ENVF" || echo ALLOW_DB_OWNER=1 >> "$ENVF"
 set -a; . "$ENVF"; set +a
+PUB=$PUBLIC_URL # Existing runtime origin wins; do not migrate its issuer.
 PGPW=$(printf '%s' "$DATABASE_URL" | sed 's#.*postgres:\([^@]*\)@.*#\1#')
 if ! docker ps -a --format '{{.Names}}' | grep -qx noov-auth-demo-pg; then
   docker run -d --name noov-auth-demo-pg --restart unless-stopped -e POSTGRES_PASSWORD="$PGPW" \

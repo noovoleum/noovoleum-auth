@@ -10,9 +10,10 @@ import { getMigrations } from "better-auth/db/migration"
 import { generateRandomString } from "better-auth/crypto"
 import { auth, seedResources } from "./auth.ts"
 import { asActor, pool } from "./db.ts"
-import { migrate, loadCatalog, setCeiling, createApp, setPlatformOrg, grantRuntime, ORG_KINDS } from "./acl.ts"
+import { migrate, loadCatalog, setCeiling, setPlatformOrg, grantRuntime, ORG_KINDS } from "./acl.ts"
 import { addKey, migrateKeys, origin } from "./keys.ts"
 import { hashSecret } from "./guards.ts"
+import { provisionAppFromCLI } from "./engine.ts"
 
 const [cmd, ...a] = process.argv.slice(2)
 const env = process.env
@@ -43,6 +44,8 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     const { user } = await auth.api.createUser({ body: { email: a[0]!, name: a[1]!, password: env.PASSWORD, role: (a[2] ?? "user") as "user" } })
     console.log(user.id)
   } else if (cmd === "client") {
+    // Generic machine resources intentionally include issuer-origin /v1/apps and /v1/decisions.
+    if (env.RESOURCE) { const u=new URL(env.RESOURCE); if(u.protocol!=="https:"||u.username||u.password||u.hash)throw new Error("invalid resource URL") }
     // First-party clients skip consent; the secret is shown once.
     const c = await auth.api.adminCreateOAuthClient({ headers: await adminHeaders(), body: {
       client_name: a[0]!, redirect_uris: a.slice(1), post_logout_redirect_uris: a.slice(1).map((u) => new URL("/apps/", u).toString()),
@@ -52,40 +55,30 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     } as never }) as { client_id: string; client_secret: string }
     console.log(JSON.stringify({ client_id: c.client_id, client_secret: c.client_secret }))
   } else if (cmd === "app" && a[0] === "create") {
-    // §8.0: app id + immutable audience + ONE confidential client bound to it, machine scopes apps:register + decisions.
-    const app = a[1]!, audience = flag("--audience")[0]
+    const audience=flag("--audience")[0]
     if (!audience) throw new Error("--audience <url> is required")
-    const redirects = flag("--redirect")
-    // The app's audience must be an OAuth resource the client is linked to (§8.1.2); create it if the config didn't.
-    const headers = await adminHeaders()
-    await auth.api.adminCreateOAuthResource({ headers, body: { identifier: audience, name: app } as never }).catch((e: Error) => {
-      if (!/already exists/.test(String((e as { body?: { error_description?: string } }).body?.error_description ?? e.message))) throw e
-    })
-    const c = await auth.api.adminCreateOAuthClient({ headers, body: {
-      client_name: app, token_endpoint_auth_method: "client_secret_basic",
-      grant_types: ["client_credentials", ...(redirects.length ? ["authorization_code", "refresh_token"] : [])],
-      ...(redirects.length && { redirect_uris: redirects, skip_consent: true, enable_end_session: true,
-        post_logout_redirect_uris: redirects.map((u) => new URL("/apps/", u).toString()) }),
-      client_credentials_scopes: ["apps:register", "decisions"],
-      scope: "openid profile email offline_access", // m9: machine scopes are not requestable in user flows
-      resources: [audience, `${origin}/v1/apps`, `${origin}/v1/decisions`],
-    } as never }) as { client_id: string; client_secret: string }
-    await createApp(app, audience, c.client_id)
-    console.log(JSON.stringify({ app, client_id: c.client_id, client_secret: c.client_secret }))
+    // Real authenticated owner; explicit host-CLI actor supplies bootstrap authority, never a fabricated session.
+    const session=await auth.api.getSession({headers:await adminHeaders()})
+    if (!session) throw new Error("admin session required")
+    console.log(JSON.stringify(await provisionAppFromCLI(session.user.id,a[1]!,{
+      audience,redirects:flag("--redirect"),registry_url:flag("--registry-url")[0],
+    })))
   } else if (cmd === "app" && (a[0] === "rotate-secret" || a[0] === "revoke-old")) {
     // §8.0.3: two concurrently valid secrets. The column stores "<new hash> <old hash>" (guards.ts verifySecret).
-    const { rows: [row] } = await pool.query<{ client_id: string; secret: string }>(
-      `select c."clientId" client_id, c."clientSecret" secret from acl_app a join "oauthClient" c on c."clientId" = a.client_id where a.app = $1`, [a[1]])
-    if (!row) throw new Error(`unknown app ${a[1]}`)
-    const current = row.secret.split(" ")[0]!
-    if (a[0] === "revoke-old") {
-      await pool.query(`update "oauthClient" set "clientSecret" = $1, "updatedAt" = now() where "clientId" = $2`, [current, row.client_id])
-      console.log("ok")
-    } else {
-      const secret = generateRandomString(32, "a-z", "A-Z")
-      await pool.query(`update "oauthClient" set "clientSecret" = $1, "updatedAt" = now() where "clientId" = $2`, [`${hashSecret(secret)} ${current}`, row.client_id])
-      console.log(JSON.stringify({ client_secret: secret }))
-    }
+    const c = await pool.connect()
+    try {
+      await c.query("begin")
+      await c.query(`select revision from acl_revision where one for update`)
+      const { rows: [row] } = await c.query<{ client_id: string; secret: string }>(
+        `select c."clientId" client_id, c."clientSecret" secret from acl_app a join "oauthClient" c on c."clientId" = a.client_id where a.app = $1 for update of c`, [a[1]])
+      if (!row) throw new Error(`unknown app ${a[1]}`)
+      const current = row.secret.split(" ")[0]!
+      if (a[0] !== "revoke-old" && row.secret.includes(" ")) throw new Error("rotation pending: revoke-old before rotating again")
+      const secret = a[0] === "revoke-old" ? null : generateRandomString(32, "a-z", "A-Z")
+      await c.query(`update "oauthClient" set "clientSecret" = $1, "updatedAt" = now() where "clientId" = $2`, [secret ? `${hashSecret(secret)} ${current}` : current,row.client_id])
+      await c.query("commit")
+      console.log(secret ? JSON.stringify({client_secret:secret}) : "ok")
+    } catch(e) { await c.query("rollback"); throw e } finally { c.release() }
   } else if (cmd === "key" && a[0] === "rotate") {
     // §4.2: publish now, sign from not_before (default 24 h).
     const force = a.includes("--force"), n = Number(a.filter((x) => x !== "--force")[1] ?? 86400)

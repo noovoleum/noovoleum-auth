@@ -1,4 +1,5 @@
 // noovoleum-auth server: Better Auth (OIDC provider, orgs, dynamic roles) + Effect HttpApi (/v1) + console SPA + docs.
+import { NodeHttpServerRequest } from "@effect/platform-node"
 import { NodeHttpServer, NodeRuntime } from "@effect/platform-node"
 import { Effect, Layer, Redacted } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse, HttpStaticServer } from "effect/http"
@@ -8,11 +9,12 @@ import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoProvider } from "./auth.ts"
-import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling } from "./acl.ts"
+import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, warnPlatformCeiling } from "./acl.ts"
 import { asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin } from "./keys.ts"
 import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { chains, pathCeiling } from "./acl.ts"
+import { engine } from "./engine.ts"
 import { createHash } from "node:crypto"
 
 const env = process.env
@@ -30,7 +32,7 @@ const SessionAuthLive = Layer.succeed(SessionAuth)({
       const s = yield* db(() => auth.api.getSession({ headers: new Headers(req.headers as Record<string, string>) }))
       if (!s) return yield* new Unauthorized({ message: "Sign in first" })
       const u = s.user as { id: string; email: string; name: string; role?: string | null }
-      return yield* Effect.provideService(httpEffect, CurrentUser, { id: u.id, email: u.email, name: u.name, platformAdmin: u.role === "admin" })
+      return yield* Effect.provideService(httpEffect, CurrentUser, { id: u.id, email: u.email, name: u.name, platformAdmin: yield* db(() => platformCapability(u.id,"auth:platform:read")) })
     }),
 })
 
@@ -49,9 +51,9 @@ const RegistrationAuthLive = Layer.succeed(RegistrationAuth)({
 const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
   h.handle("meta", () => Effect.succeed({ issuer, sso: ssoEnabled, ssoProvider, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl })))
 
-const requireAdmin = Effect.gen(function*() {
+const requireCapability = (permission: string) => Effect.gen(function*() {
   const me = yield* CurrentUser
-  if (!me.platformAdmin) return yield* new Forbidden({ message: "Platform admin only" })
+  if (! (yield* db(() => platformCapability(me.id,permission)))) return yield* new Forbidden({ message: "Platform admin only" })
   return me
 })
 const flat = (rows: ReadonlyArray<{ resource: string; action: string }>) => rows.map((r) => `${r.resource}:${r.action}`).sort()
@@ -81,15 +83,16 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
     ceiling: ({ params }) => db(() => ceiling(params.orgId)).pipe(Effect.map((c) => ({ everything: c.everything, permissions: flat(c.rows) }))),
     setCeiling: ({ params, payload }) =>
       Effect.gen(function*() {
-        const me = yield* requireAdmin
-        yield* db(() => asActor({ actor: `user:${me.id}`, op: "orgs.ceiling.set", userId: me.id },
-          () => setCeiling(params.orgId, payload.permissions as Record<string, string[]>, me.email)))
+        const me = yield* requireCapability("auth:org.ceiling:manage")
+        const changed = yield* db(() => asActor({ actor: `user:${me.id}`, op: "orgs.ceiling.set", userId: me.id },
+          () => setCeiling(params.orgId, payload.permissions as Record<string, string[]>, me.email,me.id)))
+        if (!changed) return yield* new Forbidden({ message:"Current ceiling capability required" })
         const c = yield* db(() => ceiling(params.orgId))
         return { everything: c.everything, permissions: flat(c.rows) }
       }),
     audit: () =>
       Effect.gen(function*() {
-        yield* requireAdmin
+        yield* requireCapability("auth:audit:read")
         const { rows } = yield* db(() => pool.query(`select at, actor, what, detail from acl_audit order by at desc limit 200`))
         return rows.map((r: { at: Date; actor: string; what: string; detail: unknown }) => ({ at: r.at.toISOString(), actor: r.actor, what: r.what, detail: r.detail }))
       }),
@@ -220,9 +223,11 @@ const decisions = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(funct
     const { org, permission } = body
     const deny = (why: string) => json(200, { allow: false, revision: rev([why, now()]) })
     const t = await verifyUserToken(body.token)
-    if (!t || t.payload.azp !== clientId) return deny("token")
+    if (!t || t.payload.azp !== clientId || Number(t.payload.exp)<=now()) return deny("token")
     if (!t.payload.sid) return deny("sid")
     return readSnapshot(async (tx) => {
+      const currentClient = await tx.query(`select 1 from "oauthClient" cl join "oauthClientResource" l on l."clientId"=cl."clientId" and l."resourceId"=$2 join "oauthResource" r on r.identifier=l."resourceId" and not coalesce(r.disabled,false) where cl."clientId"=$1 and not coalesce(cl.disabled,false)`,[clientId,t.audience])
+      if (!currentClient.rowCount) return deny("client")
       const s = await tx.query(`select 1 from session where id = $1 and "userId" = $2 and "expiresAt" > now()`, [t.payload.sid, t.payload.sub])
       if (!s.rowCount) return deny("session")
       const u = (await tx.query<{ banned: boolean | null; banExpires: Date | null }>(`select banned, "banExpires" from "user" where id = $1`, [t.payload.sub])).rows[0]
@@ -253,6 +258,15 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/v1/me/orgs", meOrgs)
   yield* router.add("GET", "/v1/orgs/:id", orgFacts)
   yield* router.add("POST", "/v1/decisions", decisions)
+  yield* router.add("*", "/v1/engine/*", (req) => db(async () => {
+    const controller = new AbortController(), response = NodeHttpServerRequest.toServerResponse(req)
+    const disconnect = () => controller.abort()
+    response.once("close", disconnect)
+    try {
+      const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
+      return HttpServerResponse.fromWeb(await engine(new Request(web, { signal: controller.signal })))
+    } finally { response.off("close", disconnect) }
+  }))
   yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
   // Lax OIDC clients look for discovery at the origin root.
   yield* router.add("GET", "/.well-known/openid-configuration", HttpServerResponse.redirect(`${issuer}/.well-known/openid-configuration`, { status: 307 }))
@@ -316,6 +330,7 @@ const boot = Effect.promise(async () => {
     if (ddl) { await migrate(); await migrateKeys(); await seedResources(); await grantRuntime() }
     await requireRestrictedRole()
     await requirePlatformOrg()
+    await warnPlatformCeiling()
     await loadCatalog()
     await audit("system", "boot", { version: "0.2.0" })
   })
