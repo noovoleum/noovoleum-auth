@@ -241,6 +241,8 @@ const decisions = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(funct
 
 const docsHtml = `<!doctype html><html><head><meta charset="utf-8"><title>noovoleum-auth API</title>
 <meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="app"></div>
+<style>a.ds-link{position:fixed;top:12px;right:16px;font:500 13px 'Inter Variable',sans-serif;color:#0a5914}</style>
+<a class="ds-link" href="/design/api.html">Design board →</a>
 <script src="/scalar.js"></script><script>
 Scalar.createApiReference("#app", {
   theme: "default", layout: "modern", showDeveloperTools: "never", agent: { disabled: true }, hideClientButton: false, defaultOpenAllTags: false,

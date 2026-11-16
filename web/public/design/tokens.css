@@ -1,0 +1,131 @@
+/* Noovoleum design tokens v0 (proposal, 2026-11-12).
+   One source for every Noovoleum web surface. Variable names are shadcn/ui's, so a
+   shadcn + Tailwind v4 app swaps its :root/.dark blocks for this file and keeps its
+   primitives. Non-shadcn apps (Bootstrap/PrimeReact) consume the generated SCSS/JSON.
+   Values are hex so the checker can measure contrast and OKLab distance without a
+   colour library. Brand anchors: Calm Green #0A5914 (primary), Fresh Green #00C488,
+   traffic red #E63250 / yellow #F0C81E, Golden Oil #FF990A, Flame #916EEE
+   (research-05-brand.md:21-26). */
+
+@font-face{font-family:"Inter Variable";src:url("inter-latin-var.woff2") format("woff2");font-weight:100 900;font-style:normal;font-display:swap}
+
+:root{
+  color-scheme:light;
+  /* Surfaces: sidebar < background = card (hairline border, no shadow). */
+  --background:#ffffff;
+  --foreground:#18181b;
+  --card:#ffffff;
+  --card-foreground:#18181b;
+  --popover:#ffffff;
+  --popover-foreground:#18181b;
+  --muted:#f4f4f5;
+  --muted-foreground:#5f5f67;
+  --secondary:#f4f4f5;
+  --secondary-foreground:#18181b;
+  --accent:#ebebee;               /* selected row, avatar disc */
+  --accent-foreground:#18181b;
+  --border:#e4e4e7;
+  --input:#8a8a93;                /* control edge, >=3:1 on background */
+  --primary:#0a5914;              /* Calm Green: primary action, focus, brand mark only */
+  --primary-foreground:#ffffff;
+  --ring:#0a5914;
+  --destructive:#b4233f;
+  --destructive-foreground:#ffffff;
+  --sidebar:#fafafa;
+  --sidebar-foreground:#18181b;
+  --sidebar-primary:#0a5914;
+  --sidebar-primary-foreground:#ffffff;
+  --sidebar-accent:#ececee;
+  --sidebar-accent-foreground:#18181b;
+  --sidebar-border:#e4e4e7;
+  --sidebar-ring:#0a5914;
+
+  /* Status tones: text >=4.5:1 and dot >=3:1 on every surface incl. the selected row.
+     Five tones, one vocabulary. Never the brand primary hue (dE_ok >= 0.10). */
+  --tone-positive:#007560;  --tone-positive-dot:#0b9861;
+  --tone-progress:#5b3cc4;  --tone-progress-dot:#916eee;
+  --tone-warning:#8a4f00;   --tone-warning-dot:#c27406;
+  --tone-danger:#b4233f;    --tone-danger-dot:#e63250;
+  --tone-neutral:#52525b;   --tone-neutral-dot:#818189;
+  --environment:#fef6e7;    --environment-foreground:#8a4f00;
+  --danger-soft:#fdeff1;       /* error message fill */
+
+  /* Chart series (fills only, always labelled by a visible legend + aria summary): not a status use; each must pass chart-vs-tone. */
+  --chart-1:#00c488;  /* Fresh Green; never a status dot in dark mode (dE 0.044 from dark primary) */ --chart-2:#2f7fd1;  /* chart fills: dE>=0.10 from every tone text/dot, both themes (checker: chart-vs-tone). Add chart-3+ on the first real chart. */
+
+  /* Type: Inter Variable, tabular numerals. 12px floor. Weights 400/500/600 only. */
+  --font-sans:"Inter Variable",ui-sans-serif,system-ui,sans-serif;
+  --font-mono:ui-monospace,"SFMono-Regular",Menlo,monospace;
+  --text-xs:12px;  --leading-xs:16px;   /* labels, table headers, meta */
+  --text-sm:13px;  --leading-sm:20px;   /* dense body, cells, controls */
+  --text-base:14px;--leading-base:20px; /* prose */
+  --text-lg:16px;  --leading-lg:24px;   /* section title */
+  --text-xl:20px;  --leading-xl:28px;   /* phone page title, dialog title */
+  --text-2xl:24px; --leading-2xl:32px;  /* page title */
+  --text-metric:28px;--leading-metric:36px;
+
+  /* Space: 4px scale. 2px and 6px are named exceptions (hairline inset, dot gap). */
+  --space-0-5:2px; --space-1:4px; --space-1-5:6px; --space-2:8px; --space-3:12px; --space-4:16px;
+  --space-5:20px; --space-6:24px; --space-8:32px; --space-10:40px; --space-12:48px;
+
+  /* Radii: three. sm = controls/chips, lg = cards/popovers/dialogs, full = pills/dots/avatars. */
+  --radius-sm:6px; --radius-lg:10px; --radius-full:9999px;
+  --radius:10px;   /* shadcn base; see the @theme collapse in TOKENS.md */
+
+  /* Control heights. Coarse pointers and phones lift every target to 44px. */
+  --control-sm:32px; --control:36px; --control-lg:40px; --control-touch:44px;
+  --bar-height:52px; --row-height:44px; --head-height:36px;
+
+  --dot:6px;             /* status, environment and legend dots */
+  --focus-offset:2px;
+  --focus-ring:2px solid var(--ring);
+  --shadow-popover:0 1px 2px #18181b0d,0 8px 24px #18181b14;
+--scrim:rgba(24,24,27,.45);
+--tabs-fade:linear-gradient(to right, transparent, #ffffff);
+  --tabs-fade-page:linear-gradient(to right, transparent, #ffffff);
+}
+
+.dark{
+  color-scheme:dark;
+  /* Three visible steps (dE_ok >= 0.04 each): sidebar #09090b < background #141417 < card #1e1e23. */
+  --background:#141417;
+  --foreground:#f4f4f5;
+  --card:#1e1e23;
+  --card-foreground:#f4f4f5;
+  --popover:#1e1e23;
+  --popover-foreground:#f4f4f5;
+  --muted:#232327;
+  --muted-foreground:#a1a1aa;
+  --secondary:#232327;
+  --secondary-foreground:#f4f4f5;
+  --accent:#2b2b31;
+  --accent-foreground:#f4f4f5;
+  --border:#323238;
+  --input:#6f6f78;
+  --primary:#5cc26a;              /* Calm Green re-tuned for dark: 8.2:1 on background */
+  --primary-foreground:#06240f;
+  --ring:#5cc26a;
+  --destructive:#ff8197;
+  --destructive-foreground:#2a0610;
+  --sidebar:#09090b;
+  --sidebar-foreground:#f4f4f5;
+  --sidebar-primary:#5cc26a;
+  --sidebar-primary-foreground:#06240f;
+  --sidebar-accent:#1f1f23;
+  --sidebar-accent-foreground:#f4f4f5;
+  --sidebar-border:#26262b;
+  --sidebar-ring:#5cc26a;
+
+  --tone-positive:#57dfba;  --tone-positive-dot:#57dfba;
+  --tone-progress:#b9a3ff;  --tone-progress-dot:#916eee;
+  --tone-warning:#f2b65a;   --tone-warning-dot:#ff990a;
+  --tone-danger:#ff8197;    --tone-danger-dot:#e63250;
+  --tone-neutral:#b4b4bc;   --tone-neutral-dot:#7c7c85;
+  --environment:#3a2a10;    --environment-foreground:#f2b65a;
+  --danger-soft:#3a2129;
+
+  --shadow-popover:0 1px 2px #0000004d,0 8px 24px #00000066;
+--scrim:rgba(0,0,0,.6);
+--tabs-fade:linear-gradient(to right, transparent, #1e1e23);
+  --tabs-fade-page:linear-gradient(to right, transparent, #141417);
+}

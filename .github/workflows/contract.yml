@@ -130,6 +130,44 @@ jobs:
             --build-arg "SOURCE_SHA=$GITHUB_SHA" --build-arg "CREATED=$(git show -s --format=%cI HEAD)" \
             --load -t auth-ci .
           timeout 180 python3 contract/build/container-check.py auth-ci "linux/$ARCH"
+  publish:
+    # Immutable multi-arch image for nonprod deploys. Main pushes only; OIDC -> GitHubActions-NonProd.
+    # Target stage is COPY-only, so cross-arch needs no QEMU (build stage pins $BUILDPLATFORM).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [consumers, server-web, server-proofs, container, hygiene]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Assume publish role (repo OIDC policy forbids third-party actions)
+        run: |
+          set -euo pipefail
+          OIDC=$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -er '.value')
+          CREDS=$(aws sts assume-role-with-web-identity \
+            --role-arn "arn:aws:iam::307946680298:role/GitHubActions-NonProd" \
+            --role-session-name "noovoleum-auth-publish-$GITHUB_SHA" \
+            --web-identity-token "$OIDC" --duration-seconds 900)
+          {
+            echo "AWS_ACCESS_KEY_ID=$(jq -er '.Credentials.AccessKeyId' <<<"$CREDS")"
+            echo "AWS_SECRET_ACCESS_KEY=$(jq -er '.Credentials.SecretAccessKey' <<<"$CREDS")"
+            echo "AWS_SESSION_TOKEN=$(jq -er '.Credentials.SessionToken' <<<"$CREDS")"
+          } >> "$GITHUB_ENV"
+      - name: Publish multi-arch image
+        run: |
+          set -euo pipefail
+          aws ecr get-login-password | docker login --username AWS --password-stdin 307946680298.dkr.ecr.ap-southeast-1.amazonaws.com
+          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --sbom=false \
+            --build-arg "SOURCE_SHA=$GITHUB_SHA" --build-arg "CREATED=$(git show -s --format=%cI HEAD)" \
+            --push -t "307946680298.dkr.ecr.ap-southeast-1.amazonaws.com/noovoleum-auth:$GITHUB_SHA" .
+          aws ecr describe-images --repository-name noovoleum-auth \
+            --image-identifiers "imageTag=$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text
   hygiene:
     name: hygiene
     runs-on: ubuntu-24.04
