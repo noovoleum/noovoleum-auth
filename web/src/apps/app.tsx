@@ -95,9 +95,9 @@ function Landing() {
               <TableHeader><TableRow><TableHead className="pl-6">Account</TableHead><TableHead>Org · role</TableHead><TableHead className="pr-6">Try</TableHead></TableRow></TableHeader>
               <TableBody>
                 {[
-                  ["admin@noovoleum.test", "Noovoleum platform admin", "Raise Agrinas's ceiling; read the audit log"],
-                  ["owner@agrinas.test", "Agrinas · owner", "Edit site_manager in Roles, then refresh the token in Nexus"],
-                  ["staff@agrinas.test", "Agrinas · site_manager", "Nexus: see boxes, open doors, cannot push firmware"],
+                  ["admin@noovoleum.test", "Noovoleum platform admin", "Raise Nusantara's ceiling; read the audit log"],
+                  ["owner@nusantara.test", "Nusantara · owner", "Edit site_manager in Roles, then refresh the token in Nexus"],
+                  ["staff@nusantara.test", "Nusantara · site_manager", "Nexus: see boxes, open doors, cannot push firmware"],
                   ["owner@bangchak.test", "Bangchak · owner", "Only Bangchak data; narrower ceiling"],
                 ].map(([a, b, c]) => (
                   <TableRow key={a}><TableCell className="pl-6 font-mono text-sm">{a}</TableCell><TableCell>{b}</TableCell><TableCell className="pr-6 text-muted-foreground">{c}</TableCell></TableRow>

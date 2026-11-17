@@ -47,14 +47,14 @@ export function SettingsPatternPage() {
   return (
     <Page title="Settings page" description="Section nav left, one form per section right, sticky save bar appears only when something changed."
       composes={["Breadcrumb", "Field", "Input", "Select", "Switch", "Separator", "Card", "Button", "Alert"]}>
-      <Spec level="organism" title="Org settings — Agrinas">
+      <Spec level="organism" title="Org settings — Nusantara">
         <div className="overflow-hidden rounded-lg border">
           <div className="border-b bg-muted/30 px-4 py-2.5">
             <Breadcrumb>
               <BreadcrumbList>
                 <BreadcrumbItem><BreadcrumbPage className="text-muted-foreground">Orgs</BreadcrumbPage></BreadcrumbItem>
                 <BreadcrumbSeparator />
-                <BreadcrumbItem><BreadcrumbPage className="text-muted-foreground">Agrinas</BreadcrumbPage></BreadcrumbItem>
+                <BreadcrumbItem><BreadcrumbPage className="text-muted-foreground">Nusantara</BreadcrumbPage></BreadcrumbItem>
                 <BreadcrumbSeparator />
                 <BreadcrumbItem><BreadcrumbPage>Settings</BreadcrumbPage></BreadcrumbItem>
               </BreadcrumbList>
@@ -75,15 +75,15 @@ export function SettingsPatternPage() {
               {section === "general" && (
                 <FieldSet>
                   <FieldLegend>General</FieldLegend>
-                  <FieldDescription>How Agrinas appears to members and in issued tokens.</FieldDescription>
+                  <FieldDescription>How Nusantara appears to members and in issued tokens.</FieldDescription>
                   <FieldGroup className="gap-4">
                     <Field>
                       <FieldLabel htmlFor="st-name">Display name</FieldLabel>
-                      <Input id="st-name" defaultValue="Agrinas" onChange={touch} />
+                      <Input id="st-name" defaultValue="Nusantara" onChange={touch} />
                     </Field>
                     <Field>
                       <FieldLabel htmlFor="st-slug">Slug</FieldLabel>
-                      <Input id="st-slug" defaultValue="agrinas" readOnly className="bg-muted/50 font-mono" />
+                      <Input id="st-slug" defaultValue="nusantara" readOnly className="bg-muted/50 font-mono" />
                       <FieldDescription>Used in the <span className="font-mono">org</span> claim. Immutable after creation.</FieldDescription>
                     </Field>
                     <div className="grid gap-4 sm:grid-cols-2">
@@ -115,11 +115,11 @@ export function SettingsPatternPage() {
               {section === "security" && (
                 <FieldSet>
                   <FieldLegend>Security</FieldLegend>
-                  <FieldDescription>Applies to every Agrinas member at next sign-in.</FieldDescription>
+                  <FieldDescription>Applies to every Nusantara member at next sign-in.</FieldDescription>
                   <FieldGroup className="gap-0 divide-y rounded-lg border">
                     {[
                       { id: "mfa", t: "Require MFA for admins", d: "Budi and Sari must enrol before their next session.", on: true },
-                      { id: "sso", t: "Allow Noovoleum staff SSO", d: "Raisal and Devi can sign in to Agrinas via staff SSO.", on: true },
+                      { id: "sso", t: "Allow Noovoleum staff SSO", d: "Raisal and Devi can sign in to Nusantara via staff SSO.", on: true },
                       { id: "pw", t: "Password sign-in", d: "Partner accounts only. Minimum 12 characters.", on: true },
                       { id: "ip", t: "Restrict to Indonesian IPs", d: "Blocks sign-in from outside ID. Station tablets unaffected.", on: false },
                     ].map((r) => (
@@ -146,7 +146,7 @@ export function SettingsPatternPage() {
               {section === "notifications" && (
                 <FieldSet>
                   <FieldLegend>Notifications</FieldLegend>
-                  <FieldDescription>Where Agrinas admins hear about events. Email and Discord only.</FieldDescription>
+                  <FieldDescription>Where Nusantara admins hear about events. Email and Discord only.</FieldDescription>
                   <div className="overflow-hidden rounded-lg border">
                     <div className="grid grid-cols-[1fr_4rem_4rem] bg-muted/50 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                       <span>Event</span><span className="text-center">Email</span><span className="text-center">Discord</span>
@@ -166,7 +166,7 @@ export function SettingsPatternPage() {
                   <Alert variant="destructive">
                     <ShieldAlert className="size-4" />
                     <AlertTitle>Everything here is audited and irreversible</AlertTitle>
-                    <AlertDescription>Owner role required. Raisal is the only owner of Agrinas.</AlertDescription>
+                    <AlertDescription>Owner role required. Raisal is the only owner of Nusantara.</AlertDescription>
                   </Alert>
                   {[
                     { t: "Rotate all member sessions", d: "Signs out 2 members and 3 station tablets.", b: "Rotate", v: "outline" as const },
@@ -190,7 +190,7 @@ export function SettingsPatternPage() {
               <span className="text-sm text-muted-foreground">Unsaved changes</span>
               <div className="flex gap-2">
                 <Button size="sm" variant="ghost" onClick={() => setDirty(false)}>Discard</Button>
-                <Button size="sm" onClick={() => { setDirty(false); toast.success("Settings saved", { description: "Agrinas · audit event org.update" }) }}>Save changes</Button>
+                <Button size="sm" onClick={() => { setDirty(false); toast.success("Settings saved", { description: "Nusantara · audit event org.update" }) }}>Save changes</Button>
               </div>
             </div>
           )}
@@ -305,10 +305,10 @@ type AuditKind = "auth" | "member" | "security" | "station" | "token"
 
 const AUDIT: { id: string; who: string; kind: AuditKind; action: string; target: string; org: string; at: string; day: string; ip?: string }[] = [
   { id: "ev_9", who: "Raisal Wardana", kind: "security", action: "rotated signing key", target: "kid 2026-11", org: "Noovoleum", at: "09:41", day: "Today" },
-  { id: "ev_8", who: "Devi Anggraini", kind: "member", action: "invited", target: "budi@agrinas.test as member", org: "Agrinas", at: "09:12", day: "Today" },
-  { id: "ev_7", who: "Budi Santoso", kind: "auth", action: "signed in", target: "password · MFA ok", org: "Agrinas", at: "08:58", day: "Today", ip: "36.72.14.9" },
+  { id: "ev_8", who: "Devi Anggraini", kind: "member", action: "invited", target: "budi@nusantara.test as member", org: "Nusantara", at: "09:12", day: "Today" },
+  { id: "ev_7", who: "Budi Santoso", kind: "auth", action: "signed in", target: "password · MFA ok", org: "Nusantara", at: "08:58", day: "Today", ip: "36.72.14.9" },
   { id: "ev_6", who: "system", kind: "station", action: "marked offline", target: "SW-BL-00056", org: "Noovoleum", at: "08:30", day: "Today" },
-  { id: "ev_5", who: "Sari Wulandari", kind: "auth", action: "failed sign-in ×3", target: "wrong password", org: "Agrinas", at: "07:02", day: "Today", ip: "114.124.3.77" },
+  { id: "ev_5", who: "Sari Wulandari", kind: "auth", action: "failed sign-in ×3", target: "wrong password", org: "Nusantara", at: "07:02", day: "Today", ip: "114.124.3.77" },
   { id: "ev_4", who: "Devi Anggraini", kind: "token", action: "revoked token", target: "nexus ingest", org: "Noovoleum", at: "18:20", day: "Yesterday" },
   { id: "ev_3", who: "Raisal Wardana", kind: "member", action: "changed role", target: "Devi → admin", org: "Noovoleum", at: "16:45", day: "Yesterday" },
   { id: "ev_2", who: "system", kind: "station", action: "tank fill 96%", target: "SW-JK-00419", org: "Noovoleum", at: "11:03", day: "Yesterday" },
@@ -332,7 +332,7 @@ const FEED_TEMPLATES: { kind: AuditKind; action: string; target: (n: number) => 
   { kind: "auth", action: "failed sign-in", target: (n) => `wrong password ×${(n % 3) + 1}`, ip: true },
   { kind: "station", action: "tank fill", target: (n) => `${FEED_STATIONS[n % 6]} · ${60 + (n % 39)}%` },
   { kind: "station", action: "heartbeat lost", target: (n) => `${FEED_STATIONS[(n + 2) % 6]}` },
-  { kind: "member", action: "invited", target: (n) => `${["budi", "sari", "ops", "finance"][n % 4]}@agrinas.test as member` },
+  { kind: "member", action: "invited", target: (n) => `${["budi", "sari", "ops", "finance"][n % 4]}@nusantara.test as member` },
   { kind: "member", action: "changed role", target: (n) => `${["Devi → admin", "Budi → member", "Sari → admin"][n % 3]}` },
   { kind: "token", action: "issued token", target: (n) => `nv_demo_${(n * 7919).toString(36).slice(-6)} · nexus ingest` },
   { kind: "token", action: "revoked token", target: (n) => `nv_demo_${(n * 104729).toString(36).slice(-6)}` },
@@ -351,7 +351,7 @@ const FEED: (typeof AUDIT)[number][] = Array.from({ length: 500 }, (_, i) => {
     kind: tpl.kind,
     action: tpl.action,
     target: tpl.target(h >>> 4),
-    org: h % 3 === 0 ? "Agrinas" : "Noovoleum",
+    org: h % 3 === 0 ? "Nusantara" : "Noovoleum",
     at: when.toISOString().slice(11, 16),
     day: daysAgo === 0 ? "Today" : daysAgo === 1 ? "Yesterday"
       : when.toLocaleDateString("en-GB", { timeZone: "UTC", weekday: "short", day: "numeric", month: "short" }),
@@ -514,7 +514,7 @@ export function SignInSpecimenPage() {
                       )}
                       <Field>
                         <FieldLabel htmlFor="spec-email">Email</FieldLabel>
-                        <Input id="spec-email" type="email" placeholder="you@company.com" defaultValue={variant === "error" ? "sari@agrinas.test" : ""} />
+                        <Input id="spec-email" type="email" placeholder="you@company.com" defaultValue={variant === "error" ? "sari@nusantara.test" : ""} />
                       </Field>
                       <Field>
                         <FieldLabel htmlFor="spec-pass">Password</FieldLabel>

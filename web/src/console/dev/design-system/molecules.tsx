@@ -41,7 +41,7 @@ const STATS: {
 }[] = [
   { title: "UCO collected", value: "18,420", unit: "L", delta: "+12.4%", trend: "up", good: true, note: "vs last 7 days", bars: [42, 48, 45, 60, 58, 71, 80, 76, 88, 92, 85, 96] },
   { title: "Failed sign-ins", value: "37", delta: "+58%", trend: "up", good: false, note: "SW-MD-00290 retries ×22", bars: [8, 6, 9, 7, 12, 10, 18, 14, 22, 30, 26, 37] },
-  { title: "Avg. pickup lag", value: "3.1", unit: "h", delta: "−0.6h", trend: "down", good: true, note: "Agrinas fleet", bars: [90, 86, 80, 82, 74, 70, 66, 64, 60, 58, 55, 52] },
+  { title: "Avg. pickup lag", value: "3.1", unit: "h", delta: "−0.6h", trend: "down", good: true, note: "Nusantara fleet", bars: [90, 86, 80, 82, 74, 70, 66, 64, 60, 58, 55, 52] },
   { title: "Active members", value: "86", delta: "±0", trend: "flat", good: true, note: "9 admins · 77 members", bars: [70, 72, 71, 70, 72, 71, 70, 72, 71, 70, 71, 71] },
 ]
 
@@ -181,7 +181,7 @@ function InviteForm() {
       <FieldGroup className="gap-4">
         <Field data-invalid={!!errors.email}>
           <FieldLabel htmlFor="inv-email">Email</FieldLabel>
-          <Input id="inv-email" type="email" placeholder="budi@agrinas.test" value={email} aria-invalid={!!errors.email}
+          <Input id="inv-email" type="email" placeholder="budi@nusantara.test" value={email} aria-invalid={!!errors.email}
             onChange={(e) => setEmail(e.target.value)} />
           {errors.email ? <FieldError>{errors.email}</FieldError> : <FieldDescription>Try raisal@noovoleum.com to see the duplicate check.</FieldDescription>}
         </Field>
@@ -192,7 +192,7 @@ function InviteForm() {
               <SelectTrigger aria-invalid={!!errors.org} className="w-full"><SelectValue placeholder="Select org…" /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="Noovoleum">Noovoleum</SelectItem>
-                <SelectItem value="Agrinas">Agrinas</SelectItem>
+                <SelectItem value="Nusantara">Nusantara</SelectItem>
               </SelectContent>
             </Select>
             <FieldError>{errors.org}</FieldError>
@@ -286,7 +286,7 @@ function FilterToolbar() {
           <SelectContent>
             <SelectItem value="all">All orgs</SelectItem>
             <SelectItem value="Noovoleum">Noovoleum</SelectItem>
-            <SelectItem value="Agrinas">Agrinas</SelectItem>
+            <SelectItem value="Nusantara">Nusantara</SelectItem>
           </SelectContent>
         </Select>
         <Select value={status} onValueChange={setStatus}>
@@ -382,14 +382,14 @@ function InlineDestructive() {
   if (removed) {
     return (
       <div className="flex items-center justify-between rounded-md border border-dashed px-3 py-2 text-sm text-muted-foreground">
-        Sari Wulandari removed from Agrinas.
+        Sari Wulandari removed from Nusantara.
         <Button size="xs" variant="ghost" onClick={() => { setRemoved(false); setArmed(false) }}><Undo2 className="size-3" /> Undo</Button>
       </div>
     )
   }
   return (
     <div className={cn("flex items-center justify-between rounded-md border px-3 py-2 text-sm transition-colors", armed && "border-destructive/40 bg-destructive/5")}>
-      <span>Sari Wulandari <span className="text-xs text-muted-foreground">· member · Agrinas</span></span>
+      <span>Sari Wulandari <span className="text-xs text-muted-foreground">· member · Nusantara</span></span>
       {armed ? (
         <span className="flex items-center gap-1.5">
           <span className="text-xs text-destructive">Remove?</span>
@@ -405,13 +405,13 @@ function InlineDestructive() {
 
 function TypeToConfirm() {
   const [typed, setTyped] = useState("")
-  const target = "agrinas"
+  const target = "nusantara"
   return (
     <AlertDialog onOpenChange={(o) => { if (!o) setTyped("") }}>
-      <AlertDialogTrigger asChild><Button variant="destructive" size="sm"><Trash2 className="size-4" /> Delete org Agrinas</Button></AlertDialogTrigger>
+      <AlertDialogTrigger asChild><Button variant="destructive" size="sm"><Trash2 className="size-4" /> Delete org Nusantara</Button></AlertDialogTrigger>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Delete Agrinas?</AlertDialogTitle>
+          <AlertDialogTitle>Delete Nusantara?</AlertDialogTitle>
           <AlertDialogDescription>
             Removes 2 members, 3 stations (SW-BD-00118, SW-SB-00731, SW-MD-00290) and every OAuth client. Audited, not reversible.
           </AlertDialogDescription>
@@ -423,7 +423,7 @@ function TypeToConfirm() {
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>
           <AlertDialogAction disabled={typed !== target} className="bg-destructive text-white hover:bg-destructive/90"
-            onClick={() => toast.success("Org deleted", { description: "Agrinas — audit event org.delete recorded." })}>
+            onClick={() => toast.success("Org deleted", { description: "Nusantara — audit event org.delete recorded." })}>
             Delete org
           </AlertDialogAction>
         </AlertDialogFooter>
@@ -478,7 +478,7 @@ export function EmptyStatesPage() {
         <Spec level="molecule" title="First run — nothing yet">
           <div className="flex h-64 flex-col items-center justify-center gap-2 rounded-lg border border-dashed p-6 text-center">
             <div className="grid size-11 place-items-center rounded-full bg-primary/10 text-primary"><Users className="size-5" /></div>
-            <p className="text-sm font-medium">No members in Agrinas yet</p>
+            <p className="text-sm font-medium">No members in Nusantara yet</p>
             <p className="max-w-56 text-xs text-muted-foreground">Invite an admin first — they can invite the rest of the station crew.</p>
             <div className="mt-2 flex gap-2">
               <Button size="sm"><UserPlus className="size-4" /> Invite admin</Button>
@@ -516,7 +516,7 @@ export function EmptyStatesPage() {
           <div className="flex h-64 flex-col items-center justify-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-6 text-center">
             <ServerCrash className="size-7 text-destructive" />
             <p className="text-sm font-medium text-destructive">Audit log unavailable</p>
-            <p className="font-mono text-[11px] text-muted-foreground">GET /v1/audit?org=agrinas → 503</p>
+            <p className="font-mono text-[11px] text-muted-foreground">GET /v1/audit?org=nusantara → 503</p>
             <div className="mt-2 flex gap-2">
               <Button size="sm" variant="outline">Retry</Button>
               <Button size="sm" variant="ghost">Status page</Button>
@@ -528,7 +528,7 @@ export function EmptyStatesPage() {
           <Card className="py-4">
             <CardHeader className="px-4">
               <CardTitle className="text-sm">OAuth clients</CardTitle>
-              <CardDescription>Apps that can request Agrinas member tokens</CardDescription>
+              <CardDescription>Apps that can request Nusantara member tokens</CardDescription>
               <CardAction><Button size="xs" variant="outline"><Plus className="size-3" /> New client</Button></CardAction>
             </CardHeader>
             <CardContent className="px-4">

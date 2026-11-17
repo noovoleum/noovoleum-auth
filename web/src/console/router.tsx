@@ -31,7 +31,7 @@ const devLayout = createRoute({ getParentRoute: () => root, path: "/dev", compon
 const devIndex = createRoute({ getParentRoute: () => devLayout, path: "/", component: DevIndex })
 const devDesign = createRoute({ getParentRoute: () => devLayout, path: "/design-system", component: DesignSystemApp })
 const devDocs = createRoute({ getParentRoute: () => devLayout, path: "/docs", component: DocsPage })
-const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="-mx-4 -my-8" /> })
+const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
   routeTree: root.addChildren([signIn, devLayout.addChildren([devIndex, devDesign, devDocs, devApi]), shell.addChildren([index, org.addChildren([orgIndex, overview, members, roles, ceiling]), apps, audit])]),

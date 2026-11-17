@@ -16,7 +16,7 @@ const svgId = (raw: string) => raw.replace(/[^a-zA-Z0-9_-]/g, "")
 
 const DAYS = Array.from({ length: 14 }, (_, i) => `${i + 4} Nov`)
 
-type Series = { id: "noovoleum" | "agrinas"; label: string; stroke: string; dot: string; swatch: string; gradient: string; values: number[] }
+type Series = { id: "noovoleum" | "nusantara"; label: string; stroke: string; dot: string; swatch: string; gradient: string; values: number[] }
 
 const SERIES: Series[] = [
   {
@@ -24,7 +24,7 @@ const SERIES: Series[] = [
     values: [1180, 1240, 1310, 1205, 1420, 1580, 1490, 1370, 1460, 1530, 1610, 1745, 1690, 1820],
   },
   {
-    id: "agrinas", label: "Agrinas", stroke: "stroke-oil", dot: "fill-oil", swatch: "bg-oil", gradient: "var(--oil)",
+    id: "nusantara", label: "Nusantara", stroke: "stroke-oil", dot: "fill-oil", swatch: "bg-oil", gradient: "var(--oil)",
     values: [540, 610, 580, 655, 700, 690, 760, 720, 805, 780, 840, 910, 875, 960],
   },
 ]

@@ -127,17 +127,17 @@ export type QueryMode = "success" | "empty" | "error" | "pending"
 export const MEMBERS = [
   { id: "usr_01", name: "Raisal Wardana", email: "raisal@noovoleum.com", role: "owner", org: "Noovoleum", status: "Active" },
   { id: "usr_02", name: "Devi Anggraini", email: "devi@noovoleum.com", role: "admin", org: "Noovoleum", status: "Active" },
-  { id: "usr_03", name: "Budi Santoso", email: "budi@agrinas.test", role: "member", org: "Agrinas", status: "Pending" },
-  { id: "usr_04", name: "Sari Wulandari", email: "sari@agrinas.test", role: "member", org: "Agrinas", status: "Warning" },
+  { id: "usr_03", name: "Budi Santoso", email: "budi@nusantara.test", role: "member", org: "Nusantara", status: "Pending" },
+  { id: "usr_04", name: "Sari Wulandari", email: "sari@nusantara.test", role: "member", org: "Nusantara", status: "Warning" },
 ]
 
 export const STATIONS = [
   { id: "SW-JK-00412", name: "Kemang Raya", city: "Jakarta Selatan", org: "Noovoleum", status: "Running", fill: 82, litres: 1240, lastSeen: "2 min ago" },
   { id: "SW-JK-00419", name: "Cilandak Town Square", city: "Jakarta Selatan", org: "Noovoleum", status: "Warning", fill: 96, litres: 1890, lastSeen: "4 min ago" },
-  { id: "SW-BD-00118", name: "Dago Atas", city: "Bandung", org: "Agrinas", status: "Running", fill: 41, litres: 610, lastSeen: "1 min ago" },
-  { id: "SW-SB-00731", name: "Rungkut Industri", city: "Surabaya", org: "Agrinas", status: "Maintenance", fill: 0, litres: 0, lastSeen: "3 h ago" },
+  { id: "SW-BD-00118", name: "Dago Atas", city: "Bandung", org: "Nusantara", status: "Running", fill: 41, litres: 610, lastSeen: "1 min ago" },
+  { id: "SW-SB-00731", name: "Rungkut Industri", city: "Surabaya", org: "Nusantara", status: "Maintenance", fill: 0, litres: 0, lastSeen: "3 h ago" },
   { id: "SW-BL-00056", name: "Seminyak Sunset", city: "Badung", org: "Noovoleum", status: "Offline", fill: 67, litres: 980, lastSeen: "2 d ago" },
-  { id: "SW-MD-00290", name: "Medan Polonia", city: "Medan", org: "Agrinas", status: "Error", fill: 12, litres: 170, lastSeen: "18 min ago" },
+  { id: "SW-MD-00290", name: "Medan Polonia", city: "Medan", org: "Nusantara", status: "Error", fill: 12, litres: 170, lastSeen: "18 min ago" },
 ]
 
 export function Kbd({ children, className }: { children: ReactNode; className?: string }) {

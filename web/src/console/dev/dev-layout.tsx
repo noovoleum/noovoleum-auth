@@ -1,4 +1,4 @@
-import { Link, Outlet } from "@tanstack/react-router"
+import { Link, Outlet, useLocation } from "@tanstack/react-router"
 import { useEffect, useState } from "react"
 import { ArrowLeft, BookOpen, Boxes, FileCode2, Palette, Sun, Moon } from "lucide-react"
 
@@ -22,6 +22,9 @@ const NAV = [
 
 export function DevLayout() {
   const { dark, toggle } = useTheme()
+  // /dev/api is full-bleed at an exact height: Scalar's modern layout owns its
+  // internal sidebar and scrolling, so it must be the whole page below the header.
+  const fullBleed = useLocation({ select: (s) => s.pathname.startsWith("/dev/api") })
   return (
     <div className="min-h-screen bg-background text-foreground">
       <header className="sticky top-0 z-20 flex h-14 items-center gap-4 border-b bg-background/95 px-4">
@@ -51,7 +54,7 @@ export function DevLayout() {
           </button>
         </div>
       </header>
-      <main className="mx-auto w-full max-w-7xl px-4 py-8">
+      <main className={fullBleed ? "h-[calc(100vh-3.5rem)] overflow-hidden" : "mx-auto w-full max-w-7xl px-4 py-8"}>
         <Outlet />
       </main>
     </div>

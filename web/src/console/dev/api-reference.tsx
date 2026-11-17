@@ -77,7 +77,7 @@ export function ApiReferencePage({ className, heading = true }: { className?: st
   }, [])
 
   return (
-    <div className={cn(className)}>
+    <div className={cn(className, "h-full")}>
       {heading && (
         <div className="mb-4 px-4">
           <h2 className="text-2xl font-bold tracking-tight">API reference</h2>
@@ -87,7 +87,7 @@ export function ApiReferencePage({ className, heading = true }: { className?: st
           </p>
         </div>
       )}
-      <div ref={hostRef} />
+      <div ref={hostRef} className="h-full" />
     </div>
   )
 }
