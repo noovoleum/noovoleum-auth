@@ -3,10 +3,10 @@
 User direction: central app onboarding; app exposes permission registry for auth to consume; permission changes take effect ASAP. Proposed details below are not yet a reviewed normative contract or implementation.
 
 ## Confirmed product constraints
-- ucoappadmin is organization-scoped. Noovoleum owns the system; Agrinas receives delegated access to its organization, not system-owner authority. Application access never implies access to another organization's records.
+- ucoappadmin is organization-scoped. Noovoleum owns the system; Nusantara receives delegated access to its organization, not system-owner authority. Application access never implies access to another organization's records.
 - Some delegated changes require Noovoleum approval, including adding/modifying stations and controlled pricing changes. Separate permission to propose a change from permission to approve/apply it. Approval is a later business-workflow gate, not a side effect of a role or permission template. Until implemented, a gated change must remain restricted to authorized Noovoleum operators; do not enable an ungated partner write path.
 - Authorization and approval are distinct: permission to request a change does not authorize committing it. Auth supplies identity and scoped capabilities; the owning application enforces its business workflow. These requirements do not yet choose where approval records are stored or whether future MCP approvals share infrastructure.
-- Pricing has distinct app-level, organization-level (including Noovoleum and Agrinas), and other not-yet-defined kinds. Do not collapse these into one global price or infer inheritance, precedence, fallback, or override rights. Keep scope/kind explicit; pricing values and resolution belong to the pricing domain, not JWT claims or the permission registry.
+- Pricing has distinct app-level, organization-level (including Noovoleum and Nusantara), and other not-yet-defined kinds. Do not collapse these into one global price or infer inheritance, precedence, fallback, or override rights. Keep scope/kind explicit; pricing values and resolution belong to the pricing domain, not JWT claims or the permission registry.
 - Reusable permission templates must retain explicit organization scope and inherited ceilings; attaching a template cannot bypass Noovoleum approval requirements or grant platform ownership.
 
 ## Subsequent discussion superseding initial proposals

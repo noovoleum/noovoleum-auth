@@ -18,7 +18,7 @@ export const APPS: Record<string, MockApp> = {
     actions: [{ permission: "box:command", label: "Open door" }, { permission: "telemetry:read", label: "Telemetry" }, { permission: "firmware:deploy", label: "Push firmware" }],
     rows: {
       noovoleum: [["UCB-0001", "Jakarta HQ", "42%", "online"]],
-      agrinas: [["AGR-0101", "Karawang depot", "71%", "online"], ["AGR-0102", "Subang mill", "18%", "offline"], ["AGR-0103", "Cikampek", "55%", "online"]],
+      nusantara: [["NS-0101", "Karawang depot", "71%", "online"], ["NS-0102", "Subang mill", "18%", "offline"], ["NS-0103", "Cikampek", "55%", "online"]],
       bangchak: [["BCP-0007", "Bangkok Sukhumvit", "33%", "online"], ["BCP-0008", "Chonburi", "90%", "full"]],
     },
   },
@@ -29,7 +29,7 @@ export const APPS: Record<string, MockApp> = {
     actions: [{ permission: "run:dispatch", label: "Dispatch" }, { permission: "invoice:read", label: "Invoice" }, { permission: "invoice:approve", label: "Approve invoice" }],
     rows: {
       noovoleum: [["R-9001", "JKT loop", "1,240", "planned"]],
-      agrinas: [["R-2101", "Karawang → Cikampek", "3,880", "planned"], ["R-2102", "Subang → refinery", "5,120", "done"]],
+      nusantara: [["R-2101", "Karawang → Cikampek", "3,880", "planned"], ["R-2102", "Subang → refinery", "5,120", "done"]],
       bangchak: [["R-3301", "Sukhumvit → Chonburi", "2,050", "planned"]],
     },
   },
@@ -40,7 +40,7 @@ export const APPS: Record<string, MockApp> = {
     actions: [{ permission: "report:export", label: "Export CSV" }],
     rows: {
       noovoleum: [["Network kg", "Oct 2026", "182,400", "+6%"]],
-      agrinas: [["Collected kg", "Oct 2026", "41,900", "+12%"], ["Active boxes", "Oct 2026", "2,311", "+3%"]],
+      nusantara: [["Collected kg", "Oct 2026", "41,900", "+12%"], ["Active boxes", "Oct 2026", "2,311", "+3%"]],
       bangchak: [["Collected kg", "Oct 2026", "6,120", "+40%"]],
     },
   },
@@ -51,7 +51,7 @@ export const APPS: Record<string, MockApp> = {
     actions: [{ permission: "station:restrict", label: "Set restriction" }, { permission: "user:read", label: "Users" }, { permission: "payout:approve", label: "Approve payouts" }],
     rows: {
       noovoleum: [["ST-JKT-01", "—", "—", "1,204"]],
-      agrinas: [["ST-AGR-0101", "Agrinas", "312", "4,410"], ["ST-AGR-0102", "Agrinas", "120", "980"]],
+      nusantara: [["ST-NS-0101", "Nusantara", "312", "4,410"], ["ST-NS-0102", "Nusantara", "120", "980"]],
       bangchak: [["ST-BCP-0007", "—", "—", "2,330"]],
     },
   },
