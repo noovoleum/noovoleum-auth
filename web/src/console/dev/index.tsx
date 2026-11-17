@@ -14,10 +14,10 @@ const CARDS = [
     note: "Repo markdown, loaded live from the checkout: README, contract, clients.",
   },
   {
-    href: "/docs",
+    to: "/dev/api",
     icon: FileCode2,
     title: "API reference",
-    note: "Scalar rendering /v1/openapi.json + the Better Auth schema. Served by the server at /docs.",
+    note: "Scalar rendering /v1/openapi.json + the Better Auth schema, embedded in the console. /docs redirects here.",
   },
 ]
 
@@ -31,19 +31,13 @@ export function DevIndex() {
         </p>
       </header>
       <div className="grid gap-3 sm:grid-cols-2">
-        {CARDS.map((c) => {
-          const inner = (
-            <>
-              <c.icon className="size-4 text-primary" />
-              <p className="font-medium">{c.title}</p>
-              <p className="text-sm text-muted-foreground">{c.note}</p>
-            </>
-          )
-          const cls = "flex flex-col gap-1 rounded-lg border p-4 transition-colors hover:bg-accent"
-          return c.to
-            ? <Link key={c.title} to={c.to} className={cls}>{inner}</Link>
-            : <a key={c.title} href={c.href} target="_blank" rel="noreferrer" className={cls}>{inner}</a>
-        })}
+        {CARDS.map((c) => (
+          <Link key={c.title} to={c.to} className="flex flex-col gap-1 rounded-lg border p-4 transition-colors hover:bg-accent">
+            <c.icon className="size-4 text-primary" />
+            <p className="font-medium">{c.title}</p>
+            <p className="text-sm text-muted-foreground">{c.note}</p>
+          </Link>
+        ))}
       </div>
       <p className="text-xs text-muted-foreground">
         Parity with ucollect-nexus: design system, docs, API reference. MSW scenario panel is nexus-specific and not ported.
