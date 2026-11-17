@@ -109,7 +109,9 @@ function AppSidebar() {
               </SidebarMenuButton>
             </SidebarMenuItem>
             <SidebarMenuItem>
-              <SidebarMenuButton asChild tooltip="API docs"><a href="/docs"><BookOpen /><span>API docs</span></a></SidebarMenuButton>
+              <SidebarMenuButton asChild tooltip="API docs" isActive={!!match({ to: "/dev/api" })}>
+                <Link to="/dev/api"><BookOpen /><span>API docs</span></Link>
+              </SidebarMenuButton>
             </SidebarMenuItem>
             <SidebarMenuItem>
               <SidebarMenuButton asChild tooltip="Demo services"><a href="/apps/"><Boxes /><span>Demo services</span></a></SidebarMenuButton>

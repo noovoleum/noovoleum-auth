@@ -10,6 +10,7 @@ import { AuditPage } from "./pages/audit"
 import { DevLayout } from "./dev/dev-layout"
 import { DevIndex } from "./dev"
 import { DesignSystemApp } from "./dev/design-system/app"
+import { ApiReferencePage } from "./dev/api-reference"
 import { DocsPage } from "./dev/docs"
 
 const root = createRootRoute({ component: Outlet })
@@ -30,9 +31,10 @@ const devLayout = createRoute({ getParentRoute: () => root, path: "/dev", compon
 const devIndex = createRoute({ getParentRoute: () => devLayout, path: "/", component: DevIndex })
 const devDesign = createRoute({ getParentRoute: () => devLayout, path: "/design-system", component: DesignSystemApp })
 const devDocs = createRoute({ getParentRoute: () => devLayout, path: "/docs", component: DocsPage })
+const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: ApiReferencePage })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, devLayout.addChildren([devIndex, devDesign, devDocs]), shell.addChildren([index, org.addChildren([orgIndex, overview, members, roles, ceiling]), apps, audit])]),
+  routeTree: root.addChildren([signIn, devLayout.addChildren([devIndex, devDesign, devDocs, devApi]), shell.addChildren([index, org.addChildren([orgIndex, overview, members, roles, ceiling]), apps, audit])]),
   defaultPreload: "intent",
 })
 
