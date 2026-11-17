@@ -1,6 +1,6 @@
 // Rendered by Scalar as the API introduction (/docs). Keep it true to server/auth.ts.
 export const guide = `
-One sign-in for **Noovoleum staff and partner admins** (Agrinas, Bangchak, brand partners), and the
+One sign-in for **Noovoleum staff and partner admins** (Nusantara, Bangchak, brand partners), and the
 single source of orgs, roles and permissions for every Noovoleum app. ucoapp consumers do **not** sign in here.
 
 Issuer: \`{origin}/api/auth\` · Discovery: \`{origin}/.well-known/openid-configuration\` · JWKS: \`{origin}/api/auth/jwks\`
@@ -9,7 +9,7 @@ Issuer: \`{origin}/api/auth\` · Discovery: \`{origin}/.well-known/openid-config
 
 | Term | Meaning |
 |---|---|
-| Org | Noovoleum, Agrinas, Bangchak, a brand partner |
+| Org | Noovoleum, Nusantara, Bangchak, a brand partner |
 | Role | Per-org, created at runtime by the org owner (\`site_manager\`, \`logistics\` ...) |
 | Permission | \`app:resource:action\`, e.g. \`nexus:box:command\`. Only apps create them, by registering at deploy |
 | Ceiling | What an org may ever grant. Set by Noovoleum admins. The Noovoleum org has everything |
@@ -46,9 +46,9 @@ Access token claims (per org, only the permissions **for the app the token is fo
   "iss": "https://auth.noovoleum.dev/api/auth",
   "aud": "https://auth.noovoleum.dev/apps/nexus",
   "sub": "u_8f2...", "azp": "nexus-client-id", "exp": 1762100000,
-  "email": "staff@agrinas.test",
+  "email": "staff@nusantara.test",
   "orgs": [
-    { "id": "o_19...", "slug": "agrinas", "name": "Agrinas", "role": "site_manager",
+    { "id": "o_19...", "slug": "nusantara", "name": "Nusantara", "role": "site_manager",
       "permissions": ["nexus:box:command", "nexus:box:read", "nexus:telemetry:read"] }
   ]
 }

@@ -145,9 +145,9 @@ Lifetime is 300 s. Consumers use `exp`, never a constant.
   "sub": "u_8f2c", "azp": "c_dashboard", "client_id": "c_dashboard",
   "iat": 1762140000, "exp": 1762140300, "jti": "t_91a", "auth_time": 1762139000,
   "nv": "1", "sid": "s_41a",
-  "email": "staff@agrinas.co.id", "email_verified": true, "name": "Siti A.",
+  "email": "staff@nusantara.co.id", "email_verified": true, "name": "Siti A.",
   "orgs": [
-    { "id": "o_agr", "slug": "agrinas", "name": "Agrinas", "kind": "partner",
+    { "id": "o_agr", "slug": "nusantara", "name": "Nusantara", "kind": "partner",
       "parent_id": "o_noov", "path": ["o_noov", "o_agr"], "scope": "org",
       "roles": ["site_manager"],
       "permissions": ["dashboard:box:read", "dashboard:station:restrict"] }
