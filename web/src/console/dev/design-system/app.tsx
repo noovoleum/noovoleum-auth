@@ -69,8 +69,13 @@ export function DesignSystemApp() {
         setFindOpen((o) => !o)
       }
     }
+    const onHash = () => setActive(pageFromHash())
     window.addEventListener("keydown", onKey)
-    return () => window.removeEventListener("keydown", onKey)
+    window.addEventListener("hashchange", onHash)
+    return () => {
+      window.removeEventListener("keydown", onKey)
+      window.removeEventListener("hashchange", onHash)
+    }
   }, [])
 
   const page = useMemo(() => PAGES.find((p) => p.id === active) ?? PAGES[0]!, [active])

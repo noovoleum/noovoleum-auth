@@ -1,5 +1,4 @@
 import { useState } from "react"
-import { toast } from "sonner"
 import { AlertCircle, Calendar, Copy, Plus, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -8,7 +7,7 @@ import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table"
 import { PlaygroundErrorBoundary } from "../playground-error-boundary"
-import { Bomb, Initials, MEMBERS, Page, SkeletonRows, Sub, useFakeQuery, type QueryMode } from "./shared"
+import { Bomb, copyText, Initials, MEMBERS, Page, SkeletonRows, StatusBadge, Sub, useFakeQuery, type QueryMode } from "./shared"
 
 // Query-state playground: pending / empty / success / error with refetch,
 // plus the PlaygroundErrorBoundary per-widget crash demo.
@@ -46,7 +45,7 @@ export function QueryBoundaryPage() {
                     <p className="mt-1 break-all font-mono text-xs text-muted-foreground">{q.error.message}</p>
                     <div className="mt-3 flex gap-2">
                       <Button size="sm" variant="outline" onClick={q.refetch}><RefreshCw className="mr-2 size-3.5" /> Retry</Button>
-                      <Button size="sm" variant="ghost" onClick={() => toast.error("Copied for support", { description: q.error!.message })}>
+                      <Button size="sm" variant="ghost" onClick={() => q.error && copyText(q.error.message, "Copied for support")}>
                         <Copy className="mr-2 size-3.5" /> Copy error
                       </Button>
                     </div>
@@ -87,6 +86,7 @@ export function QueryBoundaryPage() {
                     </TableCell>
                     <TableCell>{m.org}</TableCell>
                     <TableCell><Badge variant={m.role === "member" ? "outline" : "secondary"}>{m.role}</Badge></TableCell>
+                    <TableCell><StatusBadge status={m.status} /></TableCell>
                   </TableRow>
                 ))}
               </TableBody>
@@ -98,7 +98,7 @@ export function QueryBoundaryPage() {
           <div>
             <Sub>Crash boundary (per-widget)</Sub>
             <div className="mt-2 rounded-lg border p-4">
-              <PlaygroundErrorBoundary name="Crash demo">
+              <PlaygroundErrorBoundary name="Crash demo" onReset={() => setArmed(false)}>
                 <Bomb armed={armed} />
               </PlaygroundErrorBoundary>
               <Button size="sm" variant="destructive" className="mt-3" onClick={() => setArmed(true)} disabled={armed}>

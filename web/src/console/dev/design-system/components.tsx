@@ -19,7 +19,7 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select"
 import {
-  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger,
+  Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger,
 } from "@/components/ui/dialog"
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
@@ -279,7 +279,7 @@ export function OverlaysPage() {
               </Field>
             </FieldGroup>
             <DialogFooter>
-              <Button variant="outline">Cancel</Button>
+              <DialogClose asChild><Button variant="outline">Cancel</Button></DialogClose>
               <Button>Create</Button>
             </DialogFooter>
           </DialogContent>

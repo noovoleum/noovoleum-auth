@@ -8,7 +8,7 @@ interface ErrorBoundaryState {
 
 // Per-playground error boundary — shows an inline error card, doesn't kill the page.
 export class PlaygroundErrorBoundary extends React.Component<
-  { children: React.ReactNode; name?: string },
+  { children: React.ReactNode; name?: string; onReset?: () => void },
   ErrorBoundaryState
 > {
   state: ErrorBoundaryState = { error: null };
@@ -38,7 +38,10 @@ export class PlaygroundErrorBoundary extends React.Component<
                 variant="outline"
                 size="sm"
                 className="mt-3"
-                onClick={() => this.setState({ error: null })}
+                onClick={() => {
+                  this.setState({ error: null });
+                  this.props.onReset?.();
+                }}
               >
                 <RefreshCcw className="mr-2 size-3.5" /> Reset
               </Button>

@@ -122,9 +122,9 @@ export function IconsPage() {
               {ICONS.map(({ Icon, name }) => (
                 <Tooltip key={name}>
                   <TooltipTrigger asChild>
-                    <div className="flex size-10 cursor-default items-center justify-center rounded-lg border bg-card transition-colors hover:bg-muted">
+                    <button type="button" className="flex size-10 cursor-default items-center justify-center rounded-lg border bg-card transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none">
                       <Icon className="size-4" />
-                    </div>
+                    </button>
                   </TooltipTrigger>
                   <TooltipContent>{name}</TooltipContent>
                 </Tooltip>

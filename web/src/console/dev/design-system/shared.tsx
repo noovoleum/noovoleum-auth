@@ -33,12 +33,7 @@ export function Panel({ children, className }: { children: ReactNode; className?
 
 // Swatch: click copies the CSS variable reference.
 export function Swatch({ name, className }: { name: string; className: string }) {
-  const copy = () => {
-    navigator.clipboard.writeText(`var(--${name})`).then(
-      () => toast.success(`Copied var(--${name})`),
-      () => toast.error("Clipboard unavailable"),
-    )
-  }
+  const copy = () => copyText(`var(--${name})`, `Copied var(--${name})`)
   return (
     <button type="button" onClick={copy}
       className="group flex w-24 flex-col items-center gap-1.5 rounded-lg p-1.5 transition-colors hover:bg-muted"
@@ -67,6 +62,19 @@ export function StatusBadge({ status }: { status: string }) {
   return <Badge variant={map[status] ?? "outline"}>{status}</Badge>
 }
 
+// Copy to the clipboard with a toast. Returns false when the API is unavailable (insecure context).
+export function copyText(text: string, successMessage: string): boolean {
+  if (!navigator.clipboard?.writeText) {
+    toast.error("Clipboard unavailable")
+    return false
+  }
+  navigator.clipboard.writeText(text).then(
+    () => toast.success(successMessage),
+    () => toast.error("Clipboard unavailable"),
+  )
+  return true
+}
+
 // ---------- fake query harness (query-state demo without the runtime dep) ----------
 
 export type QueryMode = "success" | "empty" | "error" | "pending"
@@ -82,6 +90,7 @@ export function useFakeQuery(mode: QueryMode) {
   const [nonce, setNonce] = useState(0)
   const [pending, setPending] = useState(true)
   useEffect(() => {
+    if (mode === "pending") return // the pending scenario never settles
     setPending(true)
     const t = setTimeout(() => setPending(false), 900)
     return () => clearTimeout(t)
