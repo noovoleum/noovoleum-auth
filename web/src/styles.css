@@ -13,8 +13,8 @@
   --card-foreground: var(--foreground);
   --popover: oklch(1 0 0);
   --popover-foreground: var(--foreground);
-  --primary: oklch(0.43 0.12 148);
-  --primary-foreground: oklch(0.985 0 0);
+  --primary: #0a5914; /* Calm Green — brand (marketing: ucollect SES templates, DESIGN.md) */
+  --primary-foreground: #ffffff;
   --secondary: oklch(0.967 0.001 286);
   --secondary-foreground: oklch(0.21 0.006 286);
   --muted: oklch(0.967 0.001 286);
@@ -46,8 +46,8 @@
   --card-foreground: var(--foreground);
   --popover: oklch(0.19 0.005 286);
   --popover-foreground: var(--foreground);
-  --primary: oklch(0.74 0.15 150);
-  --primary-foreground: oklch(0.18 0.04 150);
+  --primary: #5cc26a; /* Calm Green re-tuned for dark: 8.2:1 on background */
+  --primary-foreground: #06240f;
   --secondary: oklch(0.24 0.006 286);
   --secondary-foreground: oklch(0.97 0 0);
   --muted: oklch(0.24 0.006 286);

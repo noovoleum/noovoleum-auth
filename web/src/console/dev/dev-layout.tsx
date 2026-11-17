@@ -2,8 +2,8 @@ import { Link, Outlet } from "@tanstack/react-router"
 import { useEffect, useState } from "react"
 import { ArrowLeft, BookOpen, Boxes, FileCode2, Palette, Sun, Moon } from "lucide-react"
 
-// Nexus-parity dev shell: DEV-build only (see router.tsx). Theme toggle drives the
-// same `html.dark` class the console uses, so every component previews both themes.
+// Dev shell: theme toggle drives the same `html.dark` class the console uses,
+// so every component previews both themes.
 
 function useTheme() {
   const [dark, setDark] = useState(() => document.documentElement.classList.contains("dark"))
@@ -17,10 +17,7 @@ const NAV = [
   { to: "/dev", label: "Overview", icon: Boxes },
   { to: "/dev/design-system", label: "Design system", icon: Palette },
   { to: "/dev/docs", label: "Docs", icon: BookOpen },
-] as const
-
-const EXTERNAL_NAV = [
-  { href: "/docs", label: "API reference", icon: FileCode2 },
+  { to: "/dev/api", label: "API reference", icon: FileCode2 },
 ] as const
 
 export function DevLayout() {
@@ -42,12 +39,6 @@ export function DevLayout() {
               activeProps={{ className: "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm bg-accent font-medium text-foreground" }}>
               <n.icon className="size-4" /> {n.label}
             </Link>
-          ))}
-          {EXTERNAL_NAV.map((n) => (
-            <a key={n.href} href={n.href} target="_blank" rel="noreferrer"
-              className="flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground">
-              <n.icon className="size-4" /> {n.label}
-            </a>
           ))}
         </nav>
         <div className="ml-auto flex items-center gap-2">

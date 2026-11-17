@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import type { ReactNode } from "react"
 import {
-  AppWindow, Bell, Compass, FlaskConical, LayoutDashboard, MousePointerClick, Palette,
+  AppWindow, Bell, Compass, FileCode2, FlaskConical, LayoutDashboard, MousePointerClick, Palette,
   Search, Shapes, Table, Tag, TextCursorInput, Type,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
@@ -18,6 +18,7 @@ import {
   NavigationPage, OverlaysPage,
 } from "./components"
 import { QueryBoundaryPage } from "./patterns"
+import { ApiReferencePage } from "../api-reference"
 
 // Design-system board: an inner app shell — sidebar navigation, one section
 // per page, ⌘K find. Pages sync to the URL hash so sections are linkable.
@@ -25,7 +26,7 @@ import { QueryBoundaryPage } from "./patterns"
 type DsPage = {
   id: string
   title: string
-  group: "Foundations" | "Components" | "Patterns"
+  group: "Foundations" | "Components" | "Patterns" | "Reference"
   icon: LucideIcon
   keywords: string[]
   render: () => ReactNode
@@ -44,9 +45,10 @@ const PAGES: DsPage[] = [
   { id: "feedback", title: "Alerts & toasts", group: "Components", icon: Bell, keywords: ["sonner", "toast", "notification", "alert", "promise"], render: () => <FeedbackPage /> },
   { id: "data-table", title: "Data table", group: "Patterns", icon: Table, keywords: ["grid", "rows", "toolbar", "filter", "meter", "organism"], render: () => <DataTablePage /> },
   { id: "query-boundary", title: "Query states & boundary", group: "Patterns", icon: FlaskConical, keywords: ["loading", "pending", "empty", "error", "refetch", "boundary", "crash", "organism"], render: () => <QueryBoundaryPage /> },
+  { id: "api-reference", title: "API reference", group: "Reference", icon: FileCode2, keywords: ["openapi", "scalar", "swagger", "endpoints", "docs"], render: () => <ApiReferencePage className="h-[calc(100vh-20rem)] min-h-[24rem] rounded-lg border bg-background" /> },
 ]
 
-const GROUPS = ["Foundations", "Components", "Patterns"] as const
+const GROUPS = ["Foundations", "Components", "Patterns", "Reference"] as const
 
 function pageFromHash(): string {
   return PAGES.some((p) => p.id === location.hash.slice(1)) ? location.hash.slice(1) : "colors"
