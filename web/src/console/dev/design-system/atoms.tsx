@@ -26,7 +26,7 @@ function Addon({ children, className }: { children: ReactNode; className?: strin
 export function InputGroupsPage() {
   const [reveal, setReveal] = useState(false)
   const [files, setFiles] = useState<string[]>([])
-  const [slug, setSlug] = useState("agrinas")
+  const [slug, setSlug] = useState("nusantara")
   const slugOk = /^[a-z0-9-]{3,32}$/.test(slug)
   return (
     <Page title="Input groups" description="One Input primitive, composed with addons. Height follows the button scale: 32 / 36 / 40px.">
@@ -299,7 +299,7 @@ export function MetersPage() {
                 <div key={i} className={cn("h-2 flex-1 rounded-sm", i < 7 ? "bg-positive" : "bg-muted")} />
               ))}
             </div>
-            <p className="text-xs text-muted-foreground">70% enrolled · 3 remaining (Budi, Sari, +1 Agrinas)</p>
+            <p className="text-xs text-muted-foreground">70% enrolled · 3 remaining (Budi, Sari, +1 Nusantara)</p>
           </div>
         </Spec>
 

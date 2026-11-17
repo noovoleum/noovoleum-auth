@@ -276,7 +276,7 @@ export function OverlaysPage() {
             <FieldGroup className="py-2">
               <Field>
                 <FieldLabel>Org name</FieldLabel>
-                <Input placeholder="e.g. Agrinas" />
+                <Input placeholder="e.g. Nusantara" />
               </Field>
               <Field>
                 <FieldLabel>Owner email</FieldLabel>
@@ -297,7 +297,7 @@ export function OverlaysPage() {
             <AlertDialogHeader>
               <AlertDialogTitle>Remove member?</AlertDialogTitle>
               <AlertDialogDescription>
-                budi@agrinas.test loses all org access. This action is audited but not reversible here.
+                budi@nusantara.test loses all org access. This action is audited but not reversible here.
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
@@ -397,7 +397,7 @@ export function NavigationPage() {
               </CommandGroup>
               <CommandGroup heading="Orgs">
                 <CommandItem>Noovoleum</CommandItem>
-                <CommandItem>Agrinas</CommandItem>
+                <CommandItem>Nusantara</CommandItem>
               </CommandGroup>
             </CommandList>
           </Command>
@@ -446,7 +446,7 @@ export function FeedbackPage() {
             <Button variant="outline" onClick={() => toast.info("Sync started", { description: "Refreshing org membership from the directory." })}>
               <Info className="mr-2 size-4" /> Info
             </Button>
-            <Button variant="outline" onClick={() => toast.warning("Ceiling near limit", { description: "Agrinas nexus:box read grants at 90% of ceiling." })}>
+            <Button variant="outline" onClick={() => toast.warning("Ceiling near limit", { description: "Nusantara nexus:box read grants at 90% of ceiling." })}>
               <Bell className="mr-2 size-4" /> Warning
             </Button>
             <Button variant="outline" onClick={() => toast.promise(new Promise((r) => setTimeout(r, 1500)), { loading: "Rotating token…", success: "Token rotated", error: "Rotation failed" })}>
@@ -464,8 +464,8 @@ export function FeedbackPage() {
 const MEMBERS = [
   { id: "usr_01", name: "Raisal Wardana", email: "raisal@noovoleum.com", role: "owner", org: "Noovoleum", status: "Active" },
   { id: "usr_02", name: "Devi Anggraini", email: "devi@noovoleum.com", role: "admin", org: "Noovoleum", status: "Active" },
-  { id: "usr_03", name: "Budi Santoso", email: "budi@agrinas.test", role: "member", org: "Agrinas", status: "Pending" },
-  { id: "usr_04", name: "Sari Wulandari", email: "sari@agrinas.test", role: "member", org: "Agrinas", status: "Warning" },
+  { id: "usr_03", name: "Budi Santoso", email: "budi@nusantara.test", role: "member", org: "Nusantara", status: "Pending" },
+  { id: "usr_04", name: "Sari Wulandari", email: "sari@nusantara.test", role: "member", org: "Nusantara", status: "Warning" },
 ]
 
 type Member = (typeof MEMBERS)[number]
