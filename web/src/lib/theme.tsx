@@ -13,6 +13,14 @@ const toggle = () => {
   subs.forEach((f) => f())
 }
 
+// Follows html.dark from ANY writer (this toggle, the /dev shell, index.html boot script).
+const observeHtmlClass = (f: () => void) => {
+  const mo = new MutationObserver(f)
+  mo.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
+  return () => mo.disconnect()
+}
+export const useHtmlDark = () => useSyncExternalStore(observeHtmlClass, isDark, () => false)
+
 export function ThemeToggle() {
   const dark = useSyncExternalStore(subscribe, isDark)
   return (

@@ -1,5 +1,5 @@
 import { useState } from "react"
-import type { FormEvent } from "react"
+import type { FormEvent, MouseEvent as ReactMouseEvent } from "react"
 import { toast } from "sonner"
 import {
   Building2, Fuel, Inbox, Loader2, Minus, Plus, Search, SearchX, ServerCrash, ShieldCheck, Trash2,
@@ -23,6 +23,9 @@ import {
 import {
   Popover, PopoverContent, PopoverDescription, PopoverHeader, PopoverTitle, PopoverTrigger,
 } from "@/components/ui/popover"
+import {
+  Pagination, PaginationContent, PaginationEllipsis, PaginationItem, PaginationLink, PaginationNext, PaginationPrevious,
+} from "@/components/ui/pagination"
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
@@ -546,13 +549,36 @@ export function EmptyStatesPage() {
 
 // ---------- toast recipes (molecule) ----------
 
+const TOAST_TYPES = [
+  {
+    type: "success", label: "Success", when: "A mutation the user asked for landed",
+    fire: () => toast.success("Pickup scheduled", { description: "SW-JK-00419 · today 14:00 on Devi's route R\u201107. Budi's crew notified." }),
+  },
+  {
+    type: "error", label: "Error", when: "Something failed and nothing changed",
+    fire: () => toast.error("Couldn't revoke token", { description: "nv_demo_token_ap9f\u2026 is still active — Bangchak's API returned 502. Try again in a minute." }),
+  },
+  {
+    type: "warning", label: "Warning", when: "It worked, with a caveat to act on",
+    fire: () => toast.warning("Station near capacity", { description: "SW-JK-00419 is at 96% — schedule a pickup before 16:00 to avoid overflow." }),
+  },
+  {
+    type: "info", label: "Info", when: "Neutral system news, no action needed",
+    fire: () => toast.info("Nusantara joined the fleet", { description: "12 stations synced from Nusantara. Sari can review them under Stations." }),
+  },
+] as const
+
+const TONE_DOT: Record<string, string> = {
+  success: "bg-tone-success", error: "bg-tone-error", warning: "bg-tone-warning", info: "bg-tone-info",
+}
+
 export function ToastRecipesPage() {
   const recipes: { title: string; when: string; run: () => void }[] = [
     {
       title: "Undo action", when: "Reversible change — prefer over confirm",
       run: () => toast("Station unassigned", {
         description: "SW-JK-00419 removed from Devi's route.",
-        action: { label: "Undo", onClick: () => toast.success("Restored SW-JK-00419 to Devi's route") },
+        action: { label: "Undo", onClick: () => toast.success("Route restored", { description: "SW-JK-00419 is back on Devi's route R-07." }) },
       }),
     },
     {
@@ -561,13 +587,17 @@ export function ToastRecipesPage() {
         loading: "Creating OAuth client…",
         success: (id) => `Created ${id}`,
         error: "Client creation failed",
+        description: "Warden · Noovoleum · scopes openid nexus:box",
       }),
     },
     {
       title: "Failure with retry", when: "Background job failed, user can retry",
       run: () => {
-        const retry = () => toast.promise(wait(1000), { loading: "Retrying sync…", success: "Telemetry synced", error: "Still failing" })
-        toast.error("Telemetry sync failed", { description: "SW-MD-00290 timed out after 30s.", action: { label: "Retry", onClick: retry } })
+        const retry = () => toast.promise(wait(1000), {
+          loading: "Retrying sync…", success: "Telemetry synced", error: "Still failing",
+          description: "SW-BK-00207 · Bangchak",
+        })
+        toast.error("Telemetry sync failed", { description: "SW-BK-00207 timed out after 30s.", action: { label: "Retry", onClick: retry } })
       },
     },
     {
@@ -581,8 +611,8 @@ export function ToastRecipesPage() {
     {
       title: "Updating one toast", when: "Multi-step progress in one slot",
       run: () => {
-        const id = toast.loading("Step 1/3 · exporting members…")
-        setTimeout(() => toast.loading("Step 2/3 · signing archive…", { id }), 900)
+        const id = toast.loading("Step 1/3 · exporting members…", { description: "Noovoleum · 86 members" })
+        setTimeout(() => toast.loading("Step 2/3 · signing archive…", { id, description: "SHA-256 · key nv_demo_kid_2026" }), 900)
         setTimeout(() => toast.success("Export ready — 86 members", { id, description: "noovoleum-members-2026-11-17.csv" }), 1900)
       },
     },
@@ -591,10 +621,28 @@ export function ToastRecipesPage() {
       run: () => toast.warning("4 of 6 invites sent", { description: "2 skipped: raisal@noovoleum.com, devi@noovoleum.com already members." }),
     },
   ]
+  const fireAll = () => TOAST_TYPES.forEach((t, i) => setTimeout(t.fire, i * 160))
   return (
     <Page title="Toast recipes" description="Toasts report what just happened. Never put a form error, a permanent state, or the only copy of an id in a toast."
       composes={["sonner toast()", "Button", "Card"]}>
       <div className="space-y-6">
+        <Spec level="molecule" title="Types — tinted surface, 4px accent edge, tinted icon (toggle the theme and compare)">
+          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            {TOAST_TYPES.map((t) => (
+              <button key={t.type} type="button" onClick={t.fire}
+                className="flex flex-col items-start gap-1 rounded-lg border border-l-4 p-3 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                style={{ borderLeftColor: `var(--tone-${t.type})` }}>
+                <span className="flex items-center gap-2 text-sm font-medium"><span className={cn("size-2 rounded-full", TONE_DOT[t.type])} /> toast.{t.type}()</span>
+                <span className="text-xs text-muted-foreground">{t.when}</span>
+              </button>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" onClick={fireAll}>Fire all four</Button>
+            <Button size="sm" variant="outline" onClick={() => toast("Draft saved", { description: "Plain toast — no status tint. Use for neutral confirmations." })}>Default (no type)</Button>
+            <span className="text-xs text-muted-foreground">Hover the stack to expand. Title = popover-foreground · description = popover-foreground/85 (≥12:1) · icon tone ≥4.5:1 on its tinted surface in both themes.</span>
+          </div>
+        </Spec>
         <Spec level="molecule" title="Recipes — click to fire (bottom-right)">
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
             {recipes.map((r) => (
@@ -609,6 +657,170 @@ export function ToastRecipesPage() {
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="ghost" onClick={() => toast.dismiss()}><X className="size-4" /> Dismiss all</Button>
           <span className="text-xs text-muted-foreground">Durations: success 4s · error 6s · sticky = Infinity with a Dismiss.</span>
+        </div>
+      </div>
+    </Page>
+  )
+}
+
+// ---------- pagination (molecule) ----------
+
+// Page window: first, last, current ±1, ellipses for gaps. Keeps the control a constant width.
+function pageWindow(page: number, total: number): (number | "…")[] {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1)
+  const out: (number | "…")[] = [1]
+  const lo = Math.max(2, Math.min(page - 1, total - 4))
+  const hi = Math.min(total - 1, Math.max(page + 1, 5))
+  if (lo > 3) out.push("…")
+  else if (lo === 3) out.push(2) // a one-page gap shows the page, not "…"
+  for (let p = lo; p <= hi; p++) out.push(p)
+  if (hi < total - 2) out.push("…")
+  else if (hi === total - 2) out.push(total - 1)
+  out.push(total)
+  return out
+}
+
+const AUDIT_ROWS = Array.from({ length: 137 }, (_, i) => {
+  const who = ["Raisal Wardana", "Devi Anggraini", "Budi Santoso", "Sari Wulandari"][i % 4]!
+  const org = ["Noovoleum", "Noovoleum", "Nusantara", "Bangchak"][i % 4]!
+  const what = ["member.invite", "station.assign", "token.revoke", "pickup.complete", "org.update"][i % 5]!
+  return { id: `evt_${String(1370 - i * 10).padStart(5, "0")}`, who, org, what, at: `2026-11-${String(17 - Math.floor(i / 12)).padStart(2, "0")} ${String(9 + (i % 9)).padStart(2, "0")}:${String((i * 7) % 60).padStart(2, "0")}` }
+})
+
+function PagerBar({ page, total, onPage, compact }: { page: number; total: number; onPage: (p: number) => void; compact?: boolean }) {
+  const go = (p: number) => (e: ReactMouseEvent) => { e.preventDefault(); if (p >= 1 && p <= total) onPage(p) }
+  return (
+    <Pagination className={cn(compact && "mx-0 w-auto")}>
+      <PaginationContent>
+        <PaginationItem>
+          <PaginationPrevious href={`#p${page - 1}`} onClick={go(page - 1)} aria-disabled={page === 1} className={cn(compact && "h-8")} />
+        </PaginationItem>
+        {pageWindow(page, total).map((p, i) => (
+          <PaginationItem key={`${p}-${i}`}>
+            {p === "…" ? <PaginationEllipsis className={cn(compact && "size-8")} /> : (
+              <PaginationLink href={`#p${p}`} isActive={p === page} onClick={go(p)} className={cn("tabular-nums", compact && "size-8 text-xs")}>{p}</PaginationLink>
+            )}
+          </PaginationItem>
+        ))}
+        <PaginationItem>
+          <PaginationNext href={`#p${page + 1}`} onClick={go(page + 1)} aria-disabled={page === total} className={cn(compact && "h-8")} />
+        </PaginationItem>
+      </PaginationContent>
+    </Pagination>
+  )
+}
+
+export function PaginationPage() {
+  const [page, setPage] = useState(1)
+  const [size, setSize] = useState("10")
+  const [jump, setJump] = useState("")
+  const [loadPage, setLoadPage] = useState(1)
+  const [loading, setLoading] = useState(false)
+  const [cursor, setCursor] = useState(0)
+  const per = Number(size)
+  const total = Math.ceil(AUDIT_ROWS.length / per)
+  const rows = AUDIT_ROWS.slice((page - 1) * per, page * per)
+  const changeSize = (v: string) => {
+    const first = (page - 1) * per
+    setSize(v)
+    setPage(Math.floor(first / Number(v)) + 1) // keep the first visible row on screen
+  }
+  const slow = (p: number) => { setLoading(true); setTimeout(() => { setLoadPage(p); setLoading(false) }, 600) }
+  const doJump = (e: FormEvent) => {
+    e.preventDefault()
+    const n = Number(jump)
+    if (Number.isInteger(n) && n >= 1 && n <= total) { setPage(n); setJump("") }
+    else toast.error("No such page", { description: `Audit log has pages 1–${total} at ${per} rows each.` })
+  }
+  return (
+    <Page title="Pagination" description="Page numbers for addressable, countable sets (audit log, members). Infinite scroll for feeds; cursor 'Load more' when the total is unknown or expensive."
+      composes={["Pagination", "Button", "Select", "Input", "Table rows"]}>
+      <div className="space-y-6">
+        <Spec level="molecule" title={`Audit log — ${AUDIT_ROWS.length} events, real page state`}>
+          <div className="overflow-hidden rounded-lg border">
+            <div className="grid grid-cols-[6rem_1fr_7rem_8rem] gap-3 border-b bg-muted/50 px-3 py-2 text-[11px] font-medium text-muted-foreground">
+              <span>Event</span><span>Actor</span><span>Action</span><span className="text-right">At</span>
+            </div>
+            {rows.map((r) => (
+              <div key={r.id} className="grid grid-cols-[6rem_1fr_7rem_8rem] items-center gap-3 border-b px-3 py-1.5 text-xs last:border-b-0">
+                <span className="font-mono text-muted-foreground">{r.id}</span>
+                <span className="truncate">{r.who} <span className="text-muted-foreground">· {r.org}</span></span>
+                <span className="font-mono text-[11px]">{r.what}</span>
+                <span className="text-right font-mono text-[11px] tabular-nums text-muted-foreground">{r.at}</span>
+              </div>
+            ))}
+            <div className="flex flex-wrap items-center gap-3 border-t bg-muted/30 px-3 py-2">
+              <span className="text-xs text-muted-foreground tabular-nums">
+                {(page - 1) * per + 1}–{Math.min(page * per, AUDIT_ROWS.length)} of {AUDIT_ROWS.length}
+              </span>
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                Rows
+                <Select value={size} onValueChange={changeSize}>
+                  <SelectTrigger size="sm" className="h-7 w-[4.5rem] text-xs" aria-label="Rows per page"><SelectValue /></SelectTrigger>
+                  <SelectContent>{["10", "25", "50"].map((v) => <SelectItem key={v} value={v}>{v}</SelectItem>)}</SelectContent>
+                </Select>
+              </div>
+              <div className="ml-auto"><PagerBar page={page} total={total} onPage={setPage} compact /></div>
+            </div>
+          </div>
+        </Spec>
+
+        <div className="grid gap-6 lg:grid-cols-2">
+          <Spec level="molecule" title="Window — first, last, current ±1">
+            <div className="space-y-2">
+              {[1, 4, 9, 14].map((p) => (
+                <div key={p} className="flex items-center gap-2">
+                  <span className="w-14 font-mono text-[10px] text-muted-foreground">page {p}</span>
+                  <div className="flex gap-0.5">
+                    {pageWindow(p, 14).map((x, i) => (
+                      <span key={i} className={cn("grid h-6 min-w-6 place-items-center rounded px-1 font-mono text-[10px]", x === p ? "border bg-background font-semibold" : "text-muted-foreground")}>{x}</span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </Spec>
+
+          <Spec level="molecule" title="Jump to page + keyboard">
+            <form onSubmit={doJump} className="flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="outline" onClick={() => setPage(1)} disabled={page === 1} type="button">First</Button>
+              <span className="text-xs text-muted-foreground">Page</span>
+              <Input value={jump} onChange={(e) => setJump(e.target.value)} inputMode="numeric" placeholder={String(page)} className="h-8 w-16 text-center tabular-nums" aria-label="Jump to page" />
+              <span className="text-xs text-muted-foreground tabular-nums">of {total}</span>
+              <Button size="sm" type="submit">Go</Button>
+              <Button size="sm" variant="outline" onClick={() => setPage(total)} disabled={page === total} type="button">Last</Button>
+            </form>
+            <p className="text-xs text-muted-foreground">Out-of-range input toasts an error instead of clamping silently. Current: page {page}.</p>
+          </Spec>
+
+          <Spec level="molecule" title="Loading — keep the old page visible, disable the bar">
+            <div className="space-y-2">
+              <div className={cn("space-y-1 rounded-md border p-2 transition-opacity", loading && "opacity-50")} aria-busy={loading}>
+                {AUDIT_ROWS.slice((loadPage - 1) * 4, loadPage * 4).map((r) => (
+                  <p key={r.id} className="flex justify-between font-mono text-[11px]"><span>{r.id} · {r.what}</span><span className="text-muted-foreground">{r.who.split(" ")[0]}</span></p>
+                ))}
+              </div>
+              <div className={cn("flex items-center gap-2", loading && "pointer-events-none")}>
+                <PagerBar page={loadPage} total={8} onPage={slow} compact />
+                {loading && <Loader2 className="size-4 animate-spin text-muted-foreground" />}
+              </div>
+            </div>
+          </Spec>
+
+          <Spec level="molecule" title="Cursor — load more (no total)">
+            <div className="space-y-2">
+              <div className="space-y-1 rounded-md border p-2">
+                {AUDIT_ROWS.slice(0, 3 + cursor * 3).map((r) => (
+                  <p key={r.id} className="flex justify-between font-mono text-[11px]"><span>{r.id} · {r.what}</span><span className="text-muted-foreground">{r.org}</span></p>
+                ))}
+              </div>
+              <div className="flex items-center gap-2">
+                <Button size="sm" variant="outline" onClick={() => setCursor((c) => c + 1)} disabled={cursor >= 4}>{cursor >= 4 ? "End of log" : "Load 3 more"}</Button>
+                <span className="font-mono text-[10px] text-muted-foreground">next_cursor={cursor >= 4 ? "null" : `evt_${String(1370 - (3 + cursor * 3) * 10).padStart(5, "0")}`}</span>
+                {cursor > 0 && <Button size="xs" variant="ghost" onClick={() => setCursor(0)}>Reset</Button>}
+              </div>
+            </div>
+          </Spec>
         </div>
       </div>
     </Page>

@@ -4,6 +4,7 @@ import {
   Activity, AppWindow, Bell, Compass, FileCode2, FlaskConical, Gauge, Inbox, Keyboard, LayoutDashboard, LogIn,
   MousePointerClick, Palette, PanelLeft, Search, Settings2, Shapes, ShieldAlert, Table, Tag, TextCursor,
   TextCursorInput, TrendingUp, Type, Megaphone, ClipboardList, ChartSpline,
+  CircleDot, CommandIcon, IdCard, ListOrdered, LoaderCircle, MapPinned, TextQuote, ToggleRight,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -21,8 +22,12 @@ import {
 import { QueryBoundaryPage } from "./patterns"
 import { InputGroupsPage, KbdTooltipsPage, MetersPage } from "./atoms"
 import {
-  ConfirmRecipesPage, EmptyStatesPage, FormPatternsPage, StatCardsPage, ToastRecipesPage,
+  ConfirmRecipesPage, EmptyStatesPage, FormPatternsPage, PaginationPage, StatCardsPage, ToastRecipesPage,
 } from "./molecules"
+import {
+  CommandMenuPage, HoverCardPage, ProgressPage, RadioGroupPage, TextareaPage, ToggleGroupPage,
+} from "./primitives"
+import { MapTemplatePage } from "./map"
 import {
   ActivityFeedPage, ListDetailPage, SettingsPatternPage, SignInSpecimenPage,
 } from "./organisms"
@@ -62,6 +67,12 @@ const PAGES: DsPage[] = [
   { id: "forms", title: "Form controls", group: "Atoms", icon: TextCursorInput, keywords: ["input", "select", "switch", "checkbox", "field", "validation", "atom"], render: () => <FormsPage /> },
   { id: "input-groups", title: "Input groups", group: "Atoms", icon: TextCursor, keywords: ["input", "prefix", "suffix", "addon", "file", "upload", "size", "password", "reveal", "atom"], render: () => <InputGroupsPage /> },
   { id: "kbd-tooltips", title: "Kbd & tooltips", group: "Atoms", icon: Keyboard, keywords: ["kbd", "keyboard", "shortcut", "hotkey", "tooltip", "hint", "delay", "atom"], render: () => <KbdTooltipsPage /> },
+  { id: "textarea", title: "Textarea", group: "Atoms", icon: TextQuote, keywords: ["textarea", "multiline", "note", "comment", "composer", "counter", "autosize", "atom"], render: () => <TextareaPage /> },
+  { id: "radio-group", title: "Radio group", group: "Atoms", icon: CircleDot, keywords: ["radio", "option", "choice", "single select", "card radio", "atom"], render: () => <RadioGroupPage /> },
+  { id: "toggle-group", title: "Toggle & toggle group", group: "Atoms", icon: ToggleRight, keywords: ["toggle", "pressed", "segmented", "view switcher", "filter chips", "toolbar", "bold", "atom"], render: () => <ToggleGroupPage /> },
+  { id: "hover-card", title: "Hover card", group: "Atoms", icon: IdCard, keywords: ["hover", "preview", "mention", "profile card", "peek", "atom"], render: () => <HoverCardPage /> },
+  { id: "progress", title: "Progress", group: "Atoms", icon: LoaderCircle, keywords: ["progress", "upload", "indeterminate", "stepper", "loading bar", "atom"], render: () => <ProgressPage /> },
+  { id: "command-menu", title: "Command menu", group: "Atoms", icon: CommandIcon, keywords: ["cmdk", "command", "palette", "cmd k", "search", "picker", "combobox", "shortcut", "atom"], render: () => <CommandMenuPage /> },
   { id: "meters", title: "Meters & progress", group: "Atoms", icon: Gauge, keywords: ["meter", "progress", "bar", "ring", "gauge", "fill", "quota", "segmented", "stacked", "atom"], render: () => <MetersPage /> },
   // Molecules
   { id: "cards", title: "Cards", group: "Molecules", icon: LayoutDashboard, keywords: ["stat", "container", "overview", "molecule"], render: () => <CardsPage /> },
@@ -73,7 +84,9 @@ const PAGES: DsPage[] = [
   { id: "confirm-recipes", title: "Confirmation recipes", group: "Molecules", icon: ShieldAlert, keywords: ["confirm", "destructive", "delete", "popover", "undo", "type to confirm", "danger", "molecule"], render: () => <ConfirmRecipesPage /> },
   { id: "empty-states", title: "Empty states", group: "Molecules", icon: Inbox, keywords: ["empty", "zero", "first run", "no results", "blank", "molecule"], render: () => <EmptyStatesPage /> },
   { id: "toast-recipes", title: "Toast recipes", group: "Molecules", icon: Megaphone, keywords: ["toast", "sonner", "undo", "retry", "promise", "sticky", "loading", "molecule"], render: () => <ToastRecipesPage /> },
+  { id: "pagination", title: "Pagination", group: "Molecules", icon: ListOrdered, keywords: ["pagination", "pager", "page", "next", "previous", "load more", "cursor", "rows per page", "molecule"], render: () => <PaginationPage /> },
   // Organisms
+  { id: "map-template", title: "Map tile template", group: "Organisms", icon: MapPinned, keywords: ["map", "tile", "marker", "pin", "cluster", "popup", "legend", "zone", "polygon", "layer", "zoom", "bottom sheet", "fleet", "station", "appadmin", "organism"], render: () => <MapTemplatePage /> },
   { id: "data-table", title: "Data table", group: "Organisms", icon: Table, keywords: ["grid", "rows", "toolbar", "filter", "meter", "organism"], render: () => <DataTablePage /> },
   { id: "query-boundary", title: "Query states & boundary", group: "Organisms", icon: FlaskConical, keywords: ["loading", "pending", "empty", "error", "refetch", "boundary", "crash", "organism"], render: () => <QueryBoundaryPage /> },
   { id: "settings-page", title: "Settings page", group: "Organisms", icon: Settings2, keywords: ["settings", "preferences", "section nav", "save bar", "security", "notifications", "danger zone", "organism"], render: () => <SettingsPatternPage /> },

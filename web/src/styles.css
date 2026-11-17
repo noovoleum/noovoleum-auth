@@ -29,6 +29,20 @@
   --warning: oklch(0.7 0.15 70);
   --oil: oklch(0.75 0.16 65);
   --flame: oklch(0.6 0.18 290);
+  /* Status tones — text-grade (≥4.5:1 on --popover/--card): toast icons + borders, map markers, popups. */
+  --tone-success: #0a5914;
+  --tone-error: #b91c1c;
+  --tone-warning: #b45309;
+  --tone-info: #1d4ed8;
+  --tone-neutral: #71717a;
+  /* Map tile palette (design-board map template; hand-rolled SVG tiles). */
+  --map-land: oklch(0.955 0.004 286);
+  --map-water: oklch(0.88 0.05 240);
+  --map-park: oklch(0.92 0.05 150);
+  --map-road: oklch(1 0 0);
+  --map-toll: oklch(0.88 0.08 70);
+  --map-casing: oklch(0.145 0.005 286 / 12%);
+  --map-label: oklch(0.145 0.005 286 / 55%);
   --sidebar: oklch(0.985 0 0);
   --sidebar-foreground: var(--foreground);
   --sidebar-primary: oklch(0.43 0.12 148);
@@ -60,6 +74,18 @@
   --ring: oklch(0.74 0.15 150);
   --positive: oklch(0.74 0.15 155);
   --warning: oklch(0.8 0.14 80);
+  --tone-success: #5cc26a;
+  --tone-error: #f87171;
+  --tone-warning: #fbbf24;
+  --tone-info: #60a5fa;
+  --tone-neutral: #a1a1aa;
+  --map-land: oklch(0.215 0.006 286);
+  --map-water: oklch(0.3 0.07 245);
+  --map-park: oklch(0.27 0.05 150);
+  --map-road: oklch(0.33 0.006 286);
+  --map-toll: oklch(0.46 0.08 70);
+  --map-casing: oklch(0 0 0 / 35%);
+  --map-label: oklch(0.97 0 0 / 55%);
   --sidebar: oklch(0.115 0.003 286);
   --sidebar-foreground: oklch(0.97 0 0);
   --sidebar-primary: oklch(0.74 0.15 150);
@@ -100,6 +126,11 @@
   --color-warning: var(--warning);
   --color-oil: var(--oil);
   --color-flame: var(--flame);
+  --color-tone-success: var(--tone-success);
+  --color-tone-error: var(--tone-error);
+  --color-tone-warning: var(--tone-warning);
+  --color-tone-info: var(--tone-info);
+  --color-tone-neutral: var(--tone-neutral);
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-sidebar-primary: var(--sidebar-primary);
