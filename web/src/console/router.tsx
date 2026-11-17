@@ -9,7 +9,7 @@ import { AppsPage } from "./pages/apps"
 import { AuditPage } from "./pages/audit"
 import { DevLayout } from "./dev/dev-layout"
 import { DevIndex } from "./dev"
-import { DesignSystemPage } from "./dev/design-system"
+import { DesignSystemApp } from "./dev/design-system/app"
 import { DocsPage } from "./dev/docs"
 
 const root = createRootRoute({ component: Outlet })
@@ -28,7 +28,7 @@ const audit = createRoute({ getParentRoute: () => shell, path: "/audit", compone
 // design playground is static reference, no privileged surface).
 const devLayout = createRoute({ getParentRoute: () => root, path: "/dev", component: DevLayout })
 const devIndex = createRoute({ getParentRoute: () => devLayout, path: "/", component: DevIndex })
-const devDesign = createRoute({ getParentRoute: () => devLayout, path: "/design-system", component: DesignSystemPage })
+const devDesign = createRoute({ getParentRoute: () => devLayout, path: "/design-system", component: DesignSystemApp })
 const devDocs = createRoute({ getParentRoute: () => devLayout, path: "/docs", component: DocsPage })
 
 export const router = createRouter({
