@@ -1,8 +1,14 @@
 import { useState } from "react"
 import { toast } from "sonner"
 import {
-  AlertCircle, Bell, CheckCircle2, ChevronRight, Copy, Download, Eye, Info, Loader2,
-  MoreHorizontal, Pencil, Plus, RefreshCw, Search, Settings, Trash2, Upload,
+  createColumnHelper, createFilteredRowModel, createPaginatedRowModel, createSortedRowModel,
+  columnFilteringFeature, filterFn_equalsString, filterFn_includesString, globalFilteringFeature,
+  rowPaginationFeature, rowSortingFeature, sortFn_alphanumeric, sortFn_text, tableFeatures, useTable,
+} from "@tanstack/react-table"
+import {
+  AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, Bell, CheckCircle2, ChevronLeft, ChevronRight, ChevronsLeft,
+  ChevronsRight, Copy, Download, Eye, Info, Loader2, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Settings,
+  Trash2, Upload,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -462,16 +468,109 @@ const MEMBERS = [
   { id: "usr_04", name: "Sari Wulandari", email: "sari@agrinas.test", role: "member", org: "Agrinas", status: "Warning" },
 ]
 
+type Member = (typeof MEMBERS)[number]
+
+// MFA enrolment % derived from status — a real numeric column so it sorts numerically.
+const mfaPct = (m: Member) => (m.status === "Pending" ? 10 : m.status === "Warning" ? 55 : 100)
+
+// Features + columns live at module scope: TanStack Table v9 needs stable inputs.
+const memberFeatures = tableFeatures({
+  rowSortingFeature,
+  columnFilteringFeature,
+  globalFilteringFeature,
+  rowPaginationFeature,
+  sortedRowModel: createSortedRowModel(),
+  filteredRowModel: createFilteredRowModel(),
+  paginatedRowModel: createPaginatedRowModel(),
+  sortFns: { text: sortFn_text, alphanumeric: sortFn_alphanumeric },
+  filterFns: { includesString: filterFn_includesString, equalsString: filterFn_equalsString },
+  columnMeta: {} as { className?: string },
+})
+
+const col = createColumnHelper<typeof memberFeatures, Member>()
+
+const memberColumns = col.columns([
+  // Accessor carries name + email so the search box matches either; sort order is still by name.
+  col.accessor((m) => `${m.name} ${m.email}`, {
+    id: "member",
+    header: "Member",
+    cell: ({ row: { original: m } }) => (
+      <div className="flex items-center gap-2">
+        <Avatar className="size-7">
+          <AvatarFallback>{m.name.split(" ").map((p) => p[0]).join("")}</AvatarFallback>
+        </Avatar>
+        <div>
+          <p className="text-sm font-medium">{m.name}</p>
+          <p className="text-xs text-muted-foreground">{m.email}</p>
+        </div>
+      </div>
+    ),
+  }),
+  col.accessor("org", { header: "Org" }),
+  col.accessor("role", {
+    header: "Role",
+    filterFn: "equalsString",
+    cell: ({ getValue }) => <Badge variant={getValue() === "member" ? "outline" : "secondary"}>{getValue()}</Badge>,
+  }),
+  col.accessor("status", { header: "Status", cell: ({ getValue }) => <StatusBadge status={getValue()} /> }),
+  col.accessor(mfaPct, {
+    id: "mfa",
+    header: "MFA enrolment",
+    enableGlobalFilter: false,
+    cell: ({ getValue }) => {
+      const pct = getValue()
+      return (
+        <div className="flex w-32 items-center gap-2">
+          <div className="h-2 w-full rounded-full bg-muted">
+            <div className={`h-2 rounded-full ${pct === 10 ? "bg-warning" : pct === 55 ? "bg-oil" : "bg-positive"}`}
+              style={{ width: `${pct}%` }} />
+          </div>
+          <span className="w-10 text-right text-xs text-muted-foreground">{pct}%</span>
+        </div>
+      )
+    },
+  }),
+  col.display({
+    id: "actions",
+    header: "Actions",
+    meta: { className: "text-right" },
+    cell: () => (
+      <div className="flex items-center justify-end gap-1">
+        <Button variant="ghost" size="icon" className="size-7" aria-label="View"><Eye className="size-3.5" /></Button>
+        <Button variant="ghost" size="icon" className="size-7" aria-label="Edit"><Pencil className="size-3.5" /></Button>
+      </div>
+    ),
+  }),
+])
+
 export function DataTablePage() {
+  const table = useTable({
+    features: memberFeatures,
+    columns: memberColumns,
+    data: MEMBERS,
+    getRowId: (m) => m.id,
+    initialState: { pagination: { pageIndex: 0, pageSize: 2 } },
+  })
+  const { globalFilter, sorting, pagination } = table.state
+  const roleFilter = table.getColumn("role")?.getFilterValue()
+  const matched = table.getFilteredRowModel().rows.length
+  const pageRows = table.getRowModel().rows
+  const first = matched === 0 ? 0 : pagination.pageIndex * pagination.pageSize + 1
+  const last = Math.min(matched, (pagination.pageIndex + 1) * pagination.pageSize)
+
   return (
-    <Page title="Data table" description="Toolbar (search + filter + primary action), status badges, inline meters, row actions — the console's primary data presentation.">
+    <Page title="Data table" description="TanStack Table v9 — column defs, click-to-sort headers, search + role filter, client pagination. Status badges, inline meters, row actions — the console's primary data presentation. · organism"
+      composes={["useTable", "Table", "Input", "Select", "Badge", "Avatar", "Button"]}>
       <div className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative max-w-sm flex-1">
             <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-            <Input placeholder="Filter members…" className="pl-8" />
+            <Input placeholder="Filter members…" className="pl-8" aria-label="Filter members"
+              value={typeof globalFilter === "string" ? globalFilter : ""}
+              onChange={(e) => table.setGlobalFilter(e.target.value)} />
           </div>
-          <Select>
+          <Select value={typeof roleFilter === "string" ? roleFilter : "all"}
+            onValueChange={(v) => table.getColumn("role")?.setFilterValue(v === "all" ? undefined : v)}>
             <SelectTrigger className="w-40"><SelectValue placeholder="Role" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All roles</SelectItem>
@@ -486,58 +585,73 @@ export function DataTablePage() {
         <div className="rounded-md border">
           <Table>
             <TableHeader>
-              <TableRow>
-                <TableHead>Member</TableHead>
-                <TableHead>Org</TableHead>
-                <TableHead>Role</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>MFA enrolment</TableHead>
-                <TableHead className="text-right">Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {MEMBERS.map((m) => (
-                <TableRow key={m.id} className="hover:bg-muted/50">
-                  <TableCell>
-                    <div className="flex items-center gap-2">
-                      <Avatar className="size-7">
-                        <AvatarFallback>{m.name.split(" ").map((p) => p[0]).join("")}</AvatarFallback>
-                      </Avatar>
-                      <div>
-                        <p className="text-sm font-medium">{m.name}</p>
-                        <p className="text-xs text-muted-foreground">{m.email}</p>
-                      </div>
-                    </div>
-                  </TableCell>
-                  <TableCell>{m.org}</TableCell>
-                  <TableCell><Badge variant={m.role === "member" ? "outline" : "secondary"}>{m.role}</Badge></TableCell>
-                  <TableCell><StatusBadge status={m.status} /></TableCell>
-                  <TableCell>
-                    <div className="flex w-32 items-center gap-2">
-                      <div className="h-2 w-full rounded-full bg-muted">
-                        <div className={`h-2 rounded-full ${m.status === "Pending" ? "bg-warning" : m.status === "Warning" ? "bg-oil" : "bg-positive"}`}
-                          style={{ width: m.status === "Pending" ? "10%" : m.status === "Warning" ? "55%" : "100%" }} />
-                      </div>
-                      <span className="w-10 text-right text-xs text-muted-foreground">
-                        {m.status === "Pending" ? "10%" : m.status === "Warning" ? "55%" : "100%"}
-                      </span>
-                    </div>
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <div className="flex items-center justify-end gap-1">
-                      <Button variant="ghost" size="icon" className="size-7" aria-label="View"><Eye className="size-3.5" /></Button>
-                      <Button variant="ghost" size="icon" className="size-7" aria-label="Edit"><Pencil className="size-3.5" /></Button>
-                    </div>
-                  </TableCell>
+              {table.getHeaderGroups().map((hg) => (
+                <TableRow key={hg.id}>
+                  {hg.headers.map((h) => {
+                    const sorted = h.column.getIsSorted()
+                    return (
+                      <TableHead key={h.id} className={h.column.columnDef.meta?.className}
+                        aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : undefined}>
+                        {h.isPlaceholder ? null : h.column.getCanSort() ? (
+                          <button type="button" onClick={h.column.getToggleSortingHandler()}
+                            className="-ml-2 inline-flex items-center gap-1 rounded px-2 py-1 hover:bg-muted hover:text-foreground">
+                            <table.FlexRender header={h} />
+                            {sorted === "asc" ? <ArrowUp className="size-3.5 text-primary" />
+                              : sorted === "desc" ? <ArrowDown className="size-3.5 text-primary" />
+                              : <ArrowUpDown className="size-3.5 opacity-40" />}
+                          </button>
+                        ) : (
+                          <table.FlexRender header={h} />
+                        )}
+                      </TableHead>
+                    )
+                  })}
                 </TableRow>
               ))}
+            </TableHeader>
+            <TableBody>
+              {pageRows.map((row) => (
+                <TableRow key={row.id} className="hover:bg-muted/50">
+                  {row.getAllCells().map((cell) => (
+                    <TableCell key={cell.id} className={cell.column.columnDef.meta?.className}>
+                      <table.FlexRender cell={cell} />
+                    </TableCell>
+                  ))}
+                </TableRow>
+              ))}
+              {pageRows.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={memberColumns.length} className="h-20 text-center text-sm text-muted-foreground">
+                    No members match the current search and role filter.
+                  </TableCell>
+                </TableRow>
+              )}
             </TableBody>
           </Table>
+          <div className="flex flex-wrap items-center gap-2 border-t px-3 py-2 text-xs text-muted-foreground">
+            <span className="tabular-nums">{first}–{last} of {matched}{matched !== MEMBERS.length && ` (filtered from ${MEMBERS.length})`}</span>
+            <span className="font-mono text-[10px]">
+              sort: {sorting.length ? sorting.map((s) => `${s.id} ${s.desc ? "desc" : "asc"}`).join(", ") : "none"}
+            </span>
+            <div className="ml-auto flex items-center gap-1">
+              <Button variant="outline" size="icon" className="size-7" aria-label="First page"
+                onClick={() => table.firstPage()} disabled={!table.getCanPreviousPage()}><ChevronsLeft className="size-3.5" /></Button>
+              <Button variant="outline" size="icon" className="size-7" aria-label="Previous page"
+                onClick={() => table.previousPage()} disabled={!table.getCanPreviousPage()}><ChevronLeft className="size-3.5" /></Button>
+              <span className="px-2 tabular-nums">Page {matched === 0 ? 0 : pagination.pageIndex + 1} / {table.getPageCount()}</span>
+              <Button variant="outline" size="icon" className="size-7" aria-label="Next page"
+                onClick={() => table.nextPage()} disabled={!table.getCanNextPage()}><ChevronRight className="size-3.5" /></Button>
+              <Button variant="outline" size="icon" className="size-7" aria-label="Last page"
+                onClick={() => table.lastPage()} disabled={!table.getCanNextPage()}><ChevronsRight className="size-3.5" /></Button>
+            </div>
+          </div>
         </div>
         <Panel className="bg-muted/50">
           <Sub>Rules</Sub>
           <ul className="mt-2 space-y-1 text-sm text-muted-foreground">
-            <li>Search filters client-side for &lt;100 rows; server-side beyond.</li>
+            <li>Search filters client-side for &lt;100 rows; server-side beyond (<code className="font-mono text-xs">manualFiltering</code> + query key).</li>
+            <li>Headers sort on click — text A→Z first, numbers high→low first, third click clears. MFA % sorts numerically, not as text.</li>
+            <li>Filtering or sorting resets to page 1 — the reader never lands on an empty page.</li>
             <li>Row actions are icon buttons at 28px — never text links.</li>
             <li>Destructive row actions route through the confirm dialog.</li>
           </ul>
