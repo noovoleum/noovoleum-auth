@@ -14,10 +14,10 @@ const CARDS = [
     note: "Repo markdown, loaded live from the checkout: README, contract, clients.",
   },
   {
-    href: "/docs",
+    to: "/dev/api",
     icon: FileCode2,
     title: "API reference",
-    note: "Scalar rendering /v1/openapi.json + the Better Auth schema. Served by the server at /docs.",
+    note: "Scalar rendering /v1/openapi.json + the Better Auth schema, embedded in the console. /docs redirects here.",
   },
 ]
 

@@ -1,9 +1,10 @@
 import { useEffect, useRef } from "react"
 import { cn } from "@/lib/utils"
 
-// Scalar API reference rendered inside the app. Loads the same /scalar.js the
-// standalone /docs page uses (build-copied, same origin) and mounts it into a
-// host div. Scalar follows prefers-color-scheme, not the in-app theme toggle.
+// Scalar API reference rendered inside the app. Loads the build-copied
+// /scalar.js (same origin) and mounts it unboxed: Scalar lays out at its own
+// natural height and the page scrolls normally. Scalar follows
+// prefers-color-scheme, not the in-app theme toggle.
 
 interface ScalarGlobal {
   createApiReference: (selectorOrElement: string, options: unknown) => {
@@ -45,10 +46,11 @@ const OPTIONS = {
   customCss: ":root{--scalar-color-accent:#0a5914;--scalar-font:'Inter Variable',system-ui,sans-serif}",
   sources: [
     { title: "noovoleum-auth", slug: "noovoleum-auth", url: "/v1/openapi.json" },
+    { title: "Better Auth (sign-in, OAuth, orgs, roles)", slug: "better-auth", url: "/api/auth/open-api/generate-schema" },
   ],
 }
 
-export function ApiReferencePage({ className }: { className?: string }) {
+export function ApiReferencePage({ className, heading = true }: { className?: string; heading?: boolean }) {
   const hostRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -58,13 +60,8 @@ export function ApiReferencePage({ className }: { className?: string }) {
       const host = hostRef.current
       if (cancelled || !host || !window.Scalar) return
       host.replaceChildren()
-      // ponytail: Scalar's own layout sets min-height:100dvh — the mount scrolls
-      // inside the bordered host instead of matching it; swap for exact-height
-      // integration if Scalar grows a proper embedded sizing mode.
       const mount = document.createElement("div")
       mount.id = "scalar-embed"
-      mount.style.height = "100%"
-      mount.style.overflowY = "auto"
       host.appendChild(mount)
       instance = window.Scalar.createApiReference("#scalar-embed", OPTIONS) ?? undefined
     }).catch(() => {
@@ -80,15 +77,17 @@ export function ApiReferencePage({ className }: { className?: string }) {
   }, [])
 
   return (
-    <div className="space-y-4">
-      <div>
-        <h2 className="text-2xl font-bold tracking-tight">API reference</h2>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Scalar rendering of <code className="font-mono text-xs">/v1/openapi.json</code> and the Better Auth schema.
-          The standalone page stays at <code className="font-mono text-xs">/docs</code>.
-        </p>
-      </div>
-      <div ref={hostRef} className={cn("overflow-hidden rounded-lg border bg-background", className ?? "h-[calc(100vh-13rem)] min-h-[28rem]")} />
+    <div className={cn(className)}>
+      {heading && (
+        <div className="mb-4 px-4">
+          <h2 className="text-2xl font-bold tracking-tight">API reference</h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Scalar rendering of <code className="font-mono text-xs">/v1/openapi.json</code> and the Better Auth schema.
+            The machine-facing documents stay at <code className="font-mono text-xs">/v1/openapi.json</code>.
+          </p>
+        </div>
+      )}
+      <div ref={hostRef} />
     </div>
   )
 }

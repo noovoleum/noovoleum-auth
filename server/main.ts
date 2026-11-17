@@ -239,20 +239,6 @@ const decisions = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(funct
   })
 })
 
-const docsHtml = `<!doctype html><html><head><meta charset="utf-8"><title>noovoleum-auth API</title>
-<meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="app"></div>
-<style>a.ds-link{position:fixed;top:12px;right:16px;font:500 13px 'Inter Variable',sans-serif;color:#0a5914}</style>
-<a class="ds-link" href="/dev/design-system">Design system (live) →</a>
-<script src="/scalar.js"></script><script>
-Scalar.createApiReference("#app", {
-  theme: "default", layout: "modern", showDeveloperTools: "never", agent: { disabled: true }, hideClientButton: false, defaultOpenAllTags: false,
-  customCss: ":root{--scalar-color-accent:#0a5914;--scalar-font:'Inter Variable',system-ui,sans-serif}",
-  sources: [
-    { title: "noovoleum-auth", slug: "noovoleum-auth", url: "/v1/openapi.json" },
-    { title: "Better Auth (sign-in, OAuth, orgs, roles)", slug: "better-auth", url: "/api/auth/open-api/generate-schema" }
-  ]
-})</script></body></html>`
-
 const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/api/auth/jwks", db(jwks).pipe(Effect.map((k) => json(200, k))))
   yield* router.add("*", "/api/auth/*", betterAuth)
@@ -273,7 +259,7 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   // Lax OIDC clients look for discovery at the origin root.
   yield* router.add("GET", "/.well-known/openid-configuration", HttpServerResponse.redirect(`${issuer}/.well-known/openid-configuration`, { status: 307 }))
   yield* router.add("GET", "/healthz", HttpServerResponse.text("ok"))
-  yield* router.add("GET", "/docs", HttpServerResponse.html(docsHtml))
+  yield* router.add("GET", "/docs", HttpServerResponse.redirect("/dev/api", { status: 302 }))
 }))
 
 const Security = HttpRouter.middleware(
