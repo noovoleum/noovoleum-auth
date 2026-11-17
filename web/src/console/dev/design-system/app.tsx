@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import type { ReactNode } from "react"
 import {
-  AppWindow, Bell, Compass, FileCode2, FlaskConical, LayoutDashboard, MousePointerClick, Palette,
-  Search, Shapes, Table, Tag, TextCursorInput, Type,
+  Activity, AppWindow, Bell, Compass, FileCode2, FlaskConical, Gauge, Inbox, Keyboard, LayoutDashboard, LogIn,
+  MousePointerClick, Palette, PanelLeft, Search, Settings2, Shapes, ShieldAlert, Table, Tag, TextCursor,
+  TextCursorInput, TrendingUp, Type, Megaphone, ClipboardList,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -18,37 +19,69 @@ import {
   NavigationPage, OverlaysPage,
 } from "./components"
 import { QueryBoundaryPage } from "./patterns"
+import { InputGroupsPage, KbdTooltipsPage, MetersPage } from "./atoms"
+import {
+  ConfirmRecipesPage, EmptyStatesPage, FormPatternsPage, StatCardsPage, ToastRecipesPage,
+} from "./molecules"
+import {
+  ActivityFeedPage, ListDetailPage, SettingsPatternPage, SignInSpecimenPage,
+} from "./organisms"
+import { LevelTag } from "./shared"
+import type { Level } from "./shared"
 import { ApiReferencePage } from "../api-reference"
 
 // Design-system board: an inner app shell — sidebar navigation, one section
 // per page, ⌘K find. Pages sync to the URL hash so sections are linkable.
+// Taxonomy is atomic design: atoms → molecules (atoms composed) → organisms (whole screens/regions).
+
+const GROUPS = ["Foundations", "Atoms", "Molecules", "Organisms", "Reference"] as const
+type Group = (typeof GROUPS)[number]
+
+const GROUP_LEVEL: Record<Group, Level> = {
+  Foundations: "foundation", Atoms: "atom", Molecules: "molecule", Organisms: "organism", Reference: "reference",
+}
 
 type DsPage = {
   id: string
   title: string
-  group: "Foundations" | "Components" | "Patterns" | "Reference"
+  group: Group
   icon: LucideIcon
   keywords: string[]
   render: () => ReactNode
 }
 
 const PAGES: DsPage[] = [
+  // Foundations
   { id: "colors", title: "Colors", group: "Foundations", icon: Palette, keywords: ["token", "swatch", "palette", "theme"], render: () => <ColorsPage /> },
   { id: "typography", title: "Typography", group: "Foundations", icon: Type, keywords: ["font", "scale", "heading"], render: () => <TypographyPage /> },
   { id: "icons", title: "Icons & radius", group: "Foundations", icon: Shapes, keywords: ["lucide", "radius", "skeleton", "shape"], render: () => <IconsPage /> },
-  { id: "buttons", title: "Buttons", group: "Components", icon: MousePointerClick, keywords: ["cta", "variant", "size", "action"], render: () => <ButtonsPage /> },
-  { id: "badges", title: "Badges", group: "Components", icon: Tag, keywords: ["status", "label", "chip"], render: () => <BadgesPage /> },
-  { id: "forms", title: "Form controls", group: "Components", icon: TextCursorInput, keywords: ["input", "select", "switch", "checkbox", "field", "validation"], render: () => <FormsPage /> },
-  { id: "cards", title: "Cards", group: "Components", icon: LayoutDashboard, keywords: ["stat", "container", "overview"], render: () => <CardsPage /> },
-  { id: "overlays", title: "Overlays", group: "Components", icon: AppWindow, keywords: ["dialog", "modal", "confirm", "sheet", "popover", "dropdown", "menu"], render: () => <OverlaysPage /> },
-  { id: "navigation", title: "Navigation", group: "Components", icon: Compass, keywords: ["tabs", "breadcrumb", "collapsible", "command", "scroll", "palette"], render: () => <NavigationPage /> },
-  { id: "feedback", title: "Alerts & toasts", group: "Components", icon: Bell, keywords: ["sonner", "toast", "notification", "alert", "promise"], render: () => <FeedbackPage /> },
-  { id: "data-table", title: "Data table", group: "Patterns", icon: Table, keywords: ["grid", "rows", "toolbar", "filter", "meter", "organism"], render: () => <DataTablePage /> },
-  { id: "query-boundary", title: "Query states & boundary", group: "Patterns", icon: FlaskConical, keywords: ["loading", "pending", "empty", "error", "refetch", "boundary", "crash", "organism"], render: () => <QueryBoundaryPage /> },
+  // Atoms
+  { id: "buttons", title: "Buttons", group: "Atoms", icon: MousePointerClick, keywords: ["cta", "variant", "size", "action", "atom"], render: () => <ButtonsPage /> },
+  { id: "badges", title: "Badges", group: "Atoms", icon: Tag, keywords: ["status", "label", "chip", "atom"], render: () => <BadgesPage /> },
+  { id: "forms", title: "Form controls", group: "Atoms", icon: TextCursorInput, keywords: ["input", "select", "switch", "checkbox", "field", "validation", "atom"], render: () => <FormsPage /> },
+  { id: "input-groups", title: "Input groups", group: "Atoms", icon: TextCursor, keywords: ["input", "prefix", "suffix", "addon", "file", "upload", "size", "password", "reveal", "atom"], render: () => <InputGroupsPage /> },
+  { id: "kbd-tooltips", title: "Kbd & tooltips", group: "Atoms", icon: Keyboard, keywords: ["kbd", "keyboard", "shortcut", "hotkey", "tooltip", "hint", "delay", "atom"], render: () => <KbdTooltipsPage /> },
+  { id: "meters", title: "Meters & progress", group: "Atoms", icon: Gauge, keywords: ["meter", "progress", "bar", "ring", "gauge", "fill", "quota", "segmented", "stacked", "atom"], render: () => <MetersPage /> },
+  // Molecules
+  { id: "cards", title: "Cards", group: "Molecules", icon: LayoutDashboard, keywords: ["stat", "container", "overview", "molecule"], render: () => <CardsPage /> },
+  { id: "stat-cards", title: "Stat cards", group: "Molecules", icon: TrendingUp, keywords: ["kpi", "metric", "trend", "sparkline", "delta", "dashboard", "molecule"], render: () => <StatCardsPage /> },
+  { id: "overlays", title: "Overlays", group: "Molecules", icon: AppWindow, keywords: ["dialog", "modal", "confirm", "sheet", "popover", "dropdown", "menu", "molecule"], render: () => <OverlaysPage /> },
+  { id: "navigation", title: "Navigation", group: "Molecules", icon: Compass, keywords: ["tabs", "breadcrumb", "collapsible", "command", "scroll", "palette", "molecule"], render: () => <NavigationPage /> },
+  { id: "feedback", title: "Alerts & toasts", group: "Molecules", icon: Bell, keywords: ["sonner", "toast", "notification", "alert", "promise", "molecule"], render: () => <FeedbackPage /> },
+  { id: "form-patterns", title: "Form patterns", group: "Molecules", icon: ClipboardList, keywords: ["login", "invite", "validation", "filter", "toolbar", "search", "form", "molecule"], render: () => <FormPatternsPage /> },
+  { id: "confirm-recipes", title: "Confirmation recipes", group: "Molecules", icon: ShieldAlert, keywords: ["confirm", "destructive", "delete", "popover", "undo", "type to confirm", "danger", "molecule"], render: () => <ConfirmRecipesPage /> },
+  { id: "empty-states", title: "Empty states", group: "Molecules", icon: Inbox, keywords: ["empty", "zero", "first run", "no results", "blank", "molecule"], render: () => <EmptyStatesPage /> },
+  { id: "toast-recipes", title: "Toast recipes", group: "Molecules", icon: Megaphone, keywords: ["toast", "sonner", "undo", "retry", "promise", "sticky", "loading", "molecule"], render: () => <ToastRecipesPage /> },
+  // Organisms
+  { id: "data-table", title: "Data table", group: "Organisms", icon: Table, keywords: ["grid", "rows", "toolbar", "filter", "meter", "organism"], render: () => <DataTablePage /> },
+  { id: "query-boundary", title: "Query states & boundary", group: "Organisms", icon: FlaskConical, keywords: ["loading", "pending", "empty", "error", "refetch", "boundary", "crash", "organism"], render: () => <QueryBoundaryPage /> },
+  { id: "settings-page", title: "Settings page", group: "Organisms", icon: Settings2, keywords: ["settings", "preferences", "section nav", "save bar", "security", "notifications", "danger zone", "organism"], render: () => <SettingsPatternPage /> },
+  { id: "list-detail", title: "List-detail split", group: "Organisms", icon: PanelLeft, keywords: ["master detail", "split", "list", "detail", "stations", "inbox", "organism"], render: () => <ListDetailPage /> },
+  { id: "activity-feed", title: "Activity / audit feed", group: "Organisms", icon: Activity, keywords: ["audit", "timeline", "activity", "log", "events", "history", "organism"], render: () => <ActivityFeedPage /> },
+  { id: "sign-in", title: "Sign-in page", group: "Organisms", icon: LogIn, keywords: ["login", "sign in", "auth", "sso", "password", "oauth", "organism"], render: () => <SignInSpecimenPage /> },
+  // Reference
   { id: "api-reference", title: "API reference", group: "Reference", icon: FileCode2, keywords: ["openapi", "scalar", "swagger", "endpoints", "docs"], render: () => <ApiReferencePage className="h-[calc(100vh-20rem)] min-h-[24rem] rounded-lg border bg-background" /> },
 ]
-
-const GROUPS = ["Foundations", "Components", "Patterns", "Reference"] as const
 
 function pageFromHash(): string {
   return PAGES.some((p) => p.id === location.hash.slice(1)) ? location.hash.slice(1) : "colors"
@@ -87,7 +120,9 @@ export function DesignSystemApp() {
       <aside className="sticky top-20 hidden h-fit w-52 shrink-0 self-start rounded-lg border bg-card py-2 lg:block">
         {GROUPS.map((group) => (
           <div key={group} className="py-1">
-            <p className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{group}</p>
+            <p className="flex items-center justify-between px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+              {group} <span className="font-mono tabular-nums">{PAGES.filter((p) => p.group === group).length}</span>
+            </p>
             {PAGES.filter((p) => p.group === group).map((p) => (
               <button key={p.id} type="button" onClick={() => go(p.id)}
                 className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors ${
@@ -106,8 +141,8 @@ export function DesignSystemApp() {
             <Search className="size-3.5" /> Find a section
             <kbd className="pointer-events-none ml-2 rounded border bg-muted px-1.5 font-mono text-[10px] text-muted-foreground">⌘K</kbd>
           </Button>
-          <span className="hidden text-xs text-muted-foreground sm:inline">
-            {page.group} · <span className="font-mono">#{page.id}</span>
+          <span className="hidden items-center gap-2 text-xs text-muted-foreground sm:flex">
+            <LevelTag level={GROUP_LEVEL[page.group]} /> {page.group} · <span className="font-mono">#{page.id}</span>
           </span>
         </div>
         {page.render()}
