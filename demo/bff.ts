@@ -15,9 +15,11 @@ const env = process.env
 const PUB = env.PUBLIC_URL!
 const INT = env.AUTH_INTERNAL ?? "http://127.0.0.1:3998"
 const ISS = `${PUB}/api/auth`
+// App audiences live on their own logical origin — engine.ts forbids issuer-origin audiences.
+const AUD_BASE = env.MOCK_AUDIENCE_ORIGIN ?? PUB
 const JWKS = createRemoteJWKSet(new URL(`${INT}/api/auth/jwks`))
 const appsHtml = fileURLToPath(new URL(env.WEB_ROOT ? `${env.WEB_ROOT}/apps.html` : "../../web/apps.html", import.meta.url))
-const aud = (app: string) => `${PUB}/apps/${app}`
+const aud = (app: string) => `${AUD_BASE}/apps/${app}`
 const creds = (app: string) => [env[`CLIENT_${app.toUpperCase()}_ID`]!, env[`CLIENT_${app.toUpperCase()}_SECRET`]!] as const
 
 type Org = { id: string; slug: string; name: string; kind: string; parent_id: string | null; path: string[]; scope: string; roles: string[]; permissions: string[] }
