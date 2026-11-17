@@ -1,0 +1,29 @@
+name: lockfile
+on:
+  pull_request:
+    paths: ["package.json"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regen:
+    # package.json changed without a matching bun.lock (this host cannot run bun).
+    # This job regenerates the lockfile with the Dockerfile-pinned bun and uploads
+    # it as an artifact; the operator commits it to the PR branch.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned bun (matches Dockerfile oven/bun:1.4.4)
+        run: |
+          curl -fsSL -o bun.zip https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64.zip
+          unzip -o bun.zip
+          ./bun-linux-x64/bun --version
+      - name: Regenerate lockfile
+        run: ./bun-linux-x64/bun install
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bun.lock
+          path: bun.lock
+          if-no-files-found: error
