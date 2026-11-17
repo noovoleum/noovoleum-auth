@@ -1,7 +1,8 @@
-import { useState } from "react"
+import { useMemo, useRef, useState } from "react"
+import { useVirtualizer } from "@tanstack/react-virtual"
 import { toast } from "sonner"
 import {
-  Activity, Bell, Building2, Fuel, KeyRound, LogIn, MapPin, Settings2, ShieldAlert, ShieldCheck, Trash2,
+  Activity, ArrowDownToLine, ArrowUpToLine, Bell, Building2, Fuel, KeyRound, LogIn, MapPin, Settings2, ShieldAlert, ShieldCheck, Trash2,
   UserPlus, Users, Wifi, WifiOff,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
@@ -321,59 +322,123 @@ const KIND: Record<AuditKind, { icon: LucideIcon; cls: string }> = {
   token: { icon: KeyRound, cls: "bg-destructive/15 text-destructive" },
 }
 
+// 500-event fixture for the virtualized feed: deterministic (index-seeded), newest first,
+// one event every ~17 min back from Today 09:41 — about six days of history.
+const FEED_ACTORS = ["Raisal Wardana", "Devi Anggraini", "Budi Santoso", "Sari Wulandari"] as const
+const FEED_STATIONS = ["SW-JK-00412", "SW-JK-00419", "SW-BD-00118", "SW-SB-00731", "SW-BL-00056", "SW-MD-00290"] as const
+const FEED_TEMPLATES: { kind: AuditKind; action: string; target: (n: number) => string; ip?: boolean }[] = [
+  { kind: "auth", action: "signed in", target: () => "password · MFA ok", ip: true },
+  { kind: "auth", action: "signed in", target: () => "Authentik SSO", ip: true },
+  { kind: "auth", action: "failed sign-in", target: (n) => `wrong password ×${(n % 3) + 1}`, ip: true },
+  { kind: "station", action: "tank fill", target: (n) => `${FEED_STATIONS[n % 6]} · ${60 + (n % 39)}%` },
+  { kind: "station", action: "heartbeat lost", target: (n) => `${FEED_STATIONS[(n + 2) % 6]}` },
+  { kind: "member", action: "invited", target: (n) => `${["budi", "sari", "ops", "finance"][n % 4]}@agrinas.test as member` },
+  { kind: "member", action: "changed role", target: (n) => `${["Devi → admin", "Budi → member", "Sari → admin"][n % 3]}` },
+  { kind: "token", action: "issued token", target: (n) => `nv_demo_${(n * 7919).toString(36).slice(-6)} · nexus ingest` },
+  { kind: "token", action: "revoked token", target: (n) => `nv_demo_${(n * 104729).toString(36).slice(-6)}` },
+  { kind: "security", action: "rotated signing key", target: (n) => `kid 2026-11-${String(17 - (n % 6)).padStart(2, "0")}` },
+]
+const FEED_BASE = Date.UTC(2026, 10, 17, 9, 41)
+const FEED: (typeof AUDIT)[number][] = Array.from({ length: 500 }, (_, i) => {
+  const h = (i * 2654435761) >>> 0 // Knuth multiplicative hash — stable pseudo-random per row
+  const tpl = FEED_TEMPLATES[h % FEED_TEMPLATES.length]!
+  const when = new Date(FEED_BASE - (i * 17 + (h % 11)) * 60_000)
+  const daysAgo = Math.floor((Date.UTC(2026, 10, 17) - Date.UTC(when.getUTCFullYear(), when.getUTCMonth(), when.getUTCDate())) / 86_400_000)
+  const who = tpl.kind === "station" ? "system" : FEED_ACTORS[h % 4]!
+  return {
+    id: `ev_${String(500 - i).padStart(3, "0")}`,
+    who,
+    kind: tpl.kind,
+    action: tpl.action,
+    target: tpl.target(h >>> 4),
+    org: h % 3 === 0 ? "Agrinas" : "Noovoleum",
+    at: when.toISOString().slice(11, 16),
+    day: daysAgo === 0 ? "Today" : daysAgo === 1 ? "Yesterday"
+      : when.toLocaleDateString("en-GB", { timeZone: "UTC", weekday: "short", day: "numeric", month: "short" }),
+    ip: tpl.ip ? `${36 + (h % 80)}.${h % 255}.${(h >>> 8) % 255}.${(h >>> 16) % 255}` : undefined,
+  }
+})
+
+const FEED_ROW_PX = 52
+
 export function ActivityFeedPage() {
   const [kind, setKind] = useState<AuditKind | "all">("all")
-  const rows = AUDIT.filter((e) => kind === "all" || e.kind === kind)
-  const days = [...new Set(rows.map((e) => e.day))]
+  const rows = useMemo(() => FEED.filter((e) => kind === "all" || e.kind === kind), [kind])
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => FEED_ROW_PX,
+    overscan: 8,
+    getItemKey: (i) => rows[i]?.id ?? i,
+  })
+  const items = virtualizer.getVirtualItems()
+  const firstVisible = items[0] ? rows[items[0].index] : undefined
   return (
-    <Page title="Activity / audit feed" description="Timeline rows grouped by day: actor, verb, target, org, time. Icon color = event kind. Every row is attributable — system actions say 'system'."
-      composes={["Tabs", "Avatar", "Badge", "ScrollArea", "Separator", "Button"]}>
+    <Page title="Activity / audit feed" description="Timeline rows: actor, verb, target, org, time. Icon color = event kind. Every row is attributable — system actions say 'system'. 500 events virtualized with TanStack Virtual — only the visible rows mount. · organism"
+      composes={["useVirtualizer", "Tabs", "Avatar", "Badge", "Separator", "Button"]}>
       <div className="grid gap-6 xl:grid-cols-[1fr_18rem]">
-        <Spec level="organism" title="Audit feed — filter by kind">
+        <Spec level="organism" title="Audit feed — 500 rows, virtualized, filter by kind">
           <div className="rounded-lg border">
             <div className="flex flex-wrap items-center gap-2 border-b p-2">
-              <Tabs value={kind} onValueChange={(v) => setKind(v as AuditKind | "all")}>
+              <Tabs value={kind} onValueChange={(v) => { setKind(v as AuditKind | "all"); scrollRef.current?.scrollTo({ top: 0 }) }}>
                 <TabsList>
                   {(["all", "auth", "member", "security", "station", "token"] as const).map((k) => (
                     <TabsTrigger key={k} value={k} className="capitalize">{k}</TabsTrigger>
                   ))}
                 </TabsList>
               </Tabs>
-              <span className="ml-auto text-xs tabular-nums text-muted-foreground">{rows.length} events</span>
+              <span className="ml-auto text-xs tabular-nums text-muted-foreground">
+                <span className="font-medium text-foreground">{rows.length}</span> of {FEED.length} events
+              </span>
             </div>
-            <ScrollArea className="h-[26rem]">
-              <div className="p-4">
-                {days.map((day) => (
-                  <div key={day} className="mb-4 last:mb-0">
-                    <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{day}</p>
-                    <ol className="relative space-y-0">
-                      {rows.filter((e) => e.day === day).map((e, i, arr) => {
-                        const k = KIND[e.kind]
-                        return (
-                          <li key={e.id} className="relative flex gap-3 pb-4 last:pb-0">
-                            {i < arr.length - 1 && <span className="absolute top-8 bottom-0 left-[15px] w-px bg-border" aria-hidden />}
-                            <span className={cn("z-10 grid size-8 shrink-0 place-items-center rounded-full", k.cls)}><k.icon className="size-4" /></span>
-                            <div className="min-w-0 flex-1 pt-1">
-                              <p className="text-sm">
-                                <span className="font-medium">{e.who}</span> {e.action}{" "}
-                                <span className={cn(/^SW-/.test(e.target) ? "font-mono text-xs" : "", "text-foreground/80")}>{e.target}</span>
-                              </p>
-                              <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
-                                <span className="tabular-nums">{e.at}</span>
-                                <Badge variant="outline" className="h-4 px-1 text-[10px]">{e.org}</Badge>
-                                {e.ip && <span className="font-mono">{e.ip}</span>}
-                              </p>
-                            </div>
-                          </li>
-                        )
-                      })}
-                    </ol>
-                  </div>
-                ))}
-                {rows.length === 0 && <p className="py-8 text-center text-sm text-muted-foreground">No {kind} events in this window.</p>}
-              </div>
-            </ScrollArea>
-            <div className="flex justify-center border-t p-2"><Button size="sm" variant="ghost">Load older events</Button></div>
+            <div className="flex items-center gap-2 border-b bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <span>{firstVisible?.day ?? "—"}</span>
+              <span className="ml-auto font-mono font-normal normal-case tracking-normal tabular-nums">
+                rows {items[0] ? items[0].index + 1 : 0}–{items.length ? items[items.length - 1]!.index + 1 : 0} · {items.length} mounted
+              </span>
+            </div>
+            <div ref={scrollRef} className="h-[26rem] overflow-auto">
+              {rows.length === 0 ? (
+                <p className="py-8 text-center text-sm text-muted-foreground">No {kind} events in this window.</p>
+              ) : (
+                <ol className="relative" style={{ height: virtualizer.getTotalSize() }}>
+                  {items.map((v) => {
+                    const e = rows[v.index]!
+                    const k = KIND[e.kind]
+                    const dayStart = v.index === 0 || rows[v.index - 1]?.day !== e.day
+                    return (
+                      <li key={v.key} className="absolute inset-x-0 top-0 flex items-center gap-3 px-4"
+                        style={{ height: FEED_ROW_PX, transform: `translateY(${v.start}px)` }}>
+                        <span className="absolute top-0 bottom-0 left-[31px] w-px bg-border" aria-hidden />
+                        <span className={cn("z-10 grid size-8 shrink-0 place-items-center rounded-full", k.cls)}><k.icon className="size-4" /></span>
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm">
+                            <span className="font-medium">{e.who}</span> {e.action}{" "}
+                            <span className={cn(/^(SW-|nv_demo_)/.test(e.target) ? "font-mono text-xs" : "", "text-foreground/80")}>{e.target}</span>
+                          </p>
+                          <p className="mt-0.5 flex items-center gap-x-2 truncate text-xs text-muted-foreground">
+                            <span className="tabular-nums">{e.at}</span>
+                            <Badge variant="outline" className="h-4 px-1 text-[10px]">{e.org}</Badge>
+                            {e.ip && <span className="font-mono">{e.ip}</span>}
+                          </p>
+                        </div>
+                        {dayStart && <Badge variant="secondary" className="h-4 shrink-0 px-1.5 text-[10px]">{e.day}</Badge>}
+                        <span className="w-12 shrink-0 text-right font-mono text-[10px] text-muted-foreground">{e.id}</span>
+                      </li>
+                    )
+                  })}
+                </ol>
+              )}
+            </div>
+            <div className="flex items-center justify-center gap-2 border-t p-2">
+              <Button size="sm" variant="ghost" disabled={!rows.length} onClick={() => virtualizer.scrollToIndex(0)}>
+                <ArrowUpToLine className="mr-2 size-3.5" /> Newest
+              </Button>
+              <Button size="sm" variant="ghost" disabled={!rows.length} onClick={() => virtualizer.scrollToIndex(rows.length - 1, { align: "end" })}>
+                <ArrowDownToLine className="mr-2 size-3.5" /> Oldest
+              </Button>
+            </div>
           </div>
         </Spec>
 
