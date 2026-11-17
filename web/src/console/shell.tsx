@@ -103,13 +103,11 @@ function AppSidebar() {
                 </SidebarMenuButton>
               </SidebarMenuItem>
             )}
-            {import.meta.env.DEV && (
-              <SidebarMenuItem>
-                <SidebarMenuButton asChild tooltip="Dev" isActive={!!match({ to: "/dev" })}>
-                  <Link to="/dev"><Boxes /><span>Dev</span></Link>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-            )}
+            <SidebarMenuItem>
+              <SidebarMenuButton asChild tooltip="Dev" isActive={!!match({ to: "/dev" })}>
+                <Link to="/dev"><Boxes /><span>Dev</span></Link>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
             <SidebarMenuItem>
               <SidebarMenuButton asChild tooltip="API docs"><a href="/docs"><BookOpen /><span>API docs</span></a></SidebarMenuButton>
             </SidebarMenuItem>
