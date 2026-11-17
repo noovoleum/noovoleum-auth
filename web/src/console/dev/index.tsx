@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router"
-import { FileCode2, BookOpen, Palette, ImageIcon } from "lucide-react"
+import { FileCode2, BookOpen, Palette } from "lucide-react"
 const CARDS = [
   {
     to: "/dev/design-system",
@@ -18,12 +18,6 @@ const CARDS = [
     icon: FileCode2,
     title: "API reference",
     note: "Scalar rendering /v1/openapi.json + the Better Auth schema. Served by the server at /docs.",
-  },
-  {
-    href: "/design/",
-    icon: ImageIcon,
-    title: "Design board & mockups (static)",
-    note: "Suite-wide design board, G1-G3 element sheets and screen mockups — served when the design/ static mount is enabled in the deployment.",
   },
 ]
 
