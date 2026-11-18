@@ -1,6 +1,6 @@
 {
   "name": "@noovoleum/ui",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Noovoleum design standard: tokens, brand mark, theme, shared top bar and app switcher.",
   "license": "MIT",
   "type": "module",
