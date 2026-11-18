@@ -11,19 +11,19 @@ import { Toaster as Sonner, type ToasterProps } from "sonner"
 import { useHtmlDark } from "@/lib/theme"
 
 // Theme follows the app's html.dark class (no next-themes provider in this app).
-// Each status gets a tinted surface, a 4px accent edge and a tinted icon from the
-// --tone-* tokens (≥4.5:1 on --popover in both themes). Description text is
-// popover-foreground at 85% — never muted — so it stays readable in light mode.
-// Literal class strings (Tailwind scans source text — no interpolated class names).
+// Owner 2026-11-17: keep the toast surface neutral (popover bg, normal border);
+// status colour appears ONLY on the icon via --tone-* tokens (≥4.5:1 on
+// --popover in both themes). Description is popover-foreground at 85% — never
+// muted. Literal class strings (Tailwind scans source text).
 const TONE = {
   success:
-    "[--normal-bg:color-mix(in_oklab,var(--tone-success)_6%,var(--popover))] [--normal-border:color-mix(in_oklab,var(--tone-success)_45%,var(--border))] border-l-4! border-l-tone-success! [&_[data-icon]]:text-tone-success",
+    "[&_[data-icon]]:text-tone-success",
   error:
-    "[--normal-bg:color-mix(in_oklab,var(--tone-error)_6%,var(--popover))] [--normal-border:color-mix(in_oklab,var(--tone-error)_45%,var(--border))] border-l-4! border-l-tone-error! [&_[data-icon]]:text-tone-error",
+    "[&_[data-icon]]:text-tone-error",
   warning:
-    "[--normal-bg:color-mix(in_oklab,var(--tone-warning)_6%,var(--popover))] [--normal-border:color-mix(in_oklab,var(--tone-warning)_45%,var(--border))] border-l-4! border-l-tone-warning! [&_[data-icon]]:text-tone-warning",
+    "[&_[data-icon]]:text-tone-warning",
   info:
-    "[--normal-bg:color-mix(in_oklab,var(--tone-info)_6%,var(--popover))] [--normal-border:color-mix(in_oklab,var(--tone-info)_45%,var(--border))] border-l-4! border-l-tone-info! [&_[data-icon]]:text-tone-info",
+    "[&_[data-icon]]:text-tone-info",
 }
 
 const Toaster = ({ ...props }: ToasterProps) => {
