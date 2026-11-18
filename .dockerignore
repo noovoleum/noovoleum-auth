@@ -12,6 +12,8 @@
 !demo/**
 !web/
 !web/**
+!packages/
+!packages/**
 **/node_modules
 **/.env*
 **/*.pem

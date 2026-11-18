@@ -20,6 +20,9 @@
         "paths": {
       "@/*": [
         "./web/src/*"
+      ],
+      "@noovoleum/ui": [
+        "./packages/ui/src/index.tsx"
       ]
     },
     "verbatimModuleSyntax": true
@@ -29,6 +32,7 @@
     "demo",
     "shared",
     "web/src",
+    "packages/ui/src",
     "vite.config.ts"
   ]
 }

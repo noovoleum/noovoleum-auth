@@ -1,0 +1,30 @@
+{
+  "name": "@noovoleum/ui",
+  "version": "0.1.0",
+  "description": "Noovoleum design standard: tokens, brand mark, theme, shared top bar and app switcher.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": ["**/*.css"],
+  "repository": { "type": "git", "url": "git+https://github.com/noovoleum/noovoleum-auth.git", "directory": "packages/ui" },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./styles.css": "./dist/styles.css"
+  },
+  "files": ["dist"],
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && cp src/styles.css dist/styles.css"
+  },
+  "peerDependencies": {
+    "react": ">=19",
+    "react-dom": ">=19",
+    "tailwindcss": ">=4",
+    "tw-animate-css": ">=1.4"
+  },
+  "dependencies": {
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.66.0",
+    "radix-ui": "^1.8.1",
+    "tailwind-merge": "^3.7.0"
+  }
+}

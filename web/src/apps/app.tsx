@@ -15,8 +15,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Skeleton } from "@/components/ui/skeleton"
 import { cn } from "@/lib/utils"
-import { Logo } from "../console/logo"
-import { ThemeToggle } from "@/lib/theme"
+import { AppSwitcher, Logo, ThemeToggle, TopBar, TopBarBrand } from "@noovoleum/ui"
+import type { SwitcherApp } from "@noovoleum/ui"
 
 class HttpError extends Schema.TaggedError<HttpError>()("HttpError", { status: Schema.Number, body: Schema.Unknown }) {}
 
@@ -115,6 +115,7 @@ function Service({ app }: { app: string }) {
   const catalog = useAtomValue(catalogAtom)
   const session = useAtomValue(sessionAtom(app))
   const meta = AsyncResult.isSuccess(catalog) ? catalog.value[app] : undefined
+  const all = AsyncResult.isSuccess(catalog) ? catalog.value : {}
   useEffect(() => {
     if (AsyncResult.isFailure(session)) {
       const e = AsyncResult.builder(session).onError((x) => x).orNull()
@@ -124,17 +125,21 @@ function Service({ app }: { app: string }) {
   return AsyncResult.builder(session)
     .onInitial(() => <div className="grid min-h-svh place-items-center text-sm text-muted-foreground">Signing in through noovoleum-auth…</div>)
     .onError((e) => <div className="grid min-h-svh place-items-center text-sm text-muted-foreground">{e.status === 401 ? "Redirecting to sign-in…" : `Error ${e.status}`}</div>)
-    .onSuccess((s) => (meta ? <ServiceView app={app} meta={meta} s={s} /> : null))
+    .onSuccess((s) => (meta ? <ServiceView app={app} meta={meta} s={s} catalog={all} /> : null))
     .render()
 }
 
-function ServiceView({ app, meta, s }: { app: string; meta: AppMeta; s: SessionView }) {
+function ServiceView({ app, meta, s, catalog }: { app: string; meta: AppMeta; s: SessionView; catalog: Record<string, AppMeta> }) {
   const [org, setOrg] = useState(s.orgs[0]?.slug ?? "")
   const refreshSession = useAtomRefresh(sessionAtom(app))
   const current = s.orgs.find((o) => o.slug === org && o.scope === "org")
   const perms = new Set(current?.permissions ?? [])
   const can = (p: string) => perms.has(`${app}:${p}`)
   const Icon = icons[app] ?? Boxes
+  const switcherApps: SwitcherApp[] = Object.entries(catalog).map(([k, a]) => {
+    const AppIcon = icons[k] ?? Boxes
+    return { id: k, title: a.title, description: a.tag, href: `/apps/${k}/`, icon: <AppIcon /> }
+  })
 
   const doRefresh = () => Effect.runPromise(call(`/apps/${app}/api/refresh`, {}))
     .then(() => { refreshSession(); toast.success("New access token from noovoleum-auth (refresh token rotated).") })
@@ -143,20 +148,18 @@ function ServiceView({ app, meta, s }: { app: string; meta: AppMeta; s: SessionV
 
   return (
     <div className="min-h-svh bg-muted/30 dark:bg-background">
-      <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-3 px-6 py-3">
-          <span className="grid size-9 place-items-center rounded-lg border bg-muted/50"><Icon className="size-4" /></span>
-          <div className="mr-auto"><div className="font-heading font-semibold leading-tight">{meta.title}</div><div className="text-xs text-muted-foreground">{meta.tag} · mock service</div></div>
-          <Select value={org} onValueChange={setOrg}>
-            <SelectTrigger className="w-56" aria-label="Organisation"><SelectValue /></SelectTrigger>
-            <SelectContent>{s.orgs.filter((o) => o.scope === "org").map((o) => <SelectItem key={o.slug} value={o.slug}>{o.name} · {o.roles.join(", ")}</SelectItem>)}</SelectContent>
-          </Select>
-          <span className="hidden text-sm text-muted-foreground md:inline">{s.user.email}</span>
-          <Button variant="ghost" size="sm" asChild><a href="/apps/">All apps</a></Button>
-          <ThemeToggle />
-          <Button variant="outline" size="sm" onClick={signOut}><LogOut /> Sign out</Button>
-        </div>
-      </header>
+      <TopBar>
+        <TopBarBrand icon={<span className="grid size-9 place-items-center rounded-lg border bg-muted/50"><Icon className="size-4" /></span>}
+          title={meta.title} subtitle={`${meta.tag} · mock service`} />
+        <Select value={org} onValueChange={setOrg}>
+          <SelectTrigger className="w-56" aria-label="Organisation"><SelectValue /></SelectTrigger>
+          <SelectContent>{s.orgs.filter((o) => o.scope === "org").map((o) => <SelectItem key={o.slug} value={o.slug}>{o.name} · {o.roles.join(", ")}</SelectItem>)}</SelectContent>
+        </Select>
+        <span className="hidden text-sm text-muted-foreground md:inline">{s.user.email}</span>
+        <AppSwitcher apps={switcherApps} current={app} footer={<a className="hover:text-foreground" href="/apps/">All apps</a>} />
+        <ThemeToggle />
+        <Button variant="outline" size="sm" onClick={signOut}><LogOut /> Sign out</Button>
+      </TopBar>
       <main className="mx-auto grid max-w-7xl gap-6 px-6 py-6 lg:grid-cols-[1fr_380px]">
         <DataCard app={app} meta={meta} org={org} can={can} />
         <TokenCard app={app} meta={meta} s={s} current={current} onRefresh={doRefresh} />

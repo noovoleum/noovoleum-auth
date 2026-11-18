@@ -73,6 +73,14 @@ jobs:
         run: timeout 180 bun run typecheck
       - name: Build full server and web
         run: timeout 180 bun run build
+      - name: Build publishable @noovoleum/ui package
+        run: |
+          set -euo pipefail
+          cd packages/ui
+          rm -rf dist
+          timeout 120 ../../node_modules/.bin/tsc -p tsconfig.json
+          cp src/styles.css dist/styles.css
+          test -s dist/index.js && test -s dist/index.d.ts && test -s dist/styles.css
       - name: Isolated server unit suites
         run: |
           set -euo pipefail

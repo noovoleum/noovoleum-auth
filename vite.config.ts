@@ -7,7 +7,11 @@ import { fileURLToPath } from "node:url"
 export default defineConfig({
   root: "web",
   plugins: [react(), tailwindcss()],
-  resolve: { alias: { "@": fileURLToPath(new URL("./web/src", import.meta.url)) } },
+  resolve: { alias: {
+    "@": fileURLToPath(new URL("./web/src", import.meta.url)),
+    // In-repo consumers use @noovoleum/ui from source (dogfooding the published package's exact API).
+    "@noovoleum/ui": fileURLToPath(new URL("./packages/ui/src/index.tsx", import.meta.url)),
+  } },
   build: {
     outDir: "../dist/web",
     emptyOutDir: true,
