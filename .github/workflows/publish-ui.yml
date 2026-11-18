@@ -1,9 +1,10 @@
 name: Publish UI
 # Tag ui/vX.Y.Z -> @noovoleum/ui on npmjs (public). Independent of contract and clients tags.
-# Gates: ui/v* tags are admin-only (repo tag ruleset) and the npm job runs in the `npm-publish` environment,
-# which needs a required reviewer's approval before it can publish.
-# Auth: npm trusted publishing (OIDC, no stored token). The first version predates the npmjs trusted-publisher
-# config, so it is bootstrapped once with an NPM_TOKEN *environment* secret — see packages/ui/README.md.
+# Gates: ui/v* tags are admin-only (tag ruleset ui-release-tags) and the npm job runs in the `npm-publish`
+# environment, which accepts only ui/v* tag refs.
+# Auth: npm trusted publishing (OIDC, no stored token). The package name is claimed once by a hand-published
+# 0.0.0 placeholder so the trusted publisher can be configured — see packages/ui/README.md. NPM_TOKEN is optional
+# (unset = OIDC only).
 on:
   push:
     tags: ["ui/v*"]
@@ -45,7 +46,7 @@ jobs:
           ../../node_modules/.bin/tsc -p tsconfig.json
           cp src/styles.css dist/styles.css
           test -s dist/index.js && test -s dist/index.d.ts && test -s dist/styles.css
-      - name: Publish (trusted publishing; NPM_TOKEN only for the first-version bootstrap)
+      - name: Publish (trusted publishing via OIDC)
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |

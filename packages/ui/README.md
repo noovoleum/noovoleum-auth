@@ -57,16 +57,20 @@ push tag `ui/vX.Y.Z` — `publish-ui.yml` reruns the contract suite and publishe
 Who can release: `ui/v*` tags are restricted to repo admins (tag ruleset `ui-release-tags`), and the `npm-publish`
 environment only accepts `ui/v*` tag refs.
 
-Auth is **npm trusted publishing** (OIDC from GitHub Actions — no stored token). npm only lets you configure a trusted
-publisher on a package that already exists, so the very first version is bootstrapped once:
+Auth is **npm trusted publishing** (OIDC from GitHub Actions — no stored token, no 2FA bypass). npm only lets you configure
+a trusted publisher on a package that already exists, so the name is claimed once by hand with a placeholder:
 
 1. On npmjs.com, create the `noovoleum` organization (claims the `@noovoleum` scope).
-2. Create a granular access token: packages and scopes **read and write** for `@noovoleum`, and **Bypass 2FA enabled**
-   (without it, npm rejects a non-interactive publish even though the token is valid). Short expiry.
-3. Store it as the `NPM_TOKEN` secret **of the `npm-publish` environment** (not a repo-wide secret).
-4. Push `ui/v0.1.0`.
-5. On the new package's npmjs settings → Trusted Publisher → GitHub Actions: organization `noovoleum`, repository
+2. From your own machine (interactive login + 2FA, nothing stored in CI), publish an empty placeholder:
+   ```sh
+   mkdir -p ~/ui-placeholder && cd ~/ui-placeholder
+   printf '{"name":"@noovoleum/ui","version":"0.0.0","description":"placeholder - see 0.1.0+","license":"MIT"}\n' > package.json
+   npm login && npm publish --access public
+   ```
+3. On npmjs.com → `@noovoleum/ui` → Settings → Trusted Publisher → GitHub Actions: organization `noovoleum`, repository
    `noovoleum-auth`, workflow `publish-ui.yml`, environment `npm-publish`, allow `npm publish`.
-6. Delete the `NPM_TOKEN` environment secret and revoke the token. Every later release uses OIDC only.
+4. Within 2 days (npm expires an unused trusted-publisher config), push `ui/v0.1.0`. CI publishes it via OIDC.
+5. Lock it down: package Settings → Publishing access → **Require two-factor authentication and disallow tokens**, and
+   `npm deprecate @noovoleum/ui@0.0.0 "placeholder"`.
 
-This keeps releases working past npm's January 2027 removal of direct publishing with granular tokens.
+No `NPM_TOKEN` secret is needed at any point (the workflow only uses one if present).
