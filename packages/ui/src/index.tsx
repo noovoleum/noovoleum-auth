@@ -104,7 +104,7 @@ export function AppSwitcher({ apps, current, onSelect, footer, className }: {
       </PopoverPrimitive.Trigger>
       <PopoverPrimitive.Portal>
         <PopoverPrimitive.Content align="end" sideOffset={6} aria-labelledby={headingId}
-          className="z-50 max-h-(--radix-popover-content-available-height) w-80 overflow-y-auto rounded-lg border bg-popover p-2 text-popover-foreground shadow-md outline-none motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:fade-in-0 motion-safe:data-[state=open]:zoom-in-95 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:fade-out-0">
+          className="z-50 max-h-(--radix-popover-content-available-height) w-[26rem] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-lg border bg-popover p-2 text-popover-foreground shadow-md outline-none motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:fade-in-0 motion-safe:data-[state=open]:zoom-in-95 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:fade-out-0">
           <p id={headingId} className="px-2 pb-1.5 pt-1 text-xs font-medium text-muted-foreground">Noovoleum apps</p>
           <nav className="grid grid-cols-2 gap-1">
             {apps.map((a) => {
@@ -115,8 +115,8 @@ export function AppSwitcher({ apps, current, onSelect, footer, className }: {
                     {a.icon ?? <LayoutGrid />}
                   </span>
                   <span className="min-w-0">
-                    <span className="block truncate font-medium leading-tight">{a.title}</span>
-                    {a.description && <span className="block truncate text-xs text-muted-foreground">{a.description}</span>}
+                    <span className="block font-medium leading-tight [overflow-wrap:anywhere] [text-wrap:balance]">{a.title}</span>
+                    {a.description && <span className="mt-0.5 block text-xs leading-snug text-muted-foreground [overflow-wrap:anywhere] [text-wrap:pretty]">{a.description}</span>}
                   </span>
                 </>
               )
