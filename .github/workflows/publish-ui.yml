@@ -1,0 +1,58 @@
+name: Publish UI
+# Tag ui/vX.Y.Z -> @noovoleum/ui on npmjs (public). Independent of contract and clients tags.
+# Gates: ui/v* tags are admin-only (repo tag ruleset) and the npm job runs in the `npm-publish` environment,
+# which needs a required reviewer's approval before it can publish.
+# Auth: npm trusted publishing (OIDC, no stored token). The first version predates the npmjs trusted-publisher
+# config, so it is bootstrapped once with an NPM_TOKEN *environment* secret — see packages/ui/README.md.
+on:
+  push:
+    tags: ["ui/v*"]
+permissions:
+  contents: read
+concurrency:
+  group: publish-ui-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    # contract.yml's main-only publish/sync jobs declare id-token: write; a caller must grant it or the
+    # run fails at load time (those jobs are skipped on tag refs, so the grant is never exercised).
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/contract.yml
+  npm:
+    needs: verify
+    runs-on: ubuntu-24.04
+    environment: npm-publish
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC)
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: bash contract/build/ci-tools.sh bun node npm
+      - name: Version must match the tag
+        run: test "ui/v$(node -p 'require("./packages/ui/package.json").version')" = "$GITHUB_REF_NAME"
+      - name: Build against the repo's locked toolchain
+        run: |
+          set -euo pipefail
+          timeout 180 bun install --frozen-lockfile
+          cd packages/ui
+          rm -rf dist
+          ../../node_modules/.bin/tsc -p tsconfig.json
+          cp src/styles.css dist/styles.css
+          test -s dist/index.js && test -s dist/index.d.ts && test -s dist/styles.css
+      - name: Publish (trusted publishing; NPM_TOKEN only for the first-version bootstrap)
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd packages/ui
+          printf 'registry=https://registry.npmjs.org/\n' > "$RUNNER_TEMP/.npmrc"
+          if [ -n "$NPM_TOKEN" ]; then
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" >> "$RUNNER_TEMP/.npmrc"
+          fi
+          NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/.npmrc" npm publish --access public --ignore-scripts

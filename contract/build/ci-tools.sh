@@ -22,6 +22,13 @@ for tool in "$@"; do
       tar -xJf "$root/node.tar.xz" -C "$root" node-v24.21.0-linux-x64/bin/node
       cp "$root/node-v24.21.0-linux-x64/bin/node" "$root/bin/node"
       ;;
+    npm)
+      # npm bundled in the already-verified node archive (npm 11.19 — trusted publishing needs >=11.5.1). List after node.
+      [[ -x "$root/bin/node" ]] || { echo "npm requires node first" >&2; exit 1; }
+      tar -xJf "$root/node.tar.xz" -C "$root" node-v24.21.0-linux-x64/lib/node_modules/npm
+      printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$root/bin/node" "$root/node-v24.21.0-linux-x64/lib/node_modules/npm/bin/npm-cli.js" > "$root/bin/npm"
+      chmod +x "$root/bin/npm"
+      ;;
     go)
       fetch https://go.dev/dl/go1.25.0.linux-amd64.tar.gz 2852af0cb20a13139b3448992e69b868e50ed0f8a1e5940ee1de9e19a123b613 go.tar.gz
       tar -xzf "$root/go.tar.gz" -C "$root"

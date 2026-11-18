@@ -73,6 +73,19 @@ jobs:
         run: timeout 180 bun run typecheck
       - name: Build full server and web
         run: timeout 180 bun run build
+      - name: Build publishable @noovoleum/ui package
+        run: |
+          set -euo pipefail
+          cd packages/ui
+          rm -rf dist
+          timeout 120 ../../node_modules/.bin/tsc -p tsconfig.json
+          cp src/styles.css dist/styles.css
+          # Check the tarball consumers install: every manifest entry point (types + exports) must be packed.
+          rm -rf "$RUNNER_TEMP/ui-pack" && mkdir -p "$RUNNER_TEMP/ui-pack"
+          timeout 60 bun pm pack --destination "$RUNNER_TEMP/ui-pack"
+          tar -tzf "$RUNNER_TEMP"/ui-pack/*.tgz > "$RUNNER_TEMP/ui-pack/files.txt"
+          node -e 'const p=require("./package.json");const t=new Set([p.types]);for(const v of Object.values(p.exports))typeof v==="string"?t.add(v):Object.values(v).forEach((x)=>t.add(x));for(const f of t)console.log(f.replace(/^\.\//,""))' \
+            | while read -r f; do grep -qx "package/$f" "$RUNNER_TEMP/ui-pack/files.txt" || { echo "::error::$f missing from packed tarball"; exit 1; }; done
       - name: Isolated server unit suites
         run: |
           set -euo pipefail

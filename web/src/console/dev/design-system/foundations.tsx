@@ -9,7 +9,7 @@ import { Page, Panel, Sub, Swatch } from "./shared"
 
 export function ColorsPage() {
   return (
-    <Page title="Colors" description="Semantic tokens from web/src/styles.css. Light/dark resolve the same names — toggle with the button in the top bar. Click any swatch to copy its CSS variable.">
+    <Page title="Colors" description="Semantic tokens from @noovoleum/ui (packages/ui/src/styles.css) — the Noovoleum standard every frontend imports. Light/dark resolve the same names — toggle with the button in the top bar. Click any swatch to copy its CSS variable.">
       <div className="space-y-6">
         <div>
           <Sub>Brand</Sub>
