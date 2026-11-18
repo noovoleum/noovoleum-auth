@@ -8,7 +8,7 @@ Living gallery: `https://auth.noovoleum.dev/dev/design-system#app-shell`.
 ## Install
 
 ```sh
-npm i @noovoleum/ui
+npm i @noovoleum/ui @fontsource-variable/inter
 ```
 
 Peer deps: `react`/`react-dom` 19, `tailwindcss` 4, `tw-animate-css`.
@@ -19,6 +19,7 @@ Peer deps: `react`/`react-dom` 19, `tailwindcss` 4, `tw-animate-css`.
 /* app.css */
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "@fontsource-variable/inter"; /* the standard typeface; without it the stack falls back to the system UI font */
 @import "@noovoleum/ui/styles.css"; /* tokens + dark variant + base layer; also @source-s the package */
 ```
 
@@ -39,12 +40,33 @@ import { AppSwitcher, ThemeToggle, TopBar, TopBarBrand } from "@noovoleum/ui"
 </TopBar>
 ```
 
+`AppSwitcher`: other apps are plain links by default; pass `onSelect(id)` for client-side routing. The current app never
+navigates — choosing it just closes the menu, so the host keeps its in-page state.
+
 Exports: `Logo`, `TopBar`, `TopBarBrand`, `AppSwitcher` (+ `SwitcherApp`), `ThemeToggle`, `useHtmlDark`, `setTheme`,
 `THEME_BOOT_SCRIPT`, `cn`.
 
-Theme contract: the `dark` class on `<html>`; `localStorage.theme` (`"dark" | "light"`) overrides the OS preference.
+Theme contract: the `dark` class on `<html>`; `localStorage.theme` (`"dark" | "light"`) overrides the OS preference
+(blocked storage falls back to the OS preference).
 
 ## Release
 
-Source lives in `packages/ui/` of noovoleum-auth; the console and mock apps consume it from source. Bump `version`,
-then push tag `ui/vX.Y.Z` — CI reruns the contract suite and publishes to npmjs (requires the `NPM_TOKEN` repo secret).
+Source lives in `packages/ui/` of noovoleum-auth; the console and mock apps consume it from source. Bump `version`, then
+push tag `ui/vX.Y.Z` — `publish-ui.yml` reruns the contract suite and publishes to npmjs from the `npm-publish` environment.
+
+Who can release: `ui/v*` tags are restricted to repo admins (tag ruleset `ui-release-tags`), and the `npm-publish`
+environment only accepts `ui/v*` tag refs.
+
+Auth is **npm trusted publishing** (OIDC from GitHub Actions — no stored token). npm only lets you configure a trusted
+publisher on a package that already exists, so the very first version is bootstrapped once:
+
+1. On npmjs.com, create the `noovoleum` organization (claims the `@noovoleum` scope).
+2. Create a granular access token: packages and scopes **read and write** for `@noovoleum`, and **Bypass 2FA enabled**
+   (without it, npm rejects a non-interactive publish even though the token is valid). Short expiry.
+3. Store it as the `NPM_TOKEN` secret **of the `npm-publish` environment** (not a repo-wide secret).
+4. Push `ui/v0.1.0`.
+5. On the new package's npmjs settings → Trusted Publisher → GitHub Actions: organization `noovoleum`, repository
+   `noovoleum-auth`, workflow `publish-ui.yml`, environment `npm-publish`, allow `npm publish`.
+6. Delete the `NPM_TOKEN` environment secret and revoke the token. Every later release uses OIDC only.
+
+This keeps releases working past npm's January 2027 removal of direct publishing with granular tokens.
