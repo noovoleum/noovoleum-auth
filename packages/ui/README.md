@@ -40,6 +40,9 @@ import { AppSwitcher, ThemeToggle, TopBar, TopBarBrand } from "@noovoleum/ui"
 </TopBar>
 ```
 
+`TopBar` centres its row at `max-w-7xl` for full-width shells; apps with a side nav pass `contentClassName` (e.g.
+`"max-w-none h-14 justify-between px-4 py-0"`) to align it with their content.
+
 `AppSwitcher`: other apps are plain links by default; pass `onSelect(id)` for client-side routing. The current app never
 navigates — choosing it just closes the menu, so the host keeps its in-page state.
 

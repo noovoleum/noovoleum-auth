@@ -61,10 +61,11 @@ export function ThemeToggle({ className }: { className?: string }) {
 
 // ---------- top bar ----------
 
-export function TopBar({ children, className }: { children: ReactNode; className?: string }) {
+// contentClassName adjusts the inner row; apps with a side nav pass e.g. "max-w-none h-14 px-4 py-0".
+export function TopBar({ children, className, contentClassName }: { children: ReactNode; className?: string; contentClassName?: string }) {
   return (
     <header className={cn("sticky top-0 z-10 border-b bg-background/80 backdrop-blur", className)}>
-      <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-3 px-6 py-3">{children}</div>
+      <div className={cn("mx-auto flex max-w-7xl flex-wrap items-center gap-3 px-6 py-3", contentClassName)}>{children}</div>
     </header>
   )
 }
