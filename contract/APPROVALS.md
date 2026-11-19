@@ -1,4 +1,4 @@
-# noovoleum-auth approvals and audit (contract v1.1 addition, DRAFT R3)
+# noovoleum-auth approvals and audit (contract v1.1 addition, DRAFT R4)
 
 Status: design, not implemented. Builds on CONTRACT.md R1.8 and CONSOLE.md R1.4. Nothing changes for
 existing permissions, tokens, `/v1/decisions` answers or SDK checks **until a platform admin activates
@@ -6,7 +6,7 @@ a gated action** (§2.1), and activation is a deliberate, reviewed migration of 
 `contract/MCP.md` (branch `design/mcp`) keeps its gateway, encryption, claim and execution rules for
 agent tool calls; §9 fixes how MCP approvals share this store. Reviews: `contract/review/R-approvals-r0.md`
 (BLOCK 6/8/1), `R-approvals-r1.md` (BLOCK, 5/4/1 new), `R-approvals-r2.md` (BLOCK, 16 partial, 0/1/1
-new); disposition in the changelogs.
+new), `R-approvals-r3.md` (BLOCK, 10 partial, 0/1/1 new); disposition in the changelogs.
 
 Owner decisions (2026-11-19, binding):
 - **O1.** One approvals inbox for application business changes **and** agent tool calls. An agent is
@@ -47,9 +47,9 @@ always-on cost, budgeted separately in §8.5.
 - `risk`: `change` needs 1 human approval, `destructive` needs 2 distinct humans. Policy can raise a
   quorum, never lower it.
 - `approver`: `org`, `platform` or `both` (§6).
-- **A declaration is inert.** Old auth pods ignore it: support for the field ships to every replica
-  before any app sends it, and normalization accepts it from then on. A declared action keeps its
-  current behaviour until it is activated.
+- **A declaration is inert, and old auth pods refuse it.** Old pods reject a manifest that contains the
+  `approval` field (`normalizeManifest` only allows known keys), so an app must not send it until every
+  replica supports it. A declared action keeps its current behaviour until it is activated.
 - **Every decision-relevant change bumps the generation.** That means any change to risk, approver
   scope (for example `both → org`), quorum, retire/restore or activation of a gated action, tightening
   as well as loosening. The generation is bumped for that `(app, permission)` app-wide, under
@@ -57,9 +57,9 @@ always-on cost, budgeted separately in §8.5.
   they are dead at once; the worker later marks them `invalidated` in batches. A stricter rule
   therefore never inherits an approval granted under a weaker one.
 - **Loosening needs a human.** An app's machine credential can add gating or raise risk. Lowering risk,
-  widening the approver scope, ungating or retiring a gated action is applied only when a platform
-  admin confirms it with a step-up proof bound to that exact change (§7). Until then the manifest write
-  is stored as pending and the old rule stays in force.
+  reducing the required quorum or the required buckets (for example `both → org`), ungating or retiring
+  a gated action is applied only when a platform admin confirms it with a step-up proof bound to that
+  exact change (§7). Until then the manifest write is stored as pending and the old rule stays in force.
 
 ### 2.1 Activation (per app action, a migration)
 A platform admin with `auth:approvals:manage` activates `(app, permission)` with a step-up proof bound
@@ -78,11 +78,17 @@ to that activation (§7):
    is the strongest evidence it can require (§10).
 4. **Cutover.** Under `acl_revision`, auth re-evaluates steps 1–3, moves the permission from
    `acl_permission` (the ordinary catalog) into `acl_gated_permission`, and bumps the revision so the
-   authorization feed invalidates SDK caches. Older auth binaries now see it as unregistered and drop
-   it from every projection. They also reject manifests carrying the `approval` field, so they cannot
-   re-register it. Role grants of the permission stay stored but inert in the ordinary projection.
+   authorization feed invalidates SDK caches. Role grants of the permission stay stored but inert.
    Existing access tokens keep it until they expire, at most `ACCESS_TOKEN_TTL` (300 s); the evidenced
    app revision already refuses the direct path during that window.
+   **Database invariant, independent of any binary:** a migration-owned trigger on `acl_permission`
+   refuses an insert of any `(resource, action)` present in `acl_gated_permission`. Every writer of the
+   ordinary catalog is blocked the same way, whether it is an old or new binary, manifest registration,
+   a registry pull or the CLI. Only the deactivation path deletes the gated row first, in the same
+   transaction. Restores are covered by §8.1, which fences the whole database history.
+   **App revisions:** every app revision that serves the action must be covered by a recorded
+   conformance run. Rolling an app back to an uncovered revision requires turning that action's entry
+   points off in the app first (the kit checks that a kill switch exists), or deactivating it in auth.
 5. **Deactivation** is a separate, stepped-up policy change, not a deploy rollback. It bumps the
    generation and moves the permission back into the catalog. Rolling auth back to an older binary never
    deactivates anything.
@@ -91,17 +97,22 @@ orgs those are, and the activation record says the loss was deliberate.
 
 ### 2.2 Org opt-in
 Per `(app, org)`, set by a platform admin with a step-up proof bound to that change:
-`approvals.enabled`. Turning it off bumps the generation for that org. Vote and consume recheck the
-live opt-in.
+`approvals.enabled`. It has its own counter, `optin_generation(app, org)`, which every request of that
+app and org records. Turning opt-in off bumps it once, which kills every outstanding request of that
+app in that org across all of its actions. Turning it back on never revives them. Vote and consume
+recheck both the live opt-in and that counter.
 
 ### 2.3 Machine credential
-Enabling approvals for an app (console page 7 or `cli app approvals-enable <app>`, platform step-up)
-links that app's client, and only that client, to the resource `{origin}/v1/approvals` with the
-`client_credentials` scope `approvals`. Default deny: no other client gets it, and user-flow grants
-never include it (added to the guards' audience exclusion list). Every approvals machine route checks,
-live, that the token's client is still enabled and still linked to that resource and scope, and that
-it is the client bound to the app. The routes exist on the canonical host only, never under a service
-alias. The TS and Go SDKs request this audience and scope for approvals calls only.
+Enabling approvals for an app (console page 7 only) links that app's client, and only that client, to
+the resource `{origin}/v1/approvals` with the `client_credentials` scope `approvals`. It requires a
+platform admin with a step-up proof (purpose `enable_app`, bound to the app, its client and the current
+client-binding revision), spent in the same transaction. There is no CLI path. Default deny: no other
+client gets it, and user-flow grants never include it (added to the guards' audience exclusion list).
+Every approvals machine route checks, live, that the token's client is still enabled, still linked to
+that resource and scope, and still the client bound to the app. The machine routes are **server-only**
+(CONSOLE §5 class): the ingress does not route them publicly, exactly like `/v1/sessions/:sid/end`, and
+the route-inventory diff checks that classification. The TS and Go SDKs request this audience and scope
+for approvals calls only.
 
 ## 3. Requesters (O1)
 | Kind | Phase | Submit credentials | Identity recorded |
@@ -130,11 +141,12 @@ something an approver needs, the app must not submit.
 ### 4.2 API (machine token + live binding, `cache-control: no-store`)
 | Call | Rule |
 |---|---|
-| `POST /v1/approvals` `{org, permission, user_token, request_key, digest, preview, expires_in?}` | Auth verifies the user token exactly as `/v1/decisions` does (`azp` = this client, exact app audience, live `sid` owned by `sub`) and stores the immutable binding `(sub, sid, client_id, audience)`. It never stores the token. Then it checks: the action is active and approvals are enabled for (app, org); the user holds the permission **now** in the target org in approval-eligibility mode (path, ceiling, catalog, org status, CONTRACT §3.5 org-access revocation). Idempotency key `(client_id, sub, org, request_key)` with the digest as fingerprint. A replay returns the stored request only if the full stored binding, `sid` included, matches; a different session gets 409 `different_session`, and a different digest gets 409. `expires_in` 5–1440 min, default 60. |
+| `POST /v1/approvals` `{org, permission, user_token, request_key, digest, preview, expires_in?}` | The body is capped at 16 KiB before parsing (as the engine reader does); `request_key` is 1–128 printable ASCII characters. Auth verifies the user token exactly as `/v1/decisions` does (`azp` = this client, exact app audience, live `sid` owned by `sub`) and stores the immutable binding `(sub, sid, client_id, audience)`. It never stores the token. Then it checks: the action is active and approvals are enabled for (app, org); the user holds the permission **now** in the target org in approval-eligibility mode (path, ceiling, catalog, org status, CONTRACT §3.5 org-access revocation). Idempotency key `(client_id, sub, org, request_key)` with the digest as fingerprint. A replay returns the stored request only if the full stored binding, `sid` included, matches; a different session gets 409 `different_session`, and a different digest gets 409. `expires_in` 5–1440 min, default 60. |
 | `GET /v1/approvals/{id}` | Submitting client only, authenticated before any lookup. Status, votes count, `expires_at`. |
+| `GET /v1/approvals?consumed_since=<ts>` | Submitting client only: its own consumed approvals since `ts` (id, digest, `consumed_at`, outcome), paginated, at most 30 days back. Used for app-side restore (§4.3). |
 | `POST /v1/approvals/{id}/cancel` | Submitting client, while pending, with a current user token matching the full stored binding. |
 | `POST /v1/approvals/{id}/consume` `{digest, request_key, user_token}` | **The effect gate.** The machine token's client must equal the row's client. `user_token` must match the full stored tuple `(sub, sid, client_id, audience)`; a refresh of the original session is fine, a different session is not. §5.2. 200 `{approval_id, digest, org, permission, consumed_at}` exactly once; afterwards 409 `already_consumed`. If the requester's session has ended, consume fails and a new request is needed: approvals do not outlive the requester's login. |
-| `POST /v1/approvals/{id}/outcome` `{result: applied\|not_applied\|unknown, code?}` | Submitting client, after consume. This is the app's own evidence, never an end-user action. Transitions are monotonic: `unknown` may become `applied` or `not_applied` (audited); a known result never changes, and a repeat of it is idempotent. |
+| `POST /v1/approvals/{id}/outcome` `{result: applied\|not_applied\|unknown, code?}` | Submitting client, after consume. This is the app's own evidence, never an end-user action. Transitions are monotonic: `unknown` may become `applied` or `not_applied` (audited); a known result never changes, and a repeat of it is idempotent. `{restore_uncertain: true}` is a separate, audited annotation that never changes a known result. |
 Every human-facing operation the app proxies (status, cancel, retry) must reauthorize its own end user
 against the request's requester and org before calling auth, because these routes authenticate the
 app's client and not the person.
@@ -144,8 +156,9 @@ Order inside one local database transaction:
 1. **Reserve and check.** Insert `(issuer, approval_id)` into a unique applied-approvals table, check the
    target still matches `expected_version`, check that the frozen `operation@revision` is the handler
    revision now deployed, recompute the digest from the stored intent, and stage the change. Nothing
-   may leave the app at this step (no external calls). If the handler revision changed, report
-   `not_applied` and ask again; an approval never runs under different code than the one it froze.
+   may leave the app at this step (no external calls). If the handler revision changed, roll back
+   without consuming and record the incompatibility locally. The request is left to expire or to be
+   cancelled with the requester's token; it never runs under different code than the one it froze.
 2. **Consume.** Call consume with the current user token. Check that the response's `approval_id` and
    `digest` match the local record. On any failure, roll back.
 3. **Commit**, then report `applied`.
@@ -160,22 +173,31 @@ anything unresolved means `unknown`. Absence alone, a lagging replica or restore
 External effects (calls to another system) follow the same reserve and consume steps, then send with
 `approval_id` as the destination's dedup key, or persist one attempt and never resend automatically
 after an uncertain send. Report `unknown` honestly. **An uncertain outcome is never retried with a fresh
-approval automatically.** After an app-side restore, the app reports every approval it consumed in the
-lost window as `unknown` and reconciles before retrying.
+approval automatically.**
+
+**App-side restore.** The app keeps its applied-approvals rows for at least its backup retention, so a
+restore brings back the dedup history up to the restore point. Auth's `consumed` rows are the
+authoritative list of what the app may have applied: after an app restore, the app lists every
+approval auth shows as consumed for its client since the restore point (`GET /v1/approvals?consumed_since=`).
+For each one missing from the restored table it records a **restore uncertainty** (`POST .../outcome`
+with `restore_uncertain: true`). That annotation is stored alongside, never overwriting a known
+outcome. The app keeps the action's entry points switched off until every listed approval is
+reconciled. If the restore point is unknown, the action stays off.
 
 ## 5. Store, locking, expiry
 ### 5.1 Tables (migration-owned; runtime gets INSERT/SELECT only on votes and audit, plus the minimum UPDATE on requests)
 ```
 approval_request(id, kind, app, client_id, audience, org_id, org_path, permission, risk, approver_scope,
-  required_votes, org_generation, app_generation, epoch, requester_id, requester_sid, on_behalf_of,
-  request_key, digest, status, revision, created_at, expires_at, decided_at, consumed_at, outcome,
-  outcome_at, mcp_call_id)
+  required_votes, org_generation, app_generation, optin_generation, epoch, requester_id, requester_sid,
+  on_behalf_of, request_key, digest, status, revision, created_at, expires_at, decided_at, consumed_at,
+  outcome, restore_uncertain, outcome_at, mcp_call_id)
   unique(client_id, requester_id, org_id, request_key)
 approval_preview(approval_id, preview, reason_texts, purge_after)   -- erasable; purged by the worker, never copied
 approval_vote(approval_id, voter_id, bucket, decision, digest, revision, stepup_id, at)
   unique(approval_id, voter_id)   -- append-only trigger (as audit_event)
-approval_generation(app, permission, org_id, generation)   -- org_id '*' = the app-wide row
-acl_gated_permission(app, resource, action, activated_at, evidence)   -- activated actions, outside the ordinary catalog
+approval_generation(app, permission, org_id, generation)   -- policy; org_id '*' = the app-wide row
+approval_optin(app, org_id, enabled, optin_generation)    -- per (app, org), shared by all its actions
+acl_gated_permission(app, resource, action, activated_at, evidence)   -- activated actions; a trigger keeps them out of acl_permission
 ```
 Status: `pending → approved | denied | expired | cancelled | invalidated`;
 `approved → consumed | expired | invalidated`; `consumed → applied | not_applied | outcome_unknown`.
@@ -191,13 +213,13 @@ row → votes**, then read `clock_timestamp()` after acquiring them for every de
 verification and other expensive work happen **before** taking the lock; only mutable state is
 rechecked under it, and no network call is made while holding it. Under that lock:
 - **Vote:** the voter is eligible now (§6), the step-up proof is valid (§7), the opt-in is still on, the
-  request's generation pair and epoch are current, and the digest and revision match. One deny ends the
+  request's generations and epoch are current, and the digest and revision match. One deny ends the
   request.
 - **Quorum vote:** additionally re-evaluates every counted voter's current eligibility and the
   requester's current permission. **If any counted voter has lost eligibility, the request becomes
   `invalidated`.** Votes are never deleted or ignored, and a fresh request collects fresh votes.
-- **Consume:** the request is `approved` and not expired. Its `(org_generation, app_generation)` equals
-  the current pair and its `epoch` is the current one. The opt-in is still on. The stored
+- **Consume:** the request is `approved` and not expired. Its `(org_generation, app_generation,
+  optin_generation)` equals the current values and its `epoch` is the current one. The opt-in is still on. The stored
   `(sub, sid, client_id, audience)` binding is live and the presented token matches it. The requester
   still holds the permission in approval-eligibility mode. Every counted voter is still eligible
   (otherwise `invalidated`). The client is still bound, enabled and linked (§2.3). The current policy's
@@ -208,16 +230,23 @@ immediately because vote and consume compare generations; the worker marks them 
 bounded batches. Re-enabling never revives them. Revocation before consume wins. A committed consume does
 not undo an effect already in flight; this is the residual boundary.
 
-**Admission control and lock budget.**
+**Admission control and lock budget.** A2 requires **PostgreSQL 17 or later**: auth refuses to enable
+approvals at boot on an older server (QA runs 18.3). The PG 16 leg of the proof matrix keeps running
+everything except A2.
 - Concurrency: approval transactions are capped at 4 per pod and 16 cluster-wide, using an
   advisory-lock semaphore.
-- Lock time: each sets `lock_timeout = 2s` (waiting) and `statement_timeout = 250ms` plus
-  `transaction_timeout = 500ms` (holding). On timeout it fails with 503 and holds nothing.
+- **Wait bound:** `lock_timeout = 200ms`, so an approval waits at most 200 ms for `acl_revision`.
+- **Total bound:** `transaction_timeout = 500ms` covers wait and hold together. The hold is therefore at
+  most 500 ms, and in practice the work under the lock is a handful of indexed reads.
+- **Statement bound:** `statement_timeout = 250ms`.
+- On any timeout or error the transaction is rolled back **explicitly**, the connection is discarded
+  from the approvals pool rather than reused, and the request gets 503.
 - Quorum is capped at 4 votes, so a quorum recheck is at most 5 eligibility evaluations.
 - Connections: approvals use their own pool of 2. The main pool stays reserved for login and the
   authorization feed.
 - **C11 pass bounds:** `acl_revision` held by approval transactions p99 < 50 ms and max < 500 ms;
-  revocation-to-feed delay p95 < 2 s; sign-in and token p95 within 10 % of the disabled baseline.
+  session writers' wait on `acl_revision` p99 < 100 ms under approval load; revocation-to-feed delay
+  p95 < 2 s; sign-in and token p95 within 10 % of the disabled baseline.
 
 ### 5.3 Deadline worker
 One worker, run when `APPROVALS` is set. It holds a Postgres advisory lock, so any replica can run it but
@@ -225,7 +254,7 @@ only one does at a time.
 - **Wake-ups.** It sleeps until the earliest due time, found from partial indexes on each state's due
   column (`expires_at` where pending or approved, `consumed_at` where consumed, `purge_after` on
   previews). A `pg_notify` on insert or generation bump, or a 5-minute recovery scan, also wakes it.
-  With nothing due it does no work.
+  With nothing due, a wake-up costs one indexed lookup and makes no row transitions.
 - **Each pass** takes at most 100 rows by `(due_at, id)` from those indexes. It moves them with
   compare-and-set under the §5.2 lock order:
   - pending or approved → `expired`;
@@ -270,9 +299,11 @@ generates its own challenge, sets `requireUserVerification: false` and creates a
   | `vote` | approval id | the request digest | the request revision |
   | `activate`, `deactivate` | `(app, permission)` | the JCS change | the current policy generation |
   | `relax_policy` | `(app, permission)` | the pending manifest change | the current policy generation |
-  | `opt_in`, `opt_out` | `(app, org)` | the JCS change | the current opt-in generation |
+  | `opt_in`, `opt_out` | `(app, org)` | the JCS change | the current `optin_generation` |
+  | `enable_app` | `(app, client_id)` | the JCS link change | the current client-binding revision |
   | `assign_role`, `revoke_role` | `(assignee, role)` | the JCS change | the current member row version |
   | `enrol` | the account being given an enrolment code | the code's digest | the account's passkey count |
+  | `recovery_enrol` | the replacement owner's account | the code's digest | the recovery appointment id |
 
   `decision` is `approve` or `deny` for votes, so a deny proof cannot be replayed as an approve. The
   row expires after 2 minutes.
@@ -288,7 +319,14 @@ the very first owner the host CLI issues it (`cli passkey-code <email>`, system 
 audited). It is delivered out of band to the account's verified email, expires after 15 minutes, and
 works only for a session of that account. Further passkeys are confirmed with an existing passkey. An
 Authentik sign-in or a fresh session never enrols a passkey by itself, because it cannot prove fresh MFA
-for that account.
+for that account. Credential insertion enforces the same rule server-side, not just the UI.
+
+**Recovery when no admin can step up.** This uses the CONSOLE §1 split-custody recovery. The recovery
+identity appoints one replacement owner, and that **same** audited recovery action also issues exactly
+one `recovery_enrol` code for that owner's account (purpose bound to the appointment id). It cannot
+reset factors for anyone else or issue a second code. The bootstrap CLI code (`cli passkey-code`) works
+only while no account in the platform org has a passkey; once one exists it refuses. A2 stays disabled
+until this recovery handoff has been rehearsed once.
 
 **Not accepted:** Authentik login freshness, `auth_time`, a TOTP code alone, remembered devices and
 refreshed sessions. The routes stay disabled until real-browser negatives pass:
@@ -324,18 +362,31 @@ database history.
 - QA today is a single RDS instance (`nexus-qa-v2`, not Multi-AZ). Its async read replica is never
   promoted automatically.
 - Any restore or promotion is treated as a **possible history loss**. Recovery runs in this order:
-  1. **Fence.** Auth starts in recovery mode: approvals, consume, vote and all consumers are off. A new
-     `epoch` is written to OpenBao, outside the database, and every lease from the old epoch is void.
+  1. **Fence the old history first.** Before anything new opens:
+     - every auth pod still running against the old primary is scaled to zero, and the old primary (if
+       it exists) is stopped or made read-only;
+     - the auth database role's password is rotated so leftover connections cannot write;
+     - a new `epoch` is written to OpenBao, outside the database. Every lease and challenge from the old
+       epoch is void.
+     New auth then starts in **recovery mode**: approvals, consume, vote and all consumers are off.
   2. **Fence every actionable approval.** Every restored request in `pending`, `approved` or `consumed`
-     gets the new epoch mismatch, so vote and consume refuse it. The worker moves pending and approved
-     rows to `invalidated` and consumed rows to `outcome_unknown`. Nothing restored can reach quorum or
-     consume again; a fresh request is needed.
-  3. **Find the common prefix.** The latest archived checkpoint is compared with the restored rows for
-     the same `seq` range (same row digests). The new epoch's sequence starts after the last verified
-     common `seq`. Anything after that point that sinks had already received is reported as a gap and
-     replayed from the archive. It is never silently renumbered.
-  4. **Reconcile.** Apps reconcile consumed approvals from the lost window against their own effect
-     records (§4.3), then the operator reopens.
+     carries the old epoch, so vote and consume refuse it. The worker moves pending and approved rows to
+     `invalidated` and consumed rows to `outcome_unknown`. Nothing restored can reach quorum or consume
+     again; a fresh request is needed. Apps switch off each gated action's entry points while auth is in
+     recovery mode, which the conformance kit checks, so effects already authorized before the loss are
+     drained or reconciled rather than repeated.
+  3. **Verify a contiguous prefix.** Walk the archived checkpoints from the oldest forward. Each one must
+     match the restored rows of its `seq` range by count and digest root, with no gap. The last
+     checkpoint that matches **and** has every earlier checkpoint matching ends the verified prefix.
+     Restored rows after that point that carry a `seq` are divergent: they keep their row but their
+     `seq` is cleared, so they are re-sequenced as new rows. The counter is reseeded to one past the
+     verified prefix.
+  4. **Account for the suffix.** Events after the prefix that exist in the archive but not in the
+     restore are replayed to sinks from the archive, marked as replay. Events that exist in neither are
+     recorded as an `audit.unrecoverable` range `(old epoch, seq from–to)`, and their count is shown on
+     the System page. Nothing is silently renumbered or dropped.
+  5. **Reconcile, then reopen.** Apps reconcile consumed approvals from the lost window against their own
+     effect records (§4.3), and the operator reopens with an audited `recovery.closed` event.
 - Cursors carry the epoch, so a cursor from the old history is never reused against a new one.
 - Transparent failover needs synchronous replication with old-primary fencing (Multi-AZ). That is a
   production prerequisite before approvals go live there.
@@ -355,22 +406,35 @@ affects another recipient.
 | Sink | Guarantee |
 |---|---|
 | `stdout` (default) | Best-effort JSON-lines mirror into the cluster log pipeline. It acks on write and is **not** durable delivery. |
-| `otlp` | OTLP/HTTP logs to a collector (Maple/ClickStack or a SIEM's OTel endpoint). The response body is parsed: <ul><li>200 with no `partialSuccess`, or with `rejectedLogRecords = 0` (a warning), counts as accepted and advances the cursor.</li><li>429, 502, 503 and 504 (the OTLP retryable set) and transport errors retry the same batch with backoff. Every other 4xx/5xx is permanent.</li><li>A partial or permanent rejection is persisted as a **hold** row (range, reason). It survives worker takeover and raises an out-of-band alert. The batch is not resent, because the collector has no deduplication, and the cursor moves only after an operator records an audited `sink.reconciled` event for the range.</li></ul> A collector ACK means the hop accepted the batch, **not** that the data is persisted downstream, unless the chosen collector is configured with a persistent queue (write-ahead log) before it ACKs. The sink's System-page row shows which it is. |
+| `otlp` | OTLP/HTTP logs to a collector (Maple/ClickStack or a SIEM's OTel endpoint). The response body is parsed: <ul><li>200 with no `partialSuccess`, or with `rejectedLogRecords = 0` (a warning), counts as accepted and advances the cursor.</li><li>429, 502, 503 and 504 (the OTLP retryable set) and transport errors retry the same batch with backoff. Every other 4xx/5xx is permanent.</li><li>A partial or permanent rejection is persisted as a **hold** row (range, reason). It survives worker takeover and raises an out-of-band alert. The batch is not resent, because the collector has no deduplication, and the cursor moves only after an operator records an audited `sink.reconciled` event for the range. A held range stays held when the sink later catches up from the archive; changing the source never makes it retryable.</li></ul> **What a collector ACK means.** By default it means the collector **hop accepted** the batch, nothing more. A sink may be labelled **durable collector ingest** only when its pipeline is configured, and tested, to write each batch to a persistent queue before it ACKs. Even then the ACK is never treated as delivery to the final SIEM. The sink's System-page row shows which label applies. |
 | `webhook` | CONTRACT §9-signed POST for SIEMs that ingest webhooks. |
 Lag over 10 minutes or a stopped sink is detected by the out-of-band watchdog (CONSOLE §4.4), not by the
 failing sink. A new sink starts from the current verified checkpoint unless an operator chooses an
 earlier one.
 
-**Retention on the primary is bounded.** Hot outbox rows are kept while any durable sink still needs them,
-**up to a budget of 7 days or 2 GiB, whichever comes first**. At 50 % of the budget the watchdog alerts.
-At the budget limit, rows are purged from the primary only if all of these hold:
-1. they are covered by a verified R2 archive (readback checksum, CONSOLE §4.4);
-2. no legal hold applies;
-3. an audited `sink.lagging_range` event names the sink and the `(epoch, seq)` range it has not
-   received.
-That sink later catches up by replaying from the R2 archive. Its cursor is never advanced silently. If
-archiving itself has failed, nothing is purged and the alert escalates; auth keeps serving, because the
-budget is sized well below the database's free space. Login and token issuance never wait on a sink.
+**Retention on the primary is bounded.**
+- **Hourly archive of the hot spool.** Every hour the archiver writes the newly sequenced outbox rows to
+  R2 (object lock) and reads them back to verify them. This is in addition to CONSOLE §4.4's monthly
+  archive. So the hot prefix is normally covered within an hour, whatever any sink is doing.
+- **Budget.** Hot rows are kept while any durable sink still needs them, up to **7 days or 2 GiB**,
+  whichever comes first. The watchdog alerts at 50 %.
+- **At the budget,** rows are purged from the primary only if all of these hold:
+  1. they are covered by a verified hourly archive;
+  2. no legal hold applies;
+  3. an audited `sink.lagging_range` event names the sink and the `(epoch, seq)` range it has not
+     received.
+  That sink later catches up by replaying from the archive, and its cursor is never advanced silently.
+- **High-water mark, when purge is illegal or unavailable** (archive failing, or a legal hold on the
+  rows), so the outbox keeps growing. The reserve is sized from the database's free space, measured
+  daily, and set so that 2 GiB of outbox plus the reserve stays below 70 % of it. At **4 GiB**, auth
+  sheds load in a fixed order:
+  1. it stops admitting new approval requests (429);
+  2. it pauses the audit sinks;
+  3. it stops non-essential audited writes that are not security-critical: registry pulls and template
+     edits.
+  Sign-in, token issuance, refresh, logout, revocation, `/v1/decisions` and the authorization feed keep
+  working. Their audit rows are small and still written, because a privileged change without its audit
+  row must fail (CONSOLE §4.2). Evidence is never deleted to make room.
 
 ### 8.4 Audit page and detections
 The audit page is CONSOLE page 9, built on `audit_event` plus semantic events. `acl_audit` is migrated
@@ -479,10 +543,10 @@ flowchart LR
 | C6 | App applies in one transaction with applied-approvals, version and handler-revision check; refuses without consume | app + conformance kit | Conformance kit run on the **actual deployed app revision** (§2.1): direct grant in token/cache still refused, crash points, stale version, lost consume response, lost commit ACK |
 | C7 | Every decision-relevant change (tighten or loosen, scope change, activation, opt-out) invalidates pending and approved; no revival; flag-off and older binaries never reopen an active action | generation pair, catalog move | Raise risk while approved; `both → org` while approved; disable while pending and approved; loosening without a bound proof refused; flag off and old binary after activation |
 | C8 | State change + audit + outbox in one transaction; votes append-only | DB triggers, grants | Rollback proof; runtime role cannot UPDATE votes or audit |
-| C9 | Outbox commit-ordered; ack only a contiguous prefix; lease-fenced cursors; epoch fence and common-prefix recovery | sequencer, recovery mode | Inverted-XID test on PG 18, two writers, sequencer death before/after commit, stale lease holder, an actual restore: restored pending/approved/consumed rows all fenced, gap reported, archive replay |
+| C9 | Outbox commit-ordered; ack only a contiguous prefix; lease-fenced cursors; old history fenced; contiguous-prefix recovery | sequencer, recovery mode | Inverted-XID test on PG 18, two writers, sequencer death before/after commit, stale lease holder. An actual restore: an old pod left running is fenced; restored pending/approved/consumed rows all refused; divergent `seq` rows re-sequenced; archive-only suffix replayed; a missing suffix recorded as `audit.unrecoverable` |
 | C10 | Outbox carries allowlisted fields only | producers | Schema test: no preview, digest, reason or token in any class |
 | C11 | Bounded approval transactions never starve sign-in | admission control, timeouts | §5.2 pass bounds under sustained approvals + a conflicting writer on a second replica |
-| C12 | Bounded hot retention; stalled sink never fills the primary | retention budget | Stalled sink past the budget: verified-archive purge with `sink.lagging_range`, later archive replay; archive failure → no purge, escalation |
+| C12 | Bounded hot retention; a stalled sink or failed archive never takes down sign-in | hourly archive, budget, high-water mark | Stalled sink past the budget: verified-archive purge with `sink.lagging_range`, later archive replay. Archive failure: no purge; at the 4 GiB high-water mark approvals and sinks stop while sign-in, token, refresh, logout, revocation and decisions stay within their p95 thresholds and free space stays above the reserve |
 
 Join map: `approval_request.id` ↔ `approval_vote.approval_id` ↔ `event_outbox.subject = approval:{id}` ↔
 `audit_event.row_id` · `approval_request.(client_id, requester_id, org_id, request_key)` ↔ the app's
@@ -505,6 +569,22 @@ All runtime gates stay open until evidence exists for the exact SHA.
 Auth never executes or stores the full business change, never runs multi-step workflows, has no
 `service` requesters in this revision, and is not a general-purpose SIEM (no ingestion from other
 systems, no user-defined rules).
+
+## Changelog R3 → R4 (review disposition)
+| # | Finding | Disposition |
+|---|---|---|
+| N1 | Old writers could re-register; app rollback | DB trigger keeps activated permissions out of `acl_permission` for every writer; §2 "ignore" corrected to "refuse"; every serving app revision covered or its entry points off (§2, §2.1) |
+| N4 | `transaction_timeout` on PG 16; wait vs hold | A2 requires PG 17+ with a boot check; explicit wait/total/statement bounds; explicit rollback + connection discard; writer-wait pass bound (§5.2) |
+| N6 | App enablement proof | `enable_app` purpose bound to app, client and binding revision; CLI path removed (§2.3, §7) |
+| N8 | Old history not fenced; prefix | Old pods scaled down, old primary stopped, DB password rotated before reopen; contiguous-prefix walk, divergent `seq` cleared, archive replay, `audit.unrecoverable` ranges; C9 cases (§8.1) |
+| N9 | WAL conflation; holds vs archive | Default "hop accepted"; "durable collector ingest" only for a tested persistent queue, never final delivery; holds survive archive replay (§8.3) |
+| R0-3 | Opt-out fence; quorum wording | `optin_generation(app, org)` shared by all actions; loosening wording explicit (§2, §2.2, §5.1) |
+| R0-7 | App restore | Dedup kept for backup retention; auth's consumed list is authoritative; `restore_uncertain` annotation never overwrites; action stays off until reconciled (§4.3) |
+| R0-8 | Server-only vs public | Machine routes are server-only, checked by the route diff (§2.3) |
+| R0-10 | Body / key bounds; "no work" | 16 KiB body cap before parsing, `request_key` ≤ 128; idle wake = one indexed lookup (§4.2, §5.3) |
+| D1 | Purge is not a bound | Hourly verified hot archive; 4 GiB high-water shedding order with named surviving operations; C12 headroom pass (§8.3) |
+| E1 | No recovery after last passkey | Split-custody recovery issues one bound `recovery_enrol` code; bootstrap CLI only before any passkey exists; A2 off until rehearsed (§7) |
+| E2 | Outcome before consume | Pre-consume incompatibility rolls back and is recorded locally; the request expires or is cancelled (§4.3) |
 
 ## Changelog R2 → R3 (review disposition)
 | # | Finding | Disposition |
@@ -578,7 +658,7 @@ systems, no user-defined rules).
 - **Intent**: the app's frozen, fully resolved change; it stays in the app.
 - **Digest**: SHA-256 of the versioned intent envelope; binds votes and consume to exact content.
 - **Consume**: the live, single-use call that authorizes the effect, made between staging and commit with a token for the requester's original session.
-- **Generation**: per (app, permission) a counter for each org plus an app-wide one; a request stores the pair it was created under, and any decision-relevant change bumps one, killing outstanding approvals.
+- **Generation**: per (app, permission) a policy counter for each org plus an app-wide one, and per (app, org) an opt-in counter; a request stores the values it was created under, and any decision-relevant change bumps one, killing outstanding approvals.
 - **Step-up**: a user-verified passkey assertion over a server challenge bound to one purpose, subject, payload and revision.
 - **Outbox**: events written in the same transaction as the change; the **sequencer** assigns the post-commit delivery sequence, which is also the archive sequence.
 - **Epoch**: an identifier for one database history, held outside the database; rotated on restore or promotion, and it fences every restored actionable approval.
