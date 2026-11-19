@@ -1,4 +1,4 @@
-# noovoleum-auth approvals and audit (contract v1.1 addition, DRAFT R7.1)
+# noovoleum-auth approvals and audit (contract v1.1 addition, DRAFT R7.2)
 
 Status: design, not implemented. Builds on CONTRACT.md R1.8 and CONSOLE.md R1.4. Nothing changes for
 existing permissions, tokens, `/v1/decisions` answers or SDK checks **until a platform admin activates
@@ -121,7 +121,8 @@ app in that org across all of its actions. Turning it back on never revives them
 recheck both the live opt-in and that counter.
 
 ### 2.3 Machine credential
-Enabling approvals for an app (console page 7 only) links that app's client, and only that client, to
+Enabling approvals for an app (console page **12, Approval policies**, a new Platform page that also
+holds activation (§2.1) and org opt-in (§2.2); owner decision 2026-11-19) links that app's client, and only that client, to
 the resource `{origin}/v1/approvals` with the `client_credentials` scope `approvals`. It requires a
 platform admin with a step-up proof (purpose `enable_app`, bound to the app, its client and the current
 client-binding revision), spent in the same transaction. There is no CLI path. Default deny: no other
@@ -159,7 +160,7 @@ something an approver needs, the app must not submit.
 ### 4.2 API (machine token + live binding, `cache-control: no-store`)
 | Call | Rule |
 |---|---|
-| `POST /v1/approvals` `{org, permission, user_token, request_key, digest, preview, expires_in?}` | The body is capped at 16 KiB before parsing (as the engine reader does); `request_key` is 1–128 printable ASCII characters. Auth verifies the user token exactly as `/v1/decisions` does (`azp` = this client, exact app audience, live `sid` owned by `sub`) and stores the immutable binding `(sub, sid, client_id, audience)`. It never stores the token. Then it checks: the action is active and approvals are enabled for (app, org); the user holds the permission **now** in the target org in approval-eligibility mode (path, ceiling, catalog, org status, CONTRACT §3.5 org-access revocation). Idempotency key `(client_id, sub, org, request_key)` with the digest as fingerprint. A replay returns the stored request only if the full stored binding, `sid` included, matches; a different session gets 409 `different_session`, and a different digest gets 409. `expires_in` 5–1440 min, default 60. |
+| `POST /v1/approvals` `{org, permission, user_token, request_key, digest, title, preview, expires_in?}` | The body is capped at 16 KiB before parsing (as the engine reader does); `request_key` is 1–128 printable ASCII characters; `title` is 1–120 characters of plain text, derived by the app from the same frozen intent as the preview (§4.1), shown as the inbox row title and labelled as app-provided. It is part of the preview for retention (purged with it) and is not covered by the digest. Auth verifies the user token exactly as `/v1/decisions` does (`azp` = this client, exact app audience, live `sid` owned by `sub`) and stores the immutable binding `(sub, sid, client_id, audience)`. It never stores the token. Then it checks: the action is active and approvals are enabled for (app, org); the user holds the permission **now** in the target org in approval-eligibility mode (path, ceiling, catalog, org status, CONTRACT §3.5 org-access revocation). Idempotency key `(client_id, sub, org, request_key)` with the digest as fingerprint. A replay returns the stored request only if the full stored binding, `sid` included, matches; a different session gets 409 `different_session`, and a different digest gets 409. `expires_in` 5–1440 min, default 60. |
 | `GET /v1/approvals/{id}` | Submitting client only, authenticated before any lookup. Status, votes count, `expires_at`. |
 | `GET /v1/approvals?consumed_since=<ts>` | The app's current client, for its app: consumed approvals of every client ever bound to that app since `ts` (id, digest, `consumed_at`, outcome), as a stable paginated cut, up to the request retention (90 days). Used for app-side restore (§4.3). |
 | `POST /v1/approvals/{id}/cancel` | Submitting client, while pending, with a current user token matching the full stored binding. |
@@ -221,7 +222,7 @@ approval_request(id, kind, app, client_id, audience, org_id, org_path, permissio
   on_behalf_of, request_key, digest, status, revision, created_at, expires_at, decided_at, consumed_at,
   outcome, restore_uncertain, outcome_at, mcp_call_id)
   unique(client_id, requester_id, org_id, request_key)
-approval_preview(approval_id, preview, reason_texts, purge_after)   -- erasable; purged by the worker, never copied
+approval_preview(approval_id, title, preview, reason_texts, purge_after)   -- erasable; purged by the worker, never copied
 approval_vote(approval_id, voter_id, bucket, decision, digest, revision, stepup_id, at)
   unique(approval_id, voter_id)   -- append-only trigger (as audit_event)
 approval_generation(app, permission, org_id, generation)   -- policy; org_id '*' = the app-wide row
@@ -306,7 +307,7 @@ only one does at a time.
 | `both` | At least two distinct people, one counted in each bucket; `destructive` needs 2 in each. One person never fills two slots. |
 | Never votes | The requester, the delegated human, or the agent's owner on their own agent's request. |
 | See queue and detail | Eligible voters for that request (current path); the requester (own requests, read-only); direct owners/admins of the target org (metadata + preview); `auth:approvals:read`, held by `platform_auditor` and above (metadata only, **no preview**). Every list, count, badge and detail query applies the same row predicate; anything else returns 404. |
-| History and audit | By **write-time** `org_path` (CONSOLE page 9), so a re-parent never grants access to earlier history. Previews and reasons are purged at `purge_after` (30 days) and are never copied into audit or the outbox. |
+| History and audit | By **write-time** `org_path` (CONSOLE page 9), so a re-parent never grants access to earlier history. **Org owners and admins get the full audit log for their own subtree** (owner decision 2026-11-19): events, filters and export, under the CONSOLE page 9 org-admin rule (write-time `org_path` within their current subtree, never user-level events, IP and email masked). Sinks, detections, storage and recovery status stay platform-only. Previews and reasons are purged at `purge_after` (30 days) and are never copied into audit or the outbox. |
 If no eligible voter exists in a bucket, the request stays pending until it expires, and the detail page
 says so. There is no fallback to self-approval or emergency approval.
 
@@ -652,6 +653,14 @@ All runtime gates stay open until evidence exists for the exact SHA.
 Auth never executes or stores the full business change, never runs multi-step workflows, has no
 `service` requesters in this revision, and is not a general-purpose SIEM (no ingestion from other
 systems, no user-defined rules).
+
+## Changelog R7.1 → R7.2 (owner decisions on the mockups, 2026-11-19)
+| # | Decision | Change |
+|---|---|---|
+| M1 | Where activation lives | New Platform console page 12 **Approval policies**: activation, org opt-in, app enablement (§2.3) |
+| M2 | Inbox title | Submit carries `title` (1–120 chars, app-derived from the frozen intent, labelled app-provided, purged with the preview) (§4.2, §5.1) |
+| M3 | Audit for org owners/admins | Full audit log for their own subtree under the CONSOLE page 9 org-admin rule; sinks/detections/storage stay platform-only (§6) |
+| M4 | Phone voting | Approve/Deny sit after the preview, no sticky bar, so nobody votes without the change on screen (mockups) |
 
 ## Changelog R7 → R7.1 (review disposition)
 | # | Finding | Disposition |
