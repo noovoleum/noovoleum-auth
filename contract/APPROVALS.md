@@ -1,4 +1,4 @@
-# noovoleum-auth approvals and audit (contract v1.1 addition, DRAFT R6)
+# noovoleum-auth approvals and audit (contract v1.1 addition, DRAFT R7)
 
 Status: design, not implemented. Builds on CONTRACT.md R1.8 and CONSOLE.md R1.4. Nothing changes for
 existing permissions, tokens, `/v1/decisions` answers or SDK checks **until a platform admin activates
@@ -7,7 +7,7 @@ a gated action** (§2.1), and activation is a deliberate, reviewed migration of 
 agent tool calls; §9 fixes how MCP approvals share this store. Reviews: `contract/review/R-approvals-r0.md`
 (BLOCK 6/8/1), `R-approvals-r1.md` (BLOCK, 5/4/1 new), `R-approvals-r2.md` (BLOCK, 16 partial, 0/1/1
 new), `R-approvals-r3.md` (BLOCK, 10 partial, 0/1/1 new), `R-approvals-r4.md` (BLOCK, 4 partial, 0/1/0
-new), `R-approvals-r5.md` (BLOCK, 4 partial, 1/0/1 new); disposition in the changelogs.
+new), `R-approvals-r5.md` (BLOCK, 4 partial, 1/0/1 new), `R-approvals-r6.md` (BLOCK, 3 partial, 1/0/0 new); disposition in the changelogs.
 
 Owner decisions (2026-11-19, binding):
 - **O1.** One approvals inbox for application business changes **and** agent tool calls. An agent is
@@ -95,9 +95,14 @@ to that activation (§7):
      the change is refused.
    - `commit {change id, outbox seq}`, appended by the sequencer once the change's own outbox row is
      sequenced, which proves the SQL transaction committed.
-   Reading the ledger fails closed: an activation counts as **active** from its `prepare` record. A
-   deactivation counts only once its `commit` record exists. A `prepare` without a `commit` therefore
-   leaves the action gated. This ledger, not the restored database, is the authority on which actions
+   Reading the ledger fails closed. Every activation gets a fresh **activation id**, and every
+   deactivation names the exact activation id it supersedes; under `acl_revision` the deactivation
+   checks that this activation is still the current one, otherwise it is refused. On replay:
+   - an activation counts as **active** from its `prepare` record;
+   - a deactivation clears **only the activation it names**, and only once its own `commit` record
+     exists. It never clears a later activation, whatever order the records arrived in;
+   - a `prepare` without a `commit` therefore leaves the action gated.
+   This ledger, not the restored database, is the authority on which actions
    are gated (§8.1 step 1b).
    **App revisions:** every app revision that serves the action must be covered by a recorded
    conformance run. Rolling an app back to an uncovered revision requires turning that action's entry
@@ -204,7 +209,8 @@ authoritative list of what the app may have applied. After an app restore:
    including rows submitted by a client it replaced. This annotation is the only write it may make on
    another client's row; it is audited and never overwrites a known outcome.
 4. The action stays off until every listed approval is reconciled.
-If the restore point is unknown, the cut is incomplete, or auth itself was restored over the same window
+If the restore point is unknown, or known only to within more than 4 minutes (the margin left after the
+clock allowance), the cut is incomplete, or auth itself was restored over the same window
 (so its consumed list may be incomplete), the action stays off until an operator reconciles it by hand.
 
 ## 5. Store, locking, expiry
@@ -404,13 +410,15 @@ database history.
      - a new `epoch` is written to OpenBao, outside the database. Every lease and challenge from the old
        epoch is void.
      New auth then starts in **recovery mode**: approvals, consume, vote and all consumers are off, and
-     so are ordinary tokens and decisions for every app (step 1b).
+     so is **every §0 ordinary projection** for every app (step 1b): token issuance, `/v1/me/orgs`,
+     `/v1/orgs/{id}` facts, `/v1/decisions`, `/v1/engine/authorization` and the feed. These routes return
+     503 even to a still-valid access token issued before the restore.
   1b. **Re-apply gates from the ledger.** Auth reads the **whole** gate ledger and replays it over the
      restored database, using the fail-closed reading of §2.1. Every action the ledger shows as active,
      or whose deactivation lacks a `commit` record, is moved back into `acl_gated_permission` with its
      policy generation bumped, even if the restore predates its activation. Until the whole ledger has
-     been read, recovery mode does not end: no ordinary tokens, no `/v1/decisions` and no feed for **any**
-     app. The affected apps are never inferred from the restored database.
+     been read and applied, recovery mode does not end and every §0 ordinary projection stays closed for
+     **any** app. The affected apps are never inferred from the restored database.
   2. **Fence every actionable approval.** Every restored request in `pending`, `approved` or `consumed`
      carries the old epoch, so vote and consume refuse it. The worker moves pending and approved rows to
      `invalidated` and consumed rows to `outcome_unknown`. Nothing restored can reach quorum or consume
@@ -491,7 +499,11 @@ earlier one.
   - **At the soft floor** every write that would produce evidence is refused (503): sign-in, refresh,
     role and org changes. A security change without its audit row must not happen (CONSOLE §4.2).
     Logout and revocation still succeed, because they only reduce access. They draw on an **emergency
-    allowance** of at most 1 GiB, metered by the outbox's own size.
+    allowance** that is metered conservatively. Each admitted write is charged its worst-case physical
+    size (audit row, state rows, indexes and WAL, taken as 4× its outbox bytes and at least 16 KiB),
+    against one shared counter in the database that both replicas decrement before writing. The
+    allowance is 1 GiB minus the worst-case growth since the last free-space sample. If that headroom
+    cannot be established (stale sample, counter unavailable), the write is refused.
   - **When the allowance is spent, or the hard minimum is reached,** every write is refused, logout and
     revocation included. Access tokens still expire within `ACCESS_TOKEN_TTL` (300 s), and the operator
     is paged.
@@ -604,14 +616,14 @@ flowchart LR
 | C3 | Distinct humans; requester/delegate excluded; bucket provenance | vote, quorum | Self-vote, dual-bucket, ownership-only negatives |
 | C4 | Passkey assertion bound to approval/digest/revision/session | vote | Replay, stale, wrong-session, impersonation negatives |
 | C5 | Single-use live consume with generation, voter and requester rechecks | consume | Parallel consume on 2 replicas → exactly one 200 |
-| C6 | App applies in one transaction with applied-approvals, version and handler-revision check; refuses without consume | app + conformance kit | Conformance kit run on the **actual deployed app revision** (§2.1): direct grant in token/cache still refused, crash points, stale version, lost consume response, lost commit ACK, an app snapshot taken between consume and commit, app transaction timeout under 10 minutes, app clock within 1 minute, a rotated client annotating its predecessor's row, a cut window older than retention → `cut_incomplete` |
+| C6 | App applies in one transaction with applied-approvals, version and handler-revision check; refuses without consume | app + conformance kit | Conformance kit run on the **actual deployed app revision** (§2.1): direct grant in token/cache still refused, crash points, stale version, lost consume response, lost commit ACK, an app snapshot taken between consume and commit, app transaction timeout under 10 minutes, app clock within 1 minute, a rotated client annotating its predecessor's row, a cut window older than retention → `cut_incomplete`, a restore point uncertain by more than 4 minutes → action stays off |
 | C7 | Every decision-relevant change (tighten or loosen, scope change, activation, opt-out) invalidates pending and approved; no revival; flag-off and older binaries never reopen an active action | generation pair, catalog move | Raise risk while approved; `both → org` while approved; disable while pending and approved; loosening without a bound proof refused; flag off and old binary after activation |
 | C8 | State change + audit + outbox in one transaction; votes append-only | DB triggers, grants | Rollback proof; runtime role cannot UPDATE votes or audit |
 | C9a (A1) | Outbox commit-ordered; ack only a contiguous prefix; lease-fenced cursors; old history fenced; contiguous-prefix recovery | sequencer, recovery mode | Inverted-XID test on PG 18, two writers, sequencer death before/after commit, stale lease holder. An actual restore: an old pod left running is fenced; divergent `seq` rows re-sequenced with provenance saved; archive-only suffix replayed; a lost primary with **no** surviving watermark still records `audit.possible_loss` |
-| C9b (A2) | Restore never reopens a gate or an approval | gate ledger, epoch | Restored pending/approved/consumed rows all refused; a restore from **before an activation** re-gates from the ledger before any token is issued; a deactivation with `prepare` but no `commit` stays gated; an unreadable ledger keeps recovery mode on for every app; combined auth + app restore keeps the action off. (A3 keeps MCP's own restore gate.) |
+| C9b (A2) | Restore never reopens a gate or an approval | gate ledger, epoch | Restored pending/approved/consumed rows all refused; a restore from **before an activation** re-gates from the ledger before any token is issued; a deactivation with `prepare` but no `commit` stays gated; an unreadable ledger keeps recovery mode on for every app, and a still-valid pre-restore access token gets 503 from `/v1/me/orgs`, `/v1/orgs/{id}`, `/v1/decisions` and `/v1/engine/authorization`; deactivate A, reactivate as B, restore between them with A's `commit` arriving after B's `prepare` → B stays gated and all ordinary projections for the permission stay closed; combined auth + app restore keeps the action off. (A3 keeps MCP's own restore gate.) |
 | C10 | Outbox carries allowlisted fields only | producers | Schema test: no preview, digest, reason or token in any class |
 | C11 | Bounded approval transactions never starve sign-in | admission control, timeouts | §5.2 pass bounds under sustained approvals + a conflicting writer on a second replica |
-| C12 | Bounded hot retention; a stalled sink, failed archive or hold degrades in a fixed order and never exhausts storage; no cached allow after revocation | hourly archive, budget, high-water mark, floors | Stalled sink past the budget: verified-archive purge with `sink.lagging_range`, later archive replay. Run twice, (a) archive failing and (b) healthy archive plus a hold, each with sustained sign-in, refresh and logout traffic: shedding at 4 GiB, evidence-producing writes 503 at the soft floor, logout/revocation until the 1 GiB allowance is spent, then all writes refused before the hard minimum. Negative: a request allowed before the soft floor, then a successful revocation, never gets `allow` afterwards, even when the live read then fails |
+| C12 | Bounded hot retention; a stalled sink, failed archive or hold degrades in a fixed order and never exhausts storage; no cached allow after revocation | hourly archive, budget, high-water mark, floors | Stalled sink past the budget: verified-archive purge with `sink.lagging_range`, later archive replay. Run twice, (a) archive failing and (b) healthy archive plus a hold, each with sustained sign-in, refresh and logout traffic: shedding at 4 GiB, evidence-producing writes 503 at the soft floor, logout/revocation until the 1 GiB allowance is spent, then all writes refused before the hard minimum, including with both replicas writing concurrently and a stale free-space sample. Negative: a request allowed before the soft floor, then a successful revocation, never gets `allow` afterwards, even when the live read then fails |
 
 Join map: `approval_request.id` ↔ `approval_vote.approval_id` ↔ `event_outbox.subject = approval:{id}` ↔
 `audit_event.row_id` · `approval_request.(client_id, requester_id, org_id, request_key)` ↔ the app's
@@ -634,6 +646,14 @@ All runtime gates stay open until evidence exists for the exact SHA.
 Auth never executes or stores the full business change, never runs multi-step workflows, has no
 `service` requesters in this revision, and is not a general-purpose SIEM (no ingestion from other
 systems, no user-defined rules).
+
+## Changelog R6 → R7 (review disposition)
+| # | Finding | Disposition |
+|---|---|---|
+| N1 | Recovery fence omitted facts and engine authorization | Recovery closes every §0 ordinary projection, incl. `/v1/me/orgs`, `/v1/orgs/{id}`, `/v1/engine/authorization`, even for pre-restore tokens; C9b checks them (§8.1) |
+| H1 | Delayed deactivation receipt clears a later activation | Activation ids; deactivation names and rechecks its predecessor under `acl_revision`; replay clears only the named activation; C9b interleaving (§2.1) |
+| R0-7 | Restore-point uncertainty | > 4 min uncertainty → stays off; C6 case (§4.3) |
+| D1 | Meter vs physical space | Shared DB counter, worst-case physical charge, sample-age deduction, refuse if headroom unknown; C12 case (§8.3) |
 
 ## Changelog R5 → R6 (review disposition)
 | # | Finding | Disposition |
