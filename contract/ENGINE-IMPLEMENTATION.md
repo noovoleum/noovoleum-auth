@@ -17,7 +17,7 @@ Engine extension namespace `/v1/engine` (all responses `no-store`):
 |---|---|---|
 | GET `/apps` | `{items: App[]}` without secrets | Current platform `auth:app:read` |
 | POST `/apps/{app}` | `{audience,redirects,registry_url?}` → `{app,audience,client_id,client_secret}` once | Current platform capability, transaction |
-| GET/PATCH `/apps/{app}` | Read metadata; patch only `{disabled?,redirects?,registry_url?}` | Current platform capability; audience/client immutable |
+| GET/PATCH `/apps/{app}` | Read metadata; patch only `{disabled?,redirects?,registry_url?,launch_url?}`. Set `launch_url` to an HTTPS URL or `null` to hide the launcher entry. | Current platform capability; audience/client immutable |
 | POST `/apps/{app}/rotate-secret` | `{}` → new secret once; previous remains valid | Current platform capability; serialized, pending rotation rejects |
 | POST `/apps/{app}/revoke-old` | `{}` → `{ok:true}` | Current platform capability |
 | POST `/apps/{app}/pull` | CAS headers and optional `confirm_removals`/`confirm_restores` → `{body,etag}` | Current platform capability rechecked under write lock |
@@ -27,6 +27,8 @@ Engine extension namespace `/v1/engine` (all responses `no-store`):
 | PUT/DELETE `/orgs/{org}/templates/{id}/members/{member}` | Explicit linked attachment to an existing exact-org member | Same; DB trigger also rejects cross-org links |
 | POST `/authorization` | `{token,org}` → `{subject,client_id,audience,org,permissions,revision,expires_at}` | Existing decisions machine audience/scope plus same-client user token; live session/user/client/resource binding |
 | GET `/changes?after=N` | `{app,revision,reset,events,notification}` | Existing decisions machine audience/scope, bound app only |
+
+The same confidential client authenticates the app backend for the OIDC authorization-code exchange and for OAuth `client_credentials`. To publish its permission manifest, the backend requests a short-lived token scoped to `apps:register` for the Auth `/v1/apps` resource and sends the token, not the secret, to `PUT /v1/apps/{app}`. Auth binds the token to that app; the manifest declares available permissions, not grants. Store the secret server-side and keep it out of frontend configuration. The launcher URL is separate from the audience and OIDC callback URLs.
 
 Cookie writes require the exact canonical Origin. System `auth` catalog is migration-owned and has no app machine client. All platform permissions still intersect catalog and the pinned org ceiling. Templates never assign role names or subtree authority. Station/pricing write capabilities are suppressed for tenant grants while business approvals remain unimplemented; applications must independently gate business mutations, including differently named actions.
 

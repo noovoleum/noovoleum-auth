@@ -73,13 +73,18 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           return { user, orgs }
         })
       }),
-    apps: () =>
-      db(async () => {
-        const { rows } = await pool.query<{ app: string; audience: string; updated_at: Date; perms: string[] | null }>(
-          `select a.app, a.audience, a.updated_at, array_remove(array_agg(p.resource || ':' || p.action order by p.resource, p.action), null) perms
+    apps: () => Effect.gen(function*() {
+      const { id } = yield* CurrentUser
+      return yield* db(() => readSnapshot(async (c) => {
+        const canEdit = await platformCapability(id, "auth:app:manage", c)
+        const { rows } = await c.query<{ app: string; audience: string; updated_at: Date; perms: string[] | null; client_id: string | null; launch_url: string | null }>(
+          `select a.app, a.audience, a.updated_at, a.client_id, a.launch_url,
+             array_remove(array_agg(p.resource || ':' || p.action order by p.resource, p.action), null) perms
            from acl_app a left join acl_permission p using (app) group by a.app order by a.app`)
-        return rows.map((r) => ({ app: r.app, audience: r.audience, permissions: r.perms ?? [], updatedAt: r.updated_at.toISOString() }))
-      }),
+        return rows.map((r) => ({ app: r.app, audience: r.audience, permissions: r.perms ?? [], updatedAt: r.updated_at.toISOString(),
+          ...(canEdit && r.client_id && { launchUrl: r.launch_url }) }))
+      }))
+    }),
     ceiling: ({ params }) => db(() => ceiling(params.orgId)).pipe(Effect.map((c) => ({ everything: c.everything, permissions: flat(c.rows) }))),
     setCeiling: ({ params, payload }) =>
       Effect.gen(function*() {
@@ -96,7 +101,25 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         const { rows } = yield* db(() => pool.query(`select at, actor, what, detail from acl_audit order by at desc limit 200`))
         return rows.map((r: { at: Date; actor: string; what: string; detail: unknown }) => ({ at: r.at.toISOString(), actor: r.actor, what: r.what, detail: r.detail }))
       }),
-  }))
+  }).handleRaw("myApps", () => Effect.gen(function*() {
+    const { id } = yield* CurrentUser
+    const apps = yield* db(() => readSnapshot(async (c) => {
+      const { rows } = await c.query<{ id: string; title: string; href: string; audience: string }>(
+        `select a.app id, a.manifest->>'display_name' title, a.launch_url href, a.audience
+         from acl_app a join "oauthClient" cl on cl."clientId"=a.client_id and not coalesce(cl.disabled,false)
+         join "oauthClientResource" l on l."clientId"=a.client_id and l."resourceId"=a.audience
+         join "oauthResource" r on r.identifier=l."resourceId" and not coalesce(r.disabled,false)
+         where a.launch_url is not null and a.manifest is not null
+           and exists (select 1 from "user" where id=$1 and (not coalesce(banned,false) or "banExpires"<=now()))
+         order by title, a.app`, [id])
+      if (!rows.length) return []
+      // Same effective grants as the OAuth app-access guard, evaluated once for the whole launcher.
+      const grants = await orgAccess(id, rows.map((a) => a.audience), c)
+      const allowed = new Set(grants.flatMap((org) => org.permissions.map((permission) => permission.split(":", 1)[0])))
+      return rows.filter((app) => allowed.has(app.id)).map(({ id, title, href }) => ({ id, title, href }))
+    }))
+    return HttpServerResponse.jsonUnsafe(apps, { headers: { "cache-control": "no-store" } })
+  })))
 
 const manifestResponse = (result: { body: unknown; etag: string }) => HttpServerResponse.jsonUnsafe(result.body, { headers: { etag: result.etag, "cache-control": "no-store" } })
 const manifestError = (e: unknown) => {

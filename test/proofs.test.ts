@@ -225,6 +225,63 @@ afterAll(async () => {
   else if(externalValidated)console.log("OWNED_PG_FIXTURE_COMPLETE",externalFixture.namespace) // creator deletes exact namespace after evidence collection
 })
 
+test("launcher reads editable registry URLs and only returns apps the session can access", async () => {
+  const host = new URL(ORIGIN).host
+  const path = "/v1/me/apps"
+  const staff = await signIn(host, "staff@agrinas.test")
+  const owner = await signIn(host, "owner@agrinas.test")
+  const read = async (jar: Jar) => {
+    const r = await req(host, path, { jar })
+    expect(r.status).toBe(200)
+    expect(r.headers.get("cache-control")).toBe("no-store")
+    return r.json()
+  }
+  expect(await read(staff)).toEqual([])
+  expect((await req(host, path)).status).toBe(401)
+  const admin = await signIn(host, "admin@noov.test")
+  const update = (jar: Jar, app: string, launch_url: unknown, origin = ORIGIN) => req(host, `/v1/engine/apps/${app}`, {
+    jar, method: "PATCH", headers: { ...json(0), origin }, body: JSON.stringify({ launch_url }),
+  })
+  const platform = await ORG("noovoleum")
+  const [saved] = await q(`select m.id, m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email='owner@noov.test'`, [platform])
+  const operator = await signIn(host, "owner@noov.test")
+  const href = "https://launch-nexus.test/workspace"
+  try {
+    await qa(`update member set role='platform_owner' where id=$1`, [saved.id])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["manage"] }))
+    expect((await update(admin, "nexus", href)).status).toBe(403)
+    expect((await update(owner, "nexus", href)).status).toBe(403)
+    expect((await update(operator, "nexus", href, "https://other.test")).status).toBe(403)
+    for (const value of ["http://launch.test", "javascript:alert(1)", "https://user@launch.test", "https:launch.test", 12]) {
+      expect((await update(operator, "nexus", value)).status).toBe(400)
+    }
+    expect((await update(operator, "nexus", href)).status).toBe(200)
+    expect((await update(operator, "warden", "https://launch-warden.test")).status).toBe(200)
+    expect(await read(staff)).toEqual([{ id: "nexus", title: "nexus", href }])
+    expect(await read(owner)).toHaveLength(2)
+    const catalog = async (jar: Jar) => {
+      const r = await req(host, "/v1/apps", { jar })
+      expect(r.status).toBe(200)
+      return (await r.json()).find((app: { app: string }) => app.app === "nexus")
+    }
+    expect((await catalog(operator)).launchUrl).toBe(href)
+    expect((await catalog(owner)).launchUrl).toBeUndefined()
+    const changed = "https://launch-nexus.test/new"
+    expect((await update(operator, "nexus", changed)).status).toBe(200)
+    expect(await read(staff)).toEqual([{ id: "nexus", title: "nexus", href: changed }])
+    await qa(`update "oauthClient" set disabled=true where "clientId"=$1`, [nexus.id])
+    expect(await read(staff)).toEqual([])
+    await qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [nexus.id])
+    expect((await update(operator, "nexus", null)).status).toBe(200)
+    expect(await read(staff)).toEqual([])
+  } finally {
+    await qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [nexus.id])
+    await qa(`update acl_app set launch_url=null where app in ('nexus','warden')`)
+    await qa(`update member set role=$2 where id=$1`, [saved.id, saved.role])
+    await cli("ceiling", "noovoleum", "{}")
+  }
+})
+
 test("federation verified-email-only collision leaves actual user/account rows unchanged", async () => {
   const uid = ids["owner@agrinas.test"]!
   const original = (await q(`select "emailVerified" from "user" where id=$1`, [uid]))[0].emailVerified

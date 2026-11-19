@@ -4,7 +4,7 @@ import { Link, Navigate, Outlet, useMatchRoute, useNavigate, useParams, useRoute
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Boxes, BookOpen, Building2, ChevronsUpDown, Gauge, History, KeyRound, LayoutGrid, LogOut, Search, ShieldHalf, Users } from "lucide-react"
-import { AppSwitcher, TopBar, type SwitcherApp } from "@noovoleum/ui"
+import { AppSwitcher, TopBar } from "@noovoleum/ui"
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu,
   SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarRail, SidebarTrigger, useSidebar,
@@ -19,7 +19,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Breadcrumb, BreadcrumbItem, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb"
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
 import { ThemeToggle } from "@/lib/theme"
-import { meAtom } from "./data"
+import { meAtom, myAppsAtom } from "./data"
 import type { Me as MeSchema } from "../../../shared/api.ts"
 import { Logo } from "./logo"
 
@@ -93,8 +93,8 @@ function AppSidebar() {
           <SidebarGroupLabel>Platform</SidebarGroupLabel>
           <SidebarMenu>
             <SidebarMenuItem>
-              <SidebarMenuButton asChild tooltip="Registered apps" isActive={!!match({ to: "/apps" })}>
-                <Link to="/apps"><LayoutGrid /><span>Registered apps</span></Link>
+              <SidebarMenuButton asChild tooltip="Registered apps" isActive={!!match({ to: "/registered-apps" })}>
+                <Link to="/registered-apps"><LayoutGrid /><span>Registered apps</span></Link>
               </SidebarMenuButton>
             </SidebarMenuItem>
             {me.user.platformAdmin && (
@@ -196,17 +196,11 @@ function UserMenu() {
   )
 }
 
-const PAGE: Record<string, string> = { overview: "Overview", members: "Members", roles: "Roles", ceiling: "Ceiling", apps: "Registered apps", audit: "Audit log" }
-
-// QA launcher links only; each destination is responsible for its own sign-in and access.
-const LAUNCHER_APPS: SwitcherApp[] = [
-  { id: "warden", title: "Warden", href: "https://operations.noovoleum.dev" },
-  { id: "ucoapp", title: "ucollect AppAdmin", href: "https://manage-dev.noovoleum.com" },
-  { id: "nexus-link", title: "Nexus Link", href: "https://nexus-link.noovoleum.dev" },
-]
+const PAGE: Record<string, string> = { overview: "Overview", members: "Members", roles: "Roles", ceiling: "Ceiling", "registered-apps": "Registered apps", audit: "Audit log" }
 
 function Header() {
   const me = useMe()
+  const apps = useAtomValue(myAppsAtom)
   const params = useParams({ strict: false }) as { orgId?: string }
   const path = useRouterState({ select: (s) => s.location.pathname })
   const org = me.orgs.find((o) => o.id === params.orgId)
@@ -226,7 +220,7 @@ function Header() {
       </Breadcrumb>
       <div className="ml-auto flex shrink-0 items-center gap-1">
         <Jump />
-        <AppSwitcher apps={LAUNCHER_APPS} className="pointer-coarse:size-11" />
+        {AsyncResult.isSuccess(apps) && apps.value.length > 0 && <AppSwitcher apps={[...apps.value]} className="pointer-coarse:size-11" />}
         <ThemeToggle />
       </div>
     </TopBar>
@@ -263,7 +257,7 @@ function Jump() {
             </CommandGroup>
           ))}
           <CommandGroup heading="Platform">
-            <CommandItem onSelect={() => go(() => navigate({ to: "/apps" }))}><LayoutGrid /> Registered apps</CommandItem>
+            <CommandItem onSelect={() => go(() => navigate({ to: "/registered-apps" }))}><LayoutGrid /> Registered apps</CommandItem>
             {me.user.platformAdmin && <CommandItem onSelect={() => go(() => navigate({ to: "/audit" }))}><History /> Audit log</CommandItem>}
             <CommandItem onSelect={() => go(() => (location.href = "/docs"))}><BookOpen /> API docs</CommandItem>
             <CommandItem onSelect={() => go(() => (location.href = "/apps/"))}><Boxes /> Demo services</CommandItem>

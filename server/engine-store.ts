@@ -3,6 +3,7 @@ import { pool } from "./db.ts"
 /** Dense commit-ordered invalidation revision: the row lock is held until commit, not a sequence. */
 export async function migrateEngine() {
   await pool.query(`
+    alter table acl_app add column if not exists launch_url text;
     alter table acl_app add column if not exists registry_url text;
     alter table acl_app add column if not exists registry_hash text;
     alter table acl_app add column if not exists registry_fetched_at timestamptz;

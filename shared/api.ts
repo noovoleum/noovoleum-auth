@@ -34,7 +34,10 @@ export const RegisteredApp = Schema.Struct({
   audience: Schema.String,
   permissions: Schema.Array(Schema.String),
   updatedAt: Schema.String,
+  /** Present only for platform app managers on configurable registrations. */
+  launchUrl: Schema.optional(Schema.NullOr(Schema.String)),
 })
+const LauncherApp = Schema.Struct({ id: Schema.String, title: Schema.String, href: Schema.String })
 export const RegisterApp = Schema.Struct({
   manifest_version: Schema.Number, display_name: Schema.String,
   permissions: Schema.Record(Schema.String, Schema.Struct({ actions: Schema.Array(Schema.String), description: Schema.optional(Schema.String) })),
@@ -75,6 +78,8 @@ export class MetaGroup extends HttpApiGroup.make("meta")
 export class ConsoleGroup extends HttpApiGroup.make("console")
   .add(
     HttpApiEndpoint.get("me", "/v1/me", { success: Me }).annotate(OpenApi.Summary, "Signed-in user, orgs, roles and effective permissions"),
+    HttpApiEndpoint.get("myApps", "/v1/me/apps", { success: Schema.Array(LauncherApp) })
+      .annotate(OpenApi.Summary, "Launch links for apps the signed-in user can access"),
     HttpApiEndpoint.get("apps", "/v1/apps", { success: Schema.Array(RegisteredApp) }).annotate(OpenApi.Summary, "Permission catalog registered by every app"),
     HttpApiEndpoint.get("ceiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, success: Ceiling })
       .annotate(OpenApi.Summary, "What an org may ever grant"),
