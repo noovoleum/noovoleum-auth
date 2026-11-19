@@ -17,7 +17,7 @@ const CARDS = [
     to: "/dev/api",
     icon: FileCode2,
     title: "API reference",
-    note: "Scalar rendering /v1/openapi.json + the Better Auth schema, embedded in the console. /docs redirects here.",
+    note: "Search sign-in, OAuth, app registration, and the approvals draft in one API reference.",
   },
 ]
 

@@ -86,7 +86,7 @@ export class ConsoleGroup extends HttpApiGroup.make("console")
   .middleware(SessionAuth)
   .annotateMerge(OpenApi.annotations({
     title: "Console",
-    description: "Used by the noovoleum-auth console. Members and roles themselves are Better Auth endpoints (see the Better Auth source in the switcher).",
+    description: "Used by the noovoleum-auth console. Find Better Auth's member and role endpoints under Organizations & roles.",
   })) {}
 
 export class RegistryGroup extends HttpApiGroup.make("registry")

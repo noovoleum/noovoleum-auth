@@ -92,6 +92,8 @@ jobs:
           for file in test/db-config.test.ts test/federation.test.ts test/registry.test.ts test/wakeup.test.ts; do
             timeout 120 bun test "$file"
           done
+      - name: Validate approvals draft documentation
+        run: timeout 30 bun test test/approvals-docs.test.ts
       - name: Static mockup state regressions (not UI approval)
         run: node contract/mockups/engine/check.cjs
   server-proofs:
