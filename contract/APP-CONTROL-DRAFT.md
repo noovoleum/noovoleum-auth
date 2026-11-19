@@ -16,7 +16,7 @@ User direction: central app onboarding; app exposes permission registry for auth
 
 ## Existing foundation
 - CLI creates app, immutable audience and bound confidential OAuth client.
-- Console Apps page is read-only (web/src/console/pages/apps.tsx).
+- In Registered apps, platform app managers can set or clear launcher URLs; the permission catalog remains read-only (web/src/console/pages/apps.tsx).
 - CONTRACT §8 conditional manifests implement normalization, version/CAS, removal/restore confirmations and tombstones.
 - POST /v1/decisions verifies machine + same-client user token, checks current session/user and evaluates current ACL in a read snapshot (server/main.ts). Offline JWT verification does not do these current-state checks.
 

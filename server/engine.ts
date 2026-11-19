@@ -54,6 +54,11 @@ const safeURL = (s: unknown) => {
   if (u.protocol !== "https:" || u.username || u.password || u.hash) err(400, "invalid_url")
   return s
 }
+const launchUrl = (v: unknown) => {
+  if (v === null) return null
+  if (typeof v !== "string" || !/^https:\/\/[^/?#]/i.test(v) || /[\\\s]/.test(v)) return err(400, "invalid_url")
+  return safeURL(v)
+}
 const redirects = (v: unknown) => {
   if (!Array.isArray(v) || v.length > 32) return err(400, "invalid_redirects")
   return [...new Set(v.map(safeURL))]
@@ -180,7 +185,11 @@ export async function engine(r: Request) {
             return reply(secret ? { client_secret:secret } : { ok:true })
           }
           if (r.method === "PATCH" && !p[2]) {
-            if (Object.keys(b).some((k) => !["disabled","redirects","registry_url"].includes(k))) return err(400,"invalid_request")
+            if (Object.keys(b).some((k) => !["disabled","redirects","registry_url","launch_url"].includes(k))) return err(400,"invalid_request")
+            if ("launch_url" in b) {
+              if (!a.client_id) return err(404,"not_found")
+              await c.query(`update acl_app set launch_url=$2 where app=$1 and launch_url is distinct from $2`, [app, launchUrl(b.launch_url)])
+            }
             if ("disabled" in b) {
               if (typeof b.disabled !== "boolean") return err(400,"invalid_request")
               await c.query(`update "oauthClient" set disabled=$2,"updatedAt"=now() where "clientId"=$1`,[a.client_id,b.disabled])

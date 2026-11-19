@@ -4,6 +4,7 @@ import { Link, Navigate, Outlet, useMatchRoute, useNavigate, useParams, useRoute
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Boxes, BookOpen, Building2, ChevronsUpDown, Gauge, History, KeyRound, LayoutGrid, LogOut, Search, ShieldHalf, Users } from "lucide-react"
+import { AppSwitcher, TopBar } from "@noovoleum/ui"
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu,
   SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarRail, SidebarTrigger, useSidebar,
@@ -18,7 +19,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Breadcrumb, BreadcrumbItem, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb"
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
 import { ThemeToggle } from "@/lib/theme"
-import { meAtom } from "./data"
+import { meAtom, myAppsAtom } from "./data"
 import type { Me as MeSchema } from "../../../shared/api.ts"
 import { Logo } from "./logo"
 
@@ -39,7 +40,7 @@ export function Shell() {
       <MeContext.Provider value={value}>
         <SidebarProvider>
           <AppSidebar />
-          <SidebarInset>
+          <SidebarInset className="min-w-0">
             <Header />
             <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 p-4 md:p-8">
               <Outlet />
@@ -92,8 +93,8 @@ function AppSidebar() {
           <SidebarGroupLabel>Platform</SidebarGroupLabel>
           <SidebarMenu>
             <SidebarMenuItem>
-              <SidebarMenuButton asChild tooltip="Registered apps" isActive={!!match({ to: "/apps" })}>
-                <Link to="/apps"><LayoutGrid /><span>Registered apps</span></Link>
+              <SidebarMenuButton asChild tooltip="Registered apps" isActive={!!match({ to: "/registered-apps" })}>
+                <Link to="/registered-apps"><LayoutGrid /><span>Registered apps</span></Link>
               </SidebarMenuButton>
             </SidebarMenuItem>
             {me.user.platformAdmin && (
@@ -195,30 +196,34 @@ function UserMenu() {
   )
 }
 
-const PAGE: Record<string, string> = { overview: "Overview", members: "Members", roles: "Roles", ceiling: "Ceiling", apps: "Registered apps", audit: "Audit log" }
+const PAGE: Record<string, string> = { overview: "Overview", members: "Members", roles: "Roles", ceiling: "Ceiling", "registered-apps": "Registered apps", audit: "Audit log" }
 
 function Header() {
   const me = useMe()
+  const apps = useAtomValue(myAppsAtom)
   const params = useParams({ strict: false }) as { orgId?: string }
   const path = useRouterState({ select: (s) => s.location.pathname })
   const org = me.orgs.find((o) => o.id === params.orgId)
   const page = PAGE[path.split("/").filter(Boolean).at(-1) ?? ""] ?? ""
   return (
-    <header className="sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 rounded-t-xl border-b bg-background/80 px-4 backdrop-blur">
+    <TopBar className="h-14 shrink-0 rounded-t-xl" contentClassName="h-full max-w-none flex-nowrap gap-2 px-4 py-0">
       <SidebarTrigger className="-ml-1" />
       <Separator orientation="vertical" className="mr-2 data-[orientation=vertical]:h-4" />
-      <Breadcrumb>
-        <BreadcrumbList>
-          <BreadcrumbItem className="hidden md:inline-flex">{org ? org.name : "Platform"}</BreadcrumbItem>
-          <BreadcrumbSeparator className="hidden md:block" />
-          <BreadcrumbItem><BreadcrumbPage>{page}</BreadcrumbPage></BreadcrumbItem>
+      <Breadcrumb className="min-w-0">
+        <BreadcrumbList className="flex-nowrap">
+          <BreadcrumbItem className="hidden min-w-0 md:inline-flex">
+            <span className="truncate">{org?.name ?? "Platform"}</span>
+          </BreadcrumbItem>
+          <BreadcrumbSeparator className="hidden shrink-0 md:block" />
+          <BreadcrumbItem className="shrink-0"><BreadcrumbPage>{page}</BreadcrumbPage></BreadcrumbItem>
         </BreadcrumbList>
       </Breadcrumb>
-      <div className="ml-auto flex items-center gap-1">
+      <div className="ml-auto flex shrink-0 items-center gap-1">
         <Jump />
+        {AsyncResult.isSuccess(apps) && apps.value.length > 0 && <AppSwitcher apps={[...apps.value]} className="pointer-coarse:size-11" />}
         <ThemeToggle />
       </div>
-    </header>
+    </TopBar>
   )
 }
 
@@ -252,7 +257,7 @@ function Jump() {
             </CommandGroup>
           ))}
           <CommandGroup heading="Platform">
-            <CommandItem onSelect={() => go(() => navigate({ to: "/apps" }))}><LayoutGrid /> Registered apps</CommandItem>
+            <CommandItem onSelect={() => go(() => navigate({ to: "/registered-apps" }))}><LayoutGrid /> Registered apps</CommandItem>
             {me.user.platformAdmin && <CommandItem onSelect={() => go(() => navigate({ to: "/audit" }))}><History /> Audit log</CommandItem>}
             <CommandItem onSelect={() => go(() => (location.href = "/docs"))}><BookOpen /> API docs</CommandItem>
             <CommandItem onSelect={() => go(() => (location.href = "/apps/"))}><Boxes /> Demo services</CommandItem>

@@ -8,6 +8,9 @@ import { clsx, type ClassValue } from "clsx"
 import { twMerge } from "tailwind-merge"
 import { LayoutGrid, Moon, Sun } from "lucide-react"
 import { Popover as PopoverPrimitive } from "radix-ui"
+import { AppIcon } from "./app-icon.js"
+
+export { AppIcon }
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
@@ -18,9 +21,7 @@ export function cn(...inputs: ClassValue[]) {
 export function Logo({ className = "size-6" }: { className?: string }) {
   return (
     <span className={cn("inline-flex items-center justify-center rounded-md bg-primary text-primary-foreground", className)}>
-      <svg viewBox="0 0 24 24" className="size-[70%]" fill="currentColor" aria-hidden>
-        <path d="M12 2c3.5 4.2 6 7.6 6 11a6 6 0 0 1-12 0c0-3.4 2.5-6.8 6-11Zm0 6.2c-1.8 2.3-3 4.2-3 5.8a3 3 0 0 0 6 0c0-1.6-1.2-3.5-3-5.8Z" />
-      </svg>
+      <AppIcon appId="auth" className="size-[70%] text-primary-foreground" />
     </span>
   )
 }
@@ -70,10 +71,10 @@ export function TopBar({ children, className, contentClassName }: { children: Re
   )
 }
 
-export function TopBarBrand({ icon, title, subtitle, className }: { icon?: ReactNode; title: ReactNode; subtitle?: ReactNode; className?: string }) {
+export function TopBarBrand({ appId, icon, title, subtitle, className }: { appId?: string; icon?: ReactNode; title: ReactNode; subtitle?: ReactNode; className?: string }) {
   return (
     <div className={cn("mr-auto flex items-center gap-3", className)}>
-      {icon ?? <Logo className="size-8" />}
+      {icon ?? (appId ? <AppIcon appId={appId} className="size-8" /> : <Logo className="size-8" />)}
       <div>
         <div className="font-heading font-semibold leading-tight">{title}</div>
         {subtitle && <div className="text-xs text-muted-foreground">{subtitle}</div>}
@@ -83,7 +84,7 @@ export function TopBarBrand({ icon, title, subtitle, className }: { icon?: React
 }
 
 // ---------- app switcher ----------
-// The cross-app launcher. Apps come from noovoleum-auth's registry (what the signed-in user may open).
+// The host supplies launcher entries; each destination controls access.
 
 export type SwitcherApp = { id: string; title: string; href: string; description?: string; icon?: ReactNode }
 
@@ -112,7 +113,7 @@ export function AppSwitcher({ apps, current, onSelect, footer, className }: {
               const body = (
                 <>
                   <span className={cn("grid size-8 shrink-0 place-items-center rounded-md border bg-muted/50 [&_svg]:size-4", active && "border-primary/40 text-primary")}>
-                    {a.icon ?? <LayoutGrid />}
+                    {a.icon ?? <AppIcon appId={a.id} />}
                   </span>
                   <span className="min-w-0">
                     <span className="block font-medium leading-tight [overflow-wrap:anywhere] [text-wrap:balance]">{a.title}</span>

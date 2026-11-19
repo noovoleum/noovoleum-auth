@@ -23,7 +23,8 @@ const overview = createRoute({ getParentRoute: () => org, path: "/overview", com
 const members = createRoute({ getParentRoute: () => org, path: "/members", component: () => <Members orgId={org.useParams().orgId} /> })
 const roles = createRoute({ getParentRoute: () => org, path: "/roles", component: () => <Roles orgId={org.useParams().orgId} /> })
 const ceiling = createRoute({ getParentRoute: () => org, path: "/ceiling", component: () => <CeilingPage orgId={org.useParams().orgId} /> })
-const apps = createRoute({ getParentRoute: () => shell, path: "/apps", component: AppsPage })
+// /apps is reserved for the demo service at the QA ingress.
+const apps = createRoute({ getParentRoute: () => shell, path: "/registered-apps", component: AppsPage })
 const audit = createRoute({ getParentRoute: () => shell, path: "/audit", component: AuditPage })
 // Nexus-parity dev section: shown in all builds (owner-approved 2026-11-17 —
 // design playground is static reference, no privileged surface).

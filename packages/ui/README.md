@@ -34,8 +34,8 @@ Peer deps: `react`/`react-dom` 19, `tailwindcss` 4, `tw-animate-css`.
 import { AppSwitcher, ThemeToggle, TopBar, TopBarBrand } from "@noovoleum/ui"
 
 <TopBar>
-  <TopBarBrand title="Nexus" subtitle="Fleet telemetry" />
-  <AppSwitcher current="nexus" apps={apps /* from noovoleum-auth's registry */} />
+  <TopBarBrand appId="nexus" title="Nexus" subtitle="Fleet telemetry" />
+  <AppSwitcher current="nexus" apps={apps /* supplied by the host app */} />
   <ThemeToggle />
 </TopBar>
 ```
@@ -46,7 +46,11 @@ import { AppSwitcher, ThemeToggle, TopBar, TopBarBrand } from "@noovoleum/ui"
 `AppSwitcher`: other apps are plain links by default; pass `onSelect(id)` for client-side routing. The current app never
 navigates — choosing it just closes the menu, so the host keeps its in-page state.
 
-Exports: `Logo`, `TopBar`, `TopBarBrand`, `AppSwitcher` (+ `SwitcherApp`), `ThemeToggle`, `useHtmlDark`, `setTheme`,
+`AppIcon` renders the shared marks by app ID: `auth`, `ucoapp`, `warden`, and `nexus` (also used for `nexus-link`).
+Other IDs use a generic grid. `TopBarBrand` opts in via `appId`; `AppSwitcher` uses each entry’s `id` by default.
+Existing explicit `icon` props still override these defaults.
+
+Exports: `Logo`, `AppIcon`, `TopBar`, `TopBarBrand`, `AppSwitcher` (+ `SwitcherApp`), `ThemeToggle`, `useHtmlDark`, `setTheme`,
 `THEME_BOOT_SCRIPT`, `cn`.
 
 Theme contract: the `dark` class on `<html>`; `localStorage.theme` (`"dark" | "light"`) overrides the OS preference
