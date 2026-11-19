@@ -40,7 +40,7 @@ export function Shell() {
       <MeContext.Provider value={value}>
         <SidebarProvider>
           <AppSidebar />
-          <SidebarInset>
+          <SidebarInset className="min-w-0">
             <Header />
             <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 p-4 md:p-8">
               <Outlet />
@@ -215,11 +215,13 @@ function Header() {
     <TopBar className="h-14 shrink-0 rounded-t-xl" contentClassName="h-full max-w-none flex-nowrap gap-2 px-4 py-0">
       <SidebarTrigger className="-ml-1" />
       <Separator orientation="vertical" className="mr-2 data-[orientation=vertical]:h-4" />
-      <Breadcrumb>
-        <BreadcrumbList>
-          <BreadcrumbItem className="hidden md:inline-flex">{org ? org.name : "Platform"}</BreadcrumbItem>
-          <BreadcrumbSeparator className="hidden md:block" />
-          <BreadcrumbItem><BreadcrumbPage>{page}</BreadcrumbPage></BreadcrumbItem>
+      <Breadcrumb className="min-w-0">
+        <BreadcrumbList className="flex-nowrap">
+          <BreadcrumbItem className="hidden min-w-0 md:inline-flex">
+            <span className="truncate">{org?.name ?? "Platform"}</span>
+          </BreadcrumbItem>
+          <BreadcrumbSeparator className="hidden shrink-0 md:block" />
+          <BreadcrumbItem className="shrink-0"><BreadcrumbPage>{page}</BreadcrumbPage></BreadcrumbItem>
         </BreadcrumbList>
       </Breadcrumb>
       <div className="ml-auto flex shrink-0 items-center gap-1">
