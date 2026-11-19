@@ -1,4 +1,4 @@
-# noovoleum-auth approvals and audit (contract v1.1 addition, DRAFT R4)
+# noovoleum-auth approvals and audit (contract v1.1 addition, DRAFT R5)
 
 Status: design, not implemented. Builds on CONTRACT.md R1.8 and CONSOLE.md R1.4. Nothing changes for
 existing permissions, tokens, `/v1/decisions` answers or SDK checks **until a platform admin activates
@@ -6,7 +6,8 @@ a gated action** (§2.1), and activation is a deliberate, reviewed migration of 
 `contract/MCP.md` (branch `design/mcp`) keeps its gateway, encryption, claim and execution rules for
 agent tool calls; §9 fixes how MCP approvals share this store. Reviews: `contract/review/R-approvals-r0.md`
 (BLOCK 6/8/1), `R-approvals-r1.md` (BLOCK, 5/4/1 new), `R-approvals-r2.md` (BLOCK, 16 partial, 0/1/1
-new), `R-approvals-r3.md` (BLOCK, 10 partial, 0/1/1 new); disposition in the changelogs.
+new), `R-approvals-r3.md` (BLOCK, 10 partial, 0/1/1 new), `R-approvals-r4.md` (BLOCK, 4 partial, 0/1/0
+new); disposition in the changelogs.
 
 Owner decisions (2026-11-19, binding):
 - **O1.** One approvals inbox for application business changes **and** agent tool calls. An agent is
@@ -85,7 +86,12 @@ to that activation (§7):
    refuses an insert of any `(resource, action)` present in `acl_gated_permission`. Every writer of the
    ordinary catalog is blocked the same way, whether it is an old or new binary, manifest registration,
    a registry pull or the CLI. Only the deactivation path deletes the gated row first, in the same
-   transaction. Restores are covered by §8.1, which fences the whole database history.
+   transaction. Restores are covered by §8.1, which fences the whole database history and re-applies
+   gates from the restore-independent gate ledger (below).
+   **Gate ledger, outside the database.** Every activation and deactivation is also appended, before
+   the transaction commits, to a write-once ledger in R2 (object lock) as `{app, permission, op,
+   policy generation, at, actor, proof id}`. If the append fails, the change is refused. This ledger, not
+   the restored database, is the authority on which actions are gated (§8.1 step 1b).
    **App revisions:** every app revision that serves the action must be covered by a recorded
    conformance run. Rolling an app back to an uncovered revision requires turning that action's entry
    points off in the app first (the kit checks that a kill switch exists), or deactivating it in auth.
@@ -143,7 +149,7 @@ something an approver needs, the app must not submit.
 |---|---|
 | `POST /v1/approvals` `{org, permission, user_token, request_key, digest, preview, expires_in?}` | The body is capped at 16 KiB before parsing (as the engine reader does); `request_key` is 1–128 printable ASCII characters. Auth verifies the user token exactly as `/v1/decisions` does (`azp` = this client, exact app audience, live `sid` owned by `sub`) and stores the immutable binding `(sub, sid, client_id, audience)`. It never stores the token. Then it checks: the action is active and approvals are enabled for (app, org); the user holds the permission **now** in the target org in approval-eligibility mode (path, ceiling, catalog, org status, CONTRACT §3.5 org-access revocation). Idempotency key `(client_id, sub, org, request_key)` with the digest as fingerprint. A replay returns the stored request only if the full stored binding, `sid` included, matches; a different session gets 409 `different_session`, and a different digest gets 409. `expires_in` 5–1440 min, default 60. |
 | `GET /v1/approvals/{id}` | Submitting client only, authenticated before any lookup. Status, votes count, `expires_at`. |
-| `GET /v1/approvals?consumed_since=<ts>` | Submitting client only: its own consumed approvals since `ts` (id, digest, `consumed_at`, outcome), paginated, at most 30 days back. Used for app-side restore (§4.3). |
+| `GET /v1/approvals?consumed_since=<ts>` | The app's current client, for its app: consumed approvals of every client ever bound to that app since `ts` (id, digest, `consumed_at`, outcome), as a stable paginated cut, up to the request retention (90 days). Used for app-side restore (§4.3). |
 | `POST /v1/approvals/{id}/cancel` | Submitting client, while pending, with a current user token matching the full stored binding. |
 | `POST /v1/approvals/{id}/consume` `{digest, request_key, user_token}` | **The effect gate.** The machine token's client must equal the row's client. `user_token` must match the full stored tuple `(sub, sid, client_id, audience)`; a refresh of the original session is fine, a different session is not. §5.2. 200 `{approval_id, digest, org, permission, consumed_at}` exactly once; afterwards 409 `already_consumed`. If the requester's session has ended, consume fails and a new request is needed: approvals do not outlive the requester's login. |
 | `POST /v1/approvals/{id}/outcome` `{result: applied\|not_applied\|unknown, code?}` | Submitting client, after consume. This is the app's own evidence, never an end-user action. Transitions are monotonic: `unknown` may become `applied` or `not_applied` (audited); a known result never changes, and a repeat of it is idempotent. `{restore_uncertain: true}` is a separate, audited annotation that never changes a known result. |
@@ -177,12 +183,20 @@ approval automatically.**
 
 **App-side restore.** The app keeps its applied-approvals rows for at least its backup retention, so a
 restore brings back the dedup history up to the restore point. Auth's `consumed` rows are the
-authoritative list of what the app may have applied: after an app restore, the app lists every
-approval auth shows as consumed for its client since the restore point (`GET /v1/approvals?consumed_since=`).
-For each one missing from the restored table it records a **restore uncertainty** (`POST .../outcome`
-with `restore_uncertain: true`). That annotation is stored alongside, never overwriting a known
-outcome. The app keeps the action's entry points switched off until every listed approval is
-reconciled. If the restore point is unknown, the action stays off.
+authoritative list of what the app may have applied. After an app restore:
+1. The app keeps every gated action's entry points off and quiesces its writers first.
+2. It lists every approval auth shows as consumed for its app (any client ever bound to it) with
+   `consumed_at >= restore_point − 10 minutes`. The margin covers consumes that were in flight when the
+   snapshot was taken, because consume always precedes commit (§4.3) by at most the app's transaction
+   timeout, which the conformance kit checks is under 10 minutes. The listing is a stable, paginated cut
+   taken once, after quiescing.
+3. For each one missing from the restored table it records a **restore uncertainty** (`POST .../outcome`
+   with `restore_uncertain: true`). That annotation is stored alongside and never overwrites a known
+   outcome.
+4. The action stays off until every listed approval is reconciled.
+If the restore point is unknown, older than the listing window, or auth itself was restored over the
+same window (so its consumed list may be incomplete), the action stays off until an operator reconciles
+it by hand.
 
 ## 5. Store, locking, expiry
 ### 5.1 Tables (migration-owned; runtime gets INSERT/SELECT only on votes and audit, plus the minimum UPDATE on requests)
@@ -324,9 +338,12 @@ for that account. Credential insertion enforces the same rule server-side, not j
 **Recovery when no admin can step up.** This uses the CONSOLE §1 split-custody recovery. The recovery
 identity appoints one replacement owner, and that **same** audited recovery action also issues exactly
 one `recovery_enrol` code for that owner's account (purpose bound to the appointment id). It cannot
-reset factors for anyone else or issue a second code. The bootstrap CLI code (`cli passkey-code`) works
-only while no account in the platform org has a passkey; once one exists it refuses. A2 stays disabled
-until this recovery handoff has been rehearsed once.
+reset factors for anyone else or issue a second code. The bootstrap CLI code (`cli passkey-code`) is a
+**one-way, one-time** path. When the first owner completes enrolment, auth writes
+`bootstrap_completed` to OpenBao, outside the database, so a database restore cannot undo it. From then
+on the CLI refuses even if no passkey is registered, and any later first-key need goes through split
+custody. If OpenBao cannot be read, the CLI refuses too. A2 stays disabled until this recovery handoff
+has been rehearsed once, including a restore taken from before the first owner's first key.
 
 **Not accepted:** Authentik login freshness, `auth_time`, a TOTP code alone, remembered devices and
 refreshed sessions. The routes stay disabled until real-browser negatives pass:
@@ -364,11 +381,20 @@ database history.
 - Any restore or promotion is treated as a **possible history loss**. Recovery runs in this order:
   1. **Fence the old history first.** Before anything new opens:
      - every auth pod still running against the old primary is scaled to zero, and the old primary (if
-       it exists) is stopped or made read-only;
-     - the auth database role's password is rotated so leftover connections cannot write;
+       it exists) is **stopped**. If it cannot be stopped, it is isolated: its security group is cut so
+       nothing reaches it, and every backend is terminated (`pg_terminate_backend`). Then the operator
+       proves the fence by showing that no session from the old history can still commit. A read-only
+       setting or a password rotation alone is not a fence;
+     - the auth database role's password is rotated so nothing new can authenticate;
      - a new `epoch` is written to OpenBao, outside the database. Every lease and challenge from the old
        epoch is void.
-     New auth then starts in **recovery mode**: approvals, consume, vote and all consumers are off.
+     New auth then starts in **recovery mode**: approvals, consume, vote and all consumers are off, and
+     so are ordinary tokens and decisions for every gated app (step 1b).
+  1b. **Re-apply gates from the ledger.** Auth replays the gate ledger (§2.1) over the restored database:
+     every action the ledger shows as active is moved back into `acl_gated_permission` with its policy
+     generation bumped, even if the restore predates its activation. Only then does it serve ordinary
+     tokens, `/v1/decisions` and the feed for that app again. If the ledger cannot be read, those
+     projections stay closed for every app that has ever activated a gate.
   2. **Fence every actionable approval.** Every restored request in `pending`, `approved` or `consumed`
      carries the old epoch, so vote and consume refuse it. The worker moves pending and approved rows to
      `invalidated` and consumed rows to `outcome_unknown`. Nothing restored can reach quorum or consume
@@ -376,15 +402,23 @@ database history.
      recovery mode, which the conformance kit checks, so effects already authorized before the loss are
      drained or reconciled rather than repeated.
   3. **Verify a contiguous prefix.** Walk the archived checkpoints from the oldest forward. Each one must
-     match the restored rows of its `seq` range by count and digest root, with no gap. The last
-     checkpoint that matches **and** has every earlier checkpoint matching ends the verified prefix.
-     Restored rows after that point that carry a `seq` are divergent: they keep their row but their
-     `seq` is cleared, so they are re-sequenced as new rows. The counter is reseeded to one past the
+     either match the restored rows of its `seq` range by count and digest root, or, if those rows were
+     already purged under §8.3, be an authenticated archive object that chains to the previous one. No
+     gap is allowed. The last checkpoint where this holds, with every earlier one holding too, ends the
+     verified prefix. Restored rows after that point that carry a `seq` are divergent. Before their `seq`
+     is cleared, their `(old epoch, seq) ↔ event_id` mapping is saved to the archive, so provenance
+     survives. They are then re-sequenced as new rows, and the counter is reseeded to one past the
      verified prefix.
-  4. **Account for the suffix.** Events after the prefix that exist in the archive but not in the
-     restore are replayed to sinks from the archive, marked as replay. Events that exist in neither are
-     recorded as an `audit.unrecoverable` range `(old epoch, seq from–to)`, and their count is shown on
-     the System page. Nothing is silently renumbered or dropped.
+  4. **Account for the suffix, honestly.** Events after the prefix that exist in the archive but not in
+     the restore are replayed to sinks from the archive, marked as replay. For what cannot be seen:
+     - if a surviving watermark exists (the old primary's last `seq`, or the highest `seq` any sink
+       acknowledged), the range between the last known event and that watermark is recorded as
+       `audit.unrecoverable` with its bounds;
+     - **in every case**, an `audit.possible_loss` event is recorded for the window between the restore
+       point and the fence, with **unknown** size. Committed events that never got a `seq` may be lost
+       too, so this is recorded even when no gap is visible.
+     The System page shows both. Nothing is silently renumbered or dropped, and the absence of a visible
+     gap is never reported as "no loss".
   5. **Reconcile, then reopen.** Apps reconcile consumed approvals from the lost window against their own
      effect records (§4.3), and the operator reopens with an audited `recovery.closed` event.
 - Cursors carry the epoch, so a cursor from the old history is never reused against a new one.
@@ -425,16 +459,23 @@ earlier one.
      received.
   That sink later catches up by replaying from the archive, and its cursor is never advanced silently.
 - **High-water mark, when purge is illegal or unavailable** (archive failing, or a legal hold on the
-  rows), so the outbox keeps growing. The reserve is sized from the database's free space, measured
-  daily, and set so that 2 GiB of outbox plus the reserve stays below 70 % of it. At **4 GiB**, auth
-  sheds load in a fixed order:
+  rows), so the outbox keeps growing. At **4 GiB** of outbox, auth sheds load in a fixed order:
   1. it stops admitting new approval requests (429);
   2. it pauses the audit sinks;
   3. it stops non-essential audited writes that are not security-critical: registry pulls and template
      edits.
   Sign-in, token issuance, refresh, logout, revocation, `/v1/decisions` and the authorization feed keep
-  working. Their audit rows are small and still written, because a privileged change without its audit
-  row must fail (CONSOLE §4.2). Evidence is never deleted to make room.
+  working, and their audit rows are still written.
+- **Free-space floor, final and fail-closed.** The database's free space is measured every minute. A
+  floor is reserved: **max(5 GiB, 10 % of allocated storage)**, which covers WAL, vacuum and in-flight
+  writes. When free space reaches the floor and no verified archive destination is available:
+  - every write that would produce evidence is **refused**: sign-in, refresh, role and org changes all
+    fail closed (503), because a security change without its audit row must not happen (CONSOLE §4.2);
+  - logout and revocation still succeed, because they only reduce access; their small audit rows come
+    out of the floor;
+  - read-only operations keep working while storage allows: existing access tokens until they expire,
+    `/v1/decisions` against cached state, and JWKS.
+  This is a page-the-operator outage, not a silent one. Evidence is never deleted to make room.
 
 ### 8.4 Audit page and detections
 The audit page is CONSOLE page 9, built on `audit_event` plus semantic events. `acl_audit` is migrated
@@ -540,13 +581,13 @@ flowchart LR
 | C3 | Distinct humans; requester/delegate excluded; bucket provenance | vote, quorum | Self-vote, dual-bucket, ownership-only negatives |
 | C4 | Passkey assertion bound to approval/digest/revision/session | vote | Replay, stale, wrong-session, impersonation negatives |
 | C5 | Single-use live consume with generation, voter and requester rechecks | consume | Parallel consume on 2 replicas → exactly one 200 |
-| C6 | App applies in one transaction with applied-approvals, version and handler-revision check; refuses without consume | app + conformance kit | Conformance kit run on the **actual deployed app revision** (§2.1): direct grant in token/cache still refused, crash points, stale version, lost consume response, lost commit ACK |
+| C6 | App applies in one transaction with applied-approvals, version and handler-revision check; refuses without consume | app + conformance kit | Conformance kit run on the **actual deployed app revision** (§2.1): direct grant in token/cache still refused, crash points, stale version, lost consume response, lost commit ACK, an app snapshot taken between consume and commit, app transaction timeout under 10 minutes |
 | C7 | Every decision-relevant change (tighten or loosen, scope change, activation, opt-out) invalidates pending and approved; no revival; flag-off and older binaries never reopen an active action | generation pair, catalog move | Raise risk while approved; `both → org` while approved; disable while pending and approved; loosening without a bound proof refused; flag off and old binary after activation |
 | C8 | State change + audit + outbox in one transaction; votes append-only | DB triggers, grants | Rollback proof; runtime role cannot UPDATE votes or audit |
-| C9 | Outbox commit-ordered; ack only a contiguous prefix; lease-fenced cursors; old history fenced; contiguous-prefix recovery | sequencer, recovery mode | Inverted-XID test on PG 18, two writers, sequencer death before/after commit, stale lease holder. An actual restore: an old pod left running is fenced; restored pending/approved/consumed rows all refused; divergent `seq` rows re-sequenced; archive-only suffix replayed; a missing suffix recorded as `audit.unrecoverable` |
+| C9 | Outbox commit-ordered; ack only a contiguous prefix; lease-fenced cursors; old history fenced; contiguous-prefix recovery | sequencer, recovery mode | Inverted-XID test on PG 18, two writers, sequencer death before/after commit, stale lease holder. An actual restore: an old pod left running is fenced; restored pending/approved/consumed rows all refused; a restore taken from **before an activation** re-gates the action from the ledger before any token is issued; divergent `seq` rows re-sequenced with provenance saved; archive-only suffix replayed; a lost primary with **no** surviving watermark still records `audit.possible_loss`; combined auth + app restore keeps the action off |
 | C10 | Outbox carries allowlisted fields only | producers | Schema test: no preview, digest, reason or token in any class |
 | C11 | Bounded approval transactions never starve sign-in | admission control, timeouts | §5.2 pass bounds under sustained approvals + a conflicting writer on a second replica |
-| C12 | Bounded hot retention; a stalled sink or failed archive never takes down sign-in | hourly archive, budget, high-water mark | Stalled sink past the budget: verified-archive purge with `sink.lagging_range`, later archive replay. Archive failure: no purge; at the 4 GiB high-water mark approvals and sinks stop while sign-in, token, refresh, logout, revocation and decisions stay within their p95 thresholds and free space stays above the reserve |
+| C12 | Bounded hot retention; a stalled sink or failed archive degrades in a fixed order and never exhausts storage | hourly archive, budget, high-water mark, free-space floor | Stalled sink past the budget: verified-archive purge with `sink.lagging_range`, later archive replay. Archive failure plus a hold, with sustained sign-in, refresh and logout traffic: shedding at 4 GiB, then at the floor evidence-producing writes return 503 while logout, revocation and read-only paths work, and free space never drops below the floor |
 
 Join map: `approval_request.id` ↔ `approval_vote.approval_id` ↔ `event_outbox.subject = approval:{id}` ↔
 `audit_event.row_id` · `approval_request.(client_id, requester_id, org_id, request_key)` ↔ the app's
@@ -569,6 +610,15 @@ All runtime gates stay open until evidence exists for the exact SHA.
 Auth never executes or stores the full business change, never runs multi-step workflows, has no
 `service` requesters in this revision, and is not a general-purpose SIEM (no ingestion from other
 systems, no user-defined rules).
+
+## Changelog R4 → R5 (review disposition)
+| # | Finding | Disposition |
+|---|---|---|
+| N1 | Restore from before activation reissues ordinary authority | Write-once gate ledger in R2, appended before commit; recovery re-gates from it before serving tokens/decisions; unreadable ledger keeps projections closed; C9 case (§2.1, §8.1 step 1b) |
+| N8 | Read-only isn't a fence; unobserved tail | Old primary stopped or network-isolated + backends terminated + proof no old session commits; archived prefix accepted after purge; provenance saved before clearing `seq`; watermark range when one survives, `audit.possible_loss` of unknown size always; C9 case with no watermark (§8.1) |
+| R0-7 | Restore window incomplete | Quiesce first; window starts 10 min before restore point (kit-checked app transaction timeout); all clients ever bound; 90-day stable cut; auth+app restore or unknown point → stays off; C6/C9 cases (§4.2, §4.3) |
+| D1 | Producers continue at high water | Free-space floor max(5 GiB, 10 %); at the floor evidence-producing writes fail closed, logout/revocation/read-only stay; C12 sustained-traffic pass (§8.3) |
+| F1 | Zero-passkey count is not a one-time fence | `bootstrap_completed` in OpenBao, restore-independent; CLI refuses after it or if unreadable; rehearsal covers restore before first key (§7) |
 
 ## Changelog R3 → R4 (review disposition)
 | # | Finding | Disposition |
