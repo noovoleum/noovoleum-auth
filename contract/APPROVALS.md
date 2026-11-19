@@ -1,4 +1,4 @@
-# noovoleum-auth approvals and audit (contract v1.1 addition, DRAFT R7)
+# noovoleum-auth approvals and audit (contract v1.1 addition, DRAFT R7.1)
 
 Status: design, not implemented. Builds on CONTRACT.md R1.8 and CONSOLE.md R1.4. Nothing changes for
 existing permissions, tokens, `/v1/decisions` answers or SDK checks **until a platform admin activates
@@ -7,7 +7,7 @@ a gated action** (§2.1), and activation is a deliberate, reviewed migration of 
 agent tool calls; §9 fixes how MCP approvals share this store. Reviews: `contract/review/R-approvals-r0.md`
 (BLOCK 6/8/1), `R-approvals-r1.md` (BLOCK, 5/4/1 new), `R-approvals-r2.md` (BLOCK, 16 partial, 0/1/1
 new), `R-approvals-r3.md` (BLOCK, 10 partial, 0/1/1 new), `R-approvals-r4.md` (BLOCK, 4 partial, 0/1/0
-new), `R-approvals-r5.md` (BLOCK, 4 partial, 1/0/1 new), `R-approvals-r6.md` (BLOCK, 3 partial, 1/0/0 new); disposition in the changelogs.
+new), `R-approvals-r5.md` (BLOCK, 4 partial, 1/0/1 new), `R-approvals-r6.md` (BLOCK, 3 partial, 1/0/0 new), `R-approvals-r7.md` (**SHIP**, D1 Minor fixed in R7.1); disposition in the changelogs.
 
 Owner decisions (2026-11-19, binding):
 - **O1.** One approvals inbox for application business changes **and** agent tool calls. An agent is
@@ -499,11 +499,17 @@ earlier one.
   - **At the soft floor** every write that would produce evidence is refused (503): sign-in, refresh,
     role and org changes. A security change without its audit row must not happen (CONSOLE §4.2).
     Logout and revocation still succeed, because they only reduce access. They draw on an **emergency
-    allowance** that is metered conservatively. Each admitted write is charged its worst-case physical
-    size (audit row, state rows, indexes and WAL, taken as 4× its outbox bytes and at least 16 KiB),
-    against one shared counter in the database that both replicas decrement before writing. The
-    allowance is 1 GiB minus the worst-case growth since the last free-space sample. If that headroom
-    cannot be established (stale sample, counter unavailable), the write is refused.
+    allowance** that is metered conservatively, against one shared reservation counter in the database
+    that both replicas use. Before writing, each admitted write reserves its worst-case physical size:
+    a per-route bound measured in the C12 load test (audit row, state rows, every refresh grant the
+    session links to, their indexes and WAL), with a 2× safety factor. It releases the reservation once
+    it has committed. A write is admitted only if its reservation fits under the smaller of:
+    - what is left of the 1 GiB emergency allowance;
+    - the last free-space sample, minus the hard minimum, minus the worst-case growth since that sample,
+      minus all outstanding reservations.
+    The same check runs above the soft floor once free space is within 2 GiB of it, so work admitted
+    before a sample cannot spend the reserve. If any of these bounds is unknown (stale sample, counter
+    unavailable, route without a measured bound), the write is refused.
   - **When the allowance is spent, or the hard minimum is reached,** every write is refused, logout and
     revocation included. Access tokens still expire within `ACCESS_TOKEN_TTL` (300 s), and the operator
     is paged.
@@ -623,7 +629,7 @@ flowchart LR
 | C9b (A2) | Restore never reopens a gate or an approval | gate ledger, epoch | Restored pending/approved/consumed rows all refused; a restore from **before an activation** re-gates from the ledger before any token is issued; a deactivation with `prepare` but no `commit` stays gated; an unreadable ledger keeps recovery mode on for every app, and a still-valid pre-restore access token gets 503 from `/v1/me/orgs`, `/v1/orgs/{id}`, `/v1/decisions` and `/v1/engine/authorization`; deactivate A, reactivate as B, restore between them with A's `commit` arriving after B's `prepare` → B stays gated and all ordinary projections for the permission stay closed; combined auth + app restore keeps the action off. (A3 keeps MCP's own restore gate.) |
 | C10 | Outbox carries allowlisted fields only | producers | Schema test: no preview, digest, reason or token in any class |
 | C11 | Bounded approval transactions never starve sign-in | admission control, timeouts | §5.2 pass bounds under sustained approvals + a conflicting writer on a second replica |
-| C12 | Bounded hot retention; a stalled sink, failed archive or hold degrades in a fixed order and never exhausts storage; no cached allow after revocation | hourly archive, budget, high-water mark, floors | Stalled sink past the budget: verified-archive purge with `sink.lagging_range`, later archive replay. Run twice, (a) archive failing and (b) healthy archive plus a hold, each with sustained sign-in, refresh and logout traffic: shedding at 4 GiB, evidence-producing writes 503 at the soft floor, logout/revocation until the 1 GiB allowance is spent, then all writes refused before the hard minimum, including with both replicas writing concurrently and a stale free-space sample. Negative: a request allowed before the soft floor, then a successful revocation, never gets `allow` afterwards, even when the live read then fails |
+| C12 | Bounded hot retention; a stalled sink, failed archive or hold degrades in a fixed order and never exhausts storage; no cached allow after revocation | hourly archive, budget, high-water mark, floors | Stalled sink past the budget: verified-archive purge with `sink.lagging_range`, later archive replay. Run twice, (a) archive failing and (b) healthy archive plus a hold, each with sustained sign-in, refresh and logout traffic: shedding at 4 GiB, evidence-producing writes 503 at the soft floor, logout/revocation until the 1 GiB allowance is spent, then all writes refused before the hard minimum, including with both replicas writing concurrently, a stale free-space sample, and a fresh sample just above the hard minimum with writes in flight; a logout of a session with many refresh grants stays within its measured bound. Negative: a request allowed before the soft floor, then a successful revocation, never gets `allow` afterwards, even when the live read then fails |
 
 Join map: `approval_request.id` ↔ `approval_vote.approval_id` ↔ `event_outbox.subject = approval:{id}` ↔
 `audit_event.row_id` · `approval_request.(client_id, requester_id, org_id, request_key)` ↔ the app's
@@ -646,6 +652,11 @@ All runtime gates stay open until evidence exists for the exact SHA.
 Auth never executes or stores the full business change, never runs multi-step workflows, has no
 `service` requesters in this revision, and is not a general-purpose SIEM (no ingestion from other
 systems, no user-defined rules).
+
+## Changelog R7 → R7.1 (review disposition)
+| # | Finding | Disposition |
+|---|---|---|
+| D1 | Allowance not bounded by physical free space; 4× not a proven bound | Admit only under min(remaining allowance, free − hard minimum − growth − outstanding reservations); per-route bounds measured in C12 ×2; check starts 2 GiB above the soft floor; unknown bound → refuse; C12 near-hard-sample case (§8.3) |
 
 ## Changelog R6 → R7 (review disposition)
 | # | Finding | Disposition |
