@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { Activity, Boxes, ChartLine, Radio, Truck, UsersRound } from "lucide-react"
+import { Activity, ChartLine } from "lucide-react"
 import { AppSwitcher, Logo, ThemeToggle, TopBar, TopBarBrand } from "@noovoleum/ui"
 import type { SwitcherApp } from "@noovoleum/ui"
 import { Button } from "@/components/ui/button"
@@ -8,11 +8,11 @@ import { Page, Panel, Spec } from "./shared"
 // Living gallery for @noovoleum/ui — the shared shell every Noovoleum frontend imports.
 // onSelect makes the specimen switch apps in place (no navigation), so the board stays on this page.
 const APPS: SwitcherApp[] = [
-  { id: "nexus", title: "Nexus", description: "Fleet telemetry", href: "#app-shell", icon: <Radio /> },
-  { id: "warden", title: "Warden", description: "Pickup routing", href: "#app-shell", icon: <Truck /> },
+  { id: "nexus", title: "Nexus", description: "Fleet telemetry", href: "#app-shell" },
+  { id: "warden", title: "Warden", description: "Field operations", href: "#app-shell" },
   { id: "wellspring", title: "Wellspring", description: "Analytics", href: "#app-shell", icon: <ChartLine /> },
-  { id: "ucoapp", title: "ucoapp admin", description: "Consumer ops", href: "#app-shell", icon: <UsersRound /> },
-  { id: "auth", title: "noovoleum-auth", description: "Orgs, roles, apps", href: "#app-shell", icon: <Boxes /> },
+  { id: "ucoapp", title: "ucollect AppAdmin", description: "Consumer ops", href: "#app-shell" },
+  { id: "auth", title: "noovoleum-auth", description: "Orgs, roles, apps", href: "#app-shell" },
 ]
 
 export function AppShellPage() {
@@ -20,12 +20,12 @@ export function AppShellPage() {
   const app = APPS.find((a) => a.id === current) ?? APPS[0]!
   return (
     <Page title="App shell (@noovoleum/ui)"
-      description="The top bar and app switcher every Noovoleum frontend renders, published as @noovoleum/ui. noovoleum-auth owns these and the tokens; apps import them instead of re-styling. The app list comes from the auth registry — what the signed-in user may open."
-      composes={["Logo", "TopBar", "TopBarBrand", "AppSwitcher", "ThemeToggle"]}>
+      description="The top bar and app switcher every Noovoleum frontend renders, published as @noovoleum/ui. noovoleum-auth owns these and the tokens; apps import them instead of re-styling. The host supplies the app list. This specimen uses sample entries; the Auth console uses three static QA destinations."
+      composes={["Logo", "AppIcon", "TopBar", "TopBarBrand", "AppSwitcher", "ThemeToggle"]}>
       <Spec level="organism" title="Top bar — product app (pick another app to switch the specimen)">
         <Panel className="overflow-hidden p-0">
           <TopBar className="static">
-            <TopBarBrand icon={<span className="grid size-9 place-items-center rounded-lg border bg-muted/50 [&_svg]:size-4">{app.icon}</span>}
+            <TopBarBrand appId={app.id} icon={app.icon}
               title={app.title} subtitle={`${app.description} · Nusantara`} />
             <span className="hidden text-sm text-muted-foreground md:inline">raisal@noovoleum.com</span>
             <AppSwitcher apps={APPS} current={current} onSelect={setCurrent} footer={<a className="hover:text-foreground" href="#app-shell">All apps</a>} />
@@ -37,7 +37,7 @@ export function AppShellPage() {
       <Spec level="organism" title="Top bar — platform (brand mark)">
         <Panel className="overflow-hidden p-0">
           <TopBar className="static">
-            <TopBarBrand title="Noovoleum services" subtitle="Every app is an OIDC client of noovoleum-auth" />
+            <TopBarBrand appId="auth" title="Noovoleum services" subtitle="Every app is an OIDC client of noovoleum-auth" />
             <AppSwitcher apps={APPS} />
             <ThemeToggle />
           </TopBar>

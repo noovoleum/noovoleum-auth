@@ -4,7 +4,7 @@ import { useEffect, useState } from "react"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { Atom, AsyncResult } from "effect/reactivity"
 import { Effect, Schema } from "effect"
-import { ArrowRight, Boxes, ChartLine, LogOut, Radio, RefreshCw, Truck, UsersRound } from "lucide-react"
+import { ArrowRight, ChartLine, LogOut, RefreshCw } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -15,7 +15,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Skeleton } from "@/components/ui/skeleton"
 import { cn } from "@/lib/utils"
-import { AppSwitcher, Logo, ThemeToggle, TopBar, TopBarBrand } from "@noovoleum/ui"
+import { AppIcon, AppSwitcher, Logo, ThemeToggle, TopBar, TopBarBrand } from "@noovoleum/ui"
 import type { SwitcherApp } from "@noovoleum/ui"
 
 class HttpError extends Schema.TaggedError<HttpError>()("HttpError", { status: Schema.Number, body: Schema.Unknown }) {}
@@ -43,7 +43,8 @@ const dataAtom = Atom.family((key: string) => {
   return Atom.make(call<{ columns: string[]; rows: string[][] }>(`/apps/${app}/api/data?org=${org}`))
 })
 
-const icons: Record<string, typeof Boxes> = { nexus: Radio, warden: Truck, wellspring: ChartLine, ucoapp: UsersRound }
+// Keep the existing Wellspring placeholder until its mark is ready.
+const appIcon = (id: string) => id === "wellspring" ? <ChartLine className="size-4" aria-hidden /> : undefined
 const appFromPath = () => location.pathname.split("/")[2] ?? ""
 
 export function App() {
@@ -70,11 +71,10 @@ function Landing() {
             .onInitial(() => [0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-48" />))
             .onError(() => <Alert variant="destructive"><AlertTitle>Catalog unavailable</AlertTitle></Alert>)
             .onSuccess((c) => Object.entries(c).map(([k, a]) => {
-              const Icon = icons[k] ?? Boxes
               return (
                 <Card key={k} className="group gap-3 transition-colors hover:border-foreground/20">
                   <CardHeader>
-                    <div className="flex items-center gap-2"><span className="grid size-8 place-items-center rounded-lg border bg-muted/50"><Icon className="size-4" /></span><CardTitle>{a.title}</CardTitle></div>
+                    <div className="flex items-center gap-2"><span className="grid size-8 place-items-center rounded-lg border bg-muted/50">{appIcon(k) ?? <AppIcon appId={k} className="size-4" />}</span><CardTitle>{a.title}</CardTitle></div>
                     <CardDescription>{a.tag}</CardDescription>
                   </CardHeader>
                   <CardContent className="flex flex-wrap gap-1">
@@ -135,11 +135,9 @@ function ServiceView({ app, meta, s, catalog }: { app: string; meta: AppMeta; s:
   const current = s.orgs.find((o) => o.slug === org && o.scope === "org")
   const perms = new Set(current?.permissions ?? [])
   const can = (p: string) => perms.has(`${app}:${p}`)
-  const Icon = icons[app] ?? Boxes
-  const switcherApps: SwitcherApp[] = Object.entries(catalog).map(([k, a]) => {
-    const AppIcon = icons[k] ?? Boxes
-    return { id: k, title: a.title, description: a.tag, href: `/apps/${k}/`, icon: <AppIcon /> }
-  })
+  const switcherApps: SwitcherApp[] = Object.entries(catalog).map(([k, a]) => ({
+    id: k, title: a.title, description: a.tag, href: `/apps/${k}/`, icon: appIcon(k),
+  }))
 
   const doRefresh = () => Effect.runPromise(call(`/apps/${app}/api/refresh`, {}))
     .then(() => { refreshSession(); toast.success("New access token from noovoleum-auth (refresh token rotated).") })
@@ -149,7 +147,7 @@ function ServiceView({ app, meta, s, catalog }: { app: string; meta: AppMeta; s:
   return (
     <div className="min-h-svh bg-muted/30 dark:bg-background">
       <TopBar>
-        <TopBarBrand icon={<span className="grid size-9 place-items-center rounded-lg border bg-muted/50"><Icon className="size-4" /></span>}
+        <TopBarBrand appId={app} icon={appIcon(app)}
           title={meta.title} subtitle={`${meta.tag} · mock service`} />
         <Select value={org} onValueChange={setOrg}>
           <SelectTrigger className="w-56" aria-label="Organisation"><SelectValue /></SelectTrigger>

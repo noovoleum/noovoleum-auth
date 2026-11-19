@@ -4,6 +4,7 @@ import { Link, Navigate, Outlet, useMatchRoute, useNavigate, useParams, useRoute
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Boxes, BookOpen, Building2, ChevronsUpDown, Gauge, History, KeyRound, LayoutGrid, LogOut, Search, ShieldHalf, Users } from "lucide-react"
+import { AppSwitcher, TopBar, type SwitcherApp } from "@noovoleum/ui"
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu,
   SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarRail, SidebarTrigger, useSidebar,
@@ -197,6 +198,13 @@ function UserMenu() {
 
 const PAGE: Record<string, string> = { overview: "Overview", members: "Members", roles: "Roles", ceiling: "Ceiling", apps: "Registered apps", audit: "Audit log" }
 
+// QA launcher links only; each destination is responsible for its own sign-in and access.
+const LAUNCHER_APPS: SwitcherApp[] = [
+  { id: "warden", title: "Warden", href: "https://operations.noovoleum.dev" },
+  { id: "ucoapp", title: "ucollect AppAdmin", href: "https://manage-dev.noovoleum.com" },
+  { id: "nexus-link", title: "Nexus Link", href: "https://nexus-link.noovoleum.dev" },
+]
+
 function Header() {
   const me = useMe()
   const params = useParams({ strict: false }) as { orgId?: string }
@@ -204,7 +212,7 @@ function Header() {
   const org = me.orgs.find((o) => o.id === params.orgId)
   const page = PAGE[path.split("/").filter(Boolean).at(-1) ?? ""] ?? ""
   return (
-    <header className="sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 rounded-t-xl border-b bg-background/80 px-4 backdrop-blur">
+    <TopBar className="h-14 shrink-0 rounded-t-xl" contentClassName="h-full max-w-none flex-nowrap gap-2 px-4 py-0">
       <SidebarTrigger className="-ml-1" />
       <Separator orientation="vertical" className="mr-2 data-[orientation=vertical]:h-4" />
       <Breadcrumb>
@@ -214,11 +222,12 @@ function Header() {
           <BreadcrumbItem><BreadcrumbPage>{page}</BreadcrumbPage></BreadcrumbItem>
         </BreadcrumbList>
       </Breadcrumb>
-      <div className="ml-auto flex items-center gap-1">
+      <div className="ml-auto flex shrink-0 items-center gap-1">
         <Jump />
+        <AppSwitcher apps={LAUNCHER_APPS} className="pointer-coarse:size-11" />
         <ThemeToggle />
       </div>
-    </header>
+    </TopBar>
   )
 }
 
