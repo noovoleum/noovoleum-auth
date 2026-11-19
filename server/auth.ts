@@ -91,7 +91,12 @@ export const auth = betterAuth({
   emailAndPassword: { enabled: true, disableSignUp: true, minPasswordLength: 12 },
   // Browser session at noovoleum-auth: 7 days, extended once a day while used.
   session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600 },
-  ...(env.COOKIE_DOMAIN && { advanced: { crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN } } }),
+  advanced: {
+    ...(env.COOKIE_DOMAIN && { crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN } }),
+    // Rate limits key on the client IP. Only the edge in front of this deployment may set the header it names
+    // (cf-connecting-ip behind Cloudflare Tunnel); unset = Better Auth's x-forwarded-for default.
+    ...(env.CLIENT_IP_HEADER && { ipAddress: { ipAddressHeaders: [env.CLIENT_IP_HEADER.toLowerCase()] } }),
+  },
   hooks: { before: beforeHook },
   plugins: [
     // §4.2: our key table + our JWKS route (remoteUrl disables the built-in one) + our signer (not_before aware).
