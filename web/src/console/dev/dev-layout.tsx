@@ -27,7 +27,7 @@ export function DevLayout() {
   const fullBleed = useLocation({ select: (s) => s.pathname.startsWith("/dev/api") })
   return (
     <div className="min-h-screen bg-background text-foreground">
-      <header className="sticky top-0 z-20 flex h-14 items-center gap-4 border-b bg-background/95 px-4">
+      <header className="sticky top-0 z-20 flex h-24 flex-wrap content-center items-center gap-x-4 border-b bg-background/95 px-4 lg:h-14 lg:flex-nowrap">
         <Link to="/" className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">
           <ArrowLeft className="size-4" /> Console
         </Link>
@@ -35,12 +35,11 @@ export function DevLayout() {
         <span className="flex items-center gap-1.5 text-sm font-semibold">
           <Boxes className="size-4 text-primary" /> Dev
         </span>
-        <nav className="ml-6 flex items-center gap-1">
+        <nav aria-label="Developer pages" className="order-last flex min-w-0 basis-full items-center gap-1 overflow-x-auto lg:order-none lg:ml-6 lg:basis-auto">
           {NAV.map((n) => (
             <Link key={n.to} to={n.to} activeOptions={{ exact: n.to === "/dev" }}
-              className="flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground"
-              activeProps={{ className: "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm bg-accent font-medium text-foreground" }}>
-              <n.icon className="size-4" /> {n.label}
+              className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-1.5 py-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground lg:px-3 lg:py-1.5 lg:text-sm [&.active]:bg-accent [&.active]:font-medium [&.active]:text-foreground">
+              <n.icon className="hidden size-4 lg:block" /> {n.label}
             </Link>
           ))}
         </nav>
@@ -54,7 +53,7 @@ export function DevLayout() {
           </button>
         </div>
       </header>
-      <main className={fullBleed ? "h-[calc(100vh-3.5rem)] overflow-hidden" : "mx-auto w-full max-w-7xl px-4 py-8"}>
+      <main className={fullBleed ? "h-[calc(100dvh-6rem)] overflow-hidden lg:h-[calc(100dvh-3.5rem)]" : "mx-auto w-full max-w-7xl px-4 py-8"}>
         <Outlet />
       </main>
     </div>

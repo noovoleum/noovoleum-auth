@@ -104,5 +104,5 @@ GET the stored manifest and its ETag before updating; PUT updates with If-Match 
 \`/v1/*\` errors are application/problem+json with \`{type,title,status,code,detail}\`; 401 includes WWW-Authenticate.
 OAuth endpoints use RFC 6749 errors: \`{"error": "invalid_grant", "error_description": "..."}\`.
 
-Use the source switcher (top left) for the **Better Auth** endpoints: sign-in, organizations, members and roles.
+In the API reference, use **Sign-in & sessions**, **OAuth**, and **Organizations & roles** to find the Better Auth endpoints.
 `
