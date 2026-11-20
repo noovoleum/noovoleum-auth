@@ -21,11 +21,11 @@ Services (Nexus, Warden, ucoapp admin, …) are plain OIDC clients:
 
 ## First installation
 
-1. Generate an installation key (32 random bytes, lowercase hex) directly into the deployment secret store. Inject it as `BOOTSTRAP_SETUP_KEY`; never put it in a URL or logs. On a fresh database, include the key in the normal schema provisioning step (`cli migrate` as the migration role, or development auto-migration). That step pins the `noovoleum` platform and seeds only its system owner permissions. It does not create an account. Start the restricted runtime with the same key and `RUN_MIGRATIONS=0`.
-2. Open Auth on its canonical HTTPS origin. While setup is available, the sign-in page links to `/setup` without disabling sign-in. Open setup and enter the installation key and the first owner's name, new local email, and password. This is not public signup, staff SSO, or a password for an existing account.
-3. Sign in with the new local account. Verify `/v1/me` reports `platformAdmin: true`, and remove the installation key from runtime configuration. Setup closes as soon as the account and its audit receipt commit; deleting the owner does not reopen it. This is not an owner-recovery or MFA enrollment flow.
+1. Run `cli migrate` as the schema owner (or use development auto-migration). On a fresh database it pins the `noovoleum` platform and seeds its system owner permissions. It does not create an account. Start the restricted runtime with `RUN_MIGRATIONS=0`.
+2. Open `http://127.0.0.1:3997/` on the Auth host. For Kubernetes, run `kubectl -n <auth-namespace> port-forward --address 127.0.0.1 deployment/noovoleum-auth-auth 3997:3997` from your workstation first. The browser opens setup automatically. Enter the first owner's name, unused local email, and password. The listener binds only to loopback; keep it out of Services, ingress and tunnels. The public Auth listener never accepts setup submissions. Set `SETUP_PORT=0` to disable the listener.
+3. Sign in on the public Auth origin. The new account is the `platform_owner` (superadmin) of the default Noovoleum organization and can create additional organizations through `POST /api/auth/organization/create`. Verify `/v1/me` reports `platformAdmin: true`. Setup closes as soon as the account and its audit receipt commit; deleting the owner does not reopen it.
 
-For an existing pinned deployment with no owner or bootstrap receipt, configure only the runtime key: no schema changes or reset are needed. Setup preserves the current platform and ceiling and refuses to grant the role if any owner capability is missing. A missing pin on a populated database requires restoring the original configuration; setup will not substitute a new organization.
+An existing pinned deployment with no owner or bootstrap receipt needs no database reset. Setup preserves its platform and permission ceiling and refuses to grant the role if any owner capability is missing. A missing pin on a populated database requires restoring the original configuration.
 
 ## Admin
 No self sign-up. Passwords go via env, never argv.

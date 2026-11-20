@@ -16,7 +16,7 @@ import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from
 import { chains, pathCeiling } from "./acl.ts"
 import { engine } from "./engine.ts"
 import { createHash } from "node:crypto"
-import { createFirstOwner, prepareInstallation, SetupError, setupEnabled, setupStatus, validSetupKey } from "./bootstrap-owner.ts"
+import { createFirstOwner, prepareInstallation, SetupError, setupStatus } from "./bootstrap-owner.ts"
 
 const env = process.env
 const webRoot = fileURLToPath(new URL(env.WEB_ROOT ?? "../../web", import.meta.url))
@@ -264,12 +264,12 @@ const decisions = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(funct
 })
 
 const setupUnavailable = () => problem(404, "not_found", "First-time setup is not available.")
-const setupHost = new URL(origin).host
+const setupPort = Number(env.SETUP_PORT ?? 3997)
+if (!Number.isInteger(setupPort) || setupPort < 0 || setupPort > 65535) throw new Error("Invalid SETUP_PORT")
+const setupUrl = new URL(`http://127.0.0.1:${setupPort}`)
 const setupRequest = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(function*() {
-  if (!setupEnabled || req.headers.host !== setupHost) return setupUnavailable()
-  if (req.method === "POST" && req.headers.origin !== origin) return problem(403, "invalid_origin")
-  const key = req.headers["x-setup-key"]
-  if (req.method === "POST" && !validSetupKey(key)) return problem(403, "invalid_key", "Invalid installation key.")
+  if (req.headers.host !== setupUrl.host) return setupUnavailable()
+  if (req.method === "POST" && req.headers.origin !== setupUrl.origin) return problem(403, "invalid_origin")
   const body = req.method === "POST" && req.headers["content-type"]?.split(";", 1)[0] === "application/json"
     ? yield* req.json.pipe(Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.kibibytes(4)), Effect.orElseSucceed(() => null))
     : null
@@ -279,7 +279,7 @@ const setupRequest = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(fu
         const platform = await setupStatus()
         return platform ? HttpServerResponse.jsonUnsafe({ platform: platform.name }, { headers: { "cache-control": "no-store" } }) : setupUnavailable()
       }
-      await createFirstOwner(key, body)
+      await createFirstOwner(body)
       return HttpServerResponse.empty({ status: 201, headers: { "cache-control": "no-store" } })
     } catch (error) {
       // Do not expose database errors or request bodies (the form carries credentials).
@@ -309,8 +309,8 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
   // Lax OIDC clients look for discovery at the origin root.
   yield* router.add("GET", "/.well-known/openid-configuration", HttpServerResponse.redirect(`${issuer}/.well-known/openid-configuration`, { status: 307 }))
-  yield* router.add("GET", "/v1/setup", setupRequest)
-  yield* router.add("POST", "/v1/setup", setupRequest)
+  yield* router.add("GET", "/v1/setup", () => Effect.sync(setupUnavailable))
+  yield* router.add("POST", "/v1/setup", () => Effect.sync(setupUnavailable))
   yield* router.add("GET", "/healthz", HttpServerResponse.text("ok"))
   yield* router.add("GET", "/docs", HttpServerResponse.redirect("/dev/api", { status: 302 }))
 }))
@@ -369,6 +369,18 @@ const Main = HttpRouter.serve(Layer.mergeAll(ApiRoutes, Extra, Static, Security,
   Layer.provide(NodeHttpServer.layer(createServer, { port: Number(env.PORT ?? 3998) })),
 )
 
+// Only the loopback listener mounts the installer. Never put it behind the public proxy.
+const Installer = HttpRouter.use(Effect.fn(function*(router) {
+  yield* router.add("GET", "/", HttpServerResponse.redirect("/setup", { status: 302 }))
+  yield* router.add("GET", "/sign-in", HttpServerResponse.redirect(`${origin}/sign-in`, { status: 302 }))
+  yield* router.add("GET", "/v1/setup", setupRequest)
+  yield* router.add("POST", "/v1/setup", setupRequest)
+}))
+const PrivateSetup = HttpRouter.serve(Layer.mergeAll(Installer, Static, Security, Problems)).pipe(
+  Layer.provide(NodeHttpServer.layer(createServer, { host: "127.0.0.1", port: setupPort })),
+  Layer.fresh,
+)
+
 // M6: in production the server runs as the runtime role with RUN_MIGRATIONS=0; `cli migrate` (owner role) did the DDL.
 const boot = Effect.promise(async () => {
   const ddl = env.RUN_MIGRATIONS !== "0"
@@ -383,4 +395,4 @@ const boot = Effect.promise(async () => {
   })
 })
 
-boot.pipe(Effect.andThen(Layer.launch(Main)), NodeRuntime.runMain)
+boot.pipe(Effect.andThen(Layer.launch(setupPort === 0 ? Main : Layer.merge(Main, PrivateSetup))), NodeRuntime.runMain)
