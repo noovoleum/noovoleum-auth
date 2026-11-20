@@ -16,7 +16,7 @@ import { DocsPage } from "./dev/docs"
 
 const root = createRootRoute({ component: Outlet })
 const signIn = createRoute({ getParentRoute: () => root, path: "/sign-in", component: SignIn })
-const setup = createRoute({ getParentRoute: () => root, path: "/setup", loader: ({ abortController }) => getSetup(abortController.signal),
+const setup = createRoute({ getParentRoute: () => root, path: "/setup", loader: ({ abortController }) => getSetup(abortController.signal, true),
   component: () => <Setup status={setup.useLoaderData()} /> })
 const shell = createRoute({ getParentRoute: () => root, id: "shell", component: Shell })
 const index = createRoute({ getParentRoute: () => shell, path: "/", component: FirstOrg })

@@ -6,15 +6,17 @@
 //   cli org <slug> <name> <owner-email> [--platform | --parent <slug>] [--kind <kind>] | cli member <org-slug> <email> <role>
 //   cli ceiling <org-slug> <json> | cli role-scope <org-slug> <role> org|subtree
 //   cli key rotate [delaySeconds>=86400 | --force <n>]
+import { once } from "node:events"
+import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { getMigrations } from "better-auth/db/migration"
 import { generateRandomString } from "better-auth/crypto"
 import { auth, seedResources } from "./auth.ts"
 import { asActor, pool } from "./db.ts"
-import { migrate, loadCatalog, setCeiling, setPlatformOrg, grantRuntime, ORG_KINDS } from "./acl.ts"
+import { migrate, loadCatalog, setCeiling, setPlatformOrg, grantRuntime, requireRestrictedRole, ORG_KINDS } from "./acl.ts"
 import { addKey, migrateKeys, origin } from "./keys.ts"
 import { hashSecret } from "./guards.ts"
 import { provisionAppFromCLI } from "./engine.ts"
-import { prepareInstallation } from "./bootstrap-owner.ts"
+import { prepareInstallation, sendOwnerInvite, SetupError } from "./bootstrap-owner.ts"
 
 const [cmd, ...a] = process.argv.slice(2)
 const env = process.env
@@ -22,7 +24,7 @@ const flag = (name: string) => a.flatMap((v, i) => (v === name && a[i + 1] ? [a[
 
 // CLI writes are attributed (CONSOLE §4.2) and count as platform-admin actions.
 await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a[0] ?? ""}`.trim(), system: true }, async () => {
-  if (env.RUN_MIGRATIONS !== "0") { // `cli migrate` = only this block (run as the owner/migration role, M6)
+  if (cmd !== "setup-email" && env.RUN_MIGRATIONS !== "0") { // `cli migrate` = only this block (run as the owner/migration role, M6)
     await (await getMigrations(auth.options)).runMigrations()
     await migrate()
     if (cmd === "migrate") await prepareInstallation()
@@ -41,7 +43,43 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     return new Headers({ cookie: res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ") })
   }
 
-  if (cmd === "user") {
+  if (cmd === "setup-email") {
+    if (a.length) throw new Error("setup-email takes no arguments; configure BOOTSTRAP_EMAIL and AWS_REGION in the environment.")
+    let ses: SESv2Client | undefined
+    try {
+      await requireRestrictedRole(false).catch(() => { throw new SetupError(400, "Use the restricted Auth runtime DB role to send setup email.") })
+      // Give the one-shot client resolved values so credential refresh cannot hold the ACL lock.
+      const resolver = new SESv2Client({ maxAttempts: 1 })
+      const [credentials, region] = await Promise.all([resolver.config.credentials(), resolver.config.region()])
+        .catch(() => { throw new SetupError(503, "Check the AWS role and SES region for setup email.") })
+        .finally(() => resolver.destroy())
+      const sender = ses = new SESv2Client({ credentials, region, maxAttempts: 1 })
+      await sendOwnerInvite(async (email, link) => {
+        const signal = AbortSignal.timeout(4000)
+        try {
+          const command = new SendEmailCommand({
+            FromEmailAddress: "noreply@auth.noovoleum.dev",
+            Destination: { ToAddresses: [email] },
+            Content: { Simple: {
+              Subject: { Data: "Set up your Noovoleum Auth owner account" },
+              Body: { Text: { Data: `Open this link to create the first Noovoleum Auth platform owner. It expires in 30 minutes. Do not forward it.\n\n${link}` } },
+            } },
+          })
+          await Promise.race([
+            sender.send(command, { abortSignal: signal }),
+            once(signal, "abort").then(() => { throw signal.reason }),
+          ])
+        } catch {
+          throw new SetupError(503, "Could not send setup email. Check SES identity, region, and permissions.")
+        }
+      })
+      console.log("Setup email sent.")
+    } catch (error) {
+      // Don't log raw DB/SDK errors that might contain connection details or the invite.
+      console.error(error instanceof SetupError ? error.message : "Could not issue setup email.")
+      process.exitCode = 1
+    } finally { ses?.destroy() }
+  } else if (cmd === "user") {
     if (!env.PASSWORD) throw new Error("set PASSWORD env")
     const { user } = await auth.api.createUser({ body: { email: a[0]!, name: a[1]!, password: env.PASSWORD, role: (a[2] ?? "user") as "user" } })
     console.log(user.id)
@@ -127,6 +165,6 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     if (pid !== id) throw new Error(`platform org already pinned: ${pid}`)
     console.log(pid) // idempotent for the same org
   } else {
-    console.log("commands: migrate | user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling")
+    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling")
   }
 }).finally(() => pool.end())

@@ -37,7 +37,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             for width, height, theme in [(1440, 900, "light"), (1440, 900, "dark"), (390, 844, "light"), (390, 844, "dark")]:
                 page = browser.new_page(viewport={"width": width, "height": height}, color_scheme=theme)
                 page.set_default_timeout(3500)
-                page.add_init_script(f"localStorage.theme = {json.dumps(theme)}")
+                page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.route("**/v1/meta", lambda route: route.fulfill(json={
@@ -90,7 +90,52 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page).to_have_url(origin + "/sign-in")
                 expect(password).to_be_visible()
                 page.unroute("**/v1/setup")
+                page.route("**/v1/setup", lambda route: route.fulfill(
+                    status=201 if route.request.method == "POST" else 200,
+                    json={"platform": "Noovoleum", "emailInvite": True},
+                ))
+                page.goto(origin + "/setup")
+                expect(page.get_by_text("Open the setup link sent to the configured email address.", exact=False)).to_be_visible()
+                expect(page.locator("form input")).to_have_count(0)
+                if os.environ.get("AUTH_SCREENSHOTS"):
+                    page.screenshot(path=f"email-landing-{width}-{theme}.png")
+                token = "x" * 43
+                page.route("**/v1/setup/check", lambda route: route.fulfill(json={"email": "owner@example.test"}))
+                # Following a new invite must also work when setup is already open.
+                with page.expect_request("**/v1/setup/check") as check:
+                    page.goto(origin + "/setup#token=" + token)
+                assert check.value.post_data_json == {"token": token}
+                expect(page).to_have_url(origin + "/setup")
+                address = page.get_by_label("Email", exact=True)
+                expect(address).to_have_value("owner@example.test")
+                expect(address).not_to_be_editable()
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                if os.environ.get("AUTH_SCREENSHOTS"):
+                    page.screenshot(path=f"email-form-{width}-{theme}.png")
+                page.get_by_label("Full name", exact=True).fill("Fixture Owner")
+                page.get_by_label("Password", exact=True).fill("fixture-password")
+                page.get_by_label("Confirm password", exact=True).fill("fixture-password")
+                with page.expect_request(lambda request: request.method == "POST" and request.url.endswith("/v1/setup")) as submission:
+                    page.get_by_role("button", name="Create platform owner").click()
+                assert submission.value.post_data_json == {"token": token, "name": "Fixture Owner", "password": "fixture-password"}
+                expect(page.get_by_text("Platform owner created", exact=True)).to_be_visible()
+                page.unroute("**/v1/setup/check")
+                page.route("**/v1/setup/check", lambda route: route.fulfill(status=404, json={}))
+                page.goto("about:blank")
+                page.goto(origin + "/setup#token=" + token)
+                expect(page.get_by_text("This setup link is invalid or expired.", exact=False)).to_be_visible()
+                expect(page.locator("form input")).to_have_count(0)
+                page.unroute("**/v1/setup")
                 page.route("**/v1/setup", lambda route: route.fulfill(status=404, json={"title": "Not Found"}))
+                with page.expect_response(re.compile(r"/v1/setup$")) as status:
+                    page.get_by_role("link", name="Go to sign in", exact=True).click()
+                assert status.value.status == 404
+                expect(page).to_have_url(origin + "/sign-in")
+                expect(sso).to_be_visible()
+                expect(password).to_be_visible()
+                expect(setup).to_have_count(0)
+                if os.environ.get("AUTH_SCREENSHOTS") and (width, theme) in [(1440, "light"), (390, "dark")]:
+                    page.screenshot(path=f"sign-in-setup-closed-{width}-{theme}.png")
                 with page.expect_response(re.compile(r"/v1/setup$")) as status:
                     page.goto(url)
                 assert status.value.status == 404
@@ -99,7 +144,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(setup).to_have_count(0)
                 assert not errors, errors
                 page.close()
-                print(f"PASS {width} {theme}: private form, public setup landing, existing sign-in, SSO payload, and closure", flush=True)
+                print(f"PASS {width} {theme}: email invite form, private fallback, existing sign-in, SSO payload, and closure", flush=True)
     finally:
         server.shutdown()
         thread.join()

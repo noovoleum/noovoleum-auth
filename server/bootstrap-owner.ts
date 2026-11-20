@@ -1,16 +1,25 @@
-import { randomUUID } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import { z } from "zod"
 import { auth } from "./auth.ts"
 import { pathCeiling, PLATFORM_ROLES } from "./acl.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
-import { origin } from "./keys.ts"
+import { issuer, origin } from "./keys.ts"
+import { hashSecret } from "./guards.ts"
 
 const ownerPermissions = PLATFORM_ROLES.platform_owner!
+const emailField = z.string().trim().toLowerCase().max(254).email()
 const input = z.strictObject({
   name: z.string().trim().min(1).max(128),
-  email: z.string().trim().toLowerCase().max(254).email(),
+  email: emailField,
   password: z.string(),
 })
+const tokenField = z.string().regex(/^[A-Za-z0-9_-]{43}$/)
+const inviteInput = input.omit({ email: true }).extend({ token: tokenField })
+const inviteCheck = z.strictObject({ token: tokenField })
+export const bootstrapEmail = process.env.BOOTSTRAP_EMAIL ? emailField.parse(process.env.BOOTSTRAP_EMAIL) : undefined
+// Separate from Better Auth identifiers; reuse its existing expiring verification storage.
+const inviteIdentifier = "noov:bootstrap-owner"
+const inviteHash = (token: string, email: string) => hashSecret(JSON.stringify([issuer, email, token]))
 export class SetupError extends Error {
   constructor(readonly status: number, message: string) { super(message) }
 }
@@ -83,10 +92,50 @@ export const publicSetupStatus = () => readSnapshot(async (c) => {
   return pin && await hasOwnerCeiling(pin.id, c) ? pin : null
 })
 
-export async function createFirstOwner(body: unknown) {
-  const parsed = input.safeParse(body)
-  if (!parsed.success) throw new SetupError(400, "Enter a name, valid email address, and password.")
-  const { name, email, password } = parsed.data
+async function findInvite(c: Reader, token: string, email: string) {
+  return (await c.query<{ id: string }>(`select id from verification where identifier=$1 and value=$2 and "expiresAt">clock_timestamp()`,
+    [inviteIdentifier, inviteHash(token, email)])).rows[0]
+}
+
+export async function checkOwnerInvite(body: unknown) {
+  const parsed = inviteCheck.safeParse(body), email = bootstrapEmail
+  if (!email || !parsed.success) return null
+  return readSnapshot(async (c) => {
+    const pin = await setupPlatform(c)
+    return pin && await hasOwnerCeiling(pin.id, c) && await findInvite(c, parsed.data.token, email) ? { email } : null
+  })
+}
+
+export async function sendOwnerInvite(send: (email: string, link: string) => Promise<void>) {
+  const email = bootstrapEmail
+  if (!email) throw new SetupError(400, "Configure BOOTSTRAP_EMAIL before sending a setup link.")
+  const url = new URL("/setup", origin)
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
+    throw new SetupError(400, "First-time setup requires an HTTPS issuer.")
+  await installTransaction(async (c) => {
+    const pin = await setupPlatform(c)
+    if (!pin) throw new SetupError(404, "First-time setup is not available.")
+    if (!await hasOwnerCeiling(pin.id, c)) throw new SetupError(409, "The platform permission ceiling must allow every owner capability.")
+    if ((await c.query(`select 1 from "user" where lower(email)=$1`, [email])).rowCount)
+      throw new SetupError(409, "BOOTSTRAP_EMAIL must be unused in Auth.")
+    const token = randomBytes(32).toString("base64url")
+    url.hash = new URLSearchParams({ token }).toString()
+    await c.query(`delete from verification where identifier=$1`, [inviteIdentifier])
+    await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt")
+      values($1,$2,$3,clock_timestamp()+interval '30 minutes',now(),now())`, [randomUUID(),inviteIdentifier,inviteHash(token,email)])
+    // ponytail: one bounded SES call under the existing ACL lock. Split issuance/transport only if operator sends become frequent.
+    await send(email, url.href)
+  })
+}
+
+export async function createFirstOwner(body: unknown, invited = false) {
+  const parsed = (invited ? inviteInput : input).safeParse(body)
+  // Misses must never take the shared ACL write lock. Recheck under the lock before consuming.
+  if (invited && !await checkOwnerInvite(body && typeof body === "object" && "token" in body ? { token: body.token } : null))
+    throw new SetupError(404, "This setup link is invalid or expired.")
+  if (!parsed.success) throw new SetupError(400, invited ? "Enter a name and password." : "Enter a name, valid email address, and password.")
+  const { name, password } = parsed.data
+  const email = "email" in parsed.data ? parsed.data.email : bootstrapEmail!
   const credential = (await auth.$context).password
   if (password.length < credential.config.minPasswordLength || password.length > credential.config.maxPasswordLength)
     throw new SetupError(400, `Use ${credential.config.minPasswordLength}–${credential.config.maxPasswordLength} characters for the password.`)
@@ -96,8 +145,13 @@ export async function createFirstOwner(body: unknown) {
     if (!await hasOwnerCeiling(pin.id, c)) throw new SetupError(409, "The platform permission ceiling must allow every owner capability.")
     if ((await c.query(`select 1 from "user" where lower(email)=$1`, [email])).rowCount)
       throw new SetupError(409, "That email is already in use. Use a separate local account.")
+    if ("token" in parsed.data) {
+      const invite = await findInvite(c, parsed.data.token, email)
+      if (!invite || !(await c.query(`delete from verification where id=$1 and "expiresAt">clock_timestamp()`, [invite.id])).rowCount)
+        throw new SetupError(404, "This setup link is invalid or expired.")
+    }
     const userId = randomUUID(), hash = await credential.hash(password)
-    await c.query(`insert into "user"(id,name,email,"emailVerified","createdAt","updatedAt",role) values($1,$2,$3,false,now(),now(),'user')`, [userId,name,email])
+    await c.query(`insert into "user"(id,name,email,"emailVerified","createdAt","updatedAt",role) values($1,$2,$3,$4,now(),now(),'user')`, [userId,name,email,invited])
     await c.query(`insert into account(id,"accountId","providerId","userId",password,"createdAt","updatedAt") values($1,$2,'credential',$2,$3,now(),now())`, [randomUUID(),userId,hash])
     await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(),pin.id,userId])
     await c.query(`insert into acl_audit(actor,what,detail) values('system:installation','bootstrap-owner',$1)`, [JSON.stringify({orgId: pin.id,userId})])
