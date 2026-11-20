@@ -31,7 +31,6 @@ const REG_DIR = `${PROOF_TMP}/noov-registry-${REG_PORT}`
 let registryServer: ReturnType<typeof Bun.spawn> | undefined
 const registryMode = (mode: string, body: unknown) => Bun.write(`${REG_DIR}/mode.json`,JSON.stringify({mode,body}))
 const PGC = `noov-proofs-pg-${PG_PORT}`
-const PRIVATE = `http://127.0.0.1:${PORT + 3000}`
 const APP_ROLE = "noov_app" // M6: runtime role (DML only); the postgres superuser plays the migration role
 const PW = "correct-horse-battery"
 // Two service hosts on one auth server (§6.1a). *.localhost resolves to loopback; Host header routing picks the alias.
@@ -47,7 +46,7 @@ const env: Record<string, string> = {
   BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "http",
-  SETUP_PORT: "0", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0",
+  COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0",
 }
 const appUrl = () => env.DATABASE_URL.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
 const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
@@ -60,6 +59,8 @@ const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
 const NODE = process.env.NODE_BIN ?? "node"
 const cli = (...args: string[]) => sh([NODE, "dist/server/server/cli.js", ...args])
 let server: ReturnType<typeof Bun.spawn> | undefined
+let setupCode: string
+const findSetupCode = (log: string) => log.match(/^\{"message":"First-time setup code","secret":"([A-Za-z0-9_-]{32})"\}$/m)?.[1] ?? ""
 let db: pg.Pool
 const q = async <T = any>(sql: string, v: unknown[] = []) => (await db.query(sql, v)).rows as T[]
 /** Fixture writes follow the same attribution rule as everything else (privileged tables refuse anonymous writes). */
@@ -191,13 +192,15 @@ beforeAll(async () => {
   env.NODE_EXTRA_CA_CERTS=`${REG_DIR}/cert.pem`
   env.REGISTRY_EGRESS_PINS=JSON.stringify({[`registry.test:${REG_PORT}`]:"127.0.0.1"})
   // M6: the server runs as the runtime role and does no DDL (cli above ran the migrations as the owner role).
-  server = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", SETUP_PORT: String(PORT + 3000) }, stdout: Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`), stderr: "inherit" })
+  const log = Bun.file(`${PROOF_TMP}/noov-proofs-server-${PORT}.log`)
+  server = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" }, stdout: log, stderr: "inherit" })
   for (let i = 0; ; i++) {
     const ok = await fetch(`${BASE}/healthz`).then((r) => r.ok).catch(() => false)
     if (ok) break
     if (i > 120) throw new Error("server did not start")
     await Bun.sleep(250)
   }
+  setupCode = findSetupCode(await log.text())
   // Apps register their permissions over the real machine-token path.
   for (const [c, app, perms] of [[nexus, "nexus", { box: ["read", "command"] }], [warden, "warden", { run: ["read"] }]] as const) {
     const t = await token(c, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
@@ -231,9 +234,9 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
   const host = new URL(ORIGIN).host
   const emails = ["first-owner@noov.test", "second-owner@noov.test"]
   const path = "/v1/setup"
-  const setup = (init?: RequestInit) => fetch(`${PRIVATE}${path}`, init)
-  const bootstrap = (email: string, origin = PRIVATE) => setup({
-    method: "POST", headers: { ...json(0), origin },
+  const setup = (init?: RequestInit) => req(host, path, init)
+  const bootstrap = (email: string, origin = ORIGIN, code = setupCode) => setup({
+    method: "POST", headers: { ...json(0), origin, "x-setup-code": code },
     body: JSON.stringify({ email, name: "Setup Owner", password: PW }),
   })
   const users = () => q<{id: string; email: string; role: string; emailVerified: boolean}>(`select id,email,role,"emailVerified" from "user" where email=any($1)`, [emails])
@@ -242,12 +245,12 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     ceiling: await q(`select resource,action from acl_org_ceiling where org_id=$1 order by resource,action`, [platform]),
   })
   try {
+    expect((await req(host, "/", { headers: { accept: "text/html" } })).headers.get("location")).toBe("/setup")
+    expect(setupCode.length).toBe(32)
     expect(await (await setup()).json()).toEqual({ platform: "Noovoleum" })
-    expect((await req(host, path)).status).toBe(404)
-    expect((await req(new URL(PRIVATE).host, path, { method: "POST", headers: { ...json(0), origin: PRIVATE },
-      body: JSON.stringify({ email: emails[0], name: "Setup Owner", password: PW }) })).status).toBe(404)
+    expect((await bootstrap(emails[0]!, ORIGIN, "")).status).toBe(403)
+    expect((await bootstrap(emails[0]!, ORIGIN, "!".repeat(32))).status).toBe(403)
     expect((await bootstrap(emails[0]!, "https://other.test")).status).toBe(403)
-    expect((await setup({ headers: { host } })).status).toBe(404)
     expect(await users()).toEqual([])
     expect((await req(A_HOST, path)).status).toBe(404)
     for (const retired of ["/apps", "/apps/", "/apps/nexus/cb"])
@@ -328,9 +331,10 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
   const origin = `http://localhost:${port}`
   const config = { BETTER_AUTH_URL: origin, ISSUER: `${origin}/api/auth`, PORT: String(port), ALLOWED_HOSTS: `localhost:${port}`, COOKIE_DOMAIN: "", TRUSTED_ORIGINS: origin }
   let runtime: ReturnType<typeof Bun.spawn> | undefined
-  const installer = `http://127.0.0.1:${port + 3000}`
+  const log = Bun.file(`${PROOF_TMP}/noov-proofs-install-${port}.log`)
   async function start() {
-    runtime = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, ...config, DATABASE_URL: `postgres://${APP_ROLE}:${APP_ROLE}-pw@${url.host}/${database}`, RUN_MIGRATIONS: "0", SETUP_PORT: String(port + 3000), AUTHENTIK_ISSUER: "", ZITADEL_ISSUER: "" }, stdout: "ignore", stderr: "inherit" })
+    await Bun.write(log, "")
+    runtime = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, ...config, DATABASE_URL: `postgres://${APP_ROLE}:${APP_ROLE}-pw@${url.host}/${database}`, RUN_MIGRATIONS: "0", AUTHENTIK_ISSUER: "", ZITADEL_ISSUER: "" }, stdout: log, stderr: "inherit" })
     for (let i = 0; i < 40; i++) {
       if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) return
       if (runtime.exitCode !== null) break
@@ -344,13 +348,14 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
   try {
     await sh([NODE, "dist/server/server/cli.js", "migrate"], { ...config, DATABASE_URL: url.href, RUN_MIGRATIONS: "1" })
     const owner = { email: "setup@noov.test", name: "Setup Owner", password: PW }
-    const setup = () => fetch(`${installer}/v1/setup`)
-    const bootstrap = (body: unknown = owner) => fetch(`${installer}/v1/setup`, {
-      method: "POST", headers: { ...json(0), origin: installer }, body: JSON.stringify(body),
-    })
     await start()
-    expect((await request("/v1/setup")).status).toBe(404)
-    expect((await fetch(installer, { redirect: "manual" })).headers.get("location")).toBe("/setup")
+    const code = findSetupCode(await log.text())
+    const setup = () => request("/v1/setup")
+    const bootstrap = (body: unknown = owner) => request("/v1/setup", {
+      method: "POST", headers: { ...json(0), "x-setup-code": code }, body: JSON.stringify(body),
+    })
+    expect((await request("/", { redirect: "manual" })).headers.get("location")).toBe("/setup")
+    expect(code.length).toBe(32)
     expect(await (await setup()).json()).toEqual({ platform: "Noovoleum" })
     expect((await bootstrap({ ...owner, role: "admin" })).status).toBe(400)
     expect((await bootstrap({ ...owner, name: "x".repeat(4500) })).status).toBe(400)
@@ -372,6 +377,12 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     await fresh.query(`alter table acl_audit drop constraint fixture_reject_bootstrap_receipt`)
     expect((await bootstrap()).status).toBe(201)
     expect((await setup()).status).toBe(404)
+    expect((await request("/", { redirect: "manual" })).headers.get("location")).toBeNull()
+    runtime?.kill()
+    await runtime?.exited
+    await start()
+    expect((await log.text()).includes("First-time setup code")).toBe(false)
+    expect((await bootstrap()).status).toBe(404)
     const login = await request("/api/auth/sign-in/email", { method: "POST", headers: json(0), body: JSON.stringify({ email: owner.email, password: PW }) })
     expect(login.status).toBe(200)
     const headers = { cookie: login.headers.getSetCookie().map((s) => s.split(";", 1)[0]).join("; ") }

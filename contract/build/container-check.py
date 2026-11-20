@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import urllib.parse
 import urllib.error
 
 
@@ -50,7 +51,7 @@ def check(image, platform):
         # Upgrade-path command must run from the image, too; existing pin is idempotent.
         cli('platform', 'noovoleum')
         runtime = {**env, 'DATABASE_URL': f'postgres://auth_ci_runtime:{runtime_password}@{pg}:5432/postgres',
-                   'DB_POOL_MAX': '2', 'PORT': '3998', 'SETUP_PORT': '80'}
+                   'DB_POOL_MAX': '2', 'PORT': '3998'}
         run('docker', 'run', '-d', '--rm', '--platform', platform, '--name', app,
             '--network', network, '-p', '127.0.0.1::3998', *docker_env(runtime), image)
         port = run('docker', 'port', app, '3998/tcp').rsplit(':', 1)[1]
@@ -69,22 +70,21 @@ def check(image, platform):
                 time.sleep(.25)
         else:
             raise AssertionError('restricted image runtime not healthy')
+        host = {'Host': urllib.parse.urlsplit(origin).netloc}
+        req = urllib.request.Request(base + '/v1/setup', headers=host)
+        with urllib.request.urlopen(req, timeout=3) as r:
+            assert r.status == 200 and r.headers['Cache-Control'] == 'no-store'
+            assert json.load(r) == {'platform': 'Noovoleum'}
+        sections = run('docker', 'logs', app, stderr=subprocess.STDOUT).splitlines()
+        entries = [json.loads(line) for line in sections if line.startswith('{"message":"First-time setup code",')]
+        assert len(entries) == 1 and len(entries[0]['secret']) == 32
+        req = urllib.request.Request(req.full_url, method='POST', headers={**host, 'Origin': origin})
         try:
-            get('/v1/setup')
-            raise AssertionError('setup must not be available on the public port')
+            urllib.request.urlopen(req, timeout=3)
+            raise AssertionError('setup must require the startup code')
         except urllib.error.HTTPError as e:
-            assert e.code == 404
-        setup = run('docker', 'exec', app, 'node', '-e',
-                    'const url = "http://127.0.0.1/v1/setup"; (async () => {'
-                    'const r = await fetch(url); console.log(r.status, await r.text());'
-                    'const post = await fetch(url, {method: "POST", headers: {origin: new URL(url).origin}});'
-                    'console.log(post.status)})()')
-        status_and_body, post_status = setup.splitlines()
-        status, body = status_and_body.split(' ', 1)
-        assert status == '200', f'private setup GET returned {status}'
-        assert json.loads(body) == {'platform': 'Noovoleum'}
-        assert post_status == '400', f'empty private setup POST returned {post_status}'
-        assert b'<html' in get('/', 'text/html').lower()
+            assert e.code == 403 and json.load(e)['code'] == 'invalid_setup_code'
+        assert b'<html' in get('/setup', 'text/html').lower()
         assert len(get('/scalar.js', '*/*')) > 1000
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):

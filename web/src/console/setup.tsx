@@ -26,7 +26,7 @@ export function Setup({ platform }: { platform: string | null }) {
           <CardTitle className="text-xl">{complete ? "Platform owner created" : platform ? "Create the first platform owner" : "Setup is unavailable"}</CardTitle>
           <CardDescription>{complete ? "Sign in with the local account you just created." : platform
             ? `Set up the first super admin for ${platform}. This account signs in without SSO.`
-            : "First-time setup is only available on the private installer connection before a platform owner is configured."}</CardDescription>
+            : "First-time setup is no longer available."}</CardDescription>
         </CardHeader>
         <CardContent>
           {complete || !platform ? <Button asChild className="w-full"><a href="/sign-in">Go to sign in</a></Button> : (
@@ -38,7 +38,7 @@ export function Setup({ platform }: { platform: string | null }) {
               setBusy(true)
               setError("")
               try {
-                const response = await fetch("/v1/setup", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: fields.get("name"), email: fields.get("email"), password }) })
+                const response = await fetch("/v1/setup", { method: "POST", headers: { "content-type": "application/json", "x-setup-code": String(fields.get("setupCode")).trim() }, body: JSON.stringify({ name: fields.get("name"), email: fields.get("email"), password }) })
                 if (!response.ok) {
                   const problem = await response.json().catch(() => null) as { detail?: string } | null
                   setError(problem?.detail ?? "Could not complete setup. Try again.")
@@ -50,6 +50,10 @@ export function Setup({ platform }: { platform: string | null }) {
               finally { setBusy(false) }
             }}>
               <FieldGroup className="gap-4">
+                <Field><FieldLabel htmlFor="setup-code">Setup code</FieldLabel>
+                  <Input id="setup-code" name="setupCode" type="password" autoComplete="off" spellCheck={false} maxLength={32} aria-describedby="setup-code-help" required />
+                  <FieldDescription id="setup-code-help">Copy the code from the current server startup log.</FieldDescription>
+                </Field>
                 <Field><FieldLabel htmlFor="setup-name">Full name</FieldLabel>
                   <Input id="setup-name" name="name" autoComplete="name" maxLength={128} required />
                 </Field>

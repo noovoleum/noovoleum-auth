@@ -74,12 +74,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page).to_have_url(origin + "/setup")
                 expect(page).to_have_title("Noovoleum Auth")
                 expect(page.get_by_text("Create the first platform owner", exact=True)).to_be_visible()
-                expect(page.get_by_label("Installation key", exact=True)).to_have_count(0)
+                expect(page.get_by_label("Setup code", exact=True)).to_have_attribute("type", "password")
                 page.goto(origin + "/")
                 expect(page).to_have_url(origin + "/setup")
                 expect(page.get_by_role("button", name="Create platform owner", exact=True)).to_be_visible()
                 if os.environ.get("AUTH_SCREENSHOTS"):
                     page.screenshot(path=f"private-setup-{width}-{theme}.png", full_page=True)
+                page.get_by_label("Setup code", exact=True).fill("fixture-code")
+                page.get_by_label("Full name", exact=True).fill("Fixture Owner")
+                page.get_by_label("Email", exact=True).fill("owner@example.test")
+                for field in ("Password", "Confirm password"):
+                    page.get_by_label(field, exact=True).fill("fixture-owner-password")
+                page.route("**/v1/setup", lambda route: route.fulfill(status=201))
+                with page.expect_request(lambda r: r.url.endswith("/v1/setup") and r.method == "POST") as submission:
+                    page.get_by_role("button", name="Create platform owner", exact=True).click()
+                assert submission.value.headers.get("x-setup-code") == "fixture-code"
+                assert "setupCode" not in submission.value.post_data_json
+                expect(page.get_by_text("Platform owner created", exact=True)).to_be_visible()
                 page.unroute("**/v1/setup")
                 page.route("**/v1/setup", lambda route: route.fulfill(status=404, json={"title": "Not Found"}))
                 with page.expect_response(re.compile(r"/v1/setup$")) as status:
