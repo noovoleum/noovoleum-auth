@@ -6,6 +6,7 @@ import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVeri
 import pg from "pg"
 import { tmpdir } from "node:os"
 import { resolve } from "node:path"
+import { pathToFileURL } from "node:url"
 
 // External mode accepts only an owned, empty, loopback-forwarded disposable fixture descriptor.
 const externalFixture = process.env.PROOFS_PG_FIXTURE
@@ -192,8 +193,12 @@ beforeAll(async () => {
   env.NODE_EXTRA_CA_CERTS=`${REG_DIR}/cert.pem`
   env.REGISTRY_EGRESS_PINS=JSON.stringify({[`registry.test:${REG_PORT}`]:"127.0.0.1"})
   // M6: the server runs as the runtime role and does no DDL (cli above ran the migrations as the owner role).
+  // The server-proofs CI job does not build the console. Exercise the real static fallback with a fixture.
+  const web = `${REG_DIR}/web`
+  await mkdir(web)
+  await Bun.write(`${web}/index.html`, "<!doctype html><title>Auth proof console</title>")
   const log = Bun.file(`${PROOF_TMP}/noov-proofs-server-${PORT}.log`)
-  server = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" }, stdout: log, stderr: "inherit" })
+  server = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", WEB_ROOT: pathToFileURL(web).href }, stdout: log, stderr: "inherit" })
   for (let i = 0; ; i++) {
     const ok = await fetch(`${BASE}/healthz`).then((r) => r.ok).catch(() => false)
     if (ok) break
@@ -251,6 +256,7 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     expect(consolePage.status).toBe(200)
     expect(consolePage.headers.get("content-type")).toContain("text/html")
     expect(consolePage.headers.get("cache-control")).toBe("no-store")
+    expect(await consolePage.text()).toContain("<title>Auth proof console</title>")
     expect(setupCode.length).toBe(32)
     expect(await (await setup()).json()).toEqual({ platform: "Noovoleum" })
     expect((await bootstrap(emails[0]!, ORIGIN, "")).status).toBe(403)
