@@ -22,6 +22,8 @@ const env = process.env
 const webRoot = fileURLToPath(new URL(env.WEB_ROOT ?? "../../web", import.meta.url))
 
 const db = <A>(f: () => Promise<A>) => Effect.promise(f)
+const getSession = (req: HttpServerRequest.HttpServerRequest, disableRefresh = false) =>
+  db(() => auth.api.getSession({ headers: new Headers(req.headers as Record<string, string>), query: { disableRefresh } }))
 
 // ---- middleware implementations -------------------------------------------------------------
 
@@ -30,7 +32,7 @@ const SessionAuthLive = Layer.succeed(SessionAuth)({
   session: (httpEffect) =>
     Effect.gen(function*() {
       const req = yield* HttpServerRequest.HttpServerRequest
-      const s = yield* db(() => auth.api.getSession({ headers: new Headers(req.headers as Record<string, string>) }))
+      const s = yield* getSession(req)
       if (!s) return yield* new Unauthorized({ message: "Sign in first" })
       const u = s.user as { id: string; email: string; name: string; role?: string | null }
       return yield* Effect.provideService(httpEffect, CurrentUser, { id: u.id, email: u.email, name: u.name, platformAdmin: yield* db(() => platformCapability(u.id,"auth:platform:read")) })
@@ -267,18 +269,25 @@ const setupUnavailable = () => problem(404, "not_found", "First-time setup is no
 const setupPort = Number(env.SETUP_PORT ?? 3997)
 if (!Number.isInteger(setupPort) || setupPort < 0 || setupPort > 65535) throw new Error("Invalid SETUP_PORT")
 const setupUrl = new URL(`http://127.0.0.1:${setupPort}`)
+const setupHost = new URL(origin).host
+const setupInfo = (installer?: string) => db(async () => {
+  try {
+    const platform = await setupStatus()
+    return platform ? HttpServerResponse.jsonUnsafe({ platform: platform.name, installer }, { headers: { "cache-control": "no-store" } }) : setupUnavailable()
+  } catch {
+    console.error("First-time setup status check failed")
+    return problem(503, "unavailable", "Could not check first-time setup. Try again.")
+  }
+})
 const setupRequest = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(function*() {
   if (req.headers.host !== setupUrl.host) return setupUnavailable()
-  if (req.method === "POST" && req.headers.origin !== setupUrl.origin) return problem(403, "invalid_origin")
-  const body = req.method === "POST" && req.headers["content-type"]?.split(";", 1)[0] === "application/json"
+  if (req.method === "GET") return yield* setupInfo()
+  if (req.headers.origin !== setupUrl.origin) return problem(403, "invalid_origin")
+  const body = req.headers["content-type"]?.split(";", 1)[0] === "application/json"
     ? yield* req.json.pipe(Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.kibibytes(4)), Effect.orElseSucceed(() => null))
     : null
   return yield* db(async () => {
     try {
-      if (req.method === "GET") {
-        const platform = await setupStatus()
-        return platform ? HttpServerResponse.jsonUnsafe({ platform: platform.name }, { headers: { "cache-control": "no-store" } }) : setupUnavailable()
-      }
       await createFirstOwner(body)
       return HttpServerResponse.empty({ status: 201, headers: { "cache-control": "no-store" } })
     } catch (error) {
@@ -309,7 +318,8 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
   // Lax OIDC clients look for discovery at the origin root.
   yield* router.add("GET", "/.well-known/openid-configuration", HttpServerResponse.redirect(`${issuer}/.well-known/openid-configuration`, { status: 307 }))
-  yield* router.add("GET", "/v1/setup", () => Effect.sync(setupUnavailable))
+  yield* router.add("GET", "/v1/setup", (req) => setupPort && req.headers.host === setupHost
+    ? setupInfo(setupUrl.origin) : Effect.sync(setupUnavailable))
   yield* router.add("POST", "/v1/setup", () => Effect.sync(setupUnavailable))
   yield* router.add("GET", "/healthz", HttpServerResponse.text("ok"))
   yield* router.add("GET", "/docs", HttpServerResponse.redirect("/dev/api", { status: 302 }))
@@ -319,9 +329,14 @@ const Security = HttpRouter.middleware(
   (app) => Effect.gen(function*() {
     const req = yield* HttpServerRequest.HttpServerRequest
     const path = new URL(req.url, origin).pathname
+    const setupPending = setupPort !== 0 && req.method === "GET" && path === "/" && req.headers.host === setupHost
+      && (yield* db(setupStatus))
+    const signedIn = setupPending && req.headers.cookie && (yield* getSession(req, true))
     // Retired demo URLs must not fall through to the SPA or an OAuth callback.
-    const res = /^\/apps(?:\/|$)/.test(path) ? HttpServerResponse.empty({ status: 404 }) : yield* app
+    const res = setupPending && !signedIn ? HttpServerResponse.redirect("/setup", { status: 302 })
+      : /^\/apps(?:\/|$)/.test(path) ? HttpServerResponse.empty({ status: 404 }) : yield* app
     return HttpServerResponse.setHeaders(res, {
+      ...(setupPending && { "cache-control": "no-store" }),
       "x-content-type-options": "nosniff",
       "referrer-policy": "strict-origin-when-cross-origin",
       "x-frame-options": "DENY",

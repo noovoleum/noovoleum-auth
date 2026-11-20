@@ -7,6 +7,7 @@ import sys
 import time
 import urllib.request
 import urllib.error
+import urllib.parse
 
 
 def run(*args, **kwargs):
@@ -69,11 +70,10 @@ def check(image, platform):
                 time.sleep(.25)
         else:
             raise AssertionError('restricted image runtime not healthy')
-        try:
-            get('/v1/setup')
-            raise AssertionError('setup must not be available on the public port')
-        except urllib.error.HTTPError as e:
-            assert e.code == 404
+        public_setup = urllib.request.Request(base + '/v1/setup', headers={'Host': urllib.parse.urlsplit(origin).netloc})
+        with urllib.request.urlopen(public_setup, timeout=3) as r:
+            assert r.headers['Cache-Control'] == 'no-store'
+            assert json.load(r) == {'platform': 'Noovoleum', 'installer': 'http://127.0.0.1'}
         setup = run('docker', 'exec', app, 'node', '-e',
                     'const url = "http://127.0.0.1/v1/setup"; (async () => {'
                     'const r = await fetch(url); console.log(r.status, await r.text());'
