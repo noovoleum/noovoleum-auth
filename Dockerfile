@@ -6,6 +6,7 @@ RUN bun install --frozen-lockfile
 COPY . .
 RUN bun run build && test -s dist/web/index.html && test -s dist/web/scalar.js \
     && test -s dist/server/server/cli.js \
+    && test ! -e dist/web/apps.html && test ! -e dist/server/demo \
     && test -z "$(find dist -name '*.node' -print -quit)"
 
 # Target-platform stage is COPY-only: no QEMU or build-host native dependencies.

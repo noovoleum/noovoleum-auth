@@ -1,5 +1,6 @@
 import { createRootRoute, createRoute, createRouter, Navigate, Outlet } from "@tanstack/react-router"
 import { SignIn } from "./sign-in"
+import { Setup, getSetup } from "./setup"
 import { Shell, FirstOrg } from "./shell"
 import { Overview } from "./pages/overview"
 import { Members } from "./pages/members"
@@ -15,6 +16,8 @@ import { DocsPage } from "./dev/docs"
 
 const root = createRootRoute({ component: Outlet })
 const signIn = createRoute({ getParentRoute: () => root, path: "/sign-in", component: SignIn })
+const setup = createRoute({ getParentRoute: () => root, path: "/setup", loader: ({ abortController }) => getSetup(abortController.signal),
+  component: () => <Setup platform={setup.useLoaderData()} /> })
 const shell = createRoute({ getParentRoute: () => root, id: "shell", component: Shell })
 const index = createRoute({ getParentRoute: () => shell, path: "/", component: FirstOrg })
 const org = createRoute({ getParentRoute: () => shell, path: "/orgs/$orgId" })
@@ -23,7 +26,6 @@ const overview = createRoute({ getParentRoute: () => org, path: "/overview", com
 const members = createRoute({ getParentRoute: () => org, path: "/members", component: () => <Members orgId={org.useParams().orgId} /> })
 const roles = createRoute({ getParentRoute: () => org, path: "/roles", component: () => <Roles orgId={org.useParams().orgId} /> })
 const ceiling = createRoute({ getParentRoute: () => org, path: "/ceiling", component: () => <CeilingPage orgId={org.useParams().orgId} /> })
-// /apps is reserved for the demo service at the QA ingress.
 const apps = createRoute({ getParentRoute: () => shell, path: "/registered-apps", component: AppsPage })
 const audit = createRoute({ getParentRoute: () => shell, path: "/audit", component: AuditPage })
 // Nexus-parity dev section: shown in all builds (owner-approved 2026-11-17 —
@@ -35,7 +37,7 @@ const devDocs = createRoute({ getParentRoute: () => devLayout, path: "/docs", co
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, devLayout.addChildren([devIndex, devDesign, devDocs, devApi]), shell.addChildren([index, org.addChildren([orgIndex, overview, members, roles, ceiling]), apps, audit])]),
+  routeTree: root.addChildren([signIn, setup, devLayout.addChildren([devIndex, devDesign, devDocs, devApi]), shell.addChildren([index, org.addChildren([orgIndex, overview, members, roles, ceiling]), apps, audit])]),
   defaultPreload: "intent",
 })
 

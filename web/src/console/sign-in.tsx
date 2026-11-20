@@ -1,6 +1,8 @@
 // login-03 block, adapted: password + Noovoleum staff SSO. Also the OAuth login page: it posts the signed
 // authorize query back so the flow resumes at the app that asked.
-import { useState } from "react"
+import { useEffect, useState } from "react"
+import { Navigate } from "@tanstack/react-router"
+import { getSetup } from "./setup"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { ShieldCheck } from "lucide-react"
@@ -38,6 +40,13 @@ export function SignIn() {
   const [error, setError] = useState<string>()
   const client = new URLSearchParams(signedQuery()).get("client_id")
   const sso = AsyncResult.isSuccess(meta) && meta.value.sso
+  const [setup, setSetup] = useState(false)
+  useEffect(() => {
+    const controller = new AbortController()
+    getSetup(controller.signal).then((platform) => setSetup(!!platform)).catch(() => {})
+    return () => controller.abort()
+  }, [])
+  if (setup) return <Navigate to="/setup" replace />
 
   const run = (f: () => Promise<void>) => {
     setBusy(true)

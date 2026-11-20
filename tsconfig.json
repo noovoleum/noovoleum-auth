@@ -29,7 +29,6 @@
   },
   "include": [
     "server",
-    "demo",
     "shared",
     "web/src",
     "packages/ui/src",

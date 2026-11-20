@@ -8,8 +8,6 @@
 !server/**
 !shared/
 !shared/**
-!demo/
-!demo/**
 !web/
 !web/**
 !packages/

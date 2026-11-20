@@ -1,4 +1,4 @@
-// Admin bootstrap. Secrets via env only, never argv.
+// Admin CLI. Secrets via env only, never argv.
 //   PASSWORD=... cli user <email> <name> [admin]
 //   ADMIN_EMAIL=... PASSWORD=... RESOURCE=<audience> cli client <name> <redirect_uri>...   -> {"client_id","client_secret"}
 //   ADMIN_EMAIL=... PASSWORD=... cli app create <app> --audience <url> [--redirect <uri>]...  -> {"app","client_id","client_secret"}
@@ -14,6 +14,7 @@ import { migrate, loadCatalog, setCeiling, setPlatformOrg, grantRuntime, ORG_KIN
 import { addKey, migrateKeys, origin } from "./keys.ts"
 import { hashSecret } from "./guards.ts"
 import { provisionAppFromCLI } from "./engine.ts"
+import { prepareInstallation } from "./bootstrap-owner.ts"
 
 const [cmd, ...a] = process.argv.slice(2)
 const env = process.env
@@ -24,6 +25,7 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
   if (env.RUN_MIGRATIONS !== "0") { // `cli migrate` = only this block (run as the owner/migration role, M6)
     await (await getMigrations(auth.options)).runMigrations()
     await migrate()
+    if (cmd === "migrate") await prepareInstallation()
     await migrateKeys()
     await seedResources()
     await grantRuntime()
@@ -127,5 +129,4 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
   } else {
     console.log("commands: migrate | user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling")
   }
-})
-await pool.end()
+}).finally(() => pool.end())

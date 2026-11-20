@@ -114,9 +114,6 @@ function AppSidebar() {
                 <Link to="/dev/api"><BookOpen /><span>API docs</span></Link>
               </SidebarMenuButton>
             </SidebarMenuItem>
-            <SidebarMenuItem>
-              <SidebarMenuButton asChild tooltip="Demo services"><a href="/apps/"><Boxes /><span>Demo services</span></a></SidebarMenuButton>
-            </SidebarMenuItem>
           </SidebarMenu>
         </SidebarGroup>
       </SidebarContent>
@@ -260,7 +257,6 @@ function Jump() {
             <CommandItem onSelect={() => go(() => navigate({ to: "/registered-apps" }))}><LayoutGrid /> Registered apps</CommandItem>
             {me.user.platformAdmin && <CommandItem onSelect={() => go(() => navigate({ to: "/audit" }))}><History /> Audit log</CommandItem>}
             <CommandItem onSelect={() => go(() => (location.href = "/docs"))}><BookOpen /> API docs</CommandItem>
-            <CommandItem onSelect={() => go(() => (location.href = "/apps/"))}><Boxes /> Demo services</CommandItem>
           </CommandGroup>
         </CommandList>
       </CommandDialog>

@@ -19,6 +19,14 @@ Services (Nexus, Warden, ucoapp admin, …) are plain OIDC clients:
 | `APP_DB_ROLE` / `RUN_MIGRATIONS` | runtime DB role granted DML only; `RUN_MIGRATIONS=0` when the server runs as it (`cli migrate` runs as the owner role) |
 | `ZITADEL_ISSUER`, `ZITADEL_CLIENT_ID`, `ZITADEL_CLIENT_SECRET` or `AUTHENTIK_ISSUER`, `AUTHENTIK_CLIENT_ID`, `AUTHENTIK_CLIENT_SECRET` | optional staff SSO (Zitadel takes precedence; issuer without id/secret fails boot) |
 
+## First installation
+
+1. Generate an installation key (32 random bytes, lowercase hex) directly into the deployment secret store. Inject it as `BOOTSTRAP_SETUP_KEY`; never put it in a URL or logs. On a fresh database, include the key in the normal schema provisioning step (`cli migrate` as the migration role, or development auto-migration). That step pins the `noovoleum` platform and seeds only its system owner permissions. It does not create an account. Start the restricted runtime with the same key and `RUN_MIGRATIONS=0`.
+2. Open Auth on its canonical HTTPS origin. Sign-in redirects to `/setup` while setup is available. Enter the installation key and the first owner's name, new local email, and password. This is not public signup, staff SSO, or a password for an existing account.
+3. Sign in with the new local account. Verify `/v1/me` reports `platformAdmin: true`, and remove the installation key from runtime configuration. Setup closes as soon as the account and its audit receipt commit; deleting the owner does not reopen it. This is not an owner-recovery or MFA enrollment flow.
+
+For an existing pinned deployment with no owner or bootstrap receipt, configure only the runtime key: no schema changes or reset are needed. Setup preserves the current platform and ceiling and refuses to grant the role if any owner capability is missing. A missing pin on a populated database requires restoring the original configuration; setup will not substitute a new organization.
+
 ## Admin
 No self sign-up. Passwords go via env, never argv.
 ```sh
@@ -43,8 +51,7 @@ Effect 4 `HttpApi` server on Node (bundled by bun), Better Auth mounted at `/api
 - `shared/api.ts`: the `/v1` contract. Server handlers, the console's typed client (AtomHttpApi) and `/v1/openapi.json` all come from it.
 - `shared/guide.ts`: the integration guide shown at the top of `/docs` (login, session renewal, logout, which flow to use).
 - `server/`: `main.ts` (HTTP), `auth.ts` (Better Auth config), `acl.ts` (catalog, ceiling, role guard, token claims), `cli.ts`.
-- `demo/bff.ts`: the reference backend-for-frontend every real app should copy (confidential client, PKCE, server-side tokens, single-flight refresh with rotation, revoke + end-session on logout).
-- `web/`: two SPAs, the console (`index.html`) and the demo services (`apps.html`).
+- `web/`: the Auth console (`index.html`). OAuth integration fixtures run in tests; the image does not ship a demo service.
 
 ## Package versions and publishing
 
@@ -60,7 +67,7 @@ standalone Node 24 server/CLI and web assets. The container runs as `node`.
 `DB_POOL_MAX` defaults to 10 and accepts integers 1–100; the planned nonprod runtime
 uses 2 plus one dedicated LISTEN connection. Owner migrations use pool 1 while runtime is quiesced.
 
-The old demo scripts and `deploy/fxcluster` are historical, operator-only material,
+`deploy/fxcluster` contains historical deployment evidence,
 not the company deployment path. No development runtime is permitted on Terminus;
 fxbuilder/fxcompute remain suspended. Existing private runtime configuration must
 not be overwritten with examples or the planned company issuer. UI mockups remain
