@@ -1,7 +1,6 @@
 // login-03 block, adapted: password + Noovoleum staff SSO. Also the OAuth login page: it posts the signed
 // authorize query back so the flow resumes at the app that asked.
 import { useEffect, useState } from "react"
-import { Navigate } from "@tanstack/react-router"
 import { getSetup } from "./setup"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
@@ -46,7 +45,6 @@ export function SignIn() {
     getSetup(controller.signal).then((platform) => setSetup(!!platform)).catch(() => {})
     return () => controller.abort()
   }, [])
-  if (setup) return <Navigate to="/setup" replace />
 
   const run = (f: () => Promise<void>) => {
     setBusy(true)
@@ -102,6 +100,11 @@ export function SignIn() {
                 </Field>
               </FieldGroup>
             </form>
+            {setup && (
+              <FieldDescription className="mt-4 text-center">
+                <a href="/setup" className="inline-flex min-h-11 items-center">Set up the first platform owner</a>
+              </FieldDescription>
+            )}
           </CardContent>
         </Card>
         <FieldDescription className="px-6 text-center">
