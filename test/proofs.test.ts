@@ -245,7 +245,12 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     ceiling: await q(`select resource,action from acl_org_ceiling where org_id=$1 order by resource,action`, [platform]),
   })
   try {
-    expect((await req(host, "/", { headers: { accept: "text/html" } })).headers.get("location")).toBe("/setup")
+    expect((await req(host, "/", { headers: { accept: "text/html", cookie: "theme=dark" } })).headers.get("location")).toBe("/setup")
+    const existing = await signIn(host, "owner@noov.test")
+    const consolePage = await req(host, "/", { jar: existing, headers: { accept: "text/html" } })
+    expect(consolePage.status).toBe(200)
+    expect(consolePage.headers.get("content-type")).toContain("text/html")
+    expect(consolePage.headers.get("cache-control")).toBe("no-store")
     expect(setupCode.length).toBe(32)
     expect(await (await setup()).json()).toEqual({ platform: "Noovoleum" })
     expect((await bootstrap(emails[0]!, ORIGIN, "")).status).toBe(403)
@@ -349,14 +354,27 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     await sh([NODE, "dist/server/server/cli.js", "migrate"], { ...config, DATABASE_URL: url.href, RUN_MIGRATIONS: "1" })
     const owner = { email: "setup@noov.test", name: "Setup Owner", password: PW }
     await start()
-    const code = findSetupCode(await log.text())
+    const firstLog = await log.text()
+    const oldCode = findSetupCode(firstLog)
+    expect(oldCode.length).toBe(32)
+    expect(firstLog.match(/"message":"First-time setup code"/g)).toHaveLength(1)
+    runtime?.kill()
+    await runtime?.exited
+    await start()
+    const restartedLog = await log.text()
+    const code = findSetupCode(restartedLog)
+    expect(code.length).toBe(32)
+    expect(restartedLog.match(/"message":"First-time setup code"/g)).toHaveLength(1)
+    expect(code !== oldCode).toBe(true)
     const setup = () => request("/v1/setup")
-    const bootstrap = (body: unknown = owner) => request("/v1/setup", {
-      method: "POST", headers: { ...json(0), "x-setup-code": code }, body: JSON.stringify(body),
+    const bootstrap = (body: unknown = owner, suppliedCode = code) => request("/v1/setup", {
+      method: "POST", headers: { ...json(0), "x-setup-code": suppliedCode }, body: JSON.stringify(body),
     })
     expect((await request("/", { redirect: "manual" })).headers.get("location")).toBe("/setup")
-    expect(code.length).toBe(32)
     expect(await (await setup()).json()).toEqual({ platform: "Noovoleum" })
+    const stale = await bootstrap(owner, oldCode)
+    expect(stale.status).toBe(403)
+    expect((await stale.json()).code).toBe("invalid_setup_code")
     expect((await bootstrap({ ...owner, role: "admin" })).status).toBe(400)
     expect((await bootstrap({ ...owner, name: "x".repeat(4500) })).status).toBe(400)
     const snapshot = async () => (await fresh.query(`select
@@ -378,11 +396,6 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     expect((await bootstrap()).status).toBe(201)
     expect((await setup()).status).toBe(404)
     expect((await request("/", { redirect: "manual" })).headers.get("location")).toBeNull()
-    runtime?.kill()
-    await runtime?.exited
-    await start()
-    expect((await log.text()).includes("First-time setup code")).toBe(false)
-    expect((await bootstrap()).status).toBe(404)
     const login = await request("/api/auth/sign-in/email", { method: "POST", headers: json(0), body: JSON.stringify({ email: owner.email, password: PW }) })
     expect(login.status).toBe(200)
     const headers = { cookie: login.headers.getSetCookie().map((s) => s.split(";", 1)[0]).join("; ") }
@@ -409,6 +422,18 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
         where c.org_id=$1 and p.app is distinct from 'auth') as other`, [orgId])
     expect(coverage.system).toBeGreaterThan(0)
     expect(coverage).toMatchObject({ entries: coverage.system, other: 0 })
+    // Leave the receipt, but remove the authority that could independently disable setup.
+    await fresh.query(`with actor as (select set_config('noov.actor', 'test:fixture', true))
+      delete from member using actor where "organizationId"=$1 and "userId"=$2`, [orgId, user.id])
+    expect((await fresh.query(`select 1 from member where "organizationId"=$1`, [orgId])).rowCount).toBe(0)
+    expect((await fresh.query(`select 1 from acl_audit where what='bootstrap-owner'`)).rowCount).toBe(1)
+    runtime?.kill()
+    await runtime?.exited
+    await start()
+    expect((await log.text()).includes("First-time setup code")).toBe(false)
+    expect((await setup()).status).toBe(404)
+    expect((await bootstrap()).status).toBe(404)
+    expect((await request("/", { redirect: "manual" })).headers.get("location")).toBeNull()
   } finally {
     runtime?.kill()
     await runtime?.exited

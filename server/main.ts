@@ -22,6 +22,8 @@ const env = process.env
 const webRoot = fileURLToPath(new URL(env.WEB_ROOT ?? "../../web", import.meta.url))
 
 const db = <A>(f: () => Promise<A>) => Effect.promise(f)
+const getSession = (req: HttpServerRequest.HttpServerRequest, disableRefresh = false) =>
+  db(() => auth.api.getSession({ headers: new Headers(req.headers as Record<string, string>), query: { disableRefresh } }))
 
 // ---- middleware implementations -------------------------------------------------------------
 
@@ -30,7 +32,7 @@ const SessionAuthLive = Layer.succeed(SessionAuth)({
   session: (httpEffect) =>
     Effect.gen(function*() {
       const req = yield* HttpServerRequest.HttpServerRequest
-      const s = yield* db(() => auth.api.getSession({ headers: new Headers(req.headers as Record<string, string>) }))
+      const s = yield* getSession(req)
       if (!s) return yield* new Unauthorized({ message: "Sign in first" })
       const u = s.user as { id: string; email: string; name: string; role?: string | null }
       return yield* Effect.provideService(httpEffect, CurrentUser, { id: u.id, email: u.email, name: u.name, platformAdmin: yield* db(() => platformCapability(u.id,"auth:platform:read")) })
@@ -324,12 +326,14 @@ const Security = HttpRouter.middleware(
   (app) => Effect.gen(function*() {
     const req = yield* HttpServerRequest.HttpServerRequest
     const path = new URL(req.url, origin).pathname
-    // Retired demo URLs must not fall through to the SPA or an OAuth callback.
-    const showSetup = setupCode && req.method === "GET" && path === "/" && req.headers.host === setupHost
+    const setupPending = setupCode && req.method === "GET" && path === "/" && req.headers.host === setupHost
       && (yield* db(setupStatus))
-    const res = showSetup ? HttpServerResponse.redirect("/setup", { status: 302, headers: { "cache-control": "no-store" } })
+    const signedIn = setupPending && req.headers.cookie && (yield* getSession(req, true))
+    // Retired demo URLs must not fall through to the SPA or an OAuth callback.
+    const res = setupPending && !signedIn ? HttpServerResponse.redirect("/setup", { status: 302 })
       : /^\/apps(?:\/|$)/.test(path) ? HttpServerResponse.empty({ status: 404 }) : yield* app
     return HttpServerResponse.setHeaders(res, {
+      ...(setupPending && { "cache-control": "no-store" }),
       "x-content-type-options": "nosniff",
       "referrer-policy": "strict-origin-when-cross-origin",
       "x-frame-options": "DENY",
