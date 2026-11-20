@@ -1,17 +1,9 @@
-import { randomUUID, timingSafeEqual } from "node:crypto"
+import { randomUUID } from "node:crypto"
 import { z } from "zod"
 import { auth } from "./auth.ts"
 import { pathCeiling, PLATFORM_ROLES } from "./acl.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { origin } from "./keys.ts"
-
-const key = process.env.BOOTSTRAP_SETUP_KEY
-const keyFormat = /^[a-f0-9]{64}$/
-if (key && !keyFormat.test(key)) throw new Error("BOOTSTRAP_SETUP_KEY must be 32 random bytes encoded as lowercase hex")
-export const setupEnabled = !!key
-export function validSetupKey(value: string | undefined) {
-  return !!key && !!value && keyFormat.test(value) && timingSafeEqual(Buffer.from(key, "hex"), Buffer.from(value, "hex"))
-}
 
 const ownerPermissions = PLATFORM_ROLES.platform_owner!
 const input = z.strictObject({
@@ -42,7 +34,6 @@ async function installTransaction<A>(run: (c: Reader) => Promise<A>) {
 
 // Schema provisioning only. The HTTP runtime cannot write the platform pin.
 export async function prepareInstallation() {
-  if (!setupEnabled) return
   await installTransaction(async (c) => {
     if ((await c.query(`select 1 from noov_platform where one`)).rowCount) return
     const populated = () => new Error("existing installation has no platform pin; restore the original pin before setup")
@@ -83,8 +74,7 @@ async function setupPlatform(c: Reader) {
 
 export const setupStatus = () => readSnapshot(setupPlatform)
 
-export async function createFirstOwner(proof: string | undefined, body: unknown) {
-  if (!validSetupKey(proof)) throw new SetupError(403, "Invalid installation key.")
+export async function createFirstOwner(body: unknown) {
   const parsed = input.safeParse(body)
   if (!parsed.success) throw new SetupError(400, "Enter a name, valid email address, and password.")
   const { name, email, password } = parsed.data

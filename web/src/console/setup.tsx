@@ -26,7 +26,7 @@ export function Setup({ platform }: { platform: string | null }) {
           <CardTitle className="text-xl">{complete ? "Platform owner created" : platform ? "Create the first platform owner" : "Setup is unavailable"}</CardTitle>
           <CardDescription>{complete ? "Sign in with the local account you just created." : platform
             ? `Set up the first super admin for ${platform}. This account signs in without SSO.`
-            : "Setup is only available before a platform owner is configured and while an installation key is set."}</CardDescription>
+            : "First-time setup is only available on the private installer connection before a platform owner is configured."}</CardDescription>
         </CardHeader>
         <CardContent>
           {complete || !platform ? <Button asChild className="w-full"><a href="/sign-in">Go to sign in</a></Button> : (
@@ -38,9 +38,7 @@ export function Setup({ platform }: { platform: string | null }) {
               setBusy(true)
               setError("")
               try {
-                const response = await fetch("/v1/setup", { method: "POST", headers: {
-                  "content-type": "application/json", "x-setup-key": String(fields.get("key") ?? "").trim(),
-                }, body: JSON.stringify({ name: fields.get("name"), email: fields.get("email"), password }) })
+                const response = await fetch("/v1/setup", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: fields.get("name"), email: fields.get("email"), password }) })
                 if (!response.ok) {
                   const problem = await response.json().catch(() => null) as { detail?: string } | null
                   setError(problem?.detail ?? "Could not complete setup. Try again.")
@@ -52,10 +50,6 @@ export function Setup({ platform }: { platform: string | null }) {
               finally { setBusy(false) }
             }}>
               <FieldGroup className="gap-4">
-                <Field><FieldLabel htmlFor="setup-key">Installation key</FieldLabel>
-                  <Input id="setup-key" name="key" type="password" autoComplete="off" maxLength={64} aria-describedby="setup-key-help" required />
-                  <FieldDescription id="setup-key-help">Use the one-time key from your deployment's secret store.</FieldDescription>
-                </Field>
                 <Field><FieldLabel htmlFor="setup-name">Full name</FieldLabel>
                   <Input id="setup-name" name="name" autoComplete="name" maxLength={128} required />
                 </Field>

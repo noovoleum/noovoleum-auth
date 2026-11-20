@@ -31,7 +31,7 @@ const REG_DIR = `${PROOF_TMP}/noov-registry-${REG_PORT}`
 let registryServer: ReturnType<typeof Bun.spawn> | undefined
 const registryMode = (mode: string, body: unknown) => Bun.write(`${REG_DIR}/mode.json`,JSON.stringify({mode,body}))
 const PGC = `noov-proofs-pg-${PG_PORT}`
-const INSTALL_KEY = randomBytes(32).toString("hex")
+const PRIVATE = `http://127.0.0.1:${PORT + 3000}`
 const APP_ROLE = "noov_app" // M6: runtime role (DML only); the postgres superuser plays the migration role
 const PW = "correct-horse-battery"
 // Two service hosts on one auth server (§6.1a). *.localhost resolves to loopback; Host header routing picks the alias.
@@ -47,7 +47,7 @@ const env: Record<string, string> = {
   BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "http",
-  COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0",
+  SETUP_PORT: "0", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0",
 }
 const appUrl = () => env.DATABASE_URL.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
 const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
@@ -191,7 +191,7 @@ beforeAll(async () => {
   env.NODE_EXTRA_CA_CERTS=`${REG_DIR}/cert.pem`
   env.REGISTRY_EGRESS_PINS=JSON.stringify({[`registry.test:${REG_PORT}`]:"127.0.0.1"})
   // M6: the server runs as the runtime role and does no DDL (cli above ran the migrations as the owner role).
-  server = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", BOOTSTRAP_SETUP_KEY: INSTALL_KEY }, stdout: Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`), stderr: "inherit" })
+  server = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", SETUP_PORT: String(PORT + 3000) }, stdout: Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`), stderr: "inherit" })
   for (let i = 0; ; i++) {
     const ok = await fetch(`${BASE}/healthz`).then((r) => r.ok).catch(() => false)
     if (ok) break
@@ -231,8 +231,9 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
   const host = new URL(ORIGIN).host
   const emails = ["first-owner@noov.test", "second-owner@noov.test"]
   const path = "/v1/setup"
-  const bootstrap = (email: string, key = INSTALL_KEY, origin = ORIGIN) => req(host, path, {
-    method: "POST", headers: { ...json(0), origin, "x-setup-key": key },
+  const setup = (init?: RequestInit) => fetch(`${PRIVATE}${path}`, init)
+  const bootstrap = (email: string, origin = PRIVATE) => setup({
+    method: "POST", headers: { ...json(0), origin },
     body: JSON.stringify({ email, name: "Setup Owner", password: PW }),
   })
   const users = () => q<{id: string; email: string; role: string; emailVerified: boolean}>(`select id,email,role,"emailVerified" from "user" where email=any($1)`, [emails])
@@ -241,9 +242,13 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     ceiling: await q(`select resource,action from acl_org_ceiling where org_id=$1 order by resource,action`, [platform]),
   })
   try {
-    expect(await (await req(host, path)).json()).toEqual({ platform: "Noovoleum" })
-    expect((await bootstrap(emails[0]!, "wrong")).status).toBe(403)
-    expect((await bootstrap(emails[0]!, INSTALL_KEY, "https://other.test")).status).toBe(403)
+    expect(await (await setup()).json()).toEqual({ platform: "Noovoleum" })
+    expect((await req(host, path)).status).toBe(404)
+    expect((await req(new URL(PRIVATE).host, path, { method: "POST", headers: { ...json(0), origin: PRIVATE },
+      body: JSON.stringify({ email: emails[0], name: "Setup Owner", password: PW }) })).status).toBe(404)
+    expect((await bootstrap(emails[0]!, "https://other.test")).status).toBe(403)
+    expect((await setup({ headers: { host } })).status).toBe(404)
+    expect(await users()).toEqual([])
     expect((await req(A_HOST, path)).status).toBe(404)
     for (const retired of ["/apps", "/apps/", "/apps/nexus/cb"])
       expect((await req(host, retired, { headers: { accept: "text/html" } })).status).toBe(404)
@@ -265,7 +270,7 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     }
     const attempts = await Promise.all(emails.map((email) => bootstrap(email)))
     expect(attempts.map((r) => r.status).sort()).toEqual([201, 404])
-    expect((await req(host, path)).status).toBe(404)
+    expect((await setup()).status).toBe(404)
     const [winner] = await users()
     expect(await users()).toHaveLength(1)
     expect(await platformConfig()).toEqual(configured)
@@ -293,7 +298,7 @@ test("first-owner bootstrap refuses a populated database without a platform pin"
   const database = `owner_setup_${randomBytes(8).toString("hex")}`
   const url = new URL(DB)
   url.pathname = `/${database}`
-  const migration = { DATABASE_URL: url.href, RUN_MIGRATIONS: "1", BOOTSTRAP_SETUP_KEY: "" }
+  const migration = { DATABASE_URL: url.href, RUN_MIGRATIONS: "1" }
   await db.query(`create database ${database}`)
   const unpinned = new pg.Pool({ connectionString: url.href })
   try {
@@ -305,7 +310,7 @@ test("first-owner bootstrap refuses a populated database without a platform pin"
       (select count(*)::int from "user") as users`)).rows[0]
     const before = { organizations: 0, pins: 0, ceiling: 0, users: 1 }
     expect(await snapshot()).toEqual(before)
-    await expect(sh([NODE, "dist/server/server/cli.js", "migrate"], { ...migration, BOOTSTRAP_SETUP_KEY: INSTALL_KEY }))
+    await expect(sh([NODE, "dist/server/server/cli.js", "migrate"], migration))
       .rejects.toThrow("existing installation has no platform pin")
     expect(await snapshot()).toEqual(before)
   } finally {
@@ -323,8 +328,9 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
   const origin = `http://localhost:${port}`
   const config = { BETTER_AUTH_URL: origin, ISSUER: `${origin}/api/auth`, PORT: String(port), ALLOWED_HOSTS: `localhost:${port}`, COOKIE_DOMAIN: "", TRUSTED_ORIGINS: origin }
   let runtime: ReturnType<typeof Bun.spawn> | undefined
-  async function start(key: string) {
-    runtime = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, ...config, DATABASE_URL: `postgres://${APP_ROLE}:${APP_ROLE}-pw@${url.host}/${database}`, RUN_MIGRATIONS: "0", BOOTSTRAP_SETUP_KEY: key, AUTHENTIK_ISSUER: "", ZITADEL_ISSUER: "" }, stdout: "ignore", stderr: "inherit" })
+  const installer = `http://127.0.0.1:${port + 3000}`
+  async function start() {
+    runtime = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, ...config, DATABASE_URL: `postgres://${APP_ROLE}:${APP_ROLE}-pw@${url.host}/${database}`, RUN_MIGRATIONS: "0", SETUP_PORT: String(port + 3000), AUTHENTIK_ISSUER: "", ZITADEL_ISSUER: "" }, stdout: "ignore", stderr: "inherit" })
     for (let i = 0; i < 40; i++) {
       if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) return
       if (runtime.exitCode !== null) break
@@ -336,19 +342,16 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
   await db.query(`create database ${database}`)
   const fresh = new pg.Pool({ connectionString: url.href })
   try {
-    await sh([NODE, "dist/server/server/cli.js", "migrate"], { ...config, DATABASE_URL: url.href, RUN_MIGRATIONS: "1", BOOTSTRAP_SETUP_KEY: INSTALL_KEY })
+    await sh([NODE, "dist/server/server/cli.js", "migrate"], { ...config, DATABASE_URL: url.href, RUN_MIGRATIONS: "1" })
     const owner = { email: "setup@noov.test", name: "Setup Owner", password: PW }
-    const bootstrap = (body: unknown = owner, key = INSTALL_KEY) => request("/v1/setup", {
-      method: "POST", headers: { ...json(0), "x-setup-key": key }, body: JSON.stringify(body),
+    const setup = () => fetch(`${installer}/v1/setup`)
+    const bootstrap = (body: unknown = owner) => fetch(`${installer}/v1/setup`, {
+      method: "POST", headers: { ...json(0), origin: installer }, body: JSON.stringify(body),
     })
-    await start("")
+    await start()
     expect((await request("/v1/setup")).status).toBe(404)
-    expect((await bootstrap()).status).toBe(404)
-    runtime!.kill()
-    await runtime!.exited
-    await start(INSTALL_KEY)
-    expect(await (await request("/v1/setup")).json()).toEqual({ platform: "Noovoleum" })
-    expect((await bootstrap(owner, "")).status).toBe(403)
+    expect((await fetch(installer, { redirect: "manual" })).headers.get("location")).toBe("/setup")
+    expect(await (await setup()).json()).toEqual({ platform: "Noovoleum" })
     expect((await bootstrap({ ...owner, role: "admin" })).status).toBe(400)
     expect((await bootstrap({ ...owner, name: "x".repeat(4500) })).status).toBe(400)
     const snapshot = async () => (await fresh.query(`select
@@ -362,20 +365,31 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
       (select count(*)::int from acl_audit) as receipts,
       (select revision::text from acl_revision where one) as revision`)).rows[0]
     const before = await snapshot()
+    expect(before).toMatchObject({ organizations: 1, pins: 1, users: 0, members: 0 })
     await fresh.query(`alter table acl_audit add constraint fixture_reject_bootstrap_receipt check (what <> 'bootstrap-owner')`)
     expect((await bootstrap()).status).toBe(503)
     expect(await snapshot()).toEqual(before)
     await fresh.query(`alter table acl_audit drop constraint fixture_reject_bootstrap_receipt`)
     expect((await bootstrap()).status).toBe(201)
-    expect((await request("/v1/setup")).status).toBe(404)
+    expect((await setup()).status).toBe(404)
     const login = await request("/api/auth/sign-in/email", { method: "POST", headers: json(0), body: JSON.stringify({ email: owner.email, password: PW }) })
     expect(login.status).toBe(200)
-    const me = await request("/v1/me", { headers: { cookie: login.headers.getSetCookie().map((s) => s.split(";", 1)[0]).join("; ") } })
+    const headers = { cookie: login.headers.getSetCookie().map((s) => s.split(";", 1)[0]).join("; ") }
+    const me = await request("/v1/me", { headers })
     expect(me.status).toBe(200)
-    expect((await me.json()).user.platformAdmin).toBe(true)
+    const { user } = await me.json()
+    expect(user.platformAdmin).toBe(true)
     expect((await fresh.query(`select o.id,o.slug,o.kind,o.status,o."parentId",m.role,m."userId"
       from noov_platform p join organization o on o.id=p.org_id join member m on m."organizationId"=o.id`)).rows)
-      .toEqual([{ id: expect.any(String), slug: "noovoleum", kind: "platform", status: "active", parentId: null, role: "platform_owner", userId: expect.any(String) }])
+      .toEqual([{ id: expect.any(String), slug: "noovoleum", kind: "platform", status: "active", parentId: null, role: "platform_owner", userId: user.id }])
+    const created = await request("/api/auth/organization/create", {
+      method: "POST", headers: { ...headers, ...json(0) },
+      body: JSON.stringify({ name: "Nusantara", slug: "nusantara" }),
+    })
+    expect(created.status).toBe(200)
+    const { id: createdId } = await created.json()
+    expect((await fresh.query(`select o.slug,m.role from organization o join member m on m."organizationId"=o.id
+      where o.id=$1 and m."userId"=$2`, [createdId, user.id])).rows).toEqual([{ slug: "nusantara", role: "owner" }])
     const { rows: [{ org_id: orgId }] } = await fresh.query(`select org_id from noov_platform where one`)
     const { rows: [coverage] } = await fresh.query(`select
       (select count(*)::int from acl_org_ceiling where org_id=$1) as entries,

@@ -12,6 +12,11 @@ from playwright.sync_api import expect, sync_playwright
 
 class Site(SimpleHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/":
+            self.send_response(302)
+            self.send_header("Location", "/setup")
+            self.end_headers()
+            return
         if urlsplit(self.path).path in ("/sign-in", "/setup"):
             self.path = "/index.html"
         return super().do_GET()
@@ -69,6 +74,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page).to_have_url(origin + "/setup")
                 expect(page).to_have_title("Noovoleum Auth")
                 expect(page.get_by_text("Create the first platform owner", exact=True)).to_be_visible()
+                expect(page.get_by_label("Installation key", exact=True)).to_have_count(0)
+                page.goto(origin + "/")
+                expect(page).to_have_url(origin + "/setup")
+                expect(page.get_by_role("button", name="Create platform owner", exact=True)).to_be_visible()
+                if os.environ.get("AUTH_SCREENSHOTS"):
+                    page.screenshot(path=f"private-setup-{width}-{theme}.png", full_page=True)
                 page.unroute("**/v1/setup")
                 page.route("**/v1/setup", lambda route: route.fulfill(status=404, json={"title": "Not Found"}))
                 with page.expect_response(re.compile(r"/v1/setup$")) as status:
