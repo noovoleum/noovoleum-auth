@@ -50,7 +50,7 @@ def check(image, platform):
         # Upgrade-path command must run from the image, too; existing pin is idempotent.
         cli('platform', 'noovoleum')
         runtime = {**env, 'DATABASE_URL': f'postgres://auth_ci_runtime:{runtime_password}@{pg}:5432/postgres',
-                   'DB_POOL_MAX': '2', 'PORT': '3998'}
+                   'DB_POOL_MAX': '2', 'PORT': '3998', 'SETUP_PORT': '80'}
         run('docker', 'run', '-d', '--rm', '--platform', platform, '--name', app,
             '--network', network, '-p', '127.0.0.1::3998', *docker_env(runtime), image)
         port = run('docker', 'port', app, '3998/tcp').rsplit(':', 1)[1]
@@ -75,8 +75,15 @@ def check(image, platform):
         except urllib.error.HTTPError as e:
             assert e.code == 404
         setup = run('docker', 'exec', app, 'node', '-e',
-                    'fetch("http://127.0.0.1:3997/v1/setup").then(async r => {if (!r.ok) process.exit(1); console.log(await r.text())})')
-        assert json.loads(setup) == {'platform': 'Noovoleum'}
+                    'const url = "http://127.0.0.1/v1/setup"; (async () => {'
+                    'const r = await fetch(url); console.log(r.status, await r.text());'
+                    'const post = await fetch(url, {method: "POST", headers: {origin: new URL(url).origin}});'
+                    'console.log(post.status)})()')
+        status_and_body, post_status = setup.splitlines()
+        status, body = status_and_body.split(' ', 1)
+        assert status == '200', f'private setup GET returned {status}'
+        assert json.loads(body) == {'platform': 'Noovoleum'}
+        assert post_status == '400', f'empty private setup POST returned {post_status}'
         assert b'<html' in get('/', 'text/html').lower()
         assert len(get('/scalar.js', '*/*')) > 1000
         class NoRedirect(urllib.request.HTTPRedirectHandler):

@@ -266,10 +266,10 @@ const decisions = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(funct
 const setupUnavailable = () => problem(404, "not_found", "First-time setup is not available.")
 const setupPort = Number(env.SETUP_PORT ?? 3997)
 if (!Number.isInteger(setupPort) || setupPort < 0 || setupPort > 65535) throw new Error("Invalid SETUP_PORT")
-const setupHost = `127.0.0.1:${setupPort}`
+const setupUrl = new URL(`http://127.0.0.1:${setupPort}`)
 const setupRequest = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(function*() {
-  if (req.headers.host !== setupHost) return setupUnavailable()
-  if (req.method === "POST" && req.headers.origin !== `http://${setupHost}`) return problem(403, "invalid_origin")
+  if (req.headers.host !== setupUrl.host) return setupUnavailable()
+  if (req.method === "POST" && req.headers.origin !== setupUrl.origin) return problem(403, "invalid_origin")
   const body = req.method === "POST" && req.headers["content-type"]?.split(";", 1)[0] === "application/json"
     ? yield* req.json.pipe(Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.kibibytes(4)), Effect.orElseSucceed(() => null))
     : null
