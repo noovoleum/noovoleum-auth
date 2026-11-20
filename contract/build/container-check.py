@@ -46,14 +46,11 @@ def check(image, platform):
         run('docker', 'exec', '-i', pg, 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', input=sql)
         cli('migrate')
         env['RUN_MIGRATIONS'] = '0'
-        env['PASSWORD'] = secrets.token_hex(20)
-        cli('user', 'owner@noovoleum.test', 'Disposable CI owner')
-        cli('org', 'noovoleum', 'Noovoleum', 'owner@noovoleum.test', '--platform')
+        # Migrate pins the default organization. Leave it ownerless for browser setup.
         # Upgrade-path command must run from the image, too; existing pin is idempotent.
         cli('platform', 'noovoleum')
         runtime = {**env, 'DATABASE_URL': f'postgres://auth_ci_runtime:{runtime_password}@{pg}:5432/postgres',
                    'DB_POOL_MAX': '2', 'PORT': '3998'}
-        del runtime['PASSWORD']
         run('docker', 'run', '-d', '--rm', '--platform', platform, '--name', app,
             '--network', network, '-p', '127.0.0.1::3998', *docker_env(runtime), image)
         port = run('docker', 'port', app, '3998/tcp').rsplit(':', 1)[1]
@@ -72,6 +69,14 @@ def check(image, platform):
                 time.sleep(.25)
         else:
             raise AssertionError('restricted image runtime not healthy')
+        try:
+            get('/v1/setup')
+            raise AssertionError('setup must not be available on the public port')
+        except urllib.error.HTTPError as e:
+            assert e.code == 404
+        setup = run('docker', 'exec', app, 'node', '-e',
+                    'fetch("http://127.0.0.1:3997/v1/setup").then(async r => {if (!r.ok) process.exit(1); console.log(await r.text())})')
+        assert json.loads(setup) == {'platform': 'Noovoleum'}
         assert b'<html' in get('/', 'text/html').lower()
         assert len(get('/scalar.js', '*/*')) > 1000
         class NoRedirect(urllib.request.HTTPRedirectHandler):
