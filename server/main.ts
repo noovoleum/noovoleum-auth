@@ -1,8 +1,8 @@
 // noovoleum-auth server: Better Auth (OIDC provider, orgs, dynamic roles) + Effect HttpApi (/v1) + console SPA + docs.
 import { NodeHttpServerRequest } from "@effect/platform-node"
 import { NodeHttpServer, NodeRuntime } from "@effect/platform-node"
-import { Effect, Layer, Redacted } from "effect"
-import { HttpRouter, HttpServerRequest, HttpServerResponse, HttpStaticServer } from "effect/http"
+import { ByteSize, Effect, Layer, Redacted } from "effect"
+import { HttpIncomingMessage, HttpRouter, HttpServerRequest, HttpServerResponse, HttpStaticServer } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { createServer } from "node:http"
 import { fileURLToPath } from "node:url"
@@ -16,6 +16,7 @@ import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from
 import { chains, pathCeiling } from "./acl.ts"
 import { engine } from "./engine.ts"
 import { createHash } from "node:crypto"
+import { createFirstOwner, prepareInstallation, SetupError, setupEnabled, setupStatus, validSetupKey } from "./bootstrap-owner.ts"
 
 const env = process.env
 const webRoot = fileURLToPath(new URL(env.WEB_ROOT ?? "../../web", import.meta.url))
@@ -262,6 +263,33 @@ const decisions = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(funct
   })
 })
 
+const setupUnavailable = () => problem(404, "not_found", "First-time setup is not available.")
+const setupHost = new URL(origin).host
+const setupRequest = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(function*() {
+  if (!setupEnabled || req.headers.host !== setupHost) return setupUnavailable()
+  if (req.method === "POST" && req.headers.origin !== origin) return problem(403, "invalid_origin")
+  const key = req.headers["x-setup-key"]
+  if (req.method === "POST" && !validSetupKey(key)) return problem(403, "invalid_key", "Invalid installation key.")
+  const body = req.method === "POST" && req.headers["content-type"]?.split(";", 1)[0] === "application/json"
+    ? yield* req.json.pipe(Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.kibibytes(4)), Effect.orElseSucceed(() => null))
+    : null
+  return yield* db(async () => {
+    try {
+      if (req.method === "GET") {
+        const platform = await setupStatus()
+        return platform ? HttpServerResponse.jsonUnsafe({ platform: platform.name }, { headers: { "cache-control": "no-store" } }) : setupUnavailable()
+      }
+      await createFirstOwner(key, body)
+      return HttpServerResponse.empty({ status: 201, headers: { "cache-control": "no-store" } })
+    } catch (error) {
+      // Do not expose database errors or request bodies (the form carries credentials).
+      if (error instanceof SetupError) return problem(error.status, undefined, error.message)
+      console.error("First-time setup database operation failed")
+      return problem(503, "unavailable", "Could not complete setup. Try again.")
+    }
+  })
+})
+
 const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/api/auth/jwks", db(jwks).pipe(Effect.map((k) => json(200, k))))
   yield* router.add("*", "/api/auth/*", betterAuth)
@@ -281,16 +309,24 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
   // Lax OIDC clients look for discovery at the origin root.
   yield* router.add("GET", "/.well-known/openid-configuration", HttpServerResponse.redirect(`${issuer}/.well-known/openid-configuration`, { status: 307 }))
+  yield* router.add("GET", "/v1/setup", setupRequest)
+  yield* router.add("POST", "/v1/setup", setupRequest)
   yield* router.add("GET", "/healthz", HttpServerResponse.text("ok"))
   yield* router.add("GET", "/docs", HttpServerResponse.redirect("/dev/api", { status: 302 }))
 }))
 
 const Security = HttpRouter.middleware(
-  (app) => Effect.map(app, (res) => HttpServerResponse.setHeaders(res, {
-    "x-content-type-options": "nosniff",
-    "referrer-policy": "strict-origin-when-cross-origin",
-    "x-frame-options": "DENY",
-  })),
+  (app) => Effect.gen(function*() {
+    const req = yield* HttpServerRequest.HttpServerRequest
+    const path = new URL(req.url, origin).pathname
+    // Retired demo URLs must not fall through to the SPA or an OAuth callback.
+    const res = /^\/apps(?:\/|$)/.test(path) ? HttpServerResponse.empty({ status: 404 }) : yield* app
+    return HttpServerResponse.setHeaders(res, {
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "strict-origin-when-cross-origin",
+      "x-frame-options": "DENY",
+    })
+  }),
   { global: true },
 )
 
@@ -338,7 +374,7 @@ const boot = Effect.promise(async () => {
   const ddl = env.RUN_MIGRATIONS !== "0"
   if (ddl) await (await getMigrations(auth.options)).runMigrations()
   await asActor({ actor: "system", op: "boot", system: true }, async () => {
-    if (ddl) { await migrate(); await migrateKeys(); await seedResources(); await grantRuntime() }
+    if (ddl) { await migrate(); await migrateKeys(); await seedResources(); await prepareInstallation(); await grantRuntime() }
     await requireRestrictedRole()
     await requirePlatformOrg()
     await warnPlatformCeiling()

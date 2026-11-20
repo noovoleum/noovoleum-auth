@@ -54,7 +54,7 @@ Ground rules:
 
 - **Owner count.** There must be 1–3 *usable* owners: active, not banned, with MFA satisfied, either
   by a local second factor (Better Auth `twoFactor`/passkey plugins, which must be enabled) or by an
-  IdP assertion whose `amr` includes `mfa` (N14). Bootstrap: the CLI seeds the first owner, and the
+  IdP assertion whose `amr` includes `mfa` (N14). The installation-key protected browser setup creates the first owner, and the
   invariant is enforced from that owner's first MFA enrolment onward. Every
   path that could drop below 1 is rejected in the same database transaction as the change (row lock
   on the platform-org owner set). This covers role change, leave, removal, ban, deletion and IdP
