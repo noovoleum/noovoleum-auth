@@ -25,9 +25,9 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
   if (env.RUN_MIGRATIONS !== "0") { // `cli migrate` = only this block (run as the owner/migration role, M6)
     await (await getMigrations(auth.options)).runMigrations()
     await migrate()
+    if (cmd === "migrate") await prepareInstallation()
     await migrateKeys()
     await seedResources()
-    if (cmd === "migrate") await prepareInstallation()
     await grantRuntime()
   }
   await loadCatalog()

@@ -374,7 +374,7 @@ const boot = Effect.promise(async () => {
   const ddl = env.RUN_MIGRATIONS !== "0"
   if (ddl) await (await getMigrations(auth.options)).runMigrations()
   await asActor({ actor: "system", op: "boot", system: true }, async () => {
-    if (ddl) { await migrate(); await migrateKeys(); await seedResources(); await prepareInstallation(); await grantRuntime() }
+    if (ddl) { await migrate(); await prepareInstallation(); await migrateKeys(); await seedResources(); await grantRuntime() }
     await requireRestrictedRole()
     await requirePlatformOrg()
     await warnPlatformCeiling()

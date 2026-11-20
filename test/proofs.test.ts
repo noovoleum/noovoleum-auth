@@ -289,6 +289,31 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
   }
 })
 
+test("first-owner bootstrap refuses a populated database without a platform pin", async () => {
+  const database = `owner_setup_${randomBytes(8).toString("hex")}`
+  const url = new URL(DB)
+  url.pathname = `/${database}`
+  const migration = { DATABASE_URL: url.href, RUN_MIGRATIONS: "1", BOOTSTRAP_SETUP_KEY: "" }
+  await db.query(`create database ${database}`)
+  const unpinned = new pg.Pool({ connectionString: url.href })
+  try {
+    await sh([NODE, "dist/server/server/cli.js", "user", "existing@noov.test", "Existing User"], migration)
+    const snapshot = async () => (await unpinned.query(`select
+      (select count(*)::int from organization) as organizations,
+      (select count(*)::int from noov_platform) as pins,
+      (select count(*)::int from acl_org_ceiling) as ceiling,
+      (select count(*)::int from "user") as users`)).rows[0]
+    const before = { organizations: 0, pins: 0, ceiling: 0, users: 1 }
+    expect(await snapshot()).toEqual(before)
+    await expect(sh([NODE, "dist/server/server/cli.js", "migrate"], { ...migration, BOOTSTRAP_SETUP_KEY: INSTALL_KEY }))
+      .rejects.toThrow("existing installation has no platform pin")
+    expect(await snapshot()).toEqual(before)
+  } finally {
+    await unpinned.end()
+    await db.query(`drop database ${database}`)
+  }
+})
+
 test("first-owner bootstrap pins a fresh platform and seeds only system permissions", async () => {
   const database = `owner_setup_${randomBytes(8).toString("hex")}`
   const url = new URL(DB)

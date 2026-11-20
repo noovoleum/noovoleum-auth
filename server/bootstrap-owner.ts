@@ -3,6 +3,7 @@ import { z } from "zod"
 import { auth } from "./auth.ts"
 import { pathCeiling, PLATFORM_ROLES } from "./acl.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
+import { origin } from "./keys.ts"
 
 const key = process.env.BOOTSTRAP_SETUP_KEY
 const keyFormat = /^[a-f0-9]{64}$/
@@ -44,9 +45,21 @@ export async function prepareInstallation() {
   if (!setupEnabled) return
   await installTransaction(async (c) => {
     if ((await c.query(`select 1 from noov_platform where one`)).rowCount) return
-    if ((await c.query(`select 1 from organization limit 1`)).rowCount ||
-        (await c.query(`select 1 from acl_audit where what='bootstrap-owner' limit 1`)).rowCount)
-      throw new Error("existing installation has no platform pin; restore the original pin before setup")
+    const populated = () => new Error("existing installation has no platform pin; restore the original pin before setup")
+    // Run after schema/catalog creation, before seeding OAuth resources or signing keys.
+    // Everything except the revision singleton, system catalog and its insert audit must be empty.
+    if ((await c.query(`select 1 where
+      exists (select 1 from acl_app where app <> 'auth' or audience <> $1 or
+        client_id is not null or manifest is not null or launch_url is not null or registry_url is not null or
+        registry_hash is not null or registry_fetched_at is not null) or
+      exists (select 1 from acl_permission where app <> 'auth' or not (resource||':'||action=any($2))) or
+      exists (select 1 from audit_event where tbl not in ('acl_app','acl_permission') or op <> 'INSERT' or row_id is distinct from 'auth')`,
+      [origin, ownerPermissions])).rowCount) throw populated()
+    const { rows: tables } = await c.query<{ relation: string }>(`select format('%I.%I',schemaname,tablename) as relation
+      from pg_tables where schemaname='public' and tablename not in ('acl_revision','acl_app','acl_permission','audit_event')`)
+    for (const { relation } of tables) {
+      if ((await c.query(`select 1 from ${relation} limit 1`)).rowCount) throw populated()
+    }
     const orgId = randomUUID()
     await c.query(`insert into organization(id,name,slug,"createdAt",kind,status) values($1,'Noovoleum','noovoleum',now(),'platform','active')`, [orgId])
     await c.query(`insert into noov_platform(one,org_id) values(true,$1)`, [orgId])
