@@ -16,14 +16,12 @@ import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from
 import { chains, pathCeiling } from "./acl.ts"
 import { engine } from "./engine.ts"
 import { createHash } from "node:crypto"
-import { createFirstOwner, prepareInstallation, SetupError, setupStatus } from "./bootstrap-owner.ts"
+import { createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
 
 const env = process.env
 const webRoot = fileURLToPath(new URL(env.WEB_ROOT ?? "../../web", import.meta.url))
 
 const db = <A>(f: () => Promise<A>) => Effect.promise(f)
-const getSession = (req: HttpServerRequest.HttpServerRequest, disableRefresh = false) =>
-  db(() => auth.api.getSession({ headers: new Headers(req.headers as Record<string, string>), query: { disableRefresh } }))
 
 // ---- middleware implementations -------------------------------------------------------------
 
@@ -32,7 +30,7 @@ const SessionAuthLive = Layer.succeed(SessionAuth)({
   session: (httpEffect) =>
     Effect.gen(function*() {
       const req = yield* HttpServerRequest.HttpServerRequest
-      const s = yield* getSession(req)
+      const s = yield* db(() => auth.api.getSession({ headers: new Headers(req.headers as Record<string, string>) }))
       if (!s) return yield* new Unauthorized({ message: "Sign in first" })
       const u = s.user as { id: string; email: string; name: string; role?: string | null }
       return yield* Effect.provideService(httpEffect, CurrentUser, { id: u.id, email: u.email, name: u.name, platformAdmin: yield* db(() => platformCapability(u.id,"auth:platform:read")) })
@@ -272,7 +270,7 @@ const setupUrl = new URL(`http://127.0.0.1:${setupPort}`)
 const setupHost = new URL(origin).host
 const setupInfo = (installer?: string) => db(async () => {
   try {
-    const platform = await setupStatus()
+    const platform = await (installer ? publicSetupStatus() : setupStatus())
     return platform ? HttpServerResponse.jsonUnsafe({ platform: platform.name, installer }, { headers: { "cache-control": "no-store" } }) : setupUnavailable()
   } catch {
     console.error("First-time setup status check failed")
@@ -329,14 +327,23 @@ const Security = HttpRouter.middleware(
   (app) => Effect.gen(function*() {
     const req = yield* HttpServerRequest.HttpServerRequest
     const path = new URL(req.url, origin).pathname
-    const setupPending = setupPort !== 0 && req.method === "GET" && path === "/" && req.headers.host === setupHost
-      && (yield* db(setupStatus))
-    const signedIn = setupPending && req.headers.cookie && (yield* getSession(req, true))
+    const setupLanding = setupPort !== 0 && req.method === "GET" && path === "/" && req.headers.host === setupHost
+    const openSetup = setupLanding && (yield* db(async () => {
+      try {
+        if (!await publicSetupStatus()) return false
+        if (!req.headers.cookie) return true
+        const { live } = await auth.api.noovHasLiveSession({ headers: new Headers(req.headers as Record<string, string>) })
+        return !live
+      } catch {
+        console.error("First-time setup landing check failed")
+        return false // Setup is optional; keep serving the console shell.
+      }
+    }))
     // Retired demo URLs must not fall through to the SPA or an OAuth callback.
-    const res = setupPending && !signedIn ? HttpServerResponse.redirect("/setup", { status: 302 })
+    const res = openSetup ? HttpServerResponse.redirect("/setup", { status: 302 })
       : /^\/apps(?:\/|$)/.test(path) ? HttpServerResponse.empty({ status: 404 }) : yield* app
     return HttpServerResponse.setHeaders(res, {
-      ...(setupPending && { "cache-control": "no-store" }),
+      ...(setupLanding && { "cache-control": "no-store" }),
       "x-content-type-options": "nosniff",
       "referrer-policy": "strict-origin-when-cross-origin",
       "x-frame-options": "DENY",

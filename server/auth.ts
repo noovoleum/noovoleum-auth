@@ -36,9 +36,17 @@ const claims = async ({ user, resources }: { user?: { id: string; email: string;
 
 /** M3: server-only endpoint (no HTTP route, better-call router.mjs:22) so session deletion runs inside an endpoint
  *  context and the oauth-provider's session.delete hooks fire (token revocation + back-channel logout, OP:7144-7170). */
-const endSessionPlugin = {
-  id: "noov-end-session",
+const sessionPlugin = {
+  id: "noov-session",
   endpoints: {
+    // Setup landing only: getSession can delete expired sessions even with disableRefresh.
+    noovHasLiveSession: createAuthEndpoint("/noov/has-live-session", {
+      method: "GET", requireHeaders: true, metadata: { SERVER_ONLY: true },
+    }, async (ctx) => {
+      const token = await ctx.getSignedCookie(ctx.context.authCookies.sessionToken.name, ctx.context.secret)
+      const session = token ? await ctx.context.internalAdapter.findSession(token) : null
+      return ctx.json({ live: !!session && session.session.expiresAt.getTime() > Date.now() })
+    }),
     noovEndSession: createAuthEndpoint("/noov/end-session", {
       method: "POST", body: z.object({ token: z.string().min(1) }), metadata: { SERVER_ONLY: true },
     }, async (ctx) => {
@@ -137,7 +145,7 @@ export const auth = betterAuth({
       customAccessTokenClaims: claims,
       advertisedMetadata: { claims_supported: ["sub", "email", "email_verified", "name", "picture", "sid", "auth_time"] },
     }),
-    endSessionPlugin,
+    sessionPlugin,
     ...federation,
   ],
 })
