@@ -72,7 +72,16 @@ async function setupPlatform(c: Reader) {
   return rows.some(({ role }) => role.split(",").some((r) => r.trim() === "platform_owner")) ? null : pin
 }
 
+async function hasOwnerCeiling(id: string, c: Reader) {
+  const effective = new Set(await pathCeiling([id], "auth", c))
+  return ownerPermissions.every((p) => effective.has(p))
+}
+
 export const setupStatus = () => readSnapshot(setupPlatform)
+export const publicSetupStatus = () => readSnapshot(async (c) => {
+  const pin = await setupPlatform(c)
+  return pin && await hasOwnerCeiling(pin.id, c) ? pin : null
+})
 
 export async function createFirstOwner(body: unknown) {
   const parsed = input.safeParse(body)
@@ -84,8 +93,7 @@ export async function createFirstOwner(body: unknown) {
   return asActor({ actor: "system:installation", op: "setup.create-owner" }, () => installTransaction(async (c) => {
     const pin = await setupPlatform(c)
     if (!pin) throw new SetupError(404, "First-time setup is not available.")
-    const effective = new Set(await pathCeiling([pin.id], "auth", c))
-    if (!ownerPermissions.every((p) => effective.has(p))) throw new SetupError(409, "The platform permission ceiling must allow every owner capability.")
+    if (!await hasOwnerCeiling(pin.id, c)) throw new SetupError(409, "The platform permission ceiling must allow every owner capability.")
     if ((await c.query(`select 1 from "user" where lower(email)=$1`, [email])).rowCount)
       throw new SetupError(409, "That email is already in use. Use a separate local account.")
     const userId = randomUUID(), hash = await credential.hash(password)

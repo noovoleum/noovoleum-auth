@@ -6,6 +6,7 @@ import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVeri
 import pg from "pg"
 import { tmpdir } from "node:os"
 import { resolve } from "node:path"
+import { pathToFileURL } from "node:url"
 
 // External mode accepts only an owned, empty, loopback-forwarded disposable fixture descriptor.
 const externalFixture = process.env.PROOFS_PG_FIXTURE
@@ -190,6 +191,9 @@ beforeAll(async () => {
   registryServer=Bun.spawn([NODE,`${REG_DIR}/server.mjs`],{stdout:"ignore",stderr:"inherit"})
   env.NODE_EXTRA_CA_CERTS=`${REG_DIR}/cert.pem`
   env.REGISTRY_EGRESS_PINS=JSON.stringify({[`registry.test:${REG_PORT}`]:"127.0.0.1"})
+  // CI builds only the server. Give its console route a real static fallback.
+  await Bun.write(`${REG_DIR}/web/index.html`, "<!doctype html><title>Noovoleum Auth</title>")
+  env.WEB_ROOT = pathToFileURL(`${REG_DIR}/web`).href
   // M6: the server runs as the runtime role and does no DDL (cli above ran the migrations as the owner role).
   server = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", SETUP_PORT: String(PORT + 3000) }, stdout: Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`), stderr: "inherit" })
   for (let i = 0; ; i++) {
@@ -242,8 +246,38 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     ceiling: await q(`select resource,action from acl_org_ceiling where org_id=$1 order by resource,action`, [platform]),
   })
   try {
+    await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
     expect(await (await setup()).json()).toEqual({ platform: "Noovoleum" })
-    expect((await req(host, path)).status).toBe(404)
+    const landing = await req(host, "/", { headers: { accept: "text/html", cookie: "theme=dark" } })
+    expect(landing.status).toBe(302)
+    expect(landing.headers.get("location")).toBe("/setup")
+    expect(landing.headers.get("cache-control")).toBe("no-store")
+    const status = await req(host, path)
+    expect(status.status).toBe(200)
+    expect(status.headers.get("cache-control")).toBe("no-store")
+    expect(await status.json()).toEqual({ platform: "Noovoleum", installer: PRIVATE })
+    const existing = await signIn(host, "owner@noov.test")
+    const sessionId = (await q(`select id from session where "userId"=$1 order by "createdAt" desc limit 1`, [ids["owner@noov.test"]]))[0]!.id
+    const sessionState = () => q(`select "expiresAt", "updatedAt" from session where id=$1`, [sessionId])
+    await qa(`update session set "expiresAt"=now()+interval '1 day' where id=$1`, [sessionId])
+    const refreshDue = await sessionState()
+    const consoleLanding = await req(host, "/", { jar: existing, headers: { accept: "text/html" } })
+    expect(consoleLanding.status).toBe(200)
+    expect(consoleLanding.headers.get("cache-control")).toBe("no-store")
+    expect(consoleLanding.headers.getSetCookie()).toEqual([])
+    expect(await consoleLanding.text()).toContain("<title>Noovoleum Auth</title>")
+    expect(refreshDue).toHaveLength(1)
+    expect(await sessionState()).toEqual(refreshDue)
+    expect((await req(host, "/v1/me", { jar: existing })).status).toBe(200)
+    await qa(`update session set "expiresAt"=now()-interval '1 second' where id=$1`, [sessionId])
+    const expired = await sessionState()
+    const expiredLanding = await req(host, "/", { jar: existing, headers: { accept: "text/html" } })
+    expect(expiredLanding.status).toBe(302)
+    expect(expiredLanding.headers.get("location")).toBe("/setup")
+    expect(expiredLanding.headers.getSetCookie()).toEqual([])
+    expect(expired).toHaveLength(1)
+    expect(await sessionState()).toEqual(expired)
+    expect((await req(host, path, { method: "POST", headers: { origin: ORIGIN } })).status).toBe(404)
     expect((await req(new URL(PRIVATE).host, path, { method: "POST", headers: { ...json(0), origin: PRIVATE },
       body: JSON.stringify({ email: emails[0], name: "Setup Owner", password: PW }) })).status).toBe(404)
     expect((await bootstrap(emails[0]!, "https://other.test")).status).toBe(403)
@@ -254,6 +288,9 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
       expect((await req(host, retired, { headers: { accept: "text/html" } })).status).toBe(404)
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read"] }))
     const limited = await platformConfig()
+    expect((await req(host, "/", { headers: { accept: "text/html" } })).status).toBe(200)
+    expect((await req(host, path)).status).toBe(404)
+    expect((await setup()).status).toBe(200)
     expect((await bootstrap(emails[0]!)).status).toBe(409)
     expect(await users()).toEqual([])
     expect(await platformConfig()).toEqual(limited)
@@ -287,6 +324,8 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     expect((await req(host, "/v1/audit", { jar })).status).toBe(200)
     expect(await q(`select actor from audit_event where tbl='member' and op='INSERT' and operation='setup.create-owner' and row_id=$1`, [membership.id])).toEqual([{actor: "system:installation"}])
     await qa(`delete from member where id=$1`, [membership.id])
+    expect((await req(host, path)).status).toBe(404)
+    expect((await req(host, "/", { headers: { accept: "text/html" } })).status).toBe(200)
     expect((await bootstrap(emails.find((e) => e !== winner!.email)!)).status).toBe(404)
   } finally {
     await qa(`delete from "user" where email=any($1)`, [emails])
@@ -349,7 +388,8 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
       method: "POST", headers: { ...json(0), origin: installer }, body: JSON.stringify(body),
     })
     await start()
-    expect((await request("/v1/setup")).status).toBe(404)
+    expect((await request("/", { redirect: "manual" })).headers.get("location")).toBe("/setup")
+    expect((await request("/v1/setup")).status).toBe(200)
     expect((await fetch(installer, { redirect: "manual" })).headers.get("location")).toBe("/setup")
     expect(await (await setup()).json()).toEqual({ platform: "Noovoleum" })
     expect((await bootstrap({ ...owner, role: "admin" })).status).toBe(400)

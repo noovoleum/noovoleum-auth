@@ -10,10 +10,10 @@ export async function getSetup(signal: AbortSignal) {
   const response = await fetch("/v1/setup", { cache: "no-store", signal })
   if (response.status === 404) return null
   if (!response.ok) throw new Error("Could not check first-time setup.")
-  return ((await response.json()) as { platform: string }).platform
+  return (await response.json()) as { platform: string; installer?: string }
 }
 
-export function Setup({ platform }: { platform: string | null }) {
+export function Setup({ status }: { status: Awaited<ReturnType<typeof getSetup>> }) {
   const [busy, setBusy] = useState(false)
   const [complete, setComplete] = useState(false)
   const [error, setError] = useState("")
@@ -23,13 +23,19 @@ export function Setup({ platform }: { platform: string | null }) {
       <Card className="w-full max-w-md bg-card">
         <CardHeader>
           <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">First-time setup</p>
-          <CardTitle className="text-xl">{complete ? "Platform owner created" : platform ? "Create the first platform owner" : "Setup is unavailable"}</CardTitle>
-          <CardDescription>{complete ? "Sign in with the local account you just created." : platform
-            ? `Set up the first super admin for ${platform}. This account signs in without SSO.`
-            : "First-time setup is only available on the private installer connection before a platform owner is configured."}</CardDescription>
+          <CardTitle className="text-xl">{complete ? "Platform owner created" : status ? "Create the first platform owner" : "Setup is unavailable"}</CardTitle>
+          <CardDescription>{complete ? "Sign in with the local account you just created." : status?.installer
+            ? `Finish setting up ${status.platform} on the private installer. Open it on the Auth host or through your Kubernetes port-forward.`
+            : status ? `Set up the first super admin for ${status.platform}. This account signs in without SSO.`
+            : "First-time setup is not available on this connection."}</CardDescription>
         </CardHeader>
         <CardContent>
-          {complete || !platform ? <Button asChild className="w-full"><a href="/sign-in">Go to sign in</a></Button> : (
+          {complete || !status || status.installer ? (
+            <div className="flex flex-col gap-2">
+              {status?.installer && <Button asChild><a href={status.installer}>Open private installer</a></Button>}
+              <Button asChild variant={status?.installer ? "outline" : "default"}><a href="/sign-in">Go to sign in</a></Button>
+            </div>
+          ) : (
             <form method="post" onSubmit={async (event) => {
               event.preventDefault()
               const form = event.currentTarget, fields = new FormData(form)

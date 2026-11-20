@@ -74,12 +74,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page).to_have_url(origin + "/setup")
                 expect(page).to_have_title("Noovoleum Auth")
                 expect(page.get_by_text("Create the first platform owner", exact=True)).to_be_visible()
-                expect(page.get_by_label("Installation key", exact=True)).to_have_count(0)
+                expect(page.locator("form input")).to_have_count(4)
                 page.goto(origin + "/")
                 expect(page).to_have_url(origin + "/setup")
                 expect(page.get_by_role("button", name="Create platform owner", exact=True)).to_be_visible()
                 if os.environ.get("AUTH_SCREENSHOTS"):
                     page.screenshot(path=f"private-setup-{width}-{theme}.png", full_page=True)
+                page.unroute("**/v1/setup")
+                page.route("**/v1/setup", lambda route: route.fulfill(json={"platform": "Noovoleum", "installer": "http://127.0.0.1:3997"}))
+                page.goto(origin + "/")
+                expect(page).to_have_url(origin + "/setup")
+                expect(page.get_by_role("link", name="Open private installer", exact=True)).to_have_attribute("href", "http://127.0.0.1:3997")
+                expect(page.get_by_role("button", name="Create platform owner", exact=True)).to_have_count(0)
+                page.get_by_role("link", name="Go to sign in", exact=True).click()
+                expect(page).to_have_url(origin + "/sign-in")
+                expect(password).to_be_visible()
                 page.unroute("**/v1/setup")
                 page.route("**/v1/setup", lambda route: route.fulfill(status=404, json={"title": "Not Found"}))
                 with page.expect_response(re.compile(r"/v1/setup$")) as status:
@@ -90,7 +99,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(setup).to_have_count(0)
                 assert not errors, errors
                 page.close()
-                print(f"PASS {width} {theme}: pending setup, SSO payload, setup link, closed setup", flush=True)
+                print(f"PASS {width} {theme}: private form, public setup landing, existing sign-in, SSO payload, and closure", flush=True)
     finally:
         server.shutdown()
         thread.join()
