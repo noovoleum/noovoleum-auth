@@ -100,10 +100,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if os.environ.get("AUTH_SCREENSHOTS"):
                     page.screenshot(path=f"email-landing-{width}-{theme}.png")
                 token = "x" * 43
+                page.route("**/v1/setup/check", lambda route: route.fulfill(status=503, json={}))
+                invite_url = origin + "/setup#token=" + token
+                page.goto(invite_url)
+                expect(page.get_by_text("Could not verify the setup link. Reopen the link from your email to try again.", exact=True)).to_be_visible()
+                expect(page).to_have_url(origin + "/setup")
+                expect(page.locator("form input")).to_have_count(0)
+                if os.environ.get("AUTH_SCREENSHOTS"):
+                    page.screenshot(path=f"email-retry-{width}-{theme}.png")
+                page.unroute("**/v1/setup/check")
                 page.route("**/v1/setup/check", lambda route: route.fulfill(json={"email": "owner@example.test"}))
                 # Following a new invite must also work when setup is already open.
                 with page.expect_request("**/v1/setup/check") as check:
-                    page.goto(origin + "/setup#token=" + token)
+                    page.goto(invite_url)
                 assert check.value.post_data_json == {"token": token}
                 expect(page).to_have_url(origin + "/setup")
                 address = page.get_by_label("Email", exact=True)

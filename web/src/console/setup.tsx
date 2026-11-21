@@ -16,7 +16,7 @@ if (hasInviteFragment()) {
   history.replaceState(history.state, "", location.pathname + location.search)
 }
 
-type SetupStatus = { platform: string; installer?: string; emailInvite?: boolean; email?: string; invalidInvite?: boolean }
+type SetupStatus = { platform: string; installer?: string; emailInvite?: boolean; email?: string; invalidInvite?: boolean; inviteCheckFailed?: boolean }
 
 export async function getSetup(signal: AbortSignal, validateInvite = false): Promise<SetupStatus | null> {
   const response = await fetch("/v1/setup", { cache: "no-store", signal })
@@ -24,12 +24,16 @@ export async function getSetup(signal: AbortSignal, validateInvite = false): Pro
   if (!response.ok) throw new Error("Could not check first-time setup.")
   const status = (await response.json()) as { platform: string; installer?: string; emailInvite?: boolean }
   if (!validateInvite || !status.emailInvite || !setupToken) return status
-  const invite = await fetch("/v1/setup/check", {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: setupToken }), signal,
-  })
-  if (invite.status === 404) return { ...status, invalidInvite: true }
-  if (!invite.ok) throw new Error("Could not check first-time setup. Reload to try again.")
-  return { ...status, email: (await invite.json() as { email: string }).email }
+  try {
+    const invite = await fetch("/v1/setup/check", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: setupToken }), signal,
+    })
+    if (invite.status === 404) return { ...status, invalidInvite: true }
+    if (invite.ok) return { ...status, email: (await invite.json() as { email: string }).email }
+  } catch (error) {
+    if (signal.aborted) throw error
+  }
+  return { ...status, inviteCheckFailed: true }
 }
 
 export function Setup({ status }: { status: Awaited<ReturnType<typeof getSetup>> }) {
@@ -46,6 +50,8 @@ export function Setup({ status }: { status: Awaited<ReturnType<typeof getSetup>>
           <CardTitle className="text-xl">{complete ? "Platform owner created" : status ? "Create the first platform owner" : "Setup is unavailable"}</CardTitle>
           <CardDescription>{complete ? "Sign in with the local account you just created." : status?.invalidInvite
             ? "This setup link is invalid or expired. Ask your Auth administrator for a new one."
+            : status?.inviteCheckFailed
+            ? "Could not verify the setup link. Reopen the link from your email to try again."
             : status?.emailInvite && !status.email
             ? "Open the setup link sent to the configured email address. If you need a new link, contact your Auth administrator."
             : status?.installer
