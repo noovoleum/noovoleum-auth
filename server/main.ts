@@ -16,7 +16,7 @@ import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from
 import { chains, pathCeiling } from "./acl.ts"
 import { engine } from "./engine.ts"
 import { createHash } from "node:crypto"
-import { createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
+import { bootstrapEmail, checkOwnerInvite, createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
 
 const env = process.env
 const webRoot = fileURLToPath(new URL(env.WEB_ROOT ?? "../../web", import.meta.url))
@@ -268,25 +268,31 @@ const setupPort = Number(env.SETUP_PORT ?? 3997)
 if (!Number.isInteger(setupPort) || setupPort < 0 || setupPort > 65535) throw new Error("Invalid SETUP_PORT")
 const setupUrl = new URL(`http://127.0.0.1:${setupPort}`)
 const setupHost = new URL(origin).host
-const setupInfo = (installer?: string) => db(async () => {
+const setupInfo = (isPublic = false) => db(async () => {
   try {
-    const platform = await (installer ? publicSetupStatus() : setupStatus())
-    return platform ? HttpServerResponse.jsonUnsafe({ platform: platform.name, installer }, { headers: { "cache-control": "no-store" } }) : setupUnavailable()
+    const platform = await (isPublic ? publicSetupStatus() : setupStatus())
+    const mode = !isPublic ? {} : bootstrapEmail ? { emailInvite: true } : { installer: setupUrl.origin }
+    return platform ? HttpServerResponse.jsonUnsafe({ platform: platform.name, ...mode }, { headers: { "cache-control": "no-store" } }) : setupUnavailable()
   } catch {
     console.error("First-time setup status check failed")
     return problem(503, "unavailable", "Could not check first-time setup. Try again.")
   }
 })
-const setupRequest = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(function*() {
-  if (req.headers.host !== setupUrl.host) return setupUnavailable()
+const setupRequest = (req: HttpServerRequest.HttpServerRequest, mode: "private" | "check" | "invite") => Effect.gen(function*() {
+  const expected = mode === "private" ? setupUrl : new URL(origin)
+  if (req.headers.host !== expected.host || (mode === "private" ? !!bootstrapEmail : !bootstrapEmail)) return setupUnavailable()
   if (req.method === "GET") return yield* setupInfo()
-  if (req.headers.origin !== setupUrl.origin) return problem(403, "invalid_origin")
+  if (req.headers.origin !== expected.origin) return problem(403, "invalid_origin")
   const body = req.headers["content-type"]?.split(";", 1)[0] === "application/json"
     ? yield* req.json.pipe(Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.kibibytes(4)), Effect.orElseSucceed(() => null))
     : null
   return yield* db(async () => {
     try {
-      await createFirstOwner(body)
+      if (mode === "check") {
+        const invite = await checkOwnerInvite(body)
+        return invite ? HttpServerResponse.jsonUnsafe(invite, { headers: { "cache-control": "no-store" } }) : setupUnavailable()
+      }
+      await createFirstOwner(body, mode === "invite")
       return HttpServerResponse.empty({ status: 201, headers: { "cache-control": "no-store" } })
     } catch (error) {
       // Do not expose database errors or request bodies (the form carries credentials).
@@ -316,9 +322,10 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
   // Lax OIDC clients look for discovery at the origin root.
   yield* router.add("GET", "/.well-known/openid-configuration", HttpServerResponse.redirect(`${issuer}/.well-known/openid-configuration`, { status: 307 }))
-  yield* router.add("GET", "/v1/setup", (req) => setupPort && req.headers.host === setupHost
-    ? setupInfo(setupUrl.origin) : Effect.sync(setupUnavailable))
-  yield* router.add("POST", "/v1/setup", () => Effect.sync(setupUnavailable))
+  yield* router.add("GET", "/v1/setup", (req) => (bootstrapEmail || setupPort) && req.headers.host === setupHost
+    ? setupInfo(true) : Effect.sync(setupUnavailable))
+  yield* router.add("POST", "/v1/setup", (req) => setupRequest(req, "invite"))
+  yield* router.add("POST", "/v1/setup/check", (req) => setupRequest(req, "check"))
   yield* router.add("GET", "/healthz", HttpServerResponse.text("ok"))
   yield* router.add("GET", "/docs", HttpServerResponse.redirect("/dev/api", { status: 302 }))
 }))
@@ -327,7 +334,7 @@ const Security = HttpRouter.middleware(
   (app) => Effect.gen(function*() {
     const req = yield* HttpServerRequest.HttpServerRequest
     const path = new URL(req.url, origin).pathname
-    const setupLanding = setupPort !== 0 && req.method === "GET" && path === "/" && req.headers.host === setupHost
+    const setupLanding = !!(bootstrapEmail || setupPort) && req.method === "GET" && path === "/" && req.headers.host === setupHost
     const openSetup = setupLanding && (yield* db(async () => {
       try {
         if (!await publicSetupStatus()) return false
@@ -343,9 +350,9 @@ const Security = HttpRouter.middleware(
     const res = openSetup ? HttpServerResponse.redirect("/setup", { status: 302 })
       : /^\/apps(?:\/|$)/.test(path) ? HttpServerResponse.empty({ status: 404 }) : yield* app
     return HttpServerResponse.setHeaders(res, {
-      ...(setupLanding && { "cache-control": "no-store" }),
+      ...((setupLanding || path === "/setup" || path === "/setup/") && { "cache-control": "no-store" }),
       "x-content-type-options": "nosniff",
-      "referrer-policy": "strict-origin-when-cross-origin",
+      "referrer-policy": /^\/setup\/?$/.test(path) ? "no-referrer" : "strict-origin-when-cross-origin",
       "x-frame-options": "DENY",
     })
   }),
@@ -395,8 +402,8 @@ const Main = HttpRouter.serve(Layer.mergeAll(ApiRoutes, Extra, Static, Security,
 const Installer = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/", HttpServerResponse.redirect("/setup", { status: 302 }))
   yield* router.add("GET", "/sign-in", HttpServerResponse.redirect(`${origin}/sign-in`, { status: 302 }))
-  yield* router.add("GET", "/v1/setup", setupRequest)
-  yield* router.add("POST", "/v1/setup", setupRequest)
+  yield* router.add("GET", "/v1/setup", (req) => setupRequest(req, "private"))
+  yield* router.add("POST", "/v1/setup", (req) => setupRequest(req, "private"))
 }))
 const PrivateSetup = HttpRouter.serve(Layer.mergeAll(Installer, Static, Security, Problems)).pipe(
   Layer.provide(NodeHttpServer.layer(createServer, { host: "127.0.0.1", port: setupPort })),
@@ -417,4 +424,4 @@ const boot = Effect.promise(async () => {
   })
 })
 
-boot.pipe(Effect.andThen(Layer.launch(setupPort === 0 ? Main : Layer.merge(Main, PrivateSetup))), NodeRuntime.runMain)
+boot.pipe(Effect.andThen(Layer.launch(bootstrapEmail || setupPort === 0 ? Main : Layer.merge(Main, PrivateSetup))), NodeRuntime.runMain)

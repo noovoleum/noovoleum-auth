@@ -48,7 +48,7 @@ const env: Record<string, string> = {
   BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "http",
-  SETUP_PORT: "0", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0",
+  SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0",
 }
 const appUrl = () => env.DATABASE_URL.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
 const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
@@ -365,9 +365,16 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
   const port = PORT + 1500
   const base = `http://127.0.0.1:${port}`
   const origin = `http://localhost:${port}`
-  const config = { BETTER_AUTH_URL: origin, ISSUER: `${origin}/api/auth`, PORT: String(port), ALLOWED_HOSTS: `localhost:${port}`, COOKIE_DOMAIN: "", TRUSTED_ORIGINS: origin }
+  const config = { BETTER_AUTH_URL: origin, ISSUER: `${origin}/api/auth`, PORT: String(port), ALLOWED_HOSTS: `localhost:${port}`, COOKIE_DOMAIN: "", TRUSTED_ORIGINS: origin, BOOTSTRAP_EMAIL: "setup@noov.test" }
   let runtime: ReturnType<typeof Bun.spawn> | undefined
-  const installer = `http://127.0.0.1:${port + 3000}`
+  const messages: any[] = []
+  let sesRejects = false, sesStalls = false
+  const ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    if (req.method !== "POST" || new URL(req.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
+    messages.push(await req.json())
+    if (sesStalls) await Bun.sleep(8000)
+    return Response.json(sesRejects ? { message: "Fixture rejected send" } : { MessageId: "fixture" }, { status: sesRejects ? 400 : 200 })
+  } })
   async function start() {
     runtime = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, ...config, DATABASE_URL: `postgres://${APP_ROLE}:${APP_ROLE}-pw@${url.host}/${database}`, RUN_MIGRATIONS: "0", SETUP_PORT: String(port + 3000), AUTHENTIK_ISSUER: "", ZITADEL_ISSUER: "" }, stdout: "ignore", stderr: "inherit" })
     for (let i = 0; i < 40; i++) {
@@ -382,18 +389,73 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
   const fresh = new pg.Pool({ connectionString: url.href })
   try {
     await sh([NODE, "dist/server/server/cli.js", "migrate"], { ...config, DATABASE_URL: url.href, RUN_MIGRATIONS: "1" })
-    const owner = { email: "setup@noov.test", name: "Setup Owner", password: PW }
-    const setup = () => fetch(`${installer}/v1/setup`)
-    const bootstrap = (body: unknown = owner) => fetch(`${installer}/v1/setup`, {
-      method: "POST", headers: { ...json(0), origin: installer }, body: JSON.stringify(body),
+    const owner = { email: config.BOOTSTRAP_EMAIL, name: "Setup Owner", password: PW }
+    const send = (overrides: Record<string, string> = {}) => sh([NODE, "dist/server/server/cli.js", "setup-email"], {
+      ...config, DATABASE_URL: appUrl().replace(/\/[^/]+$/, `/${database}`), RUN_MIGRATIONS: "0", AWS_REGION: "ap-southeast-1",
+      AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`, AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`,
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false", ...overrides,
     })
+    const postSetup = (path: string, body: unknown, from = origin) => request(path, {
+      method: "POST", headers: { ...json(0), origin: from }, body: JSON.stringify(body),
+    })
+    const setup = () => request("/v1/setup")
+    const { email, ...fields } = owner
+    const bootstrap = (token: string, body = fields) => postSetup("/v1/setup", { ...body, token })
+    const check = (token: string) => postSetup("/v1/setup/check", { token })
+    const invite = async () => {
+      expect(await send()).toBe("Setup email sent.")
+      const message = messages.at(-1)
+      expect(message.FromEmailAddress).toBe("noreply@auth.noovoleum.dev")
+      expect(message.Destination).toEqual({ ToAddresses: [email] })
+      const link = new URL(message.Content.Simple.Body.Text.Data.split("\n").find((line: string) => line.startsWith(`${origin}/setup#`)))
+      expect(link.search).toBe("")
+      expect(link.pathname).toBe("/setup")
+      return new URLSearchParams(link.hash.slice(1)).get("token")!
+    }
     await start()
     expect((await request("/", { redirect: "manual" })).headers.get("location")).toBe("/setup")
-    expect((await request("/v1/setup")).status).toBe(200)
-    expect((await fetch(installer, { redirect: "manual" })).headers.get("location")).toBe("/setup")
-    expect(await (await setup()).json()).toEqual({ platform: "Noovoleum" })
-    expect((await bootstrap({ ...owner, role: "admin" })).status).toBe(400)
-    expect((await bootstrap({ ...owner, name: "x".repeat(4500) })).status).toBe(400)
+    expect(await (await setup()).json()).toEqual({ platform: "Noovoleum", emailInvite: true })
+    expect(messages).toHaveLength(0)
+    expect((await postSetup("/v1/setup", fields)).status).toBe(404)
+    expect((await bootstrap(randomBytes(32).toString("base64url"))).status).toBe(404)
+    expect((await postSetup("/v1/setup/check", {}, "https://other.test")).status).toBe(403)
+    expect((await fetch(`http://127.0.0.1:${port + 3000}/v1/setup`).catch(() => null))).toBeNull()
+    await sh([NODE, "dist/server/server/cli.js", "user", "operator@noov.test", "Existing Owner"], { ...config, DATABASE_URL: url.href })
+    await fresh.query(`select set_config('noov.actor', 'test:fixture', false)`)
+    await fresh.query(`insert into member(id,"organizationId","userId",role,"createdAt")
+      select 'existing-owner',p.org_id,u.id,'platform_owner',now() from noov_platform p cross join "user" u where u.email='operator@noov.test'`)
+    expect((await setup()).status).toBe(404) // Existing owner, before any bootstrap receipt.
+    await expect(send()).rejects.toThrow("First-time setup is not available")
+    expect(messages).toHaveLength(0)
+    await fresh.query(`delete from "user" where email='operator@noov.test'`)
+    expect((await setup()).status).toBe(200)
+    await expect(send({ DATABASE_URL: url.href, ALLOW_DB_OWNER: "1" })).rejects.toThrow("Use the restricted Auth runtime DB role")
+    expect(messages).toHaveLength(0)
+    for (const overrides of [{ ISSUER: `${origin}/different-issuer` }, { BOOTSTRAP_EMAIL: "different@noov.test" }]) {
+      expect(await send(overrides)).toBe("Setup email sent.")
+      const link = new URL(messages.at(-1).Content.Simple.Body.Text.Data.split("\n").at(-1))
+      expect((await check(new URLSearchParams(link.hash.slice(1)).get("token")!)).status).toBe(404)
+    }
+    const expired = await invite()
+    await fresh.query(`update verification set "expiresAt"=now() - interval '1 second' where identifier='noov:bootstrap-owner'`)
+    expect((await check(expired)).status).toBe(404)
+    const replaced = await invite()
+    sesRejects = true
+    await expect(send()).rejects.toThrow("Could not send setup email")
+    sesRejects = false
+    expect((await check(replaced)).status).toBe(200)
+    sesStalls = true
+    const began = performance.now()
+    await expect(send()).rejects.toThrow("Could not send setup email")
+    expect(performance.now() - began).toBeLessThan(7500)
+    sesStalls = false
+    expect((await check(replaced)).status).toBe(200)
+    const token = await invite()
+    expect((await check(replaced)).status).toBe(404)
+    expect((await check(token)).status).toBe(200)
+    expect((await check(token)).status).toBe(200)
+    expect((await postSetup("/v1/setup", { ...owner, token })).status).toBe(400)
+    expect((await bootstrap(token, { ...fields, name: "x".repeat(4500) })).status).toBe(404)
     const snapshot = async () => (await fresh.query(`select
       (select count(*)::int from organization) as organizations,
       (select count(*)::int from noov_platform) as pins,
@@ -407,11 +469,16 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     const before = await snapshot()
     expect(before).toMatchObject({ organizations: 1, pins: 1, users: 0, members: 0 })
     await fresh.query(`alter table acl_audit add constraint fixture_reject_bootstrap_receipt check (what <> 'bootstrap-owner')`)
-    expect((await bootstrap()).status).toBe(503)
+    expect((await bootstrap(token)).status).toBe(503)
     expect(await snapshot()).toEqual(before)
+    expect((await check(token)).status).toBe(200)
     await fresh.query(`alter table acl_audit drop constraint fixture_reject_bootstrap_receipt`)
-    expect((await bootstrap()).status).toBe(201)
+    const attempts = await Promise.all([bootstrap(token), bootstrap(token)])
+    expect(attempts.map(r => r.status).sort()).toEqual([201, 404])
     expect((await setup()).status).toBe(404)
+    expect((await check(token)).status).toBe(404)
+    expect((await fresh.query(`select "emailVerified" from "user" where email=$1`, [email])).rows).toEqual([{ emailVerified: true }])
+    expect((await fresh.query(`select id from verification where identifier='noov:bootstrap-owner'`)).rowCount).toBe(0)
     const login = await request("/api/auth/sign-in/email", { method: "POST", headers: json(0), body: JSON.stringify({ email: owner.email, password: PW }) })
     expect(login.status).toBe(200)
     const headers = { cookie: login.headers.getSetCookie().map((s) => s.split(";", 1)[0]).join("; ") }
@@ -438,7 +505,14 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
         where c.org_id=$1 and p.app is distinct from 'auth') as other`, [orgId])
     expect(coverage.system).toBeGreaterThan(0)
     expect(coverage).toMatchObject({ entries: coverage.system, other: 0 })
+    const sent = messages.length
+    await expect(send()).rejects.toThrow("First-time setup is not available")
+    await fresh.query(`delete from member where "userId"=$1`, [user.id])
+    expect((await setup()).status).toBe(404) // Receipt alone keeps the setup link hidden.
+    await expect(send()).rejects.toThrow("First-time setup is not available")
+    expect(messages).toHaveLength(sent)
   } finally {
+    ses.stop(true)
     runtime?.kill()
     await runtime?.exited
     await fresh.end()

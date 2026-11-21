@@ -48,8 +48,8 @@ export async function setPlatformOrg(orgId: string) {
 }
 /** M6 boot check: the runtime role must not own the audited schema or be superuser (it could drop the triggers).
  *  ALLOW_DB_OWNER=1 is the explicit dev/demo opt-out. */
-export async function requireRestrictedRole() {
-  if (process.env.ALLOW_DB_OWNER === "1") return
+export async function requireRestrictedRole(allowDevOverride = true) {
+  if (allowDevOverride && process.env.ALLOW_DB_OWNER === "1") return
   const { rows: [r] } = await pool.query<{ su: boolean; owns: number }>(
     `select (select rolsuper from pg_roles where rolname = current_user) su,
             (select count(*)::int from pg_tables where schemaname = 'public' and tableowner = current_user and tablename = any($1)) owns`,
