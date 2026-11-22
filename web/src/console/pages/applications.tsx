@@ -1,5 +1,5 @@
-import { useId, useRef, useState, type FormEvent } from "react"
-import { Link, useNavigate } from "@tanstack/react-router"
+import { useCallback, useId, useRef, useState, type FormEvent } from "react"
+import { Link, useBlocker, useNavigate } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Schema } from "effect"
 import { ChevronRight, Plus, Search } from "lucide-react"
@@ -195,6 +195,13 @@ export function RegisterApplication({ q }: { q: string }) {
   const id = useId()
   const pending = useRef(false)
   const [saving, setSaving] = useState(false)
+  const isPending = useCallback(() => pending.current, [])
+  const blockNavigation = useCallback(() => {
+    if (!isPending()) return false
+    toast.info("Wait for registration to finish so you can copy the client secret.", { id: "registration-pending" })
+    return true
+  }, [isPending])
+  useBlocker({ shouldBlockFn: blockNavigation, enableBeforeUnload: isPending })
   // Keep the issued secret in this mounted page only: never in router/query state or storage.
   const [issued, setIssued] = useState<IssuedClient | null>(null)
   const [uncertain, setUncertain] = useState("")

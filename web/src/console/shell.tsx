@@ -252,7 +252,7 @@ function Jump() {
           {me.orgs.map((o) => (
             <CommandGroup key={o.id} heading={o.name}>
               {(["overview", "members", "roles", "ceiling"] as const).map((pg) => (
-                <CommandItem key={pg} value={`${o.name} ${pg}`} onSelect={() => go(() => navigate({ to: `/orgs/$orgId/${pg}` as "/orgs/$orgId/overview", params: { orgId: o.id } }))}>
+                <CommandItem key={pg} value={`${o.name} ${pg}`} keywords={[PAGE[pg]]} onSelect={() => go(() => navigate({ to: `/orgs/$orgId/${pg}` as "/orgs/$orgId/overview", params: { orgId: o.id } }))}>
                   <Building2 /> {PAGE[pg]}
                 </CommandItem>
               ))}

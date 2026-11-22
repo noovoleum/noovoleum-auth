@@ -44,6 +44,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             apps = {name: {"app": name, "client_id": f"54f636a{i}-a98d-4255-93e6-b46fe36cb892", "audience": f"https://api.{name}.example", "disabled": name == "reporting-export", "redirects": ["https://partner.example/auth/callback", "https://partner.example/integrations/identity/oidc/callback/long-path"]}
                     for i, name in enumerate(("dispatch-console", "inventory-sync", "partner-portal", "reporting-export"))}
             writes = []
+            pending_registration = []
             flags = {"load_error": False, "uncertain": False}
             placeholder = "DEMO ONLY — NOT A CREDENTIAL"
 
@@ -60,7 +61,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if flags["uncertain"]:
                         return r.fulfill(status=503, json={"error": "fixture_unavailable"})
                     apps[app] = {"app": app, "client_id": "fixture-client-id", "disabled": False, **payload}
-                    return r.fulfill(status=201, json={"app": app, "audience": payload["audience"], "client_id": "fixture-client-id", "client_secret": placeholder})
+                    result = {"app": app, "audience": payload["audience"], "client_id": "fixture-client-id", "client_secret": placeholder}
+                    pending_registration.append((r, result))
+                    return
                 if not authority["appRead"]:
                     return r.fulfill(status=403, json={"error": "forbidden"})
                 if flags["load_error"]:
@@ -113,7 +116,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_label("API audience", exact=True).fill("https://api.onboarding.example")
             page.get_by_label("Redirect URIs (optional)", exact=True).fill("https://sample.example/callback")
             shot("register")
-            page.get_by_role("button", name="Register application", exact=True).click()
+            register = page.get_by_role("button", name="Register application", exact=True)
+            with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/apps/sample-oauth")):
+                register.click()
+            expect(page.get_by_role("button", name="Registering…", exact=True)).to_be_disabled()
+            registration_url = page.url
+            page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Applications", exact=True).click()
+            expect(page).to_have_url(registration_url)
+            expect(page.get_by_text("Wait for registration to finish so you can copy the client secret.")).to_be_visible()
+            assert page.evaluate("!window.dispatchEvent(new Event('beforeunload', { cancelable: true }))")
+            route, result = pending_registration.pop()
+            route.fulfill(status=201, json=result)
             expect(page.get_by_text("It won’t be shown again.", exact=True)).to_be_visible()
             expect(page.get_by_text(placeholder, exact=True)).to_be_visible()
             assert writes[-1] == ("POST", "sample-oauth", {"audience": "https://api.onboarding.example", "redirects": ["https://sample.example/callback"]})
@@ -126,6 +139,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Organization · Cedar Logistics", exact=True)).to_be_visible()
             expect(page.get_by_text("Your organization role: Admin", exact=True)).to_be_visible()
             shot("members")
+            page.keyboard.press("Control+k")
+            page.get_by_placeholder("Jump to an organisation or page…").fill("Allowed permissions")
+            page.get_by_role("option", name="Allowed permissions", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/cedar/ceiling")
             page.goto(origin + "/system/settings")
             expect(page.get_by_text("https://auth.noovoleum.example", exact=True)).to_be_visible()
             shot("settings")
