@@ -60,10 +60,14 @@ export async function requireRestrictedRole(allowDevOverride = true) {
 /** One current platform authority derivation; system bypass is only explicit host CLI context. */
 export async function platformCapability(userId: string, permission: string, c?: Reader): Promise<boolean> {
   if (!c) return readSnapshot((tx) => platformCapability(userId,permission,tx))
-  const active=(await c.query(`select 1 from "user" where id=$1 and (not coalesce(banned,false) or "banExpires"<=now())`,[userId])).rowCount
-  if (!active) return false
-  const pid=await platformOrgId(c)
-  return !!pid && (await orgAccess(userId,null,c)).some((o)=>o.id===pid&&o.permissions.includes(permission))
+  return (await platformPermissions(userId, c)).includes(permission)
+}
+
+// Reuse precomputed access only when it came from this same database snapshot.
+export async function platformPermissions(userId: string, c: Reader, entries?: OrgEntry[]) {
+  const active = (await c.query(`select 1 from "user" where id=$1 and (not coalesce(banned,false) or "banExpires"<=now())`, [userId])).rowCount
+  const pin = active ? await platformOrgId(c) : null
+  return pin ? (entries ?? await orgAccess(userId, null, c)).filter((o) => o.id === pin).flatMap((o) => o.permissions) : []
 }
 export async function providerCapability(userId: string, permission: string) {
   return actorCtx.getStore()?.system === true || platformCapability(userId,permission)

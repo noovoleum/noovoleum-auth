@@ -63,7 +63,7 @@ export function AppsPage() {
   const apps = useAtomValue(appsAtom)
   return (
     <>
-      <PageHeader title="Registered apps" description="Apps register their permissions at deploy. Platform app managers can set where each app opens from the switcher." />
+      <PageHeader title="App permissions" description="Review permissions declared by each app. Platform app managers can also set its launcher URL." />
       <div className="grid gap-4 md:grid-cols-2">
         {AsyncResult.builder(apps)
           .onInitial(() => <Card className="h-40 animate-pulse" />)

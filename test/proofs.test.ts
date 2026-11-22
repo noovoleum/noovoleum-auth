@@ -1714,21 +1714,31 @@ describe("P18 architecture review capability convergence",()=>{
   const orgCreate=()=>req(host,"/api/auth/organization/create",{method:"POST",jar,headers:{...json(0),origin:ORIGIN},body:JSON.stringify({name:"Review org",slug:"review-capability-org"})})
   try {
    await cli("ceiling","noovoleum",JSON.stringify({"*":["*"]}))
+   const profile = async () => {
+     const response = await req(host,"/v1/me",{jar,headers:{accept:"application/json"}})
+     expect(response.status).toBe(200)
+     return response.json()
+   }
    await qa(`delete from member where "organizationId"=$1 and "userId"=$2`,[platform,uid])
+   expect(await profile()).toMatchObject({ platformOwner: false, appRead: false, appManage: false, settingsRead: false, auditRead: false })
    expect((await ceilingWrite()).status).toBe(403);expect((await audit()).status).toBe(403)
    expect((await req(host,"/v1/engine/apps",{jar})).status).toBe(403)
    expect((await clients()).status).toBe(401);expect((await orgCreate()).status).toBe(403)
    await qa(`insert into member(id,"organizationId","userId",role,"createdAt")values($1,$2,$3,'platform_owner',now())`,[original.id,platform,uid])
    await qa(`update "user" set role='user' where id=$1`,[uid])
    // Global user role is irrelevant: true platform owner retains the right capabilities.
+   expect(await profile()).toMatchObject({ platformOwner: true, appRead: true, appManage: true, settingsRead: true, auditRead: true })
    expect((await ceilingWrite()).status).toBe(200);expect((await audit()).status).toBe(200);expect((await clients()).status).toBe(200)
    expect((await orgCreate()).status).toBe(200)
    await qa(`update member set role='platform_auditor' where id=$1`,[original.id])
+   expect(await profile()).toMatchObject({ platformOwner: false, appRead: true, appManage: false, settingsRead: true, auditRead: true })
    expect((await audit()).status).toBe(200);expect((await ceilingWrite()).status).toBe(403)
    expect((await clients()).status).toBe(200);expect((await orgCreate()).status).toBe(403)
    expect((await req(host,"/v1/engine/apps",{jar})).status).toBe(200)
    await cli("ceiling","noovoleum",JSON.stringify({"auth:audit":["read"]}))
    expect((await audit()).status).toBe(200);expect((await clients()).status).toBe(401)
+   await qa(`update member set role='platform_owner' where id=$1`,[original.id])
+   expect(await profile()).toMatchObject({ platformOwner: true, appRead: false, appManage: false, settingsRead: false, auditRead: true })
    await qa(`delete from acl_org_ceiling where org_id=$1`,[platform])
    expect((await audit()).status).toBe(403)
    // F-12: no-consumer system app receives no new rows from native/shared changes.

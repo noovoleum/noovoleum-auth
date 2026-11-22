@@ -7,6 +7,8 @@ import { Members } from "./pages/members"
 import { Roles } from "./pages/roles"
 import { CeilingPage } from "./pages/ceiling"
 import { AppsPage } from "./pages/apps"
+import { ApplicationsPage, ClientPage, RegisterApplication } from "./pages/applications"
+import { SystemSettings } from "./pages/system-settings"
 import { AuditPage } from "./pages/audit"
 import { DevLayout } from "./dev/dev-layout"
 import { DevIndex } from "./dev"
@@ -26,6 +28,16 @@ const overview = createRoute({ getParentRoute: () => org, path: "/overview", com
 const members = createRoute({ getParentRoute: () => org, path: "/members", component: () => <Members orgId={org.useParams().orgId} /> })
 const roles = createRoute({ getParentRoute: () => org, path: "/roles", component: () => <Roles orgId={org.useParams().orgId} /> })
 const ceiling = createRoute({ getParentRoute: () => org, path: "/ceiling", component: () => <CeilingPage orgId={org.useParams().orgId} /> })
+const appSearch = (search: Record<string, unknown>) => ({ q: typeof search.q === "string" ? search.q.slice(0, 100) : "" })
+const applications = createRoute({ getParentRoute: () => shell, path: "/applications", validateSearch: appSearch,
+  component: () => <ApplicationsPage q={applications.useSearch().q} /> })
+const register = createRoute({ getParentRoute: () => shell, path: "/applications/register", validateSearch: appSearch,
+  component: () => <RegisterApplication q={register.useSearch().q} /> })
+const client = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app", validateSearch: appSearch,
+  component: () => <ClientPage app={client.useParams().app} q={client.useSearch().q} /> })
+const redirects = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/redirects", validateSearch: appSearch,
+  component: () => <ClientPage app={redirects.useParams().app} q={redirects.useSearch().q} redirects /> })
+const systemSettings = createRoute({ getParentRoute: () => shell, path: "/system/settings", component: SystemSettings })
 const apps = createRoute({ getParentRoute: () => shell, path: "/registered-apps", component: AppsPage })
 const audit = createRoute({ getParentRoute: () => shell, path: "/audit", component: AuditPage })
 // Nexus-parity dev section: shown in all builds (owner-approved 2026-11-17 —
@@ -37,7 +49,7 @@ const devDocs = createRoute({ getParentRoute: () => devLayout, path: "/docs", co
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, setup, devLayout.addChildren([devIndex, devDesign, devDocs, devApi]), shell.addChildren([index, org.addChildren([orgIndex, overview, members, roles, ceiling]), apps, audit])]),
+  routeTree: root.addChildren([signIn, setup, devLayout.addChildren([devIndex, devDesign, devDocs, devApi]), shell.addChildren([index, org.addChildren([orgIndex, overview, members, roles, ceiling]), applications, register, client, redirects, systemSettings, apps, audit])]),
   defaultPreload: "intent",
 })
 

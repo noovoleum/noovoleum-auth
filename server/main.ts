@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoProvider } from "./auth.ts"
-import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, warnPlatformCeiling } from "./acl.ts"
+import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, warnPlatformCeiling } from "./acl.ts"
 import { asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin } from "./keys.ts"
 import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
@@ -66,13 +66,19 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         const user = yield* CurrentUser
         // Console view: every membership (even with no app permission), role string as stored, permissions across all
         // apps (union of the token's org/subtree entries).
-        return yield* db(async () => {
-          const entries = await orgAccess(user.id, null)
-          const { rows } = await pool.query<{ id: string; slug: string; name: string; role: string }>(
+        return yield* db(() => readSnapshot(async (c) => {
+          const entries = await orgAccess(user.id, null, c)
+          const { rows } = await c.query<{ id: string; slug: string; name: string; role: string }>(
             `select o.id, o.slug, o.name, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [user.id])
           const orgs = rows.map((o) => ({ ...o, permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() }))
-          return { user, orgs }
-        })
+          const pin = await platformOrgId(c)
+          const platform = orgs.find((o) => o.id === pin)
+          const permissions = new Set(await platformPermissions(user.id, c, entries))
+          // Membership is a label, not an override for a restricted ceiling.
+          return { user, orgs, platformOwner: platform?.role.split(",").some((role) => role.trim() === "platform_owner") ?? false,
+            appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
+            settingsRead: permissions.has("auth:settings:read"), auditRead: permissions.has("auth:audit:read") }
+        }))
       }),
     apps: () => Effect.gen(function*() {
       const { id } = yield* CurrentUser
