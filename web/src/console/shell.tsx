@@ -1,10 +1,10 @@
 // sidebar-07 block, adapted: org switcher (TeamSwitcher), org nav, platform nav, user menu (NavUser).
 import * as React from "react"
-import { Link, Navigate, Outlet, useMatchRoute, useNavigate, useParams, useRouterState } from "@tanstack/react-router"
+import { Link, Navigate, Outlet, useMatchRoute, useNavigate, useParams } from "@tanstack/react-router"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Boxes, BookOpen, Building2, ChevronsUpDown, Gauge, History, KeyRound, LayoutGrid, LogOut, Search, ShieldHalf, Users } from "lucide-react"
-import { AppSwitcher, TopBar } from "@noovoleum/ui"
+import { AppIcon, AppSwitcher, TopBar } from "@noovoleum/ui"
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu,
   SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarRail, SidebarTrigger, useSidebar,
@@ -16,12 +16,10 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Breadcrumb, BreadcrumbItem, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb"
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
 import { ThemeToggle } from "@/lib/theme"
 import { meAtom, myAppsAtom } from "./data"
 import type { Me as MeSchema } from "../../../shared/api.ts"
-import { Logo } from "./logo"
 
 type Me = typeof MeSchema.Type
 
@@ -38,13 +36,13 @@ export function Shell() {
     .onDefect((d) => <Fatal message={String(d)} />)
     .onSuccess((value) => (
       <MeContext.Provider value={value}>
-        <SidebarProvider>
+        <SidebarProvider style={{ "--sidebar-width": "200px" } as React.CSSProperties}>
           <AppSidebar />
           <SidebarInset className="min-w-0">
             <Header />
-            <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 p-4 md:p-8">
+            <div className="mx-auto flex w-full max-w-[904px] flex-1 flex-col gap-4 px-4 py-5 md:px-8 md:py-7">
               <Outlet />
-            </main>
+            </div>
           </SidebarInset>
         </SidebarProvider>
       </MeContext.Provider>
@@ -54,6 +52,9 @@ export function Shell() {
 
 export function FirstOrg() {
   const me = useMe()
+  if (me.appRead) return <Navigate to="/applications" search={{ q: "" }} replace />
+  if (me.appManage) return <Navigate to="/applications/register" search={{ q: "" }} replace />
+  if (me.settingsRead) return <Navigate to="/system/settings" replace />
   const first = me.orgs[0]
   return first ? <Navigate to="/orgs/$orgId/overview" params={{ orgId: first.id }} /> : (
     <div className="m-auto max-w-md text-center text-muted-foreground">You are not a member of any organisation yet. Ask your org admin for an invite.</div>
@@ -63,50 +64,60 @@ export function FirstOrg() {
 function AppSidebar() {
   const me = useMe()
   const params = useParams({ strict: false }) as { orgId?: string }
-  const orgId = params.orgId ?? me.orgs[0]?.id
+  const orgId = params.orgId
+  const { setOpenMobile } = useSidebar()
   const match = useMatchRoute()
   const orgNav = [
     { to: "/orgs/$orgId/overview", title: "Overview", icon: Gauge },
     { to: "/orgs/$orgId/members", title: "Members", icon: Users },
     { to: "/orgs/$orgId/roles", title: "Roles", icon: KeyRound },
-    { to: "/orgs/$orgId/ceiling", title: "Ceiling", icon: ShieldHalf },
+    { to: "/orgs/$orgId/ceiling", title: "Allowed permissions", icon: ShieldHalf },
   ] as const
   return (
-    <Sidebar collapsible="icon" variant="inset">
-      <SidebarHeader><OrgSwitcher activeId={orgId} /></SidebarHeader>
+    <Sidebar collapsible="icon">
+      <SidebarHeader className="h-12 flex-row items-center gap-2 px-4 group-data-[collapsible=icon]:px-2">
+        <AppIcon appId="auth" className="size-5 shrink-0" /><span className="truncate text-sm font-semibold group-data-[collapsible=icon]:sr-only">Noovoleum Auth</span>
+      </SidebarHeader>
       <SidebarContent>
-        {orgId && (
-          <SidebarGroup>
-            <SidebarGroupLabel>Organisation</SidebarGroupLabel>
+        <SidebarGroup>
+          <SidebarGroupLabel>System</SidebarGroupLabel>
+          <SidebarMenu>
+            {(me.appRead || me.appManage) && <SidebarMenuItem><SidebarMenuButton asChild tooltip="Applications" isActive={!!match({ to: "/applications", fuzzy: true })}>
+              <Link to={me.appRead ? "/applications" : "/applications/register"} search={{ q: "" }} onClick={() => setOpenMobile(false)}><LayoutGrid /><span>Applications</span></Link>
+            </SidebarMenuButton></SidebarMenuItem>}
+            {me.settingsRead && <SidebarMenuItem><SidebarMenuButton asChild tooltip="System settings" isActive={!!match({ to: "/system/settings" })}>
+              <Link to="/system/settings" onClick={() => setOpenMobile(false)}><ShieldHalf /><span>System settings</span></Link>
+            </SidebarMenuButton></SidebarMenuItem>}
+            {me.auditRead && <SidebarMenuItem><SidebarMenuButton asChild tooltip="Audit log" isActive={!!match({ to: "/audit" })}>
+              <Link to="/audit" onClick={() => setOpenMobile(false)}><History /><span>Audit log</span></Link>
+            </SidebarMenuButton></SidebarMenuItem>}
+          </SidebarMenu>
+        </SidebarGroup>
+        {me.orgs.length > 0 && <SidebarGroup>
+            <SidebarGroupLabel>Organization</SidebarGroupLabel>
+            <OrgSwitcher activeId={orgId} />
+            {orgId &&
             <SidebarMenu>
               {orgNav.map((n) => (
                 <SidebarMenuItem key={n.title}>
                   <SidebarMenuButton asChild tooltip={n.title} isActive={!!match({ to: n.to, params: { orgId } })}>
-                    <Link to={n.to} params={{ orgId }}><n.icon /><span>{n.title}</span></Link>
+                    <Link to={n.to} params={{ orgId }} onClick={() => setOpenMobile(false)}><n.icon /><span>{n.title}</span></Link>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
               ))}
-            </SidebarMenu>
-          </SidebarGroup>
-        )}
+            </SidebarMenu>}
+          </SidebarGroup>}
         <SidebarGroup>
-          <SidebarGroupLabel>Platform</SidebarGroupLabel>
+          <SidebarGroupLabel>Developer</SidebarGroupLabel>
           <SidebarMenu>
             <SidebarMenuItem>
-              <SidebarMenuButton asChild tooltip="Registered apps" isActive={!!match({ to: "/registered-apps" })}>
-                <Link to="/registered-apps"><LayoutGrid /><span>Registered apps</span></Link>
+              <SidebarMenuButton asChild tooltip="App permissions" isActive={!!match({ to: "/registered-apps" })}>
+                <Link to="/registered-apps" onClick={() => setOpenMobile(false)}><KeyRound /><span>App permissions</span></Link>
               </SidebarMenuButton>
             </SidebarMenuItem>
-            {me.user.platformAdmin && (
-              <SidebarMenuItem>
-                <SidebarMenuButton asChild tooltip="Audit log" isActive={!!match({ to: "/audit" })}>
-                  <Link to="/audit"><History /><span>Audit log</span></Link>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-            )}
             <SidebarMenuItem>
               <SidebarMenuButton asChild tooltip="Dev" isActive={!!match({ to: "/dev" })}>
-                <Link to="/dev"><Boxes /><span>Dev</span></Link>
+                <Link to="/dev"><Boxes /><span>Developer tools</span></Link>
               </SidebarMenuButton>
             </SidebarMenuItem>
             <SidebarMenuItem>
@@ -125,7 +136,7 @@ function AppSidebar() {
 
 function OrgSwitcher({ activeId }: { activeId?: string }) {
   const me = useMe()
-  const { isMobile } = useSidebar()
+  const { isMobile, setOpenMobile } = useSidebar()
   const navigate = useNavigate()
   const active = me.orgs.find((o) => o.id === activeId)
   return (
@@ -133,19 +144,16 @@ function OrgSwitcher({ activeId }: { activeId?: string }) {
       <SidebarMenuItem>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <SidebarMenuButton size="lg" className="data-[state=open]:bg-sidebar-accent data-[state=open]:text-sidebar-accent-foreground">
-              <Logo className="size-8" />
-              <div className="grid flex-1 text-left text-sm leading-tight">
-                <span className="truncate font-medium">{active?.name ?? "noovoleum-auth"}</span>
-                <span className="truncate text-xs text-muted-foreground">{active ? active.role : "no organisation"}</span>
-              </div>
+            <SidebarMenuButton tooltip={active?.name ?? "Choose organization"} className="h-9 border bg-background data-[state=open]:bg-sidebar-accent">
+              <Building2 />
+              <span className="min-w-0 truncate">{active?.name ?? "Choose organization"}</span>
               <ChevronsUpDown className="ml-auto" />
             </SidebarMenuButton>
           </DropdownMenuTrigger>
           <DropdownMenuContent className="w-(--radix-dropdown-menu-trigger-width) min-w-56 rounded-lg" align="start" side={isMobile ? "bottom" : "right"} sideOffset={4}>
-            <DropdownMenuLabel className="text-xs text-muted-foreground">Organisations</DropdownMenuLabel>
+            <DropdownMenuLabel className="text-xs text-muted-foreground">Organizations</DropdownMenuLabel>
             {me.orgs.map((o) => (
-              <DropdownMenuItem key={o.id} className="gap-2 p-2" onClick={() => navigate({ to: "/orgs/$orgId/overview", params: { orgId: o.id } })}>
+              <DropdownMenuItem key={o.id} className="gap-2 p-2" onSelect={() => { setOpenMobile(false); void navigate({ to: "/orgs/$orgId/overview", params: { orgId: o.id } }) }}>
                 <div className="flex size-6 items-center justify-center rounded-md border"><Building2 className="size-3.5" /></div>
                 <span className="flex-1">{o.name}</span>
                 <span className="text-xs text-muted-foreground">{o.role}</span>
@@ -174,7 +182,7 @@ function UserMenu() {
               <Avatar className="size-8 rounded-lg"><AvatarFallback className="rounded-lg bg-primary/10 text-primary">{initials(me.user.name || me.user.email)}</AvatarFallback></Avatar>
               <div className="grid flex-1 text-left text-sm leading-tight">
                 <span className="truncate font-medium">{me.user.name}</span>
-                <span className="truncate text-xs text-muted-foreground">{me.user.email}</span>
+                <span className="truncate text-xs text-muted-foreground">{me.platformOwner ? "Platform owner" : me.user.email}</span>
               </div>
               <ChevronsUpDown className="ml-auto size-4" />
             </SidebarMenuButton>
@@ -182,7 +190,7 @@ function UserMenu() {
           <DropdownMenuContent className="w-(--radix-dropdown-menu-trigger-width) min-w-56 rounded-lg" side={isMobile ? "bottom" : "right"} align="end" sideOffset={4}>
             <DropdownMenuLabel className="font-normal">
               <div className="text-sm font-medium">{me.user.email}</div>
-              <div className="text-xs text-muted-foreground">{me.user.platformAdmin ? "Noovoleum platform admin" : "Organisation member"}</div>
+              {me.platformOwner && <div className="text-xs text-muted-foreground">Platform owner</div>}
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
             <DropdownMenuItem onClick={signOut}><LogOut /> Sign out</DropdownMenuItem>
@@ -193,28 +201,25 @@ function UserMenu() {
   )
 }
 
-const PAGE: Record<string, string> = { overview: "Overview", members: "Members", roles: "Roles", ceiling: "Ceiling", "registered-apps": "Registered apps", audit: "Audit log" }
+const PAGE = { overview: "Overview", members: "Members", roles: "Roles", ceiling: "Allowed permissions" }
 
 function Header() {
   const me = useMe()
   const apps = useAtomValue(myAppsAtom)
   const params = useParams({ strict: false }) as { orgId?: string }
-  const path = useRouterState({ select: (s) => s.location.pathname })
   const org = me.orgs.find((o) => o.id === params.orgId)
-  const page = PAGE[path.split("/").filter(Boolean).at(-1) ?? ""] ?? ""
+  const scope = params.orgId ? (org ? `Organization · ${org.name}` : "Organization") : "System · all organizations"
   return (
-    <TopBar className="h-14 shrink-0 rounded-t-xl" contentClassName="h-full max-w-none flex-nowrap gap-2 px-4 py-0">
+    <TopBar className="shrink-0" contentClassName="min-h-12 max-w-none gap-x-2 gap-y-1 px-4 py-0 max-md:pb-2">
       <SidebarTrigger className="-ml-1" />
-      <Separator orientation="vertical" className="mr-2 data-[orientation=vertical]:h-4" />
-      <Breadcrumb className="min-w-0">
-        <BreadcrumbList className="flex-nowrap">
-          <BreadcrumbItem className="hidden min-w-0 md:inline-flex">
-            <span className="truncate">{org?.name ?? "Platform"}</span>
-          </BreadcrumbItem>
-          <BreadcrumbSeparator className="hidden shrink-0 md:block" />
-          <BreadcrumbItem className="shrink-0"><BreadcrumbPage>{page}</BreadcrumbPage></BreadcrumbItem>
-        </BreadcrumbList>
-      </Breadcrumb>
+      <div className="flex h-12 items-center gap-2 md:hidden"><AppIcon appId="auth" className="size-5" /><span className="text-sm font-semibold">Noovoleum Auth</span></div>
+      <Separator orientation="vertical" className="mr-1 hidden data-[orientation=vertical]:h-4 md:block" />
+      <div className="min-w-0 max-md:order-last max-md:basis-full">
+        <div title={scope} className={`inline-flex h-6 max-w-full items-center gap-1.5 rounded-full px-2.5 text-xs font-semibold ${params.orgId ? "bg-primary/10 text-primary" : "bg-muted text-foreground"}`}>
+          {params.orgId ? <Building2 className="size-3.5 shrink-0" aria-hidden="true" /> : <ShieldHalf className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
+          <span className="truncate">{scope}</span>
+        </div>
+      </div>
       <div className="ml-auto flex shrink-0 items-center gap-1">
         <Jump />
         {AsyncResult.isSuccess(apps) && apps.value.length > 0 && <AppSwitcher apps={[...apps.value]} className="pointer-coarse:size-11" />}
@@ -253,9 +258,11 @@ function Jump() {
               ))}
             </CommandGroup>
           ))}
-          <CommandGroup heading="Platform">
-            <CommandItem onSelect={() => go(() => navigate({ to: "/registered-apps" }))}><LayoutGrid /> Registered apps</CommandItem>
-            {me.user.platformAdmin && <CommandItem onSelect={() => go(() => navigate({ to: "/audit" }))}><History /> Audit log</CommandItem>}
+          <CommandGroup heading="System">
+            {(me.appRead || me.appManage) && <CommandItem onSelect={() => go(() => navigate({ to: me.appRead ? "/applications" : "/applications/register", search: { q: "" } }))}><LayoutGrid /> Applications</CommandItem>}
+            {me.settingsRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/settings" }))}><ShieldHalf /> System settings</CommandItem>}
+            <CommandItem onSelect={() => go(() => navigate({ to: "/registered-apps" }))}><KeyRound /> App permissions</CommandItem>
+            {me.auditRead && <CommandItem onSelect={() => go(() => navigate({ to: "/audit" }))}><History /> Audit log</CommandItem>}
             <CommandItem onSelect={() => go(() => (location.href = "/docs"))}><BookOpen /> API docs</CommandItem>
           </CommandGroup>
         </CommandList>
@@ -267,7 +274,7 @@ function Jump() {
 function ShellSkeleton() {
   return (
     <div className="flex min-h-svh">
-      <div className="hidden w-64 border-r bg-sidebar p-3 md:block"><Skeleton className="h-12 w-full" /></div>
+      <div className="hidden w-[200px] border-r bg-sidebar p-3 md:block"><Skeleton className="h-12 w-full" /></div>
       <div className="flex-1 space-y-4 p-6"><Skeleton className="h-8 w-64" /><Skeleton className="h-40 w-full" /></div>
     </div>
   )
@@ -281,7 +288,7 @@ export function PageHeader({ title, description, actions }: { title: string; des
   return (
     <div className="flex flex-wrap items-end justify-between gap-3">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
+        <h1 className="text-[26px] leading-tight font-semibold tracking-tight [overflow-wrap:anywhere]">{title}</h1>
         {description && <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{description}</p>}
       </div>
       {actions}

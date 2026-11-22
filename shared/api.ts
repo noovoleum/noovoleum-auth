@@ -28,6 +28,11 @@ export const OrgAccess = Schema.Struct({
 export const Me = Schema.Struct({
   user: Schema.Struct({ id: Schema.String, email: Schema.String, name: Schema.String, platformAdmin: Schema.Boolean }),
   orgs: Schema.Array(OrgAccess),
+  platformOwner: Schema.optional(Schema.Boolean),
+  appRead: Schema.optional(Schema.Boolean),
+  appManage: Schema.optional(Schema.Boolean),
+  settingsRead: Schema.optional(Schema.Boolean),
+  auditRead: Schema.optional(Schema.Boolean),
 })
 export const RegisteredApp = Schema.Struct({
   app: Schema.String,

@@ -26,7 +26,8 @@ export function Members({ orgId }: { orgId: string }) {
 
   return (
     <>
-      <PageHeader title="Members" description="People in this organisation and their role. A member's apps see the change at the next token refresh." />
+      <PageHeader title="Members" description={`Manage who can access ${me.orgs.find((o) => o.id === orgId)?.name ?? "this organization"}.`} />
+      {myRole && <p className="text-sm text-muted-foreground">Your organization role: <span className="capitalize">{myRole.split(",").map((role) => role.trim().replaceAll("_", " ")).map((role) => role.charAt(0).toUpperCase() + role.slice(1)).join(", ")}</span></p>}
       <Card className="py-0">
         <Table>
           <TableHeader>
