@@ -746,11 +746,13 @@ test("v3 privileged user changes require fresh password and TOTP and cannot repl
     for (const [path, method] of [["verify-totp", "GET"], ["enable", "POST"]] as const) {
       expect((await req(A_HOST,`/auth/two-factor/${path}`,{method,jar:mfaJar})).status).toBe(404)
     }
-    for (const args of [["app", "create", "mfa-fixture", "--audience", "https://mfa-fixture.example"],
-      ["client", "mfa-fixture", "https://mfa-fixture.example/callback"]]) {
+    for (const [args, message] of [
+      [["app", "create", "mfa-fixture", "--audience", "https://mfa-fixture.example"], "Register app-bound clients in Applications instead."],
+      [["client", "mfa-fixture", "https://mfa-fixture.example/callback"], "Applications is not an equivalent replacement."],
+    ] as const) {
       await expect(sh([NODE, "dist/server/server/cli.js", ...args], {
         RUN_MIGRATIONS:"0", ADMIN_EMAIL:"owner@noov.test", PASSWORD:PW,
-      })).rejects.toThrow("This account requires MFA")
+      })).rejects.toThrow(`This account requires MFA. ${args[0] === "client" ? "Generic CLI client registration does not support MFA; " : ""}${message}`)
     }
     const sid = decodeJwt((await login(target,nexus,host)).id_token).sid
     const userManagement = {"auth:user":["manage"],"auth:platform.staff":["manage"],"auth:developer.docs":["read"]}
@@ -792,21 +794,30 @@ test("v3 privileged user changes require fresh password and TOTP and cannot repl
       await qa(`update "user" set banned=false where id=$1`,[id])
     }
     await cli("ceiling","noovoleum",JSON.stringify({...userManagement,"auth:session":["revoke"]}))
-    const code = otp(), credentials = {password:PW,code}
+    const used = new Set<string>()
+    const fresh = () => {
+      const code = [0, 1, -1].map(otp).find((candidate) => !used.has(candidate))
+      if (!code) throw new Error("No unused fixture TOTP in the current verification window")
+      used.add(code)
+      return {password:PW,code}
+    }
+    const credentials = fresh()
     expect((await write(`${user}/developer`,{enabled:true,...credentials,password:"incorrect fixture proof"})).status).toBe(403)
     expect((await write(`${user}/developer`,{enabled:true,...credentials})).status).toBe(200)
     expect((await req(host,"/v1/developer/docs",{jar:target})).status).toBe(200)
     expect((await write(`${user}/developer`,{enabled:false,...credentials})).status).toBe(409)
-    expect((await write(user,{suspended:true,password:PW,code:otp(1)})).status).toBe(403)
-    expect((await write(`${user}/developer`,{enabled:false,password:PW,code:otp(1)})).status).toBe(200)
+    const removal = fresh()
+    expect((await write(user,{suspended:true,...removal})).status).toBe(403)
+    expect((await write(`${user}/developer`,{enabled:false,...removal})).status).toBe(200)
     expect((await req(host,"/v1/developer/docs",{jar:target})).status).toBe(403)
-    expect((await write(`${user}/sessions/${sid}`,{password:PW,code:otp(-1)},actor,"POST")).status).toBe(200)
+    expect((await write(`${user}/sessions/${sid}`,fresh(),actor,"POST")).status).toBe(200)
     expect((await req(host,"/v1/me",{jar:target})).status).toBe(401)
     // Independent actions use fresh proofs; expire replay records in the disposable fixture.
     await q(`delete from verification where starts_with(identifier,$1)`,[`noov:step-up-used:${actorId}:`])
-    expect((await write(user,{suspended:true,...credentials})).status).toBe(200)
+    used.clear()
+    expect((await write(user,{suspended:true,...fresh()})).status).toBe(200)
     expect(await q(`select banned from "user" where id=$1`,[id])).toEqual([{banned:true}])
-    expect((await write(user,{suspended:false,password:PW,code:otp(1)})).status).toBe(200)
+    expect((await write(user,{suspended:false,...fresh()})).status).toBe(200)
     expect((await req(host,"/v1/me",{jar:target})).status).toBe(401)
   } finally {
     await qa(`delete from member where "organizationId"=$1 and "userId"=$2`,[pin,id])

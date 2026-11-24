@@ -113,9 +113,10 @@ async function stepUp(headers: Headers, actor: string, sid: string, required: st
   }
   const replay = `noov:step-up-used:${actor}:${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}`
   return async (c: Reader) => {
-    if (Date.now()-started>60_000 || verified!==await factor(c,true) || !await authorized(c)) return err(403,"step_up_required")
+    if (verified!==await factor(c,true) || !await authorized(c) || Date.now()-started>60_000) return err(403,"step_up_required")
     if ((await c.query(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`,[replay])).rowCount) return err(409,"step_up_replayed")
     await c.query(`delete from verification where starts_with(identifier,$1) and "expiresAt"<=clock_timestamp()`,[`noov:step-up-used:${actor}:`])
+    if (Date.now()-started>60_000) return err(403,"step_up_required")
     await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'used',clock_timestamp()+interval '2 minutes',now(),now())`,[randomUUID(),replay])
     await c.query(`delete from verification where identifier=$1`,[attempt])
   }

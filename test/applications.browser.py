@@ -1,4 +1,5 @@
 """Exercise the built console with synthetic HTTP fixtures; no live accounts or secrets."""
+import base64
 import json
 import os
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -45,7 +46,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     for i, name in enumerate(("dispatch-console", "inventory-sync", "partner-portal", "reporting-export"))}
             writes = []
             pending_registration = []
-            flags = {"load_error": False, "uncertain": False}
+            flags = {"load_error": False, "uncertain": False, "rotation_refresh_fails": False}
+            apps["partner-portal"].update(display_name="Partner Portal", has_icon=True)
+            icon_gets = []
+            png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNw0AAAAASUVORK5CYII=")
             placeholder = "DEMO ONLY — NOT A CREDENTIAL"
             rotated_placeholder = "ROTATED DEMO — NOT A CREDENTIAL"
             page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
@@ -60,6 +64,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def engine(r):
                 method = r.request.method
                 app = urlsplit(r.request.url).path.split("/apps", 1)[1].strip("/")
+                if app == "partner-portal/icon" and method == "GET":
+                    icon_gets.append(r.request.url)
+                    return r.fulfill(body=png, content_type="image/png", headers={"cache-control": "private, no-store"})
+                if app == "partner-portal/icon" and method == "PUT":
+                    assert authority["appManage"]
+                    writes.append((method, app, None))
+                    return r.fulfill(json={"ok": True})
                 if method != "GET":
                     assert authority["appManage"], "Read-only UI dispatched a write"
                     payload = r.request.post_data_json
@@ -72,6 +83,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if app == "partner-portal/rotate-secret":
                         assert method == "POST" and payload == {} and not apps["partner-portal"].get("rotation_pending")
                         apps["partner-portal"]["rotation_pending"] = True
+                        flags["rotation_refresh_fails"] = True
                         return r.fulfill(json={"client_secret": rotated_placeholder})
                     if flags["uncertain"]:
                         return r.fulfill(status=503, json={"error": "fixture_unavailable"})
@@ -81,7 +93,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return
                 if not authority["appRead"]:
                     return r.fulfill(status=403, json={"error": "forbidden"})
-                if flags["load_error"]:
+                if flags["load_error"] or (app == "partner-portal" and flags["rotation_refresh_fails"]):
                     return r.fulfill(status=503, json={"error": "fixture_unavailable"})
                 if not app:
                     return r.fulfill(json={"items": list(apps.values())})
@@ -134,9 +146,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.once("dialog", lambda dialog: dialog.accept())
             page.get_by_role("button", name="Remove member", exact=True).click()
             expect(role_select).to_have_count(0)
+            user["apps"] = [{"id": "dispatch-console", "title": "Dispatch Console", "href": None, "icon": "/fixture-missing.png", "organizations": []}]
+            page.route("**/fixture-missing.png", lambda r: r.fulfill(status=403))
             page.goto(origin + "/system/users")
             page.get_by_role("link", name="Nara Putri nara@willow.example Active").click()
             expect(page.get_by_role("heading", name="Active sessions", exact=True)).to_be_visible()
+            app_row = page.get_by_role("list", name="Accessible apps").get_by_role("listitem")
+            expect(app_row.locator("svg[aria-hidden=true]")).to_be_visible()
+            expect(app_row.locator("img")).to_have_count(0)
             shot("user-detail")
             def change_status(route):
                 if route.request.method == "PATCH":
@@ -169,7 +186,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/applications")
             expect(page.get_by_role("heading", name="Applications", exact=True)).to_be_visible()
             expect(page.get_by_text("System · all organizations", exact=True)).to_be_visible()
-            partner = page.get_by_role("link", name="partner-portal", exact=True)
+            partner = page.get_by_role("link", name="Partner Portal", exact=True)
             expect(partner).to_be_visible()
             expect(page.get_by_text("Disabled", exact=True)).to_have_count(1)
             if width > 800:
@@ -182,7 +199,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(partner).to_be_visible()
             expect(page.get_by_role("link", name="inventory-sync", exact=True)).to_have_count(0)
             partner.click()
-            expect(page.get_by_role("heading", name="partner-portal", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Partner Portal", exact=True)).to_be_visible()
             expect(page.get_by_text("Client secret", exact=True)).to_have_count(0)
             expect(page.get_by_role("heading", name="Branding", exact=True)).to_be_visible()
             shot("client-management")
@@ -192,14 +209,31 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert writes[-1] == ("PATCH", "partner-portal", {"scopes": ["profile"]})
             page.get_by_role("button", name="Upload icon", exact=True).scroll_into_view_if_needed()
             shot("client-branding")
+            icon_input = page.get_by_label("App icon", exact=True)
+            icon = page.get_by_role("region", name="Branding").locator("img")
+            old_src = icon.get_attribute("src")
+            icon_input.set_input_files({"name": "fixture.png", "mimeType": "image/png", "buffer": png})
+            page.get_by_role("button", name="Upload icon", exact=True).click()
+            expect(icon).not_to_have_attribute("src", old_src)
+            page.wait_for_function("src => [...document.images].some(img => img.getAttribute('src') !== src && img.getAttribute('src')?.startsWith(src) && img.complete && img.naturalWidth > 0)", arg=old_src)
+            assert len(set(icon_gets)) == 2
             credentials = page.get_by_role("region", name="Credentials")
             credentials.get_by_role("button", name="Rotate secret", exact=True).click()
             confirmation = credentials.get_by_role("group", name="Confirm credential change")
             expect(confirmation.get_by_text("The previous secret stays active", exact=False)).to_be_visible()
             confirmation.get_by_role("button", name="Confirm", exact=True).click()
+            warning = page.get_by_role("alert").filter(has_text="Could not refresh this application.")
+            expect(warning).to_be_visible()
+            expect(credentials.get_by_text("Rotation status could not be refreshed.", exact=True)).to_be_visible()
             expect(credentials.get_by_text(rotated_placeholder, exact=True)).to_be_visible()
             assert writes[-1] == ("POST", "partner-portal/rotate-secret", {})
             verify_copy(credentials.get_by_role("button", name="Copy secret", exact=True), rotated_placeholder)
+            credentials.scroll_into_view_if_needed()
+            shot("rotation-refresh-failed")
+            flags["rotation_refresh_fails"] = False
+            warning.get_by_role("button", name="Retry", exact=True).click()
+            expect(warning).to_have_count(0)
+            expect(credentials.get_by_text(rotated_placeholder, exact=True)).to_be_visible()
             credentials.get_by_role("button", name="Done", exact=True).click()
             expect(credentials.get_by_text(rotated_placeholder, exact=True)).to_have_count(0)
             expect(credentials.get_by_role("button", name="Revoke previous secret", exact=True)).to_be_visible()
@@ -306,7 +340,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("design-playground")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (5 if theme == "light" else 4)
+            assert len(writes) == (6 if theme == "light" else 5)
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

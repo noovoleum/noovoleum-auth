@@ -113,8 +113,9 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     do not authorize these writes. Staff/owner suspension and session termination remain protected.
     Suspension and retrying session cleanup require both user management and session revocation;
     reactivation does not require session revocation. Auth session termination does not confirm delivery
-    of logout notifications to connected apps. Operators with MFA use Applications for registration;
-    password-only CLI registration does not complete MFA.
+    of logout notifications to connected apps. Operators with MFA can register app-bound clients in
+    Applications. The password-only CLI refuses MFA accounts; Applications does not replace generic
+    `cli client` registration, including its resource and consent options.
   - Developer grants are changed separately from other staff roles. General invite and recovery email
     remain unavailable without an approved delivery flow; first-owner bootstrap is not that flow.
 - **CSRF and rate limits:** every cookie-authenticated mutation (including `/v1/*`) checks `Origin` /

@@ -12,10 +12,16 @@ import type { PersonalApp } from "../../../../shared/api.ts"
 
 type App = typeof PersonalApp.Type
 
+function AccessIcon({ app }: { app: App }) {
+  const [failed, setFailed] = useState(false)
+  return app.icon && !failed ? <img src={app.icon} alt="" className="size-9 shrink-0 rounded-md object-contain" onError={() => setFailed(true)} />
+    : <AppIcon appId={app.id} className="size-9 shrink-0" />
+}
+
 export function AppAccessList({ apps }: { apps: readonly App[] }) {
   return apps.length ? <ul aria-label="Accessible apps" className="divide-y rounded-lg border">
     {apps.map((app) => <li key={app.id} className="flex min-w-0 flex-wrap items-center gap-3 px-4 py-3">
-      {app.icon ? <img src={app.icon} alt="" className="size-9 rounded-md object-contain" /> : <AppIcon appId={app.id} className="size-9 shrink-0" />}
+      <AccessIcon key={app.icon ?? ""} app={app} />
       <div className="min-w-0 flex-1"><p className="font-semibold [overflow-wrap:anywhere]">{app.title}</p><p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{app.organizations.map((o) => o.name).join(", ")}</p></div>
       {app.href ? <Button asChild variant="outline" size="sm"><a href={app.href} referrerPolicy="no-referrer">Open app <ArrowUpRight aria-hidden /></a></Button> : <span className="text-xs text-muted-foreground">No launch link</span>}
     </li>)}

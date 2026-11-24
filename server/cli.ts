@@ -41,7 +41,9 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     const res = await auth.api.signInEmail({ body: { email: env.ADMIN_EMAIL!, password: env.PASSWORD! }, asResponse: true })
     if (!res.ok) throw new Error(`admin sign-in failed: ${res.status}`)
     if ((await res.json() as { twoFactorRedirect?: boolean }).twoFactorRedirect)
-      throw new Error("This account requires MFA. Sign in to the Auth console and use Applications to register an app; password-only CLI registration is unavailable for this account.")
+      throw new Error("This account requires MFA. " + (cmd === "app"
+        ? "Register app-bound clients in Applications instead."
+        : "Generic CLI client registration does not support MFA; Applications is not an equivalent replacement."))
     return new Headers({ cookie: res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ") })
   }
 
