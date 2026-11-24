@@ -10,6 +10,9 @@ const poolMax = process.env.DB_POOL_MAX === undefined ? 10 : Number(process.env.
 if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 100) throw new Error("DB_POOL_MAX must be an integer in [1, 100]")
 export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: poolMax })
 export type Reader = Pick<pg.PoolClient, "query">
+export async function activeUser(id: string, c: Reader = pool) {
+  return !!(await c.query(`select 1 from "user" where id=$1 and (not coalesce(banned,false) or "banExpires"<=now())`, [id])).rowCount
+}
 /** One tree/ACL revision for a token, org page, facts response or decision. Always release on failure. */
 export async function readSnapshot<A>(f: (c: Reader) => Promise<A>): Promise<A> {
   const c = await pool.connect()

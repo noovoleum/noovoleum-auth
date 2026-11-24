@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react"
 import type { ReactNode } from "react"
-import { docs } from "./docs-manifest"
+import { useQuery } from "@tanstack/react-query"
+import { docs, type DocEntry } from "./docs-manifest"
 import { cn } from "@/lib/utils"
 
 // Minimal dependency-free markdown renderer: headings, lists, code fences,
@@ -90,7 +91,20 @@ function Markdown({ md }: { md: string }) {
   )
 }
 
-export function DocsPage() {
+export function DocsPage({ internal = false }: { internal?: boolean }) {
+  const query = useQuery({ queryKey: ["internal-docs"], enabled: internal, gcTime: 0, staleTime: 0, retry: false,
+    queryFn: async ({ signal }) => {
+      const res = await fetch("/v1/developer/docs", { signal, cache: "no-store" })
+      if (!res.ok) throw new Error(res.status === 401 || res.status === 403 ? "You don’t have access to internal docs." : "Could not load internal docs.")
+      return await res.json() as DocEntry[]
+    } })
+  if (!internal) return <DocumentList items={docs} />
+  if (query.isPending || query.isFetching) return <p role="status">Loading internal docs…</p>
+  if (query.isError) return <p role="alert">{query.error.message}</p>
+  return <DocumentList items={query.data} />
+}
+
+function DocumentList({ items: docs }: { items: DocEntry[] }) {
   const [slug, setSlug] = useState(docs[0]?.slug ?? "")
   const active = docs.find((d) => d.slug === slug) ?? docs[0]
   const categories = [...new Set(docs.map((d) => d.category))]
@@ -115,7 +129,7 @@ export function DocsPage() {
             </ul>
           </div>
         ))}
-        <p className="text-xs text-muted-foreground">Loaded live from the repo via Vite glob — docs can never drift from the checkout.</p>
+        <p className="text-xs text-muted-foreground">Included with this release.</p>
       </nav>
       <article className="min-w-0 rounded-lg border p-6">
         <h1 className="mb-4 text-xl font-semibold tracking-tight">{active.title}</h1>

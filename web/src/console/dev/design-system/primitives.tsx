@@ -29,8 +29,8 @@ import { Initials, Kbd, Page, Panel, Spec } from "./shared"
 // Fixtures are local so the org voice (Noovoleum / Nusantara / Bangchak) is explicit.
 
 const PEOPLE = [
-  { id: "usr_01", name: "Raisal Wardana", email: "raisal@noovoleum.com", role: "owner", org: "Noovoleum", mfa: true, seen: "2 min ago" },
-  { id: "usr_02", name: "Devi Anggraini", email: "devi@noovoleum.com", role: "admin", org: "Noovoleum", mfa: true, seen: "1 h ago" },
+  { id: "usr_01", name: "Ari Pratama", email: "ari@staff.example", role: "owner", org: "Noovoleum", mfa: true, seen: "2 min ago" },
+  { id: "usr_02", name: "Dina Kurnia", email: "dina@staff.example", role: "admin", org: "Noovoleum", mfa: true, seen: "1 h ago" },
   { id: "usr_03", name: "Budi Santoso", email: "budi@nusantara.test", role: "operator", org: "Nusantara", mfa: false, seen: "yesterday" },
   { id: "usr_04", name: "Sari Wulandari", email: "sari@bangchak.test", role: "viewer", org: "Bangchak", mfa: true, seen: "3 d ago" },
 ]
@@ -68,13 +68,13 @@ const NOTE_MAX = 280
 function Composer() {
   const [text, setText] = useState("")
   const [notes, setNotes] = useState([
-    { who: "Devi Anggraini", at: "09:12", body: "Pickup moved to 14:00 — SW-JK-00419 is at 96%." },
+    { who: "Dina Kurnia", at: "09:12", body: "Pickup moved to 14:00 — SW-JK-00419 is at 96%." },
   ])
   const over = text.length > NOTE_MAX
   const send = () => {
     const body = text.trim()
     if (!body || over) return
-    setNotes((n) => [...n, { who: "Raisal Wardana", at: "now", body }])
+    setNotes((n) => [...n, { who: "Ari Pratama", at: "now", body }])
     setText("")
     toast.success("Note added", { description: `SW-JK-00419 · ${body.slice(0, 48)}${body.length > 48 ? "…" : ""}` })
   }

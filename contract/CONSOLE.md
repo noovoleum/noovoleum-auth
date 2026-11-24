@@ -32,7 +32,8 @@ Ground rules:
 
    | Role | `auth:` permissions (summary) | Can never |
    |---|---|---|
-   | `platform_owner` | everything | — |
+   | `platform_owner` | everything within the pinned ceiling | — |
+   | `platform_developer` | `auth:developer.docs:read`, `auth:developer.design:read` (independently gated) | System administration and API execution |
    | `platform_admin` | `auth:org:*`, `auth:user:*`, `auth:app:*`, `auth:org.ceiling:manage`, `auth:session:*`, `auth:audit:read` | change owners, security settings, signing keys, audit export |
    | `platform_security` | `auth:settings:*`, `auth:system:*`, `auth:session:*`, `auth:audit:read`, `auth:audit:export`, `auth:audit.pii:read` | create orgs/users, grant roles |
    | `platform_auditor` | every `…:read` except `auth:audit.pii:read` and secret/recovery material; PII needs a separate grant | any write, test or retry action |
@@ -106,6 +107,16 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     device" cookie.
   - Permission and target revision are rechecked when the action executes.
   - Unknown assurance means deny.
+  - The Users console uses the local password and a fresh authenticator code in the action request itself.
+    The server rechecks the session, credentials and capability before committing, shares attempt limits
+    across replicas and rejects reuse of the same code for another action. SSO freshness and backup codes
+    do not authorize these writes. Staff/owner suspension and session termination remain protected.
+    Suspension and retrying session cleanup require both user management and session revocation;
+    reactivation does not require session revocation. Auth session termination does not confirm delivery
+    of logout notifications to connected apps. Operators with MFA use Applications for registration;
+    password-only CLI registration does not complete MFA.
+  - Developer grants are changed separately from other staff roles. General invite and recovery email
+    remain unavailable without an approved delivery flow; first-owner bootstrap is not that flow.
 - **CSRF and rate limits:** every cookie-authenticated mutation (including `/v1/*`) checks `Origin` /
   `Sec-Fetch-Site`. Step-up challenges are rate-limited.
 - **Impersonation** is off by default.
@@ -205,9 +216,11 @@ and oauth-provider route table. CI regenerates it and fails on any diff. It clas
 exactly one of:
 - `public-canonical`: served on `auth.noovoleum.com` only (token, userinfo, discovery, JWKS,
   back-channel/end-session, revoke, introspect);
-- `public-alias`: also served under `{service}/auth/*` (template pages under `/auth/ui/*`, sign-in,
-  sign-up, factor steps, password reset, email verification, OAuth authorize/consent/continue and their
-  callbacks, sign-out, get-session);
+- `public-alias`: also served under `{service}/auth/*` on explicitly allowed hosts (template pages under
+  `/auth/ui/*`, sign-in, sign-up, password reset, email verification, OAuth authorize/consent/continue
+  and their callbacks, sign-out, get-session). Enrolled password sign-in may complete MFA with
+  `POST /auth/two-factor/verify-totp` or `POST /auth/two-factor/verify-backup-code`. No other factor
+  routes are exposed under the alias; factor enrollment stays on the Auth console.
 - `server-only`: reachable only from the cluster network (`/v1/decisions`, `/v1/sessions/{sid}/end`,
   `PUT /v1/apps/*`);
 - `public-v1`: bearer- or cookie-authenticated `/v1` routes on the canonical host (`/v1/me*`,

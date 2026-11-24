@@ -58,7 +58,7 @@ export function InputGroupsPage() {
             </div>
             <div className="relative">
               <Mail className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-              <Input type="email" placeholder="devi@noovoleum.com" className="pl-8" aria-label="Email" />
+              <Input type="email" placeholder="dina@staff.example" className="pl-8" aria-label="Email" />
             </div>
             <div className="flex">
               <Addon className="rounded-l-md border border-r-0"><Globe className="mr-1.5 size-3.5" /> https://</Addon>

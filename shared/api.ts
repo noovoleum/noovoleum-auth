@@ -29,10 +29,17 @@ export const Me = Schema.Struct({
   user: Schema.Struct({ id: Schema.String, email: Schema.String, name: Schema.String, platformAdmin: Schema.Boolean }),
   orgs: Schema.Array(OrgAccess),
   platformOwner: Schema.optional(Schema.Boolean),
+  platformDeveloper: Schema.optional(Schema.Boolean),
   appRead: Schema.optional(Schema.Boolean),
   appManage: Schema.optional(Schema.Boolean),
   settingsRead: Schema.optional(Schema.Boolean),
   auditRead: Schema.optional(Schema.Boolean),
+  orgRead: Schema.optional(Schema.Boolean), orgManage: Schema.optional(Schema.Boolean),
+  userRead: Schema.optional(Schema.Boolean), userManage: Schema.optional(Schema.Boolean),
+  staffManage: Schema.optional(Schema.Boolean),
+  mfaEnabled: Schema.optional(Schema.Boolean),
+  sessionRead: Schema.optional(Schema.Boolean), sessionRevoke: Schema.optional(Schema.Boolean),
+  devDocsRead: Schema.optional(Schema.Boolean), devDesignRead: Schema.optional(Schema.Boolean),
 })
 export const RegisteredApp = Schema.Struct({
   app: Schema.String,
@@ -43,6 +50,8 @@ export const RegisteredApp = Schema.Struct({
   launchUrl: Schema.optional(Schema.NullOr(Schema.String)),
 })
 const LauncherApp = Schema.Struct({ id: Schema.String, title: Schema.String, href: Schema.String })
+export const PersonalApp = Schema.Struct({ id: Schema.String, title: Schema.String, href: Schema.NullOr(Schema.String),
+  icon: Schema.NullOr(Schema.String), organizations: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String })) })
 export const RegisterApp = Schema.Struct({
   manifest_version: Schema.Number, display_name: Schema.String,
   permissions: Schema.Record(Schema.String, Schema.Struct({ actions: Schema.Array(Schema.String), description: Schema.optional(Schema.String) })),
@@ -83,6 +92,7 @@ export class MetaGroup extends HttpApiGroup.make("meta")
 export class ConsoleGroup extends HttpApiGroup.make("console")
   .add(
     HttpApiEndpoint.get("me", "/v1/me", { success: Me }).annotate(OpenApi.Summary, "Signed-in user, orgs, roles and effective permissions"),
+    HttpApiEndpoint.get("appOverview", "/v1/me/apps/overview", { success: Schema.Array(PersonalApp) }),
     HttpApiEndpoint.get("myApps", "/v1/me/apps", { success: Schema.Array(LauncherApp) })
       .annotate(OpenApi.Summary, "Launch links for apps the signed-in user can access"),
     HttpApiEndpoint.get("apps", "/v1/apps", { success: Schema.Array(RegisteredApp) }).annotate(OpenApi.Summary, "Permission catalog registered by every app"),

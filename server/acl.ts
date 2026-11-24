@@ -4,7 +4,7 @@ import { createAccessControl } from "better-auth/plugins/access"
 import { defaultStatements, ownerAc, adminAc, memberAc } from "better-auth/plugins/organization/access"
 import { createHash } from "node:crypto"
 import { APIError, getSessionFromCtx } from "better-auth/api"
-import { actorCtx, pool, readSnapshot, type Reader } from "./db.ts"
+import { activeUser, actorCtx, pool, readSnapshot, type Reader } from "./db.ts"
 import { migrateEngine } from "./engine-store.ts"
 import { ManifestError } from "./manifest-error.ts"
 
@@ -29,6 +29,7 @@ const builtin = new Set(Object.keys(defaultStatements))
 /** Platform roles are code constants: their exact permission strings, never organizationRole rows. */
 export const PLATFORM_ROLES: Record<string, string[]> = {
   platform_owner: [], // derived below; never maintain a second permission list
+  platform_developer: ["auth:developer.docs:read", "auth:developer.design:read"],
   platform_admin: ["auth:platform:read", "auth:org:read", "auth:org:manage", "auth:org.ceiling:manage", "auth:user:read", "auth:user:manage", "auth:app:read", "auth:app:manage", "auth:session:read", "auth:session:revoke", "auth:audit:read"],
   platform_security: ["auth:platform:read", "auth:settings:read", "auth:settings:manage", "auth:system:read", "auth:system:manage", "auth:session:read", "auth:session:revoke", "auth:audit:read", "auth:audit:export", "auth:audit.pii:read"],
   platform_auditor: ["auth:platform:read", "auth:org:read", "auth:user:read", "auth:app:read", "auth:session:read", "auth:audit:read", "auth:settings:read", "auth:system:read"],
@@ -65,7 +66,7 @@ export async function platformCapability(userId: string, permission: string, c?:
 
 // Reuse precomputed access only when it came from this same database snapshot.
 export async function platformPermissions(userId: string, c: Reader, entries?: OrgEntry[]) {
-  const active = (await c.query(`select 1 from "user" where id=$1 and (not coalesce(banned,false) or "banExpires"<=now())`, [userId])).rowCount
+  const active = await activeUser(userId, c)
   const pin = active ? await platformOrgId(c) : null
   return pin ? (entries ?? await orgAccess(userId, null, c)).filter((o) => o.id === pin).flatMap((o) => o.permissions) : []
 }
@@ -90,6 +91,8 @@ export async function migrate() {
     create table if not exists acl_audit (at timestamptz not null default now(), actor text not null, what text not null, detail jsonb);
     alter table acl_app add column if not exists client_id text unique;
     alter table acl_app add column if not exists manifest jsonb;
+    alter table acl_app add column if not exists display_name_override text;
+    alter table acl_app add column if not exists icon_png bytea;
     create table if not exists acl_tombstone (app text not null references acl_app, permission text not null, primary key (app, permission));
     create table if not exists noov_platform (one boolean primary key default true check (one), org_id text not null unique);
     create table if not exists signing_key (kid text primary key, public_jwk jsonb not null, private_jwk text not null,

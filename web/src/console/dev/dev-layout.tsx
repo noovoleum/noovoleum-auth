@@ -1,3 +1,6 @@
+import { useAtomValue } from "@effect/atom-react"
+import { AsyncResult } from "effect/reactivity"
+import { meAtom } from "../data"
 import { Link, Outlet, useLocation } from "@tanstack/react-router"
 import { useEffect, useState } from "react"
 import { ArrowLeft, BookOpen, Boxes, FileCode2, Palette, Sun, Moon } from "lucide-react"
@@ -16,12 +19,15 @@ function useTheme() {
 const NAV = [
   { to: "/dev", label: "Overview", icon: Boxes },
   { to: "/dev/design-system", label: "Design system", icon: Palette },
-  { to: "/dev/docs", label: "Docs", icon: BookOpen },
+  { to: "/dev/docs", label: "Internal docs", icon: BookOpen },
+  { to: "/dev/integration", label: "Integration", icon: BookOpen },
   { to: "/dev/api", label: "API reference", icon: FileCode2 },
 ] as const
 
 export function DevLayout() {
   const { dark, toggle } = useTheme()
+  const me = useAtomValue(meAtom)
+  const profile = AsyncResult.isSuccess(me) ? me.value : undefined
   // /dev/api is full-bleed at an exact height: Scalar's modern layout owns its
   // internal sidebar and scrolling, so it must be the whole page below the header.
   const fullBleed = useLocation({ select: (s) => s.pathname.startsWith("/dev/api") })
@@ -36,7 +42,7 @@ export function DevLayout() {
           <Boxes className="size-4 text-primary" /> Dev
         </span>
         <nav aria-label="Developer pages" className="order-last flex min-w-0 basis-full items-center gap-1 overflow-x-auto lg:order-none lg:ml-6 lg:basis-auto">
-          {NAV.map((n) => (
+          {NAV.filter((n) => n.to === "/dev/docs" ? profile?.devDocsRead : n.to === "/dev/design-system" ? profile?.devDesignRead : true).map((n) => (
             <Link key={n.to} to={n.to} activeOptions={{ exact: n.to === "/dev" }}
               className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-1.5 py-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground lg:px-3 lg:py-1.5 lg:text-sm [&.active]:bg-accent [&.active]:font-medium [&.active]:text-foreground">
               <n.icon className="hidden size-4 lg:block" /> {n.label}
@@ -45,7 +51,7 @@ export function DevLayout() {
         </nav>
         <div className="ml-auto flex items-center gap-2">
           <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide text-muted-foreground">
-            dev build
+            Developer
           </span>
           <button type="button" onClick={toggle} aria-label="Toggle theme"
             className="flex size-8 items-center justify-center rounded-md hover:bg-accent">

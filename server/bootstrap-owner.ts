@@ -83,7 +83,8 @@ async function setupPlatform(c: Reader) {
 
 async function hasOwnerCeiling(id: string, c: Reader) {
   const effective = new Set(await pathCeiling([id], "auth", c))
-  return ownerPermissions.every((p) => effective.has(p))
+  // Developer reads are optional for setup; preserve the existing owner ceiling on upgrade.
+  return ownerPermissions.every((p) => PLATFORM_ROLES.platform_developer!.includes(p) || effective.has(p))
 }
 
 export const setupStatus = () => readSnapshot(setupPlatform)
@@ -115,7 +116,7 @@ export async function sendOwnerInvite(send: (email: string, link: string) => Pro
   await installTransaction(async (c) => {
     const pin = await setupPlatform(c)
     if (!pin) throw new SetupError(404, "First-time setup is not available.")
-    if (!await hasOwnerCeiling(pin.id, c)) throw new SetupError(409, "The platform permission ceiling must allow every owner capability.")
+    if (!await hasOwnerCeiling(pin.id, c)) throw new SetupError(409, "The platform permission ceiling must allow every required setup capability.")
     if ((await c.query(`select 1 from "user" where lower(email)=$1`, [email])).rowCount)
       throw new SetupError(409, "BOOTSTRAP_EMAIL must be unused in Auth.")
     const token = randomBytes(32).toString("base64url")
@@ -142,7 +143,7 @@ export async function createFirstOwner(body: unknown, invited = false) {
   return asActor({ actor: "system:installation", op: "setup.create-owner" }, () => installTransaction(async (c) => {
     const pin = await setupPlatform(c)
     if (!pin) throw new SetupError(404, "First-time setup is not available.")
-    if (!await hasOwnerCeiling(pin.id, c)) throw new SetupError(409, "The platform permission ceiling must allow every owner capability.")
+    if (!await hasOwnerCeiling(pin.id, c)) throw new SetupError(409, "The platform permission ceiling must allow every required setup capability.")
     if ((await c.query(`select 1 from "user" where lower(email)=$1`, [email])).rowCount)
       throw new SetupError(409, "That email is already in use. Use a separate local account.")
     if ("token" in parsed.data) {

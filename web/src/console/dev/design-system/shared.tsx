@@ -125,8 +125,8 @@ export function copyText(text: string, successMessage: string): boolean {
 export type QueryMode = "success" | "empty" | "error" | "pending"
 
 export const MEMBERS = [
-  { id: "usr_01", name: "Raisal Wardana", email: "raisal@noovoleum.com", role: "owner", org: "Noovoleum", status: "Active" },
-  { id: "usr_02", name: "Devi Anggraini", email: "devi@noovoleum.com", role: "admin", org: "Noovoleum", status: "Active" },
+  { id: "usr_01", name: "Ari Pratama", email: "ari@staff.example", role: "owner", org: "Noovoleum", status: "Active" },
+  { id: "usr_02", name: "Dina Kurnia", email: "dina@staff.example", role: "admin", org: "Noovoleum", status: "Active" },
   { id: "usr_03", name: "Budi Santoso", email: "budi@nusantara.test", role: "member", org: "Nusantara", status: "Pending" },
   { id: "usr_04", name: "Sari Wulandari", email: "sari@nusantara.test", role: "member", org: "Nusantara", status: "Warning" },
 ]

@@ -27,7 +27,7 @@ export function AppShellPage() {
           <TopBar className="static">
             <TopBarBrand appId={app.id} icon={app.icon}
               title={app.title} subtitle={`${app.description} · Nusantara`} />
-            <span className="hidden text-sm text-muted-foreground md:inline">raisal@noovoleum.com</span>
+            <span className="hidden text-sm text-muted-foreground md:inline">ari@staff.example</span>
             <AppSwitcher apps={APPS} current={current} onSelect={setCurrent} footer={<a className="hover:text-foreground" href="#app-shell">All apps</a>} />
             <ThemeToggle />
             <Button variant="outline" size="sm">Sign out</Button>

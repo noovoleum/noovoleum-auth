@@ -1,7 +1,7 @@
 import { betterAuth } from "better-auth"
 import { createAuthEndpoint } from "better-auth/api"
 import { z } from "zod"
-import { admin, genericOAuth, jwt, openAPI, organization } from "better-auth/plugins"
+import { admin, genericOAuth, jwt, openAPI, organization, twoFactor } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
 import { pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
@@ -93,6 +93,11 @@ export const auth = betterAuth({
     "/oauth2/create-client", "/oauth2/update-client", "/oauth2/delete-client", "/oauth2/register",
     "/admin/oauth2/create-client", "/admin/oauth2/update-client",
     "/admin/set-user-password", "/admin/remove-user", "/admin/impersonate-user", "/admin/stop-impersonating",
+    "/admin/ban-user", "/admin/unban-user", "/admin/update-user", "/admin/set-role",
+    "/admin/revoke-user-session", "/admin/revoke-user-sessions", "/admin/create-user",
+    "/admin/get-user", "/admin/list-users", "/admin/list-user-sessions",
+    // An existing password and session must not reveal or replace an enrolled second factor.
+    "/two-factor/get-totp-uri", "/two-factor/disable", "/two-factor/generate-backup-codes",
     "/organization/delete",
   ],
   // Fail closed: no self sign-up. Accounts come from admins (cli) or Authentik.
@@ -111,6 +116,7 @@ export const auth = betterAuth({
     // disableSettingJwtHeader (M2): no session JWT on /get-session; the only tokens are OAuth tokens and logout tokens.
     jwt({ disableSettingJwtHeader: true, jwks: { remoteUrl: `${issuer}/jwks`, keyPairConfig: { alg: "ES256" } }, jwt: { issuer, sign: signWithKeyTable } }),
     admin(),
+    twoFactor({ issuer: "Noovoleum Auth" }),
     openAPI({ disableDefaultReference: true }),
     organization({
       allowUserToCreateOrganization: (u) => providerCapability(u.id,"auth:org:manage"), ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true },

@@ -1,7 +1,8 @@
 // sidebar-07 block, adapted: org switcher (TeamSwitcher), org nav, platform nav, user menu (NavUser).
 import * as React from "react"
-import { Link, Navigate, Outlet, useMatchRoute, useNavigate, useParams } from "@tanstack/react-router"
+import { Link, Navigate, Outlet, useMatchRoute, useNavigate, useParams, useLocation } from "@tanstack/react-router"
 import { useAtomValue } from "@effect/atom-react"
+import { useQuery } from "@tanstack/react-query"
 import { AsyncResult } from "effect/reactivity"
 import { Boxes, BookOpen, Building2, ChevronsUpDown, Gauge, History, KeyRound, LayoutGrid, LogOut, Search, ShieldHalf, Users } from "lucide-react"
 import { AppIcon, AppSwitcher, TopBar } from "@noovoleum/ui"
@@ -19,6 +20,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
 import { ThemeToggle } from "@/lib/theme"
 import { meAtom, myAppsAtom } from "./data"
+import { directoryDetailQuery } from "./directory-data"
 import type { Me as MeSchema } from "../../../shared/api.ts"
 
 type Me = typeof MeSchema.Type
@@ -50,17 +52,6 @@ export function Shell() {
     .render()
 }
 
-export function FirstOrg() {
-  const me = useMe()
-  if (me.appRead) return <Navigate to="/applications" search={{ q: "" }} replace />
-  if (me.appManage) return <Navigate to="/applications/register" search={{ q: "" }} replace />
-  if (me.settingsRead) return <Navigate to="/system/settings" replace />
-  const first = me.orgs[0]
-  return first ? <Navigate to="/orgs/$orgId/overview" params={{ orgId: first.id }} /> : (
-    <div className="m-auto max-w-md text-center text-muted-foreground">You are not a member of any organisation yet. Ask your org admin for an invite.</div>
-  )
-}
-
 function AppSidebar() {
   const me = useMe()
   const params = useParams({ strict: false }) as { orgId?: string }
@@ -79,12 +70,19 @@ function AppSidebar() {
         <AppIcon appId="auth" className="size-5 shrink-0" /><span className="truncate text-sm font-semibold group-data-[collapsible=icon]:sr-only">Noovoleum Auth</span>
       </SidebarHeader>
       <SidebarContent>
-        <SidebarGroup>
+        <SidebarGroup><SidebarMenu><SidebarMenuItem><SidebarMenuButton asChild tooltip="My apps" isActive={!!match({to:"/"})}>
+          <Link to="/" onClick={() => setOpenMobile(false)}><LayoutGrid /><span>My apps</span></Link>
+        </SidebarMenuButton></SidebarMenuItem></SidebarMenu></SidebarGroup>
+        {(me.appRead || me.appManage || me.userRead || me.orgRead || me.orgManage || me.settingsRead || me.auditRead) && <SidebarGroup>
           <SidebarGroupLabel>System</SidebarGroupLabel>
           <SidebarMenu>
             {(me.appRead || me.appManage) && <SidebarMenuItem><SidebarMenuButton asChild tooltip="Applications" isActive={!!match({ to: "/applications", fuzzy: true })}>
               <Link to={me.appRead ? "/applications" : "/applications/register"} search={{ q: "" }} onClick={() => setOpenMobile(false)}><LayoutGrid /><span>Applications</span></Link>
             </SidebarMenuButton></SidebarMenuItem>}
+            {me.userRead && <SidebarMenuItem><SidebarMenuButton asChild tooltip="Users" isActive={!!match({to:"/system/users",fuzzy:true})}>
+              <Link to="/system/users" onClick={() => setOpenMobile(false)}><Users /><span>Users</span></Link></SidebarMenuButton></SidebarMenuItem>}
+            {(me.orgRead || me.orgManage) && <SidebarMenuItem><SidebarMenuButton asChild tooltip="Organizations" isActive={!!match({to:"/system/organizations",fuzzy:true})}>
+              <Link to="/system/organizations" onClick={() => setOpenMobile(false)}><Building2 /><span>Organizations</span></Link></SidebarMenuButton></SidebarMenuItem>}
             {me.settingsRead && <SidebarMenuItem><SidebarMenuButton asChild tooltip="System settings" isActive={!!match({ to: "/system/settings" })}>
               <Link to="/system/settings" onClick={() => setOpenMobile(false)}><ShieldHalf /><span>System settings</span></Link>
             </SidebarMenuButton></SidebarMenuItem>}
@@ -92,7 +90,7 @@ function AppSidebar() {
               <Link to="/audit" onClick={() => setOpenMobile(false)}><History /><span>Audit log</span></Link>
             </SidebarMenuButton></SidebarMenuItem>}
           </SidebarMenu>
-        </SidebarGroup>
+        </SidebarGroup>}
         {me.orgs.length > 0 && <SidebarGroup>
             <SidebarGroupLabel>Organization</SidebarGroupLabel>
             <OrgSwitcher activeId={orgId} />
@@ -169,6 +167,7 @@ function OrgSwitcher({ activeId }: { activeId?: string }) {
 function UserMenu() {
   const me = useMe()
   const { isMobile } = useSidebar()
+  const staffLabel = me.platformOwner ? "Platform owner" : me.platformDeveloper ? "Platform developer" : null
   const signOut = async () => {
     await fetch("/api/auth/sign-out", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })
     location.href = "/sign-in"
@@ -182,7 +181,7 @@ function UserMenu() {
               <Avatar className="size-8 rounded-lg"><AvatarFallback className="rounded-lg bg-primary/10 text-primary">{initials(me.user.name || me.user.email)}</AvatarFallback></Avatar>
               <div className="grid flex-1 text-left text-sm leading-tight">
                 <span className="truncate font-medium">{me.user.name}</span>
-                <span className="truncate text-xs text-muted-foreground">{me.platformOwner ? "Platform owner" : me.user.email}</span>
+                <span className="truncate text-xs text-muted-foreground">{staffLabel ?? me.user.email}</span>
               </div>
               <ChevronsUpDown className="ml-auto size-4" />
             </SidebarMenuButton>
@@ -190,9 +189,10 @@ function UserMenu() {
           <DropdownMenuContent className="w-(--radix-dropdown-menu-trigger-width) min-w-56 rounded-lg" side={isMobile ? "bottom" : "right"} align="end" sideOffset={4}>
             <DropdownMenuLabel className="font-normal">
               <div className="text-sm font-medium">{me.user.email}</div>
-              {me.platformOwner && <div className="text-xs text-muted-foreground">Platform owner</div>}
+              {staffLabel && <div className="text-xs text-muted-foreground">{staffLabel}</div>}
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
+            <DropdownMenuItem asChild><Link to="/account/security"><ShieldHalf /> Account security</Link></DropdownMenuItem>
             <DropdownMenuItem onClick={signOut}><LogOut /> Sign out</DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
@@ -208,15 +208,20 @@ function Header() {
   const apps = useAtomValue(myAppsAtom)
   const params = useParams({ strict: false }) as { orgId?: string }
   const org = me.orgs.find((o) => o.id === params.orgId)
-  const scope = params.orgId ? (org ? `Organization · ${org.name}` : "Organization") : "System · all organizations"
+  const pathname = useLocation({ select: (s) => s.pathname })
+  const operatorOrg = useMatchRoute()({ to: "/system/organizations/$id" })
+  const detail = useQuery({ ...directoryDetailQuery("orgs", me.user.id, operatorOrg ? operatorOrg.id : ""), enabled: !!operatorOrg && !!me.orgRead })
+  const organizationScope = !!params.orgId || (!!operatorOrg && !!me.orgRead)
+  const organizationName = org?.name ?? (operatorOrg && me.orgRead && detail.isSuccess ? detail.data.name : undefined)
+  const scope = pathname === "/account/security" ? "Personal · Account security" : pathname === "/" ? "Personal · My apps" : organizationScope ? (organizationName ? `Organization · ${organizationName}` : "Organization") : "System · all organizations"
   return (
     <TopBar className="shrink-0" contentClassName="min-h-12 max-w-none gap-x-2 gap-y-1 px-4 py-0 max-md:pb-2">
       <SidebarTrigger className="-ml-1" />
       <div className="flex h-12 items-center gap-2 md:hidden"><AppIcon appId="auth" className="size-5" /><span className="text-sm font-semibold">Noovoleum Auth</span></div>
       <Separator orientation="vertical" className="mr-1 hidden data-[orientation=vertical]:h-4 md:block" />
       <div className="min-w-0 max-md:order-last max-md:basis-full">
-        <div title={scope} className={`inline-flex h-6 max-w-full items-center gap-1.5 rounded-full px-2.5 text-xs font-semibold ${params.orgId ? "bg-primary/10 text-primary" : "bg-muted text-foreground"}`}>
-          {params.orgId ? <Building2 className="size-3.5 shrink-0" aria-hidden="true" /> : <ShieldHalf className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
+        <div title={scope} className={`inline-flex h-6 max-w-full items-center gap-1.5 rounded-full px-2.5 text-xs font-semibold ${organizationScope ? "bg-primary/10 text-primary" : "bg-muted text-foreground"}`}>
+          {organizationScope ? <Building2 className="size-3.5 shrink-0" aria-hidden="true" /> : <ShieldHalf className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
           <span className="truncate">{scope}</span>
         </div>
       </div>
@@ -258,7 +263,10 @@ function Jump() {
               ))}
             </CommandGroup>
           ))}
+          <CommandGroup heading="Personal"><CommandItem onSelect={() => go(() => navigate({ to: "/" }))}><LayoutGrid /> My apps</CommandItem></CommandGroup>
           <CommandGroup heading="System">
+            {me.userRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/users" }))}><Users /> Users</CommandItem>}
+            {(me.orgRead || me.orgManage) && <CommandItem onSelect={() => go(() => navigate({ to: "/system/organizations" }))}><Building2 /> Organizations</CommandItem>}
             {(me.appRead || me.appManage) && <CommandItem onSelect={() => go(() => navigate({ to: me.appRead ? "/applications" : "/applications/register", search: { q: "" } }))}><LayoutGrid /> Applications</CommandItem>}
             {me.settingsRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/settings" }))}><ShieldHalf /> System settings</CommandItem>}
             <CommandItem onSelect={() => go(() => navigate({ to: "/registered-apps" }))}><KeyRound /> App permissions</CommandItem>

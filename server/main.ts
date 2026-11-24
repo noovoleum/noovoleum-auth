@@ -10,11 +10,13 @@ import { getMigrations } from "better-auth/db/migration"
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoProvider } from "./auth.ts"
 import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, warnPlatformCeiling } from "./acl.ts"
-import { asActor, pool, readSnapshot } from "./db.ts"
+import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin } from "./keys.ts"
 import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { engine } from "./engine.ts"
+import { appOverview } from "./my-apps.ts"
+import { developer } from "./developer.ts"
 import { createHash } from "node:crypto"
 import { bootstrapEmail, checkOwnerInvite, createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
 
@@ -31,7 +33,7 @@ const SessionAuthLive = Layer.succeed(SessionAuth)({
     Effect.gen(function*() {
       const req = yield* HttpServerRequest.HttpServerRequest
       const s = yield* db(() => auth.api.getSession({ headers: new Headers(req.headers as Record<string, string>) }))
-      if (!s) return yield* new Unauthorized({ message: "Sign in first" })
+      if (!s || !(yield* db(() => activeUser(s.user.id)))) return yield* new Unauthorized({ message: "Sign in first" })
       const u = s.user as { id: string; email: string; name: string; role?: string | null }
       return yield* Effect.provideService(httpEffect, CurrentUser, { id: u.id, email: u.email, name: u.name, platformAdmin: yield* db(() => platformCapability(u.id,"auth:platform:read")) })
     }),
@@ -75,9 +77,16 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           const platform = orgs.find((o) => o.id === pin)
           const permissions = new Set(await platformPermissions(user.id, c, entries))
           // Membership is a label, not an override for a restricted ceiling.
-          return { user, orgs, platformOwner: platform?.role.split(",").some((role) => role.trim() === "platform_owner") ?? false,
+          const mfaEnabled = !!(await c.query(`select 1 from "user" where id=$1 and "twoFactorEnabled" is true`,[user.id])).rowCount
+          return { user, orgs, mfaEnabled, platformOwner: platform?.role.split(",").some((role) => role.trim() === "platform_owner") ?? false,
+            platformDeveloper: platform?.role.split(",").some((role) => role.trim() === "platform_developer") ?? false,
             appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
-            settingsRead: permissions.has("auth:settings:read"), auditRead: permissions.has("auth:audit:read") }
+            settingsRead: permissions.has("auth:settings:read"), auditRead: permissions.has("auth:audit:read"),
+            orgRead: permissions.has("auth:org:read"), orgManage: permissions.has("auth:org:manage"),
+            userRead: permissions.has("auth:user:read"), userManage: permissions.has("auth:user:manage"),
+            staffManage: permissions.has("auth:platform.staff:manage"),
+            sessionRead: permissions.has("auth:session:read"), sessionRevoke: permissions.has("auth:session:revoke"),
+            devDocsRead: permissions.has("auth:developer.docs:read"), devDesignRead: permissions.has("auth:developer.design:read") }
         }))
       }),
     apps: () => Effect.gen(function*() {
@@ -108,7 +117,11 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         const { rows } = yield* db(() => pool.query(`select at, actor, what, detail from acl_audit order by at desc limit 200`))
         return rows.map((r: { at: Date; actor: string; what: string; detail: unknown }) => ({ at: r.at.toISOString(), actor: r.actor, what: r.what, detail: r.detail }))
       }),
-  }).handleRaw("myApps", () => Effect.gen(function*() {
+  }).handleRaw("appOverview", () => Effect.gen(function*() {
+    const { id } = yield* CurrentUser
+    const items = yield* db(() => readSnapshot((c) => appOverview(id, c)))
+    return HttpServerResponse.jsonUnsafe(items, { headers: { "cache-control": "no-store" } })
+  })).handleRaw("myApps", () => Effect.gen(function*() {
     const { id } = yield* CurrentUser
     const apps = yield* db(() => readSnapshot(async (c) => {
       const { rows } = await c.query<{ id: string; title: string; href: string; audience: string }>(
@@ -157,12 +170,18 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
     if (url.pathname.startsWith("/auth/")) {
       // §5/§6.1a: the alias exists only on allow-listed service hosts, and only for public-alias paths (CONSOLE §5, m7).
       if (!aliasHosts.has((req.headers["host"] ?? "").toLowerCase())) return HttpServerResponse.empty({ status: 404 })
-      if (!isPublicAlias(url.pathname.slice("/auth".length))) return HttpServerResponse.empty({ status: 404 })
+      if (!isPublicAlias(url.pathname.slice("/auth".length), web.method)) return HttpServerResponse.empty({ status: 404 })
       url.pathname = `/api${url.pathname}`
       web = new Request(url, web)
     }
     const res = yield* db(async () => {
-      const s = await auth.api.getSession({ headers: web.headers }).catch(() => null)
+      const s = await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } })
+      if (s && url.pathname !== "/api/auth/sign-out" && !await activeUser(s.user.id)) {
+        const headers = { "cache-control": "no-store" }
+        return url.pathname === "/api/auth/get-session"
+          ? Response.json(null, { headers })
+          : Response.json({ error: "forbidden" }, { status: 403, headers })
+      }
       const actor = s ? `user:${s.user.id}` : "" // anonymous: allowed on open tables only (sign-in, token)
       return asActor({ actor, op: `${web.method} ${url.pathname}`, userId: s?.user.id }, () => auth.handler(web))
     })
@@ -174,7 +193,8 @@ if ([...aliasHosts].some((h) => h.includes("*"))) throw new Error("ALLOWED_HOSTS
 /** CONSOLE §5 public-alias class: sign-in UI flows + OAuth front-channel. Token/userinfo/discovery/JWKS/admin stay canonical (m7). */
 const PUBLIC_ALIAS = [/^\/sign-in\//, /^\/sign-out$/, /^\/get-session$/, /^\/forget-password$/, /^\/reset-password(\/|$)/, /^\/verify-email$/,
   /^\/oauth2\/(authorize|consent|continue)$/, /^\/oauth2\/public-client(-prelogin)?$/, /^\/oauth2\/callback\//, /^\/callback\//]
-const isPublicAlias = (p: string) => PUBLIC_ALIAS.some((r) => r.test(p))
+const isPublicAlias = (p: string, method: string) => PUBLIC_ALIAS.some((r) => r.test(p)) ||
+  (method === "POST" && (p === "/two-factor/verify-totp" || p === "/two-factor/verify-backup-code"))
 const json = (status: number, body: unknown) => HttpServerResponse.jsonUnsafe(body, { status })
 
 // §7.5.3: client-authenticated; only a client holding a grant bound to that sid may end it.
@@ -260,8 +280,7 @@ const decisions = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(funct
       if (!currentClient.rowCount) return deny("client")
       const s = await tx.query(`select 1 from session where id = $1 and "userId" = $2 and "expiresAt" > now()`, [t.payload.sid, t.payload.sub])
       if (!s.rowCount) return deny("session")
-      const u = (await tx.query<{ banned: boolean | null; banExpires: Date | null }>(`select banned, "banExpires" from "user" where id = $1`, [t.payload.sub])).rows[0]
-      if (!u || (u.banned && (!u.banExpires || u.banExpires > new Date()))) return deny("user")
+      if (!await activeUser(t.payload.sub, tx)) return deny("user")
       // §11.2 guard (membership with >= 1 effective permission for this app) is implied by any allow below.
       const allow = await evaluate(t.payload.sub, t.audience, org, permission, tx)
       return json(200, { allow, revision: rev([t.payload.sub, t.audience, body.org, body.permission, allow, now()]) })
@@ -313,6 +332,8 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/api/auth/jwks", db(jwks).pipe(Effect.map((k) => json(200, k))))
   yield* router.add("*", "/api/auth/*", betterAuth)
   yield* router.add("*", "/auth/*", betterAuth)
+  yield* router.add("GET", "/v1/developer/*", (req) => db(async () => HttpServerResponse.fromWeb(
+    await developer(new URL(req.url, origin).pathname, new Headers(req.headers as Record<string, string>)))))
   yield* router.add("GET", "/v1/me/orgs", meOrgs)
   yield* router.add("GET", "/v1/orgs/:id", orgFacts)
   yield* router.add("POST", "/v1/decisions", decisions)
@@ -359,7 +380,7 @@ const Security = HttpRouter.middleware(
       ...((setupLanding || path === "/setup" || path === "/setup/") && { "cache-control": "no-store" }),
       "x-content-type-options": "nosniff",
       "referrer-policy": /^\/setup\/?$/.test(path) ? "no-referrer" : "strict-origin-when-cross-origin",
-      "x-frame-options": "DENY",
+      "x-frame-options": path === "/v1/developer/design/index.html" ? "SAMEORIGIN" : "DENY",
     })
   }),
   { global: true },

@@ -6,7 +6,7 @@
 import { createHash, timingSafeEqual } from "node:crypto"
 import { createLocalJWKSet, jwtVerify } from "jose"
 import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api"
-import { pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
+import { activeUser, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
 import { chains, orgAccess, pathCeiling, roleGuard, platformOrgId } from "./acl.ts"
 import { issuer, jwks, origin } from "./keys.ts"
 
@@ -69,6 +69,7 @@ async function authorizeGuard(ctx: Ctx) {
   const q = (direct && ctx.method === "POST" ? ctx.body : ctx.query) as Record<string, unknown> | undefined
   const session = await getSessionFromCtx(ctx as never).catch(() => null)
   if (!session || !q?.client_id) return // not signed in: the provider sends the user to sign-in, no code yet
+  if (!await activeUser(session.user.id)) throw badRequest("user_banned")
   const client = await one<{ redirectUris: unknown; disabled: boolean | null }>(
     `select "redirectUris", disabled from "oauthClient" where "clientId" = $1`, [q.client_id])
   if (!client || client.disabled) throw badRequest("invalid client")
@@ -120,17 +121,18 @@ async function tokenGuard(ctx: Ctx) {
   if (b.grant_type === "authorization_code") {
     const v = await one<{ value: string }>(`select value from verification where identifier = $1`, [sha(String(b.code ?? ""))])
     if (!v) return // unknown or replayed: the provider refuses it and revokes what a replayed code issued
-    const val = JSON.parse(v.value) as { userId: string; resource?: unknown; query: { client_id: string; resource?: unknown } }
+    const val = JSON.parse(v.value) as { userId: string; sessionId?: string; resource?: unknown; query: { client_id: string; resource?: unknown } }
     // Machine audiences can't get here: authorize refuses them and target() refuses swapping to them.
     const aud = target(col(val.resource).length ? col(val.resource) : input(val.query.resource))
+    if (!await activeUser(val.userId)) throw invalidGrant("user_banned")
+    if (!val.sessionId || !await one(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">now()`,[val.sessionId,val.userId])) throw invalidGrant("session_ended")
     if (!(await hasAppAccess(val.userId, aud))) throw invalidGrant("no_app_access")
   }
   if (b.grant_type === "refresh_token") {
     const rt = await one<{ userId: string; clientId: string; sessionId: string | null; authTime: Date | null; resources: unknown }>(
       `select "userId", "clientId", "sessionId", "authTime", resources from "oauthRefreshToken" where token = $1`, [sha(String(b.refresh_token ?? ""))])
     if (!rt) return // unknown: the provider refuses it
-    const user = await one<{ banned: boolean | null; banExpires: Date | null }>(`select banned, "banExpires" from "user" where id = $1`, [rt.userId])
-    if (!user || (user.banned && (!user.banExpires || user.banExpires > new Date()))) throw invalidGrant("user_banned")
+    if (!await activeUser(rt.userId)) throw invalidGrant("user_banned")
     // The provider nulls sessionId when the session row is deleted (oauthRefreshToken.sessionId onDelete "set null").
     const s = rt.sessionId ? await one<{ expiresAt: Date }>(`select "expiresAt" from session where id = $1`, [rt.sessionId]) : undefined
     if (!s || s.expiresAt <= new Date()) throw invalidGrant("session_ended")

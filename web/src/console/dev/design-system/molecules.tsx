@@ -186,7 +186,7 @@ function InviteForm() {
           <FieldLabel htmlFor="inv-email">Email</FieldLabel>
           <Input id="inv-email" type="email" placeholder="budi@nusantara.test" value={email} aria-invalid={!!errors.email}
             onChange={(e) => setEmail(e.target.value)} />
-          {errors.email ? <FieldError>{errors.email}</FieldError> : <FieldDescription>Try raisal@noovoleum.com to see the duplicate check.</FieldDescription>}
+          {errors.email ? <FieldError>{errors.email}</FieldError> : <FieldDescription>Try ari@staff.example to see the duplicate check.</FieldDescription>}
         </Field>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field data-invalid={!!errors.org}>
@@ -241,7 +241,7 @@ function LoginForm() {
       <FieldGroup className="gap-4">
         <Field>
           <FieldLabel htmlFor="lf-email">Email</FieldLabel>
-          <Input id="lf-email" name="email" type="email" defaultValue="devi@noovoleum.com" required />
+          <Input id="lf-email" name="email" type="email" defaultValue="dina@staff.example" required />
         </Field>
         <Field>
           <div className="flex items-center justify-between">
@@ -618,7 +618,7 @@ export function ToastRecipesPage() {
     },
     {
       title: "Batched result", when: "Bulk action with partial failure",
-      run: () => toast.warning("4 of 6 invites sent", { description: "2 skipped: raisal@noovoleum.com, devi@noovoleum.com already members." }),
+      run: () => toast.warning("4 of 6 invites sent", { description: "2 skipped: ari@staff.example, dina@staff.example already members." }),
     },
   ]
   const fireAll = () => TOAST_TYPES.forEach((t, i) => setTimeout(t.fire, i * 160))
@@ -681,7 +681,7 @@ function pageWindow(page: number, total: number): (number | "…")[] {
 }
 
 const AUDIT_ROWS = Array.from({ length: 137 }, (_, i) => {
-  const who = ["Raisal Wardana", "Devi Anggraini", "Budi Santoso", "Sari Wulandari"][i % 4]!
+  const who = ["Ari Pratama", "Dina Kurnia", "Budi Santoso", "Sari Wulandari"][i % 4]!
   const org = ["Noovoleum", "Noovoleum", "Nusantara", "Bangchak"][i % 4]!
   const what = ["member.invite", "station.assign", "token.revoke", "pickup.complete", "org.update"][i % 5]!
   return { id: `evt_${String(1370 - i * 10).padStart(5, "0")}`, who, org, what, at: `2026-11-${String(17 - Math.floor(i / 12)).padStart(2, "0")} ${String(9 + (i % 9)).padStart(2, "0")}:${String((i * 7) % 60).padStart(2, "0")}` }
