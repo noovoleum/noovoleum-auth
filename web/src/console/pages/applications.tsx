@@ -155,11 +155,16 @@ function ClientManagement({ client, canEdit, stale }: { client: Client; canEdit:
   const [confirm, setConfirm] = useState<"disable" | "rotate" | "revoke" | null>(null)
   const block = useCallback(() => pending.current || secret !== null, [secret])
   useBlocker({ shouldBlockFn: block, enableBeforeUnload: block })
-  async function run(work: () => Promise<void>) {
-    if (!canEdit || stale || pending.current) return
+  const locked = busy || stale || secret !== null
+  async function run(work?: () => Promise<void | typeof Rotation.Type>) {
+    if (!canEdit || pending.current || (work ? locked : secret === null)) return
     pending.current = true; setBusy(true); setError(""); setConfirm(null)
     try {
-      await work()
+      if (work) {
+        const issued = await work()
+        // Finish the one-time handoff before a refetch can replace this page.
+        if (issued) { setSecret(issued.client_secret); return }
+      } else setSecret(null)
       await Promise.all([cache.invalidateQueries({ queryKey: registryKey }), cache.invalidateQueries({ queryKey: ["app-overview"] })])
     } catch (e) {
       setError(appError(e, "Could not confirm the change. Check the current client details before trying again."))
@@ -167,7 +172,8 @@ function ClientManagement({ client, canEdit, stale }: { client: Client; canEdit:
     } finally { pending.current = false; setBusy(false) }
   }
   const save = (body: unknown) => run(async () => { await request(Saved, client.app, { method: "PATCH", body: JSON.stringify(body) }); toast.success("Application updated") })
-  const rotate = () => run(async () => { setSecret((await request(Rotation, client.app, { method: "POST", body: "{}" }, "/rotate-secret")).client_secret) })
+  const rotate = () => run(() => request(Rotation, client.app, { method: "POST", body: "{}" }, "/rotate-secret"))
+  const rotationPending = secret !== null || client.rotation_pending
   const revoke = () => run(async () => { await request(Saved, client.app, { method: "POST", body: "{}" }, "/revoke-old"); toast.success("Previous secret revoked") })
   const scopes = client.scopes ?? []
   return <div className="space-y-6">
@@ -184,7 +190,7 @@ function ClientManagement({ client, canEdit, stale }: { client: Client; canEdit:
       {canEdit && Array.isArray(client.scopes) && <form key={scopes.join(" ")} className="space-y-2 border-t pt-3" onSubmit={(e) => {
         e.preventDefault(); void save({ scopes: new FormData(e.currentTarget).getAll("scope") })
       }}>
-        <fieldset disabled={busy || stale} className="space-y-2"><legend className="text-sm font-medium">Editable user scopes</legend>
+        <fieldset disabled={locked} className="space-y-2"><legend className="text-sm font-medium">Editable user scopes</legend>
           <div className="flex flex-wrap gap-4">{["profile", "email"].map((scope) => <label key={scope} className="flex min-h-9 items-center gap-2 text-sm"><input name="scope" type="checkbox" value={scope} defaultChecked={scopes.includes(scope)} />{scope}</label>)}</div>
           <p className="rounded-md bg-muted px-3 py-2 text-sm">OpenID and offline access are read-only. Removing a scope can cause existing refresh requests to fail; issued tokens stay unchanged. New sign-ins may receive an added scope without a consent prompt.</p>
           <Button size="sm" className={touch}>Save scopes</Button>
@@ -197,7 +203,7 @@ function ClientManagement({ client, canEdit, stale }: { client: Client; canEdit:
       {canEdit ? <><form key={`${client.display_name_override}:${client.launch_url}`} className="space-y-3" onSubmit={(e) => {
         e.preventDefault(); const data = new FormData(e.currentTarget)
         void save({display_name: String(data.get("display_name")).trim() || null, launch_url: String(data.get("launch_url")).trim() || null})
-      }}><fieldset disabled={busy || stale} className="space-y-3">
+      }}><fieldset disabled={locked} className="space-y-3">
         <label className="block text-sm font-medium">Display name<Input name="display_name" maxLength={100} defaultValue={client.display_name_override ?? ""} placeholder={client.display_name ?? client.app} /></label>
         <label className="block text-sm font-medium">Launch URL<Input name="launch_url" type="url" maxLength={2048} defaultValue={client.launch_url ?? ""} placeholder="https://app.example" /></label>
         <p className="text-xs text-muted-foreground">Leave the name blank for the manifest name. A launch link does not grant access.</p>
@@ -207,7 +213,7 @@ function ClientManagement({ client, canEdit, stale }: { client: Client; canEdit:
         e.preventDefault(); const file = new FormData(e.currentTarget).get("icon")
         if (!(file instanceof File) || !file.size || file.size > 256*1024) { setError("Choose a PNG of at most 256 KiB."); return }
         void run(async () => { await request(Saved, client.app, {method:"PUT",body:file,headers:{"content-type":"image/png"}}, "/icon"); setIconRevision(Date.now()); toast.success("Icon updated") })
-      }}><fieldset disabled={busy || stale} className="space-y-2">
+      }}><fieldset disabled={locked} className="space-y-2">
         <label className="block text-sm font-medium">App icon<Input type="file" name="icon" accept="image/png" required /></label>
         <p className="text-xs text-muted-foreground">PNG only, up to 256 × 256 pixels and 256 KiB.</p>
         <div className="flex flex-wrap gap-2"><Button size="sm" className={touch}>Upload icon</Button>{client.has_icon && <Button type="button" variant="outline" size="sm" className={touch} onClick={() => void run(async () => { await request(Saved,client.app,{method:"DELETE"},"/icon") })}>Remove icon</Button>}</div>
@@ -215,11 +221,11 @@ function ClientManagement({ client, canEdit, stale }: { client: Client; canEdit:
     </section>
     <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-credentials`}>
       <h2 id={`${id}-credentials`} className="font-semibold">Credentials</h2>
-      <p className="text-sm text-muted-foreground">{stale ? "Rotation status could not be refreshed." : client.rotation_pending ? "Two secrets are currently valid. Update the integration before revoking the previous secret." : "No rotation in progress."}</p>
-      {canEdit && secret && <div role="status" className="space-y-2 rounded-md border bg-muted p-3"><p className="text-sm font-semibold">Copy the new secret now. It won’t be shown again.</p><code className="block select-all text-xs [overflow-wrap:anywhere]">{secret}</code><div className="flex gap-2"><Button size="sm" onClick={() => void copy(secret)}>Copy secret</Button><Button size="sm" variant="outline" onClick={() => setSecret(null)}>Done</Button></div></div>}
+      <p className="text-sm text-muted-foreground">{stale ? "Rotation status could not be refreshed." : busy && !secret ? "Checking rotation status…" : rotationPending ? "Two secrets are currently valid. Update the integration before revoking the previous secret." : "No rotation in progress."}</p>
+      {canEdit && secret && <div role="status" className="space-y-2 rounded-md border bg-muted p-3"><p className="text-sm font-semibold">Copy the new secret now. It won’t be shown again.</p><code className="block select-all text-xs [overflow-wrap:anywhere]">{secret}</code><div className="flex gap-2"><Button size="sm" onClick={() => void copy(secret)}>Copy secret</Button><Button size="sm" variant="outline" onClick={() => void run()}>Done</Button></div></div>}
       {canEdit && !secret && <div className="flex flex-wrap gap-2">
-        <Button size="sm" variant="outline" className={touch} disabled={busy || stale} onClick={() => client.disabled ? void save({disabled:false}) : setConfirm("disable")}>{client.disabled ? "Enable client" : "Disable client"}</Button>
-        <Button size="sm" variant="outline" className={touch} disabled={busy || stale} onClick={() => setConfirm(client.rotation_pending ? "revoke" : "rotate")}>{client.rotation_pending ? "Revoke previous secret" : "Rotate secret"}</Button>
+        <Button size="sm" variant="outline" className={touch} disabled={locked} onClick={() => client.disabled ? void save({disabled:false}) : setConfirm("disable")}>{client.disabled ? "Enable client" : "Disable client"}</Button>
+        <Button size="sm" variant="outline" className={touch} disabled={locked} onClick={() => setConfirm(client.rotation_pending ? "revoke" : "rotate")}>{client.rotation_pending ? "Revoke previous secret" : "Rotate secret"}</Button>
       </div>}
       {canEdit && !stale && confirm && <div role="group" aria-label="Confirm credential change" className="space-y-2 rounded-md border p-3 text-sm">
         <p>{confirm === "disable" ? "Disable new sign-ins and token requests for this client? Already-issued offline-verified tokens may remain valid until expiry." : confirm === "revoke" ? "Revoke the previous secret? Integrations still using it will stop authenticating." : "Issue a new secret? The previous secret stays active until you revoke it."}</p>

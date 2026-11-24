@@ -46,7 +46,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     for i, name in enumerate(("dispatch-console", "inventory-sync", "partner-portal", "reporting-export"))}
             writes = []
             pending_registration = []
-            flags = {"load_error": False, "uncertain": False, "rotation_refresh_fails": False}
+            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0}
+            rotation_refreshes = []
+            rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
             apps["partner-portal"].update(display_name="Partner Portal", has_icon=True)
             icon_gets = []
             png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNw0AAAAASUVORK5CYII=")
@@ -83,7 +85,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if app == "partner-portal/rotate-secret":
                         assert method == "POST" and payload == {} and not apps["partner-portal"].get("rotation_pending")
                         apps["partner-portal"]["rotation_pending"] = True
-                        flags["rotation_refresh_fails"] = True
+                        flags["rotation_refresh_status"] = rotation_failure
                         return r.fulfill(json={"client_secret": rotated_placeholder})
                     if flags["uncertain"]:
                         return r.fulfill(status=503, json={"error": "fixture_unavailable"})
@@ -93,7 +95,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return
                 if not authority["appRead"]:
                     return r.fulfill(status=403, json={"error": "forbidden"})
-                if flags["load_error"] or (app == "partner-portal" and flags["rotation_refresh_fails"]):
+                if app == "partner-portal" and (status := flags["rotation_refresh_status"]):
+                    rotation_refreshes.append(status)
+                    return r.fulfill(status=status, json={"error": "fixture_refresh_failure"})
+                if flags["load_error"]:
                     return r.fulfill(status=503, json={"error": "fixture_unavailable"})
                 if not app:
                     return r.fulfill(json={"items": list(apps.values())})
@@ -222,20 +227,31 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             confirmation = credentials.get_by_role("group", name="Confirm credential change")
             expect(confirmation.get_by_text("The previous secret stays active", exact=False)).to_be_visible()
             confirmation.get_by_role("button", name="Confirm", exact=True).click()
-            warning = page.get_by_role("alert").filter(has_text="Could not refresh this application.")
-            expect(warning).to_be_visible()
-            expect(credentials.get_by_text("Rotation status could not be refreshed.", exact=True)).to_be_visible()
             expect(credentials.get_by_text(rotated_placeholder, exact=True)).to_be_visible()
             assert writes[-1] == ("POST", "partner-portal/rotate-secret", {})
             verify_copy(credentials.get_by_role("button", name="Copy secret", exact=True), rotated_placeholder)
+            expect(page.get_by_role("button", name="Save branding", exact=True)).to_be_disabled()
             credentials.scroll_into_view_if_needed()
-            shot("rotation-refresh-failed")
-            flags["rotation_refresh_fails"] = False
-            warning.get_by_role("button", name="Retry", exact=True).click()
-            expect(warning).to_have_count(0)
-            expect(credentials.get_by_text(rotated_placeholder, exact=True)).to_be_visible()
+            shot("rotation-copy")
+            assert not rotation_refreshes, "Client detail refreshed before Copy/Done finished"
             credentials.get_by_role("button", name="Done", exact=True).click()
-            expect(credentials.get_by_text(rotated_placeholder, exact=True)).to_have_count(0)
+            expect(page.get_by_text(rotated_placeholder, exact=True)).to_have_count(0)
+            assert [action for _, action, _ in writes if action.endswith(('/rotate-secret', '/revoke-old'))] == ["partner-portal/rotate-secret"]
+            if rotation_failure == 503:
+                warning = page.get_by_role("alert").filter(has_text="Could not refresh this application.")
+                expect(warning).to_be_visible()
+                expect(credentials.get_by_text("Rotation status could not be refreshed.", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name="Save branding", exact=True)).to_be_disabled()
+                flags["rotation_refresh_status"] = 0
+                warning.get_by_role("button", name="Retry", exact=True).click()
+                expect(warning).to_have_count(0)
+            else:
+                message = "Application not found." if rotation_failure == 404 else "You don’t have permission to view applications."
+                expect(page.get_by_role("alert").filter(has_text=message)).to_be_visible()
+                expect(credentials).to_have_count(0)
+                flags["rotation_refresh_status"] = 0
+                page.reload()
+            assert rotation_refreshes == [rotation_failure]
             expect(credentials.get_by_role("button", name="Revoke previous secret", exact=True)).to_be_visible()
             page.get_by_role("link", name="Redirect URIs", exact=True).click()
             edit = page.get_by_role("button", name="Edit redirect URIs", exact=True)
