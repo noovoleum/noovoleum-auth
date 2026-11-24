@@ -705,7 +705,18 @@ test("v3 privileged user changes require fresh password and TOTP and cannot repl
       const digest = createHmac("sha1",key).update(counter).digest()
       return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff)%1_000_000).padStart(6,"0")
     }
-    expect((await write("/api/auth/two-factor/verify-totp",{code:otp()},actor,"POST",`http://${host}`)).status).toBe(200)
+    const verifyEnrollment = (binding: string, code: string) => req(host, "/api/auth/two-factor/verify-totp", {
+      jar: actor, method: "POST", headers: { ...json(0), origin: `http://${host}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code }),
+    })
+    const mismatch = await verifyEnrollment("0".repeat(64), "000000")
+    expect(mismatch.status).toBe(409)
+    expect(mismatch.headers.get("x-auth-enrollment-confirmed")).toBeNull()
+    expect((await q(`select verified from "twoFactor" where "userId"=$1`, [actorId]))).toEqual([{ verified: false }])
+    const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+    const verified = await verifyEnrollment(binding, otp())
+    expect(verified.status).toBe(200)
+    expect(verified.headers.get("x-auth-enrollment-confirmed")).toBe("true")
+    expect(verified.headers.get("cache-control")).toBe("no-store")
     const mfaJar: Jar = {}
     const prompt = await authorize(host,mfaJar,nexus,pkce().challenge)
     expect(prompt.pathname).toBe("/sign-in")

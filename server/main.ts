@@ -17,7 +17,8 @@ import { chains, pathCeiling } from "./acl.ts"
 import { engine } from "./engine.ts"
 import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
-import { createHash } from "node:crypto"
+import { createHash, timingSafeEqual } from "node:crypto"
+import { symmetricDecrypt } from "better-auth/crypto"
 import { bootstrapEmail, checkOwnerInvite, createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
 
 const env = process.env
@@ -183,7 +184,39 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
           : Response.json({ error: "forbidden" }, { status: 403, headers })
       }
       const actor = s ? `user:${s.user.id}` : "" // anonymous: allowed on open tables only (sign-in, token)
-      return asActor({ actor, op: `${web.method} ${url.pathname}`, userId: s?.user.id }, () => auth.handler(web))
+      const handle = () => asActor({ actor, op: `${web.method} ${url.pathname}`, userId: s?.user.id }, () => auth.handler(web))
+      const enrollment = web.method === "POST" && url.pathname === "/api/auth/two-factor/verify-totp"
+        ? web.headers.get("x-auth-enrollment") : null
+      if (enrollment === null) return handle() // ordinary sign-in continuation is unchanged
+
+      const stale = () => Response.json({ error: "enrollment_changed" }, { status: 409, headers: { "cache-control": "no-store" } })
+      if (!s || !/^[a-f0-9]{64}$/.test(enrollment)) return stale()
+      const { rows } = await pool.query<{ id: string; secret: string; backupCodes: string; verified: boolean }>(
+        `select id, secret, "backupCodes", verified from "twoFactor" where "userId"=$1 limit 2`, [s.user.id])
+      const factor = rows[0]
+      if (rows.length !== 1 || !factor || factor.verified !== false) return stale()
+      // Compare the exact list that the page received; the provider can reuse a pending factor's row ID.
+      const codes = await symmetricDecrypt({ key: (await auth.$context).secretConfig, data: factor.backupCodes })
+      const digest = createHash("sha256").update(codes).digest()
+      if (!timingSafeEqual(digest, Buffer.from(enrollment, "hex"))) return stale()
+      const result = await handle()
+      if (!result.ok) return result
+
+      // Only acknowledge the same factor if it was verified and its codes did not change during verification.
+      const unchanged = await pool.query(`select 1 from "twoFactor"
+        where id=$1 and "userId"=$2 and verified is true and secret=$3 and "backupCodes"=$4
+        and not exists (select 1 from "twoFactor" where "userId"=$2 and id<>$1)`,
+      [factor.id, s.user.id, factor.secret, factor.backupCodes])
+      if (!unchanged.rowCount) {
+        // The provider may already have rotated the session. Forward its cookies even on a conflict.
+        const response = stale()
+        for (const cookie of result.headers.getSetCookie()) response.headers.append("set-cookie", cookie)
+        return response
+      }
+      const headers = new Headers(result.headers)
+      headers.set("cache-control", "no-store")
+      headers.set("x-auth-enrollment-confirmed", "true")
+      return new Response(result.body, { status: result.status, headers })
     })
     return HttpServerResponse.fromWeb(res)
   }).pipe(Effect.orDie)

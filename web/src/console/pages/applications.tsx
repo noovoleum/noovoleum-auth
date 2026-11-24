@@ -114,9 +114,17 @@ function ApplicationsBack({ q }: { q: string }) {
   return <Link to="/applications" search={{ q }} className="rounded-sm text-sm font-medium text-muted-foreground hover:text-foreground">Applications</Link>
 }
 
-export function ClientPage({ app, q, redirects }: { app: string; q: string; redirects?: boolean }) {
+type ClientPageProps = { app: string; q: string; redirects?: boolean }
+
+export function ClientPage(props: ClientPageProps) {
+  const { user, appRead, appManage } = useMe()
+  return <ClientDetail key={`${user.id}:${props.app}:${appRead === true}:${appManage === true}`} {...props} />
+}
+
+function ClientDetail({ app, q, redirects }: ClientPageProps) {
   const { appRead, appManage } = useMe()
-  const query = useQuery({ queryKey: [...registryKey, app], queryFn: ({ signal }) => request(Client, app, { signal }), enabled: appRead === true, retry: false, staleTime: 0 })
+  const rotation = useRef(false)
+  const query = useQuery({ queryKey: [...registryKey, app], queryFn: ({ signal }) => request(Client, app, { signal }), enabled: () => appRead === true && !rotation.current, retry: false, staleTime: 0 })
   if (!appRead) return <p role="alert" className="text-sm">You don’t have permission to view applications.</p>
   if (query.isPending) return <Skeleton className="h-40 w-full" aria-label="Loading application" />
   const client = query.data
@@ -138,13 +146,13 @@ export function ClientPage({ app, q, redirects }: { app: string; q: string; redi
         </div>
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]"><dt className="font-medium">API audience</dt><dd className="text-muted-foreground [overflow-wrap:anywhere]">{client.audience}</dd></div>
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]"><dt className="font-medium">Status</dt><dd className="text-muted-foreground">{client.disabled ? "Disabled" : "Enabled"}</dd></div>
-      </dl><ClientManagement key={`${app}:${appManage === true}`} client={client} canEdit={appManage === true} stale={query.isRefetchError} /></>}
+      </dl><ClientManagement client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} /></>}
   </>
 }
 
 const Rotation = Schema.Struct({ client_secret: Schema.String })
 
-function ClientManagement({ client, canEdit, stale }: { client: Client; canEdit: boolean; stale: boolean }) {
+function ClientManagement({ client, canEdit, stale, pauseDetail }: { client: Client; canEdit: boolean; stale: boolean; pauseDetail: (paused: boolean) => void }) {
   const cache = useQueryClient()
   const id = useId()
   const pending = useRef(false)
@@ -164,15 +172,21 @@ function ClientManagement({ client, canEdit, stale }: { client: Client; canEdit:
         const issued = await work()
         // Finish the one-time handoff before a refetch can replace this page.
         if (issued) { setSecret(issued.client_secret); return }
-      } else setSecret(null)
+      } else { setSecret(null); pauseDetail(false) }
       await Promise.all([cache.invalidateQueries({ queryKey: registryKey }), cache.invalidateQueries({ queryKey: ["app-overview"] })])
     } catch (e) {
+      pauseDetail(false)
       setError(appError(e, "Could not confirm the change. Check the current client details before trying again."))
       void cache.invalidateQueries({ queryKey: registryKey })
     } finally { pending.current = false; setBusy(false) }
   }
   const save = (body: unknown) => run(async () => { await request(Saved, client.app, { method: "PATCH", body: JSON.stringify(body) }); toast.success("Application updated") })
-  const rotate = () => run(() => request(Rotation, client.app, { method: "POST", body: "{}" }, "/rotate-secret"))
+  const rotate = () => run(async () => {
+    // Pause synchronously before cancelling so an online event cannot start another read.
+    pauseDetail(true)
+    await cache.cancelQueries({ queryKey: [...registryKey, client.app], exact: true })
+    return request(Rotation, client.app, { method: "POST", body: "{}" }, "/rotate-secret")
+  })
   const rotationPending = secret !== null || client.rotation_pending
   const revoke = () => run(async () => { await request(Saved, client.app, { method: "POST", body: "{}" }, "/revoke-old"); toast.success("Previous secret revoked") })
   const scopes = client.scopes ?? []

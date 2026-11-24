@@ -1,5 +1,6 @@
 """Exercise the built console with synthetic HTTP fixtures; no live accounts or secrets."""
 import base64
+import hashlib
 import json
 import os
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -188,6 +189,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="Account security", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Set up authenticator", exact=True)).to_be_visible()
             shot("account-security")
+            fixture_codes = ["DEMO RECOVERY CODE — NOT A CREDENTIAL"]
+            binding = hashlib.sha256(json.dumps(fixture_codes, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+            page.route("**/api/auth/two-factor/enable", lambda r: r.fulfill(json={
+                "totpURI": "otpauth://totp/Fixture?secret=NOT-A-CREDENTIAL", "backupCodes": fixture_codes,
+            }))
+            for status, confirmed in [(409, False), (200, False), (200, True)]:
+                def verify_enrollment(route):
+                    assert route.request.headers.get("x-auth-enrollment") == binding, "Enrollment binding missing or incorrect"
+                    route.fulfill(status=status, json={}, headers={"x-auth-enrollment-confirmed": "true"} if confirmed else {})
+                page.route("**/api/auth/two-factor/verify-totp", verify_enrollment)
+                page.get_by_label("Your password", exact=True).fill("fixture-only-password")
+                page.get_by_role("button", name="Set up authenticator", exact=True).click()
+                page.get_by_label("Authenticator code", exact=True).fill("000000")
+                expect(page.get_by_text(fixture_codes[0], exact=True)).to_have_count(0)
+                page.get_by_role("button", name="Verify setup", exact=True).click()
+                if confirmed:
+                    expect(page.get_by_text(fixture_codes[0], exact=True)).to_be_visible()
+                    shot("account-security-confirmed")
+                    page.get_by_role("button", name="Done", exact=True).click()
+                    expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
+                    expect(page.get_by_text(fixture_codes[0], exact=True)).to_have_count(0)
+                else:
+                    expect(page.get_by_role("alert")).to_contain_text("Could not confirm these backup codes")
+                    expect(page.get_by_text(fixture_codes[0], exact=True)).to_have_count(0)
+                    shot("account-security-unconfirmed")
+                page.unroute("**/api/auth/two-factor/verify-totp", verify_enrollment)
             page.goto(origin + "/applications")
             expect(page.get_by_role("heading", name="Applications", exact=True)).to_be_visible()
             expect(page.get_by_text("System · all organizations", exact=True)).to_be_visible()
@@ -226,9 +253,28 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             credentials.get_by_role("button", name="Rotate secret", exact=True).click()
             confirmation = credentials.get_by_role("group", name="Confirm credential change")
             expect(confirmation.get_by_text("The previous secret stays active", exact=False)).to_be_visible()
-            confirmation.get_by_role("button", name="Confirm", exact=True).click()
+            detail_url = origin + "/v1/engine/apps/partner-portal"
+            held_reads = []
+
+            def hold_detail(route):
+                held_reads.append(route)
+
+            reconnect = """async () => {
+              dispatchEvent(new Event('offline'))
+              dispatchEvent(new Event('online'))
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+            }"""
+            page.route(detail_url, hold_detail)
+            with page.expect_request(detail_url):
+                page.evaluate(reconnect)
+            assert len(held_reads) == 1, "Reconnect must start an independent detail read before rotation"
+            credentials.get_by_role("button", name="Confirm", exact=True).click()
             expect(credentials.get_by_text(rotated_placeholder, exact=True)).to_be_visible()
             assert writes[-1] == ("POST", "partner-portal/rotate-secret", {})
+            held_reads[0].fulfill(status=403, json={"error": "fixture_late_read"})
+            page.evaluate(reconnect)
+            assert len(held_reads) == 1, "Reconnect started a detail read during the secret handoff"
+            page.unroute(detail_url, hold_detail)
             verify_copy(credentials.get_by_role("button", name="Copy secret", exact=True), rotated_placeholder)
             expect(page.get_by_role("button", name="Save branding", exact=True)).to_be_disabled()
             credentials.scroll_into_view_if_needed()

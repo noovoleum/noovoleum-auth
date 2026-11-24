@@ -14,10 +14,19 @@ export function AccountSecurity() {
     const form = event.currentTarget, fields = new FormData(form)
     form.reset(); setBusy(true); setError("")
     try {
+      const headers = new Headers({ "content-type": "application/json" })
+      if (setup) {
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(setup.backupCodes)))
+        headers.set("x-auth-enrollment", Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(""))
+      }
       const res = await fetch(`/api/auth/two-factor/${setup ? "verify-totp" : "enable"}`, {
-        method: "POST", cache: "no-store", redirect: "error", headers: { "content-type": "application/json" },
+        method: "POST", cache: "no-store", redirect: "error", headers,
         body: JSON.stringify(setup ? { code: fields.get("code") } : { password: fields.get("password") }),
       })
+      if (setup && (res.status === 409 || (res.ok && res.headers.get("x-auth-enrollment-confirmed") !== "true"))) {
+        setSetup(undefined)
+        throw new Error("Could not confirm these backup codes. Reload Account security to check your setup before trying again.")
+      }
       if (!res.ok) throw new Error(setup ? "Could not verify that code. Check your authenticator and try again." : "Could not start setup. A local password is required.")
       if (setup) setConfirmed(true)
       else setSetup(await res.json())
