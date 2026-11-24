@@ -688,7 +688,7 @@ test("v3 privileged user changes require fresh password and TOTP and cannot repl
   const actorId = ids["owner@noov.test"]!, id = ids["staff@agrinas.test"]!
   const [member] = await q(`select id,role from member where "organizationId"=$1 and "userId"=$2`,[pin,actorId])
   const ceiling = await q<{resource:string;action:string}>(`select resource,action from acl_org_ceiling where org_id=$1`,[pin])
-  const write = (path: string, body: unknown, jar = actor, method = "PATCH", origin = ORIGIN) => req(host,path,{jar,method,headers:{...json(0),origin},body:JSON.stringify(body)})
+  const write = (path: string, body: unknown, jar = actor, method = "PATCH", origin = ORIGIN, signal?: AbortSignal) => req(host,path,{jar,method,signal,headers:{...json(0),origin},body:JSON.stringify(body)})
   const user = `/v1/engine/users/${id}`
   try {
     await qa(`update member set role='platform_owner' where id=$1`,[member.id])
@@ -700,8 +700,8 @@ test("v3 privileged user changes require fresh password and TOTP and cannot repl
     const enrollment = await enrolled.json()
     const encoded = new URL(enrollment.totpURI).searchParams.get("secret")!
     const key = Buffer.from(encoded.replace(/=+$/, "").split("").map(c=>"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5,"0")).join("").match(/.{8}/g)!.map(bits=>parseInt(bits,2)))
-    const otp = (offset=0) => {
-      const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(Math.floor(Date.now()/30000)+offset))
+    const otp = (period = Math.floor(Date.now() / 30_000)) => {
+      const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
       const digest = createHmac("sha1",key).update(counter).digest()
       return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff)%1_000_000).padStart(6,"0")
     }
@@ -795,31 +795,62 @@ test("v3 privileged user changes require fresh password and TOTP and cannot repl
     }
     await cli("ceiling","noovoleum",JSON.stringify({...userManagement,"auth:session":["revoke"]}))
     const used = new Set<string>()
-    const fresh = () => {
-      const code = [0, 1, -1].map(otp).find((candidate) => !used.has(candidate))
-      if (!code) throw new Error("No unused fixture TOTP in the current verification window")
-      used.add(code)
-      return {password:PW,code}
+    const fresh = async () => {
+      const deadline = performance.now() + 65_000
+      while (performance.now() < deadline) {
+        const period = Math.floor(Date.now() / 30_000), code = otp(period)
+        if (!used.has(code)) { used.add(code); return {period, proof: {password:PW,code}} }
+        await Bun.sleep(Math.max(1, (period + 1) * 30_000 - Date.now()))
+      }
+      throw new Error("No fresh fixture TOTP within 65 seconds")
     }
-    const credentials = fresh()
+    const {period, proof: credentials} = await fresh()
     expect((await write(`${user}/developer`,{enabled:true,...credentials,password:"incorrect fixture proof"})).status).toBe(403)
     expect((await write(`${user}/developer`,{enabled:true,...credentials})).status).toBe(200)
     expect((await req(host,"/v1/developer/docs",{jar:target})).status).toBe(200)
     expect((await write(`${user}/developer`,{enabled:false,...credentials})).status).toBe(409)
-    const removal = fresh()
+    const {period: removalPeriod, proof: removal} = await fresh()
+    expect(removalPeriod).toBeGreaterThan(period)
     expect((await write(user,{suspended:true,...removal})).status).toBe(403)
     expect((await write(`${user}/developer`,{enabled:false,...removal})).status).toBe(200)
     expect((await req(host,"/v1/developer/docs",{jar:target})).status).toBe(403)
-    expect((await write(`${user}/sessions/${sid}`,fresh(),actor,"POST")).status).toBe(200)
+    expect((await write(`${user}/sessions/${sid}`,(await fresh()).proof,actor,"POST")).status).toBe(200)
     expect((await req(host,"/v1/me",{jar:target})).status).toBe(401)
-    // Independent actions use fresh proofs; expire replay records in the disposable fixture.
-    await q(`delete from verification where starts_with(identifier,$1)`,[`noov:step-up-used:${actorId}:`])
-    used.clear()
-    expect((await write(user,{suspended:true,...fresh()})).status).toBe(200)
+
+    // Hold the factor row through the actual step-up deadline, after the provider has verified both factors.
+    const {proof: expiryProof} = await fresh()
+    const replayRows = () => q(`select id from verification where starts_with(identifier,$1) order by id`,[`noov:step-up-used:${actorId}:`])
+    const before = await replayRows()
+    const lock = await db.connect()
+    let pending: Promise<Response> | undefined
+    try {
+      await lock.query("begin")
+      const {rows:[{pid}]} = await lock.query<{pid:number}>("select pg_backend_pid() pid")
+      await lock.query(`select id from account where "userId"=$1 and "providerId"='credential' for update`,[actorId])
+      pending = write(user,{suspended:true,...expiryProof},actor,"PATCH",ORIGIN,AbortSignal.timeout(80_000))
+      void pending.catch(() => {}) // Observed below after releasing the lock, including on fixture failure.
+      const waitUntil = performance.now() + 5_000
+      while (!(await q(`select 1 from pg_stat_activity where datname=current_database()
+        and $1=any(pg_blocking_pids(pid)) and query like '%for share of a,t%'`,[pid])).length) {
+        if (performance.now() >= waitUntil) throw new Error("Step-up did not reach the locked factor read")
+        await Bun.sleep(25)
+      }
+      await Bun.sleep(60_100)
+    } finally {
+      try { await lock.query("rollback") } finally { lock.release(); await pending?.catch(() => {}) }
+    }
+    const expired = await pending!
+    expect(expired.status).toBe(403)
+    expect(await expired.json()).toMatchObject({code:"step_up_required"})
+    expect(await q(`select banned from "user" where id=$1`,[id])).toEqual([{banned:false}])
+    expect(await replayRows()).toEqual(before)
+
+    expect((await write(user,{suspended:true,...(await fresh()).proof})).status).toBe(200)
     expect(await q(`select banned from "user" where id=$1`,[id])).toEqual([{banned:true}])
-    expect((await write(user,{suspended:false,...fresh()})).status).toBe(200)
+    expect((await write(user,{suspended:false,...(await fresh()).proof})).status).toBe(200)
     expect((await req(host,"/v1/me",{jar:target})).status).toBe(401)
   } finally {
+    await q(`delete from verification where identifier=$1 or starts_with(identifier,$2)`,[`noov:step-up-attempt:${actorId}`,`noov:step-up-used:${actorId}:`])
     await qa(`delete from member where "organizationId"=$1 and "userId"=$2`,[pin,id])
     await qa(`update member set role=$1 where id=$2`,[member.role,member.id])
     await qa(`update "user" set "twoFactorEnabled"=false where id=$1`,[actorId])
@@ -827,7 +858,7 @@ test("v3 privileged user changes require fresh password and TOTP and cannot repl
     await q(`delete from "twoFactor" where "userId"=$1`,[actorId])
     await cli("ceiling","noovoleum",JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling,r=>r.resource)).map(([key,rows])=>[key,rows!.map(r=>r.action)]))))
   }
-})
+}, 420_000)
 
 test("v3 system directory uses scoped authority and live organization eligibility", async () => {
   const host = new URL(ORIGIN).host
