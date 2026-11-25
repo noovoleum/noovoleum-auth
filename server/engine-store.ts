@@ -51,6 +51,18 @@ export async function migrateEngine() {
       end loop;
       return null;
     end $$;
+    -- Runs after the statement-level ACL fence. A provider sign-in that checked
+    -- the ban before suspension may not create a session after it commits.
+    create or replace function noov_session_active_user() returns trigger language plpgsql as $$
+    begin
+      if not exists(select 1 from "user" where id=NEW."userId" and
+        (not coalesce(banned,false) or "banExpires"<=clock_timestamp())) then
+        raise exception 'inactive session subject';
+      end if;
+      return NEW;
+    end $$;
+    drop trigger if exists noov_session_active_user on session;
+    create trigger noov_session_active_user before insert on session for each row execute function noov_session_active_user();
     ${["user", "session", "organization", "member", "organizationRole", "oauthClient", "oauthClientResource", "oauthResource", "acl_app", "acl_permission", "acl_tombstone", "acl_org_ceiling", "acl_template", "acl_attachment"].map((t) => `
       drop trigger if exists noov_invalidation_lock on "${t}";
       create trigger noov_invalidation_lock before insert or update or delete on "${t}" for each statement execute function noov_invalidation_lock();

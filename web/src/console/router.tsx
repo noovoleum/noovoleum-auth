@@ -1,7 +1,9 @@
 import { createRootRoute, createRoute, createRouter, Navigate, Outlet } from "@tanstack/react-router"
 import { SignIn } from "./sign-in"
 import { Setup, getSetup } from "./setup"
-import { Shell, FirstOrg } from "./shell"
+import { Shell } from "./shell"
+import { Directory, DirectoryDetail, MyApps } from "./pages/access"
+import { AccountSecurity } from "./pages/account-security"
 import { Overview } from "./pages/overview"
 import { Members } from "./pages/members"
 import { Roles } from "./pages/roles"
@@ -12,16 +14,17 @@ import { SystemSettings } from "./pages/system-settings"
 import { AuditPage } from "./pages/audit"
 import { DevLayout } from "./dev/dev-layout"
 import { DevIndex } from "./dev"
-import { DesignSystemApp } from "./dev/design-system/app"
 import { ApiReferencePage } from "./dev/api-reference"
 import { DocsPage } from "./dev/docs"
+import { DesignPlayground } from "./dev/playground"
 
 const root = createRootRoute({ component: Outlet })
 const signIn = createRoute({ getParentRoute: () => root, path: "/sign-in", component: SignIn })
 const setup = createRoute({ getParentRoute: () => root, path: "/setup", loader: ({ abortController }) => getSetup(abortController.signal, true),
   component: () => <Setup status={setup.useLoaderData()} /> })
 const shell = createRoute({ getParentRoute: () => root, id: "shell", component: Shell })
-const index = createRoute({ getParentRoute: () => shell, path: "/", component: FirstOrg })
+const index = createRoute({ getParentRoute: () => shell, path: "/", component: MyApps })
+const account = createRoute({ getParentRoute: () => shell, path: "/account/security", component: AccountSecurity })
 const org = createRoute({ getParentRoute: () => shell, path: "/orgs/$orgId" })
 const orgIndex = createRoute({ getParentRoute: () => org, path: "/", component: () => <Navigate from={org.fullPath} to="overview" /> })
 const overview = createRoute({ getParentRoute: () => org, path: "/overview", component: () => <Overview orgId={org.useParams().orgId} /> })
@@ -37,19 +40,23 @@ const client = createRoute({ getParentRoute: () => shell, path: "/applications/c
   component: () => <ClientPage app={client.useParams().app} q={client.useSearch().q} /> })
 const redirects = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/redirects", validateSearch: appSearch,
   component: () => <ClientPage app={redirects.useParams().app} q={redirects.useSearch().q} redirects /> })
+const users = createRoute({ getParentRoute: () => shell, path: "/system/users", component: () => <Directory key="users" kind="users" /> })
+const user = createRoute({ getParentRoute: () => shell, path: "/system/users/$id", component: () => <DirectoryDetail key={user.useParams().id} kind="users" id={user.useParams().id} /> })
+const organizations = createRoute({ getParentRoute: () => shell, path: "/system/organizations", component: () => <Directory key="orgs" kind="orgs" /> })
+const organization = createRoute({ getParentRoute: () => shell, path: "/system/organizations/$id", component: () => <DirectoryDetail key={organization.useParams().id} kind="orgs" id={organization.useParams().id} /> })
 const systemSettings = createRoute({ getParentRoute: () => shell, path: "/system/settings", component: SystemSettings })
 const apps = createRoute({ getParentRoute: () => shell, path: "/registered-apps", component: AppsPage })
 const audit = createRoute({ getParentRoute: () => shell, path: "/audit", component: AuditPage })
-// Nexus-parity dev section: shown in all builds (owner-approved 2026-11-17 —
-// design playground is static reference, no privileged surface).
+// Public references and ACL-protected Developer content share navigation, not asset delivery.
 const devLayout = createRoute({ getParentRoute: () => root, path: "/dev", component: DevLayout })
 const devIndex = createRoute({ getParentRoute: () => devLayout, path: "/", component: DevIndex })
-const devDesign = createRoute({ getParentRoute: () => devLayout, path: "/design-system", component: DesignSystemApp })
-const devDocs = createRoute({ getParentRoute: () => devLayout, path: "/docs", component: DocsPage })
+const devDesign = createRoute({ getParentRoute: () => devLayout, path: "/design-system", component: DesignPlayground })
+const devDocs = createRoute({ getParentRoute: () => devLayout, path: "/docs", component: () => <DocsPage internal /> })
+const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integration", component: DocsPage })
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, setup, devLayout.addChildren([devIndex, devDesign, devDocs, devApi]), shell.addChildren([index, org.addChildren([orgIndex, overview, members, roles, ceiling]), applications, register, client, redirects, systemSettings, apps, audit])]),
+  routeTree: root.addChildren([signIn, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, org.addChildren([orgIndex, overview, members, roles, ceiling]), applications, register, client, redirects, users, user, organizations, organization, systemSettings, apps, audit])]),
   defaultPreload: "intent",
 })
 

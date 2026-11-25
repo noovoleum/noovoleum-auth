@@ -28,13 +28,15 @@ async function post(path: string, body: Record<string, unknown>) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ ...body, ...(q.includes("client_id") && { oauth_query: q }) }),
   })
-  const j = (await r.json().catch(() => ({}))) as { url?: string; message?: string; error_description?: string }
+  const j = (await r.json().catch(() => ({}))) as { url?: string; message?: string; error_description?: string; twoFactorRedirect?: boolean }
   if (!r.ok) throw new Error(j.message ?? j.error_description ?? "Sign-in failed")
-  location.href = j.url ?? "/"
+  return j
 }
 
 export function SignIn() {
   const meta = useAtomValue(metaAtom)
+  const [mfa, setMfa] = useState(false)
+  const [backup, setBackup] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
   const client = new URLSearchParams(signedQuery()).get("client_id")
@@ -46,10 +48,13 @@ export function SignIn() {
     return () => controller.abort()
   }, [])
 
-  const run = (f: () => Promise<void>) => {
+  const run = (f: () => ReturnType<typeof post>) => {
     setBusy(true)
     setError(undefined)
-    f().catch((e: Error) => { setError(e.message); setBusy(false) })
+    f().then((result) => {
+      if (result.twoFactorRedirect) { setMfa(true); setBusy(false); return }
+      location.href = result.url ?? (mfa ? resumeAuthorize() : "/")
+    }).catch((e: Error) => { setError(e.message); setBusy(false) })
   }
 
   return (
@@ -68,11 +73,12 @@ export function SignIn() {
               onSubmit={(e) => {
                 e.preventDefault()
                 const f = new FormData(e.currentTarget)
-                run(() => post("/sign-in/email", { email: f.get("email"), password: f.get("password") }))
+                if (mfa) run(() => post(backup ? "/two-factor/verify-backup-code" : "/two-factor/verify-totp", { code: String(f.get("code") ?? "").trim() }))
+                else run(() => post("/sign-in/email", { email: f.get("email"), password: f.get("password") }))
               }}
             >
               <FieldGroup>
-                {sso && (
+                {!mfa && sso && (
                   <>
                     <Field>
                       <Button variant="outline" type="button" disabled={busy}
@@ -83,20 +89,23 @@ export function SignIn() {
                     <FieldSeparator className="*:data-[slot=field-separator-content]:bg-card">Partner account</FieldSeparator>
                   </>
                 )}
-                <Field>
+                {mfa ? <Field key="totp"><FieldLabel htmlFor="code">{backup ? "Backup code" : "Authenticator code"}</FieldLabel>
+                  <Input key={String(backup)} id="code" name="code" inputMode={backup ? "text" : "numeric"} pattern={backup ? undefined : "[0-9]{6}"} autoComplete="one-time-code" maxLength={backup ? 64 : 6} required autoFocus />
+                  <Button type="button" variant="link" disabled={busy} onClick={() => { setBackup(!backup); setError(undefined) }}>{backup ? "Use an authenticator code" : "Use a backup code"}</Button>
+                </Field> : <div className="contents" key="credentials"><Field>
                   <FieldLabel htmlFor="email">Email</FieldLabel>
                   <Input id="email" name="email" type="email" autoComplete="username" placeholder="you@company.com" required autoFocus />
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="password">Password</FieldLabel>
                   <Input id="password" name="password" type="password" autoComplete="current-password" required minLength={12} />
-                </Field>
+                </Field></div>}
                 {error && (
                   <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>
                 )}
                 <Field>
-                  <Button type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
-                  <FieldDescription className="text-center">No self sign-up. Your org admin invites you.</FieldDescription>
+                  <Button type="submit" disabled={busy}>{busy ? "Signing in…" : mfa ? "Verify and sign in" : "Sign in"}</Button>
+                  {mfa ? <a className="text-center text-sm underline" href={location.pathname + location.search}>Start over</a> : <FieldDescription className="text-center">No self sign-up. Your org admin invites you.</FieldDescription>}
                 </Field>
               </FieldGroup>
             </form>

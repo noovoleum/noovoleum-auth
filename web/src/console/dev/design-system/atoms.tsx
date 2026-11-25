@@ -58,7 +58,7 @@ export function InputGroupsPage() {
             </div>
             <div className="relative">
               <Mail className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-              <Input type="email" placeholder="devi@noovoleum.com" className="pl-8" aria-label="Email" />
+              <Input type="email" placeholder="dina@staff.example" className="pl-8" aria-label="Email" />
             </div>
             <div className="flex">
               <Addon className="rounded-l-md border border-r-0"><Globe className="mr-1.5 size-3.5" /> https://</Addon>
@@ -70,7 +70,7 @@ export function InputGroupsPage() {
         <Spec level="atom" title="Suffix — unit, action, both sides">
           <div className="space-y-2">
             <div className="flex">
-              <Input type="number" defaultValue={1240} className="rounded-r-none" aria-label="Tank capacity" />
+              <Input type="number" defaultValue="1240" className="rounded-r-none" aria-label="Tank capacity" />
               <Addon className="rounded-r-md border border-l-0">litres</Addon>
             </div>
             <div className="relative">
@@ -82,7 +82,7 @@ export function InputGroupsPage() {
             </div>
             <div className="flex">
               <Addon className="rounded-l-md border border-r-0">Rp</Addon>
-              <Input type="number" defaultValue={6500} className="rounded-none" aria-label="Buy price per litre" />
+              <Input type="number" defaultValue="6500" className="rounded-none" aria-label="Buy price per litre" />
               <Addon className="rounded-r-md border border-l-0">/ L</Addon>
             </div>
             <div className="flex gap-0">

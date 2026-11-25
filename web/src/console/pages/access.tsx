@@ -1,0 +1,193 @@
+import { useState, type FormEvent } from "react"
+import { Link } from "@tanstack/react-router"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { AppIcon } from "@noovoleum/ui"
+import { ArrowUpRight } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { PageHeader, useMe } from "../shell"
+import { directoryDetailQuery, json, path, type Detail, type Row } from "../directory-data"
+import type { PersonalApp } from "../../../../shared/api.ts"
+
+type App = typeof PersonalApp.Type
+
+function AccessIcon({ app }: { app: App }) {
+  const [failed, setFailed] = useState(false)
+  return app.icon && !failed ? <img src={app.icon} alt="" className="size-9 shrink-0 rounded-md object-contain" onError={() => setFailed(true)} />
+    : <AppIcon appId={app.id} className="size-9 shrink-0" />
+}
+
+export function AppAccessList({ apps }: { apps: readonly App[] }) {
+  return apps.length ? <ul aria-label="Accessible apps" className="divide-y rounded-lg border">
+    {apps.map((app) => <li key={app.id} className="flex min-w-0 flex-wrap items-center gap-3 px-4 py-3">
+      <AccessIcon key={app.icon ?? ""} app={app} />
+      <div className="min-w-0 flex-1"><p className="font-semibold [overflow-wrap:anywhere]">{app.title}</p><p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{app.organizations.map((o) => o.name).join(", ")}</p></div>
+      {app.href ? <Button asChild variant="outline" size="sm"><a href={app.href} referrerPolicy="no-referrer">Open app <ArrowUpRight aria-hidden /></a></Button> : <span className="text-xs text-muted-foreground">No launch link</span>}
+    </li>)}
+  </ul> : <p className="rounded-lg border p-4 text-sm text-muted-foreground">No accessible apps.</p>
+}
+export function MyApps() {
+  const me = useMe()
+  const [search, setSearch] = useState("")
+  const query = useQuery({ queryKey: ["app-overview", me.user.id], queryFn: ({signal}) => json<App[]>("/v1/me/apps/overview", {signal}), staleTime: 0 })
+  return <><PageHeader title="My apps" description="Applications you can access across your organizations." />
+    <Input type="search" aria-label="Search my apps" placeholder="Search apps" maxLength={100} value={search} onChange={(e) => setSearch(e.target.value)} className="sm:max-w-xs" />
+    {query.isPending ? <p role="status">Loading apps…</p> : query.isError ? <p role="alert">{query.error.message}</p> : <AppAccessList apps={query.data.filter((a) => `${a.title} ${a.id}`.toLowerCase().includes(search.trim().toLowerCase()))} />}
+  </>
+}
+export function Directory({ kind }: { kind: "orgs" | "users" }) {
+  const me = useMe()
+  const org = kind==="orgs", title = org ? "Organizations" : "Users"
+  const [q,setQ] = useState(""), [after,setAfter] = useState("")
+  const [creating,setCreating] = useState(false)
+  const canRead = org ? me.orgRead : me.userRead
+  const query = useQuery({ queryKey: ["directory",kind,me.user.id,q,after], enabled: !!canRead, retry: false,
+    queryFn: ({signal}) => json<{items: Row[]; next: string | null}>(`${path(kind)}?${new URLSearchParams({q,after})}`,{signal}) })
+  return <><PageHeader title={title} description={org ? "Search and manage organizations across the system." : "Find users, memberships, apps and active sessions."}
+    actions={org && me.orgManage && !creating ? <Button onClick={() => setCreating(true)}>Create organization</Button> : null} />
+    {creating && org && me.orgManage && <OrgEdit onDone={() => setCreating(false)} />}
+    {!canRead ? <p role="alert">You don’t have access to this directory.</p> : <>
+      <Input type="search" aria-label={`Search ${title.toLowerCase()}`} placeholder={org ? "Search name or slug" : "Search name or email"} value={q} maxLength={100} onChange={(e) => { setQ(e.target.value); setAfter("") }} className="max-w-xs" />
+      {query.isPending ? <p role="status">Loading…</p> : query.isError ? <p role="alert">{query.error.message}</p> : query.data.items.length ? <ul className="divide-y rounded-lg border">
+        {query.data.items.map((r) => <li key={r.id}><Link to={org ? "/system/organizations/$id" : "/system/users/$id"} params={{id:r.id}} className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 px-4 py-2 hover:bg-muted">
+          <span className="min-w-0 font-semibold [overflow-wrap:anywhere]">{r.name} <span className="text-sm font-normal text-muted-foreground">{r.email ?? r.slug}</span></span>
+          <span className="text-xs capitalize text-muted-foreground">{r.status ?? (r.suspended ? "Suspended" : "Active")}</span>
+        </Link></li>)}
+      </ul> : <p className="text-sm text-muted-foreground">No matches.</p>}
+      <div className="flex gap-2">{after && <Button variant="outline" onClick={() => setAfter("")}>First page</Button>}{query.data?.next && <Button variant="outline" onClick={() => setAfter(query.data!.next!)}>Next page</Button>}</div>
+    </>}
+  </>
+}
+function OrgEdit({ item, onDone }: { item?: Detail; onDone: () => void }) {
+  const cache = useQueryClient()
+  const [busy,setBusy] = useState(false), [error,setError] = useState("")
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (busy) return
+    const fields = new FormData(event.currentTarget)
+    const status = fields.get("status")
+    const name = String(fields.get("name")), slug = fields.get("slug")
+    setBusy(true);setError("")
+    try {
+      await json(path("orgs",item?.id), { method: item ? "PATCH" : "POST", body: JSON.stringify(item ? {name, ...(status && {status})} : {name,slug}) })
+      await Promise.all([cache.invalidateQueries({queryKey:["directory","orgs"]}), cache.invalidateQueries({queryKey:["app-overview"]})])
+      onDone()
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not save organization.") }
+    finally {setBusy(false)}
+  }
+  return <form onSubmit={save} className="space-y-3 rounded-lg border p-4">
+    <fieldset disabled={busy} className="space-y-3">
+      <label className="block text-sm font-medium">Organization name<Input name="name" required maxLength={100} defaultValue={item?.name} /></label>
+      {!item ? <label className="block text-sm font-medium">Slug<Input name="slug" required minLength={2} maxLength={63} pattern={String.raw`[a-z0-9][a-z0-9\-]{1,62}`} /></label> :
+        ["active","suspended"].includes(item.status ?? "") && <label className="flex flex-wrap items-center gap-2 text-sm">Status<select name="status" className="rounded border bg-background p-2" defaultValue={item.status}><option value="active">Active</option><option value="suspended">Suspended</option></select><span className="text-muted-foreground">Suspending also blocks access through descendants.</span></label>}
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="flex gap-2"><Button variant="outline" type="button" onClick={onDone}>Cancel</Button><Button>{busy ? "Saving…" : item ? "Save organization" : "Create organization"}</Button></div>
+    </fieldset>
+  </form>
+}
+function MemberRole({ org, member, roles }: { org: string; member: NonNullable<Detail["members"]>[number]; roles: string[] }) {
+  const cache = useQueryClient()
+  const [busy,setBusy] = useState(false), [error,setError] = useState("")
+  const options = [...new Set([member.role,"admin","member",...roles.filter((r) => r !== "owner" && !r.startsWith("platform_"))])]
+  return <form className="space-y-1" key={member.role} onSubmit={async (event) => {
+    event.preventDefault()
+    if (busy) return
+    const role = new FormData(event.currentTarget).get("role")
+    setBusy(true); setError("")
+    try {
+      await json(`${path("orgs",org)}/members/${encodeURIComponent(member.member_id)}`, {method:"PATCH",body:JSON.stringify({role})})
+      await Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not update the role.") }
+    finally { setBusy(false) }
+  }}>
+    <fieldset disabled={busy} className="flex flex-wrap items-center gap-2">
+      <select name="role" aria-label={`Role for ${member.name}`} className="max-w-full rounded border bg-background p-2" defaultValue={member.role}>
+        {options.map((role) => <option key={role}>{role}</option>)}
+      </select>
+      <Button size="sm" variant="outline">{busy ? "Saving…" : "Save role"}</Button>
+      <Button size="sm" variant="ghost" type="button" onClick={async () => {
+        if (busy || !window.confirm(`Remove ${member.name} from this organization? This does not delete their account.`)) return
+        setBusy(true); setError("")
+        try {
+          await json(`${path("orgs",org)}/members/${encodeURIComponent(member.member_id)}`, {method:"DELETE"})
+          await Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])
+        } catch (e) { setError(e instanceof Error ? e.message : "Could not remove the member.") }
+        finally { setBusy(false) }
+      }}>Remove member</Button>
+    </fieldset>
+    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+  </form>
+}
+type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, boolean>; description: string }
+function ConfirmUserAction({ action, close, refresh }: { action: UserAction; close: () => void; refresh: () => Promise<unknown> }) {
+  const [busy, setBusy] = useState(false), [error, setError] = useState("")
+  return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
+    <DialogHeader><DialogTitle>{action.title}</DialogTitle><DialogDescription>{action.description}</DialogDescription></DialogHeader>
+    <Link to="/account/security" className="text-sm underline">Account security</Link>
+    <form onSubmit={async (event) => {
+      event.preventDefault()
+      if (busy) return
+      const form = event.currentTarget, fields = new FormData(form)
+      setBusy(true); setError(""); form.reset()
+      try {
+        const result = await json<{ok: boolean; failed?: number}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, password:fields.get("password"), code:fields.get("code") })})
+        await refresh()
+        if (!result.ok) setError("Some sessions could not be ended. Check the current state before retrying.")
+        else close()
+      } catch (e) {setError(e instanceof Error ? e.message : "Could not complete the action.")}
+      finally {setBusy(false)}
+    }}><fieldset disabled={busy} className="space-y-3">
+      <label className="block text-sm">Your password<Input name="password" type="password" autoComplete="current-password" maxLength={128} required /></label>
+      <label className="block text-sm">Authenticator code<Input name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required /></label>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" onClick={close}>Cancel</Button><Button>{busy ? "Verifying…" : "Verify and confirm"}</Button></div>
+    </fieldset></form>
+  </DialogContent></Dialog>
+}
+export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
+  const me = useMe(), org = kind==="orgs"
+  const [editing,setEditing] = useState(false)
+  const [action,setAction] = useState<UserAction>()
+  const cache = useQueryClient()
+  const canRead = org ? me.orgRead : me.userRead
+  const query = useQuery({...directoryDetailQuery(kind, me.user.id, id), enabled: !!canRead})
+  if (!canRead) return <p role="alert">You don’t have access to this directory.</p>
+  if (query.isPending) return <p role="status">Loading…</p>
+  if (query.isError) return <p role="alert">{query.error.message}</p>
+  const item=query.data
+  return <>
+    <Link className="text-sm text-muted-foreground underline-offset-4 hover:underline" to={org ? "/system/organizations" : "/system/users"}>{org ? "Organizations" : "Users"}</Link>
+    <PageHeader title={item.name} description={org ? `${item.kind} · ${item.status}${!item.eligible && item.status === "active" ? " · Access blocked by ancestry" : ""}` : `${item.email} · ${item.suspended ? "Suspended" : "Active"}`}
+      actions={org && me.orgManage && !item.pinned && !editing ? <Button variant="outline" onClick={()=>setEditing(true)}>Edit organization</Button> : null} />
+    {action && <ConfirmUserAction action={action} close={()=>setAction(undefined)} refresh={()=>Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])} />}
+    {!org && <div className="flex flex-wrap gap-2">
+      {me.userManage && !item.protected_user && <>
+        {(item.suspended || me.sessionRevoke) && <Button variant="outline" onClick={()=>setAction({title:item.suspended ? `Reactivate ${item.name}` : `Suspend ${item.name}`,url:path(kind,id),method:"PATCH",fields:{suspended:!item.suspended},description:item.suspended ? "The user can sign in again. Previous sessions will not be restored." : "Blocks sign-in and ends Auth sessions. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire."})}>{item.suspended ? "Reactivate user" : "Suspend user"}</Button>}
+        {item.suspended && me.sessionRevoke && <Button variant="outline" onClick={()=>setAction({title:`End remaining sessions for ${item.name}`,url:path(kind,id),method:"PATCH",fields:{suspended:true},description:"Keep this user suspended and retry ending any remaining Auth sessions."})}>End remaining sessions</Button>}
+      </>}
+      {me.staffManage && item.developer_editable && <Button variant="outline" onClick={()=>setAction({title:`${item.developer ? "Remove" : "Grant"} Developer access for ${item.name}`,url:`${path(kind,id)}/developer`,method:"PATCH",fields:{enabled:!item.developer},description:"Only changes Developer access allowed by the platform permission ceiling. Does not grant System administration."})}>{item.developer ? "Remove Developer access" : "Grant Developer access"}</Button>}
+    </div>}
+    {editing && org && me.orgManage && <OrgEdit item={item} onDone={()=>setEditing(false)} />}
+    {org && item.parent_id && <Link to="/system/organizations/$id" params={{id:item.parent_id}} className="text-sm underline">Parent organization</Link>}
+    {org && !me.orgs.some((o) => o.id === id) && <p className="text-sm text-muted-foreground">Operator view · not a member of this organization</p>}
+    {org && me.orgs.some((o) => o.id === id) && <Link to="/orgs/$orgId/members" params={{orgId:id}} className="text-sm underline">Open member and role workspace</Link>}
+    <section className="space-y-2"><h2 className="font-semibold">{org ? "Members" : "Memberships"}</h2>
+      <ul className="divide-y rounded-lg border">{org ? item.members?.map((m) => <li key={m.member_id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm">
+        <span className="[overflow-wrap:anywhere]">{m.name} · {m.email}</span>
+        {me.orgManage && item.eligible && !item.pinned && m.id !== me.user.id && !m.role.split(",").some((r) => r.trim() === "owner" || r.trim().toLowerCase().startsWith("platform_"))
+          ? <MemberRole org={id} member={m} roles={item.roles ?? []} /> : <span className="text-muted-foreground">{m.role}</span>}
+      </li>) : item.memberships?.map((m) => <li key={m.id} className="flex flex-wrap justify-between gap-2 px-4 py-2 text-sm">
+        {me.orgRead ? <Link to="/system/organizations/$id" params={{id:m.id}} className="underline">{m.name}</Link> : <span>{m.name}</span>}
+        <span className="text-muted-foreground">{m.role}</span>
+      </li>)}</ul>
+      {!(org ? item.members : item.memberships)?.length && <p className="text-sm text-muted-foreground">None.</p>}
+      {(item.more_members || item.more_memberships) && <p className="text-sm text-muted-foreground">Showing the first 100.</p>}
+    </section>
+    {org ? <section><h2 className="font-semibold">Custom roles</h2><p className="text-sm text-muted-foreground">{item.roles?.join(", ") || "None."}</p></section> : <>
+      <section className="space-y-2"><h2 className="font-semibold">App access</h2><AppAccessList apps={item.apps ?? []} /></section>
+      {me.sessionRead && item.sessions && <section className="space-y-2"><h2 className="font-semibold">Active sessions</h2>{item.sessions.length ? <ul className="divide-y rounded-lg border">{item.sessions.map((s)=><li key={s.id} className="px-4 py-2 text-sm"><span>Started {new Date(s.created_at).toLocaleString()}</span><span className="block text-xs text-muted-foreground">Expires {new Date(s.expires_at).toLocaleString()}</span>
+        {me.sessionRevoke && !item.protected_user && <Button size="sm" variant="outline" className="mt-2" onClick={()=>setAction({title:`End session for ${item.name}`,url:`${path(kind,id)}/sessions/${encodeURIComponent(s.id)}`,method:"POST",description:"Ends this Auth session. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire."})}>End session</Button>}</li>)}</ul> : <p className="text-sm text-muted-foreground">None.</p>}</section>}
+    </>}
+  </>
+}

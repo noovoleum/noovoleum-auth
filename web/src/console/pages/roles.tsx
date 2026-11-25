@@ -3,7 +3,7 @@ import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Effect } from "effect"
 import { Plus } from "lucide-react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -90,7 +90,7 @@ function RoleDialog({ orgId, role, apps, allowed, onClose }: {
   }
   return (
     <Dialog open onOpenChange={(o) => !o && onClose(false)}>
-      <DialogContent className="max-h-[90svh] sm:max-w-3xl" onOpenAutoFocus={(e) => e.preventDefault()}>
+      <DialogContent className="max-h-[90svh] sm:max-w-3xl" initialFocus="content">
         <DialogHeader>
           <DialogTitle>{role ? <>Edit <span className="font-mono">{role.role}</span></> : "New role"}</DialogTitle>
           <DialogDescription>Pick what this role can do in each app. Locked cells are above this organisation's ceiling.</DialogDescription>

@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import {
   createColumnHelper, createFilteredRowModel, createPaginatedRowModel, createSortedRowModel,
   columnFilteringFeature, filterFn_equalsString, filterFn_includesString, globalFilteringFeature,
@@ -392,8 +392,8 @@ export function NavigationPage() {
             <CommandList>
               <CommandEmpty>No results.</CommandEmpty>
               <CommandGroup heading="Members">
-                <CommandItem>raisal@noovoleum.com</CommandItem>
-                <CommandItem>devi@noovoleum.com</CommandItem>
+                <CommandItem>ari@staff.example</CommandItem>
+                <CommandItem>dina@staff.example</CommandItem>
               </CommandGroup>
               <CommandGroup heading="Orgs">
                 <CommandItem>Noovoleum</CommandItem>
@@ -420,7 +420,7 @@ export function NavigationPage() {
 
 export function FeedbackPage() {
   return (
-    <Page title="Alerts & toasts" description="Alert for persistent inline state; toasts for transient results (Sonner). Promise toast for awaits.">
+    <Page title="Alerts & toasts" description="Alert for persistent inline state; toasts for transient results (ui-sdk Toast). Promise toast for awaits.">
       <div className="space-y-5">
         <div className="space-y-3">
           <Alert>
@@ -437,7 +437,7 @@ export function FeedbackPage() {
         <div>
           <Sub>Toast playground</Sub>
           <div className="mt-2 flex flex-wrap gap-3">
-            <Button variant="outline" onClick={() => toast.success("Member invited", { description: "devi@noovoleum.com joined Noovoleum as admin." })}>
+            <Button variant="outline" onClick={() => toast.success("Member invited", { description: "dina@staff.example joined Noovoleum as admin." })}>
               <CheckCircle2 className="mr-2 size-4" /> Success
             </Button>
             <Button variant="outline" onClick={() => toast.error("Invite failed", { description: "SMTP relay timeout — retry queued." })}>
@@ -462,8 +462,8 @@ export function FeedbackPage() {
 // ---------- data table (organism) ----------
 
 const MEMBERS = [
-  { id: "usr_01", name: "Raisal Wardana", email: "raisal@noovoleum.com", role: "owner", org: "Noovoleum", status: "Active" },
-  { id: "usr_02", name: "Devi Anggraini", email: "devi@noovoleum.com", role: "admin", org: "Noovoleum", status: "Active" },
+  { id: "usr_01", name: "Ari Pratama", email: "ari@staff.example", role: "owner", org: "Noovoleum", status: "Active" },
+  { id: "usr_02", name: "Dina Kurnia", email: "dina@staff.example", role: "admin", org: "Noovoleum", status: "Active" },
   { id: "usr_03", name: "Budi Santoso", email: "budi@nusantara.test", role: "member", org: "Nusantara", status: "Pending" },
   { id: "usr_04", name: "Sari Wulandari", email: "sari@nusantara.test", role: "member", org: "Nusantara", status: "Warning" },
 ]

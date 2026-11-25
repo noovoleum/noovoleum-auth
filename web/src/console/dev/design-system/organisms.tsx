@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import {
   Activity, ArrowDownToLine, ArrowUpToLine, Bell, Building2, Fuel, KeyRound, LogIn, MapPin, Settings2, ShieldAlert, ShieldCheck, Trash2,
   UserPlus, Users, Wifi, WifiOff,
@@ -304,13 +304,13 @@ export function ListDetailPage() {
 type AuditKind = "auth" | "member" | "security" | "station" | "token"
 
 const AUDIT: { id: string; who: string; kind: AuditKind; action: string; target: string; org: string; at: string; day: string; ip?: string }[] = [
-  { id: "ev_9", who: "Raisal Wardana", kind: "security", action: "rotated signing key", target: "kid 2026-11", org: "Noovoleum", at: "09:41", day: "Today" },
-  { id: "ev_8", who: "Devi Anggraini", kind: "member", action: "invited", target: "budi@nusantara.test as member", org: "Nusantara", at: "09:12", day: "Today" },
+  { id: "ev_9", who: "Ari Pratama", kind: "security", action: "rotated signing key", target: "kid 2026-11", org: "Noovoleum", at: "09:41", day: "Today" },
+  { id: "ev_8", who: "Dina Kurnia", kind: "member", action: "invited", target: "budi@nusantara.test as member", org: "Nusantara", at: "09:12", day: "Today" },
   { id: "ev_7", who: "Budi Santoso", kind: "auth", action: "signed in", target: "password · MFA ok", org: "Nusantara", at: "08:58", day: "Today", ip: "36.72.14.9" },
   { id: "ev_6", who: "system", kind: "station", action: "marked offline", target: "SW-BL-00056", org: "Noovoleum", at: "08:30", day: "Today" },
   { id: "ev_5", who: "Sari Wulandari", kind: "auth", action: "failed sign-in ×3", target: "wrong password", org: "Nusantara", at: "07:02", day: "Today", ip: "114.124.3.77" },
-  { id: "ev_4", who: "Devi Anggraini", kind: "token", action: "revoked token", target: "nexus ingest", org: "Noovoleum", at: "18:20", day: "Yesterday" },
-  { id: "ev_3", who: "Raisal Wardana", kind: "member", action: "changed role", target: "Devi → admin", org: "Noovoleum", at: "16:45", day: "Yesterday" },
+  { id: "ev_4", who: "Dina Kurnia", kind: "token", action: "revoked token", target: "nexus ingest", org: "Noovoleum", at: "18:20", day: "Yesterday" },
+  { id: "ev_3", who: "Ari Pratama", kind: "member", action: "changed role", target: "Dina → admin", org: "Noovoleum", at: "16:45", day: "Yesterday" },
   { id: "ev_2", who: "system", kind: "station", action: "tank fill 96%", target: "SW-JK-00419", org: "Noovoleum", at: "11:03", day: "Yesterday" },
 ]
 
@@ -324,7 +324,7 @@ const KIND: Record<AuditKind, { icon: LucideIcon; cls: string }> = {
 
 // 500-event fixture for the virtualized feed: deterministic (index-seeded), newest first,
 // one event every ~17 min back from Today 09:41 — about six days of history.
-const FEED_ACTORS = ["Raisal Wardana", "Devi Anggraini", "Budi Santoso", "Sari Wulandari"] as const
+const FEED_ACTORS = ["Ari Pratama", "Dina Kurnia", "Budi Santoso", "Sari Wulandari"] as const
 const FEED_STATIONS = ["SW-JK-00412", "SW-JK-00419", "SW-BD-00118", "SW-SB-00731", "SW-BL-00056", "SW-MD-00290"] as const
 const FEED_TEMPLATES: { kind: AuditKind; action: string; target: (n: number) => string; ip?: boolean }[] = [
   { kind: "auth", action: "signed in", target: () => "password · MFA ok", ip: true },
@@ -333,7 +333,7 @@ const FEED_TEMPLATES: { kind: AuditKind; action: string; target: (n: number) => 
   { kind: "station", action: "tank fill", target: (n) => `${FEED_STATIONS[n % 6]} · ${60 + (n % 39)}%` },
   { kind: "station", action: "heartbeat lost", target: (n) => `${FEED_STATIONS[(n + 2) % 6]}` },
   { kind: "member", action: "invited", target: (n) => `${["budi", "sari", "ops", "finance"][n % 4]}@nusantara.test as member` },
-  { kind: "member", action: "changed role", target: (n) => `${["Devi → admin", "Budi → member", "Sari → admin"][n % 3]}` },
+  { kind: "member", action: "changed role", target: (n) => `${["Dina → admin", "Budi → member", "Sari → admin"][n % 3]}` },
   { kind: "token", action: "issued token", target: (n) => `nv_demo_${(n * 7919).toString(36).slice(-6)} · nexus ingest` },
   { kind: "token", action: "revoked token", target: (n) => `nv_demo_${(n * 104729).toString(36).slice(-6)}` },
   { kind: "security", action: "rotated signing key", target: (n) => `kid 2026-11-${String(17 - (n % 6)).padStart(2, "0")}` },
