@@ -70,7 +70,7 @@ export function InputGroupsPage() {
         <Spec level="atom" title="Suffix — unit, action, both sides">
           <div className="space-y-2">
             <div className="flex">
-              <Input type="number" defaultValue={1240} className="rounded-r-none" aria-label="Tank capacity" />
+              <Input type="number" defaultValue="1240" className="rounded-r-none" aria-label="Tank capacity" />
               <Addon className="rounded-r-md border border-l-0">litres</Addon>
             </div>
             <div className="relative">
@@ -82,7 +82,7 @@ export function InputGroupsPage() {
             </div>
             <div className="flex">
               <Addon className="rounded-l-md border border-r-0">Rp</Addon>
-              <Input type="number" defaultValue={6500} className="rounded-none" aria-label="Buy price per litre" />
+              <Input type="number" defaultValue="6500" className="rounded-none" aria-label="Buy price per litre" />
               <Addon className="rounded-r-md border border-l-0">/ L</Addon>
             </div>
             <div className="flex gap-0">

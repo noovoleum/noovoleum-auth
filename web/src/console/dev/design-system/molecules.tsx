@@ -1,6 +1,6 @@
 import { useState } from "react"
 import type { FormEvent, MouseEvent as ReactMouseEvent } from "react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import {
   Building2, Fuel, Inbox, Loader2, Minus, Plus, Search, SearchX, ServerCrash, ShieldCheck, Trash2,
   TrendingDown, TrendingUp, Undo2, UserPlus, Users, X,
@@ -578,7 +578,7 @@ export function ToastRecipesPage() {
       title: "Undo action", when: "Reversible change — prefer over confirm",
       run: () => toast("Station unassigned", {
         description: "SW-JK-00419 removed from Devi's route.",
-        action: { label: "Undo", onClick: () => toast.success("Route restored", { description: "SW-JK-00419 is back on Devi's route R-07." }) },
+        action: { label: "Undo", onAction: () => toast.success("Route restored", { description: "SW-JK-00419 is back on Devi's route R-07." }) },
       }),
     },
     {
@@ -587,17 +587,15 @@ export function ToastRecipesPage() {
         loading: "Creating OAuth client…",
         success: (id) => `Created ${id}`,
         error: "Client creation failed",
-        description: "Warden · Noovoleum · scopes openid nexus:box",
-      }),
+      }, { description: "Warden · Noovoleum · scopes openid nexus:box" }),
     },
     {
       title: "Failure with retry", when: "Background job failed, user can retry",
       run: () => {
         const retry = () => toast.promise(wait(1000), {
           loading: "Retrying sync…", success: "Telemetry synced", error: "Still failing",
-          description: "SW-BK-00207 · Bangchak",
-        })
-        toast.error("Telemetry sync failed", { description: "SW-BK-00207 timed out after 30s.", action: { label: "Retry", onClick: retry } })
+        }, { description: "SW-BK-00207 · Bangchak" })
+        toast.error("Telemetry sync failed", { description: "SW-BK-00207 timed out after 30s.", action: { label: "Retry", onAction: retry } })
       },
     },
     {
@@ -605,7 +603,7 @@ export function ToastRecipesPage() {
       run: () => toast.warning("Signing key expires in 7 days", {
         description: "Raisal must run the owner rotation.",
         duration: Infinity,
-        cancel: { label: "Dismiss", onClick: () => undefined },
+        cancel: { label: "Dismiss", onCancel: () => undefined },
       }),
     },
     {
@@ -624,7 +622,7 @@ export function ToastRecipesPage() {
   const fireAll = () => TOAST_TYPES.forEach((t, i) => setTimeout(t.fire, i * 160))
   return (
     <Page title="Toast recipes" description="Toasts report what just happened. Never put a form error, a permanent state, or the only copy of an id in a toast."
-      composes={["sonner toast()", "Button", "Card"]}>
+      composes={["ui-sdk toast()", "Button", "Card"]}>
       <div className="space-y-6">
         <Spec level="molecule" title="Types — tinted surface, 4px accent edge, tinted icon (toggle the theme and compare)">
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">

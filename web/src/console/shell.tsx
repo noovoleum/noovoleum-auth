@@ -142,13 +142,13 @@ function OrgSwitcher({ activeId }: { activeId?: string }) {
       <SidebarMenuItem>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <SidebarMenuButton tooltip={active?.name ?? "Choose organization"} className="h-9 border bg-background data-[state=open]:bg-sidebar-accent">
+            <SidebarMenuButton tooltip={active?.name ?? "Choose organization"} className="h-9 border bg-background data-open:bg-sidebar-accent">
               <Building2 />
               <span className="min-w-0 truncate">{active?.name ?? "Choose organization"}</span>
               <ChevronsUpDown className="ml-auto" />
             </SidebarMenuButton>
           </DropdownMenuTrigger>
-          <DropdownMenuContent className="w-(--radix-dropdown-menu-trigger-width) min-w-56 rounded-lg" align="start" side={isMobile ? "bottom" : "right"} sideOffset={4}>
+          <DropdownMenuContent className="w-(--anchor-width) min-w-56 rounded-lg" align="start" side={isMobile ? "bottom" : "right"} sideOffset={4}>
             <DropdownMenuLabel className="text-xs text-muted-foreground">Organizations</DropdownMenuLabel>
             {me.orgs.map((o) => (
               <DropdownMenuItem key={o.id} className="gap-2 p-2" onSelect={() => { setOpenMobile(false); void navigate({ to: "/orgs/$orgId/overview", params: { orgId: o.id } }) }}>
@@ -177,7 +177,7 @@ function UserMenu() {
       <SidebarMenuItem>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <SidebarMenuButton size="lg" className="data-[state=open]:bg-sidebar-accent data-[state=open]:text-sidebar-accent-foreground">
+            <SidebarMenuButton size="lg" className="data-open:bg-sidebar-accent data-open:text-sidebar-accent-foreground">
               <Avatar className="size-8 rounded-lg"><AvatarFallback className="rounded-lg bg-primary/10 text-primary">{initials(me.user.name || me.user.email)}</AvatarFallback></Avatar>
               <div className="grid flex-1 text-left text-sm leading-tight">
                 <span className="truncate font-medium">{me.user.name}</span>
@@ -186,7 +186,7 @@ function UserMenu() {
               <ChevronsUpDown className="ml-auto size-4" />
             </SidebarMenuButton>
           </DropdownMenuTrigger>
-          <DropdownMenuContent className="w-(--radix-dropdown-menu-trigger-width) min-w-56 rounded-lg" side={isMobile ? "bottom" : "right"} align="end" sideOffset={4}>
+          <DropdownMenuContent className="w-(--anchor-width) min-w-56 rounded-lg" side={isMobile ? "bottom" : "right"} align="end" sideOffset={4}>
             <DropdownMenuLabel className="font-normal">
               <div className="text-sm font-medium">{me.user.email}</div>
               {staffLabel && <div className="text-xs text-muted-foreground">{staffLabel}</div>}
