@@ -856,10 +856,55 @@ test("v3 privileged user changes require fresh password and TOTP and cannot repl
     expect(await q(`select banned from "user" where id=$1`,[id])).toEqual([{banned:false}])
     expect(await replayRows()).toEqual(before)
 
-    expect((await write(user,{suspended:true,...(await fresh()).proof})).status).toBe(200)
-    expect(await q(`select banned from "user" where id=$1`,[id])).toEqual([{banned:true}])
+    // Fail the real provider DELETE for one fresh session in the disposable database.
+    const blocked = await signIn(host,"staff@agrinas.test")
+    const control = await signIn(host,"staff@agrinas.test")
+    const blockedSession = await req(host,"/api/auth/get-session",{jar:blocked})
+    expect(blockedSession.status).toBe(200)
+    const blockedId = (await blockedSession.json()).session.id as string
+    const sessions = () => q(`select id from session where "userId"=$1 and "expiresAt">now()`,[id])
+    expect((await sessions()).length).toBeGreaterThanOrEqual(2)
+    expect((await req(host,"/v1/me",{jar:blocked})).status).toBe(200)
+    expect((await req(host,"/v1/me",{jar:control})).status).toBe(200)
+    await q(`create function proof_refuse_session_delete() returns trigger language plpgsql as $$
+      begin
+        if old.id = TG_ARGV[0] then raise exception 'fixture session deletion refused'; end if;
+        return old;
+      end $$`)
+    try {
+      // Quote the fixture ID as a PostgreSQL literal for the trigger argument.
+      const [{literal}] = await q<{literal:string}>(`select quote_literal($1::text) literal`,[blockedId])
+      await q(`create trigger proof_refuse_session_delete before delete on session
+        for each row execute function proof_refuse_session_delete(${literal})`)
+      const suspended = await write(user,{suspended:true,...(await fresh()).proof})
+      expect(suspended.status).toBe(200)
+      expect(await suspended.json()).toEqual({ok:false,failed:1})
+      expect(await q(`select banned from "user" where id=$1`,[id])).toEqual([{banned:true}])
+      expect(await sessions()).toEqual([{id:blockedId}])
+      expect((await req(host,"/v1/me",{jar:blocked})).status).toBe(401)
+      for (const [sessionHost,path] of [[host,"/api/auth/get-session"],[A_HOST,"/auth/get-session"]] as const) {
+        const session = await req(sessionHost,path,{jar:blocked})
+        expect(session.status).toBe(200)
+        expect(await session.json() === null).toBe(true)
+      }
+      const reactivation = await write(user,{suspended:false,...(await fresh()).proof})
+      expect(reactivation.status).toBe(409)
+      expect(await reactivation.json()).toMatchObject({code:"sessions_remain"})
+      expect(await q(`select banned from "user" where id=$1`,[id])).toEqual([{banned:true}])
+      expect(await sessions()).toEqual([{id:blockedId}])
+    } finally {
+      await q(`drop trigger if exists proof_refuse_session_delete on session`)
+      await q(`drop function proof_refuse_session_delete()`)
+    }
+    const retried = await write(user,{suspended:true,...(await fresh()).proof})
+    expect(retried.status).toBe(200)
+    expect(await retried.json()).toEqual({ok:true,failed:0})
+    expect(await sessions()).toEqual([])
+    await cli("ceiling","noovoleum",JSON.stringify(userManagement))
     expect((await write(user,{suspended:false,...(await fresh()).proof})).status).toBe(200)
-    expect((await req(host,"/v1/me",{jar:target})).status).toBe(401)
+    expect(await q(`select banned from "user" where id=$1`,[id])).toEqual([{banned:false}])
+    expect((await req(host,"/v1/me",{jar:blocked})).status).toBe(401)
+    expect((await req(host,"/v1/me",{jar:await signIn(host,"staff@agrinas.test")})).status).toBe(200)
   } finally {
     await q(`delete from verification where identifier=$1 or starts_with(identifier,$2)`,[`noov:step-up-attempt:${actorId}`,`noov:step-up-used:${actorId}:`])
     await qa(`delete from member where "organizationId"=$1 and "userId"=$2`,[pin,id])
