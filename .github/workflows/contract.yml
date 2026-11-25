@@ -127,8 +127,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: amd64
-            runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
@@ -146,7 +144,7 @@ jobs:
             --load -t auth-ci .
           timeout 180 python3 contract/build/container-check.py auth-ci "linux/$ARCH"
   publish:
-    # Immutable multi-arch image for nonprod deploys. Main pushes only; OIDC -> GitHubActions-NonProd.
+    # Immutable arm64 image for nonprod deploys (QA EKS nodes are arm64-only). Main pushes only; OIDC -> GitHubActions-NonProd.
     # Target stage is COPY-only, so cross-arch needs no QEMU (build stage pins $BUILDPLATFORM).
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [consumers, server-web, server-proofs, container, hygiene]
@@ -180,7 +178,7 @@ jobs:
           set -euo pipefail
           docker buildx create --use --driver docker-container >/dev/null
           aws ecr get-login-password | docker login --username AWS --password-stdin 307946680298.dkr.ecr.ap-southeast-1.amazonaws.com
-          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --sbom=false \
+          docker buildx build --platform linux/arm64 --provenance=false --sbom=false \
             --build-arg "SOURCE_SHA=$GITHUB_SHA" --build-arg "CREATED=$(git show -s --format=%cI HEAD)" \
             --push -t "307946680298.dkr.ecr.ap-southeast-1.amazonaws.com/noovoleum-auth:$GITHUB_SHA" .
           aws ecr describe-images --repository-name noovoleum-auth \
