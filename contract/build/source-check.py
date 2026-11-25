@@ -39,7 +39,7 @@ def main():
     assert contract.index('generated.py snapshot') < contract.index('bun install')
     for name in ('consumers', 'server-web', 'server-proofs (${{ matrix.postgres }})', 'container (${{ matrix.arch }})', 'hygiene'):
         assert 'name: ' + name in contract
-    assert 'runner: ubuntu-24.04\n' in contract and 'runner: ubuntu-24.04-arm\n' in contract
+    assert 'runner: ubuntu-24.04-arm\n' in contract and 'arch: amd64' not in contract  # QA EKS is arm64-only
     assert image.count('packages: write') == 1 and image.index('packages: write') > image.index('  image:')
     assert 'branches: [dev]' in image and all(s not in image for s in ('workflow_dispatch:', 'pull_request:', 'tags:'))
     assert 'needs: verify' in image and "needs.verify.result == 'success'" in image
