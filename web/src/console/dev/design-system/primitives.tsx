@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from "react"
 import type { FormEvent, ReactNode } from "react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import {
   ArrowLeft, AtSign, Bell, BellOff, Bold, Building2, Check, CircleAlert, Clock3, Columns3, CornerDownLeft,
   Eye, FileSpreadsheet, Fuel, Italic, KeyRound, LayoutGrid, List, LogOut, MapIcon, MapPin, Paperclip,
@@ -341,7 +341,7 @@ export function ToggleGroupPage() {
           <div className="space-y-2">
             <ToggleGroup type="multiple" variant="outline" size="sm" value={statuses} onValueChange={setStatuses} className="flex-wrap" aria-label="Status filter">
               {Object.keys(STATUS_DOT).map((st) => (
-                <ToggleGroupItem key={st} value={st} className="gap-1.5 px-2.5 text-xs data-[state=on]:text-foreground">
+                <ToggleGroupItem key={st} value={st} className="gap-1.5 px-2.5 text-xs data-pressed:text-foreground">
                   <Dot status={st} /> {st}
                   <span className="rounded bg-muted px-1 font-mono text-[10px] text-foreground/70">{FLEET.filter((f) => f.status === st).length}</span>
                 </ToggleGroupItem>
@@ -766,8 +766,8 @@ function ChecklistMenu() {
 function EmptyStateMenu() {
   const [q, setQ] = useState("SW-ZZ-99999")
   return (
-    <Command className="rounded-lg border">
-      <CommandInput value={q} onValueChange={setQ} placeholder="Search stations…" />
+    <Command className="rounded-lg border" query={q} onQueryChange={setQ}>
+      <CommandInput placeholder="Search stations…" />
       <CommandList className="max-h-56">
         <CommandEmpty className="flex flex-col items-center gap-2 px-4 py-6 text-center">
           <span className="grid size-9 place-items-center rounded-full bg-muted"><SearchX className="size-4 text-muted-foreground" /></span>
@@ -819,16 +819,16 @@ function PaletteDialog() {
       <Dialog open={open} onOpenChange={(o) => { setOpen(o); if (!o) { setPages([]); setQ("") } }}>
         <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-xl" showCloseButton={false}>
           <DialogTitle className="sr-only">Command palette</DialogTitle>
-          <Command onKeyDown={(e) => { if (e.key === "Backspace" && !q && pages.length) { e.preventDefault(); setPages((s) => s.slice(0, -1)) } }}>
+          <Command query={q} onQueryChange={setQ} onKeyDown={(e) => { if (e.key === "Backspace" && !q && pages.length) { e.preventDefault(); setPages((s) => s.slice(0, -1)) } }}>
             {pages.length > 0 && (
               <div className="flex items-center gap-1 border-b px-3 pt-2.5 pb-2 text-[11px]">
                 <button type="button" onClick={() => setPages((s) => s.slice(0, -1))} className="flex items-center gap-1 rounded px-1 text-muted-foreground hover:bg-accent" aria-label="Back"><ArrowLeft className="size-3" /></button>
                 {["Home", ...pages].map((p, i) => <span key={i} className={cn("rounded border px-1.5 py-0.5 font-mono", i === pages.length ? "bg-accent" : "text-muted-foreground")}>{p === "assign" ? "Assign station" : p}</span>)}
               </div>
             )}
-            <CommandInput value={q} onValueChange={setQ} className="h-11"
+            <CommandInput className="h-11"
               placeholder={page === "assign" ? "Which station?" : page ? `Assign ${page} to…` : "What do you need?"} />
-            <CommandList className={cn("max-h-80", compact && "[&_[cmdk-item]]:py-0.5 [&_[cmdk-item]]:text-xs")}>
+            <CommandList className={cn("max-h-80", compact && "[&_[data-slot=command-item]]:py-0.5 [&_[data-slot=command-item]]:text-xs")}>
               <CommandEmpty>Nothing here. <Kbd>⌫</Kbd> to go back.</CommandEmpty>
               {!page && (
                 <>
@@ -887,7 +887,7 @@ function PaletteDialog() {
 
 export function CommandMenuPage() {
   return (
-    <Page title="Command menu" description="cmdk — fuzzy filtering over value + keywords, grouped results, keyboard-first. Inline as a picker, or in a Dialog as the ⌘K palette · atom">
+    <Page title="Command menu" description="ui-sdk Command — fuzzy filtering over value + keywords, grouped results, keyboard-first. Inline as a picker, or in a Dialog as the ⌘K palette · atom">
       <div className="grid items-start gap-6 lg:grid-cols-2">
         <Spec level="atom" title="Inline — groups, icons, shortcuts, run log" className="lg:col-span-2">
           <InlineMenu />

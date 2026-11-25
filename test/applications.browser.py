@@ -211,7 +211,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
                     expect(page.get_by_text(fixture_codes[0], exact=True)).to_have_count(0)
                 else:
-                    expect(page.get_by_role("alert")).to_contain_text("Could not confirm these backup codes")
+                    expect(page.get_by_role("alert").filter(has_text="Could not confirm these backup codes")).to_be_visible()
                     expect(page.get_by_text(fixture_codes[0], exact=True)).to_have_count(0)
                     shot("account-security-unconfirmed")
                 page.unroute("**/api/auth/two-factor/verify-totp", verify_enrollment)

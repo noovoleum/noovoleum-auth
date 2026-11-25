@@ -11,7 +11,7 @@ Living gallery: `https://auth.noovoleum.dev/dev/design-system#app-shell`.
 npm i @noovoleum/ui @fontsource-variable/inter
 ```
 
-Peer deps: `react`/`react-dom` 19, `tailwindcss` 4, `tw-animate-css`.
+Peer deps: `react`/`react-dom` 19, `tailwindcss` 4, `tw-animate-css`. Popups use `@ui-sdk/react` (headless, browser top layer).
 
 ## Setup
 

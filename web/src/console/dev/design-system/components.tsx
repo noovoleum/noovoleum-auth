@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import {
   createColumnHelper, createFilteredRowModel, createPaginatedRowModel, createSortedRowModel,
   columnFilteringFeature, filterFn_equalsString, filterFn_includesString, globalFilteringFeature,
@@ -420,7 +420,7 @@ export function NavigationPage() {
 
 export function FeedbackPage() {
   return (
-    <Page title="Alerts & toasts" description="Alert for persistent inline state; toasts for transient results (Sonner). Promise toast for awaits.">
+    <Page title="Alerts & toasts" description="Alert for persistent inline state; toasts for transient results (ui-sdk Toast). Promise toast for awaits.">
       <div className="space-y-5">
         <div className="space-y-3">
           <Alert>

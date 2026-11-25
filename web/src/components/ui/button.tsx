@@ -1,10 +1,11 @@
 import * as React from "react"
 import { cva, type VariantProps } from "class-variance-authority"
+import { Button as SdkButton } from "@ui-sdk/react/button"
 import { cn } from "@/lib/utils"
-import { Slot } from "radix-ui"
+import { asChildProps } from "./as-child"
 
 const buttonVariants = cva(
-  "inline-flex shrink-0 items-center justify-center gap-2 rounded-md text-sm font-medium whitespace-nowrap transition-all outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  "inline-flex shrink-0 items-center justify-center gap-2 rounded-md text-sm font-medium whitespace-nowrap transition-all outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: {
@@ -37,25 +38,26 @@ const buttonVariants = cva(
   }
 )
 
-function Button({
-  className,
-  variant = "default",
-  size = "default",
-  asChild = false,
-  ...props
-}: React.ComponentProps<"button"> &
+type ButtonProps = Omit<React.ComponentProps<typeof SdkButton>, "className" | "type" | "onClick"> &
   VariantProps<typeof buttonVariants> & {
+    className?: string
     asChild?: boolean
-  }) {
-  const Comp = asChild ? Slot.Root : "button"
+    type?: "button" | "submit" | "reset"
+    onClick?: React.MouseEventHandler<HTMLButtonElement>
+  }
 
+function Button({ className, variant = "default", size = "default", asChild, children, type = "submit", onClick, ...props }: ButtonProps) {
   return (
-    <Comp
-      data-slot="button"
+    <SdkButton
+      // ui-sdk defaults to type="button"; keep the native default so existing forms still submit.
+      type={type}
+      // Screens own their busy state; drop handler return values so ui-sdk doesn't add its own pending lock.
+      onClick={onClick && ((event) => { onClick(event as React.MouseEvent<HTMLButtonElement>) })}
       data-variant={variant}
       data-size={size}
       className={cn(buttonVariants({ variant, size, className }))}
       {...props}
+      {...asChildProps(asChild, children as React.ReactNode)}
     />
   )
 }

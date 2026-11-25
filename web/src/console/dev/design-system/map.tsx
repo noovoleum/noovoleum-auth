@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import {
   ChevronUp, Clock3, Droplets, Fuel, Gauge, Layers, LocateFixed, Minus, Navigation, Plus, Search, TriangleAlert, Truck, WifiOff,
   Wrench, X,
@@ -465,7 +465,7 @@ function LayerChips({ m, className }: { m: FleetMapState; className?: string }) 
     <ToggleGroup data-map-ui type="multiple" size="sm" variant="outline" value={m.layers} onValueChange={m.setLayers}
       className={cn("rounded-md bg-popover/95 shadow-md backdrop-blur", className)} aria-label="Map layers">
       {[["stations", "Stations"], ["clusters", "Clusters"], ["zones", "Zones"], ["labels", "Pin IDs"], ["tiles", "Tile grid"]].map(([v, l]) => (
-        <ToggleGroupItem key={v} value={v!} className="h-7 gap-1 px-2 text-[11px] data-[state=on]:bg-primary/10 data-[state=on]:text-primary">{l}</ToggleGroupItem>
+        <ToggleGroupItem key={v} value={v!} className="h-7 gap-1 px-2 text-[11px] data-pressed:bg-primary/10 data-pressed:text-primary">{l}</ToggleGroupItem>
       ))}
     </ToggleGroup>
   )
