@@ -37,7 +37,7 @@ def main():
     assert "${{ github.workflow }}-gate-${{ github.event.pull_request.number || github.sha }}" in contract
     assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in contract
     assert contract.index('generated.py snapshot') < contract.index('bun install')
-    for name in ('consumers', 'server-web', 'server-proofs (${{ matrix.postgres }})', 'container (${{ matrix.arch }})', 'hygiene'):
+    for name in ('consumers', 'server-web', 'server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})', 'container (${{ matrix.arch }})', 'hygiene'):
         assert 'name: ' + name in contract
     # QA EKS is arm64-only: the container matrix must be exactly the one native arm64 entry.
     assert '        include:\n          - arch: arm64\n            runner: ubuntu-24.04-arm\n    steps:' in contract

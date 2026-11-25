@@ -19,9 +19,10 @@ image-run jobs API before relying on them):
 
 - `verify / consumers`
 - `verify / server-web`
-- `verify / server-proofs (16)`
-- `verify / server-proofs (18)`
-- `verify / container (amd64)`
+- `verify / server-proofs (16, step-up)`
+- `verify / server-proofs (16, rest)`
+- `verify / server-proofs (18, step-up)`
+- `verify / server-proofs (18, rest)`
 - `verify / container (arm64)`
 - `verify / hygiene`
 - `image`

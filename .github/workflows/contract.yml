@@ -97,15 +97,19 @@ jobs:
       - name: Static mockup state regressions (not UI approval)
         run: node contract/mockups/engine/check.cjs
   server-proofs:
-    name: server-proofs (${{ matrix.postgres }})
+    name: server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         postgres: ['16', '18']
+        # The step-up proof waits out real TOTP windows and the real step-up deadline (~220 s of
+        # sleeps); it runs in its own job so the rest of the suite is not serialized behind it.
+        shard: [step-up, rest]
     env:
       PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}
+      PROOFS_FILTER: ${{ matrix.shard == 'step-up' && '^v3 privileged user changes require fresh password' || '^(?!v3 privileged user changes require fresh password)' }}
       TMPDIR: /home/runner/work/_temp
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -118,7 +122,7 @@ jobs:
         run: cd clients/go && timeout 180 go test -run '^$' ./...
       - run: docker pull -q "$PROOFS_PG_IMAGE"
       - name: Full server and shipping SDK proofs
-        run: timeout 600 bun run proofs
+        run: timeout 600 bun run proofs --test-name-pattern "$PROOFS_FILTER"
   container:
     name: container (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
