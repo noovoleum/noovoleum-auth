@@ -2987,22 +2987,31 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
         expect((await q(`select has_table_privilege($1, $2, 'INSERT') ins, has_table_privilege($1, $2, 'SELECT') sel`, [APP_ROLE, t]))[0]).toEqual({ ins: false, sel: true })
       }
       // Rollback regression (M1): even if an older image's grantRuntime re-grants DML, the DB trigger still refuses,
-      // including when the session shadows catalog names with its own temp objects (r2 F1).
+      // including when the session shadows catalog names with its own temp objects (r2 F1). One checked-out client so
+      // every refusal runs in the shadowed session (r3-2).
       await qa(`grant insert, update, delete on signing_key, signing_key_rsa to ${APP_ROLE}`)
+      const s = await app.connect()
       try {
-        await app.query(`create temp table pg_tables as select 'public'::name schemaname, t::name tablename, current_user::name tableowner
+        await s.query(`create temp table pg_tables as select 'public'::name schemaname, t::name tablename, current_user::name tableowner
           from unnest(array['signing_key', 'signing_key_rsa']) t`)
-        await app.query(`create temp table pg_class as select * from pg_catalog.pg_class`)
-        await app.query(`update pg_class set relowner = (select oid from pg_catalog.pg_roles where rolname = current_user)`)
+        await s.query(`create temp table pg_class as select * from pg_catalog.pg_class`)
+        await s.query(`update pg_class set relowner = (select oid from pg_catalog.pg_roles where rolname = current_user)`)
         for (const t of ["signing_key", "signing_key_rsa"])
           for (const sql of [`insert into ${t} (kid, public_jwk, private_jwk, not_before) values ('evil2', '${jwk("evil2")}', 'x', now())`,
-            `update ${t} set not_before = now()`, `delete from ${t}`])
-            await expect(app.query(sql)).rejects.toThrow(/only the migration role/)
-      } finally { await qa(`revoke insert, update, delete on signing_key, signing_key_rsa from ${APP_ROLE}`) }
+            `update ${t} set not_before = now()`, `delete from ${t}`]) {
+            await expect(s.query(sql)).rejects.toThrow(/only the migration role/)
+            expect((await s.query(`select count(*)::int n from pg_tables`)).rows[0].n).toBe(2) // still the shadowed session
+          }
+        // r3-1: the kid reservation is owner-only; the runtime can neither read nor hold it to stall owner key writes.
+        await expect(s.query(`select 1 from signing_kid`)).rejects.toThrow(/permission denied/)
+        await s.query(`begin`)
+        await expect(s.query(`lock table signing_kid`)).rejects.toThrow(/permission denied/)
+        await s.query(`rollback`)
+      } finally { s.release(true); await qa(`revoke insert, update, delete on signing_key, signing_key_rsa from ${APP_ROLE}`) }
       expect((await (await fetch(`${BASE}/api/auth/jwks`)).json()).keys.some((k: { kid: string }) => k.kid.startsWith("evil"))).toBe(false)
       // N1: a JWK whose kid differs from its row, or a kid already used by the other table, is refused even for the owner.
       const ec = (await q(`select kid from signing_key limit 1`))[0].kid as string
-      await expect(qa(`insert into signing_key_rsa (kid, public_jwk, private_jwk, not_before) values ($1, $2, 'x', now() + interval '1 day')`, [ec, jwk(ec)])).rejects.toThrow(/already used by the other key table/)
+      await expect(qa(`insert into signing_key_rsa (kid, public_jwk, private_jwk, not_before) values ($1, $2, 'x', now() + interval '1 day')`, [ec, jwk(ec)])).rejects.toThrow(/already used/)
       await expect(qa(`insert into signing_key_rsa (kid, public_jwk, private_jwk, not_before) values ('row-kid', $1, 'x', now() + interval '1 day')`, [jwk("other-kid")])).rejects.toThrow(/must equal row kid/)
     } finally { await app.end() }
   })
