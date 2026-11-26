@@ -103,14 +103,19 @@ export async function migrate() {
     -- Review B1/M1, N1: signing keys are written only by the role that owns the table (the migration role: bootstrap,
     -- \`cli key rotate\`). A DB trigger, not just a grant, so an older image's grantRuntime (which re-grants DML on every
     -- table it does not know) cannot reopen it on rollback. Also: one kid namespace, and the published JWK's kid = row kid.
-    create or replace function noov_key_identity() returns trigger language plpgsql as $$
+    -- r2 F1: owner comes from the trigger's own relation OID in pg_catalog (no name lookup a session temp object can
+    -- shadow), the search path is pinned, and only an explicit true passes (NULL refuses). r2 N1: one advisory lock
+    -- serializes key writes so the cross-table kid check cannot race between two owner transactions.
+    create or replace function noov_key_identity() returns trigger language plpgsql
+      set search_path = pg_catalog, pg_temp as $$
     begin
-      if not pg_has_role(current_user, (select tableowner from pg_tables where schemaname = TG_TABLE_SCHEMA and tablename = TG_TABLE_NAME), 'MEMBER')
+      if pg_catalog.pg_has_role(current_user, (select c.relowner from pg_catalog.pg_class c where c.oid = TG_RELID), 'MEMBER') is not true
         then raise exception 'only the migration role may write %', TG_TABLE_NAME; end if;
       if TG_OP in ('DELETE', 'TRUNCATE') then return OLD; end if;
       if NEW.public_jwk->>'kid' is distinct from NEW.kid then raise exception 'public_jwk kid must equal row kid'; end if;
-      if exists (select 1 from signing_key where kid = NEW.kid and TG_TABLE_NAME <> 'signing_key')
-        or exists (select 1 from signing_key_rsa where kid = NEW.kid and TG_TABLE_NAME <> 'signing_key_rsa')
+      perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('noov_key_identity'));
+      if exists (select 1 from public.signing_key where kid = NEW.kid and TG_TABLE_NAME <> 'signing_key')
+        or exists (select 1 from public.signing_key_rsa where kid = NEW.kid and TG_TABLE_NAME <> 'signing_key_rsa')
         then raise exception 'kid % already used by the other key table', NEW.kid; end if;
       return NEW;
     end $$;

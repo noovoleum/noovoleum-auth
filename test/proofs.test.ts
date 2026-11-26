@@ -2986,11 +2986,18 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
           await expect(app.query(sql)).rejects.toThrow(/permission denied|only the migration role/)
         expect((await q(`select has_table_privilege($1, $2, 'INSERT') ins, has_table_privilege($1, $2, 'SELECT') sel`, [APP_ROLE, t]))[0]).toEqual({ ins: false, sel: true })
       }
-      // Rollback regression (M1): even if an older image's grantRuntime re-grants DML, the DB trigger still refuses.
+      // Rollback regression (M1): even if an older image's grantRuntime re-grants DML, the DB trigger still refuses,
+      // including when the session shadows catalog names with its own temp objects (r2 F1).
       await qa(`grant insert, update, delete on signing_key, signing_key_rsa to ${APP_ROLE}`)
       try {
+        await app.query(`create temp table pg_tables as select 'public'::name schemaname, t::name tablename, current_user::name tableowner
+          from unnest(array['signing_key', 'signing_key_rsa']) t`)
+        await app.query(`create temp table pg_class as select * from pg_catalog.pg_class`)
+        await app.query(`update pg_class set relowner = (select oid from pg_catalog.pg_roles where rolname = current_user)`)
         for (const t of ["signing_key", "signing_key_rsa"])
-          await expect(app.query(`insert into ${t} (kid, public_jwk, private_jwk, not_before) values ('evil2', '${jwk("evil2")}', 'x', now())`)).rejects.toThrow(/only the migration role/)
+          for (const sql of [`insert into ${t} (kid, public_jwk, private_jwk, not_before) values ('evil2', '${jwk("evil2")}', 'x', now())`,
+            `update ${t} set not_before = now()`, `delete from ${t}`])
+            await expect(app.query(sql)).rejects.toThrow(/only the migration role/)
       } finally { await qa(`revoke insert, update, delete on signing_key, signing_key_rsa from ${APP_ROLE}`) }
       expect((await (await fetch(`${BASE}/api/auth/jwks`)).json()).keys.some((k: { kid: string }) => k.kid.startsWith("evil"))).toBe(false)
       // N1: a JWK whose kid differs from its row, or a kid already used by the other table, is refused even for the owner.
