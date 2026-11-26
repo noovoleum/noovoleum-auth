@@ -7,7 +7,7 @@ import { HttpApiBuilder } from "effect/http-api"
 import { createServer } from "node:http"
 import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
-import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from "@better-auth/oauth-provider"
+import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoProvider } from "./auth.ts"
 import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling } from "./acl.ts"
@@ -226,7 +226,9 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
           : Response.json({ error: "forbidden" }, { status: 403, headers })
       }
       const actor = s ? `user:${s.user.id}` : "" // anonymous: allowed on open tables only (sign-in, token)
-      const handle = () => asActor({ actor, op: `${web.method} ${url.pathname}`, userId: s?.user.id }, () => auth.handler(web))
+      // OIDC-PARITY §6 event map: an accepted consent's oauthConsent row carries the event name, not the raw route.
+      const op = web.method === "POST" && url.pathname === "/api/auth/oauth2/consent" ? "oauth.consent" : `${web.method} ${url.pathname}`
+      const handle = () => asActor({ actor, op, userId: s?.user.id }, () => auth.handler(web))
       const enrollment = web.method === "POST" && url.pathname === "/api/auth/two-factor/verify-totp"
         ? web.headers.get("x-auth-enrollment") : null
       if (enrollment === null) return handle() // ordinary sign-in continuation is unchanged
@@ -403,6 +405,41 @@ const setupRequest = (req: HttpServerRequest.HttpServerRequest, mode: "private" 
   })
 })
 
+/** OIDC-PARITY §2.5 / C7: the consent page's facts, for the signed-in user, on the canonical host only (P1; the alias-host
+ *  page waits for the §6.1a template). Every value comes from the verified offer or from our own rows; no remote logos or
+ *  URLs. The session lookup does not renew (disableRefresh), as on the /api/auth bridge. `openid` is the "who" row itself. */
+const SCOPE_WORDS: Record<string, { title: string; detail: string } | null> = {
+  openid: null,
+  profile: { title: "See your name and profile", detail: "profile" },
+  email: { title: "See your email address", detail: "email" },
+  offline_access: { title: "Stay signed in while this browser session lasts", detail: "Sign out here to stop it" },
+}
+const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async () => {
+  if (req.headers.host !== setupHost) return problem(404, "not_found", "Consent is served on the Auth host only.")
+  const s = await auth.api.getSession({ headers: new Headers(req.headers as Record<string, string>), query: { disableRefresh: true } })
+  if (!s || !await activeUser(s.user.id)) return problem(401, "unauthorized", "Sign in first")
+  const signed = url(req).search.slice(1)
+  const expired = () => problem(400, "invalid_request", "This request expired or is not valid.")
+  if (!await verifyOAuthQueryParams(signed, (await auth.$context).secret)) return expired()
+  const offer = new URLSearchParams(signed)
+  const client = (await pool.query<{ name: string | null }>(`select name from "oauthClient" where "clientId"=$1 and not coalesce(disabled,false)`,
+    [offer.get("client_id")])).rows[0]
+  const redirect = offer.get("redirect_uri") ?? ""
+  if (!client || !URL.canParse(redirect)) return expired()
+  const resources = offer.getAll("resource")
+  const app = resources.length ? (await pool.query<{ name: string }>(
+    `select coalesce(manifest->>'display_name', app) name from acl_app where audience = any($1) order by app limit 1`, [resources])).rows[0]?.name
+    ?? (URL.canParse(resources[0]!) ? new URL(resources[0]!).host : resources[0]) : undefined
+  const scopes = (offer.get("scope") ?? "").split(" ").filter(Boolean)
+  const line = (s: string) => !Object.hasOwn(SCOPE_WORDS, s) ? [{ scope: s, title: s, detail: "scope" }]
+    : SCOPE_WORDS[s] ? [{ scope: s, ...SCOPE_WORDS[s] }] : []
+  const permissions = [...scopes.filter((s) => s !== "offline_access").flatMap(line),
+    ...(app ? [{ scope: "resource", title: `Act as you in ${app}`, detail: "Only what your organisation roles already allow there" }] : []),
+    ...scopes.filter((s) => s === "offline_access").flatMap(line)]
+  return HttpServerResponse.jsonUnsafe({ client: client.name || offer.get("client_id"), redirectHost: new URL(redirect).host,
+    user: { name: s.user.name, email: s.user.email }, permissions }, { headers: { "cache-control": "no-store" } })
+})
+
 const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/api/auth/jwks", db(jwks).pipe(Effect.map((k) => json(200, k))))
   // OIDC-PARITY §2.3: the bridge owns every public metadata URL (before the /api/auth/* catch-all, which re-checks it).
@@ -414,6 +451,7 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/v1/me/orgs", meOrgs)
   yield* router.add("GET", "/v1/orgs/:id", orgFacts)
   yield* router.add("POST", "/v1/decisions", decisions)
+  yield* router.add("GET", "/v1/consent-context", consentContext)
   yield* router.add("*", "/v1/engine/*", (req) => db(async () => {
     const controller = new AbortController(), response = NodeHttpServerRequest.toServerResponse(req)
     const disconnect = () => controller.abort()

@@ -305,6 +305,14 @@ the issuer is identical everywhere.
 - Because the login page sits on the same domain, the user never leaves it.
 - Template steps: password, TOTP, passkey, email OTP, password reset, staff SSO (one button →
   `idp=authentik`, or the configured staff IdP, e.g. `zitadel` in dev), and consent. First-party clients skip consent.
+- **Consent page (OIDC-PARITY §2.5).** When a client needs consent, the provider redirects to `/consent?<signed offer>`.
+  The page reads `GET /v1/consent-context?<signed offer>`: the server verifies the offer's signature and expiry and
+  needs a live session (401 without one, problem+json 400 for an expired, tampered or unsigned offer). It returns only
+  server-held facts: the client name, the exact redirect host, the requested scopes in fixed plain words, the target
+  app's display name and the signed-in user. Allow and Deny POST `{accept, oauth_query}` to `/api/auth/oauth2/consent`
+  and follow the returned `url`. Stored consent is reused; `prompt=consent` always shows the page. Accept is audited as
+  `oauth.consent` on the `oauthConsent` row; deny writes one `oauth.consent.denied` attempt row. P1 serves the context
+  on the canonical host only; the alias-host page moves with the `/auth/ui/*` template.
 - The template is themed per client (logo, product name, accent) from client metadata, and is served
   only on allow-listed Noovoleum hosts.
 

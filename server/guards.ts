@@ -317,7 +317,19 @@ export async function evaluate(userId: string, audience: string, org: string, pe
 
 // ---- the one hooks.before -----------------------------------------------------------------------------------------
 // Better Auth's /organization/leave deletes the membership without calling afterRemoveMember; record it here.
+// OIDC-PARITY §6 oauth.consent.denied: a deny writes nothing, so it is one standalone attempt row. Recorded only when the
+// provider itself returned the access_denied redirect, i.e. after its own signature check, body checks and session
+// middleware (a before-hook row could record a deny the provider then refused). The actor is the session the bridge
+// already validated (actorCtx, read-only lookup), never a second getSession. A forged query never reaches here.
 export const afterHook = createAuthMiddleware(async (ctx) => {
+  const denied = (ctx.context.returned as { url?: unknown } | undefined)?.url
+  const uid = actorCtx.getStore()?.userId
+  if (ctx.path === "/oauth2/consent" && ctx.body?.accept === false && uid && typeof denied === "string"
+    && URL.canParse(denied) && new URL(denied).searchParams.get("error") === "access_denied") {
+    await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.consent', $1, 'oauth.consent.denied', $2)`,
+      [`user:${uid}`, new URLSearchParams(String(ctx.body.oauth_query)).get("client_id")])
+    return
+  }
   const member = ctx.context.returned as { organizationId?: string; userId?: string; role?: string } | undefined
   if (ctx.path !== "/organization/leave" || !member?.organizationId || member instanceof Error) return
   const email = (await pool.query<{ email: string }>(`select email from "user" where id=$1`, [member.userId])).rows[0]?.email

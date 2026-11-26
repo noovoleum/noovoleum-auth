@@ -1,5 +1,6 @@
 import { createRootRoute, createRoute, createRouter, Navigate, Outlet } from "@tanstack/react-router"
 import { SignIn } from "./sign-in"
+import { Consent } from "./consent"
 import { Setup, getSetup } from "./setup"
 import { Shell } from "./shell"
 import { Directory, DirectoryDetail, MyApps } from "./pages/access"
@@ -19,6 +20,7 @@ import { DesignPlayground } from "./dev/playground"
 
 const root = createRootRoute({ component: Outlet })
 const signIn = createRoute({ getParentRoute: () => root, path: "/sign-in", component: SignIn })
+const consent = createRoute({ getParentRoute: () => root, path: "/consent", component: Consent })
 const setup = createRoute({ getParentRoute: () => root, path: "/setup", loader: ({ abortController }) => getSetup(abortController.signal, true),
   component: () => <Setup status={setup.useLoaderData()} /> })
 const shell = createRoute({ getParentRoute: () => root, id: "shell", component: Shell })
@@ -61,7 +63,7 @@ const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integr
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, org.addChildren([orgIndex, overview, members, roles, ceiling, orgAudit]), applications, register, client, oauth, redirects, permissions, users, user, organizations, organization, systemSettings, apps, audit])]),
+  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, org.addChildren([orgIndex, overview, members, roles, ceiling, orgAudit]), applications, register, client, oauth, redirects, permissions, users, user, organizations, organization, systemSettings, apps, audit])]),
   defaultPreload: "intent",
 })
 
