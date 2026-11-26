@@ -91,6 +91,7 @@ export const auth = betterAuth({
     "/token",
     "/oauth2/client/rotate-secret", "/oauth2/client/rotate-keys", // M4: would collapse the two-secret pair
     "/oauth2/create-client", "/oauth2/update-client", "/oauth2/delete-client", "/oauth2/register",
+    "/oauth2/update-consent", "/oauth2/delete-consent", // OIDC-PARITY C4/§7: no native consent mutators
     "/admin/oauth2/create-client", "/admin/oauth2/update-client",
     "/admin/set-user-password", "/admin/remove-user", "/admin/impersonate-user", "/admin/stop-impersonating",
     "/admin/ban-user", "/admin/unban-user", "/admin/update-user", "/admin/set-role",
