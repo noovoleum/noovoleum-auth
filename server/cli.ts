@@ -5,7 +5,7 @@
 //   ADMIN_EMAIL=... PASSWORD=... cli app rotate-secret <app>   -> {"client_secret"}; old secret stays valid until `app revoke-old <app>`
 //   cli org <slug> <name> <owner-email> [--platform | --parent <slug>] [--kind <kind>] | cli member <org-slug> <email> <role>
 //   cli ceiling <org-slug> <json> | cli role-scope <org-slug> <role> org|subtree
-//   cli key rotate [delaySeconds>=86400 | --force <n>]
+//   cli key rotate [--alg ES256|RS256] [delaySeconds>=86400 | --force <n>]
 import { once } from "node:events"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { getMigrations } from "better-auth/db/migration"
@@ -124,10 +124,12 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
       console.log(secret ? JSON.stringify({client_secret:secret}) : "ok")
     } catch(e) { await c.query("rollback"); throw e } finally { c.release() }
   } else if (cmd === "key" && a[0] === "rotate") {
-    // §4.2: publish now, sign from not_before (default 24 h).
-    const force = a.includes("--force"), n = Number(a.filter((x) => x !== "--force")[1] ?? 86400)
+    // §4.2: publish now, sign from not_before (default 24 h). OIDC-PARITY §2.1: --alg ES256 (default) | RS256.
+    const force = a.includes("--force"), alg = a.includes("--alg") ? flag("--alg")[0] : "ES256"
+    if (alg !== "ES256" && alg !== "RS256") throw new Error("key rotate: --alg must be ES256 or RS256")
+    const n = Number(a.filter((x, i) => x !== "--force" && x !== "--alg" && a[i - 1] !== "--alg")[1] ?? 86400)
     if (n < 86400 && !force) throw new Error("key rotate: delay < 86400 s breaks 'published >= 24 h before first use'; pass --force")
-    console.log(await addKey(n))
+    console.log(await addKey(n, alg))
   } else if (cmd === "org") {
     // §3.1/§3.4: kind + parent are platform-path writes (input: false). Default kind: platform org = platform, else partner.
     const platform = a.includes("--platform"), parentSlug = flag("--parent")[0], kind = flag("--kind")[0] ?? (platform ? "platform" : "partner")

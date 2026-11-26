@@ -97,7 +97,38 @@ export async function migrate() {
     create table if not exists acl_tombstone (app text not null references acl_app, permission text not null, primary key (app, permission));
     create table if not exists noov_platform (one boolean primary key default true check (one), org_id text not null unique);
     create table if not exists signing_key (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
-      not_before timestamptz not null, created_at timestamptz not null default now());`)
+      not_before timestamptz not null, created_at timestamptz not null default now());
+    create table if not exists signing_key_rsa (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
+      not_before timestamptz not null, created_at timestamptz not null default now());
+    -- Review B1/M1, N1: signing keys are written only by the role that owns the table (the migration role: bootstrap,
+    -- \`cli key rotate\`). A DB trigger, not just a grant, so an older image's grantRuntime (which re-grants DML on every
+    -- table it does not know) cannot reopen it on rollback. Also: one kid namespace, and the published JWK's kid = row kid.
+    -- r2 F1: owner comes from the trigger's own relation OID in pg_catalog (no name lookup a session temp object can
+    -- shadow), the search path is pinned, and only an explicit true passes (NULL refuses). N1: an RSA kid already used
+    -- by an ES256 key is refused. The check runs on RSA writes only, so ES256 rotation never reads the RSA table: after
+    -- a pre-A rollback (which re-grants DML on signing_key_rsa) a runtime lock on that table cannot stall ES256 keys (r6).
+    -- ponytail: not race-proof against two concurrent owner writes of the same kid, and an ES256 insert is not checked
+    -- against RSA kids; writers are the operator CLI and migrate only, kids are random UUIDs. Add a shared reservation if
+    -- a writer that chooses or imports kids appears.
+    create or replace function noov_key_identity() returns trigger language plpgsql
+      set search_path = pg_catalog, pg_temp as $$
+    begin
+      if pg_catalog.pg_has_role(current_user, (select c.relowner from pg_catalog.pg_class c where c.oid = TG_RELID), 'MEMBER') is not true
+        then raise exception 'only the migration role may write %', TG_TABLE_NAME; end if;
+      if TG_OP in ('DELETE', 'TRUNCATE') then return OLD; end if;
+      if NEW.public_jwk->>'kid' is distinct from NEW.kid then raise exception 'public_jwk kid must equal row kid'; end if;
+      if TG_TABLE_NAME = 'signing_key_rsa' and exists (select 1 from public.signing_key where kid = NEW.kid)
+        then raise exception 'kid % already used', NEW.kid; end if;
+      return NEW;
+    end $$;
+    drop trigger if exists noov_key_identity on signing_key;
+    create trigger noov_key_identity before insert or update or delete on signing_key for each row execute function noov_key_identity();
+    drop trigger if exists noov_key_identity on signing_key_rsa;
+    create trigger noov_key_identity before insert or update or delete on signing_key_rsa for each row execute function noov_key_identity();
+    drop trigger if exists noov_key_truncate on signing_key;
+    create trigger noov_key_truncate before truncate on signing_key for each statement execute function noov_key_identity();
+    drop trigger if exists noov_key_truncate on signing_key_rsa;
+    create trigger noov_key_truncate before truncate on signing_key_rsa for each statement execute function noov_key_identity();`)
   await migrateEngine()
   await pool.query(AUDIT_TRIGGERS)
   // System-owned capabilities are code-defined, never an application-supplied manifest.
@@ -116,19 +147,23 @@ export async function migrate() {
 const AUDITED: Record<string, "privileged" | "open"> = {
   user: "open", session: "open", account: "open", organization: "privileged", member: "privileged", invitation: "privileged",
   organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthResource: "privileged",
-  oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", noov_platform: "privileged",
+  oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", noov_platform: "privileged",
   acl_template: "privileged", acl_attachment: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged",
 }
 const AUDIT_TRIGGERS = `
   create table if not exists audit_event (id bigserial primary key, at timestamptz not null default clock_timestamp(),
     tbl text not null, op text not null, actor text, operation text, row_id text);
+  -- OIDC-PARITY C10: rows of one transaction share xact. Added without a default first, so pre-existing rows stay null
+  -- (an ADD COLUMN default would stamp every old row with this migration's transaction id).
+  alter table audit_event add column if not exists xact xid8;
+  alter table audit_event alter column xact set default pg_current_xact_id();
   create or replace function noov_audit() returns trigger language plpgsql as $$
   declare a text := coalesce(current_setting('noov.actor', true), '');
   begin
     if a = '' and TG_ARGV[0] = 'privileged' then raise exception 'unattributed write to %', TG_TABLE_NAME; end if;
     insert into audit_event (tbl, op, actor, operation, row_id) values (TG_TABLE_NAME, TG_OP, nullif(a, ''),
-      nullif(current_setting('noov.op', true), ''), (select coalesce(j->>'id', j->>'org_id', j->>'app') from (select case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end j) x));
+      nullif(current_setting('noov.op', true), ''), (select coalesce(j->>'id', j->>'org_id', j->>'app', j->>'kid') from (select case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end j) x));
     return null;
   end $$;
   -- m4: user.role / banned are the root privileges; their changes must be attributed.
@@ -153,7 +188,9 @@ const AUDIT_TRIGGERS = `
   create trigger noov_audit after insert or update or delete on "${t}" for each row execute function noov_audit('${k}');`).join("\n")}`
 
 /** M6: the runtime role (APP_DB_ROLE) gets DML only. Schema, triggers and functions stay owned by the migration role
- *  that runs migrate(); audit_event is INSERT/SELECT only. No-op when the runtime role IS the migration role (dev). */
+ *  that runs migrate(); audit_event is INSERT/SELECT only. Signing keys are read-only to the runtime (review B1: JWKS
+ *  publishes every stored row, so an INSERT grant would let runtime SQL authority add a trusted key); only the
+ *  migration role writes them (bootstrap in migrate, `cli key rotate`). No-op when the runtime role IS the migration role (dev). */
 export async function grantRuntime() {
   const role = process.env.APP_DB_ROLE
   if (!role) return
@@ -163,8 +200,7 @@ export async function grantRuntime() {
     grant select, insert, update, delete on all tables in schema public to ${role};
     grant usage, select on all sequences in schema public to ${role};
     revoke update, delete, truncate on audit_event, acl_audit, acl_change from ${role};
-    revoke insert, update, delete, truncate on noov_platform, signing_key from ${role};
-    grant insert on signing_key to ${role};`)
+    revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa from ${role};`)
 }
 
 export async function audit(actor: string, what: string, detail: unknown) {

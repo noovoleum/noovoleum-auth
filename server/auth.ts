@@ -5,7 +5,7 @@ import { admin, genericOAuth, jwt, openAPI, organization, twoFactor } from "bett
 import { oauthProvider } from "@better-auth/oauth-provider"
 import { pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
-import { issuer, origin, sign as signWithKeyTable } from "./keys.ts"
+import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
 import { afterHook, beforeHook, hashSecret, organizationHooks, verifySecret } from "./guards.ts"
 
 const env = process.env
@@ -115,7 +115,8 @@ export const auth = betterAuth({
   plugins: [
     // §4.2: our key table + our JWKS route (remoteUrl disables the built-in one) + our signer (not_before aware).
     // disableSettingJwtHeader (M2): no session JWT on /get-session; the only tokens are OAuth tokens and logout tokens.
-    jwt({ disableSettingJwtHeader: true, jwks: { remoteUrl: `${issuer}/jwks`, keyPairConfig: { alg: "ES256" } }, jwt: { issuer, sign: signWithKeyTable } }),
+    // OIDC-PARITY §2.1: keyPairConfig.alg = the ID-token mode (at_hash + discovery follow it); no keyPairConfigs extras.
+    jwt({ disableSettingJwtHeader: true, jwks: { remoteUrl: `${issuer}/jwks`, keyPairConfig: { alg: ID_TOKEN_ALG } }, jwt: { issuer, sign: signWithKeyTable } }),
     admin(),
     twoFactor({ issuer: "Noovoleum Auth" }),
     openAPI({ disableDefaultReference: true }),
