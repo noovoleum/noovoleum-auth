@@ -375,6 +375,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert urlsplit(page.url).path == "/applications", page.url
             assert page.locator("a[href*='registered-apps']").count() == 0
 
+            # 9b. Developer links close the phone sidebar on navigation.
+            if phone:
+                for name, path in (("Developer tools", "/dev"), ("API docs", "/dev/api")):
+                    page.goto(origin + "/")
+                    open_sidebar().get_by_role("link", name=name, exact=True).click()
+                    expect(page).to_have_url(origin + path)
+                    expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
+                page.goto(origin + "/")
+
             # 10. Sign out from the account menu.
             page.get_by_role("button", name="Account menu", exact=True).click()
             page.get_by_role("menuitem", name="Sign out").click()

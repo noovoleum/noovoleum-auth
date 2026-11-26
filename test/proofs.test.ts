@@ -2499,14 +2499,20 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       await cli("ceiling", "noovoleum", savedCeiling)
     }
     expect((await post(owner, "remove-member", { organizationId: agr, memberIdOrEmail: email })).status).toBe(200)
+    // Voluntary departure: Better Auth's /organization/leave skips afterRemoveMember; the after hook records it.
+    const leaver = `r5-leaver-${randomBytes(4).toString("hex")}@agrinas.test`
+    await cli("user", leaver, "R5 Leaver")
+    await cli("member", "agrinas", leaver, "member")
+    expect((await post(await signIn(host(), leaver), "leave", { organizationId: agr })).status).toBe(200)
     const response = await orgAudit(owner, agr)
     expect(response.status).toBe(200)
     const rows = (await response.json() as { at: string; actor: string; what: string; detail: Record<string, unknown> }[]).filter((r) => r.at >= new Date(since).toISOString())
     const kinds = rows.map((r) => r.what)
     for (const what of ["member.add", "member.remove", "member.role", "invitation.create", "invitation.cancel"]) expect(kinds).toContain(what)
     const ownerActor = `user:${ids["owner@agrinas.test"]}`
-    expect(rows.find((r) => r.what === "member.add")?.detail).toMatchObject({ orgId: agr, email, role: "member" })
-    expect(rows.find((r) => r.what === "member.remove")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email } })
+    expect(rows.find((r) => r.what === "member.add" && r.detail.email === email)?.detail).toMatchObject({ orgId: agr, email, role: "member" })
+    expect(rows.find((r) => r.what === "member.remove" && r.detail.via !== "leave")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email } })
+    expect(rows.find((r) => r.what === "member.remove" && r.detail.via === "leave")).toMatchObject({ detail: { orgId: agr, email: leaver, role: "member" } })
     expect(rows.filter((r) => r.what === "member.role" && r.actor === ownerActor).map((r) => [r.detail.previousRole, r.detail.role]))
       .toEqual([["site_manager", "member"], ["member", "site_manager"]])
     expect(rows.filter((r) => r.what === "member.role" && r.actor === `user:${ids["admin@noov.test"]}`).map((r) => [r.detail.previousRole, r.detail.role]))

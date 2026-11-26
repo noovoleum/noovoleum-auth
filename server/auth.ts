@@ -6,7 +6,7 @@ import { oauthProvider } from "@better-auth/oauth-provider"
 import { pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { issuer, origin, sign as signWithKeyTable } from "./keys.ts"
-import { beforeHook, hashSecret, organizationHooks, verifySecret } from "./guards.ts"
+import { afterHook, beforeHook, hashSecret, organizationHooks, verifySecret } from "./guards.ts"
 
 const env = process.env
 const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
@@ -110,7 +110,7 @@ export const auth = betterAuth({
     // (cf-connecting-ip behind Cloudflare Tunnel); unset = Better Auth's x-forwarded-for default.
     ...(env.CLIENT_IP_HEADER && { ipAddress: { ipAddressHeaders: [env.CLIENT_IP_HEADER.toLowerCase()] } }),
   },
-  hooks: { before: beforeHook },
+  hooks: { before: beforeHook, after: afterHook },
   plugins: [
     // §4.2: our key table + our JWKS route (remoteUrl disables the built-in one) + our signer (not_before aware).
     // disableSettingJwtHeader (M2): no session JWT on /get-session; the only tokens are OAuth tokens and logout tokens.

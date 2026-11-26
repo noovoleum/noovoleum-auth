@@ -117,8 +117,8 @@ function AppSidebar() {
         <SidebarGroup>
           <SidebarGroupLabel>Developer</SidebarGroupLabel>
           <SidebarMenu>
-            {item("Developer tools", !!match({ to: "/dev" }), <Link to="/dev"><Boxes /><span>Developer tools</span></Link>)}
-            {item("API docs", !!match({ to: "/dev/api" }), <Link to="/dev/api"><BookOpen /><span>API docs</span></Link>)}
+            {item("Developer tools", !!match({ to: "/dev" }), <Link to="/dev" onClick={close}><Boxes /><span>Developer tools</span></Link>)}
+            {item("API docs", !!match({ to: "/dev/api" }), <Link to="/dev/api" onClick={close}><BookOpen /><span>API docs</span></Link>)}
           </SidebarMenu>
         </SidebarGroup>
         {hasSystem(me) && <SidebarGroup className="mt-auto">

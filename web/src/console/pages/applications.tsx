@@ -469,7 +469,9 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
             {(app || own) && <span className={`rounded-sm border bg-background px-1 font-sans text-[11px] font-semibold ${own ? "border-tone-info/50 text-tone-info" : "border-border text-foreground"}`}>{app && own ? "App + Custom" : app ? "App" : "Custom"}</span>}</Badge></li>
         })}</ul>
         : <p className="rounded-lg border px-4 py-3 text-sm text-muted-foreground">No permissions registered yet.</p>
-        : <Skeleton className="h-16 w-full" aria-label="Loading permissions" />}
+        : AsyncResult.isFailure(catalog)
+          ? <LoadFailure error={null} message="Could not load registered permissions." retry={refreshCatalog} />
+          : <Skeleton className="h-16 w-full" aria-label="Loading permissions" />}
     </section>
   </div>
 }

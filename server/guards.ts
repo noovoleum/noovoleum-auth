@@ -298,6 +298,14 @@ export async function evaluate(userId: string, audience: string, org: string, pe
 }
 
 // ---- the one hooks.before -----------------------------------------------------------------------------------------
+// Better Auth's /organization/leave deletes the membership without calling afterRemoveMember; record it here.
+export const afterHook = createAuthMiddleware(async (ctx) => {
+  const member = ctx.context.returned as { organizationId?: string; userId?: string; role?: string } | undefined
+  if (ctx.path !== "/organization/leave" || !member?.organizationId || member instanceof Error) return
+  const email = (await pool.query<{ email: string }>(`select email from "user" where id=$1`, [member.userId])).rows[0]?.email
+  await orgAudit("member.remove", member.organizationId, { userId: member.userId, email, role: member.role, via: "leave" })
+})
+
 export const beforeHook = createAuthMiddleware(async (ctx) => {
   const c = ctx as unknown as Ctx
   if (ctx.path === "/oauth2/authorize") return authorizeGuard(c)
