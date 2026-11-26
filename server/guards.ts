@@ -179,7 +179,9 @@ async function freshEnough(q: Record<string, unknown>, secret: string, sessionId
   if (q.noov_fresh_after !== undefined && !(created >= Number(q.noov_fresh_after))) return false
   if (q.noov_local !== undefined && (q.noov_local !== "1" || s.authMethod !== "local")) return false
   if (q.noov_max_age !== undefined && !(Number.isFinite(age) && age <= Number(q.noov_max_age) * 1000)) return false
-  return true
+  // CodeRabbit r1 (code-issuance bound): the deadline the caller re-checks after its last await, so the age bound holds
+  // up to the hook's return. Residual: the provider's code insert after that is not atomic with it (sub-millisecond).
+  return q.noov_max_age !== undefined ? created + Number(q.noov_max_age) * 1000 : Infinity
 }
 
 /** OIDC-PARITY §6 oauth.denied.login_required: one standalone attempt row, then login_required to the validated redirect.
@@ -259,9 +261,13 @@ async function authorizeGuard(ctx: Ctx) {
   // Re-entries only take verified state (the provider's signed oauth_query or its own server context), so the refusal
   // row is written after the signature check, never for unverified input. The decision session is the dispatch's own
   // (post-login: the session the provider's after-hook just loaded; consent/continue: the request's, not renewed, M1).
-  if (!direct && !await freshEnough(q, ctx.context.secret, session.session.id)) return loginRequired(ctx, redirect, q, session.user.id)
+  const deadline = direct ? Infinity : await freshEnough(q, ctx.context.secret, session.session.id)
+  if (deadline === false) return loginRequired(ctx, redirect, q, session.user.id)
   const requested = await offerResources(q)
-  if (await hasAppAccess(session.user.id, requested)) return
+  if (await hasAppAccess(session.user.id, requested)) {
+    if (Date.now() > deadline) return loginRequired(ctx, redirect, q, session.user.id) // aged out during the checks above
+    return
+  }
   // CONSOLE §4.1 oauth.denied.no_app_access (unsampled).
   await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.no_app_access', $1, 'authorize', $2)`,
     [`user:${session.user.id}`, String(q.client_id)])
@@ -533,7 +539,7 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
         const p = new URLSearchParams(offer), q: Record<string, unknown> = {}
         for (const k of new Set(p.keys())) q[k] = p.getAll(k).length === 1 ? p.get(k) : p.getAll(k)
         const redirect = await offerRedirect(q)
-        if (!await freshEnough(q, ctx.context.secret, session.session.id)) return loginRequired(c, redirect, q, session.user.id, true)
+        if (await freshEnough(q, ctx.context.secret, session.session.id) === false) return loginRequired(c, redirect, q, session.user.id, true)
       }
     }
   }
