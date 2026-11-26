@@ -86,11 +86,12 @@ const keep = (j: Jar, r: Response) => {
   return r
 }
 /** Request as if the browser were on `host` (Host header decides the alias), cookies from the shared jar. */
+let reqBase = BASE // P1-A proofs point it at a second server process for one test, then restore it
 const req = (host: string, path: string, init: RequestInit & { jar?: Jar } = {}) => {
   const h = new Headers(init.headers)
   h.set("host", host)
   if (init.jar) h.set("cookie", cookie(init.jar))
-  return fetch(`${BASE}${path}`, { ...init, headers: h, redirect: "manual" }).then((r) => (init.jar ? keep(init.jar, r) : r))
+  return fetch(`${reqBase}${path}`, { ...init, headers: h, redirect: "manual" }).then((r) => (init.jar ? keep(init.jar, r) : r))
 }
 const json = (o: unknown) => ({ "content-type": "application/json" }) as Record<string, string>
 const signIn = async (host: string, email: string, prefix = "/api/auth", extra: Record<string, string> = {}) => {
@@ -1090,7 +1091,7 @@ describe("P1 own JWKS + custom signer + not_before (§4.2)", () => {
     const future = await cli("key", "rotate", "86400") // published now, eligible tomorrow
     const set = await (await fetch(`${BASE}/api/auth/jwks`)).json()
     expect(set.keys.map((k: any) => k.kid)).toContain(future)
-    expect(set.keys.every((k: any) => k.alg === "ES256" && !("d" in k))).toBe(true)
+    expect(set.keys.every((k: any) => ["ES256", "RS256"].includes(k.alg) && !("d" in k))).toBe(true) // P1-A: JWKS is the union
     const disc = await (await req(new URL(ORIGIN).host, "/api/auth/.well-known/openid-configuration")).json()
     expect(disc.jwks_uri).toBe(`${ISSUER}/jwks`)
     expect(disc.issuer).toBe(ISSUER)
@@ -2645,5 +2646,155 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       await cli("ceiling", "noovoleum", savedCeiling)
       await registryMode("ok", {})
     }
+  })
+})
+
+// ---- P20 -----------------------------------------------------------------------------------------------------------
+describe("P20 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PARITY §2.1)", () => {
+  const host = () => new URL(ORIGIN).host
+  const atHash = (t: string) => createHash("sha256").update(t).digest().subarray(0, 16).toString("base64url")
+  const ecKids = async () => (await q<{ kid: string }>(`select kid from signing_key where not_before <= now()`)).map((r) => r.kid)
+  const rsaKids = async () => (await q<{ kid: string }>(`select kid from signing_key_rsa where not_before <= now()`)).map((r) => r.kid)
+  /** The real signer in a fresh process (ID_TOKEN_ALG is read once at load): protected header, or the error, per profile. */
+  const signer = async (mode: string) => {
+    const p = Bun.spawn([process.execPath, "-e", `
+      const {sign,signNotification}=await import("./server/keys.ts");
+      const {pool}=await import("./server/db.ts");
+      const {decodeProtectedHeader}=await import("jose");
+      const out={}, run=async(name,f)=>{try{out[name]=decodeProtectedHeader(await f())}catch(e){out[name]=String(e.message)}};
+      try {
+        const claims={sub:"p20",iss:${JSON.stringify(ISSUER)},aud:"p20"};
+        // The third argument is Better Auth's per-call override: the token profile must win over it.
+        await run("id",()=>sign(claims,undefined,{signingAlgorithm:"ES256"}));
+        await run("jwt",()=>sign(claims,{typ:"JWT"},{signingAlgorithm:"ES256"}));
+        await run("logout",()=>sign(claims,{typ:"logout+jwt"},{signingAlgorithm:"ES256"}));
+        await run("access",()=>sign(claims,{typ:"at+jwt"},{signingAlgorithm:"RS256",signingKeyId:"bogus"}));
+        await run("invalidation",()=>signNotification(claims));
+        await run("other",()=>sign(claims,{typ:"dpop+jwt"}));
+      } finally {await pool.end()}
+      console.log(JSON.stringify(out));
+    `], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", ID_TOKEN_ALG: mode }, stdout: "pipe", stderr: "pipe" })
+    const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()])
+    if (code !== 0) throw new Error(`signer ${mode} -> ${code}\n${err}`)
+    return JSON.parse(out.trim().split("\n").at(-1)!) as Record<string, any>
+  }
+  let user = ""
+  beforeAll(async () => {
+    user = `p20-${randomBytes(4).toString("hex")}@noov.test`
+    await cli("user", user, "P20 Signer")
+    await cli("member", "agrinas", user, "member")
+    await qa(`update member set role='site_manager' where "userId"=(select id from "user" where email=$1)`, [user])
+  })
+
+  test("JWKS publishes both tables after migrate; bootstrap RSA key is RSA-2048, 24 h ahead and attributed", async () => {
+    const [rsa] = await q<{ kid: string; ahead: boolean; jwk: any }>(`select kid, not_before > now() + interval '23 hours' ahead, public_jwk jwk from signing_key_rsa order by created_at limit 1`)
+    expect(rsa!.ahead).toBe(true)
+    expect(rsa!.jwk).toMatchObject({ kty: "RSA", alg: "RS256", use: "sig", kid: rsa!.kid, e: "AQAB" })
+    expect(Buffer.from(rsa!.jwk.n, "base64url").length).toBe(256)
+    const set = (await (await req(host(), "/api/auth/jwks")).json()) as { keys: any[] }
+    expect(set.keys.some((k) => k.kty === "EC" && k.alg === "ES256" && k.crv === "P-256")).toBe(true)
+    expect(set.keys.find((k) => k.kid === rsa!.kid)).toMatchObject({ kty: "RSA", alg: "RS256" })
+    const all = await q<{ kid: string }>(`select kid from signing_key union all select kid from signing_key_rsa`)
+    expect(set.keys.map((k) => k.kid).sort()).toEqual(all.map((r) => r.kid).sort())
+    for (const k of set.keys) for (const priv of ["d", "p", "q", "dp", "dq", "qi"]) expect(k).not.toHaveProperty(priv)
+    expect(await q(`select op, operation, actor is not null attributed, xact is not null has_xact from audit_event where tbl='signing_key_rsa' and row_id=$1`, [rsa!.kid]))
+      .toEqual([{ op: "INSERT", operation: "keys.rsa.created", attributed: true, has_xact: true }])
+    // Mode ES256: discovery advertises exactly the ID-token alg that is issued.
+    expect((await (await req(host(), "/api/auth/.well-known/openid-configuration")).json()).id_token_signing_alg_values_supported).toEqual(["ES256"])
+  })
+
+  test("mode ES256: ID and access tokens are ES256 from signing_key; each profile maps by typ, never by caller hint", async () => {
+    const t = await login(await signIn(A_HOST, user), nexus)
+    const ec = await ecKids()
+    for (const tok of [t.id_token, t.access_token]) {
+      const h = decodeProtectedHeader(tok)
+      expect([h.alg, ec.includes(h.kid!)]).toEqual(["ES256", true])
+    }
+    const set = await (await req(host(), "/api/auth/jwks")).json()
+    const { payload } = await jwtVerify(t.id_token, createLocalJWKSet(set), { issuer: ISSUER, audience: nexus.id, algorithms: ["ES256"] })
+    expect(payload.at_hash).toBe(atHash(t.access_token))
+    const m = await signer("ES256")
+    for (const k of ["id", "jwt", "logout", "access", "invalidation"]) expect([k, m[k].alg, ec.includes(m[k].kid)]).toEqual([k, "ES256", true])
+    expect(m.other).toMatch(/refusing to sign typ dpop\+jwt/)
+  })
+
+  test("cli key rotate --alg RS256 writes signing_key_rsa with a kid row_id and xact; lead time and alg are enforced", async () => {
+    for (const bad of [["--alg", "RS256", "60"], ["--alg", "PS256"], ["--alg"]])
+      await expect(cli("key", "rotate", ...bad)).rejects.toThrow(/delay < 86400|--alg must be ES256 or RS256/)
+    const ecCount = async () => (await q(`select count(*)::int n from signing_key`))[0].n
+    const before = await ecCount()
+    const kid = await cli("key", "rotate", "--alg", "RS256")
+    const [row] = await q(`select public_jwk, extract(epoch from not_before - now())::int lead from signing_key_rsa where kid=$1`, [kid])
+    expect(row.public_jwk).toMatchObject({ kty: "RSA", alg: "RS256", kid })
+    expect(row.lead).toBeGreaterThan(86000)
+    expect(await ecCount()).toBe(before)
+    const ev = await q(`select op, operation, actor, row_id, xact::text xact from audit_event where tbl='signing_key_rsa' and row_id=$1`, [kid])
+    expect(ev).toHaveLength(1)
+    expect(ev[0]).toMatchObject({ op: "INSERT", operation: "keys.rsa.created", row_id: kid })
+    expect(ev[0].actor).toMatch(/^cli:/)
+    expect(ev[0].xact).toMatch(/^\d+$/)
+    // ES256 rotation keeps its table and event name; its audit row now carries the kid as well.
+    const ec = await cli("key", "rotate", "--alg", "ES256")
+    expect(await q(`select tbl, operation, row_id from audit_event where row_id=$1`, [ec])).toEqual([{ tbl: "signing_key", operation: "cli key rotate", row_id: ec }])
+  })
+
+  test("mode RS256 with an eligible RSA key: ID token RS256 with the RSA kid, access token stays ES256, at_hash verifies", async () => {
+    const kid = await cli("key", "rotate", "--alg", "RS256", "--force", "0")
+    expect(await rsaKids()).toEqual([kid])
+    const port = PORT + 4000, base = `http://127.0.0.1:${port}`
+    const rs = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), ID_TOKEN_ALG: "RS256" }, stdout: "ignore", stderr: "inherit" })
+    try {
+      for (let n = 0; ; n++) {
+        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+        if (n > 120 || rs.exitCode !== null) throw new Error("RS256 server did not start")
+        await Bun.sleep(100)
+      }
+      reqBase = base
+      const t = await login(await signIn(A_HOST, user), nexus)
+      const id = decodeProtectedHeader(t.id_token), at = decodeProtectedHeader(t.access_token)
+      expect([id.alg, id.kid]).toEqual(["RS256", kid])
+      expect([at.alg, at.typ, (await ecKids()).includes(at.kid!)]).toEqual(["ES256", "at+jwt", true])
+      const set = await (await req(host(), "/api/auth/jwks")).json()
+      const { payload } = await jwtVerify(t.id_token, createLocalJWKSet(set), { issuer: ISSUER, audience: nexus.id, algorithms: ["RS256"] })
+      expect(payload.at_hash).toBe(atHash(t.access_token))
+      await jwtVerify(t.access_token, createLocalJWKSet(set), { issuer: ISSUER, audience: AUD, algorithms: ["ES256"], typ: "at+jwt" })
+      expect((await (await req(host(), "/api/auth/.well-known/openid-configuration")).json()).id_token_signing_alg_values_supported).toEqual(["RS256"])
+      const m = await signer("RS256")
+      for (const k of ["id", "jwt", "logout"]) expect([k, m[k].alg, m[k].kid]).toEqual([k, "RS256", kid])
+      for (const k of ["access", "invalidation"]) expect([k, m[k].alg]).toEqual([k, "ES256"])
+    } finally { reqBase = BASE; rs.kill() }
+  })
+
+  test("mode RS256 without an eligible RSA key: ID and logout signing throw, no alg is substituted, and boot refuses", async () => {
+    const saved = await q<{ kid: string; nb: string }>(`select kid, not_before::text nb from signing_key_rsa`)
+    await qa(`update signing_key_rsa set not_before = now() + interval '1 day' where not_before <= now()`)
+    const boot = async (mode: string) => {
+      const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(PORT + 4001), ID_TOKEN_ALG: mode }, stdout: "pipe", stderr: "pipe" })
+      const code = await Promise.race([p.exited, Bun.sleep(15000).then(() => { p.kill(); return "timeout" })])
+      return { code, out: await new Response(p.stderr).text() + await new Response(p.stdout).text() }
+    }
+    try {
+      expect(await rsaKids()).toEqual([])
+      const m = await signer("RS256")
+      for (const k of ["id", "jwt", "logout"]) expect(m[k]).toMatch(/no eligible RS256 signing key/)
+      for (const k of ["access", "invalidation"]) expect([k, m[k].alg]).toEqual([k, "ES256"])
+      const rs = await boot("RS256")
+      expect(rs.code).not.toBe("timeout")
+      expect(rs.out).toMatch(/ID_TOKEN_ALG=RS256 but no eligible RS256 signing key/)
+      const bad = await boot("PS256")
+      expect(bad.code).not.toBe("timeout")
+      expect(bad.out).toMatch(/ID_TOKEN_ALG must be ES256 or RS256/)
+    } finally {
+      for (const r of saved) await qa(`update signing_key_rsa set not_before = $2::timestamptz where kid = $1`, [r.kid, r.nb])
+    }
+  })
+
+  test("the runtime role may only insert into signing_key_rsa: no update, delete or truncate", async () => {
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try {
+      for (const sql of [`update signing_key_rsa set not_before = now()`, `delete from signing_key_rsa`, `truncate signing_key_rsa`])
+        await expect(app.query(sql)).rejects.toThrow(/permission denied/)
+      expect((await q(`select has_table_privilege($1, 'signing_key_rsa', 'INSERT') ins, has_table_privilege($1, 'signing_key_rsa', 'UPDATE') upd`, [APP_ROLE]))[0]).toEqual({ ins: true, upd: false })
+    } finally { await app.end() }
   })
 })

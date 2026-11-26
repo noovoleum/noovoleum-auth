@@ -11,7 +11,7 @@ import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAu
 import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoProvider } from "./auth.ts"
 import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling } from "./acl.ts"
 import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
-import { issuer, jwks, migrateKeys, origin } from "./keys.ts"
+import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { engine } from "./engine.ts"
@@ -491,6 +491,7 @@ const boot = Effect.promise(async () => {
     if (ddl) { await migrate(); await prepareInstallation(); await migrateKeys(); await seedResources(); await grantRuntime() }
     await requireRestrictedRole()
     await requirePlatformOrg()
+    await requireIdTokenKey()
     await warnPlatformCeiling()
     await loadCatalog()
     await audit("system", "boot", { version: "0.2.0" })

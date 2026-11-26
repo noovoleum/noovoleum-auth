@@ -97,6 +97,8 @@ export async function migrate() {
     create table if not exists acl_tombstone (app text not null references acl_app, permission text not null, primary key (app, permission));
     create table if not exists noov_platform (one boolean primary key default true check (one), org_id text not null unique);
     create table if not exists signing_key (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
+      not_before timestamptz not null, created_at timestamptz not null default now());
+    create table if not exists signing_key_rsa (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
       not_before timestamptz not null, created_at timestamptz not null default now());`)
   await migrateEngine()
   await pool.query(AUDIT_TRIGGERS)
@@ -116,19 +118,23 @@ export async function migrate() {
 const AUDITED: Record<string, "privileged" | "open"> = {
   user: "open", session: "open", account: "open", organization: "privileged", member: "privileged", invitation: "privileged",
   organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthResource: "privileged",
-  oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", noov_platform: "privileged",
+  oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", noov_platform: "privileged",
   acl_template: "privileged", acl_attachment: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged",
 }
 const AUDIT_TRIGGERS = `
   create table if not exists audit_event (id bigserial primary key, at timestamptz not null default clock_timestamp(),
     tbl text not null, op text not null, actor text, operation text, row_id text);
+  -- OIDC-PARITY C10: rows of one transaction share xact. Added without a default first, so pre-existing rows stay null
+  -- (an ADD COLUMN default would stamp every old row with this migration's transaction id).
+  alter table audit_event add column if not exists xact xid8;
+  alter table audit_event alter column xact set default pg_current_xact_id();
   create or replace function noov_audit() returns trigger language plpgsql as $$
   declare a text := coalesce(current_setting('noov.actor', true), '');
   begin
     if a = '' and TG_ARGV[0] = 'privileged' then raise exception 'unattributed write to %', TG_TABLE_NAME; end if;
     insert into audit_event (tbl, op, actor, operation, row_id) values (TG_TABLE_NAME, TG_OP, nullif(a, ''),
-      nullif(current_setting('noov.op', true), ''), (select coalesce(j->>'id', j->>'org_id', j->>'app') from (select case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end j) x));
+      nullif(current_setting('noov.op', true), ''), (select coalesce(j->>'id', j->>'org_id', j->>'app', j->>'kid') from (select case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end j) x));
     return null;
   end $$;
   -- m4: user.role / banned are the root privileges; their changes must be attributed.
@@ -163,8 +169,8 @@ export async function grantRuntime() {
     grant select, insert, update, delete on all tables in schema public to ${role};
     grant usage, select on all sequences in schema public to ${role};
     revoke update, delete, truncate on audit_event, acl_audit, acl_change from ${role};
-    revoke insert, update, delete, truncate on noov_platform, signing_key from ${role};
-    grant insert on signing_key to ${role};`)
+    revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa from ${role};
+    grant insert on signing_key, signing_key_rsa to ${role};`)
 }
 
 export async function audit(actor: string, what: string, detail: unknown) {
