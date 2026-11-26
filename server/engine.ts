@@ -3,7 +3,7 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { isAPIError } from "better-auth/api"
 import { auth } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
-import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, platformCapability, platformPermissions, PLATFORM_ROLES } from "./acl.ts"
+import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES } from "./acl.ts"
 import { hashSecret, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, origin, signNotification } from "./keys.ts"
 import { fetchRegistry, registryTarget } from "./registry.ts"
@@ -57,7 +57,8 @@ function checkedIcon(bytes: Buffer) {
   if (encoded.length>256*1024) return err(400,"invalid_icon")
   return encoded
 }
-const appFields = `a.app,a.audience,a.client_id,a.registry_url,a.registry_hash,a.registry_fetched_at,c.disabled,c."redirectUris" redirects,
+const appFields = `a.app,a.audience,a.client_id,a.registry_url,a.registry_hash,a.registry_fetched_at,a.manifest is not null has_manifest,c.disabled,c."redirectUris" redirects,
+  coalesce(a.manifest->'permissions','{}'::jsonb) manifest_permissions,coalesce(a.custom_permissions,'{}'::jsonb) custom_permissions,
   coalesce(a.display_name_override,a.manifest->>'display_name',a.app) display_name,a.display_name_override,a.launch_url,
   a.icon_png is not null has_icon,c.scopes,c."clientCredentialsScopes" machine_scopes,c."grantTypes" grant_types,
   c."tokenEndpointAuthMethod" token_auth_method,c."requirePKCE" require_pkce,c."skipConsent" skip_consent,
@@ -138,6 +139,8 @@ async function policyAdmin(user: string, org: string, c: Reader) {
   const m = (await c.query(`select role from member where "organizationId"=$1 and "userId"=$2`, [org, user])).rows[0]
   if (!m?.role.split(",").some((r: string) => r === "owner" || r === "admin")) err(403, "forbidden")
 }
+const auditMember = (c: Reader, actor: string, what: string, detail: Record<string, unknown>) =>
+  c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, what, JSON.stringify(detail)])
 const safeURL = (s: unknown) => {
   if (typeof s !== "string" || s.length > 2048) return err(400, "invalid_url")
   let u: URL
@@ -275,6 +278,8 @@ export async function engine(r: Request) {
           await pool.query(`update acl_app set registry_hash=$2,registry_fetched_at=now() where app=$1 and registry_url=$3`,[app,fetched.hash,a.registry_url])
           return reply(result)
         }
+        if (p[2] === "custom-permissions" && p.length === 3 && r.method === "PUT")
+          return reply(await setCustomPermissions(app,s.user.id,b,(c) => platform(s.user.id,c)))
         return transaction(async (c) => {
           if (!await platform(s.user.id,c,r.method==="GET")) return err(403,"forbidden")
           const a = (await c.query(`select client_id from acl_app where app=$1 for update`,[app])).rows[0]
@@ -459,7 +464,11 @@ export async function engine(r: Request) {
         if (r.method === "DELETE") {
           await c.query(`update session set "activeOrganizationId"=null where "userId"=$1 and "activeOrganizationId"=$2`,[target.userId,org])
           await c.query(`delete from member where id=$1`,[member])
-        } else if (target.role !== role) await c.query(`update member set role=$2 where id=$1`,[member,role])
+          await auditMember(c,s.user.id,"member.remove",{ orgId:org, userId:target.userId, role:target.role })
+        } else if (target.role !== role) {
+          await c.query(`update member set role=$2 where id=$1`,[member,role])
+          await auditMember(c,s.user.id,"member.role",{ orgId:org, userId:target.userId, previousRole:target.role, role })
+        }
         return reply({ ok:true })
       })
       if (p[0] === "orgs" && ID.test(p[1] ?? "") && p[2] === "templates") return transaction(async (c) => {

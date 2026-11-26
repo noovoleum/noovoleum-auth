@@ -102,6 +102,8 @@ export class ConsoleGroup extends HttpApiGroup.make("console")
       .annotate(OpenApi.Summary, "Replace an org ceiling (platform admin)"),
     HttpApiEndpoint.get("audit", "/v1/audit", { success: Schema.Array(AuditEntry), error: Forbidden })
       .annotate(OpenApi.Summary, "Last 200 access-control changes (platform admin)"),
+    HttpApiEndpoint.get("orgAudit", "/v1/orgs/:orgId/audit", { params: OrgId, success: Schema.Array(AuditEntry), error: Forbidden })
+      .annotate(OpenApi.Summary, "Last 200 changes in one organization (its owners and admins, or platform audit readers)"),
   )
   .middleware(SessionAuth)
   .annotateMerge(OpenApi.annotations({

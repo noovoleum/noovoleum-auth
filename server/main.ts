@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoProvider } from "./auth.ts"
-import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, warnPlatformCeiling } from "./acl.ts"
+import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling } from "./acl.ts"
 import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin } from "./keys.ts"
 import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
@@ -117,6 +117,19 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         yield* requireCapability("auth:audit:read")
         const { rows } = yield* db(() => pool.query(`select at, actor, what, detail from acl_audit order by at desc limit 200`))
         return rows.map((r: { at: Date; actor: string; what: string; detail: unknown }) => ({ at: r.at.toISOString(), actor: r.actor, what: r.what, detail: r.detail }))
+      }),
+    orgAudit: ({ params }) =>
+      Effect.gen(function*() {
+        const me = yield* CurrentUser
+        const rows = yield* db(() => readSnapshot(async (c) => {
+          // Same authority as the org's member/role management (tenant owner/admin), or platform audit readers.
+          if (!await tenantAdmin(me.id, params.orgId, c) && !await platformCapability(me.id, "auth:audit:read", c)) return null
+          // ponytail: unindexed jsonb filter scans acl_audit; add an expression index on (detail->>'orgId', at) when the table grows.
+          return (await c.query<{ at: Date; actor: string; what: string; detail: unknown }>(
+            `select at, actor, what, detail from acl_audit where detail->>'orgId' = $1 order by at desc limit 200`, [params.orgId])).rows
+        }))
+        if (!rows) return yield* new Forbidden({ message: "Organization owner, admin or platform audit reader only" })
+        return rows.map((r) => ({ at: r.at.toISOString(), actor: r.actor, what: r.what, detail: r.detail }))
       }),
   }).handleRaw("appOverview", () => Effect.gen(function*() {
     const { id } = yield* CurrentUser

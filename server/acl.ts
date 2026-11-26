@@ -93,6 +93,7 @@ export async function migrate() {
     alter table acl_app add column if not exists manifest jsonb;
     alter table acl_app add column if not exists display_name_override text;
     alter table acl_app add column if not exists icon_png bytea;
+    alter table acl_app add column if not exists custom_permissions jsonb;
     create table if not exists acl_tombstone (app text not null references acl_app, permission text not null, primary key (app, permission));
     create table if not exists noov_platform (one boolean primary key default true check (one), org_id text not null unique);
     create table if not exists signing_key (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
@@ -187,20 +188,29 @@ export { ManifestError } from "./manifest-error.ts"
 export type Manifest = { manifest_version: number; display_name: string; permissions: Record<string, { actions: string[]; description?: string }> }
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v)
 const etag = (m: Manifest) => `"${createHash("sha256").update(JSON.stringify(m)).digest("base64url")}"`
-const manifestPerms = (app: string, m: Manifest) => Object.entries(m.permissions).flatMap(([r, p]) => p.actions.map((a) => `${app}:${r}:${a}`)).sort()
-function normalizeManifest(body: unknown, previous?: Manifest | null): Manifest {
-  const bad = () => { throw new ManifestError(400, "invalid_request", "invalid manifest") }
-  if (!object(body) || !Number.isSafeInteger(body.manifest_version) || Number(body.manifest_version) < 0 || typeof body.display_name !== "string" || !body.display_name.length || !object(body.permissions)) return bad()
-  if (Object.keys(body).some((k) => !["manifest_version", "display_name", "permissions", "confirm_removals", "confirm_restores"].includes(k))) return bad()
-  for (const k of ["confirm_removals", "confirm_restores"]) if (k in body && (!Array.isArray(body[k]) || !(body[k] as unknown[]).every((p) => typeof p === "string"))) return bad()
+const manifestPerms = (app: string, p: Manifest["permissions"]) => Object.entries(p).flatMap(([r, x]) => x.actions.map((a) => `${app}:${r}:${a}`)).sort()
+const union = (...lists: string[][]) => [...new Set(lists.flat())].sort()
+const bad = (): never => { throw new ManifestError(400, "invalid_request", "invalid manifest") }
+const checkConfirmations = (body: Record<string, unknown>) => {
+  for (const k of ["confirm_removals", "confirm_restores"]) if (k in body && (!Array.isArray(body[k]) || !(body[k] as unknown[]).every((p) => typeof p === "string"))) bad()
+}
+/** Resource/action name rules shared by app manifests and admin custom permissions. */
+function normalizePermissions(body: unknown, previous?: Manifest["permissions"]): Manifest["permissions"] {
+  if (!object(body)) return bad()
   const permissions: Manifest["permissions"] = Object.create(null)
-  for (const r of Object.keys(body.permissions).sort()) {
-    const p = body.permissions[r]
+  for (const r of Object.keys(body).sort()) {
+    const p = body[r]
     if (!/^[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*$/.test(r) || !object(p) || !Array.isArray(p.actions) || !p.actions.every((a) => typeof a === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(a)) || Object.keys(p).some((k) => k !== "actions" && k !== "description") || ("description" in p && typeof p.description !== "string")) return bad()
-    const description = p.description ?? previous?.permissions[r]?.description
+    const description = p.description ?? previous?.[r]?.description
     permissions[r] = { actions: [...new Set(p.actions as string[])].sort(), ...(description !== undefined && { description: String(description) }) }
   }
-  return { manifest_version: Number(body.manifest_version), display_name: body.display_name, permissions }
+  return permissions
+}
+function normalizeManifest(body: unknown, previous?: Manifest | null): Manifest {
+  if (!object(body) || !Number.isSafeInteger(body.manifest_version) || Number(body.manifest_version) < 0 || typeof body.display_name !== "string" || !body.display_name.length || !object(body.permissions)) return bad()
+  if (Object.keys(body).some((k) => !["manifest_version", "display_name", "permissions", "confirm_removals", "confirm_restores"].includes(k))) return bad()
+  checkConfirmations(body)
+  return { manifest_version: Number(body.manifest_version), display_name: body.display_name, permissions: normalizePermissions(body.permissions, previous?.permissions) }
 }
 export async function getManifest(app: string, clientId: string) {
   if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
@@ -216,7 +226,7 @@ export async function registerApp(app: string, clientId: string, body: unknown, 
   try {
     await c.query("begin")
     await c.query(`select revision from acl_revision where one for update`)
-    const row = (await c.query<{ client_id: string; manifest: Manifest | null; registry_url: string | null }>(`select client_id, manifest, registry_url from acl_app where app = $1 for update`, [app])).rows[0]
+    const row = (await c.query<{ client_id: string; manifest: Manifest | null; custom_permissions: Manifest["permissions"] | null; registry_url: string | null }>(`select client_id, manifest, custom_permissions, registry_url from acl_app where app = $1 for update`, [app])).rows[0]
     if (!row || row.client_id !== clientId) throw new ManifestError(403, "forbidden")
     if (expectedSource !== undefined && row.registry_url !== expectedSource) throw new ManifestError(412, "registry_changed")
     if (authorize && !await authorize(c)) throw new ManifestError(403,"forbidden")
@@ -226,32 +236,66 @@ export async function registerApp(app: string, clientId: string, body: unknown, 
     if (match && none) throw new ManifestError(400, "invalid_request", "conflicting preconditions")
     if (previous ? (none !== undefined || !match?.split(",").map((s) => s.trim()).some((s) => s === "*" || s === etag(previous))) : none !== "*") throw new ManifestError(412, "precondition_failed")
     const m = normalizeManifest(body, previous)
-    const want = manifestPerms(app, m)
+    // Admin-added custom permissions survive every app registration or refetch.
+    const want = union(manifestPerms(app, m.permissions), manifestPerms(app, row.custom_permissions ?? {}))
     if (want.some((p) => p.length > 128)) throw new ManifestError(400, "invalid_request", "permission exceeds 128 bytes")
     if (previous && m.manifest_version < previous.manifest_version) throw new ManifestError(409, "stale_manifest")
     if (previous && etag(m) === etag(previous)) { await c.query("commit"); return { body: m, etag: etag(m) } }
     if (previous && m.manifest_version === previous.manifest_version) throw new ManifestError(409, "manifest_conflict")
-    const old = (await c.query<{ p: string }>(`select resource || ':' || action p from acl_permission where app = $1`, [app])).rows.map((r) => r.p)
-    const removed = old.filter((p) => !want.includes(p))
-    const grants = (await c.query<{ permission: string }>(`select permission from "organizationRole"`)).rows.map((r) => JSON.parse(r.permission) as Perms)
-    // Tenant owners/admins grant the catalog implicitly; removal also affects those existing role grants.
-    const builtinGranted = !!(await c.query(`select 1 from member where role ~ '(^|,)(owner|admin)(,|$)' limit 1`)).rowCount
-    const templates = (await c.query<{ permissions: string[] }>(`select permissions from acl_template`)).rows
-    const affected = removed.filter((p) => builtinGranted || templates.some((t) => t.permissions.includes(p)) || grants.some((g) => g[p.slice(0, p.lastIndexOf(":"))]?.includes(p.slice(p.lastIndexOf(":") + 1))))
-    const confirmations = body as { confirm_removals?: string[]; confirm_restores?: string[] }
-    if (affected.some((p) => !confirmations.confirm_removals?.includes(p))) throw new ManifestError(409, "removal_unconfirmed", "permissions still granted by roles", { permissions: affected })
-    const tombstones = (await c.query<{ permission: string }>(`select permission from acl_tombstone where app = $1`, [app])).rows.map((r) => r.permission)
-    const restored = want.filter((p) => tombstones.includes(p))
-    if (restored.some((p) => !confirmations.confirm_restores?.includes(p))) throw new ManifestError(409, "restore_unconfirmed", "permissions were tombstoned", { permissions: restored })
     await c.query(`update acl_app set manifest = $2, updated_at = now() where app = $1`, [app, JSON.stringify(m)])
-    await c.query(`delete from acl_permission where app = $1`, [app])
-    for (const p of want) await c.query(`insert into acl_permission values ($1,$2,$3)`, [app, p.slice(0, p.lastIndexOf(":")), p.slice(p.lastIndexOf(":") + 1)])
-    for (const p of removed) await c.query(`insert into acl_tombstone values ($1,$2) on conflict do nothing`, [app, p])
-    for (const p of restored) await c.query(`delete from acl_tombstone where app = $1 and permission = $2`, [app, p])
-    await c.query(`insert into acl_audit (actor, what, detail) values ($1,'register',$2)`, [`client:${clientId}`, JSON.stringify({ app, manifest: m, removed, restored })])
+    await writeCatalog(c, app, want, body as Confirmations, `client:${clientId}`, "register", { app, manifest: m })
     await c.query("commit")
     await loadCatalog(c)
     return { body: m, etag: etag(m) }
+  } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
+}
+
+type Confirmations = { confirm_removals?: string[]; confirm_restores?: string[] }
+/** The one acl_permission writer for an app: confirms removals still granted and tombstone restores, rewrites the
+ *  app's rows, keeps tombstones and audits. Caller holds the acl_revision and acl_app row locks, then commits. */
+async function writeCatalog(c: Reader, app: string, want: string[], confirmations: Confirmations, actor: string, what: string, detail: Record<string, unknown>) {
+  const old = (await c.query<{ p: string }>(`select resource || ':' || action p from acl_permission where app = $1`, [app])).rows.map((r) => r.p)
+  const removed = old.filter((p) => !want.includes(p))
+  const grants = (await c.query<{ permission: string }>(`select permission from "organizationRole"`)).rows.map((r) => JSON.parse(r.permission) as Perms)
+  // Tenant owners/admins grant the catalog implicitly; removal also affects those existing role grants.
+  const builtinGranted = !!(await c.query(`select 1 from member where role ~ '(^|,)(owner|admin)(,|$)' limit 1`)).rowCount
+  const templates = (await c.query<{ permissions: string[] }>(`select permissions from acl_template`)).rows
+  const affected = removed.filter((p) => builtinGranted || templates.some((t) => t.permissions.includes(p)) || grants.some((g) => g[p.slice(0, p.lastIndexOf(":"))]?.includes(p.slice(p.lastIndexOf(":") + 1))))
+  if (affected.some((p) => !confirmations.confirm_removals?.includes(p))) throw new ManifestError(409, "removal_unconfirmed", "permissions still granted by roles", { permissions: affected })
+  const tombstones = (await c.query<{ permission: string }>(`select permission from acl_tombstone where app = $1`, [app])).rows.map((r) => r.permission)
+  const restored = want.filter((p) => tombstones.includes(p))
+  if (restored.some((p) => !confirmations.confirm_restores?.includes(p))) throw new ManifestError(409, "restore_unconfirmed", "permissions were tombstoned", { permissions: restored })
+  await c.query(`delete from acl_permission where app = $1`, [app])
+  for (const p of want) await c.query(`insert into acl_permission values ($1,$2,$3)`, [app, p.slice(0, p.lastIndexOf(":")), p.slice(p.lastIndexOf(":") + 1)])
+  for (const p of removed) await c.query(`insert into acl_tombstone values ($1,$2) on conflict do nothing`, [app, p])
+  for (const p of restored) await c.query(`delete from acl_tombstone where app = $1 and permission = $2`, [app, p])
+  await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, what, JSON.stringify({ ...detail, removed, restored })])
+}
+
+/** Admin-owned custom permissions: the effective catalog is the app manifest ∪ these. `authorize` runs under the locks. */
+export async function setCustomPermissions(app: string, userId: string, body: unknown, authorize: (c: Reader) => Promise<boolean>) {
+  if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
+  if (!object(body) || Object.keys(body).some((k) => !["permissions", "confirm_removals", "confirm_restores"].includes(k))) return bad()
+  checkConfirmations(body)
+  const custom = Object.fromEntries(Object.entries(normalizePermissions(body.permissions)).filter(([, p]) => p.actions.length))
+  const c = await pool.connect()
+  try {
+    await c.query("begin")
+    await c.query(`select revision from acl_revision where one for update`)
+    const row = (await c.query<{ manifest: Manifest | null; custom_permissions: Manifest["permissions"] | null }>(`select manifest, custom_permissions from acl_app where app = $1 and client_id is not null for update`, [app])).rows[0]
+    if (!await authorize(c)) throw new ManifestError(403, "forbidden")
+    if (!row) throw new ManifestError(404, "not_found")
+    const manifest = row.manifest ? normalizeManifest(row.manifest).permissions : {}
+    const want = union(manifestPerms(app, manifest), manifestPerms(app, custom))
+    if (want.some((p) => p.length > 128)) throw new ManifestError(400, "invalid_request", "permission exceeds 128 bytes")
+    const stored = Object.keys(custom).length ? custom : null
+    if (JSON.stringify(stored) !== JSON.stringify(row.custom_permissions && normalizePermissions(row.custom_permissions))) {
+      await c.query(`update acl_app set custom_permissions = $2, updated_at = now() where app = $1`, [app, stored && JSON.stringify(stored)])
+      await writeCatalog(c, app, want, body as Confirmations, `user:${userId}`, "app.custom_permissions", { app, custom_permissions: stored })
+    }
+    await c.query("commit")
+    await loadCatalog(c)
+    return { app, permissions: want, manifest_permissions: manifestPerms(app, manifest), custom_permissions: manifestPerms(app, custom) }
   } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
 }
 
@@ -300,6 +344,13 @@ export async function roleGuard(ctx: any) {
   await audit(session?.user.email ?? "unknown", ctx.path === "/organization/create-role" ? "role.create" : "role.update", {
     orgId, role: ctx.body?.role ?? ctx.body?.roleName, permission: perm,
   })
+}
+
+/** Tenant owner/admin of an eligible, non-platform org. Platform-org authority is platform_* roles only. */
+export async function tenantAdmin(userId: string, orgId: string, c: Reader) {
+  if (orgId === await platformOrgId(c) || !(await chains([orgId], c)).get(orgId)?.eligible) return false
+  const m = (await c.query<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [orgId, userId])).rows[0]
+  return !!m?.role.split(",").some((r) => r.trim() === "owner" || r.trim() === "admin")
 }
 
 /** Org kinds (§3.4); `platform` is set only by the bootstrap pin. */

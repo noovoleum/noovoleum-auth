@@ -204,6 +204,11 @@ async function roleNameGuard(ctx: Ctx) {
 const lockPlatform = async ({ organization }: { organization?: { id: string } | null }) => {
   if (!actorCtx.getStore()?.system && (await isPlatformOrg(organization?.id))) throw forbidden("platform_org: managed through the platform admin path only")
 }
+/** Org audit trail for native membership/invitation writes. Never records invitation ids (they grant access). */
+const orgAudit = async (what: string, orgId: string, detail: Record<string, unknown>) => {
+  await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [actorCtx.getStore()?.actor || "unknown", what, JSON.stringify({ orgId, ...detail })])
+}
+type Who = { id: string; email: string }
 export const organizationHooks = {
   beforeUpdateOrganization: async ({ member }: { member?: { organizationId: string } }) => lockPlatform({ organization: member ? { id: member.organizationId } : null }),
   beforeRemoveMember: lockPlatform,
@@ -218,6 +223,18 @@ export const organizationHooks = {
     await lockPlatform({ organization })
     await assertAssignable(organization.id, roleList(invitation.role))
   },
+  afterAddMember: ({ member, user, organization }: { member: { role: string }; user: Who; organization: { id: string } }) =>
+    orgAudit("member.add", organization.id, { userId: user.id, email: user.email, role: member.role }),
+  afterAcceptInvitation: ({ member, user, organization }: { member: { role: string }; user: Who; organization: { id: string } }) =>
+    orgAudit("member.add", organization.id, { userId: user.id, email: user.email, role: member.role, via: "invitation" }),
+  afterRemoveMember: ({ member, user, organization }: { member: { role: string }; user: Who; organization: { id: string } }) =>
+    orgAudit("member.remove", organization.id, { userId: user.id, email: user.email, role: member.role }),
+  afterUpdateMemberRole: ({ member, previousRole, user, organization }: { member: { role: string }; previousRole: string; user: Who; organization: { id: string } }) =>
+    orgAudit("member.role", organization.id, { userId: user.id, email: user.email, previousRole, role: member.role }),
+  afterCreateInvitation: ({ invitation, organization }: { invitation: { email: string; role: string }; organization: { id: string } }) =>
+    orgAudit("invitation.create", organization.id, { email: invitation.email, role: invitation.role }),
+  afterCancelInvitation: ({ invitation, organization }: { invitation: { email: string; role: string }; organization: { id: string } }) =>
+    orgAudit("invitation.cancel", organization.id, { email: invitation.email, role: invitation.role }),
 }
 
 // v1 implements neither delegation nor proof-of-possession: presence is critical even without nv_crit (§1.3).

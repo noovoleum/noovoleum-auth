@@ -1,9 +1,11 @@
 import { useCallback, useId, useRef, useState, type FormEvent } from "react"
 import { Link, useBlocker, useNavigate } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
+import { AsyncResult } from "effect/reactivity"
 import { Schema } from "effect"
 import { AppIcon } from "@noovoleum/ui"
-import { ChevronRight, Plus, Search } from "lucide-react"
+import { ChevronRight, Plus, RefreshCw, Search } from "lucide-react"
 import { toast } from "@/components/ui/toast"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -12,7 +14,11 @@ import { Label } from "@/components/ui/label"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Textarea } from "@/components/ui/textarea"
 import { PageHeader, useMe } from "../shell"
+import { appsAtom, metaAtom, myAppsAtom } from "../data"
 
+const PermissionSpec = Schema.Struct({ actions: Schema.Array(Schema.String), description: Schema.optional(Schema.String) })
+const PermissionMap = Schema.Record(Schema.String, PermissionSpec)
+type PermissionMap = typeof PermissionMap.Type
 const Client = Schema.Struct({ app: Schema.String, client_id: Schema.String, audience: Schema.String,
   disabled: Schema.NullOr(Schema.Boolean), redirects: Schema.NullOr(Schema.Array(Schema.String)),
   display_name: Schema.optional(Schema.String), display_name_override: Schema.optional(Schema.NullOr(Schema.String)),
@@ -20,21 +26,28 @@ const Client = Schema.Struct({ app: Schema.String, client_id: Schema.String, aud
   scopes: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))), machine_scopes: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
   grant_types: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))), token_auth_method: Schema.optional(Schema.NullOr(Schema.String)),
   require_pkce: Schema.optional(Schema.NullOr(Schema.Boolean)), skip_consent: Schema.optional(Schema.NullOr(Schema.Boolean)),
-  rotation_pending: Schema.optional(Schema.Boolean) })
+  rotation_pending: Schema.optional(Schema.Boolean), has_manifest: Schema.optional(Schema.Boolean),
+  registry_url: Schema.optional(Schema.NullOr(Schema.String)), registry_hash: Schema.optional(Schema.NullOr(Schema.String)),
+  registry_fetched_at: Schema.optional(Schema.NullOr(Schema.String)),
+  manifest_permissions: Schema.optional(PermissionMap), custom_permissions: Schema.optional(PermissionMap) })
 const Clients = Schema.Struct({ items: Schema.Array(Client) })
 const IssuedClient = Schema.Struct({ app: Schema.String, client_id: Schema.String, client_secret: Schema.String })
 const Saved = Schema.Struct({ ok: Schema.Literal(true) })
+const Pulled = Schema.Struct({ etag: Schema.String })
+const CustomSaved = Schema.Struct({ permissions: Schema.Array(Schema.String) })
 type Client = typeof Client.Type
 type IssuedClient = typeof IssuedClient.Type
 const registryKey = ["oauth-applications"] as const
 const engineUrl = (app?: string) => `/v1/engine/apps${app ? `/${encodeURIComponent(app)}` : ""}`
 const detailPath = "/applications/clients/$app" as const
+const oauthPath = "/applications/clients/$app/oauth" as const
 const redirectsPath = "/applications/clients/$app/redirects" as const
+const permissionsPath = "/applications/clients/$app/permissions" as const
 const touch = "max-md:h-11 pointer-coarse:h-11"
 const grid = "grid grid-cols-[minmax(0,1fr)_1.25rem] items-center gap-x-3 px-4 md:grid-cols-[minmax(0,236fr)_minmax(0,300fr)_minmax(0,232fr)_1.5rem]"
 
 class AppRequestError extends Error {
-  constructor(readonly status: number, readonly code: string) { super(`Applications request failed (${status})`) }
+  constructor(readonly status: number, readonly code: string, readonly permissions: string[] = []) { super(`Applications request failed (${status})`) }
 }
 
 async function request<A>(schema: Schema.Decoder<A>, app?: string, options?: RequestInit, action = ""): Promise<A> {
@@ -42,8 +55,9 @@ async function request<A>(schema: Schema.Decoder<A>, app?: string, options?: Req
     accept: "application/json", ...(options?.body === undefined ? {} : { "content-type": "application/json" }), ...options?.headers,
   } })
   if (!res.ok) {
-    const problem = await res.json().catch(() => null) as { code?: string } | null
-    throw new AppRequestError(res.status, problem?.code ?? "")
+    const problem = await res.json().catch(() => null) as { code?: string; permissions?: unknown } | null
+    const permissions = Array.isArray(problem?.permissions) ? problem.permissions.filter((p): p is string => typeof p === "string") : []
+    throw new AppRequestError(res.status, problem?.code ?? "", permissions)
   }
   return Schema.decodeUnknownSync(schema)(await res.json())
 }
@@ -114,14 +128,15 @@ function ApplicationsBack({ q }: { q: string }) {
   return <Link to="/applications" search={{ q }} className="rounded-sm text-sm font-medium text-muted-foreground hover:text-foreground">Applications</Link>
 }
 
-type ClientPageProps = { app: string; q: string; redirects?: boolean }
+type Tab = "overview" | "oauth" | "redirects" | "permissions"
+type ClientPageProps = { app: string; q: string; tab: Tab }
 
 export function ClientPage(props: ClientPageProps) {
   const { user, appRead, appManage } = useMe()
   return <ClientDetail key={`${user.id}:${props.app}:${appRead === true}:${appManage === true}`} {...props} />
 }
 
-function ClientDetail({ app, q, redirects }: ClientPageProps) {
+function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const { appRead, appManage } = useMe()
   const rotation = useRef(false)
   const query = useQuery({ queryKey: [...registryKey, app], queryFn: ({ signal }) => request(Client, app, { signal }), enabled: () => appRead === true && !rotation.current, retry: false, staleTime: 0 })
@@ -130,29 +145,44 @@ function ClientDetail({ app, q, redirects }: ClientPageProps) {
   const client = query.data
   const unavailable = query.error instanceof AppRequestError && [401, 403, 404].includes(query.error.status)
   if (!client || unavailable) return <LoadFailure error={query.error} message="Could not load this application." retry={() => void query.refetch()} />
-  const tab = "-mb-px inline-flex min-h-11 items-center border-b-2 border-transparent text-sm text-muted-foreground hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:font-semibold aria-[current=page]:text-foreground"
+  const tab = "-mb-px inline-flex min-h-11 shrink-0 items-center border-b-2 border-transparent text-sm text-muted-foreground hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:font-semibold aria-[current=page]:text-foreground"
+  const canEdit = appManage === true && !query.isRefetchError
   return <>
     <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm"><ApplicationsBack q={q} /><ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" /><span className="min-w-0 truncate">{client.app}</span></nav>
     <PageHeader title={client.display_name ?? client.app} description={client.display_name && client.display_name !== client.app ? `${client.app} · OAuth client` : "OAuth client"} />
-    <nav aria-label="Application sections" className="flex gap-6 border-b">
-      <Link to={detailPath} params={{ app }} search={{ q }} activeOptions={{ exact: true }} className={tab}>Client details</Link>
-      <Link to={redirectsPath} params={{ app }} search={{ q }} activeOptions={{ exact: true }} className={tab}>Redirect URIs</Link>
+    <nav aria-label="Application sections" className="flex gap-6 overflow-x-auto border-b">
+      {([[detailPath, "Overview"], [oauthPath, "OAuth"], [redirectsPath, "Redirect URIs"], [permissionsPath, "Permissions"]] as const).map(([to, label]) =>
+        <Link key={to} to={to} params={{ app }} search={{ q }} activeOptions={{ exact: true }} className={tab}>{label}</Link>)}
     </nav>
     {query.isRefetchError && <LoadFailure error={query.error} message="Could not refresh this application. Retry before making more changes." retry={() => void query.refetch()} />}
-    {redirects ? <Redirects key={app} client={client} canEdit={appManage === true && !query.isRefetchError} /> :
-      <><dl className="divide-y border-y text-sm">
+    {current === "redirects" ? <Redirects key={app} client={client} canEdit={canEdit} />
+      : current === "permissions" ? <Permissions key={app} client={client} canEdit={canEdit} />
+      : <>{current === "overview" && <dl className="divide-y border-y text-sm">
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)] sm:items-center">
           <dt className="font-medium">Client ID</dt><dd className="flex min-w-0 items-center justify-between gap-2"><code className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{client.client_id}</code><Button variant="outline" size="sm" className={touch} aria-label="Copy client ID" onClick={() => void copy(client.client_id)}>Copy</Button></dd>
         </div>
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]"><dt className="font-medium">API audience</dt><dd className="text-muted-foreground [overflow-wrap:anywhere]">{client.audience}</dd></div>
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]"><dt className="font-medium">Status</dt><dd className="text-muted-foreground">{client.disabled ? "Disabled" : "Enabled"}</dd></div>
-      </dl><ClientManagement client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} /></>}
+      </dl>}<ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} /></>}
   </>
 }
 
 const Rotation = Schema.Struct({ client_secret: Schema.String })
 
-function ClientManagement({ client, canEdit, stale, pauseDetail }: { client: Client; canEdit: boolean; stale: boolean; pauseDetail: (paused: boolean) => void }) {
+function ProviderEndpoints() {
+  const meta = useAtomValue(metaAtom)
+  if (!AsyncResult.isSuccess(meta)) return null
+  const discovery = `${meta.value.issuer}/.well-known/openid-configuration`
+  return <dl className="grid gap-2 border-b pb-3 text-sm sm:grid-cols-2">
+    {([["Issuer", meta.value.issuer], ["Discovery URL", discovery]] as const).map(([label, value]) =>
+      <div key={label} className="min-w-0"><dt className="font-medium">{label}</dt><dd className="flex min-w-0 items-center gap-2">
+        <code className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">{value}</code>
+        <Button variant="ghost" size="sm" className={`h-7 px-2 ${touch}`} aria-label={`Copy ${label.toLowerCase()}`} onClick={() => void copy(value)}>Copy</Button>
+      </dd></div>)}
+  </dl>
+}
+
+function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { section: "overview" | "oauth"; client: Client; canEdit: boolean; stale: boolean; pauseDetail: (paused: boolean) => void }) {
   const cache = useQueryClient()
   const id = useId()
   const pending = useRef(false)
@@ -191,8 +221,9 @@ function ClientManagement({ client, canEdit, stale, pauseDetail }: { client: Cli
   const revoke = () => run(async () => { await request(Saved, client.app, { method: "POST", body: "{}" }, "/revoke-old"); toast.success("Previous secret revoked") })
   const scopes = client.scopes ?? []
   return <div className="space-y-6">
-    <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-oauth`}>
+    {section === "oauth" && <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-oauth`}>
       <h2 id={`${id}-oauth`} className="font-semibold">OAuth / OIDC</h2>
+      <ProviderEndpoints />
       <dl className="grid gap-2 text-sm sm:grid-cols-2">
         <div><dt className="font-medium">Grant types</dt><dd className="text-muted-foreground [overflow-wrap:anywhere]">{client.grant_types?.join(", ") || "Not set"}</dd></div>
         <div><dt className="font-medium">Token authentication</dt><dd className="text-muted-foreground">{client.token_auth_method ?? "Not set"}</dd></div>
@@ -210,8 +241,8 @@ function ClientManagement({ client, canEdit, stale, pauseDetail }: { client: Cli
           <Button size="sm" className={touch}>Save scopes</Button>
         </fieldset>
       </form>}
-    </section>
-    <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-branding`}>
+    </section>}
+    {section === "overview" && <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-branding`}>
       <h2 id={`${id}-branding`} className="font-semibold">Branding</h2>
       <div className="flex min-w-0 items-center gap-3">{client.has_icon ? <img src={`${engineUrl(client.app)}/icon${iconRevision ? `?v=${iconRevision}` : ""}`} alt="" className="size-10 rounded object-contain" /> : <AppIcon appId={client.app} className="size-10" />}<span className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{client.display_name ?? client.app}</span></div>
       {canEdit ? <><form key={`${client.display_name_override}:${client.launch_url}`} className="space-y-3" onSubmit={(e) => {
@@ -232,8 +263,8 @@ function ClientManagement({ client, canEdit, stale, pauseDetail }: { client: Cli
         <p className="text-xs text-muted-foreground">PNG only, up to 256 × 256 pixels and 256 KiB.</p>
         <div className="flex flex-wrap gap-2"><Button size="sm" className={touch}>Upload icon</Button>{client.has_icon && <Button type="button" variant="outline" size="sm" className={touch} onClick={() => void run(async () => { await request(Saved,client.app,{method:"DELETE"},"/icon") })}>Remove icon</Button>}</div>
       </fieldset></form></> : <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{client.launch_url ?? "No launch link"}</p>}
-    </section>
-    <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-credentials`}>
+    </section>}
+    {section === "oauth" && <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-credentials`}>
       <h2 id={`${id}-credentials`} className="font-semibold">Credentials</h2>
       <p className="text-sm text-muted-foreground">{stale ? "Rotation status could not be refreshed." : busy && !secret ? "Checking rotation status…" : rotationPending ? "Two secrets are currently valid. Update the integration before revoking the previous secret." : "No rotation in progress."}</p>
       {canEdit && secret && <div role="status" className="space-y-2 rounded-md border bg-muted p-3"><p className="text-sm font-semibold">Copy the new secret now. It won’t be shown again.</p><code className="block select-all text-xs [overflow-wrap:anywhere]">{secret}</code><div className="flex gap-2"><Button size="sm" onClick={() => void copy(secret)}>Copy secret</Button><Button size="sm" variant="outline" onClick={() => void run()}>Done</Button></div></div>}
@@ -245,9 +276,8 @@ function ClientManagement({ client, canEdit, stale, pauseDetail }: { client: Cli
         <p>{confirm === "disable" ? "Disable new sign-ins and token requests for this client? Already-issued offline-verified tokens may remain valid until expiry." : confirm === "revoke" ? "Revoke the previous secret? Integrations still using it will stop authenticating." : "Issue a new secret? The previous secret stays active until you revoke it."}</p>
         <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => setConfirm(null)}>Cancel</Button><Button size="sm" onClick={() => confirm === "disable" ? void save({disabled:true}) : confirm === "rotate" ? void rotate() : void revoke()}>Confirm</Button></div>
       </div>}
-    </section>
+    </section>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    <Link to="/registered-apps" className="text-sm underline">Application permission catalog</Link>
   </div>
 }
 
@@ -258,6 +288,191 @@ const httpsUrl = (value: string) => {
 }
 const checkRedirects = (uris: string[]) => uris.length > 32 ? "Enter at most 32 redirect URIs." : uris.some((uri) => !httpsUrl(uri))
   ? "Use exact HTTPS URLs without credentials or fragments, one per line." : undefined
+
+// Mirrors server/registry.ts; the server still enforces it and also requires an operator egress pin for the host.
+const registryUrl = (value: string) => {
+  try {
+    const u = new URL(value)
+    return u.protocol === "https:" && !u.username && !u.password && !u.search && !u.hash && !value.includes("#") && !value.includes("?")
+      && u.pathname === "/.well-known/permissions.json" && !/^[\d.]+$|^\[/.test(u.hostname)
+  } catch { return false }
+}
+const PULL_ERRORS: Record<string, string> = {
+  unsafe_registry: "This registry URL is not allowed. It must be exactly https://<host>/.well-known/permissions.json, and an operator must add the host’s egress pin (REGISTRY_EGRESS_PINS) before Auth can fetch it.",
+  registry_response: "The app did not return its permissions as uncompressed JSON with status 200. Redirects are not followed.",
+  registry_too_large: "The app’s permissions file is larger than 256 KiB.",
+  registry_json: "The app’s permissions file is not a valid permissions manifest.",
+  registry_timeout: "The app did not answer within 5 seconds. Try again later.",
+  registry_changed: "The registry URL changed while fetching. Reload and try again.",
+  precondition_failed: "This app’s permissions changed since the page loaded. Reload and try again.",
+  stale_manifest: "The app serves an older manifest version than the one registered. Bump manifest_version in the app.",
+  manifest_conflict: "The app serves different permissions under the same manifest_version. Bump manifest_version in the app.",
+  invalid_request: "The app’s permissions file is not a valid permissions manifest.",
+  not_found: "Set a registry URL first.",
+}
+const RESOURCE = /^[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*$/, ACTION = /^[a-z][a-z0-9_-]{0,31}$/
+const flatPerms = (m: PermissionMap | undefined) => Object.entries(m ?? {}).flatMap(([r, p]) => p.actions.map((a) => `${r}:${a}`))
+type Pending = { kind: "removals" | "restores"; source: "pull" | "custom"; permissions: string[] }
+
+function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) {
+  const cache = useQueryClient()
+  const id = useId()
+  const catalog = useAtomValue(appsAtom)
+  const refreshCatalog = useAtomRefresh(appsAtom)
+  const refreshLauncher = useAtomRefresh(myAppsAtom)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const [customError, setCustomError] = useState("")
+  const [editing, setEditing] = useState(false)
+  // Unsaved custom permissions; null = showing what is saved.
+  const [draft, setDraft] = useState<PermissionMap | null>(null)
+  // Destructive diffs: what the server asked to confirm, plus what this administrator already confirmed.
+  const [pending, setPending] = useState<Pending | null>(null)
+  const [confirmed, setConfirmed] = useState<{ confirm_removals?: string[]; confirm_restores?: string[] }>({})
+  const permissions = AsyncResult.isSuccess(catalog) ? catalog.value.find((a) => a.app === client.app)?.permissions ?? [] : []
+  const short = (p: string) => p.startsWith(`${client.app}:`) ? p.slice(client.app.length + 1) : p
+  const fromApp = new Set(flatPerms(client.manifest_permissions)), fromCustom = new Set(flatPerms(client.custom_permissions))
+  const custom = draft ?? client.custom_permissions ?? {}
+  const confirmable = (e: unknown, source: Pending["source"]) => {
+    if (!(e instanceof AppRequestError) || (e.code !== "removal_unconfirmed" && e.code !== "restore_unconfirmed")) return false
+    setPending({ kind: e.code === "removal_unconfirmed" ? "removals" : "restores", source, permissions: e.permissions })
+    return true
+  }
+  async function changed(message: string) {
+    setPending(null); setConfirmed({})
+    refreshCatalog(); refreshLauncher()
+    await cache.invalidateQueries({ queryKey: registryKey })
+    toast.success(message)
+  }
+  async function pull(confirmations = confirmed) {
+    if (!canEdit || busy) return
+    setBusy(true); setError("")
+    try {
+      await request(Pulled, client.app, { method: "POST", body: JSON.stringify(confirmations), headers: client.has_manifest ? { "if-match": "*" } : { "if-none-match": "*" } }, "/pull")
+      await changed("Permissions refetched")
+    } catch (e) {
+      if (!confirmable(e, "pull")) setError(e instanceof AppRequestError ? PULL_ERRORS[e.code] ?? appError(e, "Could not refetch permissions. Try again.") : "Could not refetch permissions. Try again.")
+    } finally { setBusy(false) }
+  }
+  async function saveCustom(confirmations = confirmed) {
+    if (!canEdit || busy || draft === null) return
+    setBusy(true); setCustomError("")
+    try {
+      await request(CustomSaved, client.app, { method: "PUT", body: JSON.stringify({ permissions: draft, ...confirmations }) }, "/custom-permissions")
+      // Show the saved draft until the detail refetch lands.
+      cache.setQueryData([...registryKey, client.app], { ...client, custom_permissions: draft })
+      setDraft(null)
+      await changed("Custom permissions saved")
+    } catch (e) {
+      if (!confirmable(e, "custom")) setCustomError(e instanceof AppRequestError && e.code === "invalid_request"
+        ? "Use lowercase names: resource like orders or box.firmware, action like read; at most 32 characters each."
+        : e instanceof AppRequestError && e.code === "not_found" ? "This application no longer exists." : appError(e, "Could not save custom permissions. Try again."))
+    } finally { setBusy(false) }
+  }
+  function addCustom(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const resource = String(form.get("resource") ?? "").trim(), action = String(form.get("action") ?? "").trim(), description = String(form.get("description") ?? "").trim()
+    if (!RESOURCE.test(resource)) { setCustomError("Resource: start with a lowercase letter; use a–z, 0–9, - or _, and dots between parts (e.g. box.firmware); at most 32 characters per part."); return }
+    if (!ACTION.test(action)) { setCustomError("Action: start with a lowercase letter; use a–z, 0–9, - or _; at most 32 characters (e.g. read)."); return }
+    if (`${client.app}:${resource}:${action}`.length > 128) { setCustomError("The full permission name must be at most 128 characters."); return }
+    const current = custom[resource], desc = description || current?.description
+    setDraft({ ...custom, [resource]: { actions: [...new Set([...(current?.actions ?? []), action])].sort(), ...(desc ? { description: desc } : {}) } })
+    setCustomError(""); setPending(null); setConfirmed({})
+    event.currentTarget.reset()
+  }
+  function removeCustom(resource: string, action: string) {
+    const actions = custom[resource]!.actions.filter((a) => a !== action)
+    setDraft(actions.length ? { ...custom, [resource]: { ...custom[resource]!, actions } } : Object.fromEntries(Object.entries(custom).filter(([r]) => r !== resource)))
+    setCustomError(""); setPending(null); setConfirmed({})
+  }
+  async function saveUrl(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!canEdit || busy) return
+    const value = String(new FormData(event.currentTarget).get("registry_url") ?? "").trim()
+    if (value && !registryUrl(value)) { setError("Use exactly https://<host>/.well-known/permissions.json, without credentials, query or fragment."); return }
+    setBusy(true); setError("")
+    try {
+      await request(Saved, client.app, { method: "PATCH", body: JSON.stringify({ registry_url: value || null }) })
+      await cache.invalidateQueries({ queryKey: registryKey })
+      setEditing(false); setPending(null); setConfirmed({})
+      toast.success(value ? "Registry URL saved" : "Registry URL removed")
+    } catch (e) { setError(e instanceof AppRequestError ? PULL_ERRORS[e.code] ?? appError(e, "Could not save the registry URL.") : "Could not save the registry URL.") }
+    finally { setBusy(false) }
+  }
+  const confirmStep = (source: Pending["source"]) => pending?.source === source && <div role="group" aria-label="Confirm permission changes" className="space-y-2 rounded-md border border-tone-warning/40 p-3 text-sm">
+    <p className="font-semibold">{pending.kind === "removals" ? "These permissions are still granted by roles or templates and will be removed:" : "These previously removed permissions will come back:"}</p>
+    <ul className="flex flex-wrap gap-1">{pending.permissions.map((p) => <li key={p}><Badge variant="outline" className="font-mono">{short(p)}</Badge></li>)}</ul>
+    <p className="text-muted-foreground">{pending.kind === "removals" ? "Members lose them at their next token refresh. Roles keep showing them as stale." : "Roles that still reference them grant them again."}</p>
+    <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" className={touch} disabled={busy} onClick={() => { setPending(null); setConfirmed({}) }}>Cancel</Button>
+      <Button size="sm" variant={pending.kind === "removals" ? "destructive" : "default"} className={touch} disabled={busy} onClick={() => {
+        const next = { ...confirmed, [pending.kind === "removals" ? "confirm_removals" : "confirm_restores"]: pending.permissions }
+        setConfirmed(next); void (source === "pull" ? pull(next) : saveCustom(next))
+      }}>{pending.kind === "removals" ? source === "pull" ? "Remove and refetch" : "Remove and save" : source === "pull" ? "Restore and refetch" : "Restore and save"}</Button></div>
+  </div>
+  const fetched = client.registry_fetched_at ? new Date(client.registry_fetched_at) : null
+  const customRows = Object.entries(custom).flatMap(([r, p]) => p.actions.map((a) => ({ resource: r, action: a, description: p.description })))
+  return <div className="space-y-6">
+    <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-source`}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 id={`${id}-source`} className="font-semibold">Permission source</h2>
+          <p className="mt-1 text-sm text-muted-foreground">Optional. If the app serves <code className="text-xs">/.well-known/permissions.json</code>, Auth can import its permissions from it. After updating the app, refetch. Apps that don’t serve this file can use custom permissions instead.</p>
+        </div>
+        {canEdit && client.registry_url && !editing && <Button className={touch} disabled={busy} onClick={() => { setConfirmed({}); void pull({}) }}><RefreshCw className={busy ? "animate-spin" : ""} aria-hidden="true" /> {busy ? "Refetching…" : "Refetch permissions"}</Button>}
+      </div>
+      <dl className="divide-y border-y text-sm">
+        <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Registry URL</dt><dd className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">{client.registry_url ? <code className="text-xs">{client.registry_url}</code> : "Not set"}</dd></div>
+        <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Last fetched</dt><dd className="text-muted-foreground tabular-nums">{fetched ? fetched.toLocaleString() : "Never"}</dd></div>
+        <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Content hash</dt><dd className="text-muted-foreground">{client.registry_hash ? <code className="text-xs" title={client.registry_hash}>sha256:{client.registry_hash.slice(0, 12)}</code> : "—"}</dd></div>
+      </dl>
+      {canEdit && (editing ? <form onSubmit={saveUrl} className="space-y-2" onChange={() => setError("")}>
+        <Label htmlFor={`${id}-url`}>Registry URL</Label>
+        <Input id={`${id}-url`} name="registry_url" type="url" maxLength={2048} defaultValue={client.registry_url ?? ""} placeholder="https://app.example/.well-known/permissions.json" disabled={busy} className={touch} />
+        <p className="text-xs text-muted-foreground">Exactly https://&lt;host&gt;/.well-known/permissions.json. Leave blank to stop fetching.</p>
+        <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" className={touch} disabled={busy} onClick={() => { setEditing(false); setError("") }}>Cancel</Button><Button className={touch} disabled={busy}>Save registry URL</Button></div>
+      </form> : <Button variant="outline" size="sm" className={touch} disabled={busy} onClick={() => { setEditing(true); setError("") }}>{client.registry_url ? "Edit registry URL" : "Set registry URL"}</Button>)}
+      {confirmStep("pull")}
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+    </section>
+    <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-custom`}>
+      <div>
+        <h2 id={`${id}-custom`} className="font-semibold">Custom permissions</h2>
+        <p className="mt-1 text-sm text-muted-foreground">Added by a system administrator. Refetching or the app registering its own permissions never removes these.</p>
+      </div>
+      {customRows.length ? <ul aria-label="Custom permissions" className="divide-y border-y text-sm">{customRows.map((p) =>
+        <li key={`${p.resource}:${p.action}`} className="flex min-h-10 items-center justify-between gap-3 py-1.5">
+          <span className="min-w-0"><code className="text-xs [overflow-wrap:anywhere]">{p.resource}:{p.action}</code>{p.description && <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">{p.description}</span>}</span>
+          {canEdit && <Button type="button" variant="ghost" size="sm" className={touch} disabled={busy} aria-label={`Remove ${p.resource}:${p.action}`} onClick={() => removeCustom(p.resource, p.action)}>Remove</Button>}
+        </li>)}</ul>
+        : <p className="text-sm text-muted-foreground">No custom permissions.</p>}
+      {canEdit && <form onSubmit={addCustom} className="grid gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,0.7fr)_minmax(0,1.3fr)_auto] md:items-end" onChange={() => setCustomError("")}>
+        <div className="space-y-1"><Label htmlFor={`${id}-res`}>Resource</Label><Input id={`${id}-res`} name="resource" required maxLength={200} autoCapitalize="none" spellCheck={false} placeholder="box.firmware" disabled={busy} className={`${touch} font-mono`} /></div>
+        <div className="space-y-1"><Label htmlFor={`${id}-act`}>Action</Label><Input id={`${id}-act`} name="action" required maxLength={32} autoCapitalize="none" spellCheck={false} placeholder="read" disabled={busy} className={`${touch} font-mono`} /></div>
+        <div className="space-y-1"><Label htmlFor={`${id}-desc`}>Description (optional)</Label><Input id={`${id}-desc`} name="description" maxLength={200} placeholder="What this lets someone do" disabled={busy} className={touch} /></div>
+        <Button variant="outline" className={touch} disabled={busy}><Plus aria-hidden="true" /> Add</Button>
+      </form>}
+      {canEdit && draft !== null && pending?.source !== "custom" && <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm text-muted-foreground">Unsaved changes.</span>
+        <Button type="button" variant="outline" size="sm" className={touch} disabled={busy} onClick={() => { setDraft(null); setPending(null); setConfirmed({}); setCustomError("") }}>Discard</Button>
+        <Button type="button" size="sm" className={touch} disabled={busy} onClick={() => { setConfirmed({}); void saveCustom({}) }}>Save custom permissions</Button>
+      </div>}
+      {confirmStep("custom")}
+      {customError && <p role="alert" className="text-sm text-destructive">{customError}</p>}
+    </section>
+    <section className="space-y-3" aria-labelledby={`${id}-perms`}>
+      <h2 id={`${id}-perms`} className="text-[17px] font-semibold">Registered permissions · {permissions.length}</h2>
+      {AsyncResult.isSuccess(catalog) ? permissions.length
+        ? <ul aria-label="Registered permissions" className="flex flex-wrap gap-1.5">{permissions.map((p) => {
+          const app = fromApp.has(short(p)), own = fromCustom.has(short(p))
+          return <li key={p}><Badge variant="secondary" className="gap-1.5 font-mono"><span>{short(p)}</span>
+            {(app || own) && <span className={`rounded-sm border bg-background px-1 font-sans text-[11px] font-semibold ${own ? "border-tone-info/50 text-tone-info" : "border-border text-foreground"}`}>{app && own ? "App + Custom" : app ? "App" : "Custom"}</span>}</Badge></li>
+        })}</ul>
+        : <p className="rounded-lg border px-4 py-3 text-sm text-muted-foreground">No permissions registered yet.</p>
+        : <Skeleton className="h-16 w-full" aria-label="Loading permissions" />}
+    </section>
+  </div>
+}
 
 function Redirects({ client, canEdit }: { client: Client; canEdit: boolean }) {
   const cache = useQueryClient()
