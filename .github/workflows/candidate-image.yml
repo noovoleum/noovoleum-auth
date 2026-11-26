@@ -14,6 +14,12 @@ jobs:
   verify:
     name: verify
     uses: ./.github/workflows/contract.yml
+    # A called workflow may not request more than its caller grants, even for jobs its `if` skips:
+    # contract.yml's publish/sync-nonprod ask for id-token, so without this the run fails at startup.
+    # Those jobs stay off here (push to main only).
+    permissions:
+      contents: read
+      id-token: write
   image:
     name: image
     needs: verify
