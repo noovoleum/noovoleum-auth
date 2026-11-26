@@ -312,6 +312,18 @@ the issuer is identical everywhere.
   session that ages past it on the consent page also gets `login_required`. `auth_time` is the local session's
   creation time. Authorize refuses a repeated `client_id`, `redirect_uri`, `state` or `code_challenge`
   (`invalid_request`) and any `response_mode` other than `query` (HTTP 400 at Auth).
+- **Consent page (OIDC-PARITY §2.5).** When a client needs consent, the provider redirects to `/consent?<signed offer>`.
+  The page reads `GET /v1/consent-context?<signed offer>`: the server verifies the offer's signature and expiry and
+  needs a live session (401 without one, problem+json 400 for an expired, tampered or unsigned offer). It returns only
+  server-held facts: the client name, the exact redirect host, the requested scopes in fixed plain words (signed
+  `claims.userinfo` names map onto the same rows), the target app's display name, the signed-in user and an account
+  `binding`. An offer that is no longer eligible (callback removed, client disabled, no app access) gets no facts. Allow
+  and Deny POST `{accept, oauth_query}` to `/api/auth/oauth2/consent` with `x-noov-consent-user: <binding>` (a switched
+  account gets 409 `account_changed` and the page reloads; native callers that omit the header keep the provider's
+  contract, still bound to the session and the signed offer) and follow the returned `url`. Stored consent is reused;
+  `prompt=consent` always shows the page. Accept is audited as
+  `oauth.consent` on the `oauthConsent` row; deny writes one `oauth.consent.denied` attempt row. P1 serves the context
+  on the canonical host only; the alias-host page moves with the `/auth/ui/*` template.
 - The template is themed per client (logo, product name, accent) from client metadata, and is served
   only on allow-listed Noovoleum hosts.
 
