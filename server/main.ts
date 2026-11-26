@@ -9,11 +9,11 @@ import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
-import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoProvider } from "./auth.ts"
+import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
 import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling } from "./acl.ts"
 import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
-import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { assertOffer, evaluate, hasAppAccess, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { engine } from "./engine.ts"
 import { appOverview } from "./my-apps.ts"
@@ -414,6 +414,8 @@ const SCOPE_WORDS: Record<string, { title: string; detail: string } | null> = {
   email: { title: "See your email address", detail: "email" },
   offline_access: { title: "Stay signed in while this browser session lasts", detail: "Sign out here to stop it" },
 }
+/** Supported UserInfo claims -> the scope row that already words them (sub/sid/auth_time are the "who" row itself). */
+const CLAIM_ROWS: Record<string, string> = { email: "email", email_verified: "email", name: "profile", picture: "profile" }
 const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async () => {
   if (req.headers.host !== setupHost) return problem(404, "not_found", "Consent is served on the Auth host only.")
   const s = await auth.api.getSession({ headers: new Headers(req.headers as Record<string, string>), query: { disableRefresh: true } })
@@ -424,20 +426,31 @@ const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async ()
   const offer = new URLSearchParams(signed)
   const client = (await pool.query<{ name: string | null }>(`select name from "oauthClient" where "clientId"=$1 and not coalesce(disabled,false)`,
     [offer.get("client_id")])).rows[0]
-  const redirect = offer.get("redirect_uri") ?? ""
-  if (!client || !URL.canParse(redirect)) return expired()
-  const resources = offer.getAll("resource")
-  const app = resources.length ? (await pool.query<{ name: string }>(
-    `select coalesce(manifest->>'display_name', app) name from acl_app where audience = any($1) order by app limit 1`, [resources])).rows[0]?.name
-    ?? (URL.canParse(resources[0]!) ? new URL(resources[0]!).host : resources[0]) : undefined
-  const scopes = (offer.get("scope") ?? "").split(" ").filter(Boolean)
+  if (!client) return expired()
+  // r1 M1: the same read-only eligibility the authorize re-entry applies (current redirect, linked resource, app access).
+  const eligible = await assertOffer({ client_id: offer.get("client_id"), redirect_uri: offer.get("redirect_uri"), resource: offer.getAll("resource") })
+    .then(async ({ requested }) => await hasAppAccess(s.user.id, requested) ? requested : null, () => null)
+  if (!eligible) return expired()
+  const redirect = offer.get("redirect_uri")!
+  const app = (await pool.query<{ name: string }>(
+    `select coalesce(manifest->>'display_name', app) name from acl_app where audience = any($1) order by app limit 1`, [eligible])).rows[0]?.name
+    ?? (URL.canParse(eligible[0]!) ? new URL(eligible[0]!).host : eligible[0])
+  // r1 M4: signed claims.userinfo names (bounded by claims_supported, as the provider does) disclose the same rows.
+  let claimed: string[] = []
+  try {
+    const u = (JSON.parse(offer.get("claims") ?? "null") as { userinfo?: unknown } | null)?.userinfo
+    if (u && typeof u === "object") claimed = Object.keys(u).filter((c) => supportedClaims.includes(c))
+  } catch { /* the provider ignores an unparsable claims value too */ }
+  const scopes = [...new Set([...(offer.get("scope") ?? "").split(" ").filter(Boolean),
+    ...claimed.flatMap((c) => CLAIM_ROWS[c] ? [CLAIM_ROWS[c]] : [])])]
   const line = (s: string) => !Object.hasOwn(SCOPE_WORDS, s) ? [{ scope: s, title: s, detail: "scope" }]
     : SCOPE_WORDS[s] ? [{ scope: s, ...SCOPE_WORDS[s] }] : []
   const permissions = [...scopes.filter((s) => s !== "offline_access").flatMap(line),
     ...(app ? [{ scope: "resource", title: `Act as you in ${app}`, detail: "Only what your organisation roles already allow there" }] : []),
     ...scopes.filter((s) => s === "offline_access").flatMap(line)]
+  // r1 M3: `binding` is sent back as x-noov-consent-user on the decision, so a session switched in between is refused.
   return HttpServerResponse.jsonUnsafe({ client: client.name || offer.get("client_id"), redirectHost: new URL(redirect).host,
-    user: { name: s.user.name, email: s.user.email }, permissions }, { headers: { "cache-control": "no-store" } })
+    user: { name: s.user.name, email: s.user.email }, binding: s.user.id, permissions }, { headers: { "cache-control": "no-store" } })
 })
 
 const Extra = HttpRouter.use(Effect.fn(function*(router) {

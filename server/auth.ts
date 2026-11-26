@@ -24,6 +24,8 @@ export const accessTokenTtl = Number(env.ACCESS_TOKEN_TTL ?? 300)
 export const refreshTokenTtl = Number(env.REFRESH_TOKEN_TTL ?? 30 * 24 * 3600)
 export const ssoProvider = env.ZITADEL_ISSUER ? "zitadel" : "authentik"
 export const ssoEnabled = !!(env.ZITADEL_ISSUER || env.AUTHENTIK_ISSUER)
+/** OIDC claims_supported. The provider also bounds signed `claims.userinfo` names by it; the consent page maps them. */
+export const supportedClaims = ["sub", "email", "email_verified", "name", "picture", "sid", "auth_time"]
 const ssoIssuer = env.ZITADEL_ISSUER || env.AUTHENTIK_ISSUER
 const ssoClientId = env.ZITADEL_ISSUER ? env.ZITADEL_CLIENT_ID : env.AUTHENTIK_CLIENT_ID
 const ssoClientSecret = env.ZITADEL_ISSUER ? env.ZITADEL_CLIENT_SECRET : env.AUTHENTIK_CLIENT_SECRET
@@ -151,7 +153,7 @@ export const auth = betterAuth({
       storeClientSecret: { hash: hashSecret, verify: verifySecret },
       // §4.3.5: the ID token and userinfo use the provider's standard builders unchanged (no orgs, roles, permissions).
       customAccessTokenClaims: claims,
-      advertisedMetadata: { claims_supported: ["sub", "email", "email_verified", "name", "picture", "sid", "auth_time"] },
+      advertisedMetadata: { claims_supported: supportedClaims },
     }),
     sessionPlugin,
     ...federation,
