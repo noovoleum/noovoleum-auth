@@ -6,6 +6,7 @@
 import { createHash, timingSafeEqual } from "node:crypto"
 import { createLocalJWKSet, jwtVerify } from "jose"
 import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api"
+import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { activeUser, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
 import { chains, orgAccess, pathCeiling, roleGuard, platformOrgId } from "./acl.ts"
 import { issuer, jwks, origin } from "./keys.ts"
@@ -52,6 +53,17 @@ const invalidGrant = (why: string) => new APIError("BAD_REQUEST", { error: "inva
 const invalidTarget = (why: string) => new APIError("BAD_REQUEST", { error: "invalid_target", error_description: why })
 const badRequest = (why: string) => new APIError("BAD_REQUEST", { error: "invalid_request", error_description: why })
 
+/** OIDC-PARITY §2.4 / C9: v1 is bearer-only for every client (the provider would bind and emit `cnf`, which both v1 SDKs
+ *  reject). One standalone attempt row per refusal; actor = the session the guard validated, else anonymous. */
+async function denyDpop(clientId: unknown, session: { user: { id: string } } | null) {
+  // R2: a claimed id is recorded only when it fits the client-id grammar (CONTRACT §2): a target hint, not an authenticated
+  // identity. Anything else (NUL, oversize, arrays) is dropped, so the refusal still lands as one row and a 400.
+  const id = typeof clientId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(clientId) ? clientId : null
+  await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.dpop', $1, 'oauth.denied.dpop', $2)`,
+    [session ? `user:${session.user.id}` : "anonymous", id])
+  return badRequest("dpop_not_supported")
+}
+
 // The parts of Better Auth's endpoint context these guards read (its full generic type is not worth spelling out).
 type Ctx = {
   path?: string; body?: any; query?: any; method?: string; headers?: Headers; request?: Request
@@ -68,6 +80,7 @@ async function authorizeGuard(ctx: Ctx) {
   const direct = ctx.authorizeSettings === undefined // HTTP call; re-entries carry authorizeSettings
   const q = (direct && ctx.method === "POST" ? ctx.body : ctx.query) as Record<string, unknown> | undefined
   const session = await getSessionFromCtx(ctx as never).catch(() => null)
+  if (q?.dpop_jkt !== undefined) throw await denyDpop(q.client_id, session) // before sign-in, so it never enters signed state
   if (!session || !q?.client_id) return // not signed in: the provider sends the user to sign-in, no code yet
   if (!await activeUser(session.user.id)) throw badRequest("user_banned")
   const client = await one<{ redirectUris: unknown; disabled: boolean | null }>(
@@ -106,6 +119,11 @@ async function authorizeGuard(ctx: Ctx) {
  *  the P2 code-exchange test asserts hash parity for a fresh code, so a miss can only be an unknown/replayed token. */
 async function tokenGuard(ctx: Ctx) {
   const b = (ctx.body ?? {}) as Record<string, unknown>
+  if (ctx.headers?.has("dpop")) {
+    // No session is validated here, so the attempt is anonymous; the client id is as claimed (not authenticated).
+    const basic = /^Basic\s+(\S+)$/i.exec(ctx.headers.get("authorization") ?? "")?.[1]
+    throw await denyDpop(b.client_id ?? (basic ? Buffer.from(basic, "base64").toString().split(":", 1)[0] : undefined), null)
+  }
   const requested = await resources(ctx, b.resource)
   singleResource(requested)
   const target = (stored: string[]) => {
@@ -308,6 +326,16 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
 
 export const beforeHook = createAuthMiddleware(async (ctx) => {
   const c = ctx as unknown as Ctx
+  // R1: a signed oauth_query minted before this release can still carry dpop_jkt; consent would store it before the
+  // authorize re-entry refuses. Refuse it on every resume path (consent, continue, sign-in) before any provider write.
+  // r2 N1: only state that passes the provider's own verifier is refused and logged; anything else falls through to
+  // the provider's invalid_signature (no audit row for unverified input). r2 N2: the actor is the session the bridge
+  // already validated (actorCtx, read-only lookup), never a second getSession that could renew it.
+  const resumed = typeof c.body?.oauth_query === "string" ? new URLSearchParams(c.body.oauth_query) : null
+  if (resumed?.has("dpop_jkt") && await verifyOAuthQueryParams(c.body.oauth_query, ctx.context.secret)) {
+    const uid = actorCtx.getStore()?.userId
+    throw await denyDpop(resumed.get("client_id"), uid ? { user: { id: uid } } : null)
+  }
   if (ctx.path === "/oauth2/authorize") return authorizeGuard(c)
   if (ctx.path === "/oauth2/token") return tokenGuard(c)
   if (ctx.path?.startsWith("/organization/")) {
