@@ -52,7 +52,7 @@ def main():
     # Candidate images exist only for pre-merge QA migration: dispatch-only, never main, after the full gate.
     assert 'workflow_dispatch:' in candidate and all(s not in candidate for s in ('push:', 'pull_request:', 'tags:'))
     assert "needs.verify.result == 'success'" in candidate and "github.ref != 'refs/heads/main'" in candidate
-    assert '"$REPO:candidate-$GITHUB_SHA"' in candidate and candidate.count('id-token: write') == 1
+    assert '"$REPO:candidate-$GITHUB_SHA"' in candidate and candidate.count('id-token: write') == 2
     assert '--platform linux/arm64 "$IMAGE@$DIGEST" node' in image
     proofs = (root / 'test/proofs.test.ts').read_text()
     launch = next(l for l in proofs.splitlines() if 'await sh(["docker", "run"' in l)
