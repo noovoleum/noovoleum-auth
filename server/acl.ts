@@ -104,21 +104,10 @@ export async function migrate() {
     -- \`cli key rotate\`). A DB trigger, not just a grant, so an older image's grantRuntime (which re-grants DML on every
     -- table it does not know) cannot reopen it on rollback. Also: one kid namespace, and the published JWK's kid = row kid.
     -- r2 F1: owner comes from the trigger's own relation OID in pg_catalog (no name lookup a session temp object can
-    -- shadow), the search path is pinned, and only an explicit true passes (NULL refuses). r2 N1 / r3-1: issuer-wide kid
-    -- uniqueness is a primary key on an owner-only reservation table (concurrent owner writers serialize on the unique
-    -- index; the runtime role has no privilege on it, so unlike an advisory lock it cannot hold anything to stall them).
-    -- r4: the reservation lives in its own owner-only schema (no USAGE for anyone else), so an older image's
-    -- "grant ... on all tables in schema public" sweep on rollback can never reach it. The backfill first locks both
-    -- key tables (fixed order, writer-conflicting) so no concurrent rotation can commit between snapshot and trigger,
-    -- and refuses to proceed if a kid already exists in both tables.
-    create schema if not exists noov_keys;
-    revoke all on schema noov_keys from public;
-    create table if not exists noov_keys.signing_kid (kid text primary key);
-    lock table signing_key, signing_key_rsa in share row exclusive mode;
-    do $$ begin
-      if exists (select 1 from signing_key join signing_key_rsa using (kid)) then raise exception 'kid present in both signing tables'; end if;
-    end $$;
-    insert into noov_keys.signing_kid select kid from signing_key union select kid from signing_key_rsa on conflict do nothing;
+    -- shadow), the search path is pinned, and only an explicit true passes (NULL refuses). N1: a kid already in the
+    -- other key table is refused.
+    -- ponytail: the cross-table check is not race-proof against two concurrent owner inserts of the same kid; writers
+    -- are the operator CLI and migrate only, and kids are random UUIDs. Add a shared reservation if a third writer appears.
     create or replace function noov_key_identity() returns trigger language plpgsql
       set search_path = pg_catalog, pg_temp as $$
     begin
@@ -126,10 +115,9 @@ export async function migrate() {
         then raise exception 'only the migration role may write %', TG_TABLE_NAME; end if;
       if TG_OP in ('DELETE', 'TRUNCATE') then return OLD; end if;
       if NEW.public_jwk->>'kid' is distinct from NEW.kid then raise exception 'public_jwk kid must equal row kid'; end if;
-      if TG_OP = 'INSERT' or NEW.kid is distinct from OLD.kid then
-        begin insert into noov_keys.signing_kid (kid) values (NEW.kid);
-        exception when unique_violation then raise exception 'kid % already used', NEW.kid; end;
-      end if;
+      if exists (select 1 from public.signing_key where kid = NEW.kid and TG_TABLE_NAME <> 'signing_key')
+        or exists (select 1 from public.signing_key_rsa where kid = NEW.kid and TG_TABLE_NAME <> 'signing_key_rsa')
+        then raise exception 'kid % already used', NEW.kid; end if;
       return NEW;
     end $$;
     drop trigger if exists noov_key_identity on signing_key;
@@ -211,8 +199,7 @@ export async function grantRuntime() {
     grant select, insert, update, delete on all tables in schema public to ${role};
     grant usage, select on all sequences in schema public to ${role};
     revoke update, delete, truncate on audit_event, acl_audit, acl_change from ${role};
-    revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa from ${role};
-    revoke all on schema noov_keys from ${role};`)
+    revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa from ${role};`)
 }
 
 export async function audit(actor: string, what: string, detail: unknown) {

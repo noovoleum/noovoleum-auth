@@ -3003,17 +3003,8 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
             await expect(s.query(sql)).rejects.toThrow(/only the migration role/)
             expect((await s.query(`select count(*)::int n from pg_tables`)).rows[0].n).toBe(2) // still the shadowed session
           }
-        // r3-1 / r4: the kid reservation sits in an owner-only schema the public sweep never reaches; the runtime can
-        // neither read, change nor lock it to stall owner key writes, even with the pre-A grants restored.
-        for (const sql of [`select 1 from noov_keys.signing_kid`, `delete from noov_keys.signing_kid`]) await expect(s.query(sql)).rejects.toThrow(/permission denied/)
-        await s.query(`begin`)
-        await expect(s.query(`lock table noov_keys.signing_kid`)).rejects.toThrow(/permission denied/)
-        await s.query(`rollback`)
       } finally { s.release(true); await cli("migrate") } // the current migrate re-applies the narrowed grants (and must be idempotent)
-      expect((await q(`select has_table_privilege($1, 'signing_key', 'INSERT') ins, has_schema_privilege($1, 'noov_keys', 'USAGE') keys`, [APP_ROLE]))[0]).toEqual({ ins: false, keys: false })
-      // r4: every stored kid is reserved exactly once across both tables after migrate.
-      expect((await q(`select count(*)::int n from (select kid from signing_key union all select kid from signing_key_rsa) u
-        where kid not in (select kid from noov_keys.signing_kid)`))[0].n).toBe(0)
+      expect((await q(`select has_table_privilege($1, 'signing_key', 'INSERT') ins`, [APP_ROLE]))[0]).toEqual({ ins: false })
       expect((await (await fetch(`${BASE}/api/auth/jwks`)).json()).keys.some((k: { kid: string }) => k.kid.startsWith("evil"))).toBe(false)
       // N1: a JWK whose kid differs from its row, or a kid already used by the other table, is refused even for the owner.
       const ec = (await q(`select kid from signing_key limit 1`))[0].kid as string
