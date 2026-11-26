@@ -35,7 +35,7 @@ jobs:
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -er '.value')
           CREDS=$(aws sts assume-role-with-web-identity \
             --role-arn "arn:aws:iam::307946680298:role/GitHubActions-NonProd" \
-            --role-session-name "noovoleum-auth-candidate-$GITHUB_SHA" \
+            --role-session-name "auth-candidate-$GITHUB_SHA" \
             --web-identity-token "$OIDC" --duration-seconds 900)
           {
             echo "AWS_ACCESS_KEY_ID=$(jq -er '.Credentials.AccessKeyId' <<<"$CREDS")"
