@@ -3010,6 +3010,15 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
       const ec = (await q(`select kid from signing_key limit 1`))[0].kid as string
       await expect(qa(`insert into signing_key_rsa (kid, public_jwk, private_jwk, not_before) values ($1, $2, 'x', now() + interval '1 day')`, [ec, jwk(ec)])).rejects.toThrow(/already used/)
       await expect(qa(`insert into signing_key_rsa (kid, public_jwk, private_jwk, not_before) values ('row-kid', $1, 'x', now() + interval '1 day')`, [jwk("other-kid")])).rejects.toThrow(/must equal row kid/)
+      // r6: an ES256 write never touches signing_key_rsa (a rollback-restored runtime lock there cannot stall ES256 rotation).
+      const blocker = await app.connect()
+      await qa(`grant update on signing_key_rsa to ${APP_ROLE}`)
+      try {
+        await blocker.query(`begin; lock table signing_key_rsa in access exclusive mode`)
+        const kid = randomBytes(8).toString("hex"), ecJwk = JSON.stringify({ kty: "EC", kid, alg: "ES256", crv: "P-256", x: "x", y: "y" })
+        await qa(`set lock_timeout = '2s'; insert into signing_key (kid, public_jwk, private_jwk, not_before) values ('${kid}', '${ecJwk}', 'x', now() + interval '100 years'); reset lock_timeout`)
+        await qa(`delete from signing_key where kid = $1`, [kid])
+      } finally { await blocker.query(`rollback`).catch(() => {}); blocker.release(true); await qa(`revoke update on signing_key_rsa from ${APP_ROLE}`) }
     } finally { await app.end() }
   })
 })

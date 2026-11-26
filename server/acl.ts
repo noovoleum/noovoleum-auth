@@ -104,10 +104,12 @@ export async function migrate() {
     -- \`cli key rotate\`). A DB trigger, not just a grant, so an older image's grantRuntime (which re-grants DML on every
     -- table it does not know) cannot reopen it on rollback. Also: one kid namespace, and the published JWK's kid = row kid.
     -- r2 F1: owner comes from the trigger's own relation OID in pg_catalog (no name lookup a session temp object can
-    -- shadow), the search path is pinned, and only an explicit true passes (NULL refuses). N1: a kid already in the
-    -- other key table is refused.
-    -- ponytail: the cross-table check is not race-proof against two concurrent owner inserts of the same kid; writers
-    -- are the operator CLI and migrate only, and kids are random UUIDs. Add a shared reservation if a third writer appears.
+    -- shadow), the search path is pinned, and only an explicit true passes (NULL refuses). N1: an RSA kid already used
+    -- by an ES256 key is refused. The check runs on RSA writes only, so ES256 rotation never reads the RSA table: after
+    -- a pre-A rollback (which re-grants DML on signing_key_rsa) a runtime lock on that table cannot stall ES256 keys (r6).
+    -- ponytail: not race-proof against two concurrent owner writes of the same kid, and an ES256 insert is not checked
+    -- against RSA kids; writers are the operator CLI and migrate only, kids are random UUIDs. Add a shared reservation if
+    -- a writer that chooses or imports kids appears.
     create or replace function noov_key_identity() returns trigger language plpgsql
       set search_path = pg_catalog, pg_temp as $$
     begin
@@ -115,8 +117,7 @@ export async function migrate() {
         then raise exception 'only the migration role may write %', TG_TABLE_NAME; end if;
       if TG_OP in ('DELETE', 'TRUNCATE') then return OLD; end if;
       if NEW.public_jwk->>'kid' is distinct from NEW.kid then raise exception 'public_jwk kid must equal row kid'; end if;
-      if exists (select 1 from public.signing_key where kid = NEW.kid and TG_TABLE_NAME <> 'signing_key')
-        or exists (select 1 from public.signing_key_rsa where kid = NEW.kid and TG_TABLE_NAME <> 'signing_key_rsa')
+      if TG_TABLE_NAME = 'signing_key_rsa' and exists (select 1 from public.signing_key where kid = NEW.kid)
         then raise exception 'kid % already used', NEW.kid; end if;
       return NEW;
     end $$;
