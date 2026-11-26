@@ -99,7 +99,7 @@ async function signRaw(payload: JWTPayload, header?: { typ?: string; cty?: strin
   const { rows: [k] } = await pool.query<{ kid: string; private_jwk: string }>(
     `select kid, private_jwk from ${TABLE[alg]} where not_before <= now() order by not_before desc, created_at desc limit 1`)
   if (!k) throw new Error(`no eligible ${alg} signing key`) // never substitute another alg
-  let key = imported.get(k.kid)
-  if (!key) imported.set(k.kid, (key = await importJWK(JSON.parse(await symmetricDecrypt({ key: secret(), data: k.private_jwk })), alg)))
+  let key = imported.get(`${alg}:${k.kid}`)
+  if (!key) imported.set(`${alg}:${k.kid}`, (key = await importJWK(JSON.parse(await symmetricDecrypt({ key: secret(), data: k.private_jwk })), alg)))
   return new SignJWT(payload).setProtectedHeader({ ...header, alg, kid: k.kid }).sign(key)
 }

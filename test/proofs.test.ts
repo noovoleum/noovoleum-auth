@@ -2789,12 +2789,27 @@ describe("P20 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
     }
   })
 
-  test("the runtime role may only insert into signing_key_rsa: no update, delete or truncate", async () => {
+  test("runtime authority cannot publish, change or remove a signing key (review B1); kid identity is enforced (N1)", async () => {
     const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    const jwk = (kid: string) => JSON.stringify({ kty: "RSA", kid, alg: "RS256", n: "x", e: "AQAB" })
     try {
-      for (const sql of [`update signing_key_rsa set not_before = now()`, `delete from signing_key_rsa`, `truncate signing_key_rsa`])
-        await expect(app.query(sql)).rejects.toThrow(/permission denied/)
-      expect((await q(`select has_table_privilege($1, 'signing_key_rsa', 'INSERT') ins, has_table_privilege($1, 'signing_key_rsa', 'UPDATE') upd`, [APP_ROLE]))[0]).toEqual({ ins: true, upd: false })
+      for (const t of ["signing_key", "signing_key_rsa"]) {
+        for (const sql of [`insert into ${t} (kid, public_jwk, private_jwk, not_before) values ('evil', '${jwk("evil")}', 'x', now())`,
+          `update ${t} set not_before = now()`, `delete from ${t}`, `truncate ${t}`])
+          await expect(app.query(sql)).rejects.toThrow(/permission denied|only the migration role/)
+        expect((await q(`select has_table_privilege($1, $2, 'INSERT') ins, has_table_privilege($1, $2, 'SELECT') sel`, [APP_ROLE, t]))[0]).toEqual({ ins: false, sel: true })
+      }
+      // Rollback regression (M1): even if an older image's grantRuntime re-grants DML, the DB trigger still refuses.
+      await qa(`grant insert, update, delete on signing_key, signing_key_rsa to ${APP_ROLE}`)
+      try {
+        for (const t of ["signing_key", "signing_key_rsa"])
+          await expect(app.query(`insert into ${t} (kid, public_jwk, private_jwk, not_before) values ('evil2', '${jwk("evil2")}', 'x', now())`)).rejects.toThrow(/only the migration role/)
+      } finally { await qa(`revoke insert, update, delete on signing_key, signing_key_rsa from ${APP_ROLE}`) }
+      expect((await (await fetch(`${BASE}/api/auth/jwks`)).json()).keys.some((k: { kid: string }) => k.kid.startsWith("evil"))).toBe(false)
+      // N1: a JWK whose kid differs from its row, or a kid already used by the other table, is refused even for the owner.
+      const ec = (await q(`select kid from signing_key limit 1`))[0].kid as string
+      await expect(qa(`insert into signing_key_rsa (kid, public_jwk, private_jwk, not_before) values ($1, $2, 'x', now() + interval '1 day')`, [ec, jwk(ec)])).rejects.toThrow(/already used by the other key table/)
+      await expect(qa(`insert into signing_key_rsa (kid, public_jwk, private_jwk, not_before) values ('row-kid', $1, 'x', now() + interval '1 day')`, [jwk("other-kid")])).rejects.toThrow(/must equal row kid/)
     } finally { await app.end() }
   })
 })

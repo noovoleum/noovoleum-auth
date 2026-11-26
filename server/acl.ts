@@ -99,7 +99,29 @@ export async function migrate() {
     create table if not exists signing_key (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
       not_before timestamptz not null, created_at timestamptz not null default now());
     create table if not exists signing_key_rsa (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
-      not_before timestamptz not null, created_at timestamptz not null default now());`)
+      not_before timestamptz not null, created_at timestamptz not null default now());
+    -- Review B1/M1, N1: signing keys are written only by the role that owns the table (the migration role: bootstrap,
+    -- \`cli key rotate\`). A DB trigger, not just a grant, so an older image's grantRuntime (which re-grants DML on every
+    -- table it does not know) cannot reopen it on rollback. Also: one kid namespace, and the published JWK's kid = row kid.
+    create or replace function noov_key_identity() returns trigger language plpgsql as $$
+    begin
+      if not pg_has_role(current_user, (select tableowner from pg_tables where schemaname = TG_TABLE_SCHEMA and tablename = TG_TABLE_NAME), 'MEMBER')
+        then raise exception 'only the migration role may write %', TG_TABLE_NAME; end if;
+      if TG_OP in ('DELETE', 'TRUNCATE') then return OLD; end if;
+      if NEW.public_jwk->>'kid' is distinct from NEW.kid then raise exception 'public_jwk kid must equal row kid'; end if;
+      if exists (select 1 from signing_key where kid = NEW.kid and TG_TABLE_NAME <> 'signing_key')
+        or exists (select 1 from signing_key_rsa where kid = NEW.kid and TG_TABLE_NAME <> 'signing_key_rsa')
+        then raise exception 'kid % already used by the other key table', NEW.kid; end if;
+      return NEW;
+    end $$;
+    drop trigger if exists noov_key_identity on signing_key;
+    create trigger noov_key_identity before insert or update or delete on signing_key for each row execute function noov_key_identity();
+    drop trigger if exists noov_key_identity on signing_key_rsa;
+    create trigger noov_key_identity before insert or update or delete on signing_key_rsa for each row execute function noov_key_identity();
+    drop trigger if exists noov_key_truncate on signing_key;
+    create trigger noov_key_truncate before truncate on signing_key for each statement execute function noov_key_identity();
+    drop trigger if exists noov_key_truncate on signing_key_rsa;
+    create trigger noov_key_truncate before truncate on signing_key_rsa for each statement execute function noov_key_identity();`)
   await migrateEngine()
   await pool.query(AUDIT_TRIGGERS)
   // System-owned capabilities are code-defined, never an application-supplied manifest.
@@ -159,7 +181,9 @@ const AUDIT_TRIGGERS = `
   create trigger noov_audit after insert or update or delete on "${t}" for each row execute function noov_audit('${k}');`).join("\n")}`
 
 /** M6: the runtime role (APP_DB_ROLE) gets DML only. Schema, triggers and functions stay owned by the migration role
- *  that runs migrate(); audit_event is INSERT/SELECT only. No-op when the runtime role IS the migration role (dev). */
+ *  that runs migrate(); audit_event is INSERT/SELECT only. Signing keys are read-only to the runtime (review B1: JWKS
+ *  publishes every stored row, so an INSERT grant would let runtime SQL authority add a trusted key); only the
+ *  migration role writes them (bootstrap in migrate, `cli key rotate`). No-op when the runtime role IS the migration role (dev). */
 export async function grantRuntime() {
   const role = process.env.APP_DB_ROLE
   if (!role) return
@@ -169,8 +193,7 @@ export async function grantRuntime() {
     grant select, insert, update, delete on all tables in schema public to ${role};
     grant usage, select on all sequences in schema public to ${role};
     revoke update, delete, truncate on audit_event, acl_audit, acl_change from ${role};
-    revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa from ${role};
-    grant insert on signing_key, signing_key_rsa to ${role};`)
+    revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa from ${role};`)
 }
 
 export async function audit(actor: string, what: string, detail: unknown) {
