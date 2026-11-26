@@ -69,7 +69,7 @@ export function SignIn() {
         <Card className="bg-card">
           <CardHeader className="text-center">
             <CardTitle className="text-xl">{forced ? "Sign in again" : "Sign in"}</CardTitle>
-            <CardDescription>{forced ? "The app that sent you here needs you to confirm it's you." : client ? "Continue to the Noovoleum app that sent you here" : "Noovoleum and partner accounts"}</CardDescription>
+            <CardDescription className="text-balance">{forced ? "The app that sent you here needs you to confirm it's you." : client ? "Continue to the Noovoleum app that sent you here" : "Noovoleum and partner accounts"}</CardDescription>
           </CardHeader>
           <CardContent>
             <form
@@ -82,8 +82,8 @@ export function SignIn() {
             >
               <FieldGroup>
                 {forced && !mfa && (
-                  <Alert>
-                    <LockKeyhole className="text-tone-warning" />
+                  <Alert className="border-tone-warning/45 bg-tone-warning/8 [&>svg]:text-tone-warning">
+                    <LockKeyhole />
                     <AlertDescription>
                       <p>Enter your password, then your authenticator code. Staff SSO can't be used for this step.</p>
                       <p className="mt-1">SSO-only account? Return to the app, or ask a platform admin to set up a password and authenticator.</p>

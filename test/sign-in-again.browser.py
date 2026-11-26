@@ -77,13 +77,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + "/sign-in?" + base)
                 expect(page.get_by_text("Sign in again", exact=True)).to_have_count(0)
                 expect(page.get_by_text("Staff SSO can't be used", exact=False)).to_have_count(0)
+                expect(sso).to_be_visible()
+                if shots and width == 1440:
+                    page.screenshot(path=f"{shots}/sign-in-oauth-{width}-{theme}.png", full_page=True)
                 with page.expect_request("**/api/auth/sign-in/social") as social:
                     sso.click()
                 assert social.value.post_data_json == {
                     "provider": "authentik", "callbackURL": "/api/auth/oauth2/authorize?" + base, "oauth_query": base,
                 }, social.value.post_data_json
-                if shots and width == 1440:
-                    page.screenshot(path=f"{shots}/sign-in-oauth-{width}-{theme}.png", full_page=True)
+                expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
                 assert not errors, errors
                 page.close()
                 print(f"PASS {width} {theme}: forced local sign-in, TOTP step, SSO hidden; ordinary SSO keeps signed query", flush=True)
