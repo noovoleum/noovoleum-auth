@@ -2420,3 +2420,230 @@ describe("P16 engine vertical slices", () => {
     expect((await q(`select count(*)::int n from audit_event where tbl in ('acl_template','acl_attachment') and actor=$1`,[`user:${ids["owner@agrinas.test"]}`]))[0].n).toBeGreaterThan(0)
   },60000)
 })
+
+describe("P19 console R5: org audit log and registry refetch contract", () => {
+  const host = () => new URL(ORIGIN).host
+  const post = (jar: Jar, path: string, body: unknown) =>
+    req(host(), `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const orgAudit = (jar: Jar, org: string) => req(host(), `/v1/orgs/${org}/audit`, { jar, headers: { accept: "application/json" } })
+  const ceilingOf = async (org: string) => {
+    const rows = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [org])
+    const map: Record<string, string[]> = {}
+    for (const r of rows) (map[r.resource] ??= []).push(r.action)
+    return JSON.stringify(map)
+  }
+
+  test("org audit: tenant admins read only their org; members without management get 403; platform audit readers read any org", async () => {
+    const agr = await ORG("agrinas"), platform = await ORG("noovoleum")
+    const owner = await signIn(host(), "owner@agrinas.test"), staff = await signIn(host(), "staff@agrinas.test"), admin = await signIn(host(), "admin@noov.test")
+    const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
+    const savedCeiling = await ceilingOf(platform)
+    // Another org's rows exist, so the filter is what keeps them out.
+    expect((await q(`select count(*)::int n from acl_audit where detail->>'orgId'=$1`, [platform]))[0].n).toBeGreaterThan(0)
+    try {
+      const own = await orgAudit(owner, agr)
+      expect(own.status).toBe(200)
+      const rows = await own.json() as { at: string; detail: { orgId?: string } }[]
+      expect(rows.length).toBeGreaterThan(0)
+      expect(rows.every((r) => r.detail.orgId === agr)).toBe(true)
+      expect(rows.map((r) => r.at)).toEqual([...rows.map((r) => r.at)].sort().reverse())
+      // Owner of one tenant, nothing else: another org, the platform org and an unknown id all fail closed.
+      for (const other of [platform, "no-such-org"]) expect((await orgAudit(owner, other)).status).toBe(403)
+      // Member with an app role but no org management capability.
+      expect((await orgAudit(staff, agr)).status).toBe(403)
+      expect((await orgAudit({}, agr)).status).toBe(401)
+      // Platform audit reader, not an Agrinas member: any org, still only that org's rows.
+      if (adminMember) await qa(`update member set role='platform_owner' where id=$1`, [adminMember.id])
+      else await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values('p19-platform',$1,$2,'platform_owner',now())`, [platform, ids["admin@noov.test"]])
+      await cli("ceiling", "noovoleum", "{}")
+      expect((await orgAudit(admin, agr)).status).toBe(403) // platform role without the audit capability
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read"] }))
+      for (const org of [agr, platform]) {
+        const r = await orgAudit(admin, org)
+        expect(r.status).toBe(200)
+        expect((await r.json() as { detail: { orgId?: string } }[]).every((x) => x.detail.orgId === org)).toBe(true)
+      }
+    } finally {
+      if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
+      else await qa(`delete from member where id='p19-platform'`)
+      await cli("ceiling", "noovoleum", savedCeiling)
+    }
+  })
+
+  test("org audit: membership add/remove/role change and invitation create/cancel produce rows without invitation ids", async () => {
+    const agr = await ORG("agrinas"), platform = await ORG("noovoleum")
+    const owner = await signIn(host(), "owner@agrinas.test")
+    const since = (await q(`select now() t`))[0].t
+    const email = `r5-member-${randomBytes(4).toString("hex")}@agrinas.test`
+    await cli("user", email, "R5 Member")
+    await cli("member", "agrinas", email, "member") // native addMember (afterAddMember hook)
+    const [target] = await q(`select m.id from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email=$2`, [agr, email])
+    expect((await post(owner, "update-member-role", { organizationId: agr, memberId: target.id, role: "site_manager" })).status).toBe(200)
+    expect((await post(owner, "update-member-role", { organizationId: agr, memberId: target.id, role: "member" })).status).toBe(200)
+    const invited = await post(owner, "invite-member", { organizationId: agr, email: "r5-invitee@agrinas.test", role: "member" })
+    expect(invited.status).toBe(200)
+    const invitationId = (await invited.json()).id as string
+    expect((await post(owner, "cancel-invitation", { invitationId })).status).toBe(200)
+    // System path (operator console) writes the same row kinds.
+    const operator = await signIn(host(), "admin@noov.test")
+    const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
+    const savedCeiling = await ceilingOf(platform)
+    try {
+      if (adminMember) await qa(`update member set role='platform_owner' where id=$1`, [adminMember.id])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["read", "manage"] }))
+      const engine = (method: string, body?: unknown) => req(host(), `/v1/engine/orgs/${agr}/members/${target.id}`, { jar: operator, method, headers: { ...json(0), origin: ORIGIN }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+      expect((await engine("PATCH", { role: "admin" })).status).toBe(200)
+      expect((await engine("PATCH", { role: "member" })).status).toBe(200)
+    } finally {
+      if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
+      await cli("ceiling", "noovoleum", savedCeiling)
+    }
+    expect((await post(owner, "remove-member", { organizationId: agr, memberIdOrEmail: email })).status).toBe(200)
+    // Voluntary departure: Better Auth's /organization/leave skips afterRemoveMember; the after hook records it.
+    const leaver = `r5-leaver-${randomBytes(4).toString("hex")}@agrinas.test`
+    await cli("user", leaver, "R5 Leaver")
+    await cli("member", "agrinas", leaver, "member")
+    expect((await post(await signIn(host(), leaver), "leave", { organizationId: agr })).status).toBe(200)
+    const response = await orgAudit(owner, agr)
+    expect(response.status).toBe(200)
+    const rows = (await response.json() as { at: string; actor: string; what: string; detail: Record<string, unknown> }[]).filter((r) => r.at >= new Date(since).toISOString())
+    const kinds = rows.map((r) => r.what)
+    for (const what of ["member.add", "member.remove", "member.role", "invitation.create", "invitation.cancel"]) expect(kinds).toContain(what)
+    const ownerActor = `user:${ids["owner@agrinas.test"]}`
+    expect(rows.find((r) => r.what === "member.add" && r.detail.email === email)?.detail).toMatchObject({ orgId: agr, email, role: "member" })
+    expect(rows.find((r) => r.what === "member.remove" && r.detail.via !== "leave")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email } })
+    expect(rows.find((r) => r.what === "member.remove" && r.detail.via === "leave")).toMatchObject({ detail: { orgId: agr, email: leaver, role: "member" } })
+    expect(rows.filter((r) => r.what === "member.role" && r.actor === ownerActor).map((r) => [r.detail.previousRole, r.detail.role]))
+      .toEqual([["site_manager", "member"], ["member", "site_manager"]])
+    expect(rows.filter((r) => r.what === "member.role" && r.actor === `user:${ids["admin@noov.test"]}`).map((r) => [r.detail.previousRole, r.detail.role]))
+      .toEqual([["admin", "member"], ["member", "admin"]])
+    expect(rows.find((r) => r.what === "invitation.create")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: "r5-invitee@agrinas.test", role: "member" } })
+    expect(JSON.stringify(rows)).not.toContain(invitationId)
+  })
+
+  test("registry refetch: the console's if-match * pull, confirm diffs, hash/fetched readback and unsafe_registry code", async () => {
+    const admin = await signIn(host(), "admin@noov.test"), platform = await ORG("noovoleum")
+    const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
+    const savedCeiling = await ceilingOf(platform)
+    const call = (path: string, method = "GET", body?: unknown, extra: Record<string, string> = {}) =>
+      req(host(), `/v1/engine/apps/engineapp${path}`, { jar: admin, method, headers: { ...json(0), origin: ORIGIN, ...extra }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+    const detail = async () => (await call("")).json()
+    const manifest = (v: number, actions: string[]) => ({ manifest_version: v, display_name: "Engine", permissions: { box: { actions } } })
+    try {
+      if (adminMember) await qa(`update member set role='platform_owner' where id=$1`, [adminMember.id])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+      const before = await detail()
+      expect(before).toMatchObject({ has_manifest: true, registry_url: REG_SOURCE })
+      await registryMode("ok", manifest(20, ["read"]))
+      let r = await call("/pull", "POST", {}, { "if-match": "*" })
+      expect(r.status).toBe(409)
+      expect(await r.json()).toMatchObject({ code: "removal_unconfirmed", permissions: ["engineapp:box:write"] })
+      r = await call("/pull", "POST", { confirm_removals: ["engineapp:box:write"] }, { "if-match": "*" })
+      expect(r.status).toBe(200)
+      expect((await r.json()).etag).toEqual(expect.any(String))
+      const after = await detail()
+      expect(after.registry_hash).toBe(createHash("sha256").update(JSON.stringify(manifest(20, ["read"]))).digest("hex"))
+      expect(new Date(after.registry_fetched_at).getTime()).toBeGreaterThan(before.registry_fetched_at ? new Date(before.registry_fetched_at).getTime() - 1 : 0)
+      const catalog = await (await req(host(), "/v1/apps", { jar: admin })).json() as { app: string; permissions: string[] }[]
+      expect(catalog.find((a) => a.app === "engineapp")?.permissions).toEqual(["engineapp:box:read"])
+      await registryMode("ok", manifest(21, ["read", "write"]))
+      r = await call("/pull", "POST", {}, { "if-match": "*" })
+      expect(await r.json()).toMatchObject({ code: "restore_unconfirmed", permissions: ["engineapp:box:write"] })
+      expect((await call("/pull", "POST", { confirm_restores: ["engineapp:box:write"] }, { "if-match": "*" })).status).toBe(200)
+      r = await call("", "PATCH", { registry_url: "https://unpinned.test/.well-known/permissions.json" })
+      expect(r.status).toBe(400)
+      expect((await r.json()).code).toBe("unsafe_registry")
+      expect((await detail()).registry_url).toBe(REG_SOURCE)
+    } finally {
+      if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
+      await cli("ceiling", "noovoleum", savedCeiling)
+      await registryMode("ok", {})
+    }
+  })
+
+  test("custom permissions: admin-owned, union with the app manifest, survive registration and refetch, confirm removals", async () => {
+    const admin = await signIn(host(), "admin@noov.test"), owner = await signIn(host(), "owner@agrinas.test")
+    const platform = await ORG("noovoleum"), agr = await ORG("agrinas")
+    const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
+    const savedCeiling = await ceilingOf(platform)
+    const a = JSON.parse(await cli("app", "create", "customperm", "--audience", "https://customperm.test"))
+    const tok = (await token({ id: a.client_id, secret: a.client_secret }, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })).body.access_token
+    const sdk = { ...json(0), authorization: `Bearer ${tok}` }
+    const call = (path: string, method = "GET", body?: unknown, extra: Record<string, string> = {}, jar: Jar = admin) =>
+      req(host(), `/v1/engine/apps/customperm${path}`, { jar, method, headers: { ...json(0), origin: ORIGIN, ...extra }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+    const custom = (permissions: unknown, extra: Record<string, unknown> = {}, jar: Jar = admin) => call("/custom-permissions", "PUT", { permissions, ...extra }, {}, jar)
+    const manifest = (v: number, permissions: Record<string, string[]>) => ({ manifest_version: v, display_name: "Custom", permissions: Object.fromEntries(Object.entries(permissions).map(([r, actions]) => [r, { actions }])) })
+    const putManifest = async (body: unknown) => {
+      const current = await req(host(), "/v1/apps/customperm", { headers: sdk })
+      return req(host(), "/v1/apps/customperm", { method: "PUT", headers: { ...sdk, ...(current.ok ? { "if-match": current.headers.get("etag")! } : { "if-none-match": "*" }) }, body: JSON.stringify(body) })
+    }
+    const rows = async () => (await q<{ p: string }>(`select resource||':'||action p from acl_permission where app='customperm' order by 1`)).map((r) => r.p)
+    const catalog = async () => ((await (await req(host(), "/v1/apps", { jar: admin })).json()) as { app: string; permissions: string[] }[]).find((x) => x.app === "customperm")?.permissions
+    try {
+      if (adminMember) await qa(`update member set role='platform_owner' where id=$1`, [adminMember.id])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+      // Only current platform app managers; the tenant owner is refused before any write.
+      expect((await custom({ ops: { actions: ["export"] } }, {}, owner)).status).toBe(403)
+      // The manifest name rules apply; unknown fields and malformed confirmations are refused.
+      for (const bad of [{ Ops: { actions: ["export"] } }, { ops: { actions: ["Export"] } }, { "ops..x": { actions: ["read"] } }, { ops: { actions: "read" } },
+        { ops: { actions: ["read"], extra: 1 } }, { [`r${"x".repeat(32)}`]: { actions: ["read"] } }, "ops"]) {
+        const r = await custom(bad)
+        expect([r.status, (await r.json()).code]).toEqual([400, "invalid_request"])
+      }
+      expect((await call("/custom-permissions", "PUT", { permissions: {}, extra: 1 })).status).toBe(400)
+      expect((await custom({}, { confirm_removals: "all" })).status).toBe(400)
+      expect(await rows()).toEqual([])
+      // Added without any app manifest: in acl_permission and the catalog, so grantable.
+      let r = await custom({ ops: { actions: ["export"], description: "Export ops data" }, box: { actions: ["read"] } })
+      expect(r.status).toBe(200)
+      expect(await r.json()).toEqual({ app: "customperm", permissions: ["customperm:box:read", "customperm:ops:export"], manifest_permissions: [], custom_permissions: ["customperm:box:read", "customperm:ops:export"] })
+      expect(await rows()).toEqual(["customperm:box:read", "customperm:ops:export"])
+      expect(await catalog()).toEqual(["customperm:box:read", "customperm:ops:export"])
+      const audited = await q(`select actor, detail from acl_audit where what='app.custom_permissions' and detail->>'app'='customperm' order by at`)
+      expect(audited).toHaveLength(1)
+      expect(audited[0]).toMatchObject({ actor: `user:${ids["admin@noov.test"]}`, detail: { app: "customperm", removed: [], restored: [] } })
+      // App registration (SDK PUT) that omits them keeps them; a manifest removal of a perm that is also custom keeps it.
+      expect((await putManifest(manifest(1, { box: ["read", "write"] }))).status).toBe(200)
+      expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export"])
+      expect((await putManifest(manifest(2, { box: ["write"] }))).status).toBe(200) // no removal confirmation needed
+      expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export"])
+      // Refetch from /.well-known/permissions.json also keeps them.
+      expect((await call("", "PATCH", { registry_url: REG_SOURCE })).status).toBe(200)
+      await registryMode("ok", manifest(3, { box: ["write"], reports: ["read"] }))
+      expect((await call("/pull", "POST", {}, { "if-match": "*" })).status).toBe(200)
+      expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export", "customperm:reports:read"])
+      // The app-owned manifest read is unchanged: only what the app registered.
+      const own = await req(host(), "/v1/apps/customperm", { headers: sdk })
+      expect(own.status).toBe(200)
+      expect((await own.json()).permissions).toEqual({ box: { actions: ["write"] }, reports: { actions: ["read"] } })
+      // The console detail splits both sources.
+      const detail = await (await call("")).json()
+      expect(detail.manifest_permissions).toEqual({ box: { actions: ["write"] }, reports: { actions: ["read"] } })
+      expect(detail.custom_permissions).toEqual({ box: { actions: ["read"] }, ops: { actions: ["export"], description: "Export ops data" } })
+      // Removing a custom perm a role still grants needs confirmation and is audited and tombstoned.
+      await qa(`insert into "organizationRole" (id, "organizationId", role, permission, "createdAt") values ('custom-role',$1,'custom_role',$2,now())`, [agr, JSON.stringify({ "customperm:ops": ["export"] })])
+      r = await custom({ box: { actions: ["read"] } })
+      expect(r.status).toBe(409)
+      expect(await r.json()).toMatchObject({ code: "removal_unconfirmed", permissions: ["customperm:ops:export"] })
+      expect(await rows()).toContain("customperm:ops:export")
+      r = await custom({ box: { actions: ["read"] } }, { confirm_removals: ["customperm:ops:export"] })
+      expect(r.status).toBe(200)
+      expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:reports:read"])
+      expect((await q(`select 1 from acl_tombstone where app='customperm' and permission='customperm:ops:export'`)).length).toBe(1)
+      const last = (await q(`select actor, detail from acl_audit where what='app.custom_permissions' and detail->>'app'='customperm' order by at desc limit 1`))[0]
+      expect(last).toMatchObject({ actor: `user:${ids["admin@noov.test"]}`, detail: { removed: ["customperm:ops:export"], custom_permissions: { box: { actions: ["read"] } } } })
+      // Dropping a custom perm keeps it when the manifest also has it (box:write); clearing all stores null.
+      expect((await custom({ box: { actions: ["write"] } }, { confirm_removals: ["customperm:box:read"] })).status).toBe(200)
+      expect((await custom({}, {})).status).toBe(200)
+      expect(await rows()).toEqual(["customperm:box:write", "customperm:reports:read"])
+      expect((await q(`select custom_permissions from acl_app where app='customperm'`))[0].custom_permissions).toBeNull()
+      // Reserved apps stay refused.
+      expect((await req(host(), "/v1/engine/apps/auth/custom-permissions", { jar: admin, method: "PUT", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ permissions: {} }) })).status).toBe(400)
+    } finally {
+      await qa(`delete from "organizationRole" where id='custom-role'`)
+      if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
+      await cli("ceiling", "noovoleum", savedCeiling)
+      await registryMode("ok", {})
+    }
+  })
+})

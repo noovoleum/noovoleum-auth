@@ -21,6 +21,7 @@ Engine extension namespace `/v1/engine` (all responses `no-store`):
 | POST `/apps/{app}/rotate-secret` | `{}` → new secret once; previous remains valid | Current platform capability; serialized, pending rotation rejects |
 | POST `/apps/{app}/revoke-old` | `{}` → `{ok:true}` | Current platform capability |
 | POST `/apps/{app}/pull` | CAS headers and optional `confirm_removals`/`confirm_restores` → `{body,etag}` | Current platform capability rechecked under write lock |
+| PUT `/apps/{app}/custom-permissions` | `{permissions:{resource:{actions,description?}},confirm_removals?,confirm_restores?}` → `{app,permissions,manifest_permissions,custom_permissions}`. Effective catalog = app manifest ∪ custom; registration and refetch never remove custom permissions | Same; audited as `app.custom_permissions` |
 | GET `/orgs/{org}/templates` | `{items:[{id,name,permissions,version}]}` | Exact-org owner/admin or current platform operator |
 | PUT `/orgs/{org}/templates/{id}` | `{name,permissions:string[],version}`; create=1, update=previous+1 | Same, within every ceiling, no reserved or approval-owned write permissions |
 | GET/DELETE `/orgs/{org}/templates/{id}` | Explicit attachment list / delete template and cascade attachments | Same |

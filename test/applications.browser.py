@@ -107,6 +107,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             page.route("**/v1/engine/apps**", engine)
 
+            def dismiss_toasts():
+                # Toasts pause while hovered, so close them instead of waiting; on phones they cover the Credentials buttons.
+                # Stacked toasts sit behind each other, so press Close programmatically rather than with the pointer.
+                page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
+                expect(page.locator("[data-slot=toast]")).to_have_count(0)
+
             def shot(name):
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if screenshots:
@@ -217,12 +223,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.unroute("**/api/auth/two-factor/verify-totp", verify_enrollment)
             page.goto(origin + "/applications")
             expect(page.get_by_role("heading", name="Applications", exact=True)).to_be_visible()
-            expect(page.get_by_text("System · all organizations", exact=True)).to_be_visible()
+            expect(page.get_by_title("System · all organizations", exact=True)).to_be_visible()
             partner = page.get_by_role("link", name="Partner Portal", exact=True)
             expect(partner).to_be_visible()
             expect(page.get_by_text("Disabled", exact=True)).to_have_count(1)
-            if width > 800:
-                expect(page.get_by_text("Platform owner", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Account menu", exact=True).click()
+            expect(page.get_by_role("menu").get_by_text("Platform owner", exact=True)).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(page.get_by_role("menu")).to_have_count(0)
             shot("applications")
             search = page.get_by_role("searchbox", name="Search by app ID or client ID")
             search.fill("absent")
@@ -235,10 +243,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Client secret", exact=True)).to_have_count(0)
             expect(page.get_by_role("heading", name="Branding", exact=True)).to_be_visible()
             shot("client-management")
-            page.get_by_role("checkbox", name="email", exact=True).uncheck()
-            page.get_by_role("button", name="Save scopes", exact=True).click()
-            expect(page.get_by_text("openid, offline_access, profile", exact=True)).to_be_visible()
-            assert writes[-1] == ("PATCH", "partner-portal", {"scopes": ["profile"]})
             page.get_by_role("button", name="Upload icon", exact=True).scroll_into_view_if_needed()
             shot("client-branding")
             icon_input = page.get_by_label("App icon", exact=True)
@@ -249,6 +253,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(icon).not_to_have_attribute("src", old_src)
             page.wait_for_function("src => [...document.images].some(img => img.getAttribute('src') !== src && img.getAttribute('src')?.startsWith(src) && img.complete && img.naturalWidth > 0)", arg=old_src)
             assert len(set(icon_gets)) == 2
+            # Scopes and credentials live on the OAuth tab.
+            page.get_by_role("navigation", name="Application sections").get_by_role("link", name="OAuth", exact=True).click()
+            expect(page.get_by_role("heading", name="OAuth / OIDC", exact=True)).to_be_visible()
+            page.get_by_role("checkbox", name="email", exact=True).uncheck()
+            page.get_by_role("button", name="Save scopes", exact=True).click()
+            expect(page.get_by_text("openid, offline_access, profile", exact=True)).to_be_visible()
+            assert writes[-1] == ("PATCH", "partner-portal", {"scopes": ["profile"]})
+            # On phones the "Application updated" toast sits over Credentials, now right below the scopes form.
+            dismiss_toasts()
             credentials = page.get_by_role("region", name="Credentials")
             credentials.get_by_role("button", name="Rotate secret", exact=True).click()
             confirmation = credentials.get_by_role("group", name="Confirm credential change")
@@ -276,10 +289,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert len(held_reads) == 1, "Reconnect started a detail read during the secret handoff"
             page.unroute(detail_url, hold_detail)
             verify_copy(credentials.get_by_role("button", name="Copy secret", exact=True), rotated_placeholder)
-            expect(page.get_by_role("button", name="Save branding", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Save scopes", exact=True)).to_be_disabled()
             credentials.scroll_into_view_if_needed()
             shot("rotation-copy")
             assert not rotation_refreshes, "Client detail refreshed before Copy/Done finished"
+            dismiss_toasts()
             credentials.get_by_role("button", name="Done", exact=True).click()
             expect(page.get_by_text(rotated_placeholder, exact=True)).to_have_count(0)
             assert [action for _, action, _ in writes if action.endswith(('/rotate-secret', '/revoke-old'))] == ["partner-portal/rotate-secret"]
@@ -287,7 +301,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 warning = page.get_by_role("alert").filter(has_text="Could not refresh this application.")
                 expect(warning).to_be_visible()
                 expect(credentials.get_by_text("Rotation status could not be refreshed.", exact=True)).to_be_visible()
-                expect(page.get_by_role("button", name="Save branding", exact=True)).to_be_disabled()
+                expect(page.get_by_role("button", name="Save scopes", exact=True)).to_be_disabled()
                 flags["rotation_refresh_status"] = 0
                 warning.get_by_role("button", name="Retry", exact=True).click()
                 expect(warning).to_have_count(0)
@@ -338,7 +352,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="sample-oauth", exact=True)).to_be_visible()
             expect(page.get_by_text(placeholder, exact=True)).to_have_count(0)
             page.goto(origin + "/orgs/cedar/members")
-            expect(page.get_by_text("Organization · Cedar Logistics", exact=True)).to_be_visible()
+            expect(page.get_by_title("Organization · Cedar Logistics", exact=True)).to_be_visible()
             expect(page.get_by_text("Your organization role: Admin", exact=True)).to_be_visible()
             shot("members")
             page.keyboard.press("Control+k")
@@ -365,18 +379,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.get_by_role("button", name="Retry", exact=True).click()
                 expect(partner).to_be_visible()
                 if width > 800:
-                    page.get_by_role("button", name="Choose organization", exact=True).click()
-                    page.get_by_role("menuitem", name="Cedar Logistics admin", exact=True).click()
-                    expect(page.get_by_text("Organization · Cedar Logistics", exact=True)).to_be_visible()
+                    page.get_by_title("System · all organizations", exact=True).click()
+                    page.get_by_role("option", name="Cedar Logistics admin", exact=True).click()
+                    expect(page.get_by_title("Organization · Cedar Logistics", exact=True)).to_be_visible()
                     page.go_back()
-                    expect(page.get_by_text("System · all organizations", exact=True)).to_be_visible()
+                    expect(page.get_by_title("System · all organizations", exact=True)).to_be_visible()
             authority.update(platformOwner=False, appManage=False)
             page.goto(origin + "/applications")
             expect(partner).to_be_visible()
             expect(page.get_by_role("link", name="Register application", exact=True)).to_have_count(0)
             expect(page.get_by_text("Platform owner", exact=True)).to_have_count(0)
             shot("applications-viewer")
-            page.goto(origin + "/applications/clients/partner-portal")
+            page.goto(origin + "/applications/clients/partner-portal/oauth")
             expect(credentials.get_by_text("Two secrets are currently valid.", exact=False)).to_be_visible()
             for label in ("Rotate secret", "Revoke previous secret", "Copy secret"):
                 expect(credentials.get_by_role("button", name=label, exact=True)).to_have_count(0)
