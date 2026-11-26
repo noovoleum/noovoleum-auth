@@ -2986,10 +2986,11 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
           await expect(app.query(sql)).rejects.toThrow(/permission denied|only the migration role/)
         expect((await q(`select has_table_privilege($1, $2, 'INSERT') ins, has_table_privilege($1, $2, 'SELECT') sel`, [APP_ROLE, t]))[0]).toEqual({ ins: false, sel: true })
       }
-      // Rollback regression (M1): even if an older image's grantRuntime re-grants DML, the DB trigger still refuses,
-      // including when the session shadows catalog names with its own temp objects (r2 F1). One checked-out client so
-      // every refusal runs in the shadowed session (r3-2).
-      await qa(`grant insert, update, delete on signing_key, signing_key_rsa to ${APP_ROLE}`)
+      // Rollback regression (M1): replay the pre-A image's grantRuntime sweep (DML on every public table); the DB trigger
+      // still refuses, including when the session shadows catalog names with its own temp objects (r2 F1). One
+      // checked-out client so every refusal runs in the shadowed session (r3-2).
+      const PRE_A_SWEEP = `grant usage on schema public to ${APP_ROLE}; grant select, insert, update, delete on all tables in schema public to ${APP_ROLE}`
+      await qa(PRE_A_SWEEP)
       const s = await app.connect()
       try {
         await s.query(`create temp table pg_tables as select 'public'::name schemaname, t::name tablename, current_user::name tableowner
@@ -3002,12 +3003,17 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
             await expect(s.query(sql)).rejects.toThrow(/only the migration role/)
             expect((await s.query(`select count(*)::int n from pg_tables`)).rows[0].n).toBe(2) // still the shadowed session
           }
-        // r3-1: the kid reservation is owner-only; the runtime can neither read nor hold it to stall owner key writes.
-        await expect(s.query(`select 1 from signing_kid`)).rejects.toThrow(/permission denied/)
+        // r3-1 / r4: the kid reservation sits in an owner-only schema the public sweep never reaches; the runtime can
+        // neither read, change nor lock it to stall owner key writes, even with the pre-A grants restored.
+        for (const sql of [`select 1 from noov_keys.signing_kid`, `delete from noov_keys.signing_kid`]) await expect(s.query(sql)).rejects.toThrow(/permission denied/)
         await s.query(`begin`)
-        await expect(s.query(`lock table signing_kid`)).rejects.toThrow(/permission denied/)
+        await expect(s.query(`lock table noov_keys.signing_kid`)).rejects.toThrow(/permission denied/)
         await s.query(`rollback`)
-      } finally { s.release(true); await qa(`revoke insert, update, delete on signing_key, signing_key_rsa from ${APP_ROLE}`) }
+      } finally { s.release(true); await cli("migrate") } // the current migrate re-applies the narrowed grants (and must be idempotent)
+      expect((await q(`select has_table_privilege($1, 'signing_key', 'INSERT') ins, has_schema_privilege($1, 'noov_keys', 'USAGE') keys`, [APP_ROLE]))[0]).toEqual({ ins: false, keys: false })
+      // r4: every stored kid is reserved exactly once across both tables after migrate.
+      expect((await q(`select count(*)::int n from (select kid from signing_key union all select kid from signing_key_rsa) u
+        where kid not in (select kid from noov_keys.signing_kid)`))[0].n).toBe(0)
       expect((await (await fetch(`${BASE}/api/auth/jwks`)).json()).keys.some((k: { kid: string }) => k.kid.startsWith("evil"))).toBe(false)
       // N1: a JWK whose kid differs from its row, or a kid already used by the other table, is refused even for the owner.
       const ec = (await q(`select kid from signing_key limit 1`))[0].kid as string

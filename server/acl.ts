@@ -107,8 +107,18 @@ export async function migrate() {
     -- shadow), the search path is pinned, and only an explicit true passes (NULL refuses). r2 N1 / r3-1: issuer-wide kid
     -- uniqueness is a primary key on an owner-only reservation table (concurrent owner writers serialize on the unique
     -- index; the runtime role has no privilege on it, so unlike an advisory lock it cannot hold anything to stall them).
-    create table if not exists signing_kid (kid text primary key);
-    insert into signing_kid select kid from signing_key union select kid from signing_key_rsa on conflict do nothing;
+    -- r4: the reservation lives in its own owner-only schema (no USAGE for anyone else), so an older image's
+    -- "grant ... on all tables in schema public" sweep on rollback can never reach it. The backfill first locks both
+    -- key tables (fixed order, writer-conflicting) so no concurrent rotation can commit between snapshot and trigger,
+    -- and refuses to proceed if a kid already exists in both tables.
+    create schema if not exists noov_keys;
+    revoke all on schema noov_keys from public;
+    create table if not exists noov_keys.signing_kid (kid text primary key);
+    lock table signing_key, signing_key_rsa in share row exclusive mode;
+    do $$ begin
+      if exists (select 1 from signing_key join signing_key_rsa using (kid)) then raise exception 'kid present in both signing tables'; end if;
+    end $$;
+    insert into noov_keys.signing_kid select kid from signing_key union select kid from signing_key_rsa on conflict do nothing;
     create or replace function noov_key_identity() returns trigger language plpgsql
       set search_path = pg_catalog, pg_temp as $$
     begin
@@ -117,7 +127,7 @@ export async function migrate() {
       if TG_OP in ('DELETE', 'TRUNCATE') then return OLD; end if;
       if NEW.public_jwk->>'kid' is distinct from NEW.kid then raise exception 'public_jwk kid must equal row kid'; end if;
       if TG_OP = 'INSERT' or NEW.kid is distinct from OLD.kid then
-        begin insert into public.signing_kid (kid) values (NEW.kid);
+        begin insert into noov_keys.signing_kid (kid) values (NEW.kid);
         exception when unique_violation then raise exception 'kid % already used', NEW.kid; end;
       end if;
       return NEW;
@@ -202,7 +212,7 @@ export async function grantRuntime() {
     grant usage, select on all sequences in schema public to ${role};
     revoke update, delete, truncate on audit_event, acl_audit, acl_change from ${role};
     revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa from ${role};
-    revoke all on signing_kid from ${role};`)
+    revoke all on schema noov_keys from ${role};`)
 }
 
 export async function audit(actor: string, what: string, detail: unknown) {
