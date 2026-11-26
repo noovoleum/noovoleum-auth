@@ -84,7 +84,8 @@ export async function assertOffer(q: Record<string, unknown>) {
   singleResource(requested)
   if (requested.some((r) => MACHINE_AUDIENCES.includes(r))) throw invalidTarget("machine audience")
   for (const r of requested) {
-    if (!(await one(`select 1 from "oauthClientResource" where "clientId" = $1 and "resourceId" = $2`, [q.client_id, r]))) throw badRequest("invalid resource")
+    if (!(await one(`select 1 from "oauthClientResource" l join "oauthResource" res on res.identifier = l."resourceId" and not coalesce(res.disabled, false)
+      where l."clientId" = $1 and l."resourceId" = $2`, [q.client_id, r]))) throw badRequest("invalid resource")
   }
   return { redirect, requested }
 }
@@ -362,8 +363,11 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
     await setShouldSkipSessionRefresh(true)
     // r1 M3: the decision applies to the account the page showed (consent-context `binding`). A session switched in
     // another tab is refused before any provider write, with no audit row; the page reloads its facts.
+    // r2 M1: enforced only when the header is sent, so native callers that never saw the page keep the provider's
+    // body contract (the header is a stale-page check, not an authorization; session + signature still apply).
     const uid = actorCtx.getStore()?.userId
-    if (uid && c.headers?.get("x-noov-consent-user") !== uid)
+    const shown = c.headers?.get("x-noov-consent-user")
+    if (uid && shown != null && shown !== uid)
       throw new APIError("CONFLICT", { error: "account_changed", error_description: "The signed-in account changed. Reload the consent page." })
   }
   if (ctx.path === "/oauth2/authorize") return authorizeGuard(c)

@@ -26,8 +26,12 @@ const signedQuery = () => location.search.slice(1)
  *  else (other schemes, "//host", malformed) is the error state, never a navigation. */
 const navigable = (u: unknown) => {
   if (typeof u !== "string" || u.startsWith("//") || u.startsWith("/\\")) return null
-  if (u.startsWith("/")) return new URL(u, location.origin).origin === location.origin ? u : null
-  return URL.canParse(u) && ["https:", "http:"].includes(new URL(u).protocol) ? u : null
+  try {
+    const t = new URL(u, location.origin) // one parse (no URL.canParse: older Safari/Firefox in the build target lack it)
+    if (u.startsWith("/")) return t.origin === location.origin ? t.href : null
+    // Absolute only: input that resolves differently with and without a base (e.g. "https:host") is ambiguous, refused.
+    return ["https:", "http:"].includes(t.protocol) && new URL(u).href === t.href ? t.href : null
+  } catch { return null }
 }
 const TITLE = "text-xl leading-none font-semibold outline-none"
 
@@ -66,6 +70,7 @@ export function Consent() {
       const r = await fetch("/api/auth/oauth2/consent", { method: "POST",
         headers: { "content-type": "application/json", "x-noov-consent-user": ctx.binding },
         body: JSON.stringify({ accept, oauth_query: signedQuery() }) })
+      if (r.status === 401) return location.replace(`/sign-in?${signedQuery()}`) // signed out in another tab: sign in again, same offer
       const j = (await r.json().catch(() => ({}))) as { url?: unknown; error?: string; message?: string; error_description?: string }
       const next = r.ok ? navigable(j.url) : null
       if (next) return location.assign(next)

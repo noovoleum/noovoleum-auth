@@ -122,10 +122,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 with page.expect_navigation(url="https://rp.test/cb?code=c1&state=s"):
                     page.get_by_role("button", name="Allow", exact=True).click()
 
-                # the navigation sink refuses a non-http(s), protocol-relative, malformed or missing url: error state, no navigation
+                # r2 M2: a browser without URL.canParse (Safari < 17, Firefox < 115) still returns to the app
+                cp = browser.new_page(viewport={"width": width, "height": height}, color_scheme=theme)
+                cp.add_init_script("delete URL.canParse")
+                cp.route("**/v1/consent-context?*", lambda route: route.fulfill(json=FACTS))
+                cp.route("**/api/auth/oauth2/consent", lambda route: route.fulfill(json={"redirect": True, "url": "https://rp.test/cb?code=c2"}))
+                cp.route("https://rp.test/**", lambda route: route.fulfill(content_type="text/html", body="<title>rp</title>"))
+                cp.goto(url)
+                assert cp.evaluate("typeof URL.canParse") == "undefined"
+                with cp.expect_navigation(url="https://rp.test/cb?code=c2"):
+                    cp.get_by_role("button", name="Allow", exact=True).click()
+                cp.close()
+
+                # the navigation sink refuses a non-http(s), protocol-relative, base-ambiguous (same scheme, no //), malformed or missing url: error state, no navigation
                 def reply(bad):
                     return lambda route: route.fulfill(json={"redirect": True, **({"url": bad} if bad else {})})
-                for bad in ["javascript:alert(1)", "//evil.test/x", "data:text/html,x", "not a url", None]:
+                for bad in ["javascript:alert(1)", "//evil.test/x", "data:text/html,x", "not a url", "http:evil.test/x", None]:
                     page.unroute("**/api/auth/oauth2/consent")
                     page.route("**/api/auth/oauth2/consent", reply(bad))
                     page.goto(url)
@@ -187,6 +199,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert page.url == url, page.url
                 expect(page.get_by_role("button", name="Not you?", exact=True)).to_be_enabled()
                 page.unroute("**/api/auth/sign-out")
+
+                # signed out in another tab after the facts loaded: a decision's 401 resumes sign-in with the same offer
+                page.unroute("**/api/auth/oauth2/consent")
+                page.route("**/api/auth/oauth2/consent", lambda route: route.fulfill(status=401, json={"code": "UNAUTHORIZED"}))
+                page.goto(url)
+                page.get_by_role("button", name="Deny", exact=True).click()
+                expect(page).to_have_url(origin + "/sign-in?" + query)
+                page.unroute("**/api/auth/oauth2/consent")
 
                 # Not you? signs out and returns to sign-in with the same signed query
                 page.route("**/api/auth/sign-out", lambda route: route.fulfill(json={"success": True}))

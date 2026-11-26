@@ -2820,7 +2820,9 @@ describe("P20 OIDC parity: bridge-owned metadata, DPoP refusal, consent mutators
     for (const path of ["/api/auth/oauth2/consent", "/api/auth/oauth2/continue", "/api/auth/sign-in/email"]) {
       const r = await req(A_HOST, path, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` },
         body: JSON.stringify({ accept: true, postLogin: true, email: "staff@agrinas.test", password: PW, oauth_query: forged }) })
-      expect([path, (await r.text()).includes("dpop_not_supported")]).toEqual([path, false])
+      const text = await r.text()
+      expect([path, text.includes("dpop_not_supported")]).toEqual([path, false])
+      if (path.endsWith("/consent")) expect(text).toContain("invalid_signature") // reaches the provider's own verifier
     }
     expect(await dpopRows(since)).toEqual([])
   })
@@ -3250,8 +3252,12 @@ describe("P23 OIDC P1-A consent: consent-context facts, deny audit, stored conse
       await refused("callback removed after signing", await context(signed))
       await qa(`update "oauthClient" set "redirectUris"=$2, disabled=true where "clientId"=$1`, [mutable.id, JSON.stringify([mutable.redirect])])
       await refused("client disabled", await context(signed))
+      await qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [mutable.id])
+      await qa(`update "oauthResource" set disabled=true where identifier=$1`, [new URLSearchParams(signed).get("resource")])
+      await refused("resource disabled", await context(signed))
     } finally {
       await qa(`update "oauthClient" set "redirectUris"=$2, disabled=false where "clientId"=$1`, [mutable.id, JSON.stringify([mutable.redirect])])
+      await qa(`update "oauthResource" set disabled=false where identifier=$1`, [new URLSearchParams(signed).get("resource")])
     }
     expect((await context(signed)).status).toBe(200)
     await refused("unknown client", await context(await resign(signed, Number(new URLSearchParams(signed).get("exp")), { client_id: "p23-unknown" })))
@@ -3270,8 +3276,8 @@ describe("P23 OIDC P1-A consent: consent-context facts, deny audit, stored conse
     const shown = await (await context(offer, CANON(), sw)).json() as { binding?: string }
     Object.assign(sw, other.jar) // another tab signed in as a different account; this page still shows the first
     const [codes, since] = [await codeRows(), await lastAudit()]
-    // The page sends the binding it was shown (the first account), or none at all; both are refused before any write.
-    for (const user of [uid, null]) {
+    // The page sends the binding it was shown (the first account); it is refused before any write.
+    for (const user of [uid]) {
       const r = await decide(true, offer, { jar: sw, user })
       expect([String(user), r.status, (await r.json()).error]).toEqual([String(user), 409, "account_changed"])
     }
@@ -3285,6 +3291,15 @@ describe("P23 OIDC P1-A consent: consent-context facts, deny audit, stored conse
     expect([now.binding, now.user.email]).toEqual([other.uid, other.email])
     expect(new URL((await (await decide(true, offer, { jar: sw, user: now.binding })).json()).url).searchParams.get("code")).toBeTruthy()
     expect(await consents(other.uid)).toHaveLength(1)
+  })
+
+  test("r2 M1: a native decision without the page's header keeps the provider contract (code for the session user)", async () => {
+    const p = await person("native")
+    const offer = (await authz({}, { jar: p.jar })).search.slice(1)
+    const r = await decide(true, offer, { jar: p.jar, user: null })
+    expect(r.status).toBe(200)
+    expect(new URL((await r.json()).url).searchParams.get("code")).toBeTruthy()
+    expect(await consents(p.uid)).toHaveLength(1)
   })
 
   test("r1 M4: a provider-issued offer requesting a UserInfo claim its scope does not cover discloses that claim's row", async () => {

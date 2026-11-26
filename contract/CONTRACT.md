@@ -312,7 +312,8 @@ the issuer is identical everywhere.
   `claims.userinfo` names map onto the same rows), the target app's display name, the signed-in user and an account
   `binding`. An offer that is no longer eligible (callback removed, client disabled, no app access) gets no facts. Allow
   and Deny POST `{accept, oauth_query}` to `/api/auth/oauth2/consent` with `x-noov-consent-user: <binding>` (a switched
-  account gets 409 `account_changed` and the page reloads) and follow the returned `url`. Stored consent is reused;
+  account gets 409 `account_changed` and the page reloads; native callers that omit the header keep the provider's
+  contract, still bound to the session and the signed offer) and follow the returned `url`. Stored consent is reused;
   `prompt=consent` always shows the page. Accept is audited as
   `oauth.consent` on the `oauthConsent` row; deny writes one `oauth.consent.denied` attempt row. P1 serves the context
   on the canonical host only; the alias-host page moves with the `/auth/ui/*` template.
