@@ -6,14 +6,12 @@ import readme from "../README.md" with { type: "text" }
 import consoleDoc from "../contract/CONSOLE.md" with { type: "text" }
 import engineDoc from "../contract/ENGINE-IMPLEMENTATION.md" with { type: "text" }
 import foundation from "../contract/NONPROD-FOUNDATION.md" with { type: "text" }
-import handover from "../contract/PANDU-DESIGN-HANDOVER.md" with { type: "text" }
-import publication from "../contract/PANDU-DESIGN-HANDOVER-PUBLICATION.md" with { type: "text" }
 import appControl from "../contract/APP-CONTROL-DRAFT.md" with { type: "text" }
 
 const headers = { "cache-control": "private, no-store", "x-content-type-options": "nosniff" }
 const media: Record<string,string> = { js: "text/javascript", css: "text/css", woff: "font/woff", woff2: "font/woff2", svg: "image/svg+xml", png: "image/png" }
 const documents = Object.entries({ "Repository operations": readme, "Console contract": consoleDoc, "Authorization engine": engineDoc,
-  "Nonprod foundation": foundation, "Design handover": handover, "Handover publication": publication, "App control draft": appControl })
+  "Nonprod foundation": foundation, "App control draft": appControl })
   .map(([title, content], i) => ({ slug: `internal-${i}`, title, category: "Internal", content }))
 
 export async function developer(path: string, requestHeaders: Headers) {
