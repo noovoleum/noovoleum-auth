@@ -428,8 +428,12 @@ const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async ()
     [offer.get("client_id")])).rows[0]
   if (!client) return expired()
   // r1 M1: the same read-only eligibility the authorize re-entry applies (current redirect, linked resource, app access).
+  // r3 M1: a disabled resource gets no facts here; authorize leaves it to the provider (invalid_target to the callback).
   const eligible = await assertOffer({ client_id: offer.get("client_id"), redirect_uri: offer.get("redirect_uri"), resource: offer.getAll("resource") })
-    .then(async ({ requested }) => await hasAppAccess(s.user.id, requested) ? requested : null, () => null)
+    .then(async ({ requested }) => {
+      const live = await pool.query(`select 1 from "oauthResource" where identifier = any($1) and not coalesce(disabled, false)`, [requested])
+      return live.rowCount === requested.length && await hasAppAccess(s.user.id, requested) ? requested : null
+    }, () => null)
   if (!eligible) return expired()
   const redirect = offer.get("redirect_uri")!
   const app = (await pool.query<{ name: string }>(

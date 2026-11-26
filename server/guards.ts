@@ -84,8 +84,7 @@ export async function assertOffer(q: Record<string, unknown>) {
   singleResource(requested)
   if (requested.some((r) => MACHINE_AUDIENCES.includes(r))) throw invalidTarget("machine audience")
   for (const r of requested) {
-    if (!(await one(`select 1 from "oauthClientResource" l join "oauthResource" res on res.identifier = l."resourceId" and not coalesce(res.disabled, false)
-      where l."clientId" = $1 and l."resourceId" = $2`, [q.client_id, r]))) throw badRequest("invalid resource")
+    if (!(await one(`select 1 from "oauthClientResource" where "clientId" = $1 and "resourceId" = $2`, [q.client_id, r]))) throw badRequest("invalid resource")
   }
   return { redirect, requested }
 }

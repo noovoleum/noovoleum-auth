@@ -3255,6 +3255,10 @@ describe("P23 OIDC P1-A consent: consent-context facts, deny audit, stored conse
       await qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [mutable.id])
       await qa(`update "oauthResource" set disabled=true where identifier=$1`, [new URLSearchParams(signed).get("resource")])
       await refused("resource disabled", await context(signed))
+      // r3 M1: authorize still reaches the provider, which sends invalid_target to the registered callback (RFC 8707)
+      const back = await authz({}, { client: mutable })
+      expect([back.origin + back.pathname, back.searchParams.get("error"), back.searchParams.has("code")])
+        .toEqual([mutable.redirect, "invalid_target", false])
     } finally {
       await qa(`update "oauthClient" set "redirectUris"=$2, disabled=false where "clientId"=$1`, [mutable.id, JSON.stringify([mutable.redirect])])
       await qa(`update "oauthResource" set disabled=false where identifier=$1`, [new URLSearchParams(signed).get("resource")])
