@@ -25,7 +25,8 @@ def reject(fn, *args):
 def main():
     contract = (root / '.github/workflows/contract.yml').read_text()
     image = (root / '.github/workflows/image.yml').read_text()
-    for text in (contract, image):
+    candidate = (root / '.github/workflows/candidate-image.yml').read_text()
+    for text in (contract, image, candidate):
         assert 'continue-on-error' not in text
         actions = re.findall(r'uses: (\S+)', text)
         assert all(a == './.github/workflows/contract.yml' or re.fullmatch(r'actions/(checkout|upload-artifact)@[0-9a-f]{40}', a) for a in actions)
@@ -48,6 +49,10 @@ def main():
     assert 'overwrite: true' in image and 'if-no-files-found: error' in image
     assert 'group: image-${{ github.sha }}' in image and 'cancel-in-progress: false' in image
     assert '--tag "$IMAGE:sha-$SOURCE_SHA"' in image
+    # Candidate images exist only for pre-merge QA migration: dispatch-only, never main, after the full gate.
+    assert 'workflow_dispatch:' in candidate and all(s not in candidate for s in ('push:', 'pull_request:', 'tags:'))
+    assert "needs.verify.result == 'success'" in candidate and "github.ref != 'refs/heads/main'" in candidate
+    assert '"$REPO:candidate-$GITHUB_SHA"' in candidate and candidate.count('id-token: write') == 1
     assert '--platform linux/arm64 "$IMAGE@$DIGEST" node' in image
     proofs = (root / 'test/proofs.test.ts').read_text()
     launch = next(l for l in proofs.splitlines() if 'await sh(["docker", "run"' in l)
