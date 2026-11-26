@@ -158,9 +158,14 @@ def check(image, platform):
             '--network', network, '-p', '127.0.0.1::3998', *docker_env(runtime), image)
         port = run('docker', 'port', app, '3998/tcp').rsplit(':', 1)[1]
         base = 'http://127.0.0.1:' + port
+        # Never follow redirects: every probed path must answer 200 itself (a redirect raises HTTPError).
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+        direct = urllib.request.build_opener(NoRedirect)
 
         def get(path, accept='application/json'):
-            with urllib.request.urlopen(urllib.request.Request(base + path, headers={'Accept': accept}), timeout=3) as r:
+            with direct.open(urllib.request.Request(base + path, headers={'Accept': accept}), timeout=3) as r:
                 assert r.status == 200
                 return r.read()
 
