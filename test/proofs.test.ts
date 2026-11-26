@@ -2779,24 +2779,58 @@ describe("P20 OIDC parity: bridge-owned metadata, DPoP refusal, consent mutators
     expect((await req(CANON(), METADATA[0]!, { method: "POST" })).status).not.toBe(200)
   })
 
-  test("review R1+R2: DPoP in a resumed oauth_query is refused before consent is stored; malformed client ids still log one row", async () => {
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
-    const consents = async () => Number((await q(`select count(*)::int n from "oauthConsent" where "userId"=$1`, [ids["staff@agrinas.test"]]))[0].n)
-    const before = await consents(), since = await lastAudit()
-    const oauth_query = new URLSearchParams({ client_id: nexus.id, redirect_uri: nexus.redirect, scope: "openid", dpop_jkt: "x", exp: "9999999999", sig: "x" }).toString()
+  // A continuation signed exactly as the pre-release provider would have signed it (same canonicalization and HMAC),
+  // so the refusal proof exercises a verifiable query, not one that already fails the signature check.
+  const signContinuation = async (fields: Record<string, string>) => {
+    const { makeSignature } = await import("better-auth/crypto")
+    const p = new URLSearchParams({ ...fields, exp: String(Math.floor(Date.now() / 1000) + 600), ba_iat: String(Date.now()) })
+    for (const k of [...new Set([...p.keys(), "ba_param"])].sort()) p.append("ba_param", k)
+    const canon = new URLSearchParams([...p.entries()].sort(([a, x], [b, y]) => (a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0)))
+    p.set("sig", await makeSignature(canon.toString(), env.BETTER_AUTH_SECRET!))
+    return p.toString()
+  }
+
+  test("review R1 / r2 N2: a verified continuation carrying dpop_jkt is refused before consent; consent and session rows unchanged", async () => {
+    const email = `p20c-${randomBytes(4).toString("hex")}@agrinas.test`
+    await cli("user", email, "P20 consent")
+    const uid = (await q(`select id from "user" where email=$1`, [email]))[0].id as string
+    const jar = await signIn(A_HOST, email)
+    const consent = async () => q(`select scopes, "updatedAt" from "oauthConsent" where "userId"=$1 order by id`, [uid])
+    const sessions = async () => q(`select id, "expiresAt", "updatedAt" from session where "userId"=$1 order by id`, [uid])
+    // Age the session past updateAge so any getSession on this request would renew it (r2 N2 would show as a change).
+    await qa(`update session set "updatedAt" = now() - interval '2 days', "expiresAt" = now() + interval '5 days' where "userId"=$1`, [uid])
+    const [c0, s0, codes0, since] = [await consent(), await sessions(), await codeRows(), await lastAudit()]
+    const oauth_query = await signContinuation({ response_type: "code", client_id: nexus.id, redirect_uri: nexus.redirect, scope: "openid",
+      state: "st", code_challenge: pkce().challenge, code_challenge_method: "S256", resource: AUD, dpop_jkt: randomBytes(32).toString("base64url") })
     for (const path of ["/api/auth/oauth2/consent", "/api/auth/oauth2/continue"]) {
-      const r = await req(A_HOST, path, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ accept: true, oauth_query }) })
+      const r = await req(A_HOST, path, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ accept: true, postLogin: true, oauth_query }) })
       expect([path, r.status, (await r.json()).error_description]).toEqual([path, 400, "dpop_not_supported"])
     }
-    expect(await consents()).toBe(before)
-    expect(await dpopRows(since)).toEqual([0, 1].map(() => ({ actor: `user:${ids["staff@agrinas.test"]}`, operation: "oauth.denied.dpop", row_id: nexus.id })))
-    // R2: a NUL or over-long claimed client_id is not recorded, but the refusal is still a 400 with exactly one row.
+    expect(await consent()).toEqual(c0)
+    expect(await sessions()).toEqual(s0)
+    expect(await codeRows()).toBe(codes0)
+    expect(await dpopRows(since)).toEqual([0, 1].map(() => ({ actor: `user:${uid}`, operation: "oauth.denied.dpop", row_id: nexus.id })))
+  })
+
+  test("r2 N1: an unverified oauth_query carrying dpop_jkt gets the provider's own refusal and no audit row", async () => {
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const forged = new URLSearchParams({ client_id: nexus.id, redirect_uri: nexus.redirect, scope: "openid", dpop_jkt: "x", exp: "9999999999", sig: "x" }).toString()
+    const since = await lastAudit()
+    for (const path of ["/api/auth/oauth2/consent", "/api/auth/oauth2/continue", "/api/auth/sign-in/email"]) {
+      const r = await req(A_HOST, path, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` },
+        body: JSON.stringify({ accept: true, postLogin: true, email: "staff@agrinas.test", password: PW, oauth_query: forged }) })
+      expect([path, (await r.text()).includes("dpop_not_supported")]).toEqual([path, false])
+    }
+    expect(await dpopRows(since)).toEqual([])
+  })
+
+  test("review R2: a NUL or over-long claimed client_id is not recorded; still a 400 with exactly one row", async () => {
     for (const bad of ["a\u0000b", "x".repeat(65)]) {
-      const since2 = await lastAudit()
+      const since = await lastAudit()
       const r = await req(CANON(), "/api/auth/oauth2/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", dpop: "x" },
         body: new URLSearchParams({ grant_type: "client_credentials", client_id: bad }) })
       expect([r.status, (await r.json()).error]).toEqual([400, "invalid_request"])
-      expect(await dpopRows(since2)).toEqual([{ actor: "anonymous", operation: "oauth.denied.dpop", row_id: null }])
+      expect(await dpopRows(since)).toEqual([{ actor: "anonymous", operation: "oauth.denied.dpop", row_id: null }])
     }
   })
 })

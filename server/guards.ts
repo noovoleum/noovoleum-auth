@@ -6,6 +6,7 @@
 import { createHash, timingSafeEqual } from "node:crypto"
 import { createLocalJWKSet, jwtVerify } from "jose"
 import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api"
+import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { activeUser, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
 import { chains, orgAccess, pathCeiling, roleGuard, platformOrgId } from "./acl.ts"
 import { issuer, jwks, origin } from "./keys.ts"
@@ -327,8 +328,14 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
   const c = ctx as unknown as Ctx
   // R1: a signed oauth_query minted before this release can still carry dpop_jkt; consent would store it before the
   // authorize re-entry refuses. Refuse it on every resume path (consent, continue, sign-in) before any provider write.
+  // r2 N1: only state that passes the provider's own verifier is refused and logged; anything else falls through to
+  // the provider's invalid_signature (no audit row for unverified input). r2 N2: the actor is the session the bridge
+  // already validated (actorCtx, read-only lookup), never a second getSession that could renew it.
   const resumed = typeof c.body?.oauth_query === "string" ? new URLSearchParams(c.body.oauth_query) : null
-  if (resumed?.has("dpop_jkt")) throw await denyDpop(resumed.get("client_id"), await getSessionFromCtx(ctx as never).catch(() => null))
+  if (resumed?.has("dpop_jkt") && await verifyOAuthQueryParams(c.body.oauth_query, ctx.context.secret)) {
+    const uid = actorCtx.getStore()?.userId
+    throw await denyDpop(resumed.get("client_id"), uid ? { user: { id: uid } } : null)
+  }
   if (ctx.path === "/oauth2/authorize") return authorizeGuard(c)
   if (ctx.path === "/oauth2/token") return tokenGuard(c)
   if (ctx.path?.startsWith("/organization/")) {
