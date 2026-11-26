@@ -3,7 +3,7 @@
 //   §7.1/§7.3 refresh refused after ban, after the session ended, and when authTime is older than 90 days
 //   §3.6 / CONSOLE §0  reserved platform_* roles only in the platform org, only by staff managers
 //   §8.0.3 two concurrently valid client secrets (storeClientSecret.verify)
-import { createHash, timingSafeEqual } from "node:crypto"
+import { createHash, createHmac, hkdfSync, timingSafeEqual } from "node:crypto"
 import { createLocalJWKSet, jwtVerify } from "jose"
 import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api"
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
@@ -64,9 +64,111 @@ async function denyDpop(clientId: unknown, session: { user: { id: string } } | n
   return badRequest("dpop_not_supported")
 }
 
+// ---- OIDC-PARITY §2.2 / C11: forced re-authentication ---------------------------------------------------------------
+/** The fields `noov_mark` binds, in MAC order. Each is a scalar wire string on the direct request. */
+const BOUND = ["client_id", "redirect_uri", "state", "code_challenge", "noov_fresh_after", "noov_local", "noov_max_age"] as const
+const LOCAL_VERIFY = new Set(["/two-factor/verify-totp", "/two-factor/verify-otp", "/two-factor/verify-backup-code"])
+const noStore = { "cache-control": "no-store" }
+/** HMAC under a key label no earlier release used, so neither a caller nor a pre-release signer can mint a valid mark. */
+const markOf = (secret: string, q: Record<string, unknown>) =>
+  createHmac("sha256", Buffer.from(hkdfSync("sha256", secret, "", "noov-authz-v1", 32)))
+    .update(JSON.stringify(BOUND.map((k) => [k, q[k] ?? null]))).digest("base64url")
+const markValid = (secret: string, q: Record<string, unknown>) => {
+  const got = Buffer.from(typeof q.noov_mark === "string" ? q.noov_mark : ""), want = Buffer.from(markOf(secret, q))
+  return got.length === want.length && timingSafeEqual(got, want)
+}
+
+/** session.create.before: `local` only for a password sign-in, or a second-factor verify in the sign-in challenge branch
+ *  (signed two-factor cookie, no session-token cookie at all, even an empty one). Every other creator, and no endpoint
+ *  context, is null. Decided from the request alone: no session lookup. */
+export async function sessionAuthMethod(ctx: any): Promise<"local" | null> {
+  if (ctx?.path === "/sign-in/email") return "local"
+  if (!LOCAL_VERIFY.has(ctx?.path) || typeof ctx.getSignedCookie !== "function") return null
+  // A cookie with an empty value is what a browser no longer sends after the provider expires it; treat it as absent.
+  const names = (ctx.headers?.get?.("cookie") ?? ctx.request?.headers?.get?.("cookie") ?? "").split(";")
+    .map((c: string) => c.trim()).filter((c: string) => !c.endsWith("=")).map((c: string) => c.split("=", 1)[0])
+  if (names.includes(ctx.context.authCookies.sessionToken.name)) return null
+  return (await ctx.getSignedCookie(ctx.context.createAuthCookie("two_factor").name, ctx.context.secret)) ? "local" : null
+}
+
+/** HTTP bridge, before Better Auth parses /oauth2/authorize. The form parser keeps only the last value of a repeated key
+ *  (better-call utils.mjs:33) and the guard sees parsed fields, so a repeated bound key is refused here, on the raw query or
+ *  a clone of the form body. response_mode other than exactly one `query` (the only mode advertised) is a 400 at Auth. */
+export async function authorizeWireCheck(web: Request): Promise<Response | null> {
+  const p = web.method === "POST" ? new URLSearchParams(await web.clone().text().catch(() => "")) : new URL(web.url).searchParams
+  const modes = p.getAll("response_mode")
+  if (modes.length && (modes.length !== 1 || modes[0] !== "query"))
+    return Response.json({ error: "invalid_request", error_description: "unsupported response_mode" }, { status: 400, headers: noStore })
+  const dup = BOUND.find((k) => p.getAll(k).length > 1)
+  if (!dup) return null
+  const once = (k: string) => (p.getAll(k).length === 1 ? p.get(k)! : undefined)
+  const [id, redirect] = [once("client_id"), once("redirect_uri")]
+  const client = id && redirect ? await one<{ redirectUris: unknown; disabled: boolean | null }>(
+    `select "redirectUris", disabled from "oauthClient" where "clientId" = $1`, [id]) : undefined
+  const trusted = !!client && !client.disabled && col(client.redirectUris).includes(redirect!)
+  const url = new URL(trusted ? redirect! : `${issuer}/error`)
+  url.searchParams.set("error", "invalid_request")
+  url.searchParams.set("error_description", `duplicate ${dup}`)
+  if (trusted) {
+    if (once("state") !== undefined) url.searchParams.set("state", once("state")!)
+    url.searchParams.set("iss", issuer)
+  }
+  return web.headers.get("sec-fetch-mode") === "cors" || web.headers.get("accept")?.includes("application/json")
+    ? Response.json({ redirect: true, url: url.toString() }, { headers: noStore })
+    : new Response(null, { status: 302, headers: { location: url.toString(), ...noStore } })
+}
+
+/** Direct authorize request (signed in or not): drop caller noov_* keys, write the freshness requirement and the mark.
+ *  Mutates the parsed object in place: it is the one the provider validates and signs (better-call passes it by reference). */
+function requireFreshness(q: Record<string, unknown>, secret: string, session: { session: { createdAt: Date | string } } | null) {
+  if (BOUND.some((k) => q[k] !== undefined && typeof q[k] !== "string")) throw badRequest("invalid bound parameter")
+  // The provider stores the z.url() form; a value that changes under parsing would not be the value signed (§2.2).
+  if (typeof q.redirect_uri === "string" && q.redirect_uri.trim().replace(/[\t\n\r]/g, "") !== q.redirect_uri) throw badRequest("invalid redirect_uri")
+  for (const k of Object.keys(q)) if (k.startsWith("noov_")) delete q[k]
+  const now = Date.now()
+  const prompts = typeof q.prompt === "string" ? q.prompt.split(" ").map((p) => p.trim()) : []
+  // Same reading as the provider's maxAgeSchema (Number of the trimmed string, non-negative integer); anything else it refuses.
+  const n = typeof q.max_age === "string" && q.max_age.trim() ? Number(q.max_age.trim()) : NaN
+  const maxAge = Number.isInteger(n) && n >= 0 ? n : undefined
+  const age = session ? now - new Date(session.session.createdAt).getTime() : Infinity
+  // max_age=0 is only a forced local sign-in, never a zero-length age limit (R8-01). The 1 s margin keeps this decision
+  // no looser than the provider's own max_age check a moment later, so a login redirect it sends always carries noov_local.
+  if (prompts.includes("login") || (maxAge !== undefined && (maxAge === 0 || !(age <= maxAge * 1000 - 1000)))) {
+    q.noov_fresh_after = String(now)
+    q.noov_local = "1"
+  }
+  if (maxAge) q.noov_max_age = String(maxAge)
+  q.noov_mark = markOf(secret, q)
+}
+
+/** Every re-entry (post-login, consent, continue): a valid mark, then the signed requirement at this decision, against
+ *  facts this server wrote (session createdAt + authMethod, read from the row, not from a renewing lookup). */
+async function freshEnough(q: Record<string, unknown>, secret: string, sessionId: string) {
+  if (!markValid(secret, q)) return false
+  const s = await one<{ createdAt: Date; authMethod: string | null }>(`select "createdAt", "authMethod" from session where id = $1`, [sessionId])
+  if (!s) return false
+  const created = new Date(s.createdAt).getTime()
+  if (q.noov_fresh_after !== undefined && !(created >= Number(q.noov_fresh_after))) return false
+  if (q.noov_local !== undefined && (q.noov_local !== "1" || s.authMethod !== "local")) return false
+  if (q.noov_max_age !== undefined && !(Date.now() - created <= Number(q.noov_max_age) * 1000)) return false
+  return true
+}
+
+/** Error back to a validated redirect, in the provider's handleRedirect shape (authorize-*.mjs:8075). */
+function redirectError(ctx: Ctx, redirect: string, q: Record<string, unknown>, error: string, description: string) {
+  const url = new URL(redirect)
+  url.searchParams.set("error", error)
+  url.searchParams.set("error_description", description)
+  if (q.state) url.searchParams.set("state", String(q.state))
+  url.searchParams.set("iss", issuer)
+  const json = ctx.request?.headers.get("sec-fetch-mode") === "cors" || ctx.headers?.get("accept")?.includes("application/json")
+  if (json) return ctx.json({ redirect: true, url: url.toString() })
+  throw ctx.redirect(url.toString())
+}
+
 // The parts of Better Auth's endpoint context these guards read (its full generic type is not worth spelling out).
 type Ctx = {
-  path?: string; body?: any; query?: any; method?: string; headers?: Headers; request?: Request
+  path?: string; body?: any; query?: any; method?: string; headers?: Headers; request?: Request; context: { secret: string }
   authorizeSettings?: unknown; json: (b: unknown) => unknown; redirect: (url: string) => Error
 }
 
@@ -81,6 +183,8 @@ async function authorizeGuard(ctx: Ctx) {
   const q = (direct && ctx.method === "POST" ? ctx.body : ctx.query) as Record<string, unknown> | undefined
   const session = await getSessionFromCtx(ctx as never).catch(() => null)
   if (q?.dpop_jkt !== undefined) throw await denyDpop(q.client_id, session) // before sign-in, so it never enters signed state
+  // §2.2: the direct request (signed in or not) carries its freshness requirement and mark into every signed redirect.
+  if (direct && q?.client_id) requireFreshness(q, ctx.context.secret, session)
   if (!session || !q?.client_id) return // not signed in: the provider sends the user to sign-in, no code yet
   if (!await activeUser(session.user.id)) throw badRequest("user_banned")
   const client = await one<{ redirectUris: unknown; disabled: boolean | null }>(
@@ -88,6 +192,13 @@ async function authorizeGuard(ctx: Ctx) {
   if (!client || client.disabled) throw badRequest("invalid client")
   const redirect = String(q.redirect_uri ?? "")
   if (!col(client.redirectUris).includes(redirect)) throw badRequest("invalid redirect_uri")
+  // Re-entries only take verified state (the provider's signed oauth_query or its own server context), so the refusal
+  // row is written after the signature check, never for unverified input; the actor is the session already resolved.
+  if (!direct && !await freshEnough(q, ctx.context.secret, session.session.id)) {
+    await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.login_required', $1, 'oauth.denied.login_required', $2)`,
+      [`user:${session.user.id}`, String(q.client_id)])
+    return redirectError(ctx, redirect, q, "login_required", "authentication required")
+  }
   const requested = input(q.resource) // authorize has no cloneRequest: the provider sees exactly the parsed values
   // §6.2: resource is required; user flows never target a machine audience (M1); one application resource (§4.3.1).
   if (!requested.length) throw invalidTarget("resource is required")

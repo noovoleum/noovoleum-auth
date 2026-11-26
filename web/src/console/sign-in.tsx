@@ -4,7 +4,7 @@ import { useEffect, useState } from "react"
 import { getSetup } from "./setup"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
-import { ShieldCheck } from "lucide-react"
+import { LockKeyhole, ShieldCheck } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Field, FieldDescription, FieldGroup, FieldLabel, FieldSeparator } from "@/components/ui/field"
@@ -20,6 +20,8 @@ const resumeAuthorize = () => {
   for (const k of ["sig", "exp", "ba_iat", "ba_pl", "ba_param"]) q.delete(k)
   return `/api/auth/oauth2/authorize?${q}`
 }
+/** OIDC-PARITY §2.2: the server signed a forced local sign-in into this query (prompt=login or an unmet max_age). */
+const forcedLocal = () => new URLSearchParams(signedQuery()).get("noov_local") === "1"
 
 async function post(path: string, body: Record<string, unknown>) {
   const q = signedQuery()
@@ -40,7 +42,8 @@ export function SignIn() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
   const client = new URLSearchParams(signedQuery()).get("client_id")
-  const sso = AsyncResult.isSuccess(meta) && meta.value.sso
+  const forced = !!client && forcedLocal()
+  const sso = AsyncResult.isSuccess(meta) && meta.value.sso && !forced
   const [setup, setSetup] = useState(false)
   useEffect(() => {
     const controller = new AbortController()
@@ -65,8 +68,8 @@ export function SignIn() {
         </a>
         <Card className="bg-card">
           <CardHeader className="text-center">
-            <CardTitle className="text-xl">Sign in</CardTitle>
-            <CardDescription>{client ? "Continue to the Noovoleum app that sent you here" : "Noovoleum and partner accounts"}</CardDescription>
+            <CardTitle className="text-xl">{forced ? "Sign in again" : "Sign in"}</CardTitle>
+            <CardDescription>{forced ? "The app that sent you here needs you to confirm it's you." : client ? "Continue to the Noovoleum app that sent you here" : "Noovoleum and partner accounts"}</CardDescription>
           </CardHeader>
           <CardContent>
             <form
@@ -78,11 +81,21 @@ export function SignIn() {
               }}
             >
               <FieldGroup>
+                {forced && !mfa && (
+                  <Alert>
+                    <LockKeyhole className="text-tone-warning" />
+                    <AlertDescription>
+                      <p>Enter your password, then your authenticator code. Staff SSO can't be used for this step.</p>
+                      <p className="mt-1">SSO-only account? Return to the app, or ask a platform admin to set up a password and authenticator.</p>
+                    </AlertDescription>
+                  </Alert>
+                )}
                 {!mfa && sso && (
                   <>
                     <Field>
+                      {/* §2.2: keep the signed query (mark included); the provider resumes the oauth_query it verified. */}
                       <Button variant="outline" type="button" disabled={busy}
-                        onClick={() => run(() => post("/sign-in/social", { provider: AsyncResult.isSuccess(meta) ? meta.value.ssoProvider : "authentik", callbackURL: resumeAuthorize() }))}>
+                        onClick={() => run(() => post("/sign-in/social", { provider: AsyncResult.isSuccess(meta) ? meta.value.ssoProvider : "authentik", callbackURL: client ? `/api/auth/oauth2/authorize?${signedQuery()}` : "/" }))}>
                         <ShieldCheck /> Noovoleum staff SSO
                       </Button>
                     </Field>
@@ -104,7 +117,7 @@ export function SignIn() {
                   <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>
                 )}
                 <Field>
-                  <Button type="submit" disabled={busy}>{busy ? "Signing in…" : mfa ? "Verify and sign in" : "Sign in"}</Button>
+                  <Button type="submit" disabled={busy}>{busy ? "Signing in…" : mfa ? "Verify and sign in" : forced ? "Continue" : "Sign in"}</Button>
                   {mfa ? <a className="text-center text-sm underline" href={location.pathname + location.search}>Start over</a> : <FieldDescription className="text-center">No self sign-up. Your org admin invites you.</FieldDescription>}
                 </Field>
               </FieldGroup>

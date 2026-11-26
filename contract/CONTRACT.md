@@ -305,6 +305,13 @@ the issuer is identical everywhere.
 - Because the login page sits on the same domain, the user never leaves it.
 - Template steps: password, TOTP, passkey, email OTP, password reset, staff SSO (one button →
   `idp=authentik`, or the configured staff IdP, e.g. `zitadel` in dev), and consent. First-party clients skip consent.
+- **Forced re-authentication** (OIDC-PARITY §2.2). `prompt=login`, `max_age=0`, or a `max_age` the current
+  session does not satisfy needs a fresh **local** sign-in (password, plus TOTP when enrolled) made after the
+  request. Staff SSO cannot satisfy it in v1: such requests return `error=login_required` and no code, as does
+  `prompt=none` without a usable session. A positive `max_age` is rechecked when the code is issued, so a
+  session that ages past it on the consent page also gets `login_required`. `auth_time` is the local session's
+  creation time. Authorize refuses a repeated `client_id`, `redirect_uri`, `state` or `code_challenge`
+  (`invalid_request`) and any `response_mode` other than `query` (HTTP 400 at Auth).
 - The template is themed per client (logo, product name, accent) from client metadata, and is served
   only on allow-listed Noovoleum hosts.
 

@@ -13,7 +13,7 @@ import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoPr
 import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling } from "./acl.ts"
 import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
-import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { authorizeWireCheck, evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { engine } from "./engine.ts"
 import { appOverview } from "./my-apps.ts"
@@ -217,6 +217,11 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
     // B1: the URL-normalized path is authoritative; never hand a metadata path to the provider's unpoliced onRequest.
     const meta = METADATA.get(url.pathname.replace(/\/+$/, "") as `/${string}`)
     if (meta) return HttpServerResponse.fromWeb(yield* db(() => metadataResponse(meta, web.method)))
+    // OIDC-PARITY §2.2: repeated bound keys and response_mode are refused on the wire, before Better Auth parses anything.
+    if (url.pathname === "/api/auth/oauth2/authorize") {
+      const refused = yield* db(() => authorizeWireCheck(web))
+      if (refused) return HttpServerResponse.fromWeb(refused)
+    }
     const res = yield* db(async () => {
       const s = await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } })
       if (s && url.pathname !== "/api/auth/sign-out" && !await activeUser(s.user.id)) {
