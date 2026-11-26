@@ -13,7 +13,7 @@ import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoPr
 import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling } from "./acl.ts"
 import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
-import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { engine } from "./engine.ts"
 import { appOverview } from "./my-apps.ts"
@@ -462,6 +462,23 @@ const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async ()
     user: { name: s.user.name, email: s.user.email }, binding: s.user.id, permissions }, { headers: { "cache-control": "no-store" } })
 })
 
+/** OIDC-PARITY §2.2 sign-in page "Back to the app" (review r1 N1): only a verified, unexpired signed offer whose client and
+ *  registered redirect still hold gets a redirect, with login_required, state and iss; anything else is a 400 at Auth.
+ *  The user cancelled (no server refusal), so no audit row, and an anonymous caller cannot write one. */
+const signInCancel = (req: HttpServerRequest.HttpServerRequest) => db(async () => {
+  const signed = url(req).search.slice(1)
+  const offer = new URLSearchParams(signed)
+  const redirect = await verifyOAuthQueryParams(signed, (await auth.$context).secret)
+    ? await offerRedirect({ client_id: offer.get("client_id"), redirect_uri: offer.get("redirect_uri") }).catch(() => null) : null
+  if (!redirect) return problem(400, "invalid_request", "This request expired or is not valid.")
+  const to = new URL(redirect)
+  to.searchParams.set("error", "login_required")
+  to.searchParams.set("error_description", "sign-in cancelled")
+  if (offer.get("state") !== null) to.searchParams.set("state", offer.get("state")!)
+  to.searchParams.set("iss", issuer)
+  return HttpServerResponse.redirect(to.toString(), { status: 303, headers: { "cache-control": "no-store" } })
+})
+
 const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/api/auth/jwks", db(jwks).pipe(Effect.map((k) => json(200, k))))
   // OIDC-PARITY §2.3: the bridge owns every public metadata URL (before the /api/auth/* catch-all, which re-checks it).
@@ -474,6 +491,7 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/v1/orgs/:id", orgFacts)
   yield* router.add("POST", "/v1/decisions", decisions)
   yield* router.add("GET", "/v1/consent-context", consentContext)
+  yield* router.add("GET", "/v1/sign-in/cancel", signInCancel)
   yield* router.add("*", "/v1/engine/*", (req) => db(async () => {
     const controller = new AbortController(), response = NodeHttpServerRequest.toServerResponse(req)
     const disconnect = () => controller.abort()

@@ -6,7 +6,7 @@ import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { LockKeyhole, ShieldCheck } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card"
 import { Field, FieldDescription, FieldGroup, FieldLabel, FieldSeparator } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -14,12 +14,8 @@ import { metaAtom } from "./data"
 import { Logo } from "./logo"
 
 const signedQuery = () => location.search.slice(1)
-const resumeAuthorize = () => {
-  const q = new URLSearchParams(signedQuery())
-  if (!q.get("client_id")) return "/"
-  for (const k of ["sig", "exp", "ba_iat", "ba_pl", "ba_param"]) q.delete(k)
-  return `/api/auth/oauth2/authorize?${q}`
-}
+/** Input border >= 3:1 on the card (light 3.4:1, dark 4.5:1); the shared `border-input` token is decorative. */
+const FIELD = "border-muted-foreground/70"
 /** OIDC-PARITY §2.2: the server signed a forced local sign-in into this query (prompt=login or an unmet max_age). */
 const forcedLocal = () => new URLSearchParams(signedQuery()).get("noov_local") === "1"
 
@@ -56,7 +52,12 @@ export function SignIn() {
     setError(undefined)
     f().then((result) => {
       if (result.twoFactorRedirect) { setMfa(true); setBusy(false); return }
-      location.href = result.url ?? (mfa ? resumeAuthorize() : "/")
+      if (result.url) { location.href = result.url; return }
+      if (!client) { location.href = "/"; return }
+      // review r1 M2: an app flow resumes only through the server's verified continuation. A new authorize request built
+      // here would drop the signed freshness requirement, so without one the user starts over instead.
+      setError("Signed in, but the app request could not be resumed. Start over, or go back to the app.")
+      setBusy(false)
     }).catch((e: Error) => { setError(e.message); setBusy(false) })
   }
 
@@ -68,7 +69,7 @@ export function SignIn() {
         </a>
         <Card className="bg-card">
           <CardHeader className="text-center">
-            <CardTitle className="text-xl">{forced ? "Sign in again" : "Sign in"}</CardTitle>
+            <h1 data-slot="card-title" className="text-xl leading-none font-semibold">{forced ? "Sign in again" : "Sign in"}</h1>
             <CardDescription className="text-balance">{forced ? "The app that sent you here needs you to confirm it's you." : client ? "Continue to the Noovoleum app that sent you here" : "Noovoleum and partner accounts"}</CardDescription>
           </CardHeader>
           <CardContent>
@@ -103,15 +104,15 @@ export function SignIn() {
                   </>
                 )}
                 {mfa ? <Field key="totp"><FieldLabel htmlFor="code">{backup ? "Backup code" : "Authenticator code"}</FieldLabel>
-                  <Input key={String(backup)} id="code" name="code" inputMode={backup ? "text" : "numeric"} pattern={backup ? undefined : "[0-9]{6}"} autoComplete="one-time-code" maxLength={backup ? 64 : 6} required autoFocus />
+                  <Input key={String(backup)} id="code" name="code" inputMode={backup ? "text" : "numeric"} pattern={backup ? undefined : "[0-9]{6}"} autoComplete="one-time-code" maxLength={backup ? 64 : 6} className={FIELD} required autoFocus />
                   <Button type="button" variant="link" disabled={busy} onClick={() => { setBackup(!backup); setError(undefined) }}>{backup ? "Use an authenticator code" : "Use a backup code"}</Button>
                 </Field> : <div className="contents" key="credentials"><Field>
                   <FieldLabel htmlFor="email">Email</FieldLabel>
-                  <Input id="email" name="email" type="email" autoComplete="username" placeholder="you@company.com" required autoFocus />
+                  <Input id="email" name="email" type="email" autoComplete="username" placeholder="e.g. you@company.com" className={FIELD} required autoFocus />
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="password">Password</FieldLabel>
-                  <Input id="password" name="password" type="password" autoComplete="current-password" required minLength={12} />
+                  <Input id="password" name="password" type="password" autoComplete="current-password" className={FIELD} required minLength={12} />
                 </Field></div>}
                 {error && (
                   <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>
@@ -119,6 +120,8 @@ export function SignIn() {
                 <Field>
                   <Button type="submit" disabled={busy}>{busy ? "Signing in…" : mfa ? "Verify and sign in" : forced ? "Continue" : "Sign in"}</Button>
                   {mfa ? <a className="text-center text-sm underline" href={location.pathname + location.search}>Start over</a> : <FieldDescription className="text-center">No self sign-up. Your org admin invites you.</FieldDescription>}
+                  {/* review r1 N1: the server checks the signed request and its registered callback before sending anyone back. */}
+                  {forced && <a className="inline-flex min-h-11 items-center justify-center text-center text-sm underline" href={`/v1/sign-in/cancel?${signedQuery()}`}>Back to the app</a>}
                 </Field>
               </FieldGroup>
             </form>

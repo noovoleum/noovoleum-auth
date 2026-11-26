@@ -109,7 +109,7 @@ export const auth = betterAuth({
   // OIDC-PARITY §2.2: authMethod records how the session was made; input: false, so no route writes it from a body.
   session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600,
     additionalFields: { authMethod: { type: "string", required: false, input: false } } },
-  databaseHooks: { session: { create: { before: async (session, ctx) => ({ data: { ...session, authMethod: await sessionAuthMethod(ctx) } }) } } },
+  databaseHooks: { session: { create: { before: async (session, ctx) => ({ data: { ...session, authMethod: await sessionAuthMethod(ctx, session.userId) } }) } } },
   advanced: {
     ...(env.COOKIE_DOMAIN && { crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN } }),
     // Rate limits key on the client IP. Only the edge in front of this deployment may set the header it names

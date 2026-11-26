@@ -47,7 +47,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # fresh: forced local sign-in. Password + TOTP only; SSO is not offered and the reason is shown.
                 page.goto(origin + "/sign-in?" + forced)
-                expect(page.get_by_text("Sign in again", exact=True)).to_be_visible()
+                expect(page.get_by_role("heading", level=1, name="Sign in again")).to_be_visible()
+                expect(page.get_by_label("Email", exact=True)).to_be_focused()  # keyboard users start in the first field
+                back = page.get_by_role("link", name="Back to the app", exact=True)
+                expect(back).to_have_attribute("href", "/v1/sign-in/cancel?" + forced)  # the server validates it; no raw redirect_uri
+                assert "\u2011" not in page.locator("body").inner_text()
                 expect(page.get_by_text("Staff SSO can't be used for this step.", exact=False)).to_be_visible()
                 expect(page.get_by_text("SSO-only account?", exact=False)).to_be_visible()
                 expect(sso).to_have_count(0)
@@ -72,9 +76,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if shots:
                     page.screenshot(path=f"{shots}/sign-in-again-totp-{width}-{theme}.png", full_page=True)
 
+                # review r1 M2: MFA succeeds but the server sends no continuation URL. The page must not mint a new authorize
+                # request from the signed offer (that would drop its freshness requirement); it stays and explains.
+                navigations = []
+                page.on("framenavigated", lambda frame: navigations.append(frame.url))
+                page.unroute("**/api/auth/two-factor/verify-totp")
+                page.route("**/api/auth/two-factor/verify-totp", lambda route: route.fulfill(json={"token": "fixture", "user": {"id": "u"}}))
+                code.fill("654321")
+                page.get_by_role("button", name="Verify and sign in", exact=True).click()
+                expect(page.get_by_text("the app request could not be resumed", exact=False)).to_be_visible()
+                assert not [u for u in navigations if "/oauth2/authorize" in u], navigations
+                assert page.url == origin + "/sign-in?" + forced, page.url
+
                 # control: an ordinary OAuth sign-in keeps SSO, and its callback keeps the whole signed query (mark included).
                 page.route("**/api/auth/sign-in/social", lambda route: route.fulfill(status=400, json={"message": "Fixture response"}))
                 page.goto(origin + "/sign-in?" + base)
+                expect(page.get_by_role("heading", level=1, name="Sign in")).to_be_visible()
+                expect(page.get_by_role("link", name="Back to the app")).to_have_count(0)
                 expect(page.get_by_text("Sign in again", exact=True)).to_have_count(0)
                 expect(page.get_by_text("Staff SSO can't be used", exact=False)).to_have_count(0)
                 expect(sso).to_be_visible()
@@ -88,7 +106,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
                 assert not errors, errors
                 page.close()
-                print(f"PASS {width} {theme}: forced local sign-in, TOTP step, SSO hidden; ordinary SSO keeps signed query", flush=True)
+                print(f"PASS {width} {theme}: h1 + focus, Back to the app, forced local sign-in, TOTP step, no re-mint without continuation, SSO hidden; ordinary SSO keeps signed query", flush=True)
     finally:
         server.shutdown()
         thread.join()

@@ -81,8 +81,14 @@ type Jar = Record<string, string>
 const cookie = (j: Jar) => Object.entries(j).map(([k, v]) => `${k}=${v}`).join("; ")
 const keep = (j: Jar, r: Response) => {
   for (const c of r.headers.getSetCookie()) {
-    const [kv] = c.split(";"); const i = kv!.indexOf("=")
-    j[kv!.slice(0, i)] = kv!.slice(i + 1)
+    const [kv, ...attrs] = c.split(";"); const i = kv!.indexOf("="), name = kv!.slice(0, i).trim()
+    // Like a browser (review r1 B3): a cookie set with Max-Age <= 0 or a past Expires is dropped, not kept as an empty value.
+    const gone = attrs.some((a) => {
+      const [k, v = ""] = a.split("="), key = k!.trim().toLowerCase()
+      return (key === "max-age" && Number(v) <= 0) || (key === "expires" && Date.parse(v) <= Date.now())
+    })
+    if (gone) delete j[name]
+    else j[name] = kv!.slice(i + 1)
   }
   return r
 }
@@ -3053,6 +3059,8 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
   }
   const lastAudit = async () => Number((await q(`select coalesce(max(id),0)::int m from audit_event`))[0].m)
   const refusals = (since: number) => q(`select actor, operation, row_id from audit_event where id > $1 and tbl='oauth' and op='denied.login_required' order by id`, [since])
+  const consentRows = (uid: string) => q(`select id, scopes, "updatedAt" from "oauthConsent" where "userId"=$1 order by id`, [uid])
+  const sessionCookie = (j: Jar) => Object.keys(j).find((k) => k.endsWith("session_token"))!
   const refused = (url: URL, c: Client = nexus) => {
     expect(`${url.origin}${url.pathname}`).toBe(c.redirect)
     expect([url.searchParams.get("error"), url.searchParams.get("code"), url.searchParams.get("iss")]).toEqual(["login_required", null, ISSUER])
@@ -3103,9 +3111,18 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     return r.url!.search.slice(1)
   }
   let consenting: Client
+  let migrated: unknown
   beforeAll(async () => {
     const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", "p22-consent", "https://p22-consent.test/cb"], { RESOURCE: AUD, SKIP_CONSENT: "0" }))
     consenting = { id: c.client_id, secret: c.client_secret, redirect: "https://p22-consent.test/cb", aud: AUD }
+    migrated = (await q(`select is_nullable, data_type from information_schema.columns where table_name='session' and column_name='authMethod'`))[0]
+    // review r1 M4: a pre-release server has no authMethod column. Provide the nullable column (a no-op once migrated) so
+    // each proof's red baseline fails at its behaviour, not at fixture setup; the migration has its own check below.
+    await db.query(`alter table session add column if not exists "authMethod" text`)
+  })
+
+  test("migration: cli migrate adds session.authMethod as nullable text", () => {
+    expect(migrated).toEqual({ is_nullable: "YES", data_type: "text" })
   })
 
   test("direct request: caller noov_* removed, requirement and mark signed into the login redirect; tampering refused; prompt=none never shows UI", async () => {
@@ -3140,7 +3157,6 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
   test("password+TOTP: prompt=login and max_age=0 force a new local sign-in; auth_time is that sign-in and survives refresh; display/locales/acr do not error", async () => {
     const { email, id } = await mkUser("mfa")
     const warm = await signIn(A_HOST, email)
-    expect((await sessions(id))[0]!.authMethod).toBe("local")
     const { otp, backup, verify } = await enrol(warm)
     expect((await verify).status).toBe(200)
     expect((await sessions(id)).map((s) => s.authMethod)).toEqual([null]) // the enrolment branch re-issues a null session
@@ -3244,17 +3260,30 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     }
   })
 
-  test("a satisfied max_age is rechecked at consent: accepting after the bound yields login_required and no code", async () => {
+  test("r1 B1: a satisfied max_age is rechecked at consent: Accept after the bound gets login_required, no code, no consent written", async () => {
     const { email, id } = await mkUser("consent-age")
     const jar = await signIn(A_HOST, email)
     const qs = authorizeQs(consenting, pkce().challenge); qs.set("max_age", "60")
     const consent = await go(qs, jar)
     expect(consent.url!.pathname).toBe("/consent")
-    expect([consent.url!.searchParams.get("max_age"), consent.url!.searchParams.get("noov_max_age"), consent.url!.searchParams.get("noov_local")]).toEqual([null, "60", null])
     await qa(`update session set "createdAt" = now() - interval '61 seconds' where "userId" = $1`, [id])
-    const before = await codeRows()
+    const [codes, rows, since] = [await codeRows(), await consentRows(id), await lastAudit()]
     refused(await urlOf(await post("/oauth2/consent", { accept: true, oauth_query: consent.url!.search.slice(1) }, jar)), consenting)
-    expect(await codeRows()).toBe(before)
+    expect([await codeRows(), await consentRows(id)]).toEqual([codes, rows])
+    expect(await refusals(since)).toEqual([{ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: consenting.id }])
+    // The offer carried the duration itself, never the provider's own max_age.
+    expect([consent.url!.searchParams.get("max_age"), consent.url!.searchParams.get("noov_max_age"), consent.url!.searchParams.get("noov_local")]).toEqual([null, "60", null])
+  })
+
+  test("r1 B1: an old signed consent offer with no mark: Accept gets login_required, no code, no consent written, one row", async () => {
+    const { email, id } = await mkUser("consent-legacy")
+    const jar = await signIn(A_HOST, email)
+    const old = await signLegacy({ response_type: "code", client_id: consenting.id, redirect_uri: consenting.redirect, scope: "openid", state: "st",
+      code_challenge: pkce().challenge, code_challenge_method: "S256", resource: AUD })
+    const [codes, rows, since] = [await codeRows(), await consentRows(id), await lastAudit()]
+    refused(await urlOf(await post("/oauth2/consent", { accept: true, oauth_query: old }, jar)), consenting)
+    expect([await codeRows(), await consentRows(id)]).toEqual([codes, rows])
+    expect(await refusals(since)).toEqual([{ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: consenting.id }])
   })
 
   test("wire checks: duplicated bound keys (GET and form POST), unsupported response_mode and a redirect_uri that changes under parsing are refused", async () => {
@@ -3311,6 +3340,259 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     refused(await urlOf(await second.verify))
     expect((await sessions(other.id)).map((s) => s.authMethod)).toEqual([null])
     expect(await codeRows()).toBe(before)
+  })
+  // ---- review r1 fix round -----------------------------------------------------------------------------------------
+  const ageMs = (uid: string, ms: number) => qa(`update session set "createdAt" = now() - ($2::int * interval '1 millisecond') where "userId" = $1`, [uid, ms])
+  const codeQuery = async (code: string) => JSON.parse((await q(`select value from verification where identifier = $1`,
+    [createHash("sha256").update(code).digest("base64url")]))[0].value).query as Record<string, string | undefined>
+  const legacy = (c: Client) => signLegacy({ response_type: "code", client_id: c.id, redirect_uri: c.redirect, scope: "openid", state: "st",
+    code_challenge: pkce().challenge, code_challenge_method: "S256", resource: AUD })
+  const stamps = (uid: string) => q(`select id, "createdAt", "updatedAt", "expiresAt" from session where "userId"=$1 order by id`, [uid])
+  const renewed = (r: Response) => r.headers.getSetCookie().some((c) => /session_token=/.test(c))
+
+  test("r1 B2/CR2: max_age is decided once, by the guard, without a margin: just inside gets a code with no requirement; just past gets a login offer without max_age", async () => {
+    const { email, id } = await mkUser("bound")
+    const jar = await signIn(A_HOST, email)
+    await ageMs(id, 59_500) // inside 60 s: the old 1 s margin recorded a local requirement here, then the provider issued a code anyway
+    const { verifier, challenge } = pkce()
+    const inside = authorizeQs(nexus, challenge); inside.set("max_age", "60")
+    const url = (await go(inside, jar)).url!
+    coded(url)
+    const stored = await codeQuery(url.searchParams.get("code")!)
+    expect([stored.noov_local, stored.noov_fresh_after, stored.max_age, stored.noov_max_age]).toEqual([undefined, undefined, undefined, "60"])
+    // auth_time does not depend on the provider seeing max_age: the ID token takes it from the code (OIDC Core: REQUIRED).
+    const t = await token(nexus, { grant_type: "authorization_code", code: url.searchParams.get("code")!, redirect_uri: nexus.redirect, code_verifier: verifier, resource: AUD })
+    expect(decodeJwt(t.body.id_token).auth_time).toBe(Math.floor((await sessions(id))[0]!.createdAt.getTime() / 1000))
+    await ageMs(id, 60_500) // just past: the provider never sees max_age, so it cannot later weaken or drop the requirement
+    const past = authorizeQs(nexus, pkce().challenge); past.set("max_age", "60")
+    const offer = new URLSearchParams(await loginQuery(past, jar))
+    expect([offer.get("noov_local"), offer.get("noov_max_age"), offer.get("max_age"), offer.get("prompt")]).toEqual(["1", "60", null, "login"])
+    coded(await urlOf(await post("/sign-in/email", { email, password: PW, oauth_query: offer.toString() }, {})))
+  })
+
+  test("r1 B2/CR2: a satisfied max_age stays satisfied when the provider runs after the bound: a code, never a weaker login offer", async () => {
+    const { email, id } = await mkUser("delay")
+    const jar = await signIn(A_HOST, email)
+    // The provider reads oauthResource after the guard and before its own (former) age check; hold it for 3 s.
+    const blocker = await db.connect()
+    try {
+      await blocker.query(`begin`)
+      await blocker.query(`lock table "oauthResource" in access exclusive mode`)
+      await ageMs(id, 58_500)
+      const qs = authorizeQs(nexus, pkce().challenge); qs.set("max_age", "60")
+      const t0 = Date.now(), pending = go(qs, jar)
+      await Bun.sleep(3000)
+      await blocker.query(`rollback`)
+      const r = await pending
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(2900)
+      expect(r.url?.pathname).not.toBe("/sign-in")
+      coded(r.url!)
+    } finally { await blocker.query(`rollback`).catch(() => {}); blocker.release() }
+  })
+
+  test("r1 B4: a POST authorize must be exactly form-encoded; JSON and look-alike media types are refused before the provider, also on the alias", async () => {
+    const { email } = await mkUser("media")
+    const jar = await signIn(A_HOST, email)
+    const fields = Object.fromEntries(authorizeQs(nexus, pkce().challenge))
+    const jsonBody = JSON.stringify({ ...fields, max_age: 0 }) // a numeric max_age only a JSON body could carry
+    const [codes, since] = [await codeRows(), await lastAudit()]
+    for (const [prefix, type, body] of [
+      ["/api/auth", "application/x-www-form-urlencoded+json", jsonBody], // better-call: "contains" the form type, then parses JSON
+      ["/auth", "application/x-www-form-urlencoded+json", jsonBody],
+      ["/api/auth", "application/json", jsonBody],
+      ["/api/auth", "text/plain", new URLSearchParams(fields).toString()],
+      ["/api/auth", "multipart/form-data; boundary=x", "--x--"],
+      ["/api/auth", null, new Blob([new URLSearchParams(fields).toString()])],
+    ] as const) {
+      const r = await req(A_HOST, `${prefix}/oauth2/authorize`, { method: "POST", jar, body,
+        headers: { ...(type && { "content-type": type }), origin: `http://${A_HOST}`, accept: "application/json" } })
+      expect([prefix, type, r.status, r.headers.get("location"), (await r.text()).includes("unsupported media type")]).toEqual([prefix, type, 400, null, true])
+    }
+    expect([await codeRows(), await lastAudit()]).toEqual([codes, since])
+    for (const type of ["application/x-www-form-urlencoded; charset=UTF-8", "Application/X-WWW-Form-Urlencoded"]) {
+      const r = await req(A_HOST, "/api/auth/oauth2/authorize", { method: "POST", jar, body: authorizeQs(nexus, pkce().challenge),
+        headers: { "content-type": type, origin: `http://${A_HOST}`, accept: "application/json" } })
+      coded(await urlOf(r))
+    }
+  })
+
+  test("CR1: a trusted device skips TOTP, so an enrolled user's password-only session never satisfies a forced local sign-in", async () => {
+    const { email, id } = await mkUser("trust")
+    const warm = await signIn(A_HOST, email)
+    const { otp, verify } = await enrol(warm)
+    expect((await verify).status).toBe(200)
+    // A trust_device cookie, minted as a direct API caller can: verify-totp with trustDevice in the sign-in branch.
+    const device: Jar = {}
+    expect((await (await post("/sign-in/email", { email, password: PW }, device)).json()).twoFactorRedirect).toBe(true)
+    expect((await post("/two-factor/verify-totp", { code: otp(), trustDevice: true }, device)).status).toBe(200)
+    const trust = Object.keys(device).find((k) => k.endsWith("trust_device"))!
+    expect(trust).toBeTruthy()
+    const qs = authorizeQs(nexus, pkce().challenge); qs.set("prompt", "login")
+    const oauth_query = await loginQuery(qs, warm)
+    const [codes, since] = [await codeRows(), await lastAudit()]
+    refused(await urlOf(await post("/sign-in/email", { email, password: PW, oauth_query }, { [trust]: device[trust]! })))
+    expect(await codeRows()).toBe(codes)
+    expect(await refusals(since)).toEqual([{ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: nexus.id }])
+    // Password plus TOTP, no trusted device: still satisfied.
+    const fresh: Jar = {}
+    expect((await (await post("/sign-in/email", { email, password: PW, oauth_query }, fresh)).json()).twoFactorRedirect).toBe(true)
+    coded(await urlOf(await post("/two-factor/verify-totp", { code: otp(), oauth_query }, fresh)))
+  })
+
+  test("r1 B3: the session-cookie check parses like better-call: an empty value, a stale value or a spaced name is still a cookie; none labels a session local", async () => {
+    const u2 = await mkUser("cookie-mfa")
+    const w2 = await signIn(A_HOST, u2.email)
+    const { otp, verify } = await enrol(w2)
+    expect((await verify).status).toBe(200)
+    const name = Object.keys(w2).find((k) => k.endsWith("session_token"))!
+    /** A pending password sign-in of the enrolled user: a real signed two-factor cookie and nothing else. */
+    const pendingTwoFactor = async () => {
+      const p: Jar = {}
+      expect((await (await post("/sign-in/email", { email: u2.email, password: PW }, p)).json()).twoFactorRedirect).toBe(true)
+      expect(Object.keys(p).some((k) => k.endsWith("session_token"))).toBe(false) // the jar drops the expired cookie, as a browser does
+      return p
+    }
+    const forced = async (j?: Jar) => { const qs = authorizeQs(nexus, pkce().challenge); qs.set("prompt", "login"); return loginQuery(qs, j) }
+    const codes = await codeRows()
+    // Empty and stale session-cookie values beside the two-factor cookie: the verify runs the sign-in branch, labelled null.
+    for (const value of ["", "stale.value"]) {
+      const j = { ...await pendingTwoFactor(), [name]: value }
+      refused(await urlOf(await post("/two-factor/verify-totp", { code: otp(), oauth_query: await forced() }, j)))
+    }
+    // Mid-enrolment on a warm SSO session, its cookie sent as `name =value` (better-call trims the name, so this is the
+    // live-session enrolment branch), plus the other user's signed two-factor cookie: the replacement session is null.
+    const u1 = await mkUser("cookie-enrol")
+    const w1 = await signIn(A_HOST, u1.email)
+    await qa(`update session set "authMethod" = null where "userId" = $1`, [u1.id])
+    const oauth_query = await forced(w1)
+    const started = await post("/two-factor/enable", { password: PW }, w1)
+    expect(started.status).toBe(200)
+    const enrolOtp = totp((await started.json()).totpURI)
+    const spaced: Jar = { ...await pendingTwoFactor(), [`${name} `]: w1[name]! }
+    refused(await urlOf(await post("/two-factor/verify-totp", { code: enrolOtp(), oauth_query }, spaced)))
+    expect((await sessions(u1.id)).map((s) => s.authMethod)).toEqual([null])
+    expect(await codeRows()).toBe(codes)
+  })
+
+  test("r1 M1: no rolling refresh inside authorize, continue or consent: a refresh-due session gets the login page, each refusal is logged once, the session is untouched", async () => {
+    const { email, id } = await mkUser("refresh")
+    const jar = await signIn(A_HOST, email)
+    // Past updateAge (1 day), inside expiresIn: any session lookup that may renew rewrites both columns and sets a cookie.
+    await qa(`update session set "updatedAt" = now() - interval '2 days', "expiresAt" = now() + interval '5 days' where "userId"=$1`, [id])
+    const s0 = await stamps(id)
+    const since = await lastAudit()
+    const qs = authorizeQs(nexus, pkce().challenge); qs.set("prompt", "login")
+    const r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
+    expect([r.status, renewed(r)]).toEqual([200, false])
+    const login = new URL((await r.json()).url, `http://${A_HOST}`)
+    expect([login.pathname, login.searchParams.get("noov_local")]).toEqual(["/sign-in", "1"])
+    expect(await refusals(since)).toEqual([])
+    for (const [path, body, c] of [["/oauth2/continue", { postLogin: true }, nexus], ["/oauth2/consent", { accept: true }, consenting]] as const) {
+      const at = await lastAudit()
+      const res = await post(path, { ...body, oauth_query: await legacy(c) }, jar)
+      expect([path, renewed(res)]).toEqual([path, false])
+      refused(await urlOf(res), c)
+      expect([path, (await refusals(at)).length]).toEqual([path, 1])
+    }
+    expect(await stamps(id)).toEqual(s0)
+  })
+
+  test("r1 M3: freshness denials are recorded: direct prompt=none past max_age (signed in or not); never for an unvalidated client or redirect, or an unverified offer; actor = the decision session", async () => {
+    const a = await mkUser("none-age")
+    const jar = await signIn(A_HOST, a.email)
+    await ageMs(a.id, 120_000)
+    const none = (set: Record<string, string> = {}) => {
+      const qs = authorizeQs(nexus, pkce().challenge); qs.set("prompt", "none"); qs.set("max_age", "60")
+      for (const [k, v] of Object.entries(set)) qs.set(k, v)
+      return qs
+    }
+    const since = await lastAudit()
+    for (const j of [jar, undefined]) refused((await go(none(), j)).url!)
+    expect(await refusals(since)).toEqual([`user:${a.id}`, "anonymous"].map((actor) => ({ actor, operation: "oauth.denied.login_required", row_id: nexus.id })))
+    const after = await lastAudit()
+    for (const set of [{ redirect_uri: "https://evil.test/cb" }, { client_id: "p22-unknown" }]) expect((await go(none(set), jar)).status).toBe(400)
+    const offer = new URLSearchParams(await loginQuery(authorizeQs(consenting, pkce().challenge))); offer.set("noov_local", "0")
+    for (const [path, body] of [["/oauth2/consent", { accept: true }], ["/oauth2/continue", { postLogin: true }]] as const) {
+      const r = await post(path, { ...body, oauth_query: offer.toString() }, jar)
+      expect([path, r.status, (await r.json()).error]).toEqual([path, 400, "invalid_signature"])
+    }
+    expect(await refusals(after)).toEqual([])
+    // Switched account: the request carries A's session and signs in as B; the refusal names B, whose session was judged.
+    const b = await mkUser("none-switch")
+    refused(await urlOf(await post("/sign-in/email", { email: b.email, password: PW, oauth_query: await legacy(nexus) }, { ...jar })))
+    expect(await refusals(after)).toEqual([{ actor: `user:${b.id}`, operation: "oauth.denied.login_required", row_id: nexus.id }])
+  })
+
+  test("r1 N1: Back to the app sends only a verified offer to its registered callback (login_required, state, iss); anything else stays at Auth", async () => {
+    const qs = authorizeQs(nexus, pkce().challenge); qs.set("prompt", "login")
+    const signed = await loginQuery(qs)
+    const since = await lastAudit()
+    const back = (query: string) => req(A_HOST, `/v1/sign-in/cancel?${query}`, { headers: { accept: "text/html" } })
+    const r = await back(signed)
+    expect([r.status, r.headers.get("cache-control")]).toEqual([303, "no-store"])
+    const to = new URL(r.headers.get("location")!)
+    expect(`${to.origin}${to.pathname}`).toBe(nexus.redirect)
+    expect([to.searchParams.get("error"), to.searchParams.get("state"), to.searchParams.get("iss"), to.searchParams.get("code")]).toEqual(["login_required", "st", ISSUER, null])
+    const tampered = new URLSearchParams(signed); tampered.set("redirect_uri", "https://evil.test/cb")
+    for (const bad of [tampered.toString(), "", new URLSearchParams({ client_id: nexus.id, redirect_uri: nexus.redirect, state: "st" }).toString()]) {
+      const x = await back(bad)
+      expect([x.status, x.headers.get("location")]).toEqual([400, null])
+    }
+    expect(await lastAudit()).toBe(since)
+  })
+
+  test("r1 B2 + review gap: the real SSO callback (generic provider, local upstream) leaves a null session; prompt=login and an overflowing max_age get login_required, a plain request a code", async () => {
+    const UP = PORT + 4300, port = PORT + 4200, base = `http://127.0.0.1:${port}`, upstream = `http://127.0.0.1:${UP}`
+    const sub = `p22-up-${randomBytes(4).toString("hex")}`
+    const { email, id } = await mkUser("sso-real")
+    await qa(`update "user" set "emailVerified" = true where id = $1`, [id])
+    // Federated accounts are linked explicitly (implicit linking is off): the account row the callback looks up.
+    await qa(`insert into account (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") values ($1, $2, 'authentik', $3, now(), now())`,
+      [randomBytes(8).toString("hex"), sub, id])
+    const up = Bun.serve({ port: UP, hostname: "127.0.0.1", fetch: (r) => {
+      const p = new URL(r.url).pathname
+      if (p === "/.well-known/openid-configuration") return Response.json({ issuer: upstream, authorization_endpoint: `${upstream}/authorize`,
+        token_endpoint: `${upstream}/token`, userinfo_endpoint: `${upstream}/userinfo` })
+      if (p === "/token") return Response.json({ access_token: "p22-upstream-at", token_type: "Bearer", expires_in: 300 })
+      if (p === "/userinfo") return Response.json({ id: sub, sub, email, email_verified: true, name: "P22 sso-real" })
+      return new Response("not found", { status: 404 })
+    } })
+    const sso = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(),
+      RUN_MIGRATIONS: "0", PORT: String(port), AUTHENTIK_ISSUER: upstream, AUTHENTIK_CLIENT_ID: "p22-upstream", AUTHENTIK_CLIENT_SECRET: "p22-upstream-secret" },
+      stdout: "ignore", stderr: "inherit" })
+    try {
+      for (let n = 0; ; n++) {
+        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+        if (n > 120 || sso.exitCode !== null) throw new Error("SSO server did not start")
+        await Bun.sleep(100)
+      }
+      reqBase = base
+      /** The login page's SSO button with the signed query, the upstream's code, then the real callback. */
+      const viaSso = async (oauth_query: string) => {
+        const jar: Jar = {}
+        const start = await post("/sign-in/social", { provider: "authentik", callbackURL: `/api/auth/oauth2/authorize?${oauth_query}`, oauth_query }, jar)
+        expect(start.status).toBe(200)
+        const authz = new URL((await start.json()).url)
+        expect(`${authz.origin}${authz.pathname}`).toBe(`${upstream}/authorize`)
+        // The browser's top-level navigation back from the upstream: the answer is the Navigate response's Location.
+        const cb = await req(A_HOST, `/api/auth/callback/authentik?code=p22-upstream-code&state=${encodeURIComponent(authz.searchParams.get("state")!)}`,
+          { jar, headers: { accept: "text/html", "sec-fetch-mode": "navigate" } })
+        expect([cb.status, !!cb.headers.get("location")]).toEqual([302, true])
+        return new URL(cb.headers.get("location")!, `http://${A_HOST}`)
+      }
+      const [codes, since] = [await codeRows(), await lastAudit()]
+      const huge = authorizeQs(nexus, pkce().challenge); huge.set("max_age", `1${"0".repeat(308)}`) // x1000 overflows to Infinity
+      const login = authorizeQs(nexus, pkce().challenge); login.set("prompt", "login")
+      for (const qs of [login, huge]) {
+        const offer = await loginQuery(qs)
+        refused(await viaSso(offer))
+        expect(new URLSearchParams(offer).get("noov_local")).toBe("1")
+      }
+      expect((await sessions(id)).map((s) => s.authMethod)).toEqual([null, null])
+      expect(await codeRows()).toBe(codes)
+      expect(await refusals(since)).toEqual([0, 1].map(() => ({ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: nexus.id })))
+      coded(await viaSso(await loginQuery(authorizeQs(nexus, pkce().challenge)))) // control: the same callback completes a plain request
+    } finally { reqBase = BASE; sso.kill(); up.stop(true) }
   })
 })
 
