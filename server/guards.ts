@@ -55,8 +55,11 @@ const badRequest = (why: string) => new APIError("BAD_REQUEST", { error: "invali
 /** OIDC-PARITY §2.4 / C9: v1 is bearer-only for every client (the provider would bind and emit `cnf`, which both v1 SDKs
  *  reject). One standalone attempt row per refusal; actor = the session the guard validated, else anonymous. */
 async function denyDpop(clientId: unknown, session: { user: { id: string } } | null) {
+  // R2: a claimed id is recorded only when it fits the client-id grammar (CONTRACT §2): a target hint, not an authenticated
+  // identity. Anything else (NUL, oversize, arrays) is dropped, so the refusal still lands as one row and a 400.
+  const id = typeof clientId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(clientId) ? clientId : null
   await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.dpop', $1, 'oauth.denied.dpop', $2)`,
-    [session ? `user:${session.user.id}` : "anonymous", clientId == null ? null : String(clientId)])
+    [session ? `user:${session.user.id}` : "anonymous", id])
   return badRequest("dpop_not_supported")
 }
 
@@ -322,6 +325,10 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
 
 export const beforeHook = createAuthMiddleware(async (ctx) => {
   const c = ctx as unknown as Ctx
+  // R1: a signed oauth_query minted before this release can still carry dpop_jkt; consent would store it before the
+  // authorize re-entry refuses. Refuse it on every resume path (consent, continue, sign-in) before any provider write.
+  const resumed = typeof c.body?.oauth_query === "string" ? new URLSearchParams(c.body.oauth_query) : null
+  if (resumed?.has("dpop_jkt")) throw await denyDpop(resumed.get("client_id"), await getSessionFromCtx(ctx as never).catch(() => null))
   if (ctx.path === "/oauth2/authorize") return authorizeGuard(c)
   if (ctx.path === "/oauth2/token") return tokenGuard(c)
   if (ctx.path?.startsWith("/organization/")) {

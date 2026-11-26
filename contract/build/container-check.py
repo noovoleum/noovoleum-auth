@@ -195,7 +195,9 @@ def check(image, platform):
         assert len(get('/scalar.js', '*/*')) > 1000
         for path in ('/.well-known/openid-configuration', '/api/auth/.well-known/openid-configuration',
                      '/api/auth/.well-known/oauth-authorization-server', '/.well-known/oauth-authorization-server/api/auth'):
-            assert json.loads(get(path))['issuer'] == env['ISSUER'], path
+            with direct.open(urllib.request.Request(base + path, headers={'Accept': 'application/json'}), timeout=3) as r:
+                assert r.status == 200 and r.headers.get_content_type() == 'application/json', path
+                assert json.loads(r.read())['issuer'] == env['ISSUER'], path
         actual = run('docker', 'exec', app, 'node', '-e',
                      'if(process.getuid()===0||process.versions.node.split(".")[0]!=="24")process.exit(1);process.stdout.write(process.platform+"/"+({x64:"amd64",arm64:"arm64"}[process.arch]))')
         assert actual == platform, (actual, platform)

@@ -179,7 +179,14 @@ const RegistryLive = HttpApiBuilder.group(Api, "registry", (h) =>
 // forwarding headers), with one policy applied. No stale-if-error: a cached copy must not outlive a policy change.
 const openIdConfig = oauthProviderOpenIdConfigMetadata(auth), authServerConfig = oauthProviderAuthServerMetadata(auth)
 const UNADVERTISED = ["dpop_signing_alg_values_supported", "registration_endpoint", "device_authorization_endpoint"]
-const metadata = (handler: (request: Request) => Promise<Response>) => db(async () => {
+/** The four public metadata URLs. The bridge also checks this map against the URL-normalized pathname (B1): dot-segment
+ *  spellings and HEAD can reach the /api/auth/* catch-all, and the provider's onRequest would answer them unpoliced. */
+const METADATA = new Map<`/${string}`, typeof openIdConfig>([
+  ["/api/auth/.well-known/openid-configuration", openIdConfig], ["/.well-known/openid-configuration", openIdConfig],
+  ["/api/auth/.well-known/oauth-authorization-server", authServerConfig], ["/.well-known/oauth-authorization-server/api/auth", authServerConfig],
+])
+const metadataResponse = async (handler: (request: Request) => Promise<Response>, method: string) => {
+  if (method !== "GET" && method !== "HEAD") return new Response(null, { status: 405, headers: { allow: "GET, HEAD" } })
   const doc = await (await handler(new Request(issuer))).json() as Record<string, unknown>
   for (const key of UNADVERTISED) delete doc[key]
   const without = (key: string, drop: (v: string) => boolean) => {
@@ -187,8 +194,11 @@ const metadata = (handler: (request: Request) => Promise<Response>) => db(async 
   }
   without("prompt_values_supported", (p) => p === "select_account") // no account chooser until multi-session
   without("grant_types_supported", (g) => g.endsWith(":device_code"))
-  return HttpServerResponse.jsonUnsafe(doc, { headers: { "cache-control": "public, max-age=300" } })
-})
+  return new Response(method === "HEAD" ? null : JSON.stringify(doc),
+    { headers: { "content-type": "application/json", "cache-control": "public, max-age=300" } })
+}
+const metadata = (handler: (request: Request) => Promise<Response>) => (req: HttpServerRequest.HttpServerRequest) =>
+  db(() => metadataResponse(handler, req.method)).pipe(Effect.map(HttpServerResponse.fromWeb))
 
 // Better Auth owns /api/auth/* (OIDC, sign-in, orgs, roles). Bridge Effect request -> Web Request -> Response.
 // Every request runs with its own audit context (CONSOLE §4.2): the session user, or anonymous for sign-in/sign-up.
@@ -204,6 +214,9 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
       url.pathname = `/api${url.pathname}`
       web = new Request(url, web)
     }
+    // B1: the URL-normalized path is authoritative; never hand a metadata path to the provider's unpoliced onRequest.
+    const meta = METADATA.get(url.pathname.replace(/\/+$/, "") as `/${string}`)
+    if (meta) return HttpServerResponse.fromWeb(yield* db(() => metadataResponse(meta, web.method)))
     const res = yield* db(async () => {
       const s = await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } })
       if (s && url.pathname !== "/api/auth/sign-out" && !await activeUser(s.user.id)) {
@@ -392,11 +405,8 @@ const setupRequest = (req: HttpServerRequest.HttpServerRequest, mode: "private" 
 
 const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/api/auth/jwks", db(jwks).pipe(Effect.map((k) => json(200, k))))
-  // OIDC-PARITY §2.3: the bridge owns every public metadata URL (before the /api/auth/* catch-all).
-  for (const path of ["/api/auth/.well-known/openid-configuration", "/.well-known/openid-configuration"] as const)
-    yield* router.add("GET", path, metadata(openIdConfig))
-  for (const path of ["/api/auth/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/api/auth"] as const)
-    yield* router.add("GET", path, metadata(authServerConfig))
+  // OIDC-PARITY §2.3: the bridge owns every public metadata URL (before the /api/auth/* catch-all, which re-checks it).
+  for (const [path, handler] of METADATA) yield* router.add("GET", path, metadata(handler))
   yield* router.add("*", "/api/auth/*", betterAuth)
   yield* router.add("*", "/auth/*", betterAuth)
   yield* router.add("GET", "/v1/developer/*", (req) => db(async () => HttpServerResponse.fromWeb(

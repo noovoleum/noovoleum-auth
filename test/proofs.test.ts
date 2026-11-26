@@ -2,6 +2,7 @@
 // Starts PROOFS_PG_IMAGE (default postgres:16) on a unique port and the built server; removes both afterwards.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { createHash, createHmac, randomBytes } from "node:crypto"
+import { connect } from "node:net"
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, SignJWT } from "jose"
 import pg from "pg"
 import { tmpdir } from "node:os"
@@ -2751,5 +2752,51 @@ describe("P20 OIDC parity: bridge-owned metadata, DPoP refusal, consent mutators
     } finally { await qa(`delete from "oauthConsent" where id=$1`, [id]) }
     expect(await q(`select "clientId" from "oauthClient" where "dpopBoundAccessTokens" is true`)).toEqual([])
     expect(await q(`select identifier from "oauthResource" where "dpopBoundAccessTokensRequired" is true`)).toEqual([])
+  })
+
+  // Raw HTTP/1.1, so the request target reaches the server exactly as written (fetch would resolve dot-segments client-side).
+  const raw = (method: string, target: string) => new Promise<{ status: number; head: string; body: string }>((resolve, reject) => {
+    const s = connect(PORT, "127.0.0.1", () => s.write(`${method} ${target} HTTP/1.1\r\nHost: ${CANON()}\r\nAccept: application/json\r\nConnection: close\r\n\r\n`))
+    let data = ""
+    s.on("data", (c) => (data += c)).on("error", reject).on("end", () => {
+      const [head = "", ...rest] = data.split("\r\n\r\n")
+      resolve({ status: Number(head.split(" ")[1]), head: head.toLowerCase(), body: rest.join("\r\n\r\n") })
+    })
+  })
+
+  test("review B1: dot-segment spellings and HEAD never reach the provider's unpoliced discovery", async () => {
+    for (const target of ["/api/auth/x/../.well-known/openid-configuration", "/api/auth/./.well-known/oauth-authorization-server",
+      "/api/auth/x/../.well-known/openid-configuration?a=1"]) {
+      const r = await raw("GET", target)
+      expect([target, r.status]).toEqual([target, 200])
+      expect([target, r.head.includes("cache-control: public, max-age=300")]).toEqual([target, true])
+      expect([target, r.body.includes(ISSUER), r.body.includes("select_account"), r.body.includes("dpop_signing_alg")]).toEqual([target, true, false, false])
+    }
+    for (const path of METADATA) {
+      const r = await req(CANON(), path, { method: "HEAD" })
+      expect([path, r.status, r.headers.get("cache-control"), await r.text()]).toEqual([path, 200, "public, max-age=300", ""])
+    }
+    expect((await req(CANON(), METADATA[0]!, { method: "POST" })).status).not.toBe(200)
+  })
+
+  test("review R1+R2: DPoP in a resumed oauth_query is refused before consent is stored; malformed client ids still log one row", async () => {
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const consents = async () => Number((await q(`select count(*)::int n from "oauthConsent" where "userId"=$1`, [ids["staff@agrinas.test"]]))[0].n)
+    const before = await consents(), since = await lastAudit()
+    const oauth_query = new URLSearchParams({ client_id: nexus.id, redirect_uri: nexus.redirect, scope: "openid", dpop_jkt: "x", exp: "9999999999", sig: "x" }).toString()
+    for (const path of ["/api/auth/oauth2/consent", "/api/auth/oauth2/continue"]) {
+      const r = await req(A_HOST, path, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ accept: true, oauth_query }) })
+      expect([path, r.status, (await r.json()).error_description]).toEqual([path, 400, "dpop_not_supported"])
+    }
+    expect(await consents()).toBe(before)
+    expect(await dpopRows(since)).toEqual([0, 1].map(() => ({ actor: `user:${ids["staff@agrinas.test"]}`, operation: "oauth.denied.dpop", row_id: nexus.id })))
+    // R2: a NUL or over-long claimed client_id is not recorded, but the refusal is still a 400 with exactly one row.
+    for (const bad of ["a\u0000b", "x".repeat(65)]) {
+      const since2 = await lastAudit()
+      const r = await req(CANON(), "/api/auth/oauth2/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", dpop: "x" },
+        body: new URLSearchParams({ grant_type: "client_credentials", client_id: bad }) })
+      expect([r.status, (await r.json()).error]).toEqual([400, "invalid_request"])
+      expect(await dpopRows(since2)).toEqual([{ actor: "anonymous", operation: "oauth.denied.dpop", row_id: null }])
+    }
   })
 })
