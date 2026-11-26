@@ -52,6 +52,14 @@ const invalidGrant = (why: string) => new APIError("BAD_REQUEST", { error: "inva
 const invalidTarget = (why: string) => new APIError("BAD_REQUEST", { error: "invalid_target", error_description: why })
 const badRequest = (why: string) => new APIError("BAD_REQUEST", { error: "invalid_request", error_description: why })
 
+/** OIDC-PARITY §2.4 / C9: v1 is bearer-only for every client (the provider would bind and emit `cnf`, which both v1 SDKs
+ *  reject). One standalone attempt row per refusal; actor = the session the guard validated, else anonymous. */
+async function denyDpop(clientId: unknown, session: { user: { id: string } } | null) {
+  await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.dpop', $1, 'oauth.denied.dpop', $2)`,
+    [session ? `user:${session.user.id}` : "anonymous", clientId == null ? null : String(clientId)])
+  return badRequest("dpop_not_supported")
+}
+
 // The parts of Better Auth's endpoint context these guards read (its full generic type is not worth spelling out).
 type Ctx = {
   path?: string; body?: any; query?: any; method?: string; headers?: Headers; request?: Request
@@ -68,6 +76,7 @@ async function authorizeGuard(ctx: Ctx) {
   const direct = ctx.authorizeSettings === undefined // HTTP call; re-entries carry authorizeSettings
   const q = (direct && ctx.method === "POST" ? ctx.body : ctx.query) as Record<string, unknown> | undefined
   const session = await getSessionFromCtx(ctx as never).catch(() => null)
+  if (q?.dpop_jkt !== undefined) throw await denyDpop(q.client_id, session) // before sign-in, so it never enters signed state
   if (!session || !q?.client_id) return // not signed in: the provider sends the user to sign-in, no code yet
   if (!await activeUser(session.user.id)) throw badRequest("user_banned")
   const client = await one<{ redirectUris: unknown; disabled: boolean | null }>(
@@ -106,6 +115,11 @@ async function authorizeGuard(ctx: Ctx) {
  *  the P2 code-exchange test asserts hash parity for a fresh code, so a miss can only be an unknown/replayed token. */
 async function tokenGuard(ctx: Ctx) {
   const b = (ctx.body ?? {}) as Record<string, unknown>
+  if (ctx.headers?.has("dpop")) {
+    // No session is validated here, so the attempt is anonymous; the client id is as claimed (not authenticated).
+    const basic = /^Basic\s+(\S+)$/i.exec(ctx.headers.get("authorization") ?? "")?.[1]
+    throw await denyDpop(b.client_id ?? (basic ? Buffer.from(basic, "base64").toString().split(":", 1)[0] : undefined), null)
+  }
   const requested = await resources(ctx, b.resource)
   singleResource(requested)
   const target = (stored: string[]) => {

@@ -2647,3 +2647,109 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     }
   })
 })
+
+// ---- P20: OIDC-PARITY P1-A metadata, bearer-only, consent mutators (§2.3, §2.4, §7; C8, C9) --------------------------
+describe("P20 OIDC parity: bridge-owned metadata, DPoP refusal, consent mutators off", () => {
+  const CANON = () => new URL(ORIGIN).host
+  const METADATA = ["/api/auth/.well-known/openid-configuration", "/.well-known/openid-configuration",
+    "/api/auth/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/api/auth"]
+  const dpopRows = async (since: number) => q<{ actor: string; operation: string; row_id: string | null }>(
+    `select actor, operation, row_id from audit_event where id > $1 and tbl='oauth' and op='denied.dpop' order by id`, [since])
+  const lastAudit = async () => Number((await q(`select coalesce(max(id),0)::int m from audit_event`))[0].m)
+
+  test("all four metadata URLs: 200 JSON, exact issuer, canonical endpoints, policy applied, exact Cache-Control, spoof-proof", async () => {
+    const spoofs: Record<string, string>[] = [{ host: A_HOST }, { host: `evil.localhost:${PORT}`, "x-forwarded-host": "evil.test", "x-forwarded-proto": "http" },
+      { host: CANON(), "x-forwarded-host": A_HOST, forwarded: "host=evil.test;proto=http" }]
+    let first: unknown
+    for (const path of METADATA) {
+      const r = await req(CANON(), path, { headers: { accept: "application/json" } })
+      expect([path, r.status]).toEqual([path, 200])
+      expect(r.headers.get("content-type")).toMatch(/^application\/json/)
+      expect(r.headers.get("cache-control")).toBe("public, max-age=300")
+      const doc = await r.json() as Record<string, unknown>
+      expect(doc.issuer).toBe(ISSUER)
+      for (const [k, v] of Object.entries(doc)) if (/_(endpoint|uri)$/.test(k)) expect([k, String(v).startsWith(`${ORIGIN}/`)]).toEqual([k, true])
+      expect(doc.jwks_uri).toBe(`${ISSUER}/jwks`)
+      expect(doc.authorization_endpoint).toBe(`${ISSUER}/oauth2/authorize`)
+      expect(doc.prompt_values_supported).not.toContain("select_account")
+      expect((doc.prompt_values_supported as string[]).length).toBeGreaterThan(0)
+      for (const gone of ["dpop_signing_alg_values_supported", "registration_endpoint", "device_authorization_endpoint", "client_id_metadata_document_supported"])
+        expect([path, gone in doc]).toEqual([path, false])
+      expect((doc.grant_types_supported as string[]).some((g) => g.includes("device_code"))).toBe(false)
+      // One document everywhere: OIDC discovery and RFC 8414 metadata come from the same provider builder (openid scope).
+      first ??= doc
+      expect(doc).toEqual(first as Record<string, unknown>)
+      for (const headers of spoofs) {
+        const s = await req(headers.host!, path, { headers: { ...headers, accept: "application/json" } })
+        expect([path, headers.host, s.status]).toEqual([path, headers.host, 200])
+        expect(await s.json()).toEqual(doc)
+      }
+    }
+  })
+
+  test("token endpoint: any DPoP header -> invalid_request + one anonymous audit row; same request without it succeeds", async () => {
+    const body = new URLSearchParams({ grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
+    const send = (extra: Record<string, string>) => req(CANON(), "/api/auth/oauth2/token", { method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", authorization: basic(nexus), ...extra }, body })
+    const since = await lastAudit()
+    const r = await send({ dpop: "eyJhbGciOiJFUzI1NiIsInR5cCI6ImRwb3Arand0In0.e30.sig" })
+    expect(r.status).toBe(400)
+    const err = await r.json()
+    expect([err.error, err.error_description, err.access_token]).toEqual(["invalid_request", "dpop_not_supported", undefined])
+    expect(await dpopRows(since)).toEqual([{ actor: "anonymous", operation: "oauth.denied.dpop", row_id: nexus.id }])
+    // Refused before grant handling: a bogus refresh token with DPoP gets the same refusal, not invalid_grant.
+    const since2 = await lastAudit()
+    const rt = await req(CANON(), "/api/auth/oauth2/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", authorization: basic(nexus), dpop: "x" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "nope", resource: AUD }) })
+    expect([rt.status, (await rt.json()).error]).toEqual([400, "invalid_request"])
+    expect((await dpopRows(since2)).length).toBe(1)
+    const ok = await send({})
+    expect(ok.status).toBe(200)
+    expect(decodeJwt((await ok.json()).access_token).cnf).toBeUndefined()
+  })
+
+  test("authorize: dpop_jkt refused signed-in (user actor) and anonymous; GET and form POST; no code row", async () => {
+    const email = `p20-${randomBytes(4).toString("hex")}@agrinas.test`
+    await cli("user", email, "P20 DPoP")
+    const uid = (await q(`select id from "user" where email=$1`, [email]))[0].id as string
+    const jar = await signIn(A_HOST, email)
+    const qs = authorizeQs(nexus, pkce().challenge)
+    qs.set("dpop_jkt", randomBytes(32).toString("base64url"))
+    const before = await codeRows(), since = await lastAudit()
+    for (const j of [jar, undefined]) {
+      const r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { ...(j && { jar: j }), headers: { accept: "application/json" } })
+      expect(r.status).toBe(400)
+      expect(await r.json()).toMatchObject({ error: "invalid_request", error_description: "dpop_not_supported" })
+    }
+    const form = await req(A_HOST, "/api/auth/oauth2/authorize", { method: "POST", jar,
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: `http://${A_HOST}`, accept: "application/json" }, body: qs })
+    expect(form.status).toBe(400)
+    expect((await form.json()).error).toBe("invalid_request")
+    expect(await dpopRows(since)).toEqual([
+      { actor: `user:${uid}`, operation: "oauth.denied.dpop", row_id: nexus.id },
+      { actor: "anonymous", operation: "oauth.denied.dpop", row_id: nexus.id },
+      { actor: `user:${uid}`, operation: "oauth.denied.dpop", row_id: nexus.id },
+    ])
+    expect(await codeRows()).toBe(before)
+  })
+
+  test("native consent mutators are disabled; no client or resource carries a DPoP flag", async () => {
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    // A real consent row the caller owns: a live mutator would change or delete it (an unknown id 404s either way).
+    const id = `p20-consent-${randomBytes(4).toString("hex")}`
+    await qa(`insert into "oauthConsent" (id, "clientId", "userId", scopes, "createdAt", "updatedAt") values ($1, $2, $3, $4, now(), now())`,
+      [id, nexus.id, ids["staff@agrinas.test"], JSON.stringify(["openid", "profile"])])
+    const row = async () => q(`select scopes, "updatedAt" from "oauthConsent" where id=$1`, [id])
+    const before = await row()
+    expect(before).toHaveLength(1)
+    try {
+      for (const [path, body] of [["update-consent", { id, update: { scopes: ["openid"] } }], ["delete-consent", { id }]] as const) {
+        const r = await req(A_HOST, `/api/auth/oauth2/${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body) })
+        expect([path, r.status, await r.text()]).toEqual([path, 404, "Not Found"]) // Better Auth's disabledPaths response
+      }
+      expect(await row()).toEqual(before)
+    } finally { await qa(`delete from "oauthConsent" where id=$1`, [id]) }
+    expect(await q(`select "clientId" from "oauthClient" where "dpopBoundAccessTokens" is true`)).toEqual([])
+    expect(await q(`select identifier from "oauthResource" where "dpopBoundAccessTokensRequired" is true`)).toEqual([])
+  })
+})

@@ -188,15 +188,9 @@ def check(image, platform):
         assert post_status == '400', f'empty private setup POST returned {post_status}'
         assert b'<html' in get('/', 'text/html').lower()
         assert len(get('/scalar.js', '*/*')) > 1000
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                return None
-        try:
-            urllib.request.build_opener(NoRedirect).open(base + '/.well-known/openid-configuration', timeout=3)
-            raise AssertionError('discovery alias must redirect')
-        except urllib.error.HTTPError as e:
-            assert e.code == 307 and e.headers['Location'] == env['ISSUER'] + '/.well-known/openid-configuration'
-        assert json.loads(get('/api/auth/.well-known/openid-configuration'))['issuer'] == env['ISSUER']
+        for path in ('/.well-known/openid-configuration', '/api/auth/.well-known/openid-configuration',
+                     '/api/auth/.well-known/oauth-authorization-server', '/.well-known/oauth-authorization-server/api/auth'):
+            assert json.loads(get(path))['issuer'] == env['ISSUER'], path
         actual = run('docker', 'exec', app, 'node', '-e',
                      'if(process.getuid()===0||process.versions.node.split(".")[0]!=="24")process.exit(1);process.stdout.write(process.platform+"/"+({x64:"amd64",arm64:"arm64"}[process.arch]))')
         assert actual == platform, (actual, platform)

@@ -7,6 +7,7 @@ import { HttpApiBuilder } from "effect/http-api"
 import { createServer } from "node:http"
 import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
+import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from "@better-auth/oauth-provider"
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoProvider } from "./auth.ts"
 import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling } from "./acl.ts"
@@ -173,6 +174,21 @@ const RegistryLive = HttpApiBuilder.group(Api, "registry", (h) =>
   })))
 
 // ---- routes outside the typed API -----------------------------------------------------------
+
+// OIDC-PARITY §2.3 / C8: the provider's own document, always built on the canonical issuer URL (never the caller's Host or
+// forwarding headers), with one policy applied. No stale-if-error: a cached copy must not outlive a policy change.
+const openIdConfig = oauthProviderOpenIdConfigMetadata(auth), authServerConfig = oauthProviderAuthServerMetadata(auth)
+const UNADVERTISED = ["dpop_signing_alg_values_supported", "registration_endpoint", "device_authorization_endpoint"]
+const metadata = (handler: (request: Request) => Promise<Response>) => db(async () => {
+  const doc = await (await handler(new Request(issuer))).json() as Record<string, unknown>
+  for (const key of UNADVERTISED) delete doc[key]
+  const without = (key: string, drop: (v: string) => boolean) => {
+    if (Array.isArray(doc[key])) doc[key] = (doc[key] as string[]).filter((v) => !drop(v))
+  }
+  without("prompt_values_supported", (p) => p === "select_account") // no account chooser until multi-session
+  without("grant_types_supported", (g) => g.endsWith(":device_code"))
+  return HttpServerResponse.jsonUnsafe(doc, { headers: { "cache-control": "public, max-age=300" } })
+})
 
 // Better Auth owns /api/auth/* (OIDC, sign-in, orgs, roles). Bridge Effect request -> Web Request -> Response.
 // Every request runs with its own audit context (CONSOLE §4.2): the session user, or anonymous for sign-in/sign-up.
@@ -376,6 +392,11 @@ const setupRequest = (req: HttpServerRequest.HttpServerRequest, mode: "private" 
 
 const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/api/auth/jwks", db(jwks).pipe(Effect.map((k) => json(200, k))))
+  // OIDC-PARITY §2.3: the bridge owns every public metadata URL (before the /api/auth/* catch-all).
+  for (const path of ["/api/auth/.well-known/openid-configuration", "/.well-known/openid-configuration"] as const)
+    yield* router.add("GET", path, metadata(openIdConfig))
+  for (const path of ["/api/auth/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/api/auth"] as const)
+    yield* router.add("GET", path, metadata(authServerConfig))
   yield* router.add("*", "/api/auth/*", betterAuth)
   yield* router.add("*", "/auth/*", betterAuth)
   yield* router.add("GET", "/v1/developer/*", (req) => db(async () => HttpServerResponse.fromWeb(
@@ -393,8 +414,6 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
     } finally { response.off("close", disconnect) }
   }))
   yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
-  // Lax OIDC clients look for discovery at the origin root.
-  yield* router.add("GET", "/.well-known/openid-configuration", HttpServerResponse.redirect(`${issuer}/.well-known/openid-configuration`, { status: 307 }))
   yield* router.add("GET", "/v1/setup", (req) => (bootstrapEmail || setupPort) && req.headers.host === setupHost
     ? setupInfo(true) : Effect.sync(setupUnavailable))
   yield* router.add("POST", "/v1/setup", (req) => setupRequest(req, "invite"))
