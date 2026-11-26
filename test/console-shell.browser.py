@@ -102,10 +102,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def engine(r):
                 method, path = r.request.method, urlsplit(r.request.url).path.split("/apps", 1)[1].strip("/")
-                if method == "GET":
-                    return r.fulfill(json={"items": [client]} if not path else client)
+                if (method, path) == ("GET", ""):
+                    return r.fulfill(json={"items": [client]})
+                if (method, path) == ("GET", "partner-portal"):
+                    return r.fulfill(json=client)
                 body = r.request.post_data_json
-                if path == "partner-portal/pull":
+                if (method, path) == ("POST", "partner-portal/pull"):
                     pulls.append((r.request.headers.get("if-match"), body))
                     if "partner-portal:orders:delete" not in body.get("confirm_removals", []):
                         return r.fulfill(status=409, content_type="application/problem+json",
@@ -114,7 +116,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     client.update(registry_hash="4be1d07c55aa" + "1" * 52, registry_fetched_at="2026-11-25T02:30:00Z",
                                   manifest_permissions={"invoices": {"actions": ["read"]}, "orders": {"actions": ["read", "write"]}, "reports": {"actions": ["read"]}})
                     return r.fulfill(json={"etag": "\"fixture\""})
-                if path == "partner-portal/custom-permissions" and method == "PUT":
+                if (method, path) == ("PUT", "partner-portal/custom-permissions"):
                     customs.append(body)
                     have = {f"partner-portal:{res}:{a}" for res, p in client["custom_permissions"].items() for a in p["actions"]}
                     want = {f"partner-portal:{res}:{a}" for res, p in body["permissions"].items() for a in p["actions"]}
@@ -126,7 +128,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     client["custom_permissions"] = body["permissions"]
                     catalog[0]["permissions"] = sorted(app | want)
                     return r.fulfill(json={"app": "partner-portal", "permissions": sorted(app | want), "manifest_permissions": sorted(app), "custom_permissions": sorted(want)})
-                if method == "PATCH":
+                if (method, path) == ("PATCH", "partner-portal"):
                     patches.append(body)
                     return r.fulfill(status=400, content_type="application/problem+json", body=json.dumps({"code": "unsafe_registry"}))
                 raise AssertionError(f"unexpected engine call {method} {path}")
