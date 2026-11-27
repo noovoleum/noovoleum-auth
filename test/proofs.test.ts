@@ -3424,8 +3424,33 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     expect(consent.url!.pathname).toBe("/consent")
     const [codes, rows] = [await codeRows(), await consentRows(id)]
     const r = await post("/oauth2/consent", { accept: true, oauth_query: consent.url!.search.slice(1) }, {})
-    expect(r.status).toBe(401)
+    expect([r.status, await r.json()]).toEqual([401, { message: "Unauthorized", code: "UNAUTHORIZED" }])
     expect([await codeRows(), await consentRows(id)]).toEqual([codes, rows])
+  })
+
+  test("r3 R2-B1: the code insert itself holds max_age: an insert that waits past the bound stores no code", async () => {
+    const { email, id } = await mkUser("insert-wait")
+    const jar = await signIn(A_HOST, email)
+    // Block only writes to the verification table (SHARE conflicts with INSERT, not SELECT): every app check (guard,
+    // provider, verification hook) passes inside the bound, then the code insert waits on the lock until after it.
+    const blocker = await db.connect()
+    try {
+      await blocker.query(`begin`)
+      await blocker.query(`lock table verification in share mode`)
+      await ageMs(id, 58_500)
+      const codes = await codeRows()
+      const qs = authorizeQs(nexus, pkce().challenge); qs.set("max_age", "60")
+      const pending = go(qs, jar)
+      await Bun.sleep(3000)
+      await blocker.query(`rollback`)
+      const r = await pending
+      expect([r.status >= 500, r.url?.searchParams.get("code") ?? null]).toEqual([true, null])
+      expect(await codeRows()).toBe(codes)
+      // Control: the same request inside the bound, no wait, gets a code through the trigger.
+      await ageMs(id, 1_000)
+      const ok = authorizeQs(nexus, pkce().challenge); ok.set("max_age", "60")
+      coded((await go(ok, jar)).url!)
+    } finally { await blocker.query(`rollback`).catch(() => {}); blocker.release() }
   })
 
   test("r1 B4: a POST authorize must be exactly form-encoded; JSON and look-alike media types are refused before the provider, also on the alias", async () => {

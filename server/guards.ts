@@ -187,12 +187,15 @@ async function freshEnough(q: Record<string, unknown>, secret: string, sessionId
  *  insert itself, so it covers direct, post-login and consent issuance alike, however long the provider took after our
  *  hook (r2 B1, CodeRabbit r1). The provider builds the code row from the admitted session (authTime = its createdAt) and
  *  the signed query; a row past `authTime + noov_max_age` is refused with login_required and one attempt row, and the
- *  insert never runs (with-hooks.mjs: create.before runs before the adapter create). Residual: that single insert. */
+ *  insert never runs (with-hooks.mjs: create.before runs before the adapter create). The noov_code_fresh trigger
+ *  (engine-store.ts) holds the same bound inside the insert itself, after any pool or lock wait (r3); that path refuses
+ *  with a server error and no code. */
 export async function codeIssuance(data: { value?: unknown }, ctx: any) {
   let v: any
   try { v = JSON.parse(String(data.value)) } catch { return }
   if (v?.type !== "authorization_code" || v.query?.noov_max_age === undefined) return
-  if (Date.now() <= Number(v.authTime) + Number(v.query.noov_max_age) * 1000) return // NaN authTime fails closed
+  // r3 N2: a serialized non-finite authTime is null, never 0; only a finite timestamp can be within the bound.
+  if (typeof v.authTime === "number" && Number.isFinite(v.authTime) && Date.now() <= v.authTime + Number(v.query.noov_max_age) * 1000) return
   if (!ctx) throw badRequest("login_required")
   await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.login_required', $1, 'oauth.denied.login_required', $2)`,
     [v.userId ? `user:${v.userId}` : "anonymous", String(v.query.client_id)])
@@ -555,7 +558,8 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
       // r2 B3: getSessionFromCtx turns a read error into null and the provider's middleware retries; a verified Accept
       // reaches the handler only after a resolved session passed this check (no session: the provider's own 401 shape).
       const session = await getSessionFromCtx(ctx as never).catch(() => null)
-      if (!session) throw new APIError("UNAUTHORIZED")
+      // r3 N1: the provider's own sessionMiddleware body (session.mjs:292-299), so native callers see no difference.
+      if (!session) throw APIError.from("UNAUTHORIZED", { message: "Unauthorized", code: "UNAUTHORIZED" })
       // Repeated keys stay arrays, as the provider's re-entry reads them (utils-*.mjs searchParamsToQuery), so this check
       // is never weaker than the re-entry's mark check.
       const p = new URLSearchParams(offer), q: Record<string, unknown> = {}
