@@ -158,7 +158,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=dist)) 
             page.wait_for_timeout(3200)
             dbl.focus()
             page.keyboard.down("Enter")
-            dbl.dispatch_event("keydown", {"key": "Enter", "repeat": True})
+            page.keyboard.down("Enter")  # trusted auto-repeat (repeat=true): must not fire a second activation
             page.wait_for_timeout(200)
             page.keyboard.up("Enter")
             expect(log.get_by_text("redirect removed", exact=True)).to_have_count(1)  # one held key = one activation
