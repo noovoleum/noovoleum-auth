@@ -154,7 +154,8 @@ export function ConfirmButton({ label, mode, confirmText, description, onConfirm
   }
   const hint = mode === "hold" ? "Press and hold to confirm" : armed ? "Click again to confirm" : "Click twice to confirm"
   // The hint sits outside the button (aria-describedby) so it never pollutes the accessible name.
-  return <span className="contents">
+  // The wrapper is the button's own box (inline-flex, no extra size), so the hint below can float without moving anything.
+  return <span className={mode === "hold" ? "relative inline-flex" : "contents"}>
     <Button type="button" variant={resolvedVariant} size={size}
       className={cn(mode === "hold" && "relative select-none overflow-hidden", mode === "double" && "data-armed:border-destructive data-armed:text-destructive dark:data-armed:border-destructive", className)}
       disabled={disabled || busy} aria-describedby={hintId} data-armed={armed || undefined}
@@ -163,8 +164,10 @@ export function ConfirmButton({ label, mode, confirmText, description, onConfirm
         holding ? "w-full transition-[width] duration-[1200ms] ease-linear motion-reduce:transition-none" : "w-0")} />}
       <span className={mode === "hold" ? "relative" : undefined}>{armed ? "Click again to confirm" : label}</span>
     </Button>
-    {/* Beside the button, never on it: a retry must land on the same target it did the first time. */}
-    {nudged && <span role="status" className="self-center text-xs text-muted-foreground">Hold to confirm</span>}
+    {/* Floats under the button and takes no layout space: a retry must land on exactly the same target, and the
+        surrounding row (e.g. a justify-between member row) must not reflow when the hint comes and goes. */}
+    {mode === "hold" && <span role="status" className={cn("pointer-events-none absolute top-full left-0 z-10 mt-1 whitespace-nowrap rounded bg-popover px-1.5 py-0.5 text-xs text-popover-foreground shadow-sm", !nudged && "sr-only")}>
+      {nudged ? "Hold to confirm" : ""}</span>}
     <span id={hintId} className="sr-only">{description ? `${hint}. ${description}` : hint}</span>
   </span>
 }

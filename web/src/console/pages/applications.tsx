@@ -524,7 +524,7 @@ function Redirects({ client, canEdit }: { client: Client; canEdit: boolean }) {
         <p id={`${id}-help`} className="text-xs text-muted-foreground">One exact HTTPS URL per line. An empty list turns off redirect-based sign-in for this client.</p>
         {error && <p id={`${id}-error`} role="alert" className="text-sm text-destructive">{error}</p>}
         <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" className={touch} disabled={saving} onClick={() => { setDraft(null); void cache.invalidateQueries({ queryKey: [...registryKey, client.app] }) }}>Cancel</Button>{removing.length
-          ? <ConfirmButton key={removing.join("\n")} mode="hold" destructive className={touch} disabled={saving} label="Save redirects"
+          ? <ConfirmButton key={JSON.stringify([removing, redirectLines(draft)])} mode="hold" destructive className={touch} disabled={saving} label="Save redirects"
               description={`Removes ${removing.length} redirect URI${removing.length > 1 ? "s" : ""}. Sign-ins to ${removing.length > 1 ? "them" : "it"} stop working.`} onConfirm={submit} />
           : <Button className={touch} disabled={saving}>{saving ? "Saving…" : "Save redirects"}</Button>}</div>
       </form> : <div className="max-md:mt-3 max-md:overflow-hidden max-md:rounded-lg max-md:border">

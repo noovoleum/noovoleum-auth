@@ -164,7 +164,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert saved.value.ok
             expect(role_select).to_have_value("dispatcher")
             shot("organization-detail")
-            page.get_by_role("button", name="Remove member", exact=True).click()  # a click is not a hold
+            remove = page.get_by_role("button", name="Remove member", exact=True)
+            before = remove.bounding_box()
+            remove.click()  # a click is not a hold
+            expect(page.get_by_role("status").filter(has_text="Hold to confirm")).to_be_visible()
+            assert remove.bounding_box() == before, (remove.bounding_box(), before)  # the hint never moves the target
+            page.mouse.move(before["x"] + before["width"] / 2, before["y"] + before["height"] / 2)
+            page.mouse.down()  # retry: pressing again clears the hint; still the same target
+            assert remove.bounding_box() == before, (remove.bounding_box(), before)
+            page.mouse.up()
             page.wait_for_timeout(1400)
             expect(role_select).to_have_count(1)
             hold(page.get_by_role("button", name="Remove member", exact=True))
