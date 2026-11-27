@@ -111,7 +111,7 @@ export const auth = betterAuth({
     additionalFields: { authMethod: { type: "string", required: false, input: false } } },
   databaseHooks: {
     session: { create: { before: async (session, ctx) => ({ data: { ...session, authMethod: await sessionAuthMethod(ctx, session.userId) } }) } },
-    verification: { create: { before: async (row, ctx) => { await codeIssuance(row, ctx) } } }, // §2.2 C11: max_age held at code issuance
+    verification: { create: { before: (row, ctx) => codeIssuance(row, ctx) } }, // §2.2 C11: max_age held at code issuance
   },
   advanced: {
     ...(env.COOKIE_DOMAIN && { crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN } }),

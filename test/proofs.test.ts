@@ -3428,7 +3428,7 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     expect([await codeRows(), await consentRows(id)]).toEqual([codes, rows])
   })
 
-  test("r3 R2-B1: the code insert itself holds max_age: an insert that waits past the bound stores no code", async () => {
+  test("r3 R2-B1: the code insert itself holds max_age: an insert that waits past the bound gets login_required, no code, one row", async () => {
     const { email, id } = await mkUser("insert-wait")
     const jar = await signIn(A_HOST, email)
     // Block only writes to the verification table (SHARE conflicts with INSERT, not SELECT): every app check (guard,
@@ -3438,14 +3438,15 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       await blocker.query(`begin`)
       await blocker.query(`lock table verification in share mode`)
       await ageMs(id, 58_500)
-      const codes = await codeRows()
+      const [codes, since] = [await codeRows(), await lastAudit()]
       const qs = authorizeQs(nexus, pkce().challenge); qs.set("max_age", "60")
       const pending = go(qs, jar)
       await Bun.sleep(3000)
       await blocker.query(`rollback`)
       const r = await pending
-      expect([r.status >= 500, r.url?.searchParams.get("code") ?? null]).toEqual([true, null])
+      refused(r.url!)
       expect(await codeRows()).toBe(codes)
+      expect(await refusals(since)).toEqual([{ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: nexus.id }])
       // Control: the same request inside the bound, no wait, gets a code through the trigger.
       await ageMs(id, 1_000)
       const ok = authorizeQs(nexus, pkce().challenge); ok.set("max_age", "60")

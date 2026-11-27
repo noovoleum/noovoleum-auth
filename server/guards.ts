@@ -3,7 +3,7 @@
 //   §7.1/§7.3 refresh refused after ban, after the session ended, and when authTime is older than 90 days
 //   §3.6 / CONSOLE §0  reserved platform_* roles only in the platform org, only by staff managers
 //   §8.0.3 two concurrently valid client secrets (storeClientSecret.verify)
-import { createHash, createHmac, hkdfSync, timingSafeEqual } from "node:crypto"
+import { createHash, createHmac, hkdfSync, randomUUID, timingSafeEqual } from "node:crypto"
 import { createLocalJWKSet, jwtVerify } from "jose"
 import { APIError, createAuthMiddleware, getSessionFromCtx, setShouldSkipSessionRefresh } from "better-auth/api"
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
@@ -183,19 +183,29 @@ async function freshEnough(q: Record<string, unknown>, secret: string, sessionId
   return !(q.noov_max_age !== undefined && !(Number.isFinite(age) && age <= Number(q.noov_max_age) * 1000))
 }
 
-/** databaseHooks.verification.create.before: C11 "satisfied max_age bound kept to code issuance", held at the code row
- *  insert itself, so it covers direct, post-login and consent issuance alike, however long the provider took after our
- *  hook (r2 B1, CodeRabbit r1). The provider builds the code row from the admitted session (authTime = its createdAt) and
- *  the signed query; a row past `authTime + noov_max_age` is refused with login_required and one attempt row, and the
- *  insert never runs (with-hooks.mjs: create.before runs before the adapter create). The noov_code_fresh trigger
- *  (engine-store.ts) holds the same bound inside the insert itself, after any pool or lock wait (r3); that path refuses
- *  with a server error and no code. */
-export async function codeIssuance(data: { value?: unknown }, ctx: any) {
+/** databaseHooks.verification.create.before: C11 "satisfied max_age bound kept to code issuance". The provider builds the
+ *  code row from the admitted session (authTime = its createdAt) and the signed query, then calls this hook; a row carrying
+ *  noov_max_age is written HERE, by our own insert, and the adapter create is skipped (`false`, with-hooks.mjs:17). The
+ *  noov_code_fresh trigger (engine-store.ts) re-checks the bound inside that insert, after any pool or lock wait (r3), and
+ *  either refusal (here, or the trigger's) becomes the same login_required answer plus one attempt row, no code (r4). */
+export async function codeIssuance(data: Record<string, unknown>, ctx: any): Promise<false | void> {
   let v: any
   try { v = JSON.parse(String(data.value)) } catch { return }
   if (v?.type !== "authorization_code" || v.query?.noov_max_age === undefined) return
   // r3 N2: a serialized non-finite authTime is null, never 0; only a finite timestamp can be within the bound.
-  if (typeof v.authTime === "number" && Number.isFinite(v.authTime) && Date.now() <= v.authTime + Number(v.query.noov_max_age) * 1000) return
+  if (typeof v.authTime === "number" && Number.isFinite(v.authTime) && Date.now() <= v.authTime + Number(v.query.noov_max_age) * 1000) {
+    try {
+      await pool.query(`insert into verification (id, identifier, value, "expiresAt", "createdAt", "updatedAt") values ($1, $2, $3, $4, $5, $6)`,
+        [randomUUID(), data.identifier, data.value, data.expiresAt, data.createdAt, data.updatedAt])
+      return false // stored; the provider's own create is skipped (it never reads the returned row)
+    } catch (e) {
+      if (!(e instanceof Error && e.message.includes(CODE_PAST_MAX_AGE))) throw e
+    }
+  }
+  return refuseCode(v, ctx)
+}
+const CODE_PAST_MAX_AGE = "noov: authorization code past max_age" // raised by the noov_code_fresh trigger
+async function refuseCode(v: any, ctx: any): Promise<never> {
   if (!ctx) throw badRequest("login_required")
   await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.login_required', $1, 'oauth.denied.login_required', $2)`,
     [v.userId ? `user:${v.userId}` : "anonymous", String(v.query.client_id)])
