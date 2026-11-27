@@ -185,26 +185,24 @@ async function freshEnough(q: Record<string, unknown>, secret: string, sessionId
 
 /** databaseHooks.verification.create.before: C11 "satisfied max_age bound kept to code issuance". The provider builds the
  *  code row from the admitted session (authTime = its createdAt) and the signed query, then calls this hook; a row carrying
- *  noov_max_age is written HERE, by our own insert, and the adapter create is skipped (`false`, with-hooks.mjs:17). The
- *  noov_code_fresh trigger (engine-store.ts) re-checks the bound inside that insert, after any pool or lock wait (r3), and
- *  either refusal (here, or the trigger's) becomes the same login_required answer plus one attempt row, no code (r4). */
+ *  noov_max_age is written HERE and the adapter create is skipped (`false`, with-hooks.mjs:17). The insert is conditional
+ *  on the deadline, evaluated by the database inside the statement, i.e. after any pool or table-lock wait (r3); the hook
+ *  reads the policy fields with JS JSON.parse, so unrelated query text (state, nonce) can never affect it (r4 N3). No row
+ *  written becomes login_required plus one attempt row, no code. ponytail: DB clock vs the app-written authTime (NTP skew). */
 export async function codeIssuance(data: Record<string, unknown>, ctx: any): Promise<false | void> {
   let v: any
   try { v = JSON.parse(String(data.value)) } catch { return }
   if (v?.type !== "authorization_code" || v.query?.noov_max_age === undefined) return
-  // r3 N2: a serialized non-finite authTime is null, never 0; only a finite timestamp can be within the bound.
-  if (typeof v.authTime === "number" && Number.isFinite(v.authTime) && Date.now() <= v.authTime + Number(v.query.noov_max_age) * 1000) {
-    try {
-      await pool.query(`insert into verification (id, identifier, value, "expiresAt", "createdAt", "updatedAt") values ($1, $2, $3, $4, $5, $6)`,
-        [randomUUID(), data.identifier, data.value, data.expiresAt, data.createdAt, data.updatedAt])
-      return false // stored; the provider's own create is skipped (it never reads the returned row)
-    } catch (e) {
-      if (!(e instanceof Error && e.message.includes(CODE_PAST_MAX_AGE))) throw e
-    }
+  // r3 N2: a serialized non-finite authTime is null, never 0; only finite numbers reach the comparison. The limit is the
+  // signed String(n) of a finite integer (requireFreshness), possibly in exponent form; numeric reads both exactly.
+  if (typeof v.authTime === "number" && Number.isFinite(v.authTime) && Number.isFinite(Number(v.query.noov_max_age))) {
+    const r = await pool.query(`insert into verification (id, identifier, value, "expiresAt", "createdAt", "updatedAt")
+      select $1, $2, $3, $4, $5, $6 where extract(epoch from clock_timestamp()) * 1000 <= $7::numeric + $8::numeric * 1000`,
+      [randomUUID(), data.identifier, data.value, data.expiresAt, data.createdAt, data.updatedAt, String(v.authTime), String(v.query.noov_max_age)])
+    if (r.rowCount) return false // stored; the provider's own create is skipped (it never reads the returned row)
   }
   return refuseCode(v, ctx)
 }
-const CODE_PAST_MAX_AGE = "noov: authorization code past max_age" // raised by the noov_code_fresh trigger
 async function refuseCode(v: any, ctx: any): Promise<never> {
   if (!ctx) throw badRequest("login_required")
   await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.login_required', $1, 'oauth.denied.login_required', $2)`,

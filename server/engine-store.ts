@@ -63,34 +63,9 @@ export async function migrateEngine() {
     end $$;
     drop trigger if exists noov_session_active_user on session;
     create trigger noov_session_active_user before insert on session for each row execute function noov_session_active_user();
-    -- OIDC-PARITY C11, review r3 (R2-B1): a satisfied max_age holds to the code row's own insert. Runs after any lock or
-    -- pool wait, at the storage boundary; the app's verification hook performs this insert and maps the refusal to
-    -- login_required. Same arithmetic as the hook (epoch ms; numeric, so a huge limit, even in JS exponent form, is just
-    -- unbounded); a missing or malformed authTime/limit refuses. r4: decoded as json, not jsonb, so only the three policy
-    -- fields are converted (a \\u0000 or lone surrogate elsewhere, e.g. in state, cannot fail the cast); any row naming
-    -- noov_max_age that still cannot be read refuses. ponytail: DB clock vs app-written authTime; NTP skew applies.
-    create or replace function noov_code_fresh() returns trigger language plpgsql set search_path = pg_catalog, pg_temp as $$
-    declare v json; m text; t text;
-    begin
-      if position('"authorization_code"' in NEW.value) = 0 then return NEW; end if;
-      begin
-        v := NEW.value::json;
-        if v->>'type' is distinct from 'authorization_code' then return NEW; end if;
-        m := v->'query'->>'noov_max_age';
-        t := v->>'authTime';
-      exception when others then
-        if position('"noov_max_age"' in NEW.value) = 0 then return NEW; end if;
-        raise exception 'noov: authorization code past max_age' using errcode = 'P0001';
-      end;
-      if m is null then return NEW; end if;
-      if t is null or t !~ '^[0-9]+$' or m !~ '^[0-9]+([.][0-9]+)?([eE][+]?[0-9]+)?$'
-        or extract(epoch from clock_timestamp()) * 1000 > t::numeric + m::numeric * 1000 then
-        raise exception 'noov: authorization code past max_age' using errcode = 'P0001';
-      end if;
-      return NEW;
-    end $$;
+    -- r4 N3: the max_age storage check is the conditional code insert in guards.ts codeIssuance; no JSON parsing in SQL.
     drop trigger if exists noov_code_fresh on verification;
-    create trigger noov_code_fresh before insert on verification for each row execute function noov_code_fresh();
+    drop function if exists noov_code_fresh();
     ${["user", "session", "organization", "member", "organizationRole", "oauthClient", "oauthClientResource", "oauthResource", "acl_app", "acl_permission", "acl_tombstone", "acl_org_ceiling", "acl_template", "acl_attachment"].map((t) => `
       drop trigger if exists noov_invalidation_lock on "${t}";
       create trigger noov_invalidation_lock before insert or update or delete on "${t}" for each statement execute function noov_invalidation_lock();

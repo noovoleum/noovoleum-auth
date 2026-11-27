@@ -3431,9 +3431,10 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
   test("r3 R2-B1: the code insert itself holds max_age: an insert that waits past the bound gets login_required, no code, one row", async () => {
     const { email, id } = await mkUser("insert-wait")
     const jar = await signIn(A_HOST, email)
-    // Block only writes to the verification table (SHARE conflicts with INSERT, not SELECT). The hook inserts only after
-    // its own check passed, so a blocked code insert proves every app check admitted it; the refusal is the trigger's.
-    // r4 B1: the state carries a \u0000 and a lone surrogate (jsonb cannot hold either) and must not bypass the check.
+    // Block only writes to the verification table (SHARE conflicts with INSERT, not SELECT). The hook issues its conditional
+    // insert only after its own JSON policy read, so a blocked code insert proves every app check admitted it; the refusal is
+    // the statement's own deadline. r4 N3: the state carries a NUL (survives %00) that SQL JSON extraction cannot de-escape;
+    // the deadline must refuse it late and the controls below must still issue a code with it fresh.
     const blocker = await db.connect()
     let pending: Promise<Awaited<ReturnType<typeof go>>> | undefined
     try {
@@ -3442,7 +3443,7 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       await blocker.query(`lock table verification in share mode`)
       await ageMs(id, 57_000)
       const [codes, since] = [await codeRows(), await lastAudit()]
-      const qs = authorizeQs(nexus, pkce().challenge, "st\u0000\ud800"); qs.set("max_age", "60")
+      const qs = authorizeQs(nexus, pkce().challenge, "st\u0000x"); qs.set("max_age", "60")
       pending = go(qs, jar)
       void pending.catch(() => {})
       const waitUntil = performance.now() + 2_500
@@ -3457,14 +3458,14 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       refused(r.url!)
       expect(await codeRows()).toBe(codes)
       expect(await refusals(since)).toEqual([{ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: nexus.id }])
-      // Controls inside the bound, no wait: a plain limit, and huge ones String() writes in exponent form (r4 N1), with
-      // and without a decimal mantissa.
+      // Controls inside the bound, no wait: a plain limit, huge ones String() writes in exponent form (r4 N1) with and without
+      // a decimal mantissa, and the NUL-bearing state (r4 N3: a fresh request is never refused for unrelated query text).
       await ageMs(id, 1_000)
-      for (const [maxAge, stored] of [["60", "60"], ["1000000000000000000000", "1e+21"], ["1100000000000000000000", "1.1e+21"]]) {
-        const ok = authorizeQs(nexus, pkce().challenge); ok.set("max_age", maxAge!)
+      for (const [maxAge, stored, state] of [["60", "60", "st"], ["1000000000000000000000", "1e+21", "st"], ["1100000000000000000000", "1.1e+21", "st"], ["60", "60", "st\u0000x"]]) {
+        const ok = authorizeQs(nexus, pkce().challenge, state); ok.set("max_age", maxAge!)
         const url = (await go(ok, jar)).url!
         coded(url)
-        expect((await codeQuery(url.searchParams.get("code")!)).noov_max_age).toBe(stored)
+        expect([url.searchParams.get("state"), (await codeQuery(url.searchParams.get("code")!)).noov_max_age]).toEqual([state, stored])
       }
     } finally { await blocker.query(`rollback`).catch(() => {}); blocker.release(); await pending?.catch(() => {}) }
   })
