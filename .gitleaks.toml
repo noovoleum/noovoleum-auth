@@ -6,12 +6,3 @@ useDefault = true
 id = "jwt"
 [[rules.allowlists]]
 paths = ['''^contract/vectors/vectors\.json$''']
-
-# Historical receipts contain only commit/content hashes, not API credentials.
-[[rules]]
-id = "generic-api-key"
-[[rules.allowlists]]
-condition = "AND"
-paths = ['''^contract/review/(engine-logs/inputs\.json|R2-security-consumers\.md)$''']
-regexTarget = "secret"
-regexes = ['''^(?:[0-9a-f]{40}|[0-9a-f]{64})$''']
