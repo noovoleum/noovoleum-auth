@@ -16,14 +16,9 @@ nonprod GitOps. `.github/workflows/deploy-prod.yml` (**Deploy prod**) is a manua
 disabled placeholder until a production target exists. SDK/UI publish workflows
 reuse CI. No source dev branch or promotion is authorized.
 
-Expected reusable CI job names on pull requests (confirm against the first run):
-
-- `CI / consumers`
-- `CI / server-web`
-- `CI / server-proofs (18, step-up)`
-- `CI / server-proofs (18, rest)`
-- `CI / container (arm64)`
-- `CI / hygiene`
+Check names on pull requests (workflow `CI`, no prefix): `consumers`, `server-web`,
+`server-proofs (18, step-up)`, `server-proofs (18, rest)`, `container (arm64)`, `hygiene`.
+`Deploy dev` jobs: `ci / <job>` for each of those, then `publish`, `sync-nonprod`.
 
 On main, `Deploy dev` runs CI before `publish` and `sync-nonprod`.
 

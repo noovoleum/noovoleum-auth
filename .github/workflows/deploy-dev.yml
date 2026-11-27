@@ -15,7 +15,7 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
   publish:
-    # Immutable arm64 image for nonprod deploys (QA EKS nodes are arm64-only). Main pushes only; OIDC -> GitHubActions-NonProd.
+    # Immutable arm64 image for nonprod deploys (QA EKS nodes are arm64-only). main pushes or a main dispatch; OIDC -> GitHubActions-NonProd.
     # Target stage is COPY-only, so cross-arch needs no QEMU (build stage pins $BUILDPLATFORM).
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs: [ci]
@@ -60,7 +60,7 @@ jobs:
     # this main commit and let ArgoCD (webhook + automated sync) roll the pods.
     # The digest is READ BACK from ECR, not taken from build output. Mirrors the
     # ucollect-backend-go CD: push main = nonprod deploy; production has no
-    # automated path at all (manual release job to be added with a prod env).
+    # automated path (Deploy prod is a manual, disabled placeholder until a prod target exists).
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs: [publish]
     runs-on: ubuntu-24.04

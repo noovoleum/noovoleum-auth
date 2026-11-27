@@ -25,9 +25,13 @@ def check_workflows(ci, dev, prod):
         actions = re.findall(r'uses: (\S+)', text)
         assert all(a == './.github/workflows/ci.yml' or re.fullmatch(r'actions/(checkout|upload-artifact)@[0-9a-f]{40}', a) for a in actions)
         assert text.count('uses: actions/checkout@') == text.count('persist-credentials: false')
-    assert ci.startswith('name: CI') and '  pull_request:' in ci and '  workflow_call:' in ci and '  push:' not in ci
-    assert 'id-token: write' not in ci
-    assert re.findall(r'(?m)^  ([a-z][a-z0-9-]*):$', ci[ci.index('jobs:') + 6:]) == ['consumers', 'server-web', 'server-proofs', 'container', 'hygiene']
+        assert text.count('uses: actions/checkout@') == text.count('ref: ${{ github.sha }}')
+    assert ci.startswith('name: CI')
+    on_keys = lambda t: re.findall(r'(?m)^  ([A-Za-z_]+)\s*:\s*$', t[t.index('\non:\n'):].partition('\npermissions:')[0])
+    assert on_keys(ci) == ['pull_request', 'workflow_call'] and on_keys(dev) == ['push', 'workflow_dispatch'] and on_keys(prod) == ['workflow_dispatch']
+    assert 'id-token' not in ci and 'write-all' not in ci and 'secrets.' not in ci
+    assert ci.count('\npermissions:\n  contents: read\n') == 1
+    assert re.findall(r'(?m)^  ([A-Za-z_][A-Za-z0-9_-]*):$', ci[ci.index('jobs:') + 6:]) == ['consumers', 'server-web', 'server-proofs', 'container', 'hygiene']
     assert "        postgres: ['18']" in ci and 'fail-fast: false' in ci
     assert 'PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}' in ci
     assert "${{ github.workflow }}-gate-${{ github.event.pull_request.number || github.sha }}" in ci
@@ -37,12 +41,12 @@ def check_workflows(ci, dev, prod):
         assert 'name: ' + name in ci
     assert re.search(r'(?m)^        include:\n          - arch: arm64\n            runner: ubuntu-24.04-arm\n', ci)
     assert 'name: Deploy dev' in dev and 'branches: [main]' in dev and 'workflow_dispatch:' in dev
-    assert re.findall(r'(?m)^  ([a-z][a-z0-9-]*):$', dev[dev.index('jobs:') + 6:]) == ['ci', 'publish', 'sync-nonprod']
+    assert re.findall(r'(?m)^  ([A-Za-z_][A-Za-z0-9_-]*):$', dev[dev.index('jobs:') + 6:]) == ['ci', 'publish', 'sync-nonprod']
     assert 'needs: [ci]' in dev and dev.count('needs: [ci]') == 1
     assert dev.index('  publish:') < dev.index('  sync-nonprod:')
     assert 'pull_request:' not in dev and 'group: deploy-dev' in dev and 'cancel-in-progress: false' in dev
     assert 'name: Deploy prod' in prod and 'workflow_dispatch:' in prod
-    assert re.findall(r'(?m)^  ([a-z][a-z0-9-]*):$', prod[prod.index('jobs:') + 6:]) == ['validate', 'promote']
+    assert re.findall(r'(?m)^  ([A-Za-z_][A-Za-z0-9_-]*):$', prod[prod.index('jobs:') + 6:]) == ['validate', 'promote']
     assert all(trigger not in prod for trigger in ('pull_request:', '  push:'))
     assert '^[0-9a-f]{40}$' in prod and 'compare/$SHA...main' in prod
     assert "^(identical|ahead)$" in prod and 'imageTag=$SHA' in prod
@@ -55,7 +59,8 @@ def check_workflows(ci, dev, prod):
         text = (root / '.github/workflows' / filename).read_text()
         assert '  verify:' in text and 'uses: ./.github/workflows/ci.yml' in text
         assert 'id-token: write' not in text.split('  npm:', 1)[0]
-    assert 'id-token: write' not in ci
+    assert 'id-token' not in ci and 'write-all' not in ci and 'secrets.' not in ci
+    assert ci.count('\npermissions:\n  contents: read\n') == 1
     assert 'id-token: write' in dev
     assert 'ACTIONS_ID_TOKEN_REQUEST_TOKEN' in prod and 'ACTIONS_ID_TOKEN_REQUEST_URL' in prod
     assert 'aws sts assume-role-with-web-identity' in prod
@@ -87,7 +92,10 @@ def check_workflows(ci, dev, prod):
     assert 'gh api' in prod and 'compare/$SHA...main' in prod
     assert 'sha256:' in prod and 'imageTag=$SHA' in prod
     assert 'needs: ci' not in dev and 'needs: [ci]' in dev
-    assert len(re.findall(r'(?m)^ +- arch: ', ci)) == 1
+    guard = "    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'\n"
+    assert dev.count(guard) == 2 and re.search(r'(?m)^  group: deploy-dev$', dev)
+    assert '          echo "::error::production target not provisioned"\n          exit 1\n' in prod
+    assert len(re.findall(r'arch\s*:', ci)) == 1
 
 
 def main():
@@ -103,9 +111,6 @@ def main():
     reject(check_workflows, ci.replace('            runner: ubuntu-24.04-arm\n', '            runner: ubuntu-24.04-arm\n          - arch: amd64\n            runner: ubuntu-24.04\n', 1), dev, prod)
     reject(check_workflows, ci, dev.replace("github.ref == 'refs/heads/main'", 'true'), prod)
     reject(check_workflows, ci, dev, prod.replace("vars.AUTH_PROD_ENABLED == 'true'", 'true'))
-    contract = ci
-    image = dev
-    candidate = prod
     proofs = (root / 'test/proofs.test.ts').read_text()
     launch = next(l for l in proofs.splitlines() if 'await sh(["docker", "run"' in l)
     assert launch.count('PG_IMAGE') == 2 and 'postgres:16' not in launch
