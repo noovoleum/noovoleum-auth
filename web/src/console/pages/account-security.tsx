@@ -24,7 +24,9 @@ function SignInMethods() {
   const social = AsyncResult.isSuccess(meta) ? meta.value.social ?? [] : []
   const accounts = useQuery({ queryKey: ["linked-accounts"], queryFn: () => call<{ providerId: string }[]>("/list-accounts").then((a) => (Array.isArray(a) ? a : [])) })
   const passkeys = useQuery({ queryKey: ["passkeys"], queryFn: () => call<{ id: string }[]>("/passkey/list-user-passkeys").then((a) => (Array.isArray(a) ? a : [])) })
-  const [busy, setBusy] = useState(false), [error, setError] = useState(""), [done, setDone] = useState("")
+  // A failed Google/Microsoft link returns here with ?error=… (Better Auth's errorCallbackURL); say so once.
+  const [busy, setBusy] = useState(false), [done, setDone] = useState("")
+  const [error, setError] = useState(() => new URLSearchParams(location.search).get("error") ? "Linking didn't finish. Use an account with the same email address, then try again." : "")
   const run = async (f: () => Promise<void>) => {
     setBusy(true); setError(""); setDone("")
     try { await f() } catch (e) { setError(e instanceof Error ? e.message : "Could not complete that.") } finally { setBusy(false) }

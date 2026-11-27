@@ -1,3 +1,5 @@
 node_modules
 .env
 dist
+# mutation-gate logs (contract/build/mutations.py)
+contract/review/clients-logs/
