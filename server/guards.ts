@@ -91,7 +91,7 @@ export async function sessionAuthMethod(ctx: any, userId: string): Promise<"loca
     // through the verify-* sign-in branch below. ponytail: if a "trust this device" option ever ships in our UI, suppress
     // the plugin's skip for noov_local requests instead.
     const u = await one<{ on: boolean | null }>(`select "twoFactorEnabled" "on" from "user" where id = $1`, [userId])
-    return u?.on ? null : "local"
+    return u && !u.on ? "local" : null // r2: a missing row is unknown, never local
   }
   if (!LOCAL_VERIFY.has(ctx?.path) || typeof ctx.getSignedCookie !== "function") return null
   // r1 B3: presence by better-call's own parser (trimmed name, any value, even empty), the one the endpoint context uses.
@@ -163,11 +163,13 @@ function requireFreshness(q: Record<string, unknown>, secret: string, session: {
   if (maxAge) q.noov_max_age = String(maxAge)
   q.noov_mark = markOf(secret, q)
   if (maxAge !== undefined) delete q.max_age
-  // An invalid (non-string) prompt is left for the provider's schema to refuse, never repaired here.
-  if (unmet && !prompts.includes("none") && (q.prompt === undefined || typeof q.prompt === "string")) q.prompt = [...new Set([...prompts, "login"])].join(" ")
+  // An invalid prompt (non-string, or present with no tokens: r2 N1) is left for the provider's schema to refuse, never repaired here.
+  if (unmet && !prompts.includes("none") && (q.prompt === undefined || prompts.length)) q.prompt = [...new Set([...prompts, "login"])].join(" ")
   return unmet
 }
 const promptsOf = (q: Record<string, unknown>) => (typeof q.prompt === "string" ? q.prompt.split(" ").map((p) => p.trim()).filter(Boolean) : [])
+/** The provider reads prompt as a token set (utils-*.mjs parsePrompt): `none none` is a silent request too (r2 B2). */
+const silent = (q: Record<string, unknown>) => { const s = new Set(promptsOf(q)); return s.size === 1 && s.has("none") }
 
 /** Every re-entry (post-login, consent, continue): a valid mark, then the signed requirement at this decision, against
  *  facts this server wrote (session createdAt + authMethod, read from the row, not from a renewing lookup). */
@@ -178,10 +180,31 @@ async function freshEnough(q: Record<string, unknown>, secret: string, sessionId
   const created = new Date(s.createdAt).getTime(), age = Date.now() - created
   if (q.noov_fresh_after !== undefined && !(created >= Number(q.noov_fresh_after))) return false
   if (q.noov_local !== undefined && (q.noov_local !== "1" || s.authMethod !== "local")) return false
-  if (q.noov_max_age !== undefined && !(Number.isFinite(age) && age <= Number(q.noov_max_age) * 1000)) return false
-  // CodeRabbit r1 (code-issuance bound): the deadline the caller re-checks after its last await, so the age bound holds
-  // up to the hook's return. Residual: the provider's code insert after that is not atomic with it (sub-millisecond).
-  return q.noov_max_age !== undefined ? created + Number(q.noov_max_age) * 1000 : Infinity
+  return !(q.noov_max_age !== undefined && !(Number.isFinite(age) && age <= Number(q.noov_max_age) * 1000))
+}
+
+/** databaseHooks.verification.create.before: C11 "satisfied max_age bound kept to code issuance", held at the code row
+ *  insert itself, so it covers direct, post-login and consent issuance alike, however long the provider took after our
+ *  hook (r2 B1, CodeRabbit r1). The provider builds the code row from the admitted session (authTime = its createdAt) and
+ *  the signed query; a row past `authTime + noov_max_age` is refused with login_required and one attempt row, and the
+ *  insert never runs (with-hooks.mjs: create.before runs before the adapter create). Residual: that single insert. */
+export async function codeIssuance(data: { value?: unknown }, ctx: any) {
+  let v: any
+  try { v = JSON.parse(String(data.value)) } catch { return }
+  if (v?.type !== "authorization_code" || v.query?.noov_max_age === undefined) return
+  if (Date.now() <= Number(v.authTime) + Number(v.query.noov_max_age) * 1000) return // NaN authTime fails closed
+  if (!ctx) throw badRequest("login_required")
+  await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.login_required', $1, 'oauth.denied.login_required', $2)`,
+    [v.userId ? `user:${v.userId}` : "anonymous", String(v.query.client_id)])
+  // The redirect_uri is the one the provider validated and signed for this code. Same answer shape as handleRedirect.
+  const url = new URL(String(v.query.redirect_uri))
+  url.searchParams.set("error", "login_required")
+  url.searchParams.set("error_description", "authentication required")
+  if (v.query.state) url.searchParams.set("state", String(v.query.state))
+  url.searchParams.set("iss", issuer)
+  if (ctx.request?.headers?.get("sec-fetch-mode") === "cors" || ctx.headers?.get?.("accept")?.includes("application/json"))
+    throw new APIError("OK", { redirect: true, url: url.toString() } as never)
+  throw new APIError("FOUND", undefined, { location: url.toString() })
 }
 
 /** OIDC-PARITY §6 oauth.denied.login_required: one standalone attempt row, then login_required to the validated redirect.
@@ -254,20 +277,17 @@ async function authorizeGuard(ctx: Ctx) {
   // §2.2: the direct request (signed in or not) carries its freshness requirement and mark into every signed redirect.
   const unmet = direct && !!q?.client_id && requireFreshness(q, ctx.context.secret, session)
   // r1 M3: prompt=none cannot sign in again, so an unmet requirement is refused here, after client/redirect validation.
-  if (unmet && promptsOf(q!).join(" ") === "none") return loginRequired(ctx, await offerRedirect(q!), q!, session?.user.id ?? null)
+  if (unmet && silent(q!)) return loginRequired(ctx, await offerRedirect(q!), q!, session?.user.id ?? null)
   if (!session || !q?.client_id) return // not signed in: the provider sends the user to sign-in, no code yet
   if (!await activeUser(session.user.id)) throw badRequest("user_banned")
   const redirect = await offerRedirect(q)
   // Re-entries only take verified state (the provider's signed oauth_query or its own server context), so the refusal
   // row is written after the signature check, never for unverified input. The decision session is the dispatch's own
   // (post-login: the session the provider's after-hook just loaded; consent/continue: the request's, not renewed, M1).
-  const deadline = direct ? Infinity : await freshEnough(q, ctx.context.secret, session.session.id)
-  if (deadline === false) return loginRequired(ctx, redirect, q, session.user.id)
+  // A positive max_age is held again at the code insert (codeIssuance), after everything the provider still awaits.
+  if (!direct && !await freshEnough(q, ctx.context.secret, session.session.id)) return loginRequired(ctx, redirect, q, session.user.id)
   const requested = await offerResources(q)
-  if (await hasAppAccess(session.user.id, requested)) {
-    if (Date.now() > deadline) return loginRequired(ctx, redirect, q, session.user.id) // aged out during the checks above
-    return
-  }
+  if (await hasAppAccess(session.user.id, requested)) return
   // CONSOLE §4.1 oauth.denied.no_app_access (unsampled).
   await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.no_app_access', $1, 'authorize', $2)`,
     [`user:${session.user.id}`, String(q.client_id)])
@@ -527,20 +547,21 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
       throw new APIError("CONFLICT", { error: "account_changed", error_description: "The signed-in account changed. Reload the consent page." })
     // r1 B1: the provider upserts oauthConsent before its authorize re-entry refuses (authorize-*.mjs:233-291), so an Accept
     // is judged here first: verified offer, live session, client/redirect, then the same mark and freshness check, before
-    // any write. Unverified input falls through to the provider's invalid_signature; no session to its 401. The re-entry
-    // check stays. Residual: this check and the provider's write are not atomic, so a positive max_age that runs out in the
-    // milliseconds between them still stores the consent; the re-entry then refuses the code.
+    // any write. Unverified input falls through to the provider's invalid_signature. The re-entry and issuance checks stay.
+    // Residual: this check and the provider's write are not atomic, so a positive max_age that runs out in the
+    // milliseconds between them still stores the consent; the code insert then refuses the code.
     const offer = typeof c.body?.oauth_query === "string" ? c.body.oauth_query : null
     if (c.body?.accept === true && offer && await verifyOAuthQueryParams(offer, ctx.context.secret)) {
+      // r2 B3: getSessionFromCtx turns a read error into null and the provider's middleware retries; a verified Accept
+      // reaches the handler only after a resolved session passed this check (no session: the provider's own 401 shape).
       const session = await getSessionFromCtx(ctx as never).catch(() => null)
-      if (session) {
-        // Repeated keys stay arrays, as the provider's re-entry reads them (utils-*.mjs searchParamsToQuery), so this check
-        // is never weaker than the re-entry's mark check.
-        const p = new URLSearchParams(offer), q: Record<string, unknown> = {}
-        for (const k of new Set(p.keys())) q[k] = p.getAll(k).length === 1 ? p.get(k) : p.getAll(k)
-        const redirect = await offerRedirect(q)
-        if (await freshEnough(q, ctx.context.secret, session.session.id) === false) return loginRequired(c, redirect, q, session.user.id, true)
-      }
+      if (!session) throw new APIError("UNAUTHORIZED")
+      // Repeated keys stay arrays, as the provider's re-entry reads them (utils-*.mjs searchParamsToQuery), so this check
+      // is never weaker than the re-entry's mark check.
+      const p = new URLSearchParams(offer), q: Record<string, unknown> = {}
+      for (const k of new Set(p.keys())) q[k] = p.getAll(k).length === 1 ? p.get(k) : p.getAll(k)
+      const redirect = await offerRedirect(q)
+      if (!await freshEnough(q, ctx.context.secret, session.session.id)) return loginRequired(c, redirect, q, session.user.id, true)
     }
   }
   if (ctx.path === "/oauth2/authorize") return authorizeGuard(c)

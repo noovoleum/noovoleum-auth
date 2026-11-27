@@ -310,7 +310,9 @@ the issuer is identical everywhere.
   does not count) made after the request. Staff SSO cannot satisfy it in v1: such requests return
   `error=login_required` and no code, as does `prompt=none` when a sign-in would be needed. A positive `max_age` is
   rechecked when consent is accepted and when the code is issued, so a session that ages past it on the consent page
-  also gets `login_required` and stores no consent. `auth_time` is the local session's creation time. Authorize
+  also gets `login_required` and stores no consent. (Residual: the Accept check and the provider's consent write are not
+  atomic; a bound that runs out in the milliseconds between them stores the consent, and the code is still refused.)
+  `auth_time` is the local session's creation time. Authorize
   refuses a repeated `client_id`, `redirect_uri`, `state` or `code_challenge` (`invalid_request`), any
   `response_mode` other than `query`, and a POST body that is not `application/x-www-form-urlencoded` (HTTP 400 at
   Auth). The sign-in page's **Back to the app** (`GET /v1/sign-in/cancel?<signed request>`) returns

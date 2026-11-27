@@ -3370,24 +3370,62 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     coded(await urlOf(await post("/sign-in/email", { email, password: PW, oauth_query: offer.toString() }, {})))
   })
 
-  test("r1 B2/CR2: a satisfied max_age stays satisfied when the provider runs after the bound: a code, never a weaker login offer", async () => {
+  test("r2 B1: a satisfied max_age is held at code issuance: a provider delayed past the bound gets login_required, no code, one row", async () => {
     const { email, id } = await mkUser("delay")
     const jar = await signIn(A_HOST, email)
-    // The provider reads oauthResource after the guard and before its own (former) age check; hold it for 3 s.
+    // The provider reads oauthResource after the guard returned; hold it for 3 s so the code insert lands past the bound.
     const blocker = await db.connect()
     try {
       await blocker.query(`begin`)
       await blocker.query(`lock table "oauthResource" in access exclusive mode`)
       await ageMs(id, 58_500)
+      const [codes, since] = [await codeRows(), await lastAudit()]
       const qs = authorizeQs(nexus, pkce().challenge); qs.set("max_age", "60")
       const t0 = Date.now(), pending = go(qs, jar)
       await Bun.sleep(3000)
       await blocker.query(`rollback`)
       const r = await pending
       expect(Date.now() - t0).toBeGreaterThanOrEqual(2900)
-      expect(r.url?.pathname).not.toBe("/sign-in")
-      coded(r.url!)
+      refused(r.url!)
+      expect(await codeRows()).toBe(codes)
+      expect(await refusals(since)).toEqual([{ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: nexus.id }])
     } finally { await blocker.query(`rollback`).catch(() => {}); blocker.release() }
+  })
+
+  test("r2 B2: prompt is a token set: a repeated `none` with an unmet max_age is refused with one row (signed in and not), never a code", async () => {
+    const { email, id } = await mkUser("none-set")
+    const jar = await signIn(A_HOST, email)
+    await ageMs(id, 120_000)
+    const [codes, since] = [await codeRows(), await lastAudit()]
+    for (const j of [jar, undefined]) {
+      const qs = authorizeQs(nexus, pkce().challenge); qs.set("prompt", "none none"); qs.set("max_age", "60")
+      refused((await go(qs, j)).url!)
+    }
+    expect(await codeRows()).toBe(codes)
+    expect(await refusals(since)).toEqual([`user:${id}`, "anonymous"].map((actor) => ({ actor, operation: "oauth.denied.login_required", row_id: nexus.id })))
+  })
+
+  test("r2 N1: a present prompt with no tokens stays invalid_request under an unmet max_age; an omitted prompt still gets the login page", async () => {
+    for (const prompt of ["", "  "]) {
+      const qs = authorizeQs(nexus, pkce().challenge); qs.set("prompt", prompt); qs.set("max_age", "0")
+      const url = (await go(qs)).url!
+      expect([prompt, `${url.origin}${url.pathname}`, url.searchParams.get("error"), url.searchParams.get("code")]).toEqual([prompt, nexus.redirect, "invalid_request", null])
+    }
+    const plain = authorizeQs(nexus, pkce().challenge); plain.set("max_age", "0")
+    expect((await go(plain)).url!.pathname).toBe("/sign-in")
+  })
+
+  // Contract guard only: the old code also got 401 here (the provider's middleware). The transient read-fault path (hook
+  // read null, middleware retry resolves) is closed by the hook's unconditional 401 and is not fault-injected here.
+  test("r2 B3: a verified Accept with no resolved session gets 401: no consent row, no code", async () => {
+    const { email, id } = await mkUser("consent-nosession")
+    const jar = await signIn(A_HOST, email)
+    const consent = await go(authorizeQs(consenting, pkce().challenge), jar)
+    expect(consent.url!.pathname).toBe("/consent")
+    const [codes, rows] = [await codeRows(), await consentRows(id)]
+    const r = await post("/oauth2/consent", { accept: true, oauth_query: consent.url!.search.slice(1) }, {})
+    expect(r.status).toBe(401)
+    expect([await codeRows(), await consentRows(id)]).toEqual([codes, rows])
   })
 
   test("r1 B4: a POST authorize must be exactly form-encoded; JSON and look-alike media types are refused before the provider, also on the alias", async () => {
