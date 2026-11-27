@@ -476,7 +476,7 @@ export function SignInSpecimenPage() {
   const [variant, setVariant] = useState<"email" | "sso" | "code" | "saved">("email")
   const row = "flex h-[46px] w-full items-center gap-2.5 rounded-md border border-muted-foreground/40 pr-3.5 pl-4 text-left text-sm font-medium hover:bg-accent"
   return (
-    <Page title="Sign-in page" description="Specimen of console/sign-in.tsx (sign-in v2): an emailed one-time code is the main sign-in, "Continue with SSO" appears for email domains with SSO set up, and a saved profile only restarts the last method. Same parts as the real page, wired to nothing."
+    <Page title="Sign-in page" description="Specimen of console/sign-in.tsx (sign-in v2): an emailed one-time code is the main sign-in, &quot;Continue with SSO&quot; appears for email domains with SSO set up, and a saved profile only restarts the last method. Same parts as the real page, wired to nothing."
       composes={["AppIcon", "Input", "Checkbox", "Button", "OTPInput"]}>
       <div className="space-y-4">
         <div className="flex flex-wrap items-center gap-2">
