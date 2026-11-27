@@ -1,141 +1,343 @@
-// login-03 block, adapted: password + Noovoleum staff SSO. Also the OAuth login page: it posts the signed
+// Sign-in v2 (contract/mockups/signin-v2, approved 2026-11-27): a one-time code by email is the primary sign-in and
+// counts as both factors. "Continue with SSO" appears for email domains with SSO set up. Password sign-in stays available but
+// hidden (`#password`, or when no email sender is configured). Also the OAuth login page: it posts the signed
 // authorize query back so the flow resumes at the app that asked.
-import { useEffect, useState } from "react"
-import { getSetup } from "./setup"
+import { useEffect, useState, type ReactNode } from "react"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
-import { LockKeyhole, ShieldCheck } from "lucide-react"
+import { ArrowRight, Building2, Fingerprint, KeyRound, Mail, TriangleAlert, X } from "lucide-react"
+import { OTPInput, OTPInputGroup, OTPInputSeparator, OTPInputSlot } from "@ui-sdk/react/otp-input"
+import { AppIcon } from "@noovoleum/ui"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card"
-import { Field, FieldDescription, FieldGroup, FieldLabel, FieldSeparator } from "@/components/ui/field"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
-import { Alert, AlertDescription } from "@/components/ui/alert"
+import { cn } from "@/lib/utils"
+import { getSetup } from "./setup"
 import { metaAtom } from "./data"
-import { Logo } from "./logo"
 
 const signedQuery = () => location.search.slice(1)
-/** Input border >= 3:1 on the card (light 3.4:1, dark 4.5:1); the shared `border-input` token is decorative. */
-const FIELD = "border-muted-foreground/70"
-/** OIDC-PARITY §2.2: the server signed a forced local sign-in into this query (prompt=login or an unmet max_age). */
-const forcedLocal = () => new URLSearchParams(signedQuery()).get("noov_local") === "1"
+const resumeAuthorize = () => {
+  const q = new URLSearchParams(signedQuery())
+  if (!q.get("client_id")) return "/"
+  for (const k of ["sig", "exp", "ba_iat", "ba_pl", "ba_param"]) q.delete(k)
+  return `/api/auth/oauth2/authorize?${q}`
+}
 
-async function post(path: string, body: Record<string, unknown>) {
+type Result = { url?: string; twoFactorRedirect?: boolean; user?: { name?: string } }
+const MESSAGES: Record<string, string> = {
+  "Invalid OTP": "That code isn't right. Check the email and try again.",
+  "OTP expired": "That code has expired. Send a new one.",
+  "Too many attempts": "Too many tries with that code. Send a new one.",
+}
+async function post(path: string, body: Record<string, unknown>, resume = true): Promise<Result> {
   const q = signedQuery()
   const r = await fetch(`/api/auth${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ...body, ...(q.includes("client_id") && { oauth_query: q }) }),
+    body: JSON.stringify({ ...body, ...(resume && q.includes("client_id") && { oauth_query: q }) }),
   })
-  const j = (await r.json().catch(() => ({}))) as { url?: string; message?: string; error_description?: string; twoFactorRedirect?: boolean }
-  if (!r.ok) throw new Error(j.message ?? j.error_description ?? "Sign-in failed")
+  const j = (await r.json().catch(() => ({}))) as Result & { message?: string; error_description?: string }
+  if (r.status === 429) throw new Error("Too many attempts. Wait a minute and try again.")
+  if (!r.ok) throw new Error(MESSAGES[j.message ?? ""] ?? j.message ?? j.error_description ?? "Sign-in failed")
   return j
 }
 
+const GoogleMark = () => <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92a5.06 5.06 0 0 1-2.2 3.32v2.77h3.57c2.08-1.92 3.27-4.74 3.27-8.1Z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84A11 11 0 0 0 12 23Z"/><path fill="#FBBC05" d="M5.84 14.1A6.6 6.6 0 0 1 5.5 12c0-.73.13-1.44.34-2.1V7.06H2.18A11 11 0 0 0 1 12c0 1.78.43 3.45 1.18 4.94l3.66-2.84Z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1A11 11 0 0 0 2.18 7.06l3.66 2.84C6.71 7.31 9.14 5.38 12 5.38Z"/></svg>
+const MicrosoftMark = () => <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#F25022" d="M2 2h9.5v9.5H2z"/><path fill="#7FBA00" d="M12.5 2H22v9.5h-9.5z"/><path fill="#00A4EF" d="M2 12.5h9.5V22H2z"/><path fill="#FFB900" d="M12.5 12.5H22V22h-9.5z"/></svg>
+export const SOCIAL: Record<string, { label: string; Mark: () => ReactNode }> = { google: { label: "Google", Mark: GoogleMark }, microsoft: { label: "Microsoft", Mark: MicrosoftMark } }
+
+// Passkeys use the browser's own WebAuthn JSON helpers (Chrome 129+, Safari 18.4+, Firefox 119+).
+type JsonCredentialApi = typeof PublicKeyCredential & {
+  parseRequestOptionsFromJSON?: (o: unknown) => PublicKeyCredentialRequestOptions
+  parseCreationOptionsFromJSON?: (o: unknown) => PublicKeyCredentialCreationOptions
+}
+export const passkeySupported = () => typeof PublicKeyCredential !== "undefined" && !!(PublicKeyCredential as JsonCredentialApi).parseRequestOptionsFromJSON
+export async function passkeyCredential(kind: "get" | "create", options: unknown) {
+  const api = PublicKeyCredential as JsonCredentialApi
+  const cred = kind === "get"
+    ? await navigator.credentials.get({ publicKey: api.parseRequestOptionsFromJSON!(options) })
+    : await navigator.credentials.create({ publicKey: api.parseCreationOptionsFromJSON!(options) })
+  if (!cred) throw new Error("No passkey was used.")
+  return (cred as PublicKeyCredential).toJSON()
+}
+const NOT_AVAILABLE = "That sign-in method isn't available. Use your email instead. You can link Google or Microsoft after you sign in."
+
+// Saved profile: this browser only, never a credential. Choosing it starts that method again.
+type Method = "email" | "sso"
+type Profile = { email: string; name?: string; method: Method }
+const PROFILE_KEY = "noov.signin.profile"
+const readProfile = (): Profile | null => {
+  try {
+    const p = JSON.parse(localStorage.getItem(PROFILE_KEY) ?? "null") as Profile | null
+    return p && typeof p.email === "string" && (p.method === "email" || p.method === "sso") ? p : null
+  } catch { return null }
+}
+const writeProfile = (p: Profile | null) => {
+  try { if (p) localStorage.setItem(PROFILE_KEY, JSON.stringify(p)); else localStorage.removeItem(PROFILE_KEY) } catch { /* storage blocked */ }
+}
+const initials = (p: Profile) => (p.name || p.email).split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((w) => w[0]!.toUpperCase()).join("")
+
+export const Or = () => <div className="flex items-center gap-3.5 text-[13px] text-muted-foreground before:flex-1 before:border-t before:border-muted-foreground/35 after:flex-1 after:border-t after:border-muted-foreground/35">or</div>
+const big = "h-[42px] text-sm [&_svg:not([class*='size-'])]:size-[18px]"
+
+export function Code({ label, onCommit, busy }: { label: string; onCommit: (code: string) => void; busy: boolean }) {
+  const slot = "relative grid h-14 w-[52px] place-items-center border border-muted-foreground/55 bg-background font-mono text-[22px] font-semibold -ml-px first:ml-0 first:rounded-l-md last:rounded-r-md data-active:z-10 data-active:border-ring data-active:ring-[3px] data-active:ring-ring/25 max-[420px]:h-[50px] max-[420px]:w-[42px]"
+  const slots = (from: number) => [from, from + 1, from + 2].map((i) => (
+    <OTPInputSlot key={i} index={i} className={slot}>
+      {(s) => (s.hasFakeCaret ? <span className="h-6 w-[1.5px] animate-pulse bg-foreground motion-reduce:animate-none" /> : s.char)}
+    </OTPInputSlot>
+  ))
+  return (
+    <OTPInput name="code" maxLength={6} autoFocus required aria-label={label} readOnly={busy}
+      onValueCommit={(value) => onCommit(value)} className="flex items-center justify-center gap-2.5">
+      <OTPInputGroup className="flex">{slots(0)}</OTPInputGroup>
+      <OTPInputSeparator className="h-0.5 w-2.5 rounded-full bg-muted-foreground" />
+      <OTPInputGroup className="flex">{slots(3)}</OTPInputGroup>
+    </OTPInput>
+  )
+}
+
+export function Title({ children, sub }: { children: ReactNode; sub?: ReactNode }) {
+  return (
+    <div className="mb-2 flex flex-col gap-1.5 text-center">
+      <h1 className="font-heading text-[22px] leading-[30px] font-semibold tracking-tight">{children}</h1>
+      {sub && <p className="text-sm text-balance text-muted-foreground">{sub}</p>}
+    </div>
+  )
+}
+
+export const Notice = ({ children }: { children: ReactNode }) => (
+  <div role="alert" className="flex gap-2.5 rounded-md bg-destructive/10 p-3 text-[13px] leading-normal">
+    <TriangleAlert className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />{children}
+  </div>
+)
+
+type Step = { kind: "start" } | { kind: "saved" } | { kind: "profiles" } | { kind: "code"; email: string } | { kind: "totp" }
+
 export function SignIn() {
   const meta = useAtomValue(metaAtom)
-  const [mfa, setMfa] = useState(false)
-  const [backup, setBackup] = useState(false)
+  const m = AsyncResult.isSuccess(meta) ? meta.value : undefined
+  // Password stays for development and break-glass; it is not offered on the page unless asked for or codes are off.
+  const passwordMode = location.hash === "#password" || (!!m && !m.emailCode) || AsyncResult.isFailure(meta)
+  const [profile, setProfile] = useState(readProfile)
+  const [step, setStep] = useState<Step>(() => (profile ? { kind: "saved" } : { kind: "start" }))
+  const [email, setEmail] = useState(profile?.email ?? "")
+  const [save, setSave] = useState(!!profile)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
-  const client = new URLSearchParams(signedQuery()).get("client_id")
-  const forced = !!client && forcedLocal()
-  const sso = AsyncResult.isSuccess(meta) && meta.value.sso && !forced
+  const [backup, setBackup] = useState(false)
+  const [wait, setWait] = useState(0)
+  const [attempt, setAttempt] = useState(0) // remounts the code boxes empty after a failed try
   const [setup, setSetup] = useState(false)
+  useEffect(() => {
+    const q = new URLSearchParams(location.search)
+    if (!q.has("error")) return
+    q.delete("error"); q.delete("error_description")
+    history.replaceState(null, "", `${location.pathname}${q.size ? `?${q}` : ""}${location.hash}`)
+    setStep({ kind: "start" })
+    setError(NOT_AVAILABLE)
+  }, [])
   useEffect(() => {
     const controller = new AbortController()
     getSetup(controller.signal).then((platform) => setSetup(!!platform)).catch(() => {})
     return () => controller.abort()
   }, [])
+  useEffect(() => {
+    if (wait <= 0) return
+    const t = setTimeout(() => setWait(wait - 1), 1000)
+    return () => clearTimeout(t)
+  }, [wait])
 
-  const run = (f: () => ReturnType<typeof post>) => {
+  const domain = email.trim().toLowerCase().split("@")[1] ?? ""
+  const ssoHere = !!m?.sso && (!m.ssoDomains?.length || m.ssoDomains.includes(domain))
+  const go = (next: Step) => { setError(undefined); setStep(next) }
+  const remember = (p: Profile) => {
+    const next = save ? p : null
+    writeProfile(next)
+    setProfile(next)
+  }
+
+  const run = async (f: () => Promise<void>) => {
+    if (busy) return
     setBusy(true)
     setError(undefined)
-    f().then((result) => {
-      if (result.twoFactorRedirect) { setMfa(true); setBusy(false); return }
-      if (result.url) { location.href = result.url; return }
-      if (!client) { location.href = "/"; return }
-      // review r1 M2: an app flow resumes only through the server's verified continuation. A new authorize request built
-      // here would drop the signed freshness requirement, so without one the user starts over instead.
-      setError("Signed in, but the app request could not be resumed. Start over, or go back to the app.")
-      setBusy(false)
-    }).catch((e: Error) => { setError(e.message); setBusy(false) })
+    try { await f() } catch (e) { setError(e instanceof Error ? e.message : "Sign-in failed"); setBusy(false); setAttempt((n) => n + 1) }
+  }
+  const finish = (result: Result) => { location.href = result.url ?? resumeAuthorize() }
+
+  const sendCode = (to: string) => run(async () => {
+    await post("/email-otp/send-verification-otp", { email: to, type: "sign-in" }, false)
+    setWait(60)
+    setBusy(false)
+    go({ kind: "code", email: to })
+  })
+  const verifyCode = (to: string, otp: string) => run(async () => {
+    const result = await post("/sign-in/email-otp", { email: to, otp })
+    remember({ email: to, name: result.user?.name, method: "email" })
+    finish(result)
+  })
+  const startSso = (hint?: string) => run(async () => {
+    if (hint) remember({ email: hint, method: "sso" })
+    finish(await post("/sign-in/social", { provider: m?.ssoProvider ?? "authentik", callbackURL: resumeAuthorize(), errorCallbackURL, ...(hint && { loginHint: hint }) }))
+  })
+  const errorCallbackURL = `${location.pathname}${location.search}`
+  const startSocial = (provider: string) => run(async () => {
+    finish(await post("/sign-in/social", { provider, callbackURL: resumeAuthorize(), errorCallbackURL }))
+  })
+  const startPasskey = () => run(async () => {
+    const r = await fetch("/api/auth/passkey/generate-authenticate-options", { cache: "no-store" })
+    if (!r.ok) throw new Error("Passkey sign-in is unavailable. Use your email instead.")
+    let response: unknown
+    try { response = await passkeyCredential("get", await r.json()) } catch { throw new Error("Passkey sign-in was cancelled or failed. Try again or use your email.") }
+    finish(await post("/passkey/verify-authentication", { response }))
+  })
+  // WebAuthn is bound to the Auth host; on a service alias the passkey button is hidden.
+  const passkeyHere = !!m && passkeySupported() && location.host === new URL(m.issuer).host
+  const resume = (p: Profile) => {
+    setEmail(p.email)
+    if (p.method === "sso") startSso(p.email)
+    else sendCode(p.email)
+  }
+
+  const ssoButton = (hint?: string) => (
+    <Button type="button" variant="outline" className={cn(big, "border-primary/55 dark:border-primary/55")} disabled={busy} onClick={() => startSso(hint)}>
+      <Building2 /> Continue with SSO
+    </Button>
+  )
+  const foot = (
+    <div className="mt-1.5 flex flex-col items-center gap-2.5 text-center text-sm text-balance">
+      {profile && <button type="button" className="font-semibold text-foreground" onClick={() => go({ kind: "profiles" })}>View saved profile</button>}
+      <span className="text-muted-foreground">No account? Ask your admin for an invite.</span>
+    </div>
+  )
+
+  let body: ReactNode
+  if (step.kind === "saved" && profile) {
+    body = <>
+      <Title>Sign in to Noovoleum</Title>
+      <button type="button" disabled={busy} onClick={() => resume(profile)}
+        className="flex h-[46px] w-full items-center gap-2.5 rounded-md border border-muted-foreground/40 pr-3.5 pl-4 text-left text-sm font-medium hover:bg-accent disabled:opacity-60">
+        {profile.method === "sso" ? <Building2 className="size-4 shrink-0 text-muted-foreground" /> : <Mail className="size-4 shrink-0 text-muted-foreground" />}
+        <span className="min-w-0 flex-1 truncate">{profile.email}</span>
+        <span className="ml-auto inline-flex h-[22px] shrink-0 items-center rounded-full bg-primary/15 px-2.5 text-xs font-medium text-primary">Last used</span>
+        <ArrowRight className="size-4 shrink-0" />
+      </button>
+      {error && <Notice>{error}</Notice>}
+      <Or />
+      <button type="button" className="flex h-[42px] items-center justify-center rounded-md text-sm font-semibold hover:bg-accent" onClick={() => { setEmail(""); go({ kind: "start" }) }}>
+        Sign in with another profile
+      </button>
+      <div className="mt-1.5 text-center text-sm text-muted-foreground">No account? Ask your admin for an invite.</div>
+    </>
+  } else if (step.kind === "profiles" && profile) {
+    body = <>
+      <Title sub="Kept in this browser only. You still sign in each time.">Saved profile</Title>
+      <button type="button" disabled={busy} onClick={() => resume(profile)}
+        className="flex w-full items-center gap-2.5 rounded-md border border-muted-foreground/40 px-3.5 py-3 text-left hover:bg-accent disabled:opacity-60">
+        <span className="grid size-9 shrink-0 place-items-center rounded-full bg-primary/15 text-[13px] font-semibold">{initials(profile)}</span>
+        <span className="flex min-w-0 flex-1 flex-col gap-1">
+          {profile.name && <b className="font-semibold">{profile.name}</b>}
+          <span className="text-[13px] break-all text-muted-foreground">{profile.email}</span>
+        </span>
+        <span className="inline-flex h-[22px] shrink-0 items-center gap-1.5 rounded-full bg-primary/15 px-2.5 text-xs font-medium text-primary">
+          {profile.method === "sso" ? <><Building2 className="size-3" />SSO</> : <><Mail className="size-3" />Email</>}
+        </span>
+        <ArrowRight className="size-4 shrink-0" />
+      </button>
+      {error && <Notice>{error}</Notice>}
+      <Button type="button" variant="ghost" className="h-[38px] text-destructive" onClick={() => { writeProfile(null); setProfile(null); setSave(false); setEmail(""); go({ kind: "start" }) }}>
+        <X /> Remove from this device
+      </Button>
+      <Or />
+      <button type="button" className="flex h-[42px] items-center justify-center rounded-md text-sm font-semibold hover:bg-accent" onClick={() => { setEmail(""); go({ kind: "start" }) }}>
+        Sign in with another profile
+      </button>
+    </>
+  } else if (step.kind === "code") {
+    body = <form className="flex flex-col gap-4" onSubmit={(e) => {
+      e.preventDefault()
+      verifyCode(step.email, String(new FormData(e.currentTarget).get("code") ?? ""))
+    }}>
+      <Title sub={<>We sent a 6-digit code to <b className="whitespace-nowrap text-foreground">{step.email}</b>. It expires in 5 minutes.</>}>Check your email</Title>
+      <Code key={attempt} label="Sign-in code" busy={busy} onCommit={(code) => verifyCode(step.email, code)} />
+      {error && <Notice>{error}</Notice>}
+      <Button className={cn(big, "font-semibold")} disabled={busy}>{busy ? "Verifying…" : "Verify"}</Button>
+      <div className="mt-1.5 flex flex-col items-center gap-2.5 text-center text-sm">
+        <span className="text-muted-foreground">Didn't get it?{" "}
+          {wait > 0
+            ? <span aria-live="polite">Resend code in {Math.floor(wait / 60)}:{String(wait % 60).padStart(2, "0")}</span>
+            : <button type="button" className="underline" disabled={busy} onClick={() => sendCode(step.email)}>Resend code</button>}
+        </span>
+        <button type="button" className="text-muted-foreground underline" onClick={() => go({ kind: "start" })}>Use a different email</button>
+      </div>
+    </form>
+  } else if (step.kind === "totp") {
+    body = <form className="flex flex-col gap-4" onSubmit={(e) => {
+      e.preventDefault()
+      const code = String(new FormData(e.currentTarget).get("code") ?? "").trim()
+      run(async () => finish(await post(backup ? "/two-factor/verify-backup-code" : "/two-factor/verify-totp", { code })))
+    }}>
+      <Title sub={backup ? "Enter one of your backup codes." : "Enter the 6-digit code from your authenticator app."}>Two-factor authentication</Title>
+      {backup
+        ? <Input key="backup" name="code" aria-label="Backup code" autoComplete="one-time-code" maxLength={64} required autoFocus className={big} />
+        : <Code key={`totp-${attempt}`} label="Authenticator code" busy={busy} onCommit={(code) => run(async () => finish(await post("/two-factor/verify-totp", { code })))} />}
+      {error && <Notice>{error}</Notice>}
+      <Button className={cn(big, "font-semibold")} disabled={busy}>{busy ? "Verifying…" : "Verify"}</Button>
+      <div className="mt-1.5 flex flex-col items-center gap-2.5 text-sm">
+        <button type="button" className="text-muted-foreground underline" onClick={() => { setBackup(!backup); setError(undefined) }}>{backup ? "Use an authenticator code" : "Use a backup code"}</button>
+        <a className="text-muted-foreground underline" href={location.pathname + location.search + location.hash}>Start over</a>
+      </div>
+    </form>
+  } else {
+    body = <form className="flex flex-col gap-4" onSubmit={(e) => {
+      e.preventDefault()
+      const to = email.trim().toLowerCase()
+      if (!passwordMode) return sendCode(to)
+      const password = String(new FormData(e.currentTarget).get("password") ?? "")
+      run(async () => {
+        const result = await post("/sign-in/email", { email: to, password })
+        if (result.twoFactorRedirect) { setBusy(false); go({ kind: "totp" }); return }
+        finish(result)
+      })
+    }}>
+      <Title>Sign in to Noovoleum</Title>
+      {error && <Notice>{error}</Notice>}
+      {!!m?.social?.length && <div className={cn("grid gap-2", m.social.length > 1 && "grid-cols-2")}>
+        {m.social.filter((id) => SOCIAL[id]).map((id) => {
+          const { label, Mark } = SOCIAL[id]!
+          return <Button key={id} type="button" variant="outline" className={cn(big, "px-2")} disabled={busy} onClick={() => startSocial(id)}><Mark />{label}</Button>
+        })}
+      </div>}
+      {passkeyHere && <Button type="button" variant="outline" className={big} disabled={busy} onClick={startPasskey}><Fingerprint /> Sign in with a passkey</Button>}
+      {(!!m?.social?.length || passkeyHere) && <Or />}
+      <label htmlFor="email" className="sr-only">Email</label>
+      <Input id="email" name="email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username"
+        placeholder="you@company.com" required autoFocus className={cn(big, "px-3")} />
+      {passwordMode && <>
+        <label htmlFor="password" className="sr-only">Password</label>
+        <Input id="password" name="password" type="password" autoComplete="current-password" placeholder="Password" required minLength={12} className={cn(big, "px-3")} />
+      </>}
+      <label className="flex items-start gap-2 text-sm">
+        <Checkbox checked={save} onCheckedChange={(next) => setSave(next === true)} className="mt-0.5" />
+        Save my sign-in method on this device
+      </label>
+      <Button className={cn(big, "font-semibold")} disabled={busy || (!m && !passwordMode)}>
+        {passwordMode ? <><KeyRound /> {busy ? "Signing in…" : "Sign in"}</> : busy ? "Sending code…" : "Continue with email"}
+      </Button>
+      {ssoHere && ssoButton(email.trim() || undefined)}
+      {foot}
+      {setup && <p className="mt-2 border-t pt-3.5 text-center text-[13px]">
+        <a href="/setup" className="inline-flex min-h-11 items-center font-semibold text-primary no-underline">Set up the first platform owner</a>
+      </p>}
+    </form>
   }
 
   return (
-    <div className="flex min-h-svh flex-col items-center justify-center gap-6 bg-background p-6 md:p-10">
-      <div className="flex w-full max-w-sm flex-col gap-6">
-        <a href="/" className="flex items-center gap-2 self-center font-heading font-semibold">
-          <Logo /> noovoleum
-        </a>
-        <Card className="bg-card">
-          <CardHeader className="text-center">
-            <h1 data-slot="card-title" className="text-xl leading-none font-semibold">{forced ? "Sign in again" : "Sign in"}</h1>
-            <CardDescription className="text-balance">{forced ? "The app that sent you here needs you to confirm it's you." : client ? "Continue to the Noovoleum app that sent you here" : "Noovoleum and partner accounts"}</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                const f = new FormData(e.currentTarget)
-                if (mfa) run(() => post(backup ? "/two-factor/verify-backup-code" : "/two-factor/verify-totp", { code: String(f.get("code") ?? "").trim() }))
-                else run(() => post("/sign-in/email", { email: f.get("email"), password: f.get("password") }))
-              }}
-            >
-              <FieldGroup>
-                {forced && !mfa && (
-                  <Alert className="border-tone-warning/45 bg-tone-warning/8 [&>svg]:text-tone-warning">
-                    <LockKeyhole />
-                    <AlertDescription>
-                      <p>Enter your password, then your authenticator code. Staff SSO can't be used for this step.</p>
-                      <p className="mt-1">SSO-only account? Return to the app, or ask a platform admin to set up a password and authenticator.</p>
-                    </AlertDescription>
-                  </Alert>
-                )}
-                {!mfa && sso && (
-                  <>
-                    <Field>
-                      {/* §2.2: keep the signed query (mark included); the provider resumes the oauth_query it verified. */}
-                      <Button variant="outline" type="button" disabled={busy}
-                        onClick={() => run(() => post("/sign-in/social", { provider: AsyncResult.isSuccess(meta) ? meta.value.ssoProvider : "authentik", callbackURL: client ? `/api/auth/oauth2/authorize?${signedQuery()}` : "/" }))}>
-                        <ShieldCheck /> Noovoleum staff SSO
-                      </Button>
-                    </Field>
-                    <FieldSeparator className="*:data-[slot=field-separator-content]:bg-card">Partner account</FieldSeparator>
-                  </>
-                )}
-                {mfa ? <Field key="totp"><FieldLabel htmlFor="code">{backup ? "Backup code" : "Authenticator code"}</FieldLabel>
-                  <Input key={String(backup)} id="code" name="code" inputMode={backup ? "text" : "numeric"} pattern={backup ? undefined : "[0-9]{6}"} autoComplete="one-time-code" maxLength={backup ? 64 : 6} className={FIELD} required autoFocus />
-                  <Button type="button" variant="link" disabled={busy} onClick={() => { setBackup(!backup); setError(undefined) }}>{backup ? "Use an authenticator code" : "Use a backup code"}</Button>
-                </Field> : <div className="contents" key="credentials"><Field>
-                  <FieldLabel htmlFor="email">Email</FieldLabel>
-                  <Input id="email" name="email" type="email" autoComplete="username" placeholder="e.g. you@company.com" className={FIELD} required autoFocus />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="password">Password</FieldLabel>
-                  <Input id="password" name="password" type="password" autoComplete="current-password" className={FIELD} required minLength={12} />
-                </Field></div>}
-                {error && (
-                  <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>
-                )}
-                <Field>
-                  <Button type="submit" disabled={busy}>{busy ? "Signing in…" : mfa ? "Verify and sign in" : forced ? "Continue" : "Sign in"}</Button>
-                  {mfa ? <a className="text-center text-sm underline" href={location.pathname + location.search}>Start over</a> : <FieldDescription className="text-center">No self sign-up. Your org admin invites you.</FieldDescription>}
-                  {/* review r1 N1: the server checks the signed request and its registered callback before sending anyone back. */}
-                  {forced && <a className="inline-flex min-h-11 items-center justify-center text-center text-sm underline" href={`/v1/sign-in/cancel?${signedQuery()}`}>Back to the app</a>}
-                </Field>
-              </FieldGroup>
-            </form>
-            {setup && (
-              <FieldDescription className="mt-4 text-center">
-                <a href="/setup" className="inline-flex min-h-11 items-center">Set up the first platform owner</a>
-              </FieldDescription>
-            )}
-          </CardContent>
-        </Card>
-        <FieldDescription className="px-6 text-center">
-          Developers: <a href="/docs">API and integration guide</a>
-        </FieldDescription>
+    <main className="flex min-h-svh flex-col items-center justify-center bg-background px-6 py-10 max-[420px]:justify-start max-[420px]:px-4 max-[420px]:py-7">
+      <div className="flex w-full max-w-[368px] flex-col gap-4">
+        <a href="/" aria-label="Noovoleum" className="self-center"><AppIcon appId="auth" className="size-9" /></a>
+        {body}
       </div>
-    </div>
+    </main>
   )
 }

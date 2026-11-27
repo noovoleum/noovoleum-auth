@@ -28,7 +28,10 @@ import {
 } from "@/components/ui/breadcrumb"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { cn } from "@/lib/utils"
-import { Logo } from "../../logo"
+import { AppIcon } from "@noovoleum/ui"
+import { Checkbox } from "@/components/ui/checkbox"
+import { ArrowRight, Mail } from "lucide-react"
+import { Code, Or, Title } from "../../sign-in"
 import { Initials, Meter, Page, Spec, STATIONS, StatusBadge } from "./shared"
 
 // ---------- settings page (organism) ----------
@@ -470,77 +473,48 @@ export function ActivityFeedPage() {
 // ---------- sign-in specimen (organism) ----------
 
 export function SignInSpecimenPage() {
-  const [variant, setVariant] = useState<"sso" | "partner" | "error" | "oauth">("sso")
-  const [busy, setBusy] = useState(false)
-  const sso = variant !== "partner"
+  const [variant, setVariant] = useState<"email" | "sso" | "code" | "saved">("email")
+  const row = "flex h-[46px] w-full items-center gap-2.5 rounded-md border border-muted-foreground/40 pr-3.5 pl-4 text-left text-sm font-medium hover:bg-accent"
   return (
-    <Page title="Sign-in page" description="Specimen of the console's own sign-in (login-03 block, console/sign-in.tsx) — same primitives and classes, wired to nothing. Switch the scenario to see each state."
-      composes={["Logo", "Card", "Field", "FieldSeparator", "Input", "Button", "Alert"]}>
+    <Page title="Sign-in page" description="Specimen of console/sign-in.tsx (sign-in v2): an emailed one-time code is the main sign-in, &quot;Continue with SSO&quot; appears for email domains with SSO set up, and a saved profile only restarts the last method. Same parts as the real page, wired to nothing."
+      composes={["AppIcon", "Input", "Checkbox", "Button", "OTPInput"]}>
       <div className="space-y-4">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Scenario</span>
-          {([
-            ["sso", "Staff SSO on"],
-            ["partner", "Partner only"],
-            ["error", "Error"],
-            ["oauth", "OAuth redirect"],
-          ] as const).map(([v, l]) => (
-            <Button key={v} size="sm" variant={variant === v ? "default" : "outline"} onClick={() => { setVariant(v); setBusy(false) }}>{l}</Button>
+          {([["email", "Email"], ["sso", "SSO domain"], ["code", "Code sent"], ["saved", "Saved profile"]] as const).map(([v, l]) => (
+            <Button key={v} size="sm" variant={variant === v ? "default" : "outline"} onClick={() => setVariant(v)}>{l}</Button>
           ))}
         </div>
         <Spec level="organism" title={`Sign-in — ${variant}`}>
-          <div className="flex min-h-[36rem] flex-col items-center justify-center gap-6 rounded-lg border bg-background p-6 md:p-10">
-            <div className="flex w-full max-w-sm flex-col gap-6">
-              <span className="flex items-center gap-2 self-center font-heading font-semibold">
-                <Logo /> noovoleum
-              </span>
-              <Card className="bg-card">
-                <CardHeader className="text-center">
-                  <CardTitle className="text-xl">Sign in</CardTitle>
-                  <CardDescription>{variant === "oauth" ? "Continue to Nexus — the Noovoleum app that sent you here" : "Noovoleum and partner accounts"}</CardDescription>
-                </CardHeader>
-                <CardContent>
-                  <form onSubmit={(e) => { e.preventDefault(); setBusy(true); setTimeout(() => setBusy(false), 1200) }}>
-                    <FieldGroup>
-                      {sso && (
-                        <>
-                          <Field>
-                            <Button variant="outline" type="button" disabled={busy}>
-                              <ShieldCheck /> Noovoleum staff SSO
-                            </Button>
-                          </Field>
-                          <FieldSeparator className="*:data-[slot=field-separator-content]:bg-card">Partner account</FieldSeparator>
-                        </>
-                      )}
-                      <Field>
-                        <FieldLabel htmlFor="spec-email">Email</FieldLabel>
-                        <Input id="spec-email" type="email" placeholder="you@company.com" defaultValue={variant === "error" ? "sari@nusantara.test" : ""} />
-                      </Field>
-                      <Field>
-                        <FieldLabel htmlFor="spec-pass">Password</FieldLabel>
-                        <Input id="spec-pass" type="password" defaultValue={variant === "error" ? "wrong-password" : ""} />
-                      </Field>
-                      {variant === "error" && (
-                        <Alert variant="destructive"><AlertDescription>Invalid email or password</AlertDescription></Alert>
-                      )}
-                      <Field>
-                        <Button type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
-                        <FieldDescription className="text-center">No self sign-up. Your org admin invites you.</FieldDescription>
-                      </Field>
-                    </FieldGroup>
-                  </form>
-                </CardContent>
-              </Card>
-              <FieldDescription className="px-6 text-center">
-                Developers: <a href="/docs">API and integration guide</a>
-              </FieldDescription>
+          <div className="flex min-h-[36rem] flex-col items-center justify-center rounded-lg border bg-background p-6 md:p-10">
+            <div className="flex w-full max-w-[368px] flex-col gap-4">
+              <AppIcon appId="auth" className="size-9 self-center" />
+              {variant === "code" ? <>
+                <Title sub={<>We sent a 6-digit code to <b className="whitespace-nowrap text-foreground">devi@nusantara-energi.co.id</b>. It expires in 5 minutes.</>}>Check your email</Title>
+                <Code label="Sign-in code" busy={false} onCommit={() => {}} />
+                <Button className="h-[42px] font-semibold">Verify</Button>
+                <p className="text-center text-sm text-muted-foreground">Didn't get it? Resend code in 0:42</p>
+              </> : variant === "saved" ? <>
+                <Title>Sign in to Noovoleum</Title>
+                <button type="button" className={row}><Mail className="size-4 text-muted-foreground" /><span className="flex-1 truncate">raisal.wardana@noovoleum.com</span>
+                  <span className="inline-flex h-[22px] items-center rounded-full bg-primary/15 px-2.5 text-xs text-primary">Last used</span><ArrowRight className="size-4" /></button>
+                <Or />
+                <p className="text-center text-sm font-semibold">Sign in with another profile</p>
+              </> : <>
+                <Title>Sign in to Noovoleum</Title>
+                <Input type="email" aria-label="Email" placeholder="you@company.com" className="h-[42px]" defaultValue={variant === "sso" ? "raisal.wardana@noovoleum.com" : ""} key={variant} />
+                <label className="flex items-start gap-2 text-sm"><Checkbox defaultChecked={variant === "sso"} className="mt-0.5" />Save my sign-in method on this device</label>
+                <Button className="h-[42px] font-semibold">Continue with email</Button>
+                {variant === "sso" && <Button variant="outline" className="h-[42px] border-primary/55"><Building2 /> Continue with SSO</Button>}
+                <p className="text-center text-sm text-muted-foreground">No account? Ask your admin for an invite.</p>
+              </>}
             </div>
           </div>
         </Spec>
         <div className="grid gap-3 text-xs text-muted-foreground sm:grid-cols-3">
-          <div className="flex items-start gap-2 rounded-md border p-3"><Users className="mt-0.5 size-3.5 shrink-0" /> No self sign-up — accounts exist only through an org invite.</div>
-          <div className="flex items-start gap-2 rounded-md border p-3"><KeyRound className="mt-0.5 size-3.5 shrink-0" /> Password min 12 chars; errors stay generic (no account enumeration).</div>
-          <div className="flex items-start gap-2 rounded-md border p-3"><ShieldCheck className="mt-0.5 size-3.5 shrink-0" /> Staff SSO button only renders when the server advertises it in /meta.</div>
+          <div className="flex items-start gap-2 rounded-md border p-3"><Users className="mt-0.5 size-3.5 shrink-0" /> Invite only: an unknown email gets the same answer and no email.</div>
+          <div className="flex items-start gap-2 rounded-md border p-3"><KeyRound className="mt-0.5 size-3.5 shrink-0" /> The emailed code is the second factor; codes expire in 5 minutes, 3 tries each.</div>
+          <div className="flex items-start gap-2 rounded-md border p-3"><ShieldCheck className="mt-0.5 size-3.5 shrink-0" /> The saved profile holds no credential; it restarts the last method.</div>
         </div>
       </div>
     </Page>

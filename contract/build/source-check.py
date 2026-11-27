@@ -33,7 +33,7 @@ def main():
         assert text.count('uses: actions/checkout@') == text.count('persist-credentials: false')
         assert text.count('uses: actions/checkout@') == text.count('ref: ${{ github.sha }}')
     assert 'branches: [main]' in contract and 'workflow_call:' in contract and 'pull_request:' in contract
-    assert "postgres: ['16', '18']" in contract and 'fail-fast: false' in contract
+    assert re.search(r"(?m)^        postgres: \['18'\]$", contract) and 'fail-fast: false' in contract
     assert 'PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}' in contract
     assert "${{ github.workflow }}-gate-${{ github.event.pull_request.number || github.sha }}" in contract
     assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in contract
