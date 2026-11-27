@@ -8,6 +8,7 @@ firing. Screenshots of each mode mid-gesture at 1440/390, light/dark.
 """
 import json
 import os
+import re
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -127,7 +128,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=dist)) 
                 page.wait_for_timeout(600)
                 expect(log.get_by_text("member removed", exact=True)).to_have_count(1)
             # drifting off the button mid-hold cancels, even if the pointer comes back
+            page.mouse.move(x, y)  # aim at the button where it is now (a touch drag above may have scrolled the page)
             page.mouse.down()
+            expect(hold_btn.locator("span[aria-hidden]").first).to_have_class(re.compile(r"\bw-full\b"))  # the hold really started
             page.wait_for_timeout(300)
             page.mouse.move(x, y + 200)
             page.mouse.move(x, y)
