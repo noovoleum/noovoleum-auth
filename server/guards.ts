@@ -196,10 +196,22 @@ export async function codeIssuance(data: Record<string, unknown>, ctx: any): Pro
   // r3 N2: a serialized non-finite authTime is null, never 0; only finite numbers reach the comparison. The limit is the
   // signed String(n) of a finite integer (requireFreshness), possibly in exponent form; numeric reads both exactly.
   if (typeof v.authTime === "number" && Number.isFinite(v.authTime) && Number.isFinite(Number(v.query.noov_max_age))) {
-    const r = await pool.query(`insert into verification (id, identifier, value, "expiresAt", "createdAt", "updatedAt")
-      select $1, $2, $3, $4, $5, $6 where extract(epoch from clock_timestamp()) * 1000 <= $7::numeric + $8::numeric * 1000`,
-      [randomUUID(), data.identifier, data.value, data.expiresAt, data.createdAt, data.updatedAt, String(v.authTime), String(v.query.noov_max_age)])
-    if (r.rowCount) return false // stored; the provider's own create is skipped (it never reads the returned row)
+    // r5 (R2-B1): the predicate filters the insert (after pool and table-lock waits) and is evaluated again in RETURNING,
+    // i.e. after the heap/index write (buffer or extension-lock waits); a late row is rolled back before anyone can see
+    // it. ponytail: commit latency after that last check is the remaining gap (WAL flush; no synchronous replicas here).
+    const ok = `extract(epoch from clock_timestamp()) * 1000 <= $7::numeric + $8::numeric * 1000`
+    const c = await pool.connect()
+    try {
+      await c.query("begin")
+      const r = await c.query(`insert into verification (id, identifier, value, "expiresAt", "createdAt", "updatedAt")
+        select $1, $2, $3, $4, $5, $6 where ${ok} returning ${ok} as ok`,
+        [randomUUID(), data.identifier, data.value, data.expiresAt, data.createdAt, data.updatedAt, String(v.authTime), String(v.query.noov_max_age)])
+      if (r.rows[0]?.ok === true) { await c.query("commit"); return false } // stored; the provider's own create is skipped
+      await c.query("rollback")
+    } catch (e) {
+      await c.query("rollback").catch(() => {})
+      throw e
+    } finally { c.release() }
   }
   return refuseCode(v, ctx)
 }
@@ -567,7 +579,9 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
       // reaches the handler only after a resolved session passed this check (no session: the provider's own 401 shape).
       const session = await getSessionFromCtx(ctx as never).catch(() => null)
       // r3 N1: the provider's own sessionMiddleware body (session.mjs:292-299), so native callers see no difference.
-      if (!session) throw APIError.from("UNAUTHORIZED", { message: "Unauthorized", code: "UNAUTHORIZED" })
+      // r5: plus the headers the session lookup accumulated (an expired cookie is cleared), which the native path merges
+      // in dispatch but a before-hook throw does not carry by itself.
+      if (!session) throw new APIError("UNAUTHORIZED", { message: "Unauthorized", code: "UNAUTHORIZED" }, ctx.responseHeaders)
       // Repeated keys stay arrays, as the provider's re-entry reads them (utils-*.mjs searchParamsToQuery), so this check
       // is never weaker than the re-entry's mark check.
       const p = new URLSearchParams(offer), q: Record<string, unknown> = {}

@@ -3426,6 +3426,13 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     const r = await post("/oauth2/consent", { accept: true, oauth_query: consent.url!.search.slice(1) }, {})
     expect([r.status, await r.json()]).toEqual([401, { message: "Unauthorized", code: "UNAUTHORIZED" }])
     expect([await codeRows(), await consentRows(id)]).toEqual([codes, rows])
+    // r5 (R3-N1): an expired session cookie gets the same 401 and, as on the provider's own path, the cookie is cleared.
+    const sid = (await sessions(id))[0]!.id
+    await qa(`update session set "expiresAt"=now()-interval '1 second' where id=$1`, [sid])
+    const x = await post("/oauth2/consent", { accept: true, oauth_query: consent.url!.search.slice(1) }, { ...jar })
+    const cleared = x.headers.getSetCookie().find((s) => s.startsWith(`${sessionCookie(jar)}=`))
+    expect([x.status, await x.json(), /max-age=0/i.test(cleared ?? "")]).toEqual([401, { message: "Unauthorized", code: "UNAUTHORIZED" }, true])
+    expect([await codeRows(), await consentRows(id)]).toEqual([codes, rows])
   })
 
   test("r3 R2-B1: the code insert itself holds max_age: an insert that waits past the bound gets login_required, no code, one row", async () => {

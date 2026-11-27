@@ -63,9 +63,6 @@ export async function migrateEngine() {
     end $$;
     drop trigger if exists noov_session_active_user on session;
     create trigger noov_session_active_user before insert on session for each row execute function noov_session_active_user();
-    -- r4 N3: the max_age storage check is the conditional code insert in guards.ts codeIssuance; no JSON parsing in SQL.
-    drop trigger if exists noov_code_fresh on verification;
-    drop function if exists noov_code_fresh();
     ${["user", "session", "organization", "member", "organizationRole", "oauthClient", "oauthClientResource", "oauthResource", "acl_app", "acl_permission", "acl_tombstone", "acl_org_ceiling", "acl_template", "acl_attachment"].map((t) => `
       drop trigger if exists noov_invalidation_lock on "${t}";
       create trigger noov_invalidation_lock before insert or update or delete on "${t}" for each statement execute function noov_invalidation_lock();
