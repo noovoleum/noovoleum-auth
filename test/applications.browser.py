@@ -337,7 +337,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("https://partner.example/extra", exact=True)).to_be_visible()
             assert writes[-1][2]["redirects"][-1] == "https://partner.example/extra", writes[-1]
             edit.click()
-            # Replacing drops saved URIs: a click or Enter does nothing; only a full hold saves.
+            # Replacing drops saved URIs: a click does nothing (the form refuses a plain submit too); only a full hold saves.
             n = len(writes)
             page.get_by_label("Redirect URIs", exact=True).fill("https://partner.example/new/callback")
             page.get_by_role("button", name="Save redirects", exact=True).click()

@@ -314,7 +314,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.evaluate("scrollTo(0, document.documentElement.scrollHeight)")  # custom list + badges under the sticky top bar
             shot("permissions-custom")
             # Removing a custom permission a role still grants asks first, like Refetch.
-            customs_region.get_by_role("button", name="Remove exports:run", exact=True).dblclick()
+            customs_region.get_by_role("button", name="Remove exports:run", exact=True).click()  # first click only arms
+            expect(custom_list.get_by_text("exports:run", exact=True)).to_have_count(1)
+            customs_region.get_by_role("button", name="Remove exports:run", exact=True).click()
             expect(custom_list.get_by_text("exports:run", exact=True)).to_have_count(0)
             customs_region.get_by_role("button", name="Save custom permissions", exact=True).click()
             confirm = customs_region.get_by_role("group", name="Confirm permission changes")
@@ -324,6 +326,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(customs_region.get_by_role("button", name="Save custom permissions", exact=True)).to_have_count(0)  # one way forward
             confirm.evaluate("e => e.scrollIntoView({ block: 'center' })")
             shot("permissions-confirm-removal")
+            n = len(customs)
+            hold(confirm.get_by_role("button", name="Remove and save", exact=True), ms=400)  # a short press is not a hold
+            page.wait_for_timeout(1200)
+            assert len(customs) == n, customs[n:]
             hold(confirm.get_by_role("button", name="Remove and save", exact=True))
             expect(confirm).to_have_count(0)
             expect(badge("exports:run")).to_have_count(0)

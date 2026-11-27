@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ComponentProps, type KeyboardEvent, type MouseEvent, type PointerEvent } from "react"
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps, type KeyboardEvent, type MouseEvent, type PointerEvent } from "react"
 import {
   AlertDialog, AlertDialogCancel, AlertDialogClose, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils"
 // caller, as today; this component only gates the gesture.
 const HOLD_MS = 1200
 const ARM_MS = 3000
+const NUDGE_MS = 2500
 
 type ConfirmButtonProps = Omit<ComponentProps<typeof Button>, "type" | "onClick" | "children" | "asChild"> & {
   label: string
@@ -28,69 +29,94 @@ export function ConfirmButton({ label, mode, confirmText, description, onConfirm
   const [busy, setBusy] = useState(false)
   const [holding, setHolding] = useState(false)
   const [armed, setArmed] = useState(false)
+  const [nudged, setNudged] = useState(false) // a too-short press shows "Hold to confirm" on the button itself
   const [typed, setTyped] = useState("")
   const busyRef = useRef(false)
+  // What a maturing timer may act on: refreshed before paint, cleared on unmount, so a timeout that lands after a
+  // disable or unmount commits sees it (useEffect cleanup alone runs too late for that).
+  const live = useRef<{ disabled?: boolean, onConfirm: typeof onConfirm } | null>(null)
   const armedUntil = useRef(0) // double: the real 3 s deadline, checked at activation (not just the reset timer)
   const armTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const hold = useRef<(() => void) | undefined>(undefined) // the single cleanup for an in-progress hold
+  const nudgeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const hold = useRef<((early?: boolean) => void) | undefined>(undefined) // the single cleanup for an in-progress hold
   const hintId = useId()
   const run = async () => {
-    if (disabled || busyRef.current) return
+    const now = live.current
+    if (!now || now.disabled || busyRef.current) return
     busyRef.current = true
     setBusy(true)
-    try { await onConfirm() } catch { /* the caller reports its own errors */ } finally {
+    try { await now.onConfirm() } catch { /* the caller reports its own errors */ } finally {
       busyRef.current = false
-      setBusy(false)
+      if (live.current) setBusy(false)
     }
   }
   const disarm = () => { clearTimeout(armTimer.current); armedUntil.current = 0; setArmed(false) }
-  const cancelHold = () => { hold.current?.(); hold.current = undefined }
-  const startHold = (button: HTMLButtonElement, pointerId?: number) => {
+  const cancelHold = (early = false) => { hold.current?.(early); hold.current = undefined }
+  const nudge = () => {
+    setNudged(true)
+    clearTimeout(nudgeTimer.current)
+    nudgeTimer.current = setTimeout(() => setNudged(false), NUDGE_MS)
+  }
+  // A hold belongs to the input that started it: one pointer (by id) or one key. Other input never ends it.
+  const startHold = (button: HTMLButtonElement, by: { pointerId: number } | { key: string }) => {
     if (disabled || busyRef.current || hold.current) return
-    // Touch/pen capture the pointer to the button, which suppresses pointerleave; release it so drift cancels.
-    if (pointerId !== undefined && button.hasPointerCapture(pointerId)) button.releasePointerCapture(pointerId)
-    const outside = (e: globalThis.PointerEvent) => {
-      if (pointerId !== undefined && e.pointerId !== pointerId) return
-      const r = button.getBoundingClientRect()
-      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) cancelHold()
+    const pointer = "pointerId" in by ? by.pointerId : undefined
+    const mine = (e: globalThis.PointerEvent) => e.pointerId === pointer
+    const listeners: [string, EventListener][] = []
+    const on = <E extends Event>(name: string, f: (e: E) => void) => { listeners.push([name, f as unknown as EventListener]); window.addEventListener(name, f as unknown as EventListener, true) }
+    if (pointer !== undefined) {
+      on<globalThis.PointerEvent>("pointermove", (e) => {
+        if (!mine(e)) return
+        const r = button.getBoundingClientRect()
+        // Drifting off ends it; so does releasing the primary button while another stays down (chorded release
+        // sends pointermove, not pointerup).
+        if (!(e.buttons & 1) || e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) cancelHold()
+      })
+      on<globalThis.PointerEvent>("pointerup", (e) => { if (mine(e)) cancelHold(true) })
+      on<globalThis.PointerEvent>("pointercancel", (e) => { if (mine(e)) cancelHold() })
+      on<globalThis.PointerEvent>("lostpointercapture", (e) => { if (mine(e)) cancelHold() })
+    } else {
+      on<globalThis.KeyboardEvent>("keyup", (e) => { if (e.key === (by as { key: string }).key) cancelHold(true) })
     }
-    const end = (e: Event) => {
-      // Capture-phase blur also sees element blurs (e.g. the previously focused control as this press takes focus);
-      // only the window losing focus ends the hold here. The button's own blur is handled by onBlur.
-      if (e.type === "blur" && e.target !== window) return
-      if (!(e instanceof globalThis.PointerEvent) || pointerId === undefined || e.pointerId === pointerId) cancelHold()
-    }
+    // Capture-phase blur also sees element blurs (e.g. the previously focused control as this press takes focus);
+    // only the window losing focus ends the hold here. The button's own blur is handled by onBlur.
+    on("blur", (e) => { if (e.target === window) cancelHold() })
     const timer = setTimeout(() => { cancelHold(); void run() }, HOLD_MS)
-    const events = ["pointerup", "pointercancel", "keyup", "blur"] as const
-    for (const name of events) window.addEventListener(name, end, true)
-    window.addEventListener("pointermove", outside, true)
-    hold.current = () => {
+    hold.current = (early) => {
       clearTimeout(timer)
-      for (const name of events) window.removeEventListener(name, end, true)
-      window.removeEventListener("pointermove", outside, true)
+      for (const [name, f] of listeners) window.removeEventListener(name, f, true)
       setHolding(false)
+      if (early) nudge()
     }
+    setNudged(false)
     setHolding(true)
   }
   const clickDouble = () => {
     if (disabled || busyRef.current) return
-    if (armedUntil.current > Date.now()) { disarm(); void run(); return }
-    armedUntil.current = Date.now() + ARM_MS
+    if (armedUntil.current > performance.now()) { disarm(); void run(); return }
+    armedUntil.current = performance.now() + ARM_MS
     setArmed(true)
     clearTimeout(armTimer.current)
     armTimer.current = setTimeout(disarm, ARM_MS)
   }
-  // A later disable (or unmount) abandons any gesture in progress.
-  useEffect(() => { if (disabled) { cancelHold(); disarm() } }, [disabled])
-  useEffect(() => () => { cancelHold(); clearTimeout(armTimer.current) }, [])
+  // Layout effects run in the commit itself, before any queued timer can observe the new props.
+  useLayoutEffect(() => {
+    live.current = { disabled, onConfirm }
+    if (disabled) { cancelHold(); disarm() }
+  })
+  useLayoutEffect(() => () => {
+    live.current = null
+    cancelHold()
+    clearTimeout(armTimer.current)
+    clearTimeout(nudgeTimer.current)
+  }, [])
   const holdProps = {
-    onPointerDown: (e: PointerEvent<HTMLButtonElement>) => { if (!e.button) startHold(e.currentTarget, e.pointerId) },
-    onPointerLeave: cancelHold,
-    onBlur: cancelHold, // Tab away mid-hold: the keyup lands elsewhere
+    onPointerDown: (e: PointerEvent<HTMLButtonElement>) => { if (!e.button) startHold(e.currentTarget, { pointerId: e.pointerId }) },
+    onBlur: () => cancelHold(), // Tab away mid-hold: the keyup lands elsewhere
     onKeyDown: (e: KeyboardEvent<HTMLButtonElement>) => {
       if (e.key !== " " && e.key !== "Enter") return
       e.preventDefault() // no native click in hold mode
-      if (!e.repeat) startHold(e.currentTarget)
+      if (!e.repeat) startHold(e.currentTarget, { key: e.key })
     },
     onContextMenu: (e: MouseEvent<HTMLButtonElement>) => e.preventDefault(),
   }
@@ -135,7 +161,7 @@ export function ConfirmButton({ label, mode, confirmText, description, onConfirm
       title={hint} aria-label={props["aria-label"] ?? label} {...(mode === "hold" ? holdProps : doubleProps)} {...props}>
       {mode === "hold" && <span aria-hidden className={cn("pointer-events-none absolute inset-y-0 left-0 bg-current opacity-25",
         holding ? "w-full transition-[width] duration-[1200ms] ease-linear motion-reduce:transition-none" : "w-0")} />}
-      <span className={mode === "hold" ? "relative" : undefined}>{armed ? "Click again to confirm" : label}</span>
+      <span className={mode === "hold" ? "relative" : undefined}>{armed ? "Click again to confirm" : nudged ? "Hold to confirm" : label}</span>
     </Button>
     <span id={hintId} className="sr-only">{description ? `${hint}. ${description}` : hint}</span>
   </span>

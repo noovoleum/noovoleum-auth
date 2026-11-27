@@ -275,7 +275,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { se
       </div>}
       {canEdit && !stale && confirm && <div role="group" aria-label="Confirm credential change" className="space-y-2 rounded-md border p-3 text-sm">
         <p>{confirm === "disable" ? "Disable new sign-ins and token requests for this client? Already-issued offline-verified tokens may remain valid until expiry." : confirm === "revoke" ? "Revoke the previous secret? Integrations still using it will stop authenticating." : "Issue a new secret? The previous secret stays active until you revoke it."}</p>
-        <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => setConfirm(null)}>Cancel</Button><ConfirmButton key={confirm} mode="hold" size="sm" label="Confirm" disabled={busy} onConfirm={() => confirm === "disable" ? void save({disabled:true}) : confirm === "rotate" ? void rotate() : void revoke()} /></div>
+        <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => setConfirm(null)}>Cancel</Button><ConfirmButton key={confirm} mode="hold" size="sm" label="Confirm" disabled={busy} onConfirm={() => confirm === "disable" ? save({disabled:true}) : confirm === "rotate" ? rotate() : revoke()} /></div>
       </div>}
     </section>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
@@ -488,7 +488,8 @@ function Redirects({ client, canEdit }: { client: Client; canEdit: boolean }) {
   const [error, setError] = useState("")
   const id = useId()
   const values = client.redirects ?? []
-  const removing = draft === null ? [] : values.filter((uri) => !redirectLines(draft).includes(uri))
+  const kept = draft === null ? null : new Set(redirectLines(draft))
+  const removing = kept === null ? [] : values.filter((uri) => !kept.has(uri))
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!removing.length) return submit() // removals go through the hold button only
