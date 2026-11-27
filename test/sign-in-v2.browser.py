@@ -39,7 +39,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 errors, posts = [], []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 meta = dict(META, issuer=origin + "/api/auth")
-                page.route("**/v1/meta", lambda route: route.fulfill(json=meta))
+                held = []  # meta responses held back while held is non-empty ([True])
+                def serve_meta(route):
+                    if held: held.append(route)
+                    else: route.fulfill(json=meta)
+                page.route("**/v1/meta", serve_meta)
                 page.route("**/v1/setup", lambda route: route.fulfill(status=404, json={}))
 
                 def auth(route):
@@ -152,6 +156,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("heading", name="Check your email")).to_be_visible()
                 assert posts[n:] == [("/api/auth/email-otp/send-verification-otp", {"email": "devi@nusantara-energi.co.id", "type": "sign-in"})], posts[n:]
                 page.get_by_role("button", name="Use a different email").click()
+                # While /v1/meta is still loading the page can't tell code vs password mode: the profile waits.
+                page.goto("about:blank")
+                held.append(True)
+                page.goto(origin + "/sign-in")
+                expect(page.get_by_role("button", name="devi@nusantara-energi.co.id", exact=False)).to_be_disabled()
+                n = len(posts)
+                page.get_by_role("button", name="devi@nusantara-energi.co.id", exact=False).click(force=True)
+                assert posts[n:] == [], posts[n:]
+                for route in held[1:]: route.fulfill(json=meta)
+                held.clear()
+                expect(page.get_by_role("button", name="devi@nusantara-energi.co.id", exact=False)).to_be_enabled()
                 page.goto("about:blank")
                 page.goto(origin + "/sign-in#password")
                 n = len(posts)
