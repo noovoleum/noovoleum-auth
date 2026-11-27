@@ -14,7 +14,7 @@ root = Path(__file__).resolve().parents[2]
 def reject(fn, *args):
     try:
         fn(*args)
-    except (AssertionError, KeyError, TypeError):
+    except (AssertionError, KeyError, TypeError, ValueError):
         return
     raise AssertionError('negative input accepted')
 
@@ -27,11 +27,13 @@ def check_workflows(ci, dev, prod):
         assert text.count('uses: actions/checkout@') == text.count('persist-credentials: false')
         assert text.count('uses: actions/checkout@') == text.count('ref: ${{ github.sha }}')
     assert ci.startswith('name: CI')
-    on_keys = lambda t: re.findall(r'(?m)^  ([A-Za-z_]+)\s*:\s*$', t[t.index('\non:\n'):].partition('\npermissions:')[0])
-    assert on_keys(ci) == ['pull_request', 'workflow_call'] and on_keys(dev) == ['push', 'workflow_dispatch'] and on_keys(prod) == ['workflow_dispatch']
-    assert 'id-token' not in ci and 'write-all' not in ci and 'secrets.' not in ci
-    assert ci.count('\npermissions:\n  contents: read\n') == 1
-    assert re.findall(r'(?m)^  ([A-Za-z_][A-Za-z0-9_-]*):$', ci[ci.index('jobs:') + 6:]) == ['consumers', 'server-web', 'server-proofs', 'container', 'hygiene']
+    # Whole lines at the mapping's indent (not a key shape): a quoted key, trailing comment or inline value is still seen.
+    on_keys = lambda t: re.findall(r'(?m)^  (\S.*)$', t[t.index('\non:\n'):].partition('\npermissions:')[0])
+    job_ids = lambda t: re.findall(r'(?m)^  (\S.*)$', t[t.index('\njobs:\n') + 7:])
+    assert on_keys(ci) == ['pull_request:', 'workflow_call:'] and on_keys(dev) == ['push:', 'workflow_dispatch:'] and on_keys(prod) == ['workflow_dispatch:']
+    assert 'id-token' not in ci and 'write-all' not in ci and 'secrets' not in ci.lower()  # any spelling: secrets.X, SECRETS.X, secrets['X']
+    assert ci.count('\npermissions:\n  contents: read\n') == 1 and ci.count('permissions:') == 1  # no job-level grants
+    assert job_ids(ci) == ['consumers:', 'server-web:', 'server-proofs:', 'container:', 'hygiene:']
     assert "        postgres: ['18']" in ci and 'fail-fast: false' in ci
     assert 'PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}' in ci
     assert "${{ github.workflow }}-gate-${{ github.event.pull_request.number || github.sha }}" in ci
@@ -41,12 +43,12 @@ def check_workflows(ci, dev, prod):
         assert 'name: ' + name in ci
     assert re.search(r'(?m)^        include:\n          - arch: arm64\n            runner: ubuntu-24.04-arm\n', ci)
     assert 'name: Deploy dev' in dev and 'branches: [main]' in dev and 'workflow_dispatch:' in dev
-    assert re.findall(r'(?m)^  ([A-Za-z_][A-Za-z0-9_-]*):$', dev[dev.index('jobs:') + 6:]) == ['ci', 'publish', 'sync-nonprod']
+    assert job_ids(dev) == ['ci:', 'publish:', 'sync-nonprod:']
     assert 'needs: [ci]' in dev and dev.count('needs: [ci]') == 1
     assert dev.index('  publish:') < dev.index('  sync-nonprod:')
     assert 'pull_request:' not in dev and 'group: deploy-dev' in dev and 'cancel-in-progress: false' in dev
     assert 'name: Deploy prod' in prod and 'workflow_dispatch:' in prod
-    assert re.findall(r'(?m)^  ([A-Za-z_][A-Za-z0-9_-]*):$', prod[prod.index('jobs:') + 6:]) == ['validate', 'promote']
+    assert job_ids(prod) == ['validate:', 'promote:']
     assert all(trigger not in prod for trigger in ('pull_request:', '  push:'))
     assert '^[0-9a-f]{40}$' in prod and 'compare/$SHA...main' in prod
     assert "^(identical|ahead)$" in prod and 'imageTag=$SHA' in prod
@@ -59,8 +61,6 @@ def check_workflows(ci, dev, prod):
         text = (root / '.github/workflows' / filename).read_text()
         assert '  verify:' in text and 'uses: ./.github/workflows/ci.yml' in text
         assert 'id-token: write' not in text.split('  npm:', 1)[0]
-    assert 'id-token' not in ci and 'write-all' not in ci and 'secrets.' not in ci
-    assert ci.count('\npermissions:\n  contents: read\n') == 1
     assert 'id-token: write' in dev
     assert 'ACTIONS_ID_TOKEN_REQUEST_TOKEN' in prod and 'ACTIONS_ID_TOKEN_REQUEST_URL' in prod
     assert 'aws sts assume-role-with-web-identity' in prod
@@ -96,6 +96,10 @@ def check_workflows(ci, dev, prod):
     assert dev.count(guard) == 2 and re.search(r'(?m)^  group: deploy-dev$', dev)
     assert '          echo "::error::production target not provisioned"\n          exit 1\n' in prod
     assert len(re.findall(r'arch\s*:', ci)) == 1
+    ref_guard = '[ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::dispatch from main"; exit 1; }'
+    assert ref_guard in prod and prod.index(ref_guard) < prod.index('gh api "repos/')
+    assert 'concurrency:\n  group: deploy-prod\n  cancel-in-progress: false\n' in prod
+    assert '    timeout-minutes: 5\n' in prod and '    timeout-minutes: 15\n' in prod
 
 
 def main():
@@ -111,6 +115,13 @@ def main():
     reject(check_workflows, ci.replace('            runner: ubuntu-24.04-arm\n', '            runner: ubuntu-24.04-arm\n          - arch: amd64\n            runner: ubuntu-24.04\n', 1), dev, prod)
     reject(check_workflows, ci, dev.replace("github.ref == 'refs/heads/main'", 'true'), prod)
     reject(check_workflows, ci, dev, prod.replace("vars.AUTH_PROD_ENABLED == 'true'", 'true'))
+    reject(check_workflows, ci.replace('  pull_request:\n', '  pull_request:\n  "push":\n', 1), dev, prod)
+    reject(check_workflows, ci.replace('  pull_request:\n', '  pull_request:\n  push: {}\n', 1), dev, prod)
+    reject(check_workflows, ci.replace('  hygiene:\n', '  "Deploy": # x\n    runs-on: ubuntu-latest\n  hygiene:\n', 1), dev, prod)
+    reject(check_workflows, ci, dev, prod.replace('[ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::dispatch from main"; exit 1; }', 'true'))
+    reject(check_workflows, ci, dev, prod.replace('cancel-in-progress: false', 'cancel-in-progress: true'))
+    reject(check_workflows, ci.replace('  hygiene:\n', "  hygiene:\n    env:\n      T: ${{ secrets['PAT_TOKEN'] }}\n", 1), dev, prod)
+    reject(check_workflows, ci.replace('  hygiene:\n', '  hygiene:\n    permissions:\n      packages: write\n', 1), dev, prod)
     proofs = (root / 'test/proofs.test.ts').read_text()
     launch = next(l for l in proofs.splitlines() if 'await sh(["docker", "run"' in l)
     assert launch.count('PG_IMAGE') == 2 and 'postgres:16' not in launch
