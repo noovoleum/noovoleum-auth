@@ -161,8 +161,10 @@ export function ConfirmButton({ label, mode, confirmText, description, onConfirm
       title={hint} aria-label={props["aria-label"] ?? label} {...(mode === "hold" ? holdProps : doubleProps)} {...props}>
       {mode === "hold" && <span aria-hidden className={cn("pointer-events-none absolute inset-y-0 left-0 bg-current opacity-25",
         holding ? "w-full transition-[width] duration-[1200ms] ease-linear motion-reduce:transition-none" : "w-0")} />}
-      <span className={mode === "hold" ? "relative" : undefined}>{armed ? "Click again to confirm" : nudged ? "Hold to confirm" : label}</span>
+      <span className={mode === "hold" ? "relative" : undefined}>{armed ? "Click again to confirm" : label}</span>
     </Button>
+    {/* Beside the button, never on it: a retry must land on the same target it did the first time. */}
+    {nudged && <span role="status" className="self-center text-xs text-muted-foreground">Hold to confirm</span>}
     <span id={hintId} className="sr-only">{description ? `${hint}. ${description}` : hint}</span>
   </span>
 }

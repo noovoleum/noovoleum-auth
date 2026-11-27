@@ -92,7 +92,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=dist)) 
             page.mouse.down()
             page.wait_for_timeout(400)
             page.mouse.up()
-            expect(hold_btn).to_contain_text("Hold to confirm")  # a short press says how, visibly (touch has no tooltip)
+            expect(page.get_by_role("status").filter(has_text="Hold to confirm")).to_be_visible()  # a short press says how, visibly
+            assert hold_btn.bounding_box() == box, (hold_btn.bounding_box(), box)  # ...beside the button: the target never moves
             page.wait_for_timeout(1200)  # past the deadline: an abandoned hold must never mature
             expect(log.get_by_text("member removed", exact=True)).to_have_count(0)
             # chorded release: primary up while another button stays down only sends pointermove, never pointerup

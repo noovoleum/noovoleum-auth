@@ -407,7 +407,7 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
     <p className="text-muted-foreground">{pending.kind === "removals" ? "Members lose them at their next token refresh. Roles keep showing them as stale." : "Roles that still reference them grant them again."}</p>
     <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" className={touch} disabled={busy} onClick={() => { setPending(null); setConfirmed({}) }}>Cancel</Button>
       {pending.kind === "removals"
-        ? <ConfirmButton mode="hold" size="sm" destructive className={touch} disabled={busy} label={source === "pull" ? "Remove and refetch" : "Remove and save"}
+        ? <ConfirmButton key={pending.permissions.join("\n")} mode="hold" size="sm" destructive className={touch} disabled={busy} label={source === "pull" ? "Remove and refetch" : "Remove and save"}
             description="Members lose these permissions at their next token refresh."
             onConfirm={() => { const next = { ...confirmed, confirm_removals: pending.permissions }; setConfirmed(next); return source === "pull" ? pull(next) : saveCustom(next) }} />
         : <Button size="sm" className={touch} disabled={busy} onClick={() => {
@@ -524,7 +524,7 @@ function Redirects({ client, canEdit }: { client: Client; canEdit: boolean }) {
         <p id={`${id}-help`} className="text-xs text-muted-foreground">One exact HTTPS URL per line. An empty list turns off redirect-based sign-in for this client.</p>
         {error && <p id={`${id}-error`} role="alert" className="text-sm text-destructive">{error}</p>}
         <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" className={touch} disabled={saving} onClick={() => { setDraft(null); void cache.invalidateQueries({ queryKey: [...registryKey, client.app] }) }}>Cancel</Button>{removing.length
-          ? <ConfirmButton mode="hold" destructive className={touch} disabled={saving} label="Save redirects"
+          ? <ConfirmButton key={removing.join("\n")} mode="hold" destructive className={touch} disabled={saving} label="Save redirects"
               description={`Removes ${removing.length} redirect URI${removing.length > 1 ? "s" : ""}. Sign-ins to ${removing.length > 1 ? "them" : "it"} stop working.`} onConfirm={submit} />
           : <Button className={touch} disabled={saving}>{saving ? "Saving…" : "Save redirects"}</Button>}</div>
       </form> : <div className="max-md:mt-3 max-md:overflow-hidden max-md:rounded-lg max-md:border">
