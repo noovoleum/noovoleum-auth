@@ -3477,6 +3477,33 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     } finally { await blocker.query(`rollback`).catch(() => {}); blocker.release(); await pending?.catch(() => {}) }
   })
 
+  test("r5 R2-B1: a code row admitted in time but written past the bound is rolled back: login_required, no code, one row", async () => {
+    const { email, id } = await mkUser("write-wait")
+    const jar = await signIn(A_HOST, email)
+    // Test-only BEFORE INSERT row trigger: runs after the insert's WHERE admitted the row and before the heap write, so it
+    // stands in for any wait inside the write (buffer, extension lock). Only rows whose state is the marker sleep.
+    await q(`create or replace function p22_slow_code_fn() returns trigger language plpgsql as $$
+      begin if position('"st-slow"' in NEW.value) > 0 then perform pg_sleep(4); end if; return NEW; end $$`)
+    await q(`create trigger p22_slow_code before insert on verification for each row execute function p22_slow_code_fn()`)
+    try {
+      await ageMs(id, 57_000) // admitted by WHERE (57 s < 60 s), checked again in RETURNING at ~61 s
+      const [codes, since] = [await codeRows(), await lastAudit()]
+      const late = authorizeQs(nexus, pkce().challenge, "st-slow"); late.set("max_age", "60")
+      refused((await go(late, jar)).url!)
+      expect(await codeRows()).toBe(codes)
+      expect(await refusals(since)).toEqual([{ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: nexus.id }])
+      // Same slow write inside the bound: the code is stored and issued.
+      await ageMs(id, 1_000)
+      const ok = authorizeQs(nexus, pkce().challenge, "st-slow"); ok.set("max_age", "60")
+      const url = (await go(ok, jar)).url!
+      coded(url)
+      expect((await codeQuery(url.searchParams.get("code")!)).noov_max_age).toBe("60")
+    } finally {
+      await q(`drop trigger if exists p22_slow_code on verification`)
+      await q(`drop function if exists p22_slow_code_fn()`)
+    }
+  }, 30_000)
+
   test("r1 B4: a POST authorize must be exactly form-encoded; JSON and look-alike media types are refused before the provider, also on the alias", async () => {
     const { email } = await mkUser("media")
     const jar = await signIn(A_HOST, email)
