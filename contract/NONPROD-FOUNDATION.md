@@ -91,8 +91,9 @@ made by this child.
 - Runtime plan: pool2 + separate LISTEN1, migration pool1 while runtime quiesced.
   Ordinary RDS capacity74/peak60 leaves11 after3; this is arithmetic planning,
   not memory approval, a restore rehearsal or authorization for RDS writes.
-- Protected auth-gitops Environment/main restriction/human reviewers and two
-  separately approved credentials remain parent-owned gates. No infra changes.
+- Nonprod deploy is automatic by owner decision (merge to main = deployed to dev; PR #23): `Deploy dev`
+  bumps infra-deploy-nonprod with `PAT_TOKEN` only from `main` pushes or a `main` dispatch, with no
+  reviewer gate. Production stays manual (`Deploy prod`, `environment: production`) and is not provisioned.
 - Main merge, tags, SDK/package publication, registry visibility/settings,
   Environment writes, DB/IdP/live runtime changes are not authorized.
 - Company-facing personal-domain references are redacted at tip only; history

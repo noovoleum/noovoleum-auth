@@ -22,7 +22,7 @@ jobs:
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full lowercase 40-hex commit"; exit 1; }
           gh api "repos/$GITHUB_REPOSITORY/compare/$SHA...main" --jq .status | grep -Eq '^(identical|ahead)$' || { echo "::error::commit is not on main"; exit 1; }
           OIDC=$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -er .value)
-          CREDS=$(aws sts assume-role-with-web-identity --role-arn arn:aws:iam::307946680298:role/GitHubActions-NonProd --role-session-name "noovoleum-auth-prod-check-$SHA" --web-identity-token "$OIDC" --duration-seconds 900)
+          CREDS=$(aws sts assume-role-with-web-identity --role-arn arn:aws:iam::307946680298:role/GitHubActions-NonProd --role-session-name "auth-prod-check-$SHA" --web-identity-token "$OIDC" --duration-seconds 900)
           AWS_ACCESS_KEY_ID=$(jq -er .Credentials.AccessKeyId <<<"$CREDS")
           AWS_SECRET_ACCESS_KEY=$(jq -er .Credentials.SecretAccessKey <<<"$CREDS")
           AWS_SESSION_TOKEN=$(jq -er .Credentials.SessionToken <<<"$CREDS")

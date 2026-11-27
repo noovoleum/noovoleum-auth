@@ -19,11 +19,7 @@ def reject(fn, *args):
     raise AssertionError('negative input accepted')
 
 
-def main():
-    ci = (root / '.github/workflows/ci.yml').read_text()
-    dev = (root / '.github/workflows/deploy-dev.yml').read_text()
-    prod = (root / '.github/workflows/deploy-prod.yml').read_text()
-    assert not any((root / '.github/workflows' / n).exists() for n in ('contract.yml', 'image.yml', 'candidate-image.yml'))
+def check_workflows(ci, dev, prod):
     for text in (ci, dev, prod):
         assert 'continue-on-error' not in text
         actions = re.findall(r'uses: (\S+)', text)
@@ -91,10 +87,22 @@ def main():
     assert 'gh api' in prod and 'compare/$SHA...main' in prod
     assert 'sha256:' in prod and 'imageTag=$SHA' in prod
     assert 'needs: ci' not in dev and 'needs: [ci]' in dev
-    # Negative controls keep the new trigger and permission boundaries fail-closed.
-    reject(lambda text: (_ for _ in ()).throw(AssertionError()) if 'push:' in text else None, ci + '  push:')
-    reject(lambda text: (_ for _ in ()).throw(AssertionError()) if 'pull_request:' in text else None, dev + '  pull_request:')
-    reject(lambda text: (_ for _ in ()).throw(AssertionError()) if 'id-token: write' in text else None, ci + 'id-token: write')
+    assert len(re.findall(r'(?m)^ +- arch: ', ci)) == 1
+
+
+def main():
+    ci = (root / '.github/workflows/ci.yml').read_text()
+    dev = (root / '.github/workflows/deploy-dev.yml').read_text()
+    prod = (root / '.github/workflows/deploy-prod.yml').read_text()
+    assert not any((root / '.github/workflows' / n).exists() for n in ('contract.yml', 'image.yml', 'candidate-image.yml'))
+    check_workflows(ci, dev, prod)  # valid-input control
+    # Negative controls run the same validator on mutated workflows, so a weakened assertion fails here.
+    reject(check_workflows, ci.replace('  pull_request:\n', '  pull_request:\n  push:\n', 1), dev, prod)
+    reject(check_workflows, ci, dev.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n  pull_request:\n', 1), prod)
+    reject(check_workflows, ci.replace('permissions:\n  contents: read\n', 'permissions:\n  contents: read\n  id-token: write\n', 1), dev, prod)
+    reject(check_workflows, ci.replace('            runner: ubuntu-24.04-arm\n', '            runner: ubuntu-24.04-arm\n          - arch: amd64\n            runner: ubuntu-24.04\n', 1), dev, prod)
+    reject(check_workflows, ci, dev.replace("github.ref == 'refs/heads/main'", 'true'), prod)
+    reject(check_workflows, ci, dev, prod.replace("vars.AUTH_PROD_ENABLED == 'true'", 'true'))
     contract = ci
     image = dev
     candidate = prod
