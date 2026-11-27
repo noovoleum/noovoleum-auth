@@ -108,10 +108,10 @@ export function ConfirmButton({ label, mode, confirmText, description, onConfirm
   // The hint sits outside the button (aria-describedby) so it never pollutes the accessible name.
   return <span className="contents">
     <Button type="button" variant={resolvedVariant} size={size}
-      className={cn(mode === "hold" && "relative select-none overflow-hidden", className)}
+      className={cn(mode === "hold" && "relative select-none overflow-hidden", mode === "double" && "data-armed:border-destructive data-armed:text-destructive dark:data-armed:border-destructive", className)}
       disabled={disabled || busy} aria-describedby={hintId} data-armed={armed || undefined}
       {...(mode === "hold" ? holdProps : { onClick: clickDouble })} {...props}>
-      {mode === "hold" && <span aria-hidden className={cn("pointer-events-none absolute inset-y-0 left-0 bg-foreground/15",
+      {mode === "hold" && <span aria-hidden className={cn("pointer-events-none absolute inset-y-0 left-0 bg-current opacity-25",
         holding ? "w-full transition-[width] duration-[1200ms] ease-linear motion-reduce:transition-none" : "w-0")} />}
       <span className={mode === "hold" ? "relative" : undefined}>{armed ? hint : label}</span>
     </Button>

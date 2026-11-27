@@ -54,7 +54,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=dist)) 
                     page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running')")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
                 if screenshots:
-                    page.screenshot(path=f"{screenshots}/confirm-{name}-{width}-{theme}.png", animations="disabled")
+                    page.screenshot(path=f"{screenshots}/confirm-{name}-{width}-{theme}.png", animations="allow" if gesture else "disabled")
 
             page.goto(origin + BOARD)
             expect(page.get_by_role("heading", name="ConfirmButton", exact=True)).to_be_visible()
@@ -119,6 +119,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=dist)) 
             dbl.scroll_into_view_if_needed()
             dbl.click()
             expect(dbl).to_contain_text("Click again to confirm")
+            # Armed reads as destructive in both themes (the outline variant's dark:border-input must not win).
+            dbl.evaluate("b => Promise.all(b.getAnimations().map(a => a.finished))")
+            armed = dbl.evaluate("b => { const s = getComputedStyle(b), probe = document.createElement('i'); probe.style.color = 'var(--destructive)'; document.body.append(probe); const want = getComputedStyle(probe).color; probe.remove(); return [s.borderTopColor, s.color, want] }")
+            assert armed[0] == armed[2] and armed[1] == armed[2], armed
             shot("double-armed", gesture=True)
             page.wait_for_timeout(3200)
             expect(dbl).to_contain_text("Remove demo redirect")
