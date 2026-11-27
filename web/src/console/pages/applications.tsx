@@ -275,7 +275,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { se
       </div>}
       {canEdit && !stale && confirm && <div role="group" aria-label="Confirm credential change" className="space-y-2 rounded-md border p-3 text-sm">
         <p>{confirm === "disable" ? "Disable new sign-ins and token requests for this client? Already-issued offline-verified tokens may remain valid until expiry." : confirm === "revoke" ? "Revoke the previous secret? Integrations still using it will stop authenticating." : "Issue a new secret? The previous secret stays active until you revoke it."}</p>
-        <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => setConfirm(null)}>Cancel</Button><ConfirmButton mode="hold" size="sm" label="Confirm" disabled={busy} onConfirm={() => confirm === "disable" ? void save({disabled:true}) : confirm === "rotate" ? void rotate() : void revoke()} /></div>
+        <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => setConfirm(null)}>Cancel</Button><ConfirmButton key={confirm} mode="hold" size="sm" label="Confirm" disabled={busy} onConfirm={() => confirm === "disable" ? void save({disabled:true}) : confirm === "rotate" ? void rotate() : void revoke()} /></div>
       </div>}
     </section>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
@@ -406,10 +406,14 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
     <ul className="flex flex-wrap gap-1">{pending.permissions.map((p) => <li key={p}><Badge variant="outline" className="font-mono">{short(p)}</Badge></li>)}</ul>
     <p className="text-muted-foreground">{pending.kind === "removals" ? "Members lose them at their next token refresh. Roles keep showing them as stale." : "Roles that still reference them grant them again."}</p>
     <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" className={touch} disabled={busy} onClick={() => { setPending(null); setConfirmed({}) }}>Cancel</Button>
-      <Button size="sm" variant={pending.kind === "removals" ? "destructive" : "default"} className={touch} disabled={busy} onClick={() => {
-        const next = { ...confirmed, [pending.kind === "removals" ? "confirm_removals" : "confirm_restores"]: pending.permissions }
-        setConfirmed(next); void (source === "pull" ? pull(next) : saveCustom(next))
-      }}>{pending.kind === "removals" ? source === "pull" ? "Remove and refetch" : "Remove and save" : source === "pull" ? "Restore and refetch" : "Restore and save"}</Button></div>
+      {pending.kind === "removals"
+        ? <ConfirmButton mode="hold" size="sm" destructive className={touch} disabled={busy} label={source === "pull" ? "Remove and refetch" : "Remove and save"}
+            description="Members lose these permissions at their next token refresh."
+            onConfirm={() => { const next = { ...confirmed, confirm_removals: pending.permissions }; setConfirmed(next); return source === "pull" ? pull(next) : saveCustom(next) }} />
+        : <Button size="sm" className={touch} disabled={busy} onClick={() => {
+            const next = { ...confirmed, confirm_restores: pending.permissions }
+            setConfirmed(next); void (source === "pull" ? pull(next) : saveCustom(next))
+          }}>{source === "pull" ? "Restore and refetch" : "Restore and save"}</Button>}</div>
   </div>
   const fetched = client.registry_fetched_at ? new Date(client.registry_fetched_at) : null
   const customRows = Object.entries(custom).flatMap(([r, p]) => p.actions.map((a) => ({ resource: r, action: a, description: p.description })))
@@ -484,8 +488,12 @@ function Redirects({ client, canEdit }: { client: Client; canEdit: boolean }) {
   const [error, setError] = useState("")
   const id = useId()
   const values = client.redirects ?? []
-  async function save(event: FormEvent<HTMLFormElement>) {
+  const removing = draft === null ? [] : values.filter((uri) => !redirectLines(draft).includes(uri))
+  function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (!removing.length) return submit() // removals go through the hold button only
+  }
+  async function submit() {
     if (!canEdit || saving || draft === null) return
     const redirects = redirectLines(draft)
     const invalid = checkRedirects(redirects)
@@ -514,7 +522,10 @@ function Redirects({ client, canEdit }: { client: Client; canEdit: boolean }) {
         <Textarea id={id} className="min-h-24 font-mono text-xs" value={draft} disabled={saving} onChange={(event) => { setDraft(event.target.value); setError("") }} aria-invalid={!!error} aria-describedby={`${id}-help${error ? ` ${id}-error` : ""}`} />
         <p id={`${id}-help`} className="text-xs text-muted-foreground">One exact HTTPS URL per line. An empty list turns off redirect-based sign-in for this client.</p>
         {error && <p id={`${id}-error`} role="alert" className="text-sm text-destructive">{error}</p>}
-        <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" className={touch} disabled={saving} onClick={() => { setDraft(null); void cache.invalidateQueries({ queryKey: [...registryKey, client.app] }) }}>Cancel</Button><Button className={touch} disabled={saving}>{saving ? "Saving…" : "Save redirects"}</Button></div>
+        <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" className={touch} disabled={saving} onClick={() => { setDraft(null); void cache.invalidateQueries({ queryKey: [...registryKey, client.app] }) }}>Cancel</Button>{removing.length
+          ? <ConfirmButton mode="hold" destructive className={touch} disabled={saving} label="Save redirects"
+              description={`Removes ${removing.length} redirect URI${removing.length > 1 ? "s" : ""}. Sign-ins to ${removing.length > 1 ? "them" : "it"} stop working.`} onConfirm={submit} />
+          : <Button className={touch} disabled={saving}>{saving ? "Saving…" : "Save redirects"}</Button>}</div>
       </form> : <div className="max-md:mt-3 max-md:overflow-hidden max-md:rounded-lg max-md:border">
         <div aria-hidden="true" className="flex h-10 items-center bg-muted/60 px-3 text-[13px] font-semibold md:hidden">Redirect URIs · {values.length}</div>
         {values.length ? <ul className="divide-y border-t">{values.map((uri) =>

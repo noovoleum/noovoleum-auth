@@ -164,6 +164,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert saved.value.ok
             expect(role_select).to_have_value("dispatcher")
             shot("organization-detail")
+            page.get_by_role("button", name="Remove member", exact=True).click()  # a click is not a hold
+            page.wait_for_timeout(1400)
+            expect(role_select).to_have_count(1)
             hold(page.get_by_role("button", name="Remove member", exact=True))
             expect(role_select).to_have_count(0)
             user["apps"] = [{"id": "dispatch-console", "title": "Dispatch Console", "href": None, "icon": "/fixture-missing.png", "organizations": []}]
@@ -328,8 +331,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert edit.bounding_box()["height"] >= 44
             shot("redirects")
             edit.click()
+            # Adding only: a plain click saves.
+            page.get_by_label("Redirect URIs", exact=True).fill("https://partner.example/auth/callback\nhttps://partner.example/integrations/identity/oidc/callback/long-path\nhttps://partner.example/extra")
+            page.get_by_role("button", name="Save redirects", exact=True).click()
+            expect(page.get_by_text("https://partner.example/extra", exact=True)).to_be_visible()
+            assert writes[-1][2]["redirects"][-1] == "https://partner.example/extra", writes[-1]
+            edit.click()
+            # Replacing drops saved URIs: a click or Enter does nothing; only a full hold saves.
+            n = len(writes)
             page.get_by_label("Redirect URIs", exact=True).fill("https://partner.example/new/callback")
             page.get_by_role("button", name="Save redirects", exact=True).click()
+            page.wait_for_timeout(1400)
+            assert len(writes) == n, writes[n:]
+            hold(page.get_by_role("button", name="Save redirects", exact=True))
             expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
             assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/new/callback"]})
             page.get_by_role("main").get_by_role("link", name="Applications", exact=True).click()
@@ -424,7 +438,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("design-playground")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (6 if theme == "light" else 5)
+            assert len(writes) == (7 if theme == "light" else 6), writes  # +1: the add-only redirect save
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")
