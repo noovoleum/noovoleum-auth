@@ -24,7 +24,7 @@ jobs:
       IMAGE: ghcr.io/noovoleum/noovoleum-auth
       SOURCE_SHA: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -64,7 +64,7 @@ jobs:
           docker pull --platform linux/arm64 "$IMAGE@$DIGEST"
           test "$(docker image inspect "$IMAGE@$DIGEST" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$SOURCE_SHA"
           docker run --rm --platform linux/arm64 "$IMAGE@$DIGEST" node -e 'if(process.arch!=="arm64"||process.platform!=="linux"||process.versions.node.split(".")[0]!=="24"||process.getuid()===0)process.exit(1);console.log("ARM64_DIGEST_RUNTIME_PASS")'
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-provenance
           path: image-provenance.json

@@ -3025,6 +3025,167 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
   })
 })
 
+describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () => {
+  const port = PORT + 5000, base = `http://127.0.0.1:${port}`
+  const mail: { to: string; text: string }[] = []
+  let ses: ReturnType<typeof Bun.serve> | undefined, srv: ReturnType<typeof Bun.spawn> | undefined, user = ""
+  const send = (email: string, type = "sign-in", host = A_HOST, prefix = "/api/auth") => req(host, `${prefix}/email-otp/send-verification-otp`,
+    { method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ email, type }) })
+  const codeIn = async (to: string, after: number) => {
+    for (let i = 0; i < 40 && !mail.slice(after).some((m) => m.to === to); i++) await Bun.sleep(50) // the send is not awaited
+    const code = /code is (\d{6})\./.exec(mail.slice(after).find((m) => m.to === to)?.text ?? "")?.[1]
+    if (!code) throw new Error(`no sign-in code mailed to ${to}`)
+    return code
+  }
+  const signInCode = (email: string, otp: string, jar: Jar = {}, extra: Record<string, string> = {}) => req(A_HOST, "/api/auth/sign-in/email-otp",
+    { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, otp, ...extra }) })
+  const otpRows = (email: string) => q<{ value: string }>(`select value from verification where identifier=$1`, [`sign-in-otp-${email}`])
+  beforeAll(async () => {
+    ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
+      if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Body: { Text: { Data: string } } } } }
+      mail.push({ to: b.Destination.ToAddresses[0]!, text: b.Content.Simple.Body.Text.Data })
+      return Response.json({ MessageId: "fixture" })
+    } })
+    user = `p22-${randomBytes(4).toString("hex")}@noov.test`
+    await cli("user", user, "P22 Code")
+    srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+      AUTH_EMAIL_FROM: "noreply@auth.test", SSO_EMAIL_DOMAINS: "noovoleum.com, Noov.Test", GOOGLE_CLIENT_ID: "p22-google", GOOGLE_CLIENT_SECRET: "p22-secret", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+    for (let n = 0; ; n++) {
+      if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+      if (n > 120 || srv.exitCode !== null) throw new Error("email-code server did not start")
+      await Bun.sleep(100)
+    }
+    reqBase = base
+  })
+  afterAll(() => { reqBase = BASE; srv?.kill(); ses?.stop(true) })
+
+  test("meta advertises email codes and SSO domains only when configured; without a sender the routes do not exist", async () => {
+    expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: true, ssoDomains: ["noovoleum.com", "noov.test"], social: ["google"] })
+    reqBase = BASE
+    try {
+      expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: false, ssoDomains: [], social: [] })
+      expect((await send(user)).status).toBe(404)
+    } finally { reqBase = base }
+  })
+
+  test("a known address gets one hashed code; the code signs in with no authenticator step, once", async () => {
+    await qa(`update "user" set "twoFactorEnabled"=true where email=$1`, [user]) // the email code is the second factor (owner decision)
+    try {
+      const n = mail.length
+      expect((await send(user)).status).toBe(200)
+      const code = await codeIn(user, n)
+      expect(code).toMatch(/^\d{6}$/)
+      expect(mail.length - n).toBe(1)
+      const [row] = await otpRows(user)
+      expect(row!.value).not.toContain(code) // storeOTP: "hashed"
+      const jar: Jar = {}
+      const r = await signInCode(user, code, jar)
+      const body = await r.json()
+      expect([r.status, body.twoFactorRedirect, body.user?.email]).toEqual([200, undefined, user])
+      expect((await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).user.email).toBe(user)
+      expect((await signInCode(user, code)).status).toBe(400) // single use
+    } finally { await qa(`update "user" set "twoFactorEnabled"=false where email=$1`, [user]) }
+  })
+
+  test("an unknown address gets the same answer, no email and no stored code (invite only, no enumeration)", async () => {
+    const stranger = `p22-nobody-${randomBytes(4).toString("hex")}@noov.test`, n = mail.length
+    const r = await send(stranger)
+    expect([r.status, await r.json()]).toEqual([200, { success: true }])
+    await Bun.sleep(300)
+    expect(mail.slice(n).filter((m) => m.to === stranger)).toEqual([])
+    expect(await otpRows(stranger)).toEqual([])
+    expect(await q(`select 1 from "user" where email=$1`, [stranger])).toEqual([])
+  })
+
+  test("a wrong code counts against three tries; then even the right code is refused", async () => {
+    const n = mail.length
+    await send(user)
+    const code = await codeIn(user, n)
+    const wrong = code === "000000" ? "111111" : "000000"
+    for (let i = 0; i < 3; i++) expect((await (await signInCode(user, wrong)).json()).message).toBe("Invalid OTP")
+    const r = await signInCode(user, code)
+    expect([r.status, (await r.json()).message]).toEqual([403, "Too many attempts"])
+  })
+
+  test("codes are for sign-in only: other code types are refused and their routes are off", async () => {
+    const n = mail.length
+    for (const type of ["email-verification", "forget-password", "change-email"]) expect([type, (await send(user, type)).status]).toEqual([type, 400])
+    await Bun.sleep(300)
+    expect(mail.length).toBe(n)
+    for (const path of ["/email-otp/check-verification-otp", "/email-otp/verify-email", "/email-otp/request-password-reset", "/forget-password/email-otp",
+      "/email-otp/reset-password", "/email-otp/request-email-change", "/email-otp/change-email"]) {
+      const r = await req(A_HOST, `/api/auth${path}`, { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email: user, otp: "123456", type: "sign-in" }) })
+      expect([path, r.status]).toEqual([path, 404])
+    }
+  })
+
+  test("a suspended user's correct code issues no session", async () => {
+    const id = (await q(`select id from "user" where email=$1`, [user]))[0].id
+    await qa(`update "user" set banned=true where id=$1`, [id])
+    try {
+      const n = mail.length
+      await send(user)
+      const code = await codeIn(user, n)
+      const before = (await q(`select count(*)::int n from session where "userId"=$1`, [id]))[0].n
+      expect((await signInCode(user, code)).status).not.toBe(200)
+      expect((await q(`select count(*)::int n from session where "userId"=$1`, [id]))[0].n).toBe(before)
+    } finally { await qa(`update "user" set banned=false where id=$1`, [id]) }
+  })
+
+  test("social: only configured providers start; an unlinked or unknown identity never gets or creates an account", async () => {
+    const start = (provider: string) => req(A_HOST, "/api/auth/sign-in/social", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ provider, callbackURL: "/" }) })
+    const google = await start("google")
+    expect(new URL((await google.json()).url).host).toBe("accounts.google.com")
+    expect((await start("microsoft")).status).toBe(404) // not configured on this server
+    // The provider's own callback path, with the exact options the server runs (disableSignUp + no implicit linking).
+    const stranger = `p22-social-${randomBytes(4).toString("hex")}@noov.test`
+    const before = { users: await q(`select id from "user" order by id`), accounts: await q(`select id from account order by id`) }
+    const p = Bun.spawn([process.execPath, "-e", `
+      const {auth}=await import("./server/auth.ts");
+      const {pool}=await import("./server/db.ts");
+      const {handleOAuthUserInfo}=await import("better-auth/oauth2");
+      try {
+        const ctx=await auth.$context, google=ctx.socialProviders.find((p)=>p.id==="google");
+        const run=(email,id)=>handleOAuthUserInfo({context:ctx}, {userInfo:{id,email,emailVerified:true,name:"P22"},
+          account:{providerId:"google",accountId:id}, disableSignUp:google.options.disableSignUp});
+        const out=[await run(${JSON.stringify(stranger)},"g-stranger"), await run(${JSON.stringify(user)},"g-unlinked")];
+        console.log(JSON.stringify(out.map((r)=>[r.error,r.data])));
+      } finally {await pool.end()}
+    `], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", GOOGLE_CLIENT_ID: "p22-google", GOOGLE_CLIENT_SECRET: "p22-secret" }, stdout: "pipe", stderr: "pipe" })
+    const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()])
+    expect({ code, err: code ? err : "" }).toEqual({ code: 0, err: "" })
+    expect(JSON.parse(out.trim().split("\n").at(-1)!)).toEqual([["signup disabled", null], ["account not linked", null]])
+    expect({ users: await q(`select id from "user" order by id`), accounts: await q(`select id from account order by id`) }).toEqual(before)
+  })
+
+  test("passkeys: canonical RP ID, required user verification on enrolment, enrolment needs a session, rows audited", async () => {
+    const r = await req(A_HOST, "/api/auth/passkey/generate-authenticate-options")
+    expect([r.status, (await r.json()).rpId]).toEqual([200, new URL(ISSUER).hostname])
+    expect((await req(A_HOST, "/api/auth/passkey/generate-register-options")).status).toBe(401)
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const reg = await (await req(A_HOST, "/api/auth/passkey/generate-register-options", { jar })).json()
+    expect([reg.rp.id, reg.authenticatorSelection.userVerification, reg.authenticatorSelection.residentKey]).toEqual([new URL(ISSUER).hostname, "required", "required"])
+    expect((await q(`select count(*)::int n from pg_trigger where tgrelid='passkey'::regclass and tgname='noov_audit'`))[0].n).toBe(1)
+    // Alias hosts never serve passkey routes (WebAuthn is bound to the Auth host).
+    expect((await req(A_HOST, "/auth/passkey/generate-authenticate-options")).status).toBe(404)
+  })
+
+  test("continuation: a code sign-in carrying oauth_query re-enters authorize and the app-access guard; service alias works", async () => {
+    const before = await codeRows()
+    const first = await req(A_HOST, `/api/auth/oauth2/authorize?${authorizeQs(nexus, pkce().challenge)}`, { headers: { accept: "application/json" } })
+    const signed = new URL(first.headers.get("location") ?? (await first.json()).url, base).search.slice(1)
+    const n = mail.length
+    expect((await send("nobody@agrinas.test", "sign-in", A_HOST, "/auth")).status).toBe(200) // public alias
+    const code = await codeIn("nobody@agrinas.test", n)
+    const r = await signInCode("nobody@agrinas.test", code, {}, { oauth_query: signed })
+    expect(new URL((await r.json()).url).searchParams.get("error_description")).toBe("no_app_access")
+    expect(await codeRows()).toBe(before)
+  })
+})
+
 // ---- P23: OIDC-PARITY P1-A consent page facts and consent audit (§2.5, §6 C7 + event map) -----------------------------
 describe("P23 OIDC P1-A consent: consent-context facts, deny audit, stored consent and prompt=consent", () => {
   const CANON = () => new URL(ORIGIN).host

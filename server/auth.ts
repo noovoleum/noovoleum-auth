@@ -1,8 +1,10 @@
 import { betterAuth } from "better-auth"
-import { createAuthEndpoint } from "better-auth/api"
+import { createAuthEndpoint, APIError } from "better-auth/api"
 import { z } from "zod"
-import { admin, genericOAuth, jwt, openAPI, organization, twoFactor } from "better-auth/plugins"
+import { admin, emailOTP, genericOAuth, jwt, openAPI, organization, twoFactor } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
+import { passkey } from "@better-auth/passkey"
+import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
@@ -58,6 +60,60 @@ const sessionPlugin = {
   },
 } as const
 
+/** Sign-in codes by email (SIGNIN-V2): on only when a sender is configured. Invite-only: unknown addresses get no email. */
+export const emailFrom = env.AUTH_EMAIL_FROM
+/** Email domains that get the Noovoleum SSO button. Empty = always shown when SSO is configured. */
+export const ssoDomains = list(env.SSO_EMAIL_DOMAINS).map((d) => d.toLowerCase())
+let ses: SESv2Client | undefined
+const sendCode = async (email: string, otp: string) => {
+  try {
+    ses ??= new SESv2Client({ maxAttempts: 2 })
+    await ses.send(new SendEmailCommand({
+      FromEmailAddress: emailFrom,
+      Destination: { ToAddresses: [email] },
+      Content: { Simple: {
+        Subject: { Data: "Your Noovoleum sign-in code" },
+        Body: { Text: { Data: `Your Noovoleum sign-in code is ${otp}. It expires in 5 minutes.\n\nIf you didn't try to sign in, ignore this email.` } },
+      } },
+    }), { abortSignal: AbortSignal.timeout(5000) })
+  } catch (e) {
+    // SDK errors can carry the address; log only the error type.
+    console.error(`Sign-in code email failed (${e instanceof Error ? e.name : "unknown"})`)
+  }
+}
+const emailCodes = emailFrom
+  ? [emailOTP({
+      disableSignUp: true, storeOTP: "hashed", expiresIn: 300, allowedAttempts: 3,
+      // Not awaited: a known address must not answer slower than an unknown one.
+      // ponytail: fire-and-forget, a pod stopping mid-send drops that email; the user presses Resend.
+      sendVerificationOTP: async ({ email, otp }) => { void sendCode(email, otp) },
+    })]
+  : []
+
+// Google / Microsoft sign-in: on per provider when its client is configured. Never creates an account
+// (disableSignUp) and never attaches to one by email (disableImplicitLinking): only identities the user linked
+// while signed in (Account security, same email) can sign in.
+const socialProviders = {
+  ...(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && {
+    google: { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET, disableSignUp: true, prompt: "select_account" as const },
+  }),
+  ...(env.MICROSOFT_CLIENT_ID && env.MICROSOFT_CLIENT_SECRET && {
+    microsoft: { clientId: env.MICROSOFT_CLIENT_ID, clientSecret: env.MICROSOFT_CLIENT_SECRET, tenantId: env.MICROSOFT_TENANT_ID || "common", disableSignUp: true, prompt: "select_account" as const },
+  }),
+}
+export const socialSignIn = Object.keys(socialProviders)
+
+// Passkeys work on the canonical Auth host only (WebAuthn binds to one RP ID); service aliases fall back to email.
+const canonical = new URL(env.BETTER_AUTH_URL ?? "http://localhost")
+const passkeys = passkey({
+  rpID: canonical.hostname, rpName: "Noovoleum", origin: canonical.origin,
+  authenticatorSelection: { residentKey: "required", userVerification: "required" },
+  // A passkey is both factors only with user verification (PIN or biometric); the stock verifier does not require it.
+  authentication: { afterVerification: async ({ verification }) => {
+    if (!verification.authenticationInfo.userVerified) throw new APIError("UNAUTHORIZED", { message: "Passkey user verification is required" })
+  } },
+})
+
 const m2mTtl = Number(env.M2M_TOKEN_TTL ?? 300)
 if (!Number.isInteger(m2mTtl) || m2mTtl < 60 || m2mTtl > 600) throw new Error("M2M_TOKEN_TTL must be an integer in [60, 600] seconds (§5)")
 
@@ -102,9 +158,13 @@ export const auth = betterAuth({
     // An existing password and session must not reveal or replace an enrolled second factor.
     "/two-factor/get-totp-uri", "/two-factor/disable", "/two-factor/generate-backup-codes",
     "/organization/delete",
+    // Email codes are for sign-in only: no email verification, password reset or email change by code.
+    "/email-otp/check-verification-otp", "/email-otp/verify-email", "/email-otp/request-password-reset",
+    "/forget-password/email-otp", "/email-otp/reset-password", "/email-otp/request-email-change", "/email-otp/change-email",
   ],
   // Fail closed: no self sign-up. Accounts come from admins (cli) or Authentik.
   emailAndPassword: { enabled: true, disableSignUp: true, minPasswordLength: 12 },
+  socialProviders,
   // Browser session at noovoleum-auth: 7 days, extended once a day while used.
   session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600 },
   advanced: {
@@ -156,6 +216,8 @@ export const auth = betterAuth({
       advertisedMetadata: { claims_supported: supportedClaims },
     }),
     sessionPlugin,
+    passkeys,
+    ...emailCodes,
     ...federation,
   ],
 })

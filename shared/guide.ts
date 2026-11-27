@@ -31,7 +31,7 @@ Apps check the permission in the token and filter data by the org id. They never
 
 1. Redirect the browser to \`GET /api/auth/oauth2/authorize\` with \`response_type=code\`, \`client_id\`, \`redirect_uri\`,
    \`scope=openid profile email offline_access\`, \`state\`, \`code_challenge\` (S256) and \`resource={your app audience}\`.
-2. Not signed in: the user lands on \`/sign-in\` (password, or *Noovoleum staff SSO* via Authentik). Already signed in
+2. Not signed in: the user lands on \`/sign-in\` (a one-time code by email, or *Noovoleum SSO* via Authentik). Already signed in
    (any other app): straight back, no prompt. That is the cross-app SSO.
 3. Exchange the code: \`POST /api/auth/oauth2/token\`, \`grant_type=authorization_code\`, \`code\`, \`redirect_uri\`,
    \`code_verifier\`, \`resource\`, client auth \`client_secret_basic\`.
