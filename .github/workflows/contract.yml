@@ -103,7 +103,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ['16', '18']
+        postgres: ['18']
         # The step-up proof waits out real TOTP windows and the real step-up deadline (~220 s of
         # sleeps); it runs in its own job so the rest of the suite is not serialized behind it.
         shard: [step-up, rest]

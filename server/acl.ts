@@ -150,6 +150,7 @@ const AUDITED: Record<string, "privileged" | "open"> = {
   oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", noov_platform: "privileged",
   acl_template: "privileged", acl_attachment: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged",
+  passkey: "open",
 }
 const AUDIT_TRIGGERS = `
   create table if not exists audit_event (id bigserial primary key, at timestamptz not null default clock_timestamp(),

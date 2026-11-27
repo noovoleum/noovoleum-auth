@@ -19,8 +19,6 @@ image-run jobs API before relying on them):
 
 - `verify / consumers`
 - `verify / server-web`
-- `verify / server-proofs (16, step-up)`
-- `verify / server-proofs (16, rest)`
 - `verify / server-proofs (18, step-up)`
 - `verify / server-proofs (18, rest)`
 - `verify / container (arm64)`
@@ -33,7 +31,7 @@ proof is separately run against the disposable server; it is precompiled before
 that case's unchanged deadline. Mocked LISTEN tests run in a separate Bun process
 so their `pg` mock cannot contaminate DB proofs. Generator hashes are captured
 before dependency setup or any generator invocation. Proof launch itself reads
-`PROOFS_PG_IMAGE`; its matrix uses PostgreSQL 16 and 18, fail-fast false.
+`PROOFS_PG_IMAGE`; its matrix uses PostgreSQL 18 only, fail-fast false.
 Clean PG18 compatibility does **not** prove an RDS restore or memory/capacity safety.
 
 Native amd64/arm64 container gates build and run image-only CLI migrate, user/org

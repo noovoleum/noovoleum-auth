@@ -14,6 +14,12 @@ export const Meta = Schema.Struct({
   issuer: Schema.String,
   sso: Schema.Boolean,
   ssoProvider: Schema.String,
+  /** Sign-in by emailed code is available. */
+  emailCode: Schema.optional(Schema.Boolean),
+  /** Email domains that see the Noovoleum SSO button; empty = every address. */
+  ssoDomains: Schema.optional(Schema.Array(Schema.String)),
+  /** Configured social sign-in providers (`google`, `microsoft`); linked accounts only. */
+  social: Schema.optional(Schema.Array(Schema.String)),
   accessTokenTtlSeconds: Schema.Number,
   refreshTokenTtlSeconds: Schema.Number,
 })

@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from "@better-auth/oauth-provider"
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
-import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoProvider } from "./auth.ts"
+import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoDomains, ssoEnabled, ssoProvider } from "./auth.ts"
 import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling } from "./acl.ts"
 import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
@@ -54,7 +54,7 @@ const RegistrationAuthLive = Layer.succeed(RegistrationAuth)({
 // ---- handlers ---------------------------------------------------------------------------------
 
 const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
-  h.handle("meta", () => Effect.succeed({ issuer, sso: ssoEnabled, ssoProvider, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl })))
+  h.handle("meta", () => Effect.succeed({ issuer, sso: ssoEnabled, ssoProvider, emailCode: !!emailFrom, ssoDomains, social: socialSignIn, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl })))
 
 const requireCapability = (permission: string) => Effect.gen(function*() {
   const me = yield* CurrentUser
@@ -269,7 +269,7 @@ if ([...aliasHosts].some((h) => h.includes("*"))) throw new Error("ALLOWED_HOSTS
 const PUBLIC_ALIAS = [/^\/sign-in\//, /^\/sign-out$/, /^\/get-session$/, /^\/forget-password$/, /^\/reset-password(\/|$)/, /^\/verify-email$/,
   /^\/oauth2\/(authorize|consent|continue)$/, /^\/oauth2\/public-client(-prelogin)?$/, /^\/oauth2\/callback\//, /^\/callback\//]
 const isPublicAlias = (p: string, method: string) => PUBLIC_ALIAS.some((r) => r.test(p)) ||
-  (method === "POST" && (p === "/two-factor/verify-totp" || p === "/two-factor/verify-backup-code"))
+  (method === "POST" && (p === "/two-factor/verify-totp" || p === "/two-factor/verify-backup-code" || p === "/email-otp/send-verification-otp"))
 const json = (status: number, body: unknown) => HttpServerResponse.jsonUnsafe(body, { status })
 
 // §7.5.3: client-authenticated; only a client holding a grant bound to that sid may end it.

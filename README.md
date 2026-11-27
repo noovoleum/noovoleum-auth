@@ -18,6 +18,9 @@ Services (Nexus, Warden, ucoapp admin, …) are plain OIDC clients:
 | `TRUSTED_ORIGINS` | comma list of browser origins allowed to call the auth API |
 | `APP_DB_ROLE` / `RUN_MIGRATIONS` | runtime DB role granted DML only; `RUN_MIGRATIONS=0` when the server runs as it (`cli migrate` runs as the owner role) |
 | `ZITADEL_ISSUER`, `ZITADEL_CLIENT_ID`, `ZITADEL_CLIENT_SECRET` or `AUTHENTIK_ISSUER`, `AUTHENTIK_CLIENT_ID`, `AUTHENTIK_CLIENT_SECRET` | optional staff SSO (Zitadel takes precedence; issuer without id/secret fails boot) |
+| `SSO_EMAIL_DOMAINS` | comma list of email domains that see **Continue with SSO** on sign-in (e.g. `noovoleum.com`); unset = shown for every address |
+| `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`, `MICROSOFT_CLIENT_ID`/`MICROSOFT_CLIENT_SECRET` (+ optional `MICROSOFT_TENANT_ID`, default `common`) | optional Google / Microsoft sign-in. Each button appears only when configured. They never create an account or attach to one by email: a user links them in Account security first (same email). Callbacks: `$BETTER_AUTH_URL/api/auth/callback/google`, `/callback/microsoft` |
+| `AUTH_EMAIL_FROM` | verified SES sender (e.g. `noreply@auth.noovoleum.dev`) for one-time sign-in codes. Needs `AWS_REGION` and a runtime role allowed `ses:SendEmail` from it. Unset = codes off and the page falls back to password sign-in |
 
 ## First installation
 
