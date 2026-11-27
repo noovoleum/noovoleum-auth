@@ -3457,13 +3457,14 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       refused(r.url!)
       expect(await codeRows()).toBe(codes)
       expect(await refusals(since)).toEqual([{ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: nexus.id }])
-      // Controls inside the bound, no wait: a plain limit, and a huge one String() writes in exponent form (r4 N1).
+      // Controls inside the bound, no wait: a plain limit, and huge ones String() writes in exponent form (r4 N1), with
+      // and without a decimal mantissa.
       await ageMs(id, 1_000)
-      for (const maxAge of ["60", "1000000000000000000000"]) {
-        const ok = authorizeQs(nexus, pkce().challenge); ok.set("max_age", maxAge)
+      for (const [maxAge, stored] of [["60", "60"], ["1000000000000000000000", "1e+21"], ["1100000000000000000000", "1.1e+21"]]) {
+        const ok = authorizeQs(nexus, pkce().challenge); ok.set("max_age", maxAge!)
         const url = (await go(ok, jar)).url!
         coded(url)
-        if (maxAge.length > 2) expect((await codeQuery(url.searchParams.get("code")!)).noov_max_age).toBe("1e+21")
+        expect((await codeQuery(url.searchParams.get("code")!)).noov_max_age).toBe(stored)
       }
     } finally { await blocker.query(`rollback`).catch(() => {}); blocker.release(); await pending?.catch(() => {}) }
   })

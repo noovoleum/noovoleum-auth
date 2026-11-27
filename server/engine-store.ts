@@ -83,7 +83,7 @@ export async function migrateEngine() {
         raise exception 'noov: authorization code past max_age' using errcode = 'P0001';
       end;
       if m is null then return NEW; end if;
-      if t is null or t !~ '^[0-9]+$' or m !~ '^[0-9]+([eE][+]?[0-9]+)?$'
+      if t is null or t !~ '^[0-9]+$' or m !~ '^[0-9]+([.][0-9]+)?([eE][+]?[0-9]+)?$'
         or extract(epoch from clock_timestamp()) * 1000 > t::numeric + m::numeric * 1000 then
         raise exception 'noov: authorization code past max_age' using errcode = 'P0001';
       end if;
