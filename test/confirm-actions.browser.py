@@ -94,6 +94,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=dist)) 
             page.mouse.up()
             expect(page.get_by_role("status").filter(has_text="Hold to confirm")).to_be_visible()  # a short press says how, visibly
             assert hold_btn.bounding_box() == box, (hold_btn.bounding_box(), box)  # ...beside the button: the target never moves
+            tip = page.get_by_role("status").filter(has_text="Hold to confirm").bounding_box()
+            note_box = page.get_by_text("A progress fill sweeps the button while held.", exact=False).bounding_box()
+            assert tip["y"] + tip["height"] <= note_box["y"], (tip, note_box)  # ...and never covers the text below
             page.wait_for_timeout(1200)  # past the deadline: an abandoned hold must never mature
             expect(log.get_by_text("member removed", exact=True)).to_have_count(0)
             # chorded release: primary up while another button stays down only sends pointermove, never pointerup
@@ -115,6 +118,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=dist)) 
                 page.wait_for_timeout(1300)
                 touch("touchEnd", x, y)
                 expect(log.get_by_text("member removed", exact=True)).to_have_count(0)
+                b = hold_btn.bounding_box()  # a touch drag may scroll the page natively: re-aim at the button
+                x, y = b["x"] + b["width"] / 2, b["y"] + b["height"] / 2
                 touch("touchStart", x, y)
                 page.wait_for_timeout(1500)
                 touch("touchEnd", x, y)

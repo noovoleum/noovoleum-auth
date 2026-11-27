@@ -844,7 +844,8 @@ export function ConfirmButtonPage() {
           </div>
         </Spec>
         <Spec level="molecule" title='mode="hold" — press and hold 1.2 s, for redoable removals'>
-          <div className="space-y-3 rounded-md border p-3">
+          {/* space-y-8: room for the floating "Hold to confirm" hint, so it never covers the note below */}
+          <div className="space-y-8 rounded-md border p-3">
             <ConfirmButton mode="hold" label="Remove demo member" description="Removes the demo member from the workspace."
               onConfirm={() => note("member removed")} />
             <p className="text-xs text-muted-foreground">A progress fill sweeps the button while held. Release early — pointer, Space/Enter or window blur — cancels.</p>

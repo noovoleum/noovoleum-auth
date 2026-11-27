@@ -171,6 +171,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert remove.bounding_box() == before, (remove.bounding_box(), before)  # the hint never moves the target
             page.mouse.move(before["x"] + before["width"] / 2, before["y"] + before["height"] / 2)
             page.mouse.down()  # retry: pressing again clears the hint; still the same target
+            expect(page.get_by_role("status").filter(has_text="Hold to confirm")).to_have_count(0)
             assert remove.bounding_box() == before, (remove.bounding_box(), before)
             page.mouse.up()
             page.wait_for_timeout(1400)
