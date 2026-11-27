@@ -17,12 +17,15 @@ const call = async <A,>(path: string, body?: unknown): Promise<A> => {
   return j
 }
 
+/** Linked identities and the local password: which of them can sign in, and whether enrolment still needs the password. */
+const linkedAccounts = { queryKey: ["linked-accounts"], queryFn: () => call<{ providerId: string }[]>("/list-accounts").then((a) => (Array.isArray(a) ? a : [])) }
+
 /** Sign-in methods: link Google / Microsoft (same email, signed in) and add passkeys. Linked methods are the only
  *  way those providers can sign in; they never create an account. */
 function SignInMethods() {
   const meta = useAtomValue(metaAtom)
   const social = AsyncResult.isSuccess(meta) ? meta.value.social ?? [] : []
-  const accounts = useQuery({ queryKey: ["linked-accounts"], queryFn: () => call<{ providerId: string }[]>("/list-accounts").then((a) => (Array.isArray(a) ? a : [])) })
+  const accounts = useQuery(linkedAccounts)
   const passkeys = useQuery({ queryKey: ["passkeys"], queryFn: () => call<{ id: string }[]>("/passkey/list-user-passkeys").then((a) => (Array.isArray(a) ? a : [])) })
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [done, setDone] = useState("")
   const run = async (f: () => Promise<void>) => {
@@ -62,6 +65,10 @@ function SignInMethods() {
 
 export function AccountSecurity() {
   const me = useMe()
+  const accounts = useQuery(linkedAccounts)
+  // The provider drops the password only for an account that has none (twoFactor allowPasswordless); an account with
+  // one still gives it to enrol. Unknown (the list failed) asks for it.
+  const hasPassword = accounts.isError || !!accounts.data?.some((a) => a.providerId === "credential")
   const [setup, setSetup] = useState<{totpURI: string; backupCodes: string[]}>()
   const [confirmed, setConfirmed] = useState(false)
   const [busy, setBusy] = useState(false), [error, setError] = useState("")
@@ -78,13 +85,14 @@ export function AccountSecurity() {
       }
       const res = await fetch(`/api/auth/two-factor/${setup ? "verify-totp" : "enable"}`, {
         method: "POST", cache: "no-store", redirect: "error", headers,
-        body: JSON.stringify(setup ? { code: fields.get("code") } : { password: fields.get("password") }),
+        body: JSON.stringify(setup ? { code: fields.get("code") } : hasPassword ? { password: fields.get("password") } : {}),
       })
       if (setup && (res.status === 409 || (res.ok && res.headers.get("x-auth-enrollment-confirmed") !== "true"))) {
         setSetup(undefined)
         throw new Error("Could not confirm these backup codes. Reload Account security to check your setup before trying again.")
       }
-      if (!res.ok) throw new Error(setup ? "Could not verify that code. Check your authenticator and try again." : "Could not start setup. A local password is required.")
+      if (!res.ok) throw new Error(setup ? "Could not verify that code. Check your authenticator and try again."
+        : hasPassword ? "Could not start setup. Check your password and try again." : "Could not start setup. Try again.")
       if (setup) setConfirmed(true)
       else setSetup(await res.json())
     } catch (e) { setError(e instanceof Error ? e.message : "Could not set up an authenticator.") }
@@ -102,9 +110,10 @@ export function AccountSecurity() {
           <p className="text-sm">Add this key in your authenticator app using the time-based option, then enter its six-digit code.</p>
           <label className="block text-sm">Setup key<Input readOnly value={new URL(setup.totpURI).searchParams.get("secret") ?? ""} onFocus={(e) => e.currentTarget.select()} /></label>
           <label className="block text-sm">Authenticator code<Input name="code" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} autoComplete="one-time-code" required /></label>
-        </> : <label className="block text-sm">Your password<Input type="password" name="password" autoComplete="current-password" maxLength={128} required /></label>}
+        </> : <><p className="text-sm text-muted-foreground">Critical actions ask for a code from this app instead of your password.</p>
+          {hasPassword && <label className="block text-sm">Your password<Input type="password" name="password" autoComplete="current-password" maxLength={128} required /></label>}</>}
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-        <Button>{busy ? "Working…" : setup ? "Verify setup" : "Set up authenticator"}</Button>
+        <Button disabled={busy || accounts.isPending}>{busy ? "Working…" : setup ? "Verify setup" : "Set up authenticator"}</Button>
       </fieldset>
     </form>}
   </>

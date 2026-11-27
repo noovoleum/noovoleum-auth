@@ -1,7 +1,7 @@
 // Contract §15 spike proofs P1..P7 against a real server + Postgres. Run: `bun run proofs`.
 // Starts PROOFS_PG_IMAGE (default postgres:16) on a unique port and the built server; removes both afterwards.
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { createHash, createHmac, randomBytes } from "node:crypto"
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto"
 import { connect } from "node:net"
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, SignJWT } from "jose"
 import pg from "pg"
@@ -684,7 +684,8 @@ test("v3 application branding and scope changes are capability-gated and preserv
   }
 })
 
-test("v3 privileged user changes require fresh password and TOTP and cannot replay", async () => {
+// The CI shard filter (contract.yml PROOFS_FILTER) keys on the start of this title: keep it.
+test("v3 privileged user changes require fresh passwordless authenticator codes and cannot replay", async () => {
   const host = new URL(ORIGIN).host, pin = await ORG("noovoleum")
   const actor = await signIn(host,"owner@noov.test"), target = await signIn(host,"staff@agrinas.test")
   const actorId = ids["owner@noov.test"]!, id = ids["staff@agrinas.test"]!
@@ -812,13 +813,15 @@ test("v3 privileged user changes require fresh password and TOTP and cannot repl
       const deadline = performance.now() + 65_000
       while (performance.now() < deadline) {
         const period = Math.floor(Date.now() / 30_000), code = otp(period)
-        if (!used.has(code)) { used.add(code); return {period, proof: {password:PW,code}} }
+        if (!used.has(code)) { used.add(code); return {period, proof: {method:"totp" as const,code}} }
         await Bun.sleep(Math.max(1, (period + 1) * 30_000 - Date.now()))
       }
       throw new Error("No fresh fixture TOTP within 65 seconds")
     }
     const {period, proof: credentials} = await fresh()
-    expect((await write(`${user}/developer`,{enabled:true,...credentials,password:"incorrect fixture proof"})).status).toBe(403)
+    // A wrong code is refused and is not the fresh one.
+    const wrongCode = await write(`${user}/developer`,{enabled:true,method:"totp",code:otp(period)==="000000" ? "111111" : "000000"})
+    expect([wrongCode.status, (await wrongCode.json()).code]).toEqual([403,"step_up_failed"])
     expect((await write(`${user}/developer`,{enabled:true,...credentials})).status).toBe(200)
     expect((await req(host,"/v1/developer/docs",{jar:target})).status).toBe(200)
     expect((await write(`${user}/developer`,{enabled:false,...credentials})).status).toBe(409)
@@ -830,7 +833,7 @@ test("v3 privileged user changes require fresh password and TOTP and cannot repl
     expect((await write(`${user}/sessions/${sid}`,(await fresh()).proof,actor,"POST")).status).toBe(200)
     expect((await req(host,"/v1/me",{jar:target})).status).toBe(401)
 
-    // Hold the factor row through the actual step-up deadline, after the provider has verified both factors.
+    // Hold the factor row through the actual step-up deadline, after the provider has verified the code.
     const {proof: expiryProof} = await fresh()
     const replayRows = () => q(`select id from verification where starts_with(identifier,$1) order by id`,[`noov:step-up-used:${actorId}:`])
     const before = await replayRows()
@@ -839,12 +842,12 @@ test("v3 privileged user changes require fresh password and TOTP and cannot repl
     try {
       await lock.query("begin")
       const {rows:[{pid}]} = await lock.query<{pid:number}>("select pg_backend_pid() pid")
-      await lock.query(`select id from account where "userId"=$1 and "providerId"='credential' for update`,[actorId])
+      await lock.query(`select id from "twoFactor" where "userId"=$1 for update`,[actorId])
       pending = write(user,{suspended:true,...expiryProof},actor,"PATCH",ORIGIN,AbortSignal.timeout(80_000))
       void pending.catch(() => {}) // Observed below after releasing the lock, including on fixture failure.
       const waitUntil = performance.now() + 5_000
       while (!(await q(`select 1 from pg_stat_activity where datname=current_database()
-        and $1=any(pg_blocking_pids(pid)) and query like '%for share of a,t%'`,[pid])).length) {
+        and $1=any(pg_blocking_pids(pid)) and query like '%for share of t%'`,[pid])).length) {
         if (performance.now() >= waitUntil) throw new Error("Step-up did not reach the locked factor read")
         await Bun.sleep(25)
       }
@@ -3181,5 +3184,190 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
     const r = await signInCode("nobody@agrinas.test", code, {}, { oauth_query: signed })
     expect(new URL((await r.json()).url).searchParams.get("error_description")).toBe("no_app_access")
     expect(await codeRows()).toBe(before)
+  })
+})
+
+describe("P25 step-up v2: a critical action takes an authenticator code or an emailed code, never a password", () => {
+  const port = PORT + 6000, base = `http://127.0.0.1:${port}`
+  const mail: { to: string; subject: string; text: string }[] = []
+  let ses: ReturnType<typeof Bun.serve> | undefined, srv: ReturnType<typeof Bun.spawn> | undefined
+  let operator = "", target = "", codeless = "", operatorId = "", targetId = "", codelessId = "", pin = "", sid = ""
+  let jar: Jar, ceiling: { resource: string; action: string }[] = []
+  const hex = randomBytes(4).toString("hex")
+  /** Better Auth endpoint call with a fixture session (same shape as the v3 proof). */
+  const auth = (path: string, body: unknown, who: Jar, extra: Record<string, string> = {}) =>
+    req(A_HOST, `/api/auth${path}`, { method: "POST", jar: who, headers: { ...json(0), origin: `http://${A_HOST}`, ...extra }, body: JSON.stringify(body) })
+  const send = (who: Jar = jar) => req(A_HOST, "/v1/step-up/email-code", { method: "POST", jar: who, headers: { origin: ORIGIN } })
+  const suspend = (body: unknown, who: Jar = jar) => req(A_HOST, `/v1/engine/users/${targetId}`,
+    { method: "PATCH", jar: who, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const outcome = async (r: Response) => [r.status, (await r.json()).code] as const
+  const banned = async () => (await q<{ banned: boolean }>(`select banned from "user" where id=$1`, [targetId]))[0]!.banned
+  const codeRows = () => q<{ value: string }>(`select value from verification where identifier=$1`, [`noov:step-up-email:${operatorId}:${sid}`])
+  const codeIn = () => {
+    const code = /code is (\d{6})\./.exec(mail.find((m) => m.to === operator)?.text ?? "")?.[1]
+    if (!code) throw new Error(`no confirmation code mailed to ${operator}`)
+    return code
+  }
+  const totp = (encoded: string, period = Math.floor(Date.now() / 30_000)) => {
+    const key = Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
+    const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+    const digest = createHmac("sha1", key).update(counter).digest()
+    return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+  }
+  /** Run against the main proof server, which has no email sender. */
+  const withoutEmail = async (f: () => Promise<void>) => { reqBase = BASE; try { await f() } finally { reqBase = base } }
+  beforeAll(async () => {
+    ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
+      if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Subject: { Data: string }; Body: { Text: { Data: string } } } } }
+      mail.push({ to: b.Destination.ToAddresses[0]!, subject: b.Content.Simple.Subject.Data, text: b.Content.Simple.Body.Text.Data })
+      return Response.json({ MessageId: "fixture" })
+    } })
+    operator = `p25-ops-${hex}@noov.test`, target = `p25-user-${hex}@noov.test`, codeless = `p25-code-${hex}@noov.test`
+    operatorId = await cli("user", operator, "P25 Operator"), targetId = await cli("user", target, "P25 Target"), codelessId = await cli("user", codeless, "P25 Code Only")
+    pin = await ORG("noovoleum")
+    ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    // platform_admin holds user management and session revocation; the ceiling leaves exactly those two.
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, operatorId])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["manage"], "auth:session": ["revoke"] }))
+    srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+      AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+    for (let n = 0; ; n++) {
+      if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+      if (n > 120 || srv.exitCode !== null) throw new Error("step-up email server did not start")
+      await Bun.sleep(100)
+    }
+    jar = await signIn(A_HOST, operator)
+    sid = (await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).session.id as string
+    reqBase = base
+  }, 120_000)
+  afterAll(async () => {
+    reqBase = BASE
+    srv?.kill(); ses?.stop(true)
+    await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)]))))
+    await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, operatorId])
+  })
+  beforeEach(async () => {
+    mail.length = 0
+    await q(`delete from verification where identifier=$1 or starts_with(identifier,$2) or starts_with(identifier,$3)`,
+      [`noov:step-up-attempt:${operatorId}`, `noov:step-up-used:${operatorId}:`, `noov:step-up-email:${operatorId}:`])
+    await qa(`update "user" set banned=false,"banExpires"=null,"banReason"=null where id=$1`, [targetId])
+  })
+
+  test("an emailed code confirms exactly one action: mailed to the signed-in user, stored hashed, consumed by the commit", async () => {
+    const sent = await send()
+    expect([sent.status, await sent.json(), sent.headers.getSetCookie()]).toEqual([200, { ok: true }, []])
+    expect(mail).toHaveLength(1)
+    const code = /code is (\d{6})\./.exec(mail[0]!.text)![1]!
+    expect([mail[0]!.to, mail[0]!.subject, mail[0]!.text]).toEqual([operator, "Your Noovoleum confirmation code", expect.stringContaining(`confirmation code is ${code}. It expires in 5 minutes.`)])
+    const [row] = await codeRows()
+    expect(row!.value).not.toContain(code) // a keyed hash: a database reader cannot try a million codes offline
+    expect(row!.value).toMatch(/^[\w-]{43}:0$/)
+    // It is a confirmation code, not a sign-in code.
+    expect((await auth("/sign-in/email-otp", { email: operator, otp: code })).status).toBe(400)
+    const confirmed = await suspend({ suspended: true, method: "email", code })
+    expect([confirmed.status, await confirmed.json(), confirmed.headers.getSetCookie()]).toEqual([200, { ok: true, failed: 0 }, []])
+    expect(await banned()).toBe(true)
+    expect(await codeRows()).toEqual([]) // consumed with the action
+    expect(mail).toHaveLength(1)
+  })
+
+  test("three wrong emailed codes lock it; the right one is then refused and nothing changes", async () => {
+    expect((await send()).status).toBe(200)
+    const code = codeIn(), wrong = code === "000000" ? "111111" : "000000"
+    for (const tries of [1, 2, 3]) {
+      expect(await outcome(await suspend({ suspended: true, method: "email", code: wrong }))).toEqual([403, "step_up_failed"])
+      expect((await codeRows())[0]!.value.endsWith(`:${tries}`)).toBe(true)
+    }
+    expect(await outcome(await suspend({ suspended: true, method: "email", code }))).toEqual([403, "step_up_failed"])
+    expect([await banned(), mail.length]).toEqual([false, 1])
+  })
+
+  test("a code belongs to the session that asked for it", async () => {
+    await send()
+    const code = codeIn()
+    const elsewhere = await signIn(A_HOST, operator) // same account, another browser
+    expect(await outcome(await suspend({ suspended: true, method: "email", code }, elsewhere))).toEqual([403, "step_up_required"])
+    expect((await codeRows())[0]!.value.endsWith(":0")).toBe(true) // that try spent none of the three
+    expect((await suspend({ suspended: true, method: "email", code })).status).toBe(200)
+    expect(await banned()).toBe(true)
+  })
+
+  test("a used code cannot confirm a second action", async () => {
+    await send()
+    const code = codeIn()
+    expect((await suspend({ suspended: true, method: "email", code })).status).toBe(200)
+    expect(await outcome(await suspend({ suspended: false, method: "email", code }))).toEqual([403, "step_up_required"])
+    expect(await banned()).toBe(true)
+    expect(mail).toHaveLength(1)
+  })
+
+  test("the body carries method + code only: a password is an unknown key and never a factor", async () => {
+    for (const body of [{ suspended: true, password: PW, code: "123456" }, { suspended: true, password: PW, method: "totp", code: "123456" }, { password: PW }])
+      expect(await outcome(await suspend(body))).toEqual([400, "invalid_request"])
+    for (const body of [{ suspended: true, code: "123456" }, { suspended: true, method: "email" }, { suspended: true, method: "password", code: PW },
+      { suspended: true, method: "email", code: "12ab56" }, { suspended: true, method: "totp", code: "123456" }])
+      expect(await outcome(await suspend(body))).toEqual([403, "step_up_required"])
+    expect([await banned(), mail.length]).toEqual([false, 0])
+  })
+
+  test("sending: one code per 30 seconds, same origin, a live session, and only for an operator of critical actions", async () => {
+    expect((await send()).status).toBe(200)
+    expect(await outcome(await send())).toEqual([429, "step_up_send_limit"])
+    expect(mail).toHaveLength(1)
+    expect(await outcome(await req(A_HOST, "/v1/step-up/email-code", { method: "POST", jar, headers: { origin: "https://elsewhere.test" } }))).toEqual([403, "invalid_origin"])
+    expect(await outcome(await req(A_HOST, "/v1/step-up/email-code", { method: "POST", headers: { origin: ORIGIN } }))).toEqual([401, "unauthorized"])
+    const outsider = await signIn(A_HOST, target) // an account with no critical action to confirm
+    expect(await outcome(await send(outsider))).toEqual([403, "forbidden"])
+    expect(mail).toHaveLength(1)
+  })
+
+  test("without an email sender there is no email method", async () => withoutEmail(async () => {
+    expect(await outcome(await send())).toEqual([404, "step_up_email_unavailable"])
+    expect(await outcome(await suspend({ suspended: true, method: "email", code: "123456" }))).toEqual([403, "step_up_email_unavailable"])
+    expect([await banned(), mail.length]).toEqual([false, 0])
+  }))
+
+  test("an account without a password enrols an authenticator without one; an account with a password still gives it", async () => withoutEmail(async () => {
+    const codelessJar = await signIn(A_HOST, codeless)
+    // SSO, linked and passkey accounts have no credential row.
+    await qa(`delete from account where "userId"=$1 and "providerId"='credential'`, [codelessId])
+    const enrolled = await auth("/two-factor/enable", {}, codelessJar)
+    expect(enrolled.status).toBe(200)
+    const enrollment = await enrolled.json() as { totpURI: string; backupCodes: string[] }
+    const verified = await auth("/two-factor/verify-totp", { code: totp(new URL(enrollment.totpURI).searchParams.get("secret")!) }, codelessJar,
+      { "x-auth-enrollment": createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex") })
+    expect([verified.status, verified.headers.get("x-auth-enrollment-confirmed")]).toEqual([200, "true"])
+    const me = await (await req(A_HOST, "/v1/me", { jar: codelessJar })).json() as { mfaEnabled: boolean }
+    expect(me.mfaEnabled).toBe(true)
+    // The provider keeps the password for accounts that have one; the console asks for it only then.
+    expect((await auth("/two-factor/enable", {}, await signIn(A_HOST, target))).status).toBe(400)
+  }))
+
+  test("the authenticator code confirms an action where email codes are off, leaves the session untouched, and cannot be replayed", async () => {
+    await withoutEmail(async () => {
+      const enrolled = await auth("/two-factor/enable", { password: PW }, jar)
+      expect(enrolled.status).toBe(200)
+      const enrollment = await enrolled.json() as { totpURI: string; backupCodes: string[] }
+      const secret = new URL(enrollment.totpURI).searchParams.get("secret")!
+      const verified = await auth("/two-factor/verify-totp", { code: totp(secret) }, jar,
+        { "x-auth-enrollment": createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex") })
+      expect(verified.headers.get("x-auth-enrollment-confirmed")).toBe("true")
+      // Enrolment rotates the session. From here a step-up must not add, replace or renew one.
+      const sessions = () => q(`select id,"expiresAt","updatedAt" from session where "userId"=$1 order by id`, [operatorId])
+      const before = await sessions(), code = totp(secret)
+      const confirmed = await suspend({ suspended: true, method: "totp", code })
+      expect([confirmed.status, await confirmed.json(), confirmed.headers.getSetCookie()]).toEqual([200, { ok: true, failed: 0 }, []])
+      expect(await sessions()).toEqual(before)
+      expect(await banned()).toBe(true)
+      expect(await outcome(await suspend({ suspended: false, method: "totp", code }))).toEqual([409, "step_up_replayed"])
+      expect(await banned()).toBe(true)
+    })
+    // With both enrolled the same operator may confirm by email instead.
+    expect((await send()).status).toBe(200)
+    expect((await suspend({ suspended: false, method: "email", code: codeIn() })).status).toBe(200)
+    expect(await banned()).toBe(false)
   })
 })

@@ -1,7 +1,7 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
-import { createHmac, randomBytes, randomUUID } from "node:crypto"
+import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from "node:crypto"
 import { isAPIError } from "better-auth/api"
-import { auth } from "./auth.ts"
+import { auth, emailFrom, sendCode } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES } from "./acl.ts"
 import { hashSecret, verifyMachineToken, verifyUserToken } from "./guards.ts"
@@ -76,51 +76,104 @@ const pinnedRole = async (c: Reader, user: string) => {
   return rows[0]
 }
 
-// Check both factors for this request only. No refreshable step-up token or trusted-device cookie.
-async function stepUp(headers: Headers, actor: string, sid: string, required: string | string[], password: unknown, code: unknown) {
+// One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
+// POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
+// step-up token or a trusted-device cookie.
+const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage"]
+async function stepUp(headers: Headers, actor: string, sid: string, required: string | string[], method: unknown, code: unknown) {
   const permissions = Array.isArray(required) ? required : [required]
   const authorized = async (c: Reader) => {
     const actual = await platformPermissions(actor,c)
     return permissions.every((permission) => actual.includes(permission))
   }
   if (!await readSnapshot(authorized)) return err(403,"forbidden")
-  if (typeof password !== "string" || !password || password.length > 128 || typeof code !== "string" || !/^\d{6}$/.test(code)) return err(403,"step_up_required")
-  const factor = async (c: Reader, lock = false) => (await c.query<{ proof: string }>(`select encode(sha256(convert_to(jsonb_build_array(a.id,a.password,t.id,t.secret)::text,'UTF8')),'hex') proof
-    from "user" u join account a on a."userId"=u.id and a."providerId"='credential' and a.password is not null
-    join "twoFactor" t on t."userId"=u.id and t.verified is true
-    join session s on s."userId"=u.id and s.id=$2 and s."expiresAt">clock_timestamp()
-    where u.id=$1 and u."twoFactorEnabled" is true${lock ? " for share of a,t" : ""}`,[actor,sid])).rows[0]?.proof
+  if ((method !== "totp" && method !== "email") || typeof code !== "string" || !/^\d{6}$/.test(code)) return err(403,"step_up_required")
+  if (method === "email" && !emailFrom) return err(403,"step_up_email_unavailable")
+  // Keyed with the instance secret, so a database reader cannot recover a live code by trying a million of them.
+  const digest = createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")
+  const mailed = `noov:step-up-email:${actor}:${sid}`
+  // The row the code proves: the enrolled authenticator, or the live mailed code (row id + keyed hash + wrong tries).
+  const factor = async (c: Reader, lock = false) => (await c.query<{ proof: string }>(method === "email"
+    ? `select v.id||':'||v.value proof from verification v join session s on s."userId"=$2 and s.id=$3 and s."expiresAt">clock_timestamp()
+      where v.identifier=$1 and v."expiresAt">clock_timestamp()`
+    : `select encode(sha256(convert_to(jsonb_build_array(t.id,t.secret)::text,'UTF8')),'hex') proof
+      from "twoFactor" t join "user" u on u.id=t."userId" and u."twoFactorEnabled" is true
+      join session s on s."userId"=u.id and s.id=$2 and s."expiresAt">clock_timestamp()
+      where t."userId"=$1 and t.verified is true${lock ? " for share of t" : ""}`,
+  method === "email" ? [mailed, actor, sid] : [actor, sid])).rows[0]?.proof
   const attempt = `noov:step-up-attempt:${actor}`
-  const verified = await transaction(async (c) => {
+  // A refusal returns, not throws, wherever a write must survive it (the counted try, the attempt limit).
+  type Checked = { proof: string } | { refused: "step_up_required" | "step_up_rate_limit" | "step_up_failed" }
+  const checked = await transaction(async (c): Promise<Checked> => {
     const proof = await factor(c)
-    if (!proof) return err(403,"step_up_required")
+    if (!proof) return { refused: "step_up_required" }
     const {rows:[limit]} = await c.query(`select id,value from verification where identifier=$1 and "expiresAt">clock_timestamp()`,[attempt])
     if (limit) {
-      if (Number(limit.value)>=5) return err(429,"step_up_rate_limit")
+      if (Number(limit.value)>=5) return { refused: "step_up_rate_limit" }
       await c.query(`update verification set value=$2 where id=$1`,[limit.id,String(Number(limit.value)+1)])
     } else {
       await c.query(`delete from verification where identifier=$1`,[attempt])
       await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'1',clock_timestamp()+interval '5 minutes',now(),now())`,[randomUUID(),attempt])
     }
-    return proof
+    if (method === "email") {
+      const [id, stored, tries] = proof.split(":") as [string, string, string]
+      if (Number(tries)>=3) return { refused: "step_up_failed" }
+      if (stored.length!==digest.length || !timingSafeEqual(Buffer.from(stored),Buffer.from(digest))) {
+        await c.query(`update verification set value=$2 where id=$1`,[id,`${stored}:${Number(tries)+1}`])
+        return { refused: "step_up_failed" }
+      }
+    }
+    return { proof }
   })
+  if ("refused" in checked) return err(checked.refused==="step_up_rate_limit" ? 429 : 403, checked.refused)
   const started = Date.now()
-  try {
-    await auth.api.verifyPassword({headers,body:{password}})
+  if (method === "totp") try {
+    // With a live session and a verified factor the provider only checks the code: no session is created or replaced.
     await auth.api.verifyTOTP({headers,body:{code}})
   } catch (e) {
     if (isAPIError(e) && e.statusCode >= 400 && e.statusCode < 500) return err(403,"step_up_failed")
     throw e
   }
-  const replay = `noov:step-up-used:${actor}:${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}`
+  const replay = `noov:step-up-used:${actor}:${digest}`
   return async (c: Reader) => {
-    if (verified!==await factor(c,true) || !await authorized(c) || Date.now()-started>60_000) return err(403,"step_up_required")
-    if ((await c.query(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`,[replay])).rowCount) return err(409,"step_up_replayed")
-    await c.query(`delete from verification where starts_with(identifier,$1) and "expiresAt"<=clock_timestamp()`,[`noov:step-up-used:${actor}:`])
-    if (Date.now()-started>60_000) return err(403,"step_up_required")
-    await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'used',clock_timestamp()+interval '2 minutes',now(),now())`,[randomUUID(),replay])
+    if (checked.proof!==await factor(c,true) || !await authorized(c) || Date.now()-started>60_000) return err(403,"step_up_required")
+    if (method === "email") {
+      // Good for exactly one action. An action that rolls back leaves the code usable until it expires.
+      await c.query(`delete from verification where id=$1`,[checked.proof.split(":")[0]])
+    } else {
+      if ((await c.query(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`,[replay])).rowCount) return err(409,"step_up_replayed")
+      await c.query(`delete from verification where starts_with(identifier,$1) and "expiresAt"<=clock_timestamp()`,[`noov:step-up-used:${actor}:`])
+      if (Date.now()-started>60_000) return err(403,"step_up_required")
+      await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'used',clock_timestamp()+interval '2 minutes',now(),now())`,[randomUUID(),replay])
+    }
     await c.query(`delete from verification where identifier=$1`,[attempt])
   }
+}
+
+/** POST /v1/step-up/email-code: mail the step-up code to the signed-in user. One live code per session, five minutes,
+ *  three wrong tries; a new one replaces the old. The send runs outside the ACL lock; a failed send withdraws the code. */
+async function mailStepUpCode(r: Request) {
+  if (!emailFrom) return err(404,"step_up_email_unavailable")
+  const s = await auth.api.getSession({ headers: r.headers })
+  if (!s || !await activeUser(s.user.id)) return err(401, "unauthorized")
+  if (r.headers.get("origin") !== origin) return err(403, "invalid_origin")
+  const identifier = `noov:step-up-email:${s.user.id}:${s.session.id}`
+  const code = String(randomInt(1_000_000)).padStart(6,"0")
+  const value = `${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}:0`
+  return asActor({ actor: `user:${s.user.id}`, userId: s.user.id, op: "step-up.email-code" }, async () => {
+    await transaction(async (c) => {
+      // Only an operator who can perform a critical action can have the platform send mail.
+      if (!(await platformPermissions(s.user.id,c)).some((p) => STEP_UP_ACTIONS.includes(p))) return err(403,"forbidden")
+      if ((await c.query(`select 1 from verification where identifier=$1 and "createdAt">clock_timestamp()-interval '30 seconds'`,[identifier])).rowCount) return err(429,"step_up_send_limit")
+      await c.query(`delete from verification where identifier=$1`,[identifier])
+      await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '5 minutes',now(),now())`,[randomUUID(),identifier,value])
+    })
+    if (!await sendCode(s.user.email, code, "confirmation")) {
+      await pool.query(`delete from verification where identifier=$1 and value=$2`,[identifier,value])
+      return err(503,"unavailable")
+    }
+    return reply({ ok: true })
+  })
 }
 
 async function endSessions(tokens: string[]) {
@@ -335,9 +388,9 @@ export async function engine(r: Request) {
       }
       if (p[0] === "users" && p.length === 4 && p[2] === "sessions" && r.method === "POST") {
         const [,id,,sid] = p
-        if (!id || !sid || !ID.test(id) || !ID.test(sid) || Object.keys(b).some((k) => !["password","code"].includes(k))) return err(400,"invalid_request")
+        if (!id || !sid || !ID.test(id) || !ID.test(sid) || Object.keys(b).some((k) => !["method","code"].includes(k))) return err(400,"invalid_request")
         const actor = s.user.id
-        const verify = await stepUp(r.headers,actor,s.session.id,"auth:session:revoke",b.password,b.code)
+        const verify = await stepUp(r.headers,actor,s.session.id,"auth:session:revoke",b.method,b.code)
         const token = await transaction(async (c) => {
           await verify(c)
           if (actor===id || hasStaffRole((await pinnedRole(c,id))?.role ?? "")) return err(403,"protected_user")
@@ -349,8 +402,8 @@ export async function engine(r: Request) {
       }
       if (p[0] === "users" && p.length === 3 && p[2] === "developer" && r.method === "PATCH") {
         const id = p[1], actor = s.user.id
-        if (!id || !ID.test(id) || typeof b.enabled !== "boolean" || Object.keys(b).some((k) => !["enabled","password","code"].includes(k))) return err(400,"invalid_request")
-        const verify = await stepUp(r.headers,actor,s.session.id,"auth:platform.staff:manage",b.password,b.code)
+        if (!id || !ID.test(id) || typeof b.enabled !== "boolean" || Object.keys(b).some((k) => !["enabled","method","code"].includes(k))) return err(400,"invalid_request")
+        const verify = await stepUp(r.headers,actor,s.session.id,"auth:platform.staff:manage",b.method,b.code)
         return transaction(async (c) => {
           await verify(c)
           if (id===actor) return err(403,"protected_user")
@@ -405,8 +458,8 @@ export async function engine(r: Request) {
             members: members.slice(0,100), more_members: members.length>100, roles: roles.slice(0,100).map((r) => r.role) })
         })
         if (isUser) {
-          if (!id || r.method !== "PATCH" || typeof b.suspended !== "boolean" || Object.keys(b).some((k) => !["suspended","password","code"].includes(k))) return err(400,"invalid_request")
-          const verify = await stepUp(r.headers,actor,s.session.id,b.suspended ? ["auth:user:manage", "auth:session:revoke"] : "auth:user:manage",b.password,b.code)
+          if (!id || r.method !== "PATCH" || typeof b.suspended !== "boolean" || Object.keys(b).some((k) => !["suspended","method","code"].includes(k))) return err(400,"invalid_request")
+          const verify = await stepUp(r.headers,actor,s.session.id,b.suspended ? ["auth:user:manage", "auth:session:revoke"] : "auth:user:manage",b.method,b.code)
           const tokens = await transaction(async (c) => {
             await verify(c)
             if (actor===id || hasStaffRole((await pinnedRole(c,id))?.role ?? "")) return err(403,"protected_user")
@@ -502,10 +555,17 @@ export async function engine(r: Request) {
       return err(404,"not_found")
     })
   } catch (e) {
-    if (e instanceof ManifestError) return Response.json({ type:"about:blank",title:e.code,status:e.status,code:e.code,detail:e.message,...e.extra },{ status:e.status,headers:{ "content-type":"application/problem+json","cache-control":"no-store",...(e.status===401?{"www-authenticate":"Bearer"}:{}) } })
+    return failure(e)
+  }
+}
+/** POST /v1/step-up/email-code (routed by main.ts). */
+export async function stepUpEmailCode(r: Request) {
+  try { return await mailStepUpCode(r) } catch (e) { return failure(e) }
+}
+function failure(e: unknown) {
+  if (e instanceof ManifestError) return Response.json({ type:"about:blank",title:e.code,status:e.status,code:e.code,detail:e.message,...e.extra },{ status:e.status,headers:{ "content-type":"application/problem+json","cache-control":"no-store",...(e.status===401?{"www-authenticate":"Bearer"}:{}) } })
     if ((e as {code?:string})?.code==="23505") return reply({code:"conflict"},409)
     // Do not serialize DB/provider errors: they may include credential-bearing queries.
     console.error("engine request failed", e instanceof Error ? e.name : "unknown")
     return reply({ code:"unavailable" },503)
-  }
 }

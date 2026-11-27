@@ -63,20 +63,23 @@ export const emailFrom = env.AUTH_EMAIL_FROM
 /** Email domains that get the Noovoleum SSO button. Empty = always shown when SSO is configured. */
 export const ssoDomains = list(env.SSO_EMAIL_DOMAINS).map((d) => d.toLowerCase())
 let ses: SESv2Client | undefined
-const sendCode = async (email: string, otp: string) => {
+/** One-time codes by email: `sign-in` and the step-up `confirmation` code (engine.ts). True when SES took the message. */
+export const sendCode = async (email: string, otp: string, kind: "sign-in" | "confirmation" = "sign-in") => {
   try {
     ses ??= new SESv2Client({ maxAttempts: 2 })
     await ses.send(new SendEmailCommand({
       FromEmailAddress: emailFrom,
       Destination: { ToAddresses: [email] },
       Content: { Simple: {
-        Subject: { Data: "Your Noovoleum sign-in code" },
-        Body: { Text: { Data: `Your Noovoleum sign-in code is ${otp}. It expires in 5 minutes.\n\nIf you didn't try to sign in, ignore this email.` } },
+        Subject: { Data: `Your Noovoleum ${kind} code` },
+        Body: { Text: { Data: `Your Noovoleum ${kind} code is ${otp}. It expires in 5 minutes.\n\nIf you didn't ${kind === "sign-in" ? "try to sign in" : "start this change"}, ignore this email.` } },
       } },
     }), { abortSignal: AbortSignal.timeout(5000) })
+    return true
   } catch (e) {
     // SDK errors can carry the address; log only the error type.
-    console.error(`Sign-in code email failed (${e instanceof Error ? e.name : "unknown"})`)
+    console.error(`${kind === "sign-in" ? "Sign-in" : "Confirmation"} code email failed (${e instanceof Error ? e.name : "unknown"})`)
+    return false
   }
 }
 const emailCodes = emailFrom
@@ -178,7 +181,9 @@ export const auth = betterAuth({
     // OIDC-PARITY §2.1: keyPairConfig.alg = the ID-token mode (at_hash + discovery follow it); no keyPairConfigs extras.
     jwt({ disableSettingJwtHeader: true, jwks: { remoteUrl: `${issuer}/jwks`, keyPairConfig: { alg: ID_TOKEN_ALG } }, jwt: { issuer, sign: signWithKeyTable } }),
     admin(),
-    twoFactor({ issuer: "Noovoleum Auth" }),
+    // allowPasswordless: sign-in is passwordless now, so an account with no local password (SSO, linked, passkey) can
+    // still enrol an authenticator for step-up. An account that has a password still gives it to enrol.
+    twoFactor({ issuer: "Noovoleum Auth", allowPasswordless: true }),
     openAPI({ disableDefaultReference: true }),
     organization({
       allowUserToCreateOrganization: (u) => providerCapability(u.id,"auth:org:manage"), ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true },

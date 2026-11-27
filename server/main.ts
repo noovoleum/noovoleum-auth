@@ -15,7 +15,7 @@ import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { chains, pathCeiling } from "./acl.ts"
-import { engine } from "./engine.ts"
+import { engine, stepUpEmailCode } from "./engine.ts"
 import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
 import { createHash, timingSafeEqual } from "node:crypto"
@@ -423,6 +423,9 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
       return HttpServerResponse.fromWeb(await engine(new Request(web, { signal: controller.signal })))
     } finally { response.off("close", disconnect) }
   }))
+  // Same session and Origin rules as /v1/engine/* (engine.ts checks both itself).
+  yield* router.add("POST", "/v1/step-up/email-code", (req) => db(async () =>
+    HttpServerResponse.fromWeb(await stepUpEmailCode(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
   yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
   yield* router.add("GET", "/v1/setup", (req) => (bootstrapEmail || setupPort) && req.headers.host === setupHost
     ? setupInfo(true) : Effect.sync(setupUnavailable))

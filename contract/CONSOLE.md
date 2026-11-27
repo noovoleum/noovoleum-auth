@@ -101,16 +101,18 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
   ceilings on partner orgs, setting or clearing `pending_review`, registration-policy changes, signing keys,
   security settings, sink changes, audit export, client creation and secret rotation, redirect-URI
   edits, impersonation start, recovery.
-- **What step-up means:** a fresh password + MFA (or a passkey) within the last 5 minutes, bound to the
-  session.
+- **What step-up means:** an authenticator code or an emailed code, entered in the action itself and bound to the
+  session. No password, and no step-up token that outlives the request.
   - Refreshing the session does not reset the clock, and neither does impersonation or a "remember this
     device" cookie.
   - Permission and target revision are rechecked when the action executes.
   - Unknown assurance means deny.
-  - The Users console uses the local password and a fresh authenticator code in the action request itself.
-    The server rechecks the session, credentials and capability before committing, shares attempt limits
-    across replicas and rejects reuse of the same code for another action. SSO freshness and backup codes
-    do not authorize these writes. Staff/owner suspension and session termination remain protected.
+  - The Users console sends the code in the action request itself (`method` + `code`). The server rechecks the
+    session, the code and the capability before committing, shares attempt limits across replicas and rejects reuse
+    of the same code for another action. An emailed code is requested per session
+    (`POST /v1/step-up/email-code`), lives five minutes, accepts three wrong tries and confirms exactly one
+    action; it is stored hashed and is never a sign-in code. SSO freshness and backup codes do not authorize these
+    writes. Staff/owner suspension and session termination remain protected.
     Suspension and retrying session cleanup require both user management and session revocation;
     reactivation does not require session revocation. Auth session termination does not confirm delivery
     of logout notifications to connected apps. Operators with MFA can register app-bound clients in
