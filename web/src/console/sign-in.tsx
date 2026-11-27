@@ -16,12 +16,6 @@ import { getSetup } from "./setup"
 import { metaAtom } from "./data"
 
 const signedQuery = () => location.search.slice(1)
-const resumeAuthorize = () => {
-  const q = new URLSearchParams(signedQuery())
-  if (!q.get("client_id")) return "/"
-  for (const k of ["sig", "exp", "ba_iat", "ba_pl", "ba_param"]) q.delete(k)
-  return `/api/auth/oauth2/authorize?${q}`
-}
 
 type Result = { url?: string; twoFactorRedirect?: boolean; user?: { name?: string } }
 const MESSAGES: Record<string, string> = {
@@ -117,10 +111,14 @@ type Step = { kind: "start" } | { kind: "saved" } | { kind: "profiles" } | { kin
 export function SignIn() {
   const meta = useAtomValue(metaAtom)
   const m = AsyncResult.isSuccess(meta) ? meta.value : undefined
+  const query = new URLSearchParams(signedQuery())
+  const client = query.get("client_id")
+  // Display hint only; the server authenticates the signed requirement before resuming.
+  const forced = !!client && query.has("sig") && query.has("noov_mark") && query.get("noov_local") === "1"
   // Password stays for development and break-glass; it is not offered on the page unless asked for or codes are off.
   const passwordMode = location.hash === "#password" || (!!m && !m.emailCode) || AsyncResult.isFailure(meta)
   const [profile, setProfile] = useState(readProfile)
-  const [step, setStep] = useState<Step>(() => (profile ? { kind: "saved" } : { kind: "start" }))
+  const [step, setStep] = useState<Step>(() => (profile && !forced ? { kind: "saved" } : { kind: "start" }))
   const [email, setEmail] = useState(profile?.email ?? "")
   const [save, setSave] = useState(!!profile)
   const [busy, setBusy] = useState(false)
@@ -149,7 +147,8 @@ export function SignIn() {
   }, [wait])
 
   const domain = email.trim().toLowerCase().split("@")[1] ?? ""
-  const ssoHere = !!m?.sso && (!m.ssoDomains?.length || m.ssoDomains.includes(domain))
+  const ssoHere = !forced && !!m?.sso && (!m.ssoDomains?.length || m.ssoDomains.includes(domain))
+  const social = forced ? undefined : m?.social
   const go = (next: Step) => { setError(undefined); setStep(next) }
   const remember = (p: Profile) => {
     const next = save ? p : null
@@ -163,7 +162,12 @@ export function SignIn() {
     setError(undefined)
     try { await f() } catch (e) { setError(e instanceof Error ? e.message : "Sign-in failed"); setBusy(false); setAttempt((n) => n + 1) }
   }
-  const finish = (result: Result) => { location.href = result.url ?? resumeAuthorize() }
+  const finish = (result: Result) => {
+    // Starting a new authorize request would discard the signed freshness requirement.
+    if (client && !result.url) throw new Error("Signed in, but the app request could not be resumed. Start over, or go back to the app.")
+    location.href = result.url ?? "/"
+  }
+  const callbackURL = client ? `/api/auth/oauth2/authorize?${signedQuery()}` : "/"
 
   const sendCode = (to: string) => run(async () => {
     await post("/email-otp/send-verification-otp", { email: to, type: "sign-in" }, false)
@@ -178,11 +182,11 @@ export function SignIn() {
   })
   const startSso = (hint?: string) => run(async () => {
     if (hint) remember({ email: hint, method: "sso" })
-    finish(await post("/sign-in/social", { provider: m?.ssoProvider ?? "authentik", callbackURL: resumeAuthorize(), errorCallbackURL, ...(hint && { loginHint: hint }) }))
+    finish(await post("/sign-in/social", { provider: m?.ssoProvider ?? "authentik", callbackURL, errorCallbackURL, ...(hint && { loginHint: hint }) }))
   })
   const errorCallbackURL = `${location.pathname}${location.search}`
   const startSocial = (provider: string) => run(async () => {
-    finish(await post("/sign-in/social", { provider, callbackURL: resumeAuthorize(), errorCallbackURL }))
+    finish(await post("/sign-in/social", { provider, callbackURL, errorCallbackURL }))
   })
   const startPasskey = () => run(async () => {
     const r = await fetch("/api/auth/passkey/generate-authenticate-options", { cache: "no-store" })
@@ -206,7 +210,7 @@ export function SignIn() {
   )
   const foot = (
     <div className="mt-1.5 flex flex-col items-center gap-2.5 text-center text-sm text-balance">
-      {profile && <button type="button" className="font-semibold text-foreground" onClick={() => go({ kind: "profiles" })}>View saved profile</button>}
+      {profile && !forced && <button type="button" className="font-semibold text-foreground" onClick={() => go({ kind: "profiles" })}>View saved profile</button>}
       <span className="text-muted-foreground">No account? Ask your admin for an invite.</span>
     </div>
   )
@@ -300,16 +304,16 @@ export function SignIn() {
         finish(result)
       })
     }}>
-      <Title>Sign in to Noovoleum</Title>
+      <Title sub={forced ? "The app that sent you here needs you to confirm it’s you." : undefined}>{forced ? "Sign in again" : "Sign in to Noovoleum"}</Title>
       {error && <Notice>{error}</Notice>}
-      {!!m?.social?.length && <div className={cn("grid gap-2", m.social.length > 1 && "grid-cols-2")}>
-        {m.social.filter((id) => SOCIAL[id]).map((id) => {
+      {!!social?.length && <div className={cn("grid gap-2", social.length > 1 && "grid-cols-2")}>
+        {social.filter((id) => SOCIAL[id]).map((id) => {
           const { label, Mark } = SOCIAL[id]!
           return <Button key={id} type="button" variant="outline" className={cn(big, "px-2")} disabled={busy} onClick={() => startSocial(id)}><Mark />{label}</Button>
         })}
       </div>}
       {passkeyHere && <Button type="button" variant="outline" className={big} disabled={busy} onClick={startPasskey}><Fingerprint /> Sign in with a passkey</Button>}
-      {(!!m?.social?.length || passkeyHere) && <Or />}
+      {(!!social?.length || passkeyHere) && <Or />}
       <label htmlFor="email" className="sr-only">Email</label>
       <Input id="email" name="email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username"
         placeholder="you@company.com" required autoFocus className={cn(big, "px-3")} />
@@ -337,6 +341,7 @@ export function SignIn() {
       <div className="flex w-full max-w-[368px] flex-col gap-4">
         <a href="/" aria-label="Noovoleum" className="self-center"><AppIcon appId="auth" className="size-9" /></a>
         {body}
+        {forced && <a className="inline-flex min-h-11 items-center justify-center text-sm text-muted-foreground underline" href={`/v1/sign-in/cancel?${signedQuery()}`}>Back to the app</a>}
       </div>
     </main>
   )

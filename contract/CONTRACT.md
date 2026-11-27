@@ -306,9 +306,10 @@ the issuer is identical everywhere.
 - Template steps: password, TOTP, passkey, email OTP, password reset, staff SSO (one button →
   `idp=authentik`, or the configured staff IdP, e.g. `zitadel` in dev), and consent. First-party clients skip consent.
 - **Forced re-authentication** (OIDC-PARITY §2.2). `prompt=login`, `max_age=0`, or a `max_age` the current
-  session does not satisfy needs a fresh **local** sign-in (password, plus TOTP when enrolled; a trusted device
-  does not count) made after the request. Staff SSO cannot satisfy it in v1: such requests return
-  `error=login_required` and no code, as does `prompt=none` when a sign-in would be needed. A positive `max_age` is
+  session does not satisfy needs a fresh **local** sign-in made after the request: an email code, a user-verified
+  passkey, or a password with a second factor when enrolled (a trusted device does not count). Federated sign-in
+  (Google, Microsoft, or staff SSO) cannot satisfy it: the request returns `error=login_required` and no code, as does
+  `prompt=none` when a sign-in would be needed. A positive `max_age` is
   rechecked when consent is accepted and when the code is issued, so a session that ages past it on the consent page
   also gets `login_required` and stores no consent. (Residual: the Accept check and the provider's consent write are not
   atomic; a bound that runs out in the milliseconds between them stores the consent, and the code is still refused.)

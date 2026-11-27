@@ -66,7 +66,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 with page.expect_request("**/api/auth/sign-in/social") as request:
                     sso.click()
                 assert request.value.post_data_json == {
-                    "provider": "authentik", "callbackURL": "/api/auth/oauth2/authorize?client_id=fixture&state=example",
+                    "provider": "authentik", "callbackURL": "/api/auth/oauth2/authorize?" + query,
                     "errorCallbackURL": "/sign-in?" + query, "oauth_query": query,
                 }
                 expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()

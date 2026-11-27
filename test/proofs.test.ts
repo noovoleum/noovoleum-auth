@@ -3636,6 +3636,59 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     }
   })
 
+  test("sign-in v2 email code creates a fresh local session and resumes prompt=login", async () => {
+    const { email, id } = await mkUser("email-code")
+    await qa(`update "user" set "twoFactorEnabled"=true where id=$1`, [id])
+    const port = PORT + 5000, base = `http://127.0.0.1:${port}`
+    let code: string | undefined
+    const ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
+      if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Body: { Text: { Data: string } } } } }
+      if (b.Destination.ToAddresses[0] === email) code = /code is (\d{6})\./.exec(b.Content.Simple.Body.Text.Data)?.[1]
+      return Response.json({ MessageId: "fixture" })
+    } })
+    const endpoint = `http://127.0.0.1:${ses.port}`
+    const srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(),
+      RUN_MIGRATIONS: "0", PORT: String(port), AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1",
+      AWS_ENDPOINT_URL_SES_V2: endpoint, AWS_ENDPOINT_URL: endpoint, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+    try {
+      for (let n = 0; ; n++) {
+        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+        if (n > 120 || srv.exitCode !== null) throw new Error("email-code server did not start")
+        await Bun.sleep(100)
+      }
+      reqBase = base
+      const qs = authorizeQs(nexus, pkce().challenge); qs.set("prompt", "login")
+      const oauth_query = await loginQuery(qs)
+      expect((await post("/email-otp/send-verification-otp", { email, type: "sign-in" }, {})).status).toBe(200)
+      for (let i = 0; i < 40 && !code; i++) await Bun.sleep(50)
+      expect(code).toMatch(/^\d{6}$/)
+      const result = await post("/sign-in/email-otp", { email, otp: code, oauth_query }, {})
+      expect((await sessions(id)).map((s) => s.authMethod)).toEqual(["local"])
+      coded(await urlOf(result))
+    } finally { reqBase = BASE; srv.kill(); ses.stop(true) }
+  })
+
+  const classifySession = async () => {
+    // This is a route-classification proof only; no DB reads are needed for these paths.
+    const previous = process.env.ISSUER
+    process.env.ISSUER = ISSUER
+    try { return (await import("../server/guards.ts")).sessionAuthMethod }
+    finally { if (previous === undefined) delete process.env.ISSUER; else process.env.ISSUER = previous }
+  }
+  test("sign-in v2 passkey verification is local, but registration is not", async () => {
+    const sessionAuthMethod = await classifySession()
+    expect(await sessionAuthMethod({ path: "/passkey/verify-authentication" }, "fixture")).toBe("local")
+    expect(await sessionAuthMethod({ path: "/passkey/verify-registration" }, "fixture")).toBeNull()
+  })
+
+  test("sign-in v2 social callbacks are not local (Google, Microsoft and Authentik)", async () => {
+    const sessionAuthMethod = await classifySession()
+    for (const path of ["/callback/:id", "/callback/google", "/callback/microsoft", "/callback/authentik"])
+      expect(await sessionAuthMethod({ path }, "fixture")).toBeNull()
+  })
+
   test("a session older than max_age signs in again; a satisfied max_age issues a code at once", async () => {
     const { email, id } = await mkUser("age")
     const warm = await signIn(A_HOST, email)
@@ -4211,3 +4264,5 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       expect(await refusals(since)).toEqual([0, 1].map(() => ({ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: nexus.id })))
       coded(await viaSso(await loginQuery(authorizeQs(nexus, pkce().challenge)))) // control: the same callback completes a plain request
     } finally { reqBase = BASE; sso.kill(); up.stop(true) }
+  })
+})

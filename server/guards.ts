@@ -70,6 +70,7 @@ async function denyDpop(clientId: unknown, session: { user: { id: string } } | n
 // ---- OIDC-PARITY §2.2 / C11: forced re-authentication ---------------------------------------------------------------
 /** The fields `noov_mark` binds, in MAC order. Each is a scalar wire string on the direct request. */
 const BOUND = ["client_id", "redirect_uri", "state", "code_challenge", "noov_fresh_after", "noov_local", "noov_max_age"] as const
+const LOCAL_SIGN_IN = new Set(["/sign-in/email-otp", "/passkey/verify-authentication"])
 const LOCAL_VERIFY = new Set(["/two-factor/verify-totp", "/two-factor/verify-otp", "/two-factor/verify-backup-code"])
 const noStore = { "cache-control": "no-store" }
 /** HMAC under a key label no earlier release used, so neither a caller nor a pre-release signer can mint a valid mark. */
@@ -81,10 +82,12 @@ const markValid = (secret: string, q: Record<string, unknown>) => {
   return got.length === want.length && timingSafeEqual(got, want)
 }
 
-/** session.create.before: `local` only for a password sign-in by a user with no second factor, or a second-factor verify
- *  in the sign-in challenge branch (signed two-factor cookie, no session-token cookie at all). Every other creator, and no
- *  endpoint context, is null. Decided from the request and the user row: no session lookup. */
+/** session.create.before: `local` for email code, passkey authentication, password without enrolled MFA, or a
+ *  second-factor verify in the sign-in challenge branch (signed two-factor cookie, no session-token cookie).
+ *  Every other creator, including federation and passkey registration, is null. No session lookup. */
 export async function sessionAuthMethod(ctx: any, userId: string): Promise<"local" | null> {
+  // These handlers reach session creation only after a valid email OTP or successful WebAuthn; auth.ts requires passkey UV.
+  if (LOCAL_SIGN_IN.has(ctx?.path)) return "local"
   if (ctx?.path === "/sign-in/email") {
     // CodeRabbit CR1: for an enrolled user the two-factor plugin keeps a password-only session when a valid trust_device
     // cookie is sent (two-factor/index.mjs:247-276). That is not a second factor, so an enrolled user is local only
