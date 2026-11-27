@@ -338,6 +338,8 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
   }
   if (ctx.path === "/oauth2/authorize") return authorizeGuard(c)
   if (ctx.path === "/oauth2/token") return tokenGuard(c)
+  // Codes are only for sign-in; the other code types' routes are disabled, so never mail one.
+  if (ctx.path === "/email-otp/send-verification-otp" && c.body?.type !== "sign-in") throw new APIError("BAD_REQUEST", { message: "Invalid OTP type" })
   if (ctx.path?.startsWith("/organization/")) {
     await roleNameGuard(c)
     return roleGuard(ctx as never)
