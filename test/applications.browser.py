@@ -193,6 +193,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("button", name="Reactivate user", exact=True)).to_be_visible()
             # A failed Google/Microsoft link lands back here with ?error=…; the page says so.
             page.goto(origin + "/account/security?error=account_already_linked_to_different_user")
+            expect(page.get_by_text("already linked to another Noovoleum user", exact=False)).to_be_visible()
+            page.goto(origin + "/account/security?error=email_does_not_match")
             expect(page.get_by_text("Linking didn't finish", exact=False)).to_be_visible()
             page.goto(origin + "/account/security")
             expect(page.get_by_role("heading", name="Account security", exact=True)).to_be_visible()
