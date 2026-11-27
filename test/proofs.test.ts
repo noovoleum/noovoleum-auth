@@ -3431,27 +3431,41 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
   test("r3 R2-B1: the code insert itself holds max_age: an insert that waits past the bound gets login_required, no code, one row", async () => {
     const { email, id } = await mkUser("insert-wait")
     const jar = await signIn(A_HOST, email)
-    // Block only writes to the verification table (SHARE conflicts with INSERT, not SELECT): every app check (guard,
-    // provider, verification hook) passes inside the bound, then the code insert waits on the lock until after it.
+    // Block only writes to the verification table (SHARE conflicts with INSERT, not SELECT). The hook inserts only after
+    // its own check passed, so a blocked code insert proves every app check admitted it; the refusal is the trigger's.
+    // r4 B1: the state carries a \u0000 and a lone surrogate (jsonb cannot hold either) and must not bypass the check.
     const blocker = await db.connect()
+    let pending: Promise<Awaited<ReturnType<typeof go>>> | undefined
     try {
       await blocker.query(`begin`)
+      const { rows: [{ pid }] } = await blocker.query<{ pid: number }>(`select pg_backend_pid() pid`)
       await blocker.query(`lock table verification in share mode`)
-      await ageMs(id, 58_500)
+      await ageMs(id, 57_000)
       const [codes, since] = [await codeRows(), await lastAudit()]
-      const qs = authorizeQs(nexus, pkce().challenge); qs.set("max_age", "60")
-      const pending = go(qs, jar)
-      await Bun.sleep(3000)
+      const qs = authorizeQs(nexus, pkce().challenge, "st\u0000\ud800"); qs.set("max_age", "60")
+      pending = go(qs, jar)
+      void pending.catch(() => {})
+      const waitUntil = performance.now() + 2_500
+      while (!(await q(`select 1 from pg_stat_activity where datname=current_database()
+        and $1=any(pg_blocking_pids(pid)) and query like 'insert into verification%'`, [pid])).length) {
+        if (performance.now() >= waitUntil) throw new Error("the code insert did not reach the locked verification table")
+        await Bun.sleep(25)
+      }
+      await Bun.sleep(3_500) // now past the 60 s bound, with the insert still waiting
       await blocker.query(`rollback`)
       const r = await pending
       refused(r.url!)
       expect(await codeRows()).toBe(codes)
       expect(await refusals(since)).toEqual([{ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: nexus.id }])
-      // Control: the same request inside the bound, no wait, gets a code through the trigger.
+      // Controls inside the bound, no wait: a plain limit, and a huge one String() writes in exponent form (r4 N1).
       await ageMs(id, 1_000)
-      const ok = authorizeQs(nexus, pkce().challenge); ok.set("max_age", "60")
-      coded((await go(ok, jar)).url!)
-    } finally { await blocker.query(`rollback`).catch(() => {}); blocker.release() }
+      for (const maxAge of ["60", "1000000000000000000000"]) {
+        const ok = authorizeQs(nexus, pkce().challenge); ok.set("max_age", maxAge)
+        const url = (await go(ok, jar)).url!
+        coded(url)
+        if (maxAge.length > 2) expect((await codeQuery(url.searchParams.get("code")!)).noov_max_age).toBe("1e+21")
+      }
+    } finally { await blocker.query(`rollback`).catch(() => {}); blocker.release(); await pending?.catch(() => {}) }
   })
 
   test("r1 B4: a POST authorize must be exactly form-encoded; JSON and look-alike media types are refused before the provider, also on the alias", async () => {

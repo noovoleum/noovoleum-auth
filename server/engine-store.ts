@@ -64,19 +64,26 @@ export async function migrateEngine() {
     drop trigger if exists noov_session_active_user on session;
     create trigger noov_session_active_user before insert on session for each row execute function noov_session_active_user();
     -- OIDC-PARITY C11, review r3 (R2-B1): a satisfied max_age holds to the code row's own insert. Runs after any lock or
-    -- pool wait, at the storage boundary; the app's verification hook answers the common late case first with a proper
-    -- login_required. Same arithmetic as the hook (epoch ms, numeric so a huge limit is just unbounded); a missing or
-    -- non-integer authTime refuses. ponytail: compares the DB clock with the app-written authTime; NTP skew applies.
+    -- pool wait, at the storage boundary; the app's verification hook performs this insert and maps the refusal to
+    -- login_required. Same arithmetic as the hook (epoch ms; numeric, so a huge limit, even in JS exponent form, is just
+    -- unbounded); a missing or malformed authTime/limit refuses. r4: decoded as json, not jsonb, so only the three policy
+    -- fields are converted (a \\u0000 or lone surrogate elsewhere, e.g. in state, cannot fail the cast); any row naming
+    -- noov_max_age that still cannot be read refuses. ponytail: DB clock vs app-written authTime; NTP skew applies.
     create or replace function noov_code_fresh() returns trigger language plpgsql set search_path = pg_catalog, pg_temp as $$
-    declare v jsonb; m text; t text;
+    declare v json; m text; t text;
     begin
       if position('"authorization_code"' in NEW.value) = 0 then return NEW; end if;
-      begin v := NEW.value::jsonb; exception when others then return NEW; end;
-      if v->>'type' is distinct from 'authorization_code' then return NEW; end if;
-      m := v->'query'->>'noov_max_age';
+      begin
+        v := NEW.value::json;
+        if v->>'type' is distinct from 'authorization_code' then return NEW; end if;
+        m := v->'query'->>'noov_max_age';
+        t := v->>'authTime';
+      exception when others then
+        if position('"noov_max_age"' in NEW.value) = 0 then return NEW; end if;
+        raise exception 'noov: authorization code past max_age' using errcode = 'P0001';
+      end;
       if m is null then return NEW; end if;
-      t := v->>'authTime';
-      if t is null or t !~ '^[0-9]+$' or m !~ '^[0-9]+$'
+      if t is null or t !~ '^[0-9]+$' or m !~ '^[0-9]+([eE][+]?[0-9]+)?$'
         or extract(epoch from clock_timestamp()) * 1000 > t::numeric + m::numeric * 1000 then
         raise exception 'noov: authorization code past max_age' using errcode = 'P0001';
       end if;
