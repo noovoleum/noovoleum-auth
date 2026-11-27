@@ -200,7 +200,12 @@ export async function codeIssuance(data: Record<string, unknown>, ctx: any): Pro
     // i.e. after the heap/index write (buffer or extension-lock waits); a late row is rolled back before anyone can see
     // it. ponytail: commit latency after that last check is the remaining gap (WAL flush; no synchronous replicas here).
     const ok = `extract(epoch from clock_timestamp()) * 1000 <= $7::numeric + $8::numeric * 1000`
+    // r6 M1/M2: a checked-out client needs its own `error` listener (pg-pool only guards idle and pool.query clients), and a
+    // client whose transaction failed is discarded, never returned: its server-side state is unknown (e.g. query_timeout).
     const c = await pool.connect()
+    let failed: unknown
+    const onError = (e: unknown) => { failed ??= e }
+    c.on("error", onError)
     try {
       await c.query("begin")
       const r = await c.query(`insert into verification (id, identifier, value, "expiresAt", "createdAt", "updatedAt")
@@ -209,9 +214,12 @@ export async function codeIssuance(data: Record<string, unknown>, ctx: any): Pro
       if (r.rows[0]?.ok === true) { await c.query("commit"); return false } // stored; the provider's own create is skipped
       await c.query("rollback")
     } catch (e) {
-      await c.query("rollback").catch(() => {})
+      failed ??= e
       throw e
-    } finally { c.release() }
+    } finally {
+      if (failed === undefined) c.off("error", onError) // a discarded client keeps the no-op listener for late socket errors
+      c.release(failed instanceof Error ? failed : failed === undefined ? undefined : new Error(String(failed)))
+    }
   }
   return refuseCode(v, ctx)
 }
