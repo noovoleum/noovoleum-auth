@@ -302,7 +302,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.evaluate("scrollTo(0, document.documentElement.scrollHeight)")  # custom list + badges under the sticky top bar
             shot("permissions-custom")
             # Removing a custom permission a role still grants asks first, like Refetch.
-            customs_region.get_by_role("button", name="Remove exports:run", exact=True).click()
+            customs_region.get_by_role("button", name="Remove exports:run", exact=True).dblclick()
             expect(custom_list.get_by_text("exports:run", exact=True)).to_have_count(0)
             customs_region.get_by_role("button", name="Save custom permissions", exact=True).click()
             confirm = customs_region.get_by_role("group", name="Confirm permission changes")
@@ -320,7 +320,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                      "confirm_removals": ["partner-portal:exports:run"]}], customs
             # Dropping the custom copy of an app permission keeps it, now from the app only.
             dismiss_toasts()
-            customs_region.get_by_role("button", name="Remove orders:read", exact=True).click()
+            customs_region.get_by_role("button", name="Remove orders:read", exact=True).dblclick()
             customs_region.get_by_role("button", name="Save custom permissions", exact=True).click()
             expect(badge("orders:read")).to_have_text("orders:readApp")
             expect(customs_region.get_by_role("group", name="Confirm permission changes")).to_have_count(0)

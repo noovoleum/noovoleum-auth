@@ -31,6 +31,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
 } from "@/components/ui/alert-dialog"
 import { cn } from "@/lib/utils"
+import { ConfirmButton } from "../../confirm"
 import { Kbd, MEMBERS, Page, Spec, STATIONS, StatusBadge } from "./shared"
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
@@ -820,6 +821,47 @@ export function PaginationPage() {
             </div>
           </Spec>
         </div>
+      </div>
+    </Page>
+  )
+}
+
+// ---------- confirm button (molecule) ----------
+
+export function ConfirmButtonPage() {
+  const [log, setLog] = useState<string[]>([])
+  const note = (what: string) => setLog((l) => [what, ...l].slice(0, 5))
+  return (
+    <Page title="ConfirmButton" description="Console component for confirm-level actions — match the gesture to blast radius: type the name (irreversible), press and hold 1.2 s (removals that can be redone), double-click within 3 s (small reversible rows). Hold works with Space/Enter; releasing early cancels."
+      composes={["Button", "AlertDialog", "Input"]}>
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Spec level="molecule" title='mode="type" — retype the name, for irreversible deletes'>
+          <div className="space-y-3 rounded-md border p-3">
+            <ConfirmButton mode="type" destructive label="Delete demo workspace" confirmText="demo-workspace"
+              description="Removes the workspace, its members and every client. Audited, not reversible."
+              onConfirm={() => note("workspace deleted")} />
+            <p className="text-xs text-muted-foreground">Confirm stays disabled until the exact text is typed. The action runs only when the dialog resolves.</p>
+          </div>
+        </Spec>
+        <Spec level="molecule" title='mode="hold" — press and hold 1.2 s, for redoable removals'>
+          <div className="space-y-3 rounded-md border p-3">
+            <ConfirmButton mode="hold" label="Remove demo member" description="Removes the demo member from the workspace."
+              onConfirm={() => note("member removed")} />
+            <p className="text-xs text-muted-foreground">A progress fill sweeps the button while held. Release early — pointer, Space/Enter or window blur — cancels.</p>
+          </div>
+        </Spec>
+        <Spec level="molecule" title='mode="double" — two clicks within 3 s, for small reversible rows'>
+          <div className="space-y-3 rounded-md border p-3">
+            <ConfirmButton mode="double" variant="outline" label="Remove demo redirect" aria-label="Remove demo redirect" onConfirm={() => note("redirect removed")} />
+            <p className="text-xs text-muted-foreground">First click arms (“Click again to confirm”); the arm resets after 3 s or after firing.</p>
+          </div>
+        </Spec>
+        <Spec level="molecule" title="Fired actions (live)">
+          <ul role="log" aria-label="Fired actions" className="min-h-24 space-y-1 rounded-md border p-2 font-mono text-xs">
+            {log.length ? log.map((entry, i) => <li key={`${entry}-${i}`} className={cn(i > 0 && "text-muted-foreground")}>{entry}</li>)
+              : <li className="text-muted-foreground">Nothing fired yet — make a gesture above.</li>}
+          </ul>
+        </Spec>
       </div>
     </Page>
   )

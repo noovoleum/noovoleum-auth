@@ -64,6 +64,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.evaluate("navigator.clipboard.writeText('')")
                 assert page.evaluate("value => ![location.href, JSON.stringify(history.state), JSON.stringify(localStorage), JSON.stringify(sessionStorage)].some(s => s?.includes(value))", value)
 
+            def hold(button, ms=1600):
+                # ConfirmButton fires after a 1.2 s press-and-hold; releasing early cancels.
+                button.scroll_into_view_if_needed()
+                box = button.bounding_box()
+                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                page.mouse.down()
+                page.wait_for_timeout(ms)
+                page.mouse.up()
+
             def engine(r):
                 method = r.request.method
                 app = urlsplit(r.request.url).path.split("/apps", 1)[1].strip("/")
@@ -155,8 +164,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert saved.value.ok
             expect(role_select).to_have_value("dispatcher")
             shot("organization-detail")
-            page.once("dialog", lambda dialog: dialog.accept())
-            page.get_by_role("button", name="Remove member", exact=True).click()
+            hold(page.get_by_role("button", name="Remove member", exact=True))
             expect(role_select).to_have_count(0)
             user["apps"] = [{"id": "dispatch-console", "title": "Dispatch Console", "href": None, "icon": "/fixture-missing.png", "organizations": []}]
             page.route("**/fixture-missing.png", lambda r: r.fulfill(status=403))
@@ -281,7 +289,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             with page.expect_request(detail_url):
                 page.evaluate(reconnect)
             assert len(held_reads) == 1, "Reconnect must start an independent detail read before rotation"
-            credentials.get_by_role("button", name="Confirm", exact=True).click()
+            hold(credentials.get_by_role("button", name="Confirm", exact=True))
             expect(credentials.get_by_text(rotated_placeholder, exact=True)).to_be_visible()
             assert writes[-1] == ("POST", "partner-portal/rotate-secret", {})
             held_reads[0].fulfill(status=403, json={"error": "fixture_late_read"})

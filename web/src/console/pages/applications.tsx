@@ -14,6 +14,7 @@ import { Label } from "@/components/ui/label"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Textarea } from "@/components/ui/textarea"
 import { PageHeader, useMe } from "../shell"
+import { ConfirmButton } from "../confirm"
 import { appsAtom, metaAtom, myAppsAtom } from "../data"
 
 const PermissionSpec = Schema.Struct({ actions: Schema.Array(Schema.String), description: Schema.optional(Schema.String) })
@@ -261,7 +262,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { se
       }}><fieldset disabled={locked} className="space-y-2">
         <label className="block text-sm font-medium">App icon<Input type="file" name="icon" accept="image/png" required /></label>
         <p className="text-xs text-muted-foreground">PNG only, up to 256 × 256 pixels and 256 KiB.</p>
-        <div className="flex flex-wrap gap-2"><Button size="sm" className={touch}>Upload icon</Button>{client.has_icon && <Button type="button" variant="outline" size="sm" className={touch} onClick={() => void run(async () => { await request(Saved,client.app,{method:"DELETE"},"/icon") })}>Remove icon</Button>}</div>
+        <div className="flex flex-wrap gap-2"><Button size="sm" className={touch}>Upload icon</Button>{client.has_icon && <ConfirmButton mode="hold" variant="outline" size="sm" className={touch} label="Remove icon" description="You can upload a new icon afterwards." disabled={locked} onConfirm={() => run(async () => { await request(Saved,client.app,{method:"DELETE"},"/icon"); setIconRevision(Date.now()); toast.success("Icon removed") })} />}</div>
       </fieldset></form></> : <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{client.launch_url ?? "No launch link"}</p>}
     </section>}
     {section === "oauth" && <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-credentials`}>
@@ -274,7 +275,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { se
       </div>}
       {canEdit && !stale && confirm && <div role="group" aria-label="Confirm credential change" className="space-y-2 rounded-md border p-3 text-sm">
         <p>{confirm === "disable" ? "Disable new sign-ins and token requests for this client? Already-issued offline-verified tokens may remain valid until expiry." : confirm === "revoke" ? "Revoke the previous secret? Integrations still using it will stop authenticating." : "Issue a new secret? The previous secret stays active until you revoke it."}</p>
-        <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => setConfirm(null)}>Cancel</Button><Button size="sm" onClick={() => confirm === "disable" ? void save({disabled:true}) : confirm === "rotate" ? void rotate() : void revoke()}>Confirm</Button></div>
+        <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => setConfirm(null)}>Cancel</Button><ConfirmButton mode="hold" size="sm" label="Confirm" disabled={busy} onConfirm={() => confirm === "disable" ? void save({disabled:true}) : confirm === "rotate" ? void rotate() : void revoke()} /></div>
       </div>}
     </section>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
@@ -443,7 +444,7 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
       {customRows.length ? <ul aria-label="Custom permissions" className="divide-y border-y text-sm">{customRows.map((p) =>
         <li key={`${p.resource}:${p.action}`} className="flex min-h-10 items-center justify-between gap-3 py-1.5">
           <span className="min-w-0"><code className="text-xs [overflow-wrap:anywhere]">{p.resource}:{p.action}</code>{p.description && <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">{p.description}</span>}</span>
-          {canEdit && <Button type="button" variant="ghost" size="sm" className={touch} disabled={busy} aria-label={`Remove ${p.resource}:${p.action}`} onClick={() => removeCustom(p.resource, p.action)}>Remove</Button>}
+          {canEdit && <ConfirmButton mode="double" variant="ghost" size="sm" className={touch} disabled={busy} aria-label={`Remove ${p.resource}:${p.action}`} label="Remove" onConfirm={() => removeCustom(p.resource, p.action)} />}
         </li>)}</ul>
         : <p className="text-sm text-muted-foreground">No custom permissions.</p>}
       {canEdit && <form onSubmit={addCustom} className="grid gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,0.7fr)_minmax(0,1.3fr)_auto] md:items-end" onChange={() => setCustomError("")}>
