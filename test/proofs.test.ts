@@ -3481,15 +3481,20 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     const { email, id } = await mkUser("write-wait")
     const jar = await signIn(A_HOST, email)
     // Test-only BEFORE INSERT row trigger: runs after the insert's WHERE admitted the row and before the heap write, so it
-    // stands in for any wait inside the write (buffer, extension lock). Only rows whose state is the marker sleep.
-    await q(`create or replace function p22_slow_code_fn() returns trigger language plpgsql as $$
-      begin if position('"st-slow"' in NEW.value) > 0 then perform pg_sleep(4); end if; return NEW; end $$`)
+    // stands in for any wait inside the write (buffer, extension lock). Only rows whose state is the marker sleep. A
+    // sequence counts trigger runs (nextval survives the rollback), proving the late row passed WHERE.
+    await q(`create sequence if not exists p22_slow_code_hits`)
+    const hits = async () => Number((await q(`select last_value, is_called from p22_slow_code_hits`)).map((r) => r.is_called ? r.last_value : 0)[0])
+    await q(`create or replace function p22_slow_code_fn() returns trigger language plpgsql security definer as $$
+      begin if position('"st-slow"' in NEW.value) > 0 then perform nextval('p22_slow_code_hits'), pg_sleep(4); end if; return NEW; end $$`)
     await q(`create trigger p22_slow_code before insert on verification for each row execute function p22_slow_code_fn()`)
     try {
       await ageMs(id, 57_000) // admitted by WHERE (57 s < 60 s), checked again in RETURNING at ~61 s
       const [codes, since] = [await codeRows(), await lastAudit()]
       const late = authorizeQs(nexus, pkce().challenge, "st-slow"); late.set("max_age", "60")
+      const before = await hits()
       refused((await go(late, jar)).url!)
+      expect(await hits()).toBe(before + 1)
       expect(await codeRows()).toBe(codes)
       expect(await refusals(since)).toEqual([{ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: nexus.id }])
       // Same slow write inside the bound: the code is stored and issued.
@@ -3501,6 +3506,7 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     } finally {
       await q(`drop trigger if exists p22_slow_code on verification`)
       await q(`drop function if exists p22_slow_code_fn()`)
+      await q(`drop sequence if exists p22_slow_code_hits`)
     }
   }, 30_000)
 
