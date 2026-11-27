@@ -3482,13 +3482,14 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     const jar = await signIn(A_HOST, email)
     // Test-only BEFORE INSERT row trigger: runs after the insert's WHERE admitted the row and before the heap write, so it
     // stands in for any wait inside the write (buffer, extension lock). Only rows whose state is the marker sleep. A
-    // sequence counts trigger runs (nextval survives the rollback), proving the late row passed WHERE.
-    await q(`create sequence if not exists p22_slow_code_hits`)
+    // sequence counts trigger runs (nextval survives the rollback), proving the late row passed WHERE. r7 N1: fixture DDL is
+    // one statement batch inside the try, so a setup failure still reaches the drops.
     const hits = async () => Number((await q(`select last_value, is_called from p22_slow_code_hits`)).map((r) => r.is_called ? r.last_value : 0)[0])
-    await q(`create or replace function p22_slow_code_fn() returns trigger language plpgsql security definer as $$
-      begin if position('"st-slow"' in NEW.value) > 0 then perform nextval('p22_slow_code_hits'), pg_sleep(4); end if; return NEW; end $$`)
-    await q(`create trigger p22_slow_code before insert on verification for each row execute function p22_slow_code_fn()`)
     try {
+      await q(`create sequence if not exists p22_slow_code_hits;
+        create or replace function p22_slow_code_fn() returns trigger language plpgsql security definer as $$
+          begin if position('"st-slow"' in NEW.value) > 0 then perform nextval('p22_slow_code_hits'), pg_sleep(4); end if; return NEW; end $$;
+        create trigger p22_slow_code before insert on verification for each row execute function p22_slow_code_fn()`)
       await ageMs(id, 57_000) // admitted by WHERE (57 s < 60 s), checked again in RETURNING at ~61 s
       const [codes, since] = [await codeRows(), await lastAudit()]
       const late = authorizeQs(nexus, pkce().challenge, "st-slow"); late.set("max_age", "60")
@@ -3504,9 +3505,7 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       coded(url)
       expect((await codeQuery(url.searchParams.get("code")!)).noov_max_age).toBe("60")
     } finally {
-      await q(`drop trigger if exists p22_slow_code on verification`)
-      await q(`drop function if exists p22_slow_code_fn()`)
-      await q(`drop sequence if exists p22_slow_code_hits`)
+      await q(`drop trigger if exists p22_slow_code on verification; drop function if exists p22_slow_code_fn(); drop sequence if exists p22_slow_code_hits`)
     }
   }, 30_000)
 
@@ -3515,42 +3514,45 @@ describe("P22 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     const jar = await signIn(A_HOST, email)
     // Test-only trigger: records the inserting backend's pid (setval survives rollback), then either raises (st-raise) or
     // sleeps so the test can terminate that backend mid-statement (st-kill).
-    await q(`create sequence if not exists p22_fail_pid`)
     const pidOf = async () => Number((await q(`select last_value, is_called from p22_fail_pid`)).map((r) => r.is_called ? r.last_value : 0)[0])
-    await q(`create or replace function p22_fail_code_fn() returns trigger language plpgsql security definer as $$
-      begin
-        if position('"st-raise"' in NEW.value) > 0 then perform setval('p22_fail_pid', pg_backend_pid()); raise exception 'p22 forced'; end if;
-        if position('"st-kill"' in NEW.value) > 0 then perform setval('p22_fail_pid', pg_backend_pid()), pg_sleep(10); end if;
-        return NEW;
-      end $$`)
-    await q(`create trigger p22_fail_code before insert on verification for each row execute function p22_fail_code_fn()`)
     const alive = (pid: number) => q(`select 1 from pg_stat_activity where pid=$1`, [pid]).then((r) => r.length > 0)
+    let pending: ReturnType<typeof go> | undefined
     try {
+      await q(`create sequence if not exists p22_fail_pid;
+        create or replace function p22_fail_code_fn() returns trigger language plpgsql security definer as $$
+          begin
+            if position('"st-raise"' in NEW.value) > 0 then perform setval('p22_fail_pid', pg_backend_pid()); raise exception 'p22 forced'; end if;
+            if position('"st-kill"' in NEW.value) > 0 then perform setval('p22_fail_pid', pg_backend_pid()), pg_sleep(10); end if;
+            return NEW;
+          end $$;
+        create trigger p22_fail_code before insert on verification for each row execute function p22_fail_code_fn()`)
       await ageMs(id, 1_000)
-      const codes = await codeRows()
+      const [codes, since] = [await codeRows(), await lastAudit()]
       // M2: a failed statement ends the transaction's connection (released with the error), it is not pooled again.
       const raised = authorizeQs(nexus, pkce().challenge, "st-raise"); raised.set("max_age", "60")
       const a = await go(raised, jar)
-      expect([a.status >= 500, a.url?.searchParams.get("code") ?? null]).toEqual([true, null])
+      expect([a.status, a.url?.searchParams.get("code") ?? null]).toEqual([500, null])
       const raisedPid = await pidOf()
+      expect(raisedPid).toBeGreaterThan(0)
       const gone = performance.now() + 2_000
       while (await alive(raisedPid)) { if (performance.now() > gone) throw new Error("the failed connection was pooled again"); await Bun.sleep(25) }
       // M1: the backend dies mid-insert; the request fails, the process stays up.
       const killed = authorizeQs(nexus, pkce().challenge, "st-kill"); killed.set("max_age", "60")
-      const pending = go(killed, jar)
+      pending = go(killed, jar)
+      void pending.catch(() => {})
       const until = performance.now() + 3_000
       while ((await pidOf()) === raisedPid) { if (performance.now() > until) throw new Error("the insert did not reach the trigger"); await Bun.sleep(25) }
-      await q(`select pg_terminate_backend($1)`, [await pidOf()])
+      expect(await q(`select pg_terminate_backend($1) t`, [await pidOf()])).toEqual([{ t: true }])
       const b = await pending
-      expect([b.status >= 500, b.url?.searchParams.get("code") ?? null]).toEqual([true, null])
-      expect(await codeRows()).toBe(codes)
+      expect([b.status, b.url?.searchParams.get("code") ?? null]).toEqual([500, null])
+      // Neither failure stored a code or was recorded as a freshness refusal.
+      expect([await codeRows(), await refusals(since)]).toEqual([codes, []])
       // The server still answers: a fresh request issues a code.
       const ok = authorizeQs(nexus, pkce().challenge); ok.set("max_age", "60")
       coded((await go(ok, jar)).url!)
     } finally {
-      await q(`drop trigger if exists p22_fail_code on verification`)
-      await q(`drop function if exists p22_fail_code_fn()`)
-      await q(`drop sequence if exists p22_fail_pid`)
+      await pending?.catch(() => {})
+      await q(`drop trigger if exists p22_fail_code on verification; drop function if exists p22_fail_code_fn(); drop sequence if exists p22_fail_pid`)
     }
   }, 30_000)
 

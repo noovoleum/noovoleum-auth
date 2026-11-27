@@ -9,6 +9,9 @@ export const asActor = <A>(a: Actor, f: () => Promise<A>) => actorCtx.run(a, f)
 const poolMax = process.env.DB_POOL_MAX === undefined ? 10 : Number(process.env.DB_POOL_MAX)
 if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 100) throw new Error("DB_POOL_MAX must be an integer in [1, 100]")
 export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: poolMax })
+// An idle or discarded client's late socket error is re-emitted on the pool (pg-pool idleListener); unhandled, it ends the
+// process. The pool already drops that client; log the code only (no DSN or query text).
+pool.on("error", (e) => console.error(`db: pooled connection error (${(e as { code?: string }).code ?? e.name})`))
 export type Reader = Pick<pg.PoolClient, "query">
 export async function activeUser(id: string, c: Reader = pool) {
   return !!(await c.query(`select 1 from "user" where id=$1 and (not coalesce(banned,false) or "banExpires"<=now())`, [id])).rowCount
