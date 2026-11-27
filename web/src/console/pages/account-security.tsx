@@ -30,7 +30,7 @@ function SignInMethods() {
     const code = new URLSearchParams(location.search).get("error")
     if (!code) return ""
     return code === "account_already_linked_to_different_user"
-      ? "That account is already linked to another Noovoleum user. Sign in as that user to manage it, or link a different account."
+      ? "That account is already linked to another Noovoleum user. Link a different account here, or sign in as that user instead."
       : "Linking didn't finish. Use an account with the same email address, then try again."
   })
   const run = async (f: () => Promise<void>) => {
