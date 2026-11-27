@@ -54,7 +54,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert icon.ok and icon.headers["content-type"].startswith("image/svg+xml")
                 assert page.evaluate("async url => { const icon = new Image(); icon.src = url; await icon.decode(); return icon.naturalWidth > 0 }", favicon)
                 setup = page.get_by_role("link", name="Set up the first platform owner", exact=True)
-                sso = page.get_by_role("button", name="Noovoleum staff SSO", exact=True)
+                sso = page.get_by_role("button", name="Continue with SSO", exact=True)
                 password = page.get_by_role("button", name="Sign in", exact=True)
                 expect(setup).to_be_visible()
                 expect(page).to_have_url(url)
@@ -67,7 +67,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     sso.click()
                 assert request.value.post_data_json == {
                     "provider": "authentik", "callbackURL": "/api/auth/oauth2/authorize?client_id=fixture&state=example",
-                    "oauth_query": query,
+                    "errorCallbackURL": "/sign-in?" + query, "oauth_query": query,
                 }
                 expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
                 setup.click()

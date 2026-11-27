@@ -7,11 +7,12 @@ import { HttpApiBuilder } from "effect/http-api"
 import { createServer } from "node:http"
 import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
+import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from "@better-auth/oauth-provider"
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
-import { auth, accessTokenTtl, refreshTokenTtl, seedResources, ssoEnabled, ssoProvider } from "./auth.ts"
-import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, warnPlatformCeiling } from "./acl.ts"
+import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoDomains, ssoEnabled, ssoProvider } from "./auth.ts"
+import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling } from "./acl.ts"
 import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
-import { issuer, jwks, migrateKeys, origin } from "./keys.ts"
+import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { evaluate, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { engine } from "./engine.ts"
@@ -53,7 +54,7 @@ const RegistrationAuthLive = Layer.succeed(RegistrationAuth)({
 // ---- handlers ---------------------------------------------------------------------------------
 
 const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
-  h.handle("meta", () => Effect.succeed({ issuer, sso: ssoEnabled, ssoProvider, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl })))
+  h.handle("meta", () => Effect.succeed({ issuer, sso: ssoEnabled, ssoProvider, emailCode: !!emailFrom, ssoDomains, social: socialSignIn, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl })))
 
 const requireCapability = (permission: string) => Effect.gen(function*() {
   const me = yield* CurrentUser
@@ -118,6 +119,19 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         const { rows } = yield* db(() => pool.query(`select at, actor, what, detail from acl_audit order by at desc limit 200`))
         return rows.map((r: { at: Date; actor: string; what: string; detail: unknown }) => ({ at: r.at.toISOString(), actor: r.actor, what: r.what, detail: r.detail }))
       }),
+    orgAudit: ({ params }) =>
+      Effect.gen(function*() {
+        const me = yield* CurrentUser
+        const rows = yield* db(() => readSnapshot(async (c) => {
+          // Same authority as the org's member/role management (tenant owner/admin), or platform audit readers.
+          if (!await tenantAdmin(me.id, params.orgId, c) && !await platformCapability(me.id, "auth:audit:read", c)) return null
+          // ponytail: unindexed jsonb filter scans acl_audit; add an expression index on (detail->>'orgId', at) when the table grows.
+          return (await c.query<{ at: Date; actor: string; what: string; detail: unknown }>(
+            `select at, actor, what, detail from acl_audit where detail->>'orgId' = $1 order by at desc limit 200`, [params.orgId])).rows
+        }))
+        if (!rows) return yield* new Forbidden({ message: "Organization owner, admin or platform audit reader only" })
+        return rows.map((r) => ({ at: r.at.toISOString(), actor: r.actor, what: r.what, detail: r.detail }))
+      }),
   }).handleRaw("appOverview", () => Effect.gen(function*() {
     const { id } = yield* CurrentUser
     const items = yield* db(() => readSnapshot((c) => appOverview(id, c)))
@@ -161,6 +175,31 @@ const RegistryLive = HttpApiBuilder.group(Api, "registry", (h) =>
 
 // ---- routes outside the typed API -----------------------------------------------------------
 
+// OIDC-PARITY §2.3 / C8: the provider's own document, always built on the canonical issuer URL (never the caller's Host or
+// forwarding headers), with one policy applied. No stale-if-error: a cached copy must not outlive a policy change.
+const openIdConfig = oauthProviderOpenIdConfigMetadata(auth), authServerConfig = oauthProviderAuthServerMetadata(auth)
+const UNADVERTISED = ["dpop_signing_alg_values_supported", "registration_endpoint", "device_authorization_endpoint"]
+/** The four public metadata URLs. The bridge also checks this map against the URL-normalized pathname (B1): dot-segment
+ *  spellings and HEAD can reach the /api/auth/* catch-all, and the provider's onRequest would answer them unpoliced. */
+const METADATA = new Map<`/${string}`, typeof openIdConfig>([
+  ["/api/auth/.well-known/openid-configuration", openIdConfig], ["/.well-known/openid-configuration", openIdConfig],
+  ["/api/auth/.well-known/oauth-authorization-server", authServerConfig], ["/.well-known/oauth-authorization-server/api/auth", authServerConfig],
+])
+const metadataResponse = async (handler: (request: Request) => Promise<Response>, method: string) => {
+  if (method !== "GET" && method !== "HEAD") return new Response(null, { status: 405, headers: { allow: "GET, HEAD" } })
+  const doc = await (await handler(new Request(issuer))).json() as Record<string, unknown>
+  for (const key of UNADVERTISED) delete doc[key]
+  const without = (key: string, drop: (v: string) => boolean) => {
+    if (Array.isArray(doc[key])) doc[key] = (doc[key] as string[]).filter((v) => !drop(v))
+  }
+  without("prompt_values_supported", (p) => p === "select_account") // no account chooser until multi-session
+  without("grant_types_supported", (g) => g.endsWith(":device_code"))
+  return new Response(method === "HEAD" ? null : JSON.stringify(doc),
+    { headers: { "content-type": "application/json", "cache-control": "public, max-age=300" } })
+}
+const metadata = (handler: (request: Request) => Promise<Response>) => (req: HttpServerRequest.HttpServerRequest) =>
+  db(() => metadataResponse(handler, req.method)).pipe(Effect.map(HttpServerResponse.fromWeb))
+
 // Better Auth owns /api/auth/* (OIDC, sign-in, orgs, roles). Bridge Effect request -> Web Request -> Response.
 // Every request runs with its own audit context (CONSOLE §4.2): the session user, or anonymous for sign-in/sign-up.
 // The service alias `{service}/auth/*` is the same handler, rewritten to /api/auth/* (§6.1a; the ingress does this in prod).
@@ -175,6 +214,9 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
       url.pathname = `/api${url.pathname}`
       web = new Request(url, web)
     }
+    // B1: the URL-normalized path is authoritative; never hand a metadata path to the provider's unpoliced onRequest.
+    const meta = METADATA.get(url.pathname.replace(/\/+$/, "") as `/${string}`)
+    if (meta) return HttpServerResponse.fromWeb(yield* db(() => metadataResponse(meta, web.method)))
     const res = yield* db(async () => {
       const s = await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } })
       if (s && url.pathname !== "/api/auth/sign-out" && !await activeUser(s.user.id)) {
@@ -227,7 +269,7 @@ if ([...aliasHosts].some((h) => h.includes("*"))) throw new Error("ALLOWED_HOSTS
 const PUBLIC_ALIAS = [/^\/sign-in\//, /^\/sign-out$/, /^\/get-session$/, /^\/forget-password$/, /^\/reset-password(\/|$)/, /^\/verify-email$/,
   /^\/oauth2\/(authorize|consent|continue)$/, /^\/oauth2\/public-client(-prelogin)?$/, /^\/oauth2\/callback\//, /^\/callback\//]
 const isPublicAlias = (p: string, method: string) => PUBLIC_ALIAS.some((r) => r.test(p)) ||
-  (method === "POST" && (p === "/two-factor/verify-totp" || p === "/two-factor/verify-backup-code"))
+  (method === "POST" && (p === "/two-factor/verify-totp" || p === "/two-factor/verify-backup-code" || p === "/email-otp/send-verification-otp"))
 const json = (status: number, body: unknown) => HttpServerResponse.jsonUnsafe(body, { status })
 
 // §7.5.3: client-authenticated; only a client holding a grant bound to that sid may end it.
@@ -363,6 +405,8 @@ const setupRequest = (req: HttpServerRequest.HttpServerRequest, mode: "private" 
 
 const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/api/auth/jwks", db(jwks).pipe(Effect.map((k) => json(200, k))))
+  // OIDC-PARITY §2.3: the bridge owns every public metadata URL (before the /api/auth/* catch-all, which re-checks it).
+  for (const [path, handler] of METADATA) yield* router.add("GET", path, metadata(handler))
   yield* router.add("*", "/api/auth/*", betterAuth)
   yield* router.add("*", "/auth/*", betterAuth)
   yield* router.add("GET", "/v1/developer/*", (req) => db(async () => HttpServerResponse.fromWeb(
@@ -380,8 +424,6 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
     } finally { response.off("close", disconnect) }
   }))
   yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
-  // Lax OIDC clients look for discovery at the origin root.
-  yield* router.add("GET", "/.well-known/openid-configuration", HttpServerResponse.redirect(`${issuer}/.well-known/openid-configuration`, { status: 307 }))
   yield* router.add("GET", "/v1/setup", (req) => (bootstrapEmail || setupPort) && req.headers.host === setupHost
     ? setupInfo(true) : Effect.sync(setupUnavailable))
   yield* router.add("POST", "/v1/setup", (req) => setupRequest(req, "invite"))
@@ -478,6 +520,7 @@ const boot = Effect.promise(async () => {
     if (ddl) { await migrate(); await prepareInstallation(); await migrateKeys(); await seedResources(); await grantRuntime() }
     await requireRestrictedRole()
     await requirePlatformOrg()
+    await requireIdTokenKey()
     await warnPlatformCeiling()
     await loadCatalog()
     await audit("system", "boot", { version: "0.2.0" })

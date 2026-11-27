@@ -14,6 +14,12 @@ export const Meta = Schema.Struct({
   issuer: Schema.String,
   sso: Schema.Boolean,
   ssoProvider: Schema.String,
+  /** Sign-in by emailed code is available. */
+  emailCode: Schema.optional(Schema.Boolean),
+  /** Email domains that see the Noovoleum SSO button; empty = every address. */
+  ssoDomains: Schema.optional(Schema.Array(Schema.String)),
+  /** Configured social sign-in providers (`google`, `microsoft`); linked accounts only. */
+  social: Schema.optional(Schema.Array(Schema.String)),
   accessTokenTtlSeconds: Schema.Number,
   refreshTokenTtlSeconds: Schema.Number,
 })
@@ -102,6 +108,8 @@ export class ConsoleGroup extends HttpApiGroup.make("console")
       .annotate(OpenApi.Summary, "Replace an org ceiling (platform admin)"),
     HttpApiEndpoint.get("audit", "/v1/audit", { success: Schema.Array(AuditEntry), error: Forbidden })
       .annotate(OpenApi.Summary, "Last 200 access-control changes (platform admin)"),
+    HttpApiEndpoint.get("orgAudit", "/v1/orgs/:orgId/audit", { params: OrgId, success: Schema.Array(AuditEntry), error: Forbidden })
+      .annotate(OpenApi.Summary, "Last 200 changes in one organization (its owners and admins, or platform audit readers)"),
   )
   .middleware(SessionAuth)
   .annotateMerge(OpenApi.annotations({

@@ -158,9 +158,14 @@ def check(image, platform):
             '--network', network, '-p', '127.0.0.1::3998', *docker_env(runtime), image)
         port = run('docker', 'port', app, '3998/tcp').rsplit(':', 1)[1]
         base = 'http://127.0.0.1:' + port
+        # Never follow redirects: every probed path must answer 200 itself (a redirect raises HTTPError).
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+        direct = urllib.request.build_opener(NoRedirect)
 
         def get(path, accept='application/json'):
-            with urllib.request.urlopen(urllib.request.Request(base + path, headers={'Accept': accept}), timeout=3) as r:
+            with direct.open(urllib.request.Request(base + path, headers={'Accept': accept}), timeout=3) as r:
                 assert r.status == 200
                 return r.read()
 
@@ -188,15 +193,11 @@ def check(image, platform):
         assert post_status == '400', f'empty private setup POST returned {post_status}'
         assert b'<html' in get('/', 'text/html').lower()
         assert len(get('/scalar.js', '*/*')) > 1000
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                return None
-        try:
-            urllib.request.build_opener(NoRedirect).open(base + '/.well-known/openid-configuration', timeout=3)
-            raise AssertionError('discovery alias must redirect')
-        except urllib.error.HTTPError as e:
-            assert e.code == 307 and e.headers['Location'] == env['ISSUER'] + '/.well-known/openid-configuration'
-        assert json.loads(get('/api/auth/.well-known/openid-configuration'))['issuer'] == env['ISSUER']
+        for path in ('/.well-known/openid-configuration', '/api/auth/.well-known/openid-configuration',
+                     '/api/auth/.well-known/oauth-authorization-server', '/.well-known/oauth-authorization-server/api/auth'):
+            with direct.open(urllib.request.Request(base + path, headers={'Accept': 'application/json'}), timeout=3) as r:
+                assert r.status == 200 and r.headers.get_content_type() == 'application/json', path
+                assert json.loads(r.read())['issuer'] == env['ISSUER'], path
         actual = run('docker', 'exec', app, 'node', '-e',
                      'if(process.getuid()===0||process.versions.node.split(".")[0]!=="24")process.exit(1);process.stdout.write(process.platform+"/"+({x64:"amd64",arm64:"arm64"}[process.arch]))')
         assert actual == platform, (actual, platform)

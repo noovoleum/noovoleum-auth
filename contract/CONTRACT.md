@@ -128,13 +128,19 @@ Lifetime is 300 s. Consumers use `exp`, never a constant.
   stay published ≥ max token lifetime + 24 h. Implementation (no fork):
   - **Publication:** our own route serves `{issuer}/jwks` from our key table: every retained public
     key, including ones not yet in use. The jwt plugin's `jwks.remoteUrl` points at this route (which
-    disables the built-in JWKS endpoint), and `keyPairConfig.alg = "ES256"`. The provider verifies its
+    disables the built-in JWKS endpoint), and `keyPairConfig.alg = ID_TOKEN_ALG` (default `"ES256"`). The provider verifies its
     own tokens and logout hints against the same URL.
   - **Signing:** the custom signer (`jwt.jwt.sign`, BA plugins/jwt/sign.mjs:24–25; it requires
     `remoteUrl`) picks the newest key with `not_before ≤ now`, keeps `typ`, issuer and payload
     unchanged, and fails closed if no key is eligible.
   - Automatic rotation and fallback minting are disabled; bootstrap provisions one eligible key.
     "Rotate key" schedules a new key with `not_before = now + 24 h`.
+  - **Per-profile signing (OIDC-PARITY §2.1):** the signer picks the alg from the token profile, never from a
+    caller hint. Access (`at+jwt`) and invalidation tokens always use the newest eligible ES256 key; ID and
+    logout tokens use the newest eligible key of `ID_TOKEN_ALG` (`ES256` default, or `RS256`), which is also
+    `keyPairConfig.alg`. No eligible key of the required alg fails closed; another alg is never substituted.
+    RSA keys live in `signing_key_rsa`, JWKS serves both tables, `cli key rotate --alg RS256` rotates them, and
+    bootstrap publishes one RSA key 24 h ahead. `ID_TOKEN_ALG=RS256` refuses to boot without an eligible RSA key.
   - Spike-proven before freeze (§15).
 
 ### 4.3 Claims

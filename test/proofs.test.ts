@@ -2,6 +2,7 @@
 // Starts PROOFS_PG_IMAGE (default postgres:16) on a unique port and the built server; removes both afterwards.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { createHash, createHmac, randomBytes } from "node:crypto"
+import { connect } from "node:net"
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, SignJWT } from "jose"
 import pg from "pg"
 import { tmpdir } from "node:os"
@@ -86,11 +87,12 @@ const keep = (j: Jar, r: Response) => {
   return r
 }
 /** Request as if the browser were on `host` (Host header decides the alias), cookies from the shared jar. */
+let reqBase = BASE // P1-A proofs point it at a second server process for one test, then restore it
 const req = (host: string, path: string, init: RequestInit & { jar?: Jar } = {}) => {
   const h = new Headers(init.headers)
   h.set("host", host)
   if (init.jar) h.set("cookie", cookie(init.jar))
-  return fetch(`${BASE}${path}`, { ...init, headers: h, redirect: "manual" }).then((r) => (init.jar ? keep(init.jar, r) : r))
+  return fetch(`${reqBase}${path}`, { ...init, headers: h, redirect: "manual" }).then((r) => (init.jar ? keep(init.jar, r) : r))
 }
 const json = (o: unknown) => ({ "content-type": "application/json" }) as Record<string, string>
 const signIn = async (host: string, email: string, prefix = "/api/auth", extra: Record<string, string> = {}) => {
@@ -1090,7 +1092,7 @@ describe("P1 own JWKS + custom signer + not_before (§4.2)", () => {
     const future = await cli("key", "rotate", "86400") // published now, eligible tomorrow
     const set = await (await fetch(`${BASE}/api/auth/jwks`)).json()
     expect(set.keys.map((k: any) => k.kid)).toContain(future)
-    expect(set.keys.every((k: any) => k.alg === "ES256" && !("d" in k))).toBe(true)
+    expect(set.keys.every((k: any) => ["ES256", "RS256"].includes(k.alg) && !("d" in k))).toBe(true) // P1-A: JWKS is the union
     const disc = await (await req(new URL(ORIGIN).host, "/api/auth/.well-known/openid-configuration")).json()
     expect(disc.jwks_uri).toBe(`${ISSUER}/jwks`)
     expect(disc.issuer).toBe(ISSUER)
@@ -2419,4 +2421,765 @@ describe("P16 engine vertical slices", () => {
     expect(crossResponse.status).toBe(401)
     expect((await q(`select count(*)::int n from audit_event where tbl in ('acl_template','acl_attachment') and actor=$1`,[`user:${ids["owner@agrinas.test"]}`]))[0].n).toBeGreaterThan(0)
   },60000)
+})
+
+describe("P19 console R5: org audit log and registry refetch contract", () => {
+  const host = () => new URL(ORIGIN).host
+  const post = (jar: Jar, path: string, body: unknown) =>
+    req(host(), `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const orgAudit = (jar: Jar, org: string) => req(host(), `/v1/orgs/${org}/audit`, { jar, headers: { accept: "application/json" } })
+  const ceilingOf = async (org: string) => {
+    const rows = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [org])
+    const map: Record<string, string[]> = {}
+    for (const r of rows) (map[r.resource] ??= []).push(r.action)
+    return JSON.stringify(map)
+  }
+
+  test("org audit: tenant admins read only their org; members without management get 403; platform audit readers read any org", async () => {
+    const agr = await ORG("agrinas"), platform = await ORG("noovoleum")
+    const owner = await signIn(host(), "owner@agrinas.test"), staff = await signIn(host(), "staff@agrinas.test"), admin = await signIn(host(), "admin@noov.test")
+    const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
+    const savedCeiling = await ceilingOf(platform)
+    // Another org's rows exist, so the filter is what keeps them out.
+    expect((await q(`select count(*)::int n from acl_audit where detail->>'orgId'=$1`, [platform]))[0].n).toBeGreaterThan(0)
+    try {
+      const own = await orgAudit(owner, agr)
+      expect(own.status).toBe(200)
+      const rows = await own.json() as { at: string; detail: { orgId?: string } }[]
+      expect(rows.length).toBeGreaterThan(0)
+      expect(rows.every((r) => r.detail.orgId === agr)).toBe(true)
+      expect(rows.map((r) => r.at)).toEqual([...rows.map((r) => r.at)].sort().reverse())
+      // Owner of one tenant, nothing else: another org, the platform org and an unknown id all fail closed.
+      for (const other of [platform, "no-such-org"]) expect((await orgAudit(owner, other)).status).toBe(403)
+      // Member with an app role but no org management capability.
+      expect((await orgAudit(staff, agr)).status).toBe(403)
+      expect((await orgAudit({}, agr)).status).toBe(401)
+      // Platform audit reader, not an Agrinas member: any org, still only that org's rows.
+      if (adminMember) await qa(`update member set role='platform_owner' where id=$1`, [adminMember.id])
+      else await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values('p19-platform',$1,$2,'platform_owner',now())`, [platform, ids["admin@noov.test"]])
+      await cli("ceiling", "noovoleum", "{}")
+      expect((await orgAudit(admin, agr)).status).toBe(403) // platform role without the audit capability
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read"] }))
+      for (const org of [agr, platform]) {
+        const r = await orgAudit(admin, org)
+        expect(r.status).toBe(200)
+        expect((await r.json() as { detail: { orgId?: string } }[]).every((x) => x.detail.orgId === org)).toBe(true)
+      }
+    } finally {
+      if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
+      else await qa(`delete from member where id='p19-platform'`)
+      await cli("ceiling", "noovoleum", savedCeiling)
+    }
+  })
+
+  test("org audit: membership add/remove/role change and invitation create/cancel produce rows without invitation ids", async () => {
+    const agr = await ORG("agrinas"), platform = await ORG("noovoleum")
+    const owner = await signIn(host(), "owner@agrinas.test")
+    const since = (await q(`select now() t`))[0].t
+    const email = `r5-member-${randomBytes(4).toString("hex")}@agrinas.test`
+    await cli("user", email, "R5 Member")
+    await cli("member", "agrinas", email, "member") // native addMember (afterAddMember hook)
+    const [target] = await q(`select m.id from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email=$2`, [agr, email])
+    expect((await post(owner, "update-member-role", { organizationId: agr, memberId: target.id, role: "site_manager" })).status).toBe(200)
+    expect((await post(owner, "update-member-role", { organizationId: agr, memberId: target.id, role: "member" })).status).toBe(200)
+    const invited = await post(owner, "invite-member", { organizationId: agr, email: "r5-invitee@agrinas.test", role: "member" })
+    expect(invited.status).toBe(200)
+    const invitationId = (await invited.json()).id as string
+    expect((await post(owner, "cancel-invitation", { invitationId })).status).toBe(200)
+    // System path (operator console) writes the same row kinds.
+    const operator = await signIn(host(), "admin@noov.test")
+    const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
+    const savedCeiling = await ceilingOf(platform)
+    try {
+      if (adminMember) await qa(`update member set role='platform_owner' where id=$1`, [adminMember.id])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["read", "manage"] }))
+      const engine = (method: string, body?: unknown) => req(host(), `/v1/engine/orgs/${agr}/members/${target.id}`, { jar: operator, method, headers: { ...json(0), origin: ORIGIN }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+      expect((await engine("PATCH", { role: "admin" })).status).toBe(200)
+      expect((await engine("PATCH", { role: "member" })).status).toBe(200)
+    } finally {
+      if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
+      await cli("ceiling", "noovoleum", savedCeiling)
+    }
+    expect((await post(owner, "remove-member", { organizationId: agr, memberIdOrEmail: email })).status).toBe(200)
+    // Voluntary departure: Better Auth's /organization/leave skips afterRemoveMember; the after hook records it.
+    const leaver = `r5-leaver-${randomBytes(4).toString("hex")}@agrinas.test`
+    await cli("user", leaver, "R5 Leaver")
+    await cli("member", "agrinas", leaver, "member")
+    expect((await post(await signIn(host(), leaver), "leave", { organizationId: agr })).status).toBe(200)
+    const response = await orgAudit(owner, agr)
+    expect(response.status).toBe(200)
+    const rows = (await response.json() as { at: string; actor: string; what: string; detail: Record<string, unknown> }[]).filter((r) => r.at >= new Date(since).toISOString())
+    const kinds = rows.map((r) => r.what)
+    for (const what of ["member.add", "member.remove", "member.role", "invitation.create", "invitation.cancel"]) expect(kinds).toContain(what)
+    const ownerActor = `user:${ids["owner@agrinas.test"]}`
+    expect(rows.find((r) => r.what === "member.add" && r.detail.email === email)?.detail).toMatchObject({ orgId: agr, email, role: "member" })
+    expect(rows.find((r) => r.what === "member.remove" && r.detail.via !== "leave")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email } })
+    expect(rows.find((r) => r.what === "member.remove" && r.detail.via === "leave")).toMatchObject({ detail: { orgId: agr, email: leaver, role: "member" } })
+    expect(rows.filter((r) => r.what === "member.role" && r.actor === ownerActor).map((r) => [r.detail.previousRole, r.detail.role]))
+      .toEqual([["site_manager", "member"], ["member", "site_manager"]])
+    expect(rows.filter((r) => r.what === "member.role" && r.actor === `user:${ids["admin@noov.test"]}`).map((r) => [r.detail.previousRole, r.detail.role]))
+      .toEqual([["admin", "member"], ["member", "admin"]])
+    expect(rows.find((r) => r.what === "invitation.create")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: "r5-invitee@agrinas.test", role: "member" } })
+    expect(JSON.stringify(rows)).not.toContain(invitationId)
+  })
+
+  test("registry refetch: the console's if-match * pull, confirm diffs, hash/fetched readback and unsafe_registry code", async () => {
+    const admin = await signIn(host(), "admin@noov.test"), platform = await ORG("noovoleum")
+    const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
+    const savedCeiling = await ceilingOf(platform)
+    const call = (path: string, method = "GET", body?: unknown, extra: Record<string, string> = {}) =>
+      req(host(), `/v1/engine/apps/engineapp${path}`, { jar: admin, method, headers: { ...json(0), origin: ORIGIN, ...extra }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+    const detail = async () => (await call("")).json()
+    const manifest = (v: number, actions: string[]) => ({ manifest_version: v, display_name: "Engine", permissions: { box: { actions } } })
+    try {
+      if (adminMember) await qa(`update member set role='platform_owner' where id=$1`, [adminMember.id])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+      const before = await detail()
+      expect(before).toMatchObject({ has_manifest: true, registry_url: REG_SOURCE })
+      await registryMode("ok", manifest(20, ["read"]))
+      let r = await call("/pull", "POST", {}, { "if-match": "*" })
+      expect(r.status).toBe(409)
+      expect(await r.json()).toMatchObject({ code: "removal_unconfirmed", permissions: ["engineapp:box:write"] })
+      r = await call("/pull", "POST", { confirm_removals: ["engineapp:box:write"] }, { "if-match": "*" })
+      expect(r.status).toBe(200)
+      expect((await r.json()).etag).toEqual(expect.any(String))
+      const after = await detail()
+      expect(after.registry_hash).toBe(createHash("sha256").update(JSON.stringify(manifest(20, ["read"]))).digest("hex"))
+      expect(new Date(after.registry_fetched_at).getTime()).toBeGreaterThan(before.registry_fetched_at ? new Date(before.registry_fetched_at).getTime() - 1 : 0)
+      const catalog = await (await req(host(), "/v1/apps", { jar: admin })).json() as { app: string; permissions: string[] }[]
+      expect(catalog.find((a) => a.app === "engineapp")?.permissions).toEqual(["engineapp:box:read"])
+      await registryMode("ok", manifest(21, ["read", "write"]))
+      r = await call("/pull", "POST", {}, { "if-match": "*" })
+      expect(await r.json()).toMatchObject({ code: "restore_unconfirmed", permissions: ["engineapp:box:write"] })
+      expect((await call("/pull", "POST", { confirm_restores: ["engineapp:box:write"] }, { "if-match": "*" })).status).toBe(200)
+      r = await call("", "PATCH", { registry_url: "https://unpinned.test/.well-known/permissions.json" })
+      expect(r.status).toBe(400)
+      expect((await r.json()).code).toBe("unsafe_registry")
+      expect((await detail()).registry_url).toBe(REG_SOURCE)
+    } finally {
+      if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
+      await cli("ceiling", "noovoleum", savedCeiling)
+      await registryMode("ok", {})
+    }
+  })
+
+  test("custom permissions: admin-owned, union with the app manifest, survive registration and refetch, confirm removals", async () => {
+    const admin = await signIn(host(), "admin@noov.test"), owner = await signIn(host(), "owner@agrinas.test")
+    const platform = await ORG("noovoleum"), agr = await ORG("agrinas")
+    const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
+    const savedCeiling = await ceilingOf(platform)
+    const a = JSON.parse(await cli("app", "create", "customperm", "--audience", "https://customperm.test"))
+    const tok = (await token({ id: a.client_id, secret: a.client_secret }, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })).body.access_token
+    const sdk = { ...json(0), authorization: `Bearer ${tok}` }
+    const call = (path: string, method = "GET", body?: unknown, extra: Record<string, string> = {}, jar: Jar = admin) =>
+      req(host(), `/v1/engine/apps/customperm${path}`, { jar, method, headers: { ...json(0), origin: ORIGIN, ...extra }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+    const custom = (permissions: unknown, extra: Record<string, unknown> = {}, jar: Jar = admin) => call("/custom-permissions", "PUT", { permissions, ...extra }, {}, jar)
+    const manifest = (v: number, permissions: Record<string, string[]>) => ({ manifest_version: v, display_name: "Custom", permissions: Object.fromEntries(Object.entries(permissions).map(([r, actions]) => [r, { actions }])) })
+    const putManifest = async (body: unknown) => {
+      const current = await req(host(), "/v1/apps/customperm", { headers: sdk })
+      return req(host(), "/v1/apps/customperm", { method: "PUT", headers: { ...sdk, ...(current.ok ? { "if-match": current.headers.get("etag")! } : { "if-none-match": "*" }) }, body: JSON.stringify(body) })
+    }
+    const rows = async () => (await q<{ p: string }>(`select resource||':'||action p from acl_permission where app='customperm' order by 1`)).map((r) => r.p)
+    const catalog = async () => ((await (await req(host(), "/v1/apps", { jar: admin })).json()) as { app: string; permissions: string[] }[]).find((x) => x.app === "customperm")?.permissions
+    try {
+      if (adminMember) await qa(`update member set role='platform_owner' where id=$1`, [adminMember.id])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+      // Only current platform app managers; the tenant owner is refused before any write.
+      expect((await custom({ ops: { actions: ["export"] } }, {}, owner)).status).toBe(403)
+      // The manifest name rules apply; unknown fields and malformed confirmations are refused.
+      for (const bad of [{ Ops: { actions: ["export"] } }, { ops: { actions: ["Export"] } }, { "ops..x": { actions: ["read"] } }, { ops: { actions: "read" } },
+        { ops: { actions: ["read"], extra: 1 } }, { [`r${"x".repeat(32)}`]: { actions: ["read"] } }, "ops"]) {
+        const r = await custom(bad)
+        expect([r.status, (await r.json()).code]).toEqual([400, "invalid_request"])
+      }
+      expect((await call("/custom-permissions", "PUT", { permissions: {}, extra: 1 })).status).toBe(400)
+      expect((await custom({}, { confirm_removals: "all" })).status).toBe(400)
+      expect(await rows()).toEqual([])
+      // Added without any app manifest: in acl_permission and the catalog, so grantable.
+      let r = await custom({ ops: { actions: ["export"], description: "Export ops data" }, box: { actions: ["read"] } })
+      expect(r.status).toBe(200)
+      expect(await r.json()).toEqual({ app: "customperm", permissions: ["customperm:box:read", "customperm:ops:export"], manifest_permissions: [], custom_permissions: ["customperm:box:read", "customperm:ops:export"] })
+      expect(await rows()).toEqual(["customperm:box:read", "customperm:ops:export"])
+      expect(await catalog()).toEqual(["customperm:box:read", "customperm:ops:export"])
+      const audited = await q(`select actor, detail from acl_audit where what='app.custom_permissions' and detail->>'app'='customperm' order by at`)
+      expect(audited).toHaveLength(1)
+      expect(audited[0]).toMatchObject({ actor: `user:${ids["admin@noov.test"]}`, detail: { app: "customperm", removed: [], restored: [] } })
+      // App registration (SDK PUT) that omits them keeps them; a manifest removal of a perm that is also custom keeps it.
+      expect((await putManifest(manifest(1, { box: ["read", "write"] }))).status).toBe(200)
+      expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export"])
+      expect((await putManifest(manifest(2, { box: ["write"] }))).status).toBe(200) // no removal confirmation needed
+      expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export"])
+      // Refetch from /.well-known/permissions.json also keeps them.
+      expect((await call("", "PATCH", { registry_url: REG_SOURCE })).status).toBe(200)
+      await registryMode("ok", manifest(3, { box: ["write"], reports: ["read"] }))
+      expect((await call("/pull", "POST", {}, { "if-match": "*" })).status).toBe(200)
+      expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export", "customperm:reports:read"])
+      // The app-owned manifest read is unchanged: only what the app registered.
+      const own = await req(host(), "/v1/apps/customperm", { headers: sdk })
+      expect(own.status).toBe(200)
+      expect((await own.json()).permissions).toEqual({ box: { actions: ["write"] }, reports: { actions: ["read"] } })
+      // The console detail splits both sources.
+      const detail = await (await call("")).json()
+      expect(detail.manifest_permissions).toEqual({ box: { actions: ["write"] }, reports: { actions: ["read"] } })
+      expect(detail.custom_permissions).toEqual({ box: { actions: ["read"] }, ops: { actions: ["export"], description: "Export ops data" } })
+      // Removing a custom perm a role still grants needs confirmation and is audited and tombstoned.
+      await qa(`insert into "organizationRole" (id, "organizationId", role, permission, "createdAt") values ('custom-role',$1,'custom_role',$2,now())`, [agr, JSON.stringify({ "customperm:ops": ["export"] })])
+      r = await custom({ box: { actions: ["read"] } })
+      expect(r.status).toBe(409)
+      expect(await r.json()).toMatchObject({ code: "removal_unconfirmed", permissions: ["customperm:ops:export"] })
+      expect(await rows()).toContain("customperm:ops:export")
+      r = await custom({ box: { actions: ["read"] } }, { confirm_removals: ["customperm:ops:export"] })
+      expect(r.status).toBe(200)
+      expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:reports:read"])
+      expect((await q(`select 1 from acl_tombstone where app='customperm' and permission='customperm:ops:export'`)).length).toBe(1)
+      const last = (await q(`select actor, detail from acl_audit where what='app.custom_permissions' and detail->>'app'='customperm' order by at desc limit 1`))[0]
+      expect(last).toMatchObject({ actor: `user:${ids["admin@noov.test"]}`, detail: { removed: ["customperm:ops:export"], custom_permissions: { box: { actions: ["read"] } } } })
+      // Dropping a custom perm keeps it when the manifest also has it (box:write); clearing all stores null.
+      expect((await custom({ box: { actions: ["write"] } }, { confirm_removals: ["customperm:box:read"] })).status).toBe(200)
+      expect((await custom({}, {})).status).toBe(200)
+      expect(await rows()).toEqual(["customperm:box:write", "customperm:reports:read"])
+      expect((await q(`select custom_permissions from acl_app where app='customperm'`))[0].custom_permissions).toBeNull()
+      // Reserved apps stay refused.
+      expect((await req(host(), "/v1/engine/apps/auth/custom-permissions", { jar: admin, method: "PUT", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ permissions: {} }) })).status).toBe(400)
+    } finally {
+      await qa(`delete from "organizationRole" where id='custom-role'`)
+      if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
+      await cli("ceiling", "noovoleum", savedCeiling)
+      await registryMode("ok", {})
+    }
+  })
+})
+
+// ---- P20: OIDC-PARITY P1-A metadata, bearer-only, consent mutators (§2.3, §2.4, §7; C8, C9) --------------------------
+describe("P20 OIDC parity: bridge-owned metadata, DPoP refusal, consent mutators off", () => {
+  const CANON = () => new URL(ORIGIN).host
+  const METADATA = ["/api/auth/.well-known/openid-configuration", "/.well-known/openid-configuration",
+    "/api/auth/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/api/auth"]
+  const dpopRows = async (since: number) => q<{ actor: string; operation: string; row_id: string | null }>(
+    `select actor, operation, row_id from audit_event where id > $1 and tbl='oauth' and op='denied.dpop' order by id`, [since])
+  const lastAudit = async () => Number((await q(`select coalesce(max(id),0)::int m from audit_event`))[0].m)
+
+  test("all four metadata URLs: 200 JSON, exact issuer, canonical endpoints, policy applied, exact Cache-Control, spoof-proof", async () => {
+    const spoofs: Record<string, string>[] = [{ host: A_HOST }, { host: `evil.localhost:${PORT}`, "x-forwarded-host": "evil.test", "x-forwarded-proto": "http" },
+      { host: CANON(), "x-forwarded-host": A_HOST, forwarded: "host=evil.test;proto=http" }]
+    let first: unknown
+    for (const path of METADATA) {
+      const r = await req(CANON(), path, { headers: { accept: "application/json" } })
+      expect([path, r.status]).toEqual([path, 200])
+      expect(r.headers.get("content-type")).toMatch(/^application\/json/)
+      expect(r.headers.get("cache-control")).toBe("public, max-age=300")
+      const doc = await r.json() as Record<string, unknown>
+      expect(doc.issuer).toBe(ISSUER)
+      for (const [k, v] of Object.entries(doc)) if (/_(endpoint|uri)$/.test(k)) expect([k, String(v).startsWith(`${ORIGIN}/`)]).toEqual([k, true])
+      expect(doc.jwks_uri).toBe(`${ISSUER}/jwks`)
+      expect(doc.authorization_endpoint).toBe(`${ISSUER}/oauth2/authorize`)
+      expect(doc.prompt_values_supported).not.toContain("select_account")
+      expect((doc.prompt_values_supported as string[]).length).toBeGreaterThan(0)
+      for (const gone of ["dpop_signing_alg_values_supported", "registration_endpoint", "device_authorization_endpoint", "client_id_metadata_document_supported"])
+        expect([path, gone in doc]).toEqual([path, false])
+      expect((doc.grant_types_supported as string[]).some((g) => g.includes("device_code"))).toBe(false)
+      // One document everywhere: OIDC discovery and RFC 8414 metadata come from the same provider builder (openid scope).
+      first ??= doc
+      expect(doc).toEqual(first as Record<string, unknown>)
+      for (const headers of spoofs) {
+        const s = await req(headers.host!, path, { headers: { ...headers, accept: "application/json" } })
+        expect([path, headers.host, s.status]).toEqual([path, headers.host, 200])
+        expect(await s.json()).toEqual(doc)
+      }
+    }
+  })
+
+  test("token endpoint: any DPoP header -> invalid_request + one anonymous audit row; same request without it succeeds", async () => {
+    const body = new URLSearchParams({ grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
+    const send = (extra: Record<string, string>) => req(CANON(), "/api/auth/oauth2/token", { method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", authorization: basic(nexus), ...extra }, body })
+    const since = await lastAudit()
+    const r = await send({ dpop: "eyJhbGciOiJFUzI1NiIsInR5cCI6ImRwb3Arand0In0.e30.sig" })
+    expect(r.status).toBe(400)
+    const err = await r.json()
+    expect([err.error, err.error_description, err.access_token]).toEqual(["invalid_request", "dpop_not_supported", undefined])
+    expect(await dpopRows(since)).toEqual([{ actor: "anonymous", operation: "oauth.denied.dpop", row_id: nexus.id }])
+    // Refused before grant handling: a bogus refresh token with DPoP gets the same refusal, not invalid_grant.
+    const since2 = await lastAudit()
+    const rt = await req(CANON(), "/api/auth/oauth2/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", authorization: basic(nexus), dpop: "x" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "nope", resource: AUD }) })
+    expect([rt.status, (await rt.json()).error]).toEqual([400, "invalid_request"])
+    expect((await dpopRows(since2)).length).toBe(1)
+    const ok = await send({})
+    expect(ok.status).toBe(200)
+    expect(decodeJwt((await ok.json()).access_token).cnf).toBeUndefined()
+  })
+
+  test("authorize: dpop_jkt refused signed-in (user actor) and anonymous; GET and form POST; no code row", async () => {
+    const email = `p20-${randomBytes(4).toString("hex")}@agrinas.test`
+    await cli("user", email, "P20 DPoP")
+    const uid = (await q(`select id from "user" where email=$1`, [email]))[0].id as string
+    const jar = await signIn(A_HOST, email)
+    const qs = authorizeQs(nexus, pkce().challenge)
+    qs.set("dpop_jkt", randomBytes(32).toString("base64url"))
+    const before = await codeRows(), since = await lastAudit()
+    for (const j of [jar, undefined]) {
+      const r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { ...(j && { jar: j }), headers: { accept: "application/json" } })
+      expect(r.status).toBe(400)
+      expect(await r.json()).toMatchObject({ error: "invalid_request", error_description: "dpop_not_supported" })
+    }
+    const form = await req(A_HOST, "/api/auth/oauth2/authorize", { method: "POST", jar,
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: `http://${A_HOST}`, accept: "application/json" }, body: qs })
+    expect(form.status).toBe(400)
+    expect((await form.json()).error).toBe("invalid_request")
+    expect(await dpopRows(since)).toEqual([
+      { actor: `user:${uid}`, operation: "oauth.denied.dpop", row_id: nexus.id },
+      { actor: "anonymous", operation: "oauth.denied.dpop", row_id: nexus.id },
+      { actor: `user:${uid}`, operation: "oauth.denied.dpop", row_id: nexus.id },
+    ])
+    expect(await codeRows()).toBe(before)
+  })
+
+  test("native consent mutators are disabled; no client or resource carries a DPoP flag", async () => {
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    // A real consent row the caller owns: a live mutator would change or delete it (an unknown id 404s either way).
+    const id = `p20-consent-${randomBytes(4).toString("hex")}`
+    await qa(`insert into "oauthConsent" (id, "clientId", "userId", scopes, "createdAt", "updatedAt") values ($1, $2, $3, $4, now(), now())`,
+      [id, nexus.id, ids["staff@agrinas.test"], JSON.stringify(["openid", "profile"])])
+    const row = async () => q(`select scopes, "updatedAt" from "oauthConsent" where id=$1`, [id])
+    const before = await row()
+    expect(before).toHaveLength(1)
+    try {
+      for (const [path, body] of [["update-consent", { id, update: { scopes: ["openid"] } }], ["delete-consent", { id }]] as const) {
+        const r = await req(A_HOST, `/api/auth/oauth2/${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body) })
+        expect([path, r.status, await r.text()]).toEqual([path, 404, "Not Found"]) // Better Auth's disabledPaths response
+      }
+      expect(await row()).toEqual(before)
+    } finally { await qa(`delete from "oauthConsent" where id=$1`, [id]) }
+    expect(await q(`select "clientId" from "oauthClient" where "dpopBoundAccessTokens" is true`)).toEqual([])
+    expect(await q(`select identifier from "oauthResource" where "dpopBoundAccessTokensRequired" is true`)).toEqual([])
+  })
+
+  // Raw HTTP/1.1, so the request target reaches the server exactly as written (fetch would resolve dot-segments client-side).
+  const raw = (method: string, target: string) => new Promise<{ status: number; head: string; body: string }>((resolve, reject) => {
+    const s = connect(PORT, "127.0.0.1", () => s.write(`${method} ${target} HTTP/1.1\r\nHost: ${CANON()}\r\nAccept: application/json\r\nConnection: close\r\n\r\n`))
+    let data = ""
+    s.on("data", (c) => (data += c)).on("error", reject).on("end", () => {
+      const [head = "", ...rest] = data.split("\r\n\r\n")
+      resolve({ status: Number(head.split(" ")[1]), head: head.toLowerCase(), body: rest.join("\r\n\r\n") })
+    })
+  })
+
+  test("review B1: dot-segment spellings and HEAD never reach the provider's unpoliced discovery", async () => {
+    for (const target of ["/api/auth/x/../.well-known/openid-configuration", "/api/auth/./.well-known/oauth-authorization-server",
+      "/api/auth/x/../.well-known/openid-configuration?a=1"]) {
+      const r = await raw("GET", target)
+      expect([target, r.status]).toEqual([target, 200])
+      expect([target, r.head.includes("cache-control: public, max-age=300")]).toEqual([target, true])
+      expect([target, r.body.includes(ISSUER), r.body.includes("select_account"), r.body.includes("dpop_signing_alg")]).toEqual([target, true, false, false])
+    }
+    for (const path of METADATA) {
+      const r = await req(CANON(), path, { method: "HEAD" })
+      expect([path, r.status, r.headers.get("cache-control"), await r.text()]).toEqual([path, 200, "public, max-age=300", ""])
+    }
+    expect((await req(CANON(), METADATA[0]!, { method: "POST" })).status).not.toBe(200)
+  })
+
+  // A continuation signed exactly as the pre-release provider would have signed it (same canonicalization and HMAC),
+  // so the refusal proof exercises a verifiable query, not one that already fails the signature check.
+  const signContinuation = async (fields: Record<string, string>) => {
+    const { makeSignature } = await import("better-auth/crypto")
+    const p = new URLSearchParams({ ...fields, exp: String(Math.floor(Date.now() / 1000) + 600), ba_iat: String(Date.now()) })
+    for (const k of [...new Set([...p.keys(), "ba_param"])].sort()) p.append("ba_param", k)
+    const canon = new URLSearchParams([...p.entries()].sort(([a, x], [b, y]) => (a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0)))
+    p.set("sig", await makeSignature(canon.toString(), env.BETTER_AUTH_SECRET!))
+    return p.toString()
+  }
+
+  test("review R1 / r2 N2: a verified continuation carrying dpop_jkt is refused before consent; consent and session rows unchanged", async () => {
+    const email = `p20c-${randomBytes(4).toString("hex")}@agrinas.test`
+    await cli("user", email, "P20 consent")
+    const uid = (await q(`select id from "user" where email=$1`, [email]))[0].id as string
+    const jar = await signIn(A_HOST, email)
+    const consent = async () => q(`select scopes, "updatedAt" from "oauthConsent" where "userId"=$1 order by id`, [uid])
+    const sessions = async () => q(`select id, "expiresAt", "updatedAt" from session where "userId"=$1 order by id`, [uid])
+    // Age the session past updateAge so any getSession on this request would renew it (r2 N2 would show as a change).
+    await qa(`update session set "updatedAt" = now() - interval '2 days', "expiresAt" = now() + interval '5 days' where "userId"=$1`, [uid])
+    const [c0, s0, codes0, since] = [await consent(), await sessions(), await codeRows(), await lastAudit()]
+    const oauth_query = await signContinuation({ response_type: "code", client_id: nexus.id, redirect_uri: nexus.redirect, scope: "openid",
+      state: "st", code_challenge: pkce().challenge, code_challenge_method: "S256", resource: AUD, dpop_jkt: randomBytes(32).toString("base64url") })
+    for (const path of ["/api/auth/oauth2/consent", "/api/auth/oauth2/continue"]) {
+      const r = await req(A_HOST, path, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ accept: true, postLogin: true, oauth_query }) })
+      expect([path, r.status, (await r.json()).error_description]).toEqual([path, 400, "dpop_not_supported"])
+    }
+    expect(await consent()).toEqual(c0)
+    expect(await sessions()).toEqual(s0)
+    expect(await codeRows()).toBe(codes0)
+    expect(await dpopRows(since)).toEqual([0, 1].map(() => ({ actor: `user:${uid}`, operation: "oauth.denied.dpop", row_id: nexus.id })))
+  })
+
+  test("r2 N1: an unverified oauth_query carrying dpop_jkt gets the provider's own refusal and no audit row", async () => {
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const forged = new URLSearchParams({ client_id: nexus.id, redirect_uri: nexus.redirect, scope: "openid", dpop_jkt: "x", exp: "9999999999", sig: "x" }).toString()
+    const since = await lastAudit()
+    for (const path of ["/api/auth/oauth2/consent", "/api/auth/oauth2/continue", "/api/auth/sign-in/email"]) {
+      const r = await req(A_HOST, path, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` },
+        body: JSON.stringify({ accept: true, postLogin: true, email: "staff@agrinas.test", password: PW, oauth_query: forged }) })
+      expect([path, (await r.text()).includes("dpop_not_supported")]).toEqual([path, false])
+    }
+    expect(await dpopRows(since)).toEqual([])
+  })
+
+  test("review R2: a NUL or over-long claimed client_id is not recorded; still a 400 with exactly one row", async () => {
+    for (const bad of ["a\u0000b", "x".repeat(65)]) {
+      const since = await lastAudit()
+      const r = await req(CANON(), "/api/auth/oauth2/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", dpop: "x" },
+        body: new URLSearchParams({ grant_type: "client_credentials", client_id: bad }) })
+      expect([r.status, (await r.json()).error]).toEqual([400, "invalid_request"])
+      expect(await dpopRows(since)).toEqual([{ actor: "anonymous", operation: "oauth.denied.dpop", row_id: null }])
+    }
+  })
+})
+
+// ---- P21 -----------------------------------------------------------------------------------------------------------
+describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PARITY §2.1)", () => {
+  const host = () => new URL(ORIGIN).host
+  const atHash = (t: string) => createHash("sha256").update(t).digest().subarray(0, 16).toString("base64url")
+  const ecKids = async () => (await q<{ kid: string }>(`select kid from signing_key where not_before <= now()`)).map((r) => r.kid)
+  const rsaKids = async () => (await q<{ kid: string }>(`select kid from signing_key_rsa where not_before <= now()`)).map((r) => r.kid)
+  /** The real signer in a fresh process (ID_TOKEN_ALG is read once at load): protected header, or the error, per profile. */
+  const signer = async (mode: string) => {
+    const p = Bun.spawn([process.execPath, "-e", `
+      const {sign,signNotification}=await import("./server/keys.ts");
+      const {pool}=await import("./server/db.ts");
+      const {decodeProtectedHeader}=await import("jose");
+      const out={}, run=async(name,f)=>{try{out[name]=decodeProtectedHeader(await f())}catch(e){out[name]=String(e.message)}};
+      try {
+        const claims={sub:"p20",iss:${JSON.stringify(ISSUER)},aud:"p20"};
+        // The third argument is Better Auth's per-call override: the token profile must win over it.
+        await run("id",()=>sign(claims,undefined,{signingAlgorithm:"ES256"}));
+        await run("jwt",()=>sign(claims,{typ:"JWT"},{signingAlgorithm:"ES256"}));
+        await run("logout",()=>sign(claims,{typ:"logout+jwt"},{signingAlgorithm:"ES256"}));
+        await run("access",()=>sign(claims,{typ:"at+jwt"},{signingAlgorithm:"RS256",signingKeyId:"bogus"}));
+        await run("invalidation",()=>signNotification(claims));
+        await run("other",()=>sign(claims,{typ:"dpop+jwt"}));
+      } finally {await pool.end()}
+      console.log(JSON.stringify(out));
+    `], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", ID_TOKEN_ALG: mode }, stdout: "pipe", stderr: "pipe" })
+    const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()])
+    if (code !== 0) throw new Error(`signer ${mode} -> ${code}\n${err}`)
+    return JSON.parse(out.trim().split("\n").at(-1)!) as Record<string, any>
+  }
+  let user = ""
+  beforeAll(async () => {
+    user = `p20-${randomBytes(4).toString("hex")}@noov.test`
+    await cli("user", user, "P20 Signer")
+    await cli("member", "agrinas", user, "member")
+    await qa(`update member set role='site_manager' where "userId"=(select id from "user" where email=$1)`, [user])
+  })
+
+  test("JWKS publishes both tables after migrate; bootstrap RSA key is RSA-2048, 24 h ahead and attributed", async () => {
+    const [rsa] = await q<{ kid: string; ahead: boolean; jwk: any }>(`select kid, not_before > now() + interval '23 hours' ahead, public_jwk jwk from signing_key_rsa order by created_at limit 1`)
+    expect(rsa!.ahead).toBe(true)
+    expect(rsa!.jwk).toMatchObject({ kty: "RSA", alg: "RS256", use: "sig", kid: rsa!.kid, e: "AQAB" })
+    expect(Buffer.from(rsa!.jwk.n, "base64url").length).toBe(256)
+    const set = (await (await req(host(), "/api/auth/jwks")).json()) as { keys: any[] }
+    expect(set.keys.some((k) => k.kty === "EC" && k.alg === "ES256" && k.crv === "P-256")).toBe(true)
+    expect(set.keys.find((k) => k.kid === rsa!.kid)).toMatchObject({ kty: "RSA", alg: "RS256" })
+    const all = await q<{ kid: string }>(`select kid from signing_key union all select kid from signing_key_rsa`)
+    expect(set.keys.map((k) => k.kid).sort()).toEqual(all.map((r) => r.kid).sort())
+    for (const k of set.keys) for (const priv of ["d", "p", "q", "dp", "dq", "qi"]) expect(k).not.toHaveProperty(priv)
+    expect(await q(`select op, operation, actor is not null attributed, xact is not null has_xact from audit_event where tbl='signing_key_rsa' and row_id=$1`, [rsa!.kid]))
+      .toEqual([{ op: "INSERT", operation: "keys.rsa.created", attributed: true, has_xact: true }])
+    // Mode ES256: discovery advertises exactly the ID-token alg that is issued.
+    expect((await (await req(host(), "/api/auth/.well-known/openid-configuration")).json()).id_token_signing_alg_values_supported).toEqual(["ES256"])
+  })
+
+  test("mode ES256: ID and access tokens are ES256 from signing_key; each profile maps by typ, never by caller hint", async () => {
+    const t = await login(await signIn(A_HOST, user), nexus)
+    const ec = await ecKids()
+    for (const tok of [t.id_token, t.access_token]) {
+      const h = decodeProtectedHeader(tok)
+      expect([h.alg, ec.includes(h.kid!)]).toEqual(["ES256", true])
+    }
+    const set = await (await req(host(), "/api/auth/jwks")).json()
+    const { payload } = await jwtVerify(t.id_token, createLocalJWKSet(set), { issuer: ISSUER, audience: nexus.id, algorithms: ["ES256"] })
+    expect(payload.at_hash).toBe(atHash(t.access_token))
+    const m = await signer("ES256")
+    for (const k of ["id", "jwt", "logout", "access", "invalidation"]) expect([k, m[k].alg, ec.includes(m[k].kid)]).toEqual([k, "ES256", true])
+    expect(m.other).toMatch(/refusing to sign typ dpop\+jwt/)
+  })
+
+  test("cli key rotate --alg RS256 writes signing_key_rsa with a kid row_id and xact; lead time and alg are enforced", async () => {
+    for (const bad of [["--alg", "RS256", "60"], ["--alg", "PS256"], ["--alg"]])
+      await expect(cli("key", "rotate", ...bad)).rejects.toThrow(/delay < 86400|--alg must be ES256 or RS256/)
+    const ecCount = async () => (await q(`select count(*)::int n from signing_key`))[0].n
+    const before = await ecCount()
+    const kid = await cli("key", "rotate", "--alg", "RS256")
+    const [row] = await q(`select public_jwk, extract(epoch from not_before - now())::int lead from signing_key_rsa where kid=$1`, [kid])
+    expect(row.public_jwk).toMatchObject({ kty: "RSA", alg: "RS256", kid })
+    expect(row.lead).toBeGreaterThan(86000)
+    expect(await ecCount()).toBe(before)
+    const ev = await q(`select op, operation, actor, row_id, xact::text xact from audit_event where tbl='signing_key_rsa' and row_id=$1`, [kid])
+    expect(ev).toHaveLength(1)
+    expect(ev[0]).toMatchObject({ op: "INSERT", operation: "keys.rsa.created", row_id: kid })
+    expect(ev[0].actor).toMatch(/^cli:/)
+    expect(ev[0].xact).toMatch(/^\d+$/)
+    // ES256 rotation keeps its table and event name; its audit row now carries the kid as well.
+    const ec = await cli("key", "rotate", "--alg", "ES256")
+    expect(await q(`select tbl, operation, row_id from audit_event where row_id=$1`, [ec])).toEqual([{ tbl: "signing_key", operation: "cli key rotate", row_id: ec }])
+  })
+
+  test("mode RS256 with an eligible RSA key: ID token RS256 with the RSA kid, access token stays ES256, at_hash verifies", async () => {
+    const kid = await cli("key", "rotate", "--alg", "RS256", "--force", "0")
+    expect(await rsaKids()).toEqual([kid])
+    const port = PORT + 4000, base = `http://127.0.0.1:${port}`
+    const rs = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), ID_TOKEN_ALG: "RS256" }, stdout: "ignore", stderr: "inherit" })
+    try {
+      for (let n = 0; ; n++) {
+        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+        if (n > 120 || rs.exitCode !== null) throw new Error("RS256 server did not start")
+        await Bun.sleep(100)
+      }
+      reqBase = base
+      const t = await login(await signIn(A_HOST, user), nexus)
+      const id = decodeProtectedHeader(t.id_token), at = decodeProtectedHeader(t.access_token)
+      expect([id.alg, id.kid]).toEqual(["RS256", kid])
+      expect([at.alg, at.typ, (await ecKids()).includes(at.kid!)]).toEqual(["ES256", "at+jwt", true])
+      const set = await (await req(host(), "/api/auth/jwks")).json()
+      const { payload } = await jwtVerify(t.id_token, createLocalJWKSet(set), { issuer: ISSUER, audience: nexus.id, algorithms: ["RS256"] })
+      expect(payload.at_hash).toBe(atHash(t.access_token))
+      await jwtVerify(t.access_token, createLocalJWKSet(set), { issuer: ISSUER, audience: AUD, algorithms: ["ES256"], typ: "at+jwt" })
+      expect((await (await req(host(), "/api/auth/.well-known/openid-configuration")).json()).id_token_signing_alg_values_supported).toEqual(["RS256"])
+      const m = await signer("RS256")
+      for (const k of ["id", "jwt", "logout"]) expect([k, m[k].alg, m[k].kid]).toEqual([k, "RS256", kid])
+      for (const k of ["access", "invalidation"]) expect([k, m[k].alg]).toEqual([k, "ES256"])
+    } finally { reqBase = BASE; rs.kill() }
+  })
+
+  test("mode RS256 without an eligible RSA key: ID and logout signing throw, no alg is substituted, and boot refuses", async () => {
+    const saved = await q<{ kid: string; nb: string }>(`select kid, not_before::text nb from signing_key_rsa`)
+    await qa(`update signing_key_rsa set not_before = now() + interval '1 day' where not_before <= now()`)
+    const boot = async (mode: string) => {
+      const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(PORT + 4001), ID_TOKEN_ALG: mode }, stdout: "pipe", stderr: "pipe" })
+      const code = await Promise.race([p.exited, Bun.sleep(15000).then(() => { p.kill(); return "timeout" })])
+      return { code, out: await new Response(p.stderr).text() + await new Response(p.stdout).text() }
+    }
+    try {
+      expect(await rsaKids()).toEqual([])
+      const m = await signer("RS256")
+      for (const k of ["id", "jwt", "logout"]) expect(m[k]).toMatch(/no eligible RS256 signing key/)
+      for (const k of ["access", "invalidation"]) expect([k, m[k].alg]).toEqual([k, "ES256"])
+      const rs = await boot("RS256")
+      expect(rs.code).not.toBe("timeout")
+      expect(rs.out).toMatch(/ID_TOKEN_ALG=RS256 but no eligible RS256 signing key/)
+      const bad = await boot("PS256")
+      expect(bad.code).not.toBe("timeout")
+      expect(bad.out).toMatch(/ID_TOKEN_ALG must be ES256 or RS256/)
+    } finally {
+      for (const r of saved) await qa(`update signing_key_rsa set not_before = $2::timestamptz where kid = $1`, [r.kid, r.nb])
+    }
+  })
+
+  test("runtime authority cannot publish, change or remove a signing key (review B1); kid identity is enforced (N1)", async () => {
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    const jwk = (kid: string) => JSON.stringify({ kty: "RSA", kid, alg: "RS256", n: "x", e: "AQAB" })
+    try {
+      for (const t of ["signing_key", "signing_key_rsa"]) {
+        for (const sql of [`insert into ${t} (kid, public_jwk, private_jwk, not_before) values ('evil', '${jwk("evil")}', 'x', now())`,
+          `update ${t} set not_before = now()`, `delete from ${t}`, `truncate ${t}`])
+          await expect(app.query(sql)).rejects.toThrow(/permission denied|only the migration role/)
+        expect((await q(`select has_table_privilege($1, $2, 'INSERT') ins, has_table_privilege($1, $2, 'SELECT') sel`, [APP_ROLE, t]))[0]).toEqual({ ins: false, sel: true })
+      }
+      // Rollback regression (M1): replay the pre-A image's grantRuntime sweep (DML on every public table); the DB trigger
+      // still refuses, including when the session shadows catalog names with its own temp objects (r2 F1). One
+      // checked-out client so every refusal runs in the shadowed session (r3-2).
+      const PRE_A_SWEEP = `grant usage on schema public to ${APP_ROLE}; grant select, insert, update, delete on all tables in schema public to ${APP_ROLE}`
+      await qa(PRE_A_SWEEP)
+      const s = await app.connect()
+      try {
+        await s.query(`create temp table pg_tables as select 'public'::name schemaname, t::name tablename, current_user::name tableowner
+          from unnest(array['signing_key', 'signing_key_rsa']) t`)
+        await s.query(`create temp table pg_class as select * from pg_catalog.pg_class`)
+        await s.query(`update pg_class set relowner = (select oid from pg_catalog.pg_roles where rolname = current_user)`)
+        for (const t of ["signing_key", "signing_key_rsa"])
+          for (const sql of [`insert into ${t} (kid, public_jwk, private_jwk, not_before) values ('evil2', '${jwk("evil2")}', 'x', now())`,
+            `update ${t} set not_before = now()`, `delete from ${t}`]) {
+            await expect(s.query(sql)).rejects.toThrow(/only the migration role/)
+            expect((await s.query(`select count(*)::int n from pg_tables`)).rows[0].n).toBe(2) // still the shadowed session
+          }
+      } finally { s.release(true); await cli("migrate") } // the current migrate re-applies the narrowed grants (and must be idempotent)
+      expect((await q(`select has_table_privilege($1, 'signing_key', 'INSERT') ins`, [APP_ROLE]))[0]).toEqual({ ins: false })
+      expect((await (await fetch(`${BASE}/api/auth/jwks`)).json()).keys.some((k: { kid: string }) => k.kid.startsWith("evil"))).toBe(false)
+      // N1: a JWK whose kid differs from its row, or a kid already used by the other table, is refused even for the owner.
+      const ec = (await q(`select kid from signing_key limit 1`))[0].kid as string
+      await expect(qa(`insert into signing_key_rsa (kid, public_jwk, private_jwk, not_before) values ($1, $2, 'x', now() + interval '1 day')`, [ec, jwk(ec)])).rejects.toThrow(/already used/)
+      await expect(qa(`insert into signing_key_rsa (kid, public_jwk, private_jwk, not_before) values ('row-kid', $1, 'x', now() + interval '1 day')`, [jwk("other-kid")])).rejects.toThrow(/must equal row kid/)
+      // r6: an ES256 write never touches signing_key_rsa (a rollback-restored runtime lock there cannot stall ES256 rotation).
+      const blocker = await app.connect()
+      await qa(`grant update on signing_key_rsa to ${APP_ROLE}`)
+      try {
+        await blocker.query(`begin; lock table signing_key_rsa in access exclusive mode`)
+        const kid = randomBytes(8).toString("hex"), ecJwk = JSON.stringify({ kty: "EC", kid, alg: "ES256", crv: "P-256", x: "x", y: "y" })
+        await qa(`set lock_timeout = '2s'; insert into signing_key (kid, public_jwk, private_jwk, not_before) values ('${kid}', '${ecJwk}', 'x', now() + interval '100 years'); reset lock_timeout`)
+        await qa(`delete from signing_key where kid = $1`, [kid])
+      } finally { await blocker.query(`rollback`).catch(() => {}); blocker.release(true); await qa(`revoke update on signing_key_rsa from ${APP_ROLE}`) }
+    } finally { await app.end() }
+  })
+})
+
+describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () => {
+  const port = PORT + 5000, base = `http://127.0.0.1:${port}`
+  const mail: { to: string; text: string }[] = []
+  let ses: ReturnType<typeof Bun.serve> | undefined, srv: ReturnType<typeof Bun.spawn> | undefined, user = ""
+  const send = (email: string, type = "sign-in", host = A_HOST, prefix = "/api/auth") => req(host, `${prefix}/email-otp/send-verification-otp`,
+    { method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ email, type }) })
+  const codeIn = async (to: string, after: number) => {
+    for (let i = 0; i < 40 && !mail.slice(after).some((m) => m.to === to); i++) await Bun.sleep(50) // the send is not awaited
+    const code = /code is (\d{6})\./.exec(mail.slice(after).find((m) => m.to === to)?.text ?? "")?.[1]
+    if (!code) throw new Error(`no sign-in code mailed to ${to}`)
+    return code
+  }
+  const signInCode = (email: string, otp: string, jar: Jar = {}, extra: Record<string, string> = {}) => req(A_HOST, "/api/auth/sign-in/email-otp",
+    { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, otp, ...extra }) })
+  const otpRows = (email: string) => q<{ value: string }>(`select value from verification where identifier=$1`, [`sign-in-otp-${email}`])
+  beforeAll(async () => {
+    ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
+      if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Body: { Text: { Data: string } } } } }
+      mail.push({ to: b.Destination.ToAddresses[0]!, text: b.Content.Simple.Body.Text.Data })
+      return Response.json({ MessageId: "fixture" })
+    } })
+    user = `p22-${randomBytes(4).toString("hex")}@noov.test`
+    await cli("user", user, "P22 Code")
+    srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+      AUTH_EMAIL_FROM: "noreply@auth.test", SSO_EMAIL_DOMAINS: "noovoleum.com, Noov.Test", GOOGLE_CLIENT_ID: "p22-google", GOOGLE_CLIENT_SECRET: "p22-secret", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+    for (let n = 0; ; n++) {
+      if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+      if (n > 120 || srv.exitCode !== null) throw new Error("email-code server did not start")
+      await Bun.sleep(100)
+    }
+    reqBase = base
+  })
+  afterAll(() => { reqBase = BASE; srv?.kill(); ses?.stop(true) })
+
+  test("meta advertises email codes and SSO domains only when configured; without a sender the routes do not exist", async () => {
+    expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: true, ssoDomains: ["noovoleum.com", "noov.test"], social: ["google"] })
+    reqBase = BASE
+    try {
+      expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: false, ssoDomains: [], social: [] })
+      expect((await send(user)).status).toBe(404)
+    } finally { reqBase = base }
+  })
+
+  test("a known address gets one hashed code; the code signs in with no authenticator step, once", async () => {
+    await qa(`update "user" set "twoFactorEnabled"=true where email=$1`, [user]) // the email code is the second factor (owner decision)
+    try {
+      const n = mail.length
+      expect((await send(user)).status).toBe(200)
+      const code = await codeIn(user, n)
+      expect(code).toMatch(/^\d{6}$/)
+      expect(mail.length - n).toBe(1)
+      const [row] = await otpRows(user)
+      expect(row!.value).not.toContain(code) // storeOTP: "hashed"
+      const jar: Jar = {}
+      const r = await signInCode(user, code, jar)
+      const body = await r.json()
+      expect([r.status, body.twoFactorRedirect, body.user?.email]).toEqual([200, undefined, user])
+      expect((await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).user.email).toBe(user)
+      expect((await signInCode(user, code)).status).toBe(400) // single use
+    } finally { await qa(`update "user" set "twoFactorEnabled"=false where email=$1`, [user]) }
+  })
+
+  test("an unknown address gets the same answer, no email and no stored code (invite only, no enumeration)", async () => {
+    const stranger = `p22-nobody-${randomBytes(4).toString("hex")}@noov.test`, n = mail.length
+    const r = await send(stranger)
+    expect([r.status, await r.json()]).toEqual([200, { success: true }])
+    await Bun.sleep(300)
+    expect(mail.slice(n).filter((m) => m.to === stranger)).toEqual([])
+    expect(await otpRows(stranger)).toEqual([])
+    expect(await q(`select 1 from "user" where email=$1`, [stranger])).toEqual([])
+  })
+
+  test("a wrong code counts against three tries; then even the right code is refused", async () => {
+    const n = mail.length
+    await send(user)
+    const code = await codeIn(user, n)
+    const wrong = code === "000000" ? "111111" : "000000"
+    for (let i = 0; i < 3; i++) expect((await (await signInCode(user, wrong)).json()).message).toBe("Invalid OTP")
+    const r = await signInCode(user, code)
+    expect([r.status, (await r.json()).message]).toEqual([403, "Too many attempts"])
+  })
+
+  test("codes are for sign-in only: other code types are refused and their routes are off", async () => {
+    const n = mail.length
+    for (const type of ["email-verification", "forget-password", "change-email"]) expect([type, (await send(user, type)).status]).toEqual([type, 400])
+    await Bun.sleep(300)
+    expect(mail.length).toBe(n)
+    for (const path of ["/email-otp/check-verification-otp", "/email-otp/verify-email", "/email-otp/request-password-reset", "/forget-password/email-otp",
+      "/email-otp/reset-password", "/email-otp/request-email-change", "/email-otp/change-email"]) {
+      const r = await req(A_HOST, `/api/auth${path}`, { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email: user, otp: "123456", type: "sign-in" }) })
+      expect([path, r.status]).toEqual([path, 404])
+    }
+  })
+
+  test("a suspended user's correct code issues no session", async () => {
+    const id = (await q(`select id from "user" where email=$1`, [user]))[0].id
+    await qa(`update "user" set banned=true where id=$1`, [id])
+    try {
+      const n = mail.length
+      await send(user)
+      const code = await codeIn(user, n)
+      const before = (await q(`select count(*)::int n from session where "userId"=$1`, [id]))[0].n
+      expect((await signInCode(user, code)).status).not.toBe(200)
+      expect((await q(`select count(*)::int n from session where "userId"=$1`, [id]))[0].n).toBe(before)
+    } finally { await qa(`update "user" set banned=false where id=$1`, [id]) }
+  })
+
+  test("social: only configured providers start; an unlinked or unknown identity never gets or creates an account", async () => {
+    const start = (provider: string) => req(A_HOST, "/api/auth/sign-in/social", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ provider, callbackURL: "/" }) })
+    const google = await start("google")
+    expect(new URL((await google.json()).url).host).toBe("accounts.google.com")
+    expect((await start("microsoft")).status).toBe(404) // not configured on this server
+    // The provider's own callback path, with the exact options the server runs (disableSignUp + no implicit linking).
+    const stranger = `p22-social-${randomBytes(4).toString("hex")}@noov.test`
+    const before = { users: await q(`select id from "user" order by id`), accounts: await q(`select id from account order by id`) }
+    const p = Bun.spawn([process.execPath, "-e", `
+      const {auth}=await import("./server/auth.ts");
+      const {pool}=await import("./server/db.ts");
+      const {handleOAuthUserInfo}=await import("better-auth/oauth2");
+      try {
+        const ctx=await auth.$context, google=ctx.socialProviders.find((p)=>p.id==="google");
+        const run=(email,id)=>handleOAuthUserInfo({context:ctx}, {userInfo:{id,email,emailVerified:true,name:"P22"},
+          account:{providerId:"google",accountId:id}, disableSignUp:google.options.disableSignUp});
+        const out=[await run(${JSON.stringify(stranger)},"g-stranger"), await run(${JSON.stringify(user)},"g-unlinked")];
+        console.log(JSON.stringify(out.map((r)=>[r.error,r.data])));
+      } finally {await pool.end()}
+    `], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", GOOGLE_CLIENT_ID: "p22-google", GOOGLE_CLIENT_SECRET: "p22-secret" }, stdout: "pipe", stderr: "pipe" })
+    const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()])
+    expect({ code, err: code ? err : "" }).toEqual({ code: 0, err: "" })
+    expect(JSON.parse(out.trim().split("\n").at(-1)!)).toEqual([["signup disabled", null], ["account not linked", null]])
+    expect({ users: await q(`select id from "user" order by id`), accounts: await q(`select id from account order by id`) }).toEqual(before)
+  })
+
+  test("passkeys: canonical RP ID, required user verification on enrolment, enrolment needs a session, rows audited", async () => {
+    const r = await req(A_HOST, "/api/auth/passkey/generate-authenticate-options")
+    expect([r.status, (await r.json()).rpId]).toEqual([200, new URL(ISSUER).hostname])
+    expect((await req(A_HOST, "/api/auth/passkey/generate-register-options")).status).toBe(401)
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const reg = await (await req(A_HOST, "/api/auth/passkey/generate-register-options", { jar })).json()
+    expect([reg.rp.id, reg.authenticatorSelection.userVerification, reg.authenticatorSelection.residentKey]).toEqual([new URL(ISSUER).hostname, "required", "required"])
+    expect((await q(`select count(*)::int n from pg_trigger where tgrelid='passkey'::regclass and tgname='noov_audit'`))[0].n).toBe(1)
+    // Alias hosts never serve passkey routes (WebAuthn is bound to the Auth host).
+    expect((await req(A_HOST, "/auth/passkey/generate-authenticate-options")).status).toBe(404)
+  })
+
+  test("continuation: a code sign-in carrying oauth_query re-enters authorize and the app-access guard; service alias works", async () => {
+    const before = await codeRows()
+    const first = await req(A_HOST, `/api/auth/oauth2/authorize?${authorizeQs(nexus, pkce().challenge)}`, { headers: { accept: "application/json" } })
+    const signed = new URL(first.headers.get("location") ?? (await first.json()).url, base).search.slice(1)
+    const n = mail.length
+    expect((await send("nobody@agrinas.test", "sign-in", A_HOST, "/auth")).status).toBe(200) // public alias
+    const code = await codeIn("nobody@agrinas.test", n)
+    const r = await signInCode("nobody@agrinas.test", code, {}, { oauth_query: signed })
+    expect(new URL((await r.json()).url).searchParams.get("error_description")).toBe("no_app_access")
+    expect(await codeRows()).toBe(before)
+  })
 })
