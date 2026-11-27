@@ -2,6 +2,7 @@
 from pathlib import Path
 import subprocess,os,json
 root=Path(__file__).resolve().parents[2]
+(root/'contract/review/clients-logs').mkdir(parents=True,exist_ok=True)
 ts=root/'clients/ts/src/index.ts';go=root/'clients/go/auth.go'
 cases=[
  ('ts-facts-id',ts,'facts.id===org&&',''),

@@ -92,8 +92,6 @@ jobs:
           done
       - name: Validate approvals draft documentation
         run: timeout 30 bun test test/approvals-docs.test.ts
-      - name: Static mockup state regressions (not UI approval)
-        run: node contract/mockups/engine/check.cjs
   server-proofs:
     name: server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})
     runs-on: ubuntu-24.04

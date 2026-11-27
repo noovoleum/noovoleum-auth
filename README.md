@@ -76,8 +76,7 @@ standalone Node 24 server/CLI and web assets. The container runs as `node`.
 `DB_POOL_MAX` defaults to 10 and accepts integers 1–100; the planned nonprod runtime
 uses 2 plus one dedicated LISTEN connection. Owner migrations use pool 1 while runtime is quiesced.
 
-`deploy/fxcluster` contains historical deployment evidence,
-not the company deployment path. No development runtime is permitted on Terminus;
+No development runtime is permitted on Terminus;
 fxbuilder/fxcompute remain suspended. Existing private runtime configuration must
 not be overwritten with examples or the planned company issuer. UI mockups remain
 unapproved concepts; dev API/design-board delivery is separate scope.
