@@ -39,7 +39,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 errors, posts = [], []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 meta = dict(META, issuer=origin + "/api/auth")
-                page.route("**/v1/meta", lambda route: route.fulfill(json=meta))
+                held = []  # meta responses held back while held is non-empty ([True])
+                def serve_meta(route):
+                    if held: held.append(route)
+                    else: route.fulfill(json=meta)
+                page.route("**/v1/meta", serve_meta)
                 page.route("**/v1/setup", lambda route: route.fulfill(status=404, json={}))
 
                 def auth(route):
@@ -53,6 +57,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return route.fulfill(json={"token": "t", "user": {"name": "Devi Pratama", "email": body["email"]}, "url": origin + "/signed-in"})
                     if path.endswith("/sign-in/social"):
                         return route.fulfill(status=400, json={"message": "Fixture response"})
+                    if path.endswith("/passkey/generate-authenticate-options"):
+                        return route.fulfill(json={"challenge": "Y2hhbGxlbmdl", "rpId": "127.0.0.1", "userVerification": "preferred", "allowCredentials": []})
                     if path.endswith("/sign-in/email"):
                         return route.fulfill(json={"twoFactorRedirect": True})
                     return route.fulfill(status=404, json={})
@@ -71,6 +77,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("No account? Ask your admin for an invite.", exact=True)).to_be_visible()
                 expect(page.get_by_role("button", name="View saved profile")).to_have_count(0)
                 expect(page.get_by_role("button", name="Sign in with a passkey")).to_be_visible()
+                page.evaluate("""() => { window.__uv = []; navigator.credentials.get = async (o) => { window.__uv.push(o.publicKey.userVerification); throw new Error("fixture") } }""")
+                page.get_by_role("button", name="Sign in with a passkey").click()
+                expect(page.get_by_text("Passkey sign-in was cancelled or failed", exact=False)).to_be_visible()
+                assert page.evaluate("window.__uv") == ["required"], page.evaluate("window.__uv")
+                page.goto("about:blank")
+                page.goto(origin + "/sign-in?" + query)
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 shot("default")
 
@@ -144,6 +156,27 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("heading", name="Check your email")).to_be_visible()
                 assert posts[n:] == [("/api/auth/email-otp/send-verification-otp", {"email": "devi@nusantara-energi.co.id", "type": "sign-in"})], posts[n:]
                 page.get_by_role("button", name="Use a different email").click()
+                # While /v1/meta is still loading the page can't tell code vs password mode: the profile waits.
+                page.goto("about:blank")
+                held.append(True)
+                page.goto(origin + "/sign-in")
+                expect(page.get_by_role("button", name="devi@nusantara-energi.co.id", exact=False)).to_be_disabled()
+                n = len(posts)
+                page.get_by_role("button", name="devi@nusantara-energi.co.id", exact=False).click(force=True)
+                assert posts[n:] == [], posts[n:]
+                for route in held[1:]: route.fulfill(json=meta)
+                held.clear()
+                expect(page.get_by_role("button", name="devi@nusantara-energi.co.id", exact=False)).to_be_enabled()
+                page.goto("about:blank")
+                page.goto(origin + "/sign-in#password")
+                n = len(posts)
+                page.get_by_role("button", name="devi@nusantara-energi.co.id", exact=False).click()
+                expect(page.get_by_label("Password", exact=True)).to_be_visible()
+                expect(page.get_by_label("Email", exact=True)).to_have_value("devi@nusantara-energi.co.id")
+                assert posts[n:] == [], posts[n:]  # password mode: the saved profile pre-fills, it does not mail a code
+                page.goto("about:blank")
+                page.goto(origin + "/sign-in")
+                page.get_by_role("button", name="Sign in with another profile").click()
                 page.get_by_role("button", name="View saved profile").click()
                 page.get_by_role("button", name="Remove from this device").click()
                 assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
