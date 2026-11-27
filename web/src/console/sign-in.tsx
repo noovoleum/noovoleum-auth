@@ -188,7 +188,8 @@ export function SignIn() {
     const r = await fetch("/api/auth/passkey/generate-authenticate-options", { cache: "no-store" })
     if (!r.ok) throw new Error("Passkey sign-in is unavailable. Use your email instead.")
     let response: unknown
-    try { response = await passkeyCredential("get", await r.json()) } catch { throw new Error("Passkey sign-in was cancelled or failed. Try again or use your email.") }
+    // The plugin asks for "preferred" UV; the server refuses assertions without it, so require it up front.
+    try { response = await passkeyCredential("get", { ...await r.json(), userVerification: "required" }) } catch { throw new Error("Passkey sign-in was cancelled or failed. Try again or use your email.") }
     finish(await post("/passkey/verify-authentication", { response }))
   })
   // WebAuthn is bound to the Auth host; on a service alias the passkey button is hidden.
@@ -196,6 +197,7 @@ export function SignIn() {
   const resume = (p: Profile) => {
     setEmail(p.email)
     if (p.method === "sso") startSso(p.email)
+    else if (passwordMode) setStep({ kind: "start" }) // codes off or #password: pre-fill; the password form takes over
     else sendCode(p.email)
   }
 

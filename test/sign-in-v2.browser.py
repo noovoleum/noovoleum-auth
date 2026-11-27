@@ -53,6 +53,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return route.fulfill(json={"token": "t", "user": {"name": "Devi Pratama", "email": body["email"]}, "url": origin + "/signed-in"})
                     if path.endswith("/sign-in/social"):
                         return route.fulfill(status=400, json={"message": "Fixture response"})
+                    if path.endswith("/passkey/generate-authenticate-options"):
+                        return route.fulfill(json={"challenge": "Y2hhbGxlbmdl", "rpId": "127.0.0.1", "userVerification": "preferred", "allowCredentials": []})
                     if path.endswith("/sign-in/email"):
                         return route.fulfill(json={"twoFactorRedirect": True})
                     return route.fulfill(status=404, json={})
@@ -71,6 +73,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("No account? Ask your admin for an invite.", exact=True)).to_be_visible()
                 expect(page.get_by_role("button", name="View saved profile")).to_have_count(0)
                 expect(page.get_by_role("button", name="Sign in with a passkey")).to_be_visible()
+                page.evaluate("""() => { window.__uv = []; navigator.credentials.get = async (o) => { window.__uv.push(o.publicKey.userVerification); throw new Error("fixture") } }""")
+                page.get_by_role("button", name="Sign in with a passkey").click()
+                expect(page.get_by_text("Passkey sign-in was cancelled or failed", exact=False)).to_be_visible()
+                assert page.evaluate("window.__uv") == ["required"], page.evaluate("window.__uv")
+                page.goto("about:blank")
+                page.goto(origin + "/sign-in?" + query)
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 shot("default")
 
@@ -144,6 +152,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("heading", name="Check your email")).to_be_visible()
                 assert posts[n:] == [("/api/auth/email-otp/send-verification-otp", {"email": "devi@nusantara-energi.co.id", "type": "sign-in"})], posts[n:]
                 page.get_by_role("button", name="Use a different email").click()
+                page.goto("about:blank")
+                page.goto(origin + "/sign-in#password")
+                n = len(posts)
+                page.get_by_role("button", name="devi@nusantara-energi.co.id", exact=False).click()
+                expect(page.get_by_label("Password", exact=True)).to_be_visible()
+                expect(page.get_by_label("Email", exact=True)).to_have_value("devi@nusantara-energi.co.id")
+                assert posts[n:] == [], posts[n:]  # password mode: the saved profile pre-fills, it does not mail a code
+                page.goto("about:blank")
+                page.goto(origin + "/sign-in")
+                page.get_by_role("button", name="Sign in with another profile").click()
                 page.get_by_role("button", name="View saved profile").click()
                 page.get_by_role("button", name="Remove from this device").click()
                 assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
