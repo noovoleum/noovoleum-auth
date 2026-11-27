@@ -1,0 +1,118 @@
+name: Deploy dev
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+  publish:
+    # Immutable arm64 image for nonprod deploys (QA EKS nodes are arm64-only). Main pushes only; OIDC -> GitHubActions-NonProd.
+    # Target stage is COPY-only, so cross-arch needs no QEMU (build stage pins $BUILDPLATFORM).
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    needs: [ci]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Assume publish role (repo OIDC policy forbids third-party actions)
+        run: |
+          set -euo pipefail
+          OIDC=$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -er '.value')
+          CREDS=$(aws sts assume-role-with-web-identity \
+            --role-arn "arn:aws:iam::307946680298:role/GitHubActions-NonProd" \
+            --role-session-name "noovoleum-auth-publish-$GITHUB_SHA" \
+            --web-identity-token "$OIDC" --duration-seconds 900)
+          {
+            echo "AWS_ACCESS_KEY_ID=$(jq -er '.Credentials.AccessKeyId' <<<"$CREDS")"
+            echo "AWS_SECRET_ACCESS_KEY=$(jq -er '.Credentials.SecretAccessKey' <<<"$CREDS")"
+            echo "AWS_SESSION_TOKEN=$(jq -er '.Credentials.SessionToken' <<<"$CREDS")"
+            echo "AWS_DEFAULT_REGION=ap-southeast-1"
+          } >> "$GITHUB_ENV"
+      - name: Publish multi-arch image
+        run: |
+          set -euo pipefail
+          docker buildx create --use --driver docker-container >/dev/null
+          aws ecr get-login-password | docker login --username AWS --password-stdin 307946680298.dkr.ecr.ap-southeast-1.amazonaws.com
+          docker buildx build --platform linux/arm64 --provenance=false --sbom=false \
+            --build-arg "SOURCE_SHA=$GITHUB_SHA" --build-arg "CREATED=$(git show -s --format=%cI HEAD)" \
+            --push -t "307946680298.dkr.ecr.ap-southeast-1.amazonaws.com/noovoleum-auth:$GITHUB_SHA" .
+          aws ecr describe-images --repository-name noovoleum-auth \
+            --image-ids "imageTag=$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text
+
+  sync-nonprod:
+    # Auto-deploy nonprod: point the infra chart at the digest just published for
+    # this main commit and let ArgoCD (webhook + automated sync) roll the pods.
+    # The digest is READ BACK from ECR, not taken from build output. Mirrors the
+    # ucollect-backend-go CD: push main = nonprod deploy; production has no
+    # automated path at all (manual release job to be added with a prod env).
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    needs: [publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Assume publish role (repo OIDC policy forbids third-party actions)
+        run: |
+          set -euo pipefail
+          OIDC=$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -er '.value')
+          CREDS=$(aws sts assume-role-with-web-identity \
+            --role-arn "arn:aws:iam::307946680298:role/GitHubActions-NonProd" \
+            --role-session-name "noovoleum-auth-sync-$GITHUB_SHA" \
+            --web-identity-token "$OIDC" --duration-seconds 900)
+          {
+            echo "AWS_ACCESS_KEY_ID=$(jq -er '.Credentials.AccessKeyId' <<<"$CREDS")"
+            echo "AWS_SECRET_ACCESS_KEY=$(jq -er '.Credentials.SecretAccessKey' <<<"$CREDS")"
+            echo "AWS_SESSION_TOKEN=$(jq -er '.Credentials.SessionToken' <<<"$CREDS")"
+            echo "AWS_DEFAULT_REGION=ap-southeast-1"
+          } >> "$GITHUB_ENV"
+      - name: Bump infra chart to the published digest
+        env:
+          INFRA_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          set -euo pipefail
+          DIGEST=$(aws ecr describe-images --repository-name noovoleum-auth \
+            --image-ids "imageTag=$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text)
+          case "$DIGEST" in sha256:[0-9a-f]*) ;; *) echo "::error::registry returned bad digest: $DIGEST"; exit 1;; esac
+          git clone --quiet --depth 1 \
+            "https://x-access-token:${INFRA_TOKEN}@github.com/noovoleum/infra-deploy-nonprod.git" /tmp/infra-cd
+          cd /tmp/infra-cd
+          python3 "$GITHUB_WORKSPACE/contract/build/bump-auth-values.py" \
+            "$DIGEST" "$GITHUB_SHA" apps/noovoleum-auth/values-dev.yaml
+          git config user.name "noovoleum-auth-cd[bot]"
+          git config user.email "noovoleum-auth-cd[bot]@users.noreply.github.com"
+          git add apps/noovoleum-auth/values-dev.yaml
+          if git diff --cached --quiet; then
+            echo "nonprod already at $DIGEST; nothing to do"
+            exit 0
+          fi
+          git commit -m "chore(cd): noovoleum-auth ${DIGEST:0:19}… (source ${GITHUB_SHA:0:8})"
+          for attempt in 1 2 3 4 5; do
+            if git push origin main; then break; fi
+            [ "$attempt" -lt 5 ] || { echo "::error::push failed after retries"; exit 1; }
+            git fetch origin main && git rebase origin/main
+            sleep $((attempt * 2))
+          done
+          echo "infra main bumped; ArgoCD will sync noovoleum-auth-dev automatically"
