@@ -3260,6 +3260,12 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
   const codeLive = `select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`
   /** The console's proof that the verify step confirmed the backup codes the page received. */
   const binding = (codes: string[]) => createHash("sha256").update(JSON.stringify(codes)).digest("hex")
+  /** An account's enrolment lock as PostgreSQL lists it: one row per session holding it, so none once a request is over.
+   *  An int4 key is sign-extended to PostgreSQL's 64-bit advisory key: `objid` is its low half, `classid` 0, or
+   *  4294967295 when the hash is negative. */
+  const enrolLocks = (id: string) => q(`select 1 from pg_locks where locktype='advisory' and database=(select oid from pg_database where datname=current_database())
+    and classid=((hashtext($1)::bigint>>32)&4294967295)::oid and objid=(hashtext($1)::bigint&4294967295)::oid`, [`enroll:${id}`])
+  const sessionsOf = (id: string) => q(`select id,"expiresAt","updatedAt" from session where "userId"=$1 order by id`, [id])
   /** Run against the main proof server, which has no email sender. */
   const withoutEmail = async (f: () => Promise<void>) => { reqBase = BASE; try { await f() } finally { reqBase = base } }
   beforeAll(async () => {
@@ -3652,25 +3658,28 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     expect(mail.filter((m) => m.to === operator)).toHaveLength(0)
   })
 
-  test("two wrong enrolment codes sent at once are two wrong tries; the third locks the code", async () => {
+  test("two wrong enrolment codes sent at once are one counted try and one request refused as busy; the third wrong try locks the code", async () => {
     const { who, id, email } = await passwordless(1)
     expect((await send(who, { purpose: "enroll" })).status).toBe(200)
     const own = `noov:step-up-enroll:${id}:${await sessionOf(who)}`
     const tries = async () => (await q<{ value: string }>(`select value from verification where identifier=$1`, [own]))[0]!.value.split(":")[1]
     const code = mailedTo(email), wrong = code === "000000" ? "111111" : "000000"
-    // Both tries are in flight together: every counted write starts half a second late, so both read the code row first.
+    const enable = async () => outcome(await auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": wrong }))
+    // Both tries are in flight together: every counted write starts half a second late, so the second reaches the account
+    // while the first still holds it. The previous server let it wait and counted it too; now it is refused at once.
     await q(`create function noov_p25_late() returns trigger language plpgsql as $$ begin perform pg_sleep(0.5); return null; end $$`)
     await q(`create trigger noov_p25_late before update on verification for each statement execute function noov_p25_late()`)
     try {
-      const pair = await Promise.all([1, 2].map(() => auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": wrong })))
-      expect(pair.map((r) => r.status)).toEqual([403, 403])
-      expect(await tries()).toBe("2")
+      const pair = await Promise.all([enable(), enable()])
+      expect(pair).toContainEqual([403, "enroll_code_failed"])
+      expect(pair).toContainEqual([503, "enroll_busy"])
+      expect(await tries()).toBe("1")
     } finally {
       await q(`drop trigger if exists noov_p25_late on verification`)
       await q(`drop function if exists noov_p25_late()`)
     }
-    const third = await auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": wrong })
-    expect([third.status, (await third.json()).code, await tries()]).toEqual([403, "enroll_code_failed", "3"])
+    expect([await enable(), await tries()]).toEqual([[403, "enroll_code_failed"], "2"])
+    expect([await enable(), await tries()]).toEqual([[403, "enroll_code_failed"], "3"])
     expect(await outcome(await auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": code }))).toEqual([403, "enroll_code_locked"])
     expect((await q(`select 1 from "twoFactor" where "userId"=$1`, [id])).length).toBe(0)
   })
@@ -3767,7 +3776,8 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     const issuance = () => q(`select id,value from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [identifier])
     const before = await issuance()
     expect(before).toHaveLength(1)
-    await qa(`update session set "expiresAt"=clock_timestamp()+interval '3 seconds' where id=$1`, [own])
+    // Two seconds: well inside the five-second lock timeout the confirm's wait for the row now runs under.
+    await qa(`update session set "expiresAt"=clock_timestamp()+interval '2 seconds' where id=$1`, [own])
     const holder = await db.connect()
     let action: Promise<Response> | undefined
     try {
@@ -3833,11 +3843,13 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
         raise exception 'factor verified while its enrolment code is live'; end if; return new; end $$`)
     await q(`create trigger noov_p25_bound before update on "twoFactor" for each row execute function noov_p25_bound(${literal})`)
     try {
-      // Two confirms with the same code, sent at once: one spends it, the other has nothing left to spend.
+      // Two confirms with the same code, sent at once: one spends it. The other is refused without touching anything:
+      // the account is busy while the first is in progress, or already set up once the first has committed.
       const both = await Promise.all([1, 2].map(() => auth("/two-factor/verify-totp", { code: totp(new URL(totpURI).searchParams.get("secret")!) }, who, headers)))
-      expect(both.map((r) => r.status).sort()).toEqual([200, 401])
-      expect([both.find((r) => r.ok)!.headers.get("x-auth-enrollment-confirmed"), await outcome(both.find((r) => !r.ok)!)])
-        .toEqual(["true", [401, "UNAUTHORIZED"]])
+      const [ok, refused] = [both.filter((r) => r.ok), both.filter((r) => !r.ok)]
+      expect([ok.length, refused.length]).toEqual([1, 1])
+      expect(ok[0]!.headers.get("x-auth-enrollment-confirmed")).toBe("true")
+      expect([[503, "enroll_busy"], [403, "totp_already_set_up"]]).toContainEqual(await outcome(refused[0]!))
       expect([await q(`select verified from "twoFactor" where "userId"=$1`, [id]), await q(`select 1 from verification where identifier=$1`, [own])]).toEqual([[{ verified: true }], []])
     } finally {
       await q(`drop trigger if exists noov_p25_bound on "twoFactor"`)
@@ -4007,6 +4019,123 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     await qa(`update "twoFactor" set secret=$2 where "userId"=$1 and verified is false`, [account, await symmetricEncrypt({ key: env.BETTER_AUTH_SECRET!, data: `base32:${imported}` })])
     const confirmed = await auth("/two-factor/verify-totp", { code: totp(imported) }, who, { "x-auth-enrollment": binding(backupCodes) })
     expect([confirmed.status, confirmed.headers.get("x-auth-enrollment-confirmed")]).toEqual([200, "true"])
+  })
+
+  // ---- review r4: enrolment admission is bounded (the server's pool holds two connections), and /v1/me tells an enabled
+  // flag from a usable authenticator ----
+  test("while one request holds an account's enrolment, others for it are refused at once without a transaction, and another operator's step-up still completes", async () => {
+    const { who, id, code, confirm, factors, issuance } = await setup(8)
+    const state = async () => [await factors(), await issuance(), await sessionsOf(id)] as const
+    const before = await state()
+    const holder = await db.connect()
+    try {
+      await holder.query("begin")
+      await holder.query(`select pg_advisory_xact_lock(hashtext('enroll:'||$1))`, [id]) // that account's enrolment, in progress elsewhere
+      // Two confirms and a first step for the same account, and another operator's step-up, all while it is in flight. The
+      // previous server checked out a connection for each waiting request, spent the pool's two on them, and the step-up
+      // waited for a connection with nothing bound to release it.
+      const within = <A>(p: Promise<A>) => Promise.race([p, Bun.sleep(4_000).then(() => "still waiting" as const)])
+      const [first, second, enable, stepUp] = await Promise.all([
+        within(confirm(code).then(outcome)), within(confirm(code).then(outcome)),
+        within(auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": code }).then(outcome)),
+        within((async () => { expect((await send()).status).toBe(200); return outcome(await suspend({ suspended: true, method: "email", code: codeIn() })) })()),
+      ])
+      expect([first, second, enable]).toEqual([[503, "enroll_busy"], [503, "enroll_busy"], [503, "enroll_busy"]])
+      expect([stepUp, await banned()]).toEqual([[200, undefined], true])
+      // Nothing was written for the waiting account, and the only enrolment lock is the test's own.
+      expect(await state()).toEqual(before)
+      expect(await enrolLocks(id)).toHaveLength(1)
+      // With the ACL fence held too, the refusal still comes in under three seconds. A transaction that had been opened
+      // would have reached the fence and waited for it up to its five-second lock timeout.
+      await holder.query(`select revision from acl_revision where one for update`)
+      expect(await Promise.race([confirm(code).then(outcome), Bun.sleep(3_000).then(() => "still waiting" as const)])).toEqual([503, "enroll_busy"])
+      expect(await state()).toEqual(before)
+    } finally {
+      await holder.query("rollback").catch(() => {})
+      holder.release()
+    }
+    // The account is as it was: its confirm goes through now, and leaves no lock behind.
+    expect((await confirm(code)).status).toBe(200)
+    expect(await enrolLocks(id)).toEqual([])
+  })
+
+  test("a confirm that cannot take the ACL fence within the lock timeout is refused as busy, writes nothing and releases the account", async () => {
+    const { id, code, confirm, factors, issuance } = await setup(9)
+    const state = async () => [await factors(), await issuance(), await sessionsOf(id)] as const
+    const before = await state()
+    const holder = await db.connect()
+    let elapsed = 0
+    try {
+      await holder.query("begin")
+      await holder.query(`select revision from acl_revision where one for update`) // another account's engine write, in progress
+      const started = Date.now()
+      const refused = await Promise.race([confirm(code), Bun.sleep(9_000).then(() => null)])
+      elapsed = Date.now() - started
+      expect(refused ? await outcome(refused) : "still waiting").toEqual([503, "enroll_busy"])
+    } finally {
+      await holder.query("rollback").catch(() => {})
+      holder.release()
+    }
+    // It waited for the fence until the five-second lock timeout: no less, and not the nine seconds it was given.
+    expect(elapsed).toBeGreaterThanOrEqual(4_500)
+    expect(elapsed).toBeLessThan(9_000)
+    expect(await state()).toEqual(before)
+    expect(await enrolLocks(id)).toEqual([])
+    // Nothing is left held: the same confirm goes through.
+    expect((await confirm(code)).status).toBe(200)
+    expect(await enrolLocks(id)).toEqual([])
+  })
+
+  test("a statement that runs past the enrolment transaction's time limit is refused the same way, and the spent code rolls back with it", async () => {
+    const { who, id, secret, backupCodes, code, confirm, factors, issuance } = await setup(10)
+    const budget = () => q(`select 1 from verification where identifier=$1`, [`noov:step-up-enroll-totp:${id}`])
+    const state = async () => [await factors(), await issuance(), await budget()] as const
+    const before = await state()
+    // The factor write, the first statement after the code is spent, takes twelve seconds: past the ten-second limit.
+    await q(`create function noov_p25_slow() returns trigger language plpgsql as $$ begin perform pg_sleep(12); return null; end $$`)
+    await q(`create trigger noov_p25_slow before update on "twoFactor" for each statement execute function noov_p25_slow()`)
+    let elapsed = 0
+    try {
+      const started = Date.now()
+      expect(await outcome(await confirm(code))).toEqual([503, "enroll_busy"])
+      elapsed = Date.now() - started
+    } finally {
+      await q(`drop trigger if exists noov_p25_slow on "twoFactor"`)
+      await q(`drop function if exists noov_p25_slow()`)
+    }
+    expect(elapsed).toBeGreaterThanOrEqual(9_500)
+    // The spend went with it: the code is still live, the factor pending, no wrong code counted, and no lock left.
+    expect(await state()).toEqual(before)
+    expect(await enrolLocks(id)).toEqual([])
+    // A wrong authenticator code is still only a counted miss, and the right one then confirms; neither leaves a lock.
+    const wrong = await auth("/two-factor/verify-totp", { code: wrongTotp(secret) }, who, { "x-auth-enroll-code": code, "x-auth-enrollment": binding(backupCodes) })
+    expect([await outcome(wrong), await enrolLocks(id)]).toEqual([[401, "INVALID_CODE"], []])
+    expect((await confirm(code)).status).toBe(200)
+    expect(await enrolLocks(id)).toEqual([])
+  })
+
+  test("/v1/me says whether an enabled authenticator flag is backed by exactly one verified authenticator", async () => {
+    const me = async (who: Jar) => (await (await req(A_HOST, "/v1/me", { jar: who })).json()) as { mfaEnabled: boolean; authenticator: boolean }
+    const { who, id } = await setup(11)
+    // A pending setup is no authenticator yet.
+    expect(await me(who)).toMatchObject({ mfaEnabled: false, authenticator: false })
+    const duplicate = randomUUID()
+    try {
+      // The flag with nothing usable behind it, the state an old route or a restore can leave...
+      await qa(`update "user" set "twoFactorEnabled"=true where id=$1`, [id])
+      expect(await me(who)).toMatchObject({ mfaEnabled: true, authenticator: false })
+      // ...and with two verified factors, which a step-up refuses as well.
+      await qa(`update "twoFactor" set verified=true where "userId"=$1`, [id])
+      await qa(`insert into "twoFactor"(id,secret,"backupCodes","userId",verified) select $1,secret,"backupCodes","userId",true from "twoFactor" where "userId"=$2`, [duplicate, id])
+      expect(await me(who)).toMatchObject({ mfaEnabled: true, authenticator: false })
+      await q(`delete from "twoFactor" where id=$1`, [duplicate])
+      expect(await me(who)).toMatchObject({ mfaEnabled: true, authenticator: true })
+    } finally {
+      await q(`delete from "twoFactor" where "userId"=$1`, [id])
+      await qa(`update "user" set "twoFactorEnabled"=false where id=$1`, [id])
+    }
+    // The operator's enrolled authenticator from the proofs above.
+    expect(await me(jar)).toMatchObject({ mfaEnabled: true, authenticator: true })
   })
 })
 

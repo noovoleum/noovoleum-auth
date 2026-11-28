@@ -79,8 +79,11 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           const platform = orgs.find((o) => o.id === pin)
           const permissions = new Set(await platformPermissions(user.id, c, entries))
           // Membership is a label, not an override for a restricted ceiling.
+          // `mfaEnabled` is the account's flag. `authenticator` is what an authenticator step-up needs besides it (engine.ts:
+          // exactly one verified factor). The flag without one is a state the console cannot repair itself, so it says so.
           const mfaEnabled = !!(await c.query(`select 1 from "user" where id=$1 and "twoFactorEnabled" is true`,[user.id])).rowCount
-          return { user, orgs, mfaEnabled, platformOwner: platform?.role.split(",").some((role) => role.trim() === "platform_owner") ?? false,
+          const authenticator = (await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true limit 2`,[user.id])).rows.length === 1
+          return { user, orgs, mfaEnabled, authenticator, platformOwner: platform?.role.split(",").some((role) => role.trim() === "platform_owner") ?? false,
             platformDeveloper: platform?.role.split(",").some((role) => role.trim() === "platform_developer") ?? false,
             appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
             settingsRead: permissions.has("auth:settings:read"), auditRead: permissions.has("auth:audit:read"),

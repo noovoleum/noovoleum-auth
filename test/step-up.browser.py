@@ -55,8 +55,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
-                # What the server would answer about this operator and this installation.
-                state = {"mfa": True, "email": True, "accounts": [], "fail": None, "send": None, "enable": None, "verify": None}
+                # What the server would answer about this operator and this installation. `enable` / `verify` are one reply, or a
+                # list of them consumed one per request (the default success once the list is empty). `usable` is False for an
+                # account whose authenticator flag is on with no authenticator that can confirm anything.
+                state = {"mfa": True, "email": True, "accounts": [], "usable": True, "fail": None, "send": None, "enable": None, "verify": None}
                 user = {"id": "user-1", "name": "Nara Putri", "email": "nara@nusantara.example", "suspended": False, "memberships": [], "apps": [], "sessions": []}
                 patches, sends, enables, verifies = [], [], [], []
 
@@ -64,7 +66,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     page.route(pattern, lambda r: r.fulfill(status=status, json=body))
 
                 page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "platformAdmin": False}, "orgs": [ORG],
-                                                                     "userRead": True, "userManage": True, "sessionRead": True, "sessionRevoke": True, "mfaEnabled": state["mfa"]}))
+                                                                     "userRead": True, "userManage": True, "sessionRead": True, "sessionRevoke": True,
+                                                                     "mfaEnabled": state["mfa"], "authenticator": state["mfa"] and state["usable"]}))
                 page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": ISSUER, "sso": False, "ssoProvider": "authentik", "emailCode": state["email"],
                                                                     "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
                 fixture("**/v1/setup", {"code": "not_found"}, 404)
@@ -90,6 +93,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 page.route("**/v1/step-up/email-code", send_code)
 
+                def reply(key):
+                    """The fixture's next answer for a route: itself, or the first of a list that is consumed one per request."""
+                    answer = state[key]
+                    if isinstance(answer, list):
+                        return answer.pop(0) if answer else None
+                    return answer
+
                 def auth(r):
                     path = urlsplit(r.request.url).path
                     if path.endswith("/list-accounts"):
@@ -97,11 +107,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if path.endswith("/two-factor/enable"):
                         # The action's own body, and the mailed enrolment code the server asks for without a password.
                         enables.append((r.request.post_data_json, r.request.headers.get("x-auth-enroll-code")))
-                        return r.fulfill(**state["enable"]) if state["enable"] else r.fulfill(
+                        answer = reply("enable")
+                        return r.fulfill(**answer) if answer else r.fulfill(
                             json={"method": "totp", "totpURI": "otpauth://totp/Noovoleum?secret=NOT-A-CREDENTIAL", "backupCodes": BACKUP_CODES})
                     if path.endswith("/two-factor/verify-totp"):
                         verifies.append(r.request.headers.get("x-auth-enroll-code"))
-                        return r.fulfill(**state["verify"]) if state["verify"] else r.fulfill(json={}, headers={"x-auth-enrollment-confirmed": "true"})
+                        answer = reply("verify")
+                        return r.fulfill(**answer) if answer else r.fulfill(json={}, headers={"x-auth-enrollment-confirmed": "true"})
                     return r.fulfill(status=404, json={})
 
                 page.route("**/api/auth/**", auth)
@@ -232,7 +244,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 6. Account security, an account with no local password: a session alone is not enough. The enrolment
                 #    needs the code mailed to this session, on the step that starts it and on the one that confirms it.
-                state.update(email=True)
+                state.update(email=True, usable=True)
                 page.goto(origin + "/account/security")
                 setup = page.get_by_role("button", name="Set up authenticator", exact=True)
                 expect(setup).to_be_enabled()
@@ -268,37 +280,95 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("alert").filter(has_text="That emailed code isn’t right. Check it and try again.")).to_be_visible()
                 expect(mailed).to_have_value("")
                 assert enables == [({}, ENROL_CODE)], enables
-                # A setup that no longer matches the account (none pending, or two) is refused in plain words too.
-                state["enable"] = {"status": 409, "json": {"code": "enrollment_changed", "message": "Authenticator setup changed."}}
+                key = page.get_by_label("Setup key", exact=True)
+                verify = page.get_by_role("button", name="Verify setup", exact=True)
+                typed_code = page.get_by_label("Authenticator code", exact=True)
+                restarted = "That setup no longer matched your account, so a new one was started. Add its key to your authenticator app."
+                # A setup that no longer matches the account is no reason to reload: the page drops what it had and runs the
+                # first step once more by itself. A page left behind (its setup replaced or finished elsewhere) is repaired.
+                state["enable"] = [problem("enrollment_changed", 409)]  # once; the account answers normally after that
                 mailed.press_sequentially(ENROL_CODE)
-                expect(page.get_by_role("alert").filter(has_text="The authenticator setup changed since this page loaded. Reload Account security before trying again.")).to_be_visible()
-                expect(page.get_by_label("Setup key", exact=True)).to_have_count(0)
-                state["enable"] = None
-                mailed.press_sequentially(ENROL_CODE)
-                expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
+                expect(page.get_by_role("status").filter(has_text=restarted)).to_be_visible()
+                expect(key).to_have_value("NOT-A-CREDENTIAL")
+                assert enables[-2:] == [({}, ENROL_CODE), ({}, ENROL_CODE)], enables
+                assert not [t for t in page.get_by_role("alert").all_inner_texts() if t.strip()]
+                shot("account-security-setup-restarted")
+                # The same at the confirming step: the stale setup goes, and the first step runs again with the code it kept.
+                state["verify"] = [problem("enrollment_changed", 409)]
+                typed_code.fill(CODE)
+                verify.click()
+                expect(page.get_by_role("status").filter(has_text=restarted)).to_be_visible()
+                expect(key).to_have_value("NOT-A-CREDENTIAL")
+                assert [enables[-1], verifies[-1]] == [({}, ENROL_CODE), ENROL_CODE], (enables, verifies)
+                # Another page is working on this account right now: wait a moment. The setup stays as it is.
+                state["verify"] = problem("enroll_busy", 503)
+                typed_code.fill(CODE)
+                verify.click()
+                expect(page.get_by_role("alert").filter(has_text="Authenticator setup is already in progress. Try again in a moment.")).to_be_visible()
+                expect(key).to_have_value("NOT-A-CREDENTIAL")
                 # Too many wrong authenticator codes: the account waits a few minutes, and the setup stays as it is.
-                state["verify"] = {"status": 429, "json": {"code": "enroll_totp_limit", "message": "Too many wrong authenticator codes. Wait a few minutes, then try again."}}
-                page.get_by_label("Authenticator code", exact=True).fill("000000")
-                page.get_by_role("button", name="Verify setup", exact=True).click()
+                state["verify"] = problem("enroll_totp_limit", 429)
+                typed_code.fill("000000")
+                verify.click()
                 expect(page.get_by_role("alert").filter(has_text="Too many wrong authenticator codes. Wait a few minutes, then try again.")).to_be_visible()
-                expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
+                expect(key).to_have_value("NOT-A-CREDENTIAL")
                 expect(page.get_by_role("button", name="Send code", exact=True)).to_have_count(0)  # no new mailed code is asked for
                 shot("account-security-enrol-totp-limit")
-                # Confirmed in another tab meanwhile: the page says so and drops the stale setup; a new setup confirms.
-                state["verify"] = {"status": 403, "json": {"code": "totp_already_set_up", "message": "This authenticator is already set up."}}
-                page.get_by_label("Authenticator code", exact=True).fill(CODE)
-                page.get_by_role("button", name="Verify setup", exact=True).click()
-                expect(page.get_by_role("alert").filter(has_text="This authenticator is already set up. Reload Account security to check it.")).to_be_visible()
-                expect(page.get_by_label("Setup key", exact=True)).to_have_count(0)
-                expect(page.get_by_role("button", name="Set up authenticator", exact=True)).to_be_visible()
+                # Confirmed in another tab meanwhile: the page says so and drops the stale setup.
+                state["verify"] = problem("totp_already_set_up", 403)
+                typed_code.fill(CODE)
+                verify.click()
+                already = page.get_by_role("alert").filter(has_text="This authenticator is already set up. Reload Account security to check it.")
+                expect(already).to_be_visible()
+                expect(key).to_have_count(0)
+                expect(setup).to_be_visible()
                 shot("account-security-already-set-up")
-                state["verify"] = None
-                mailed.press_sequentially(ENROL_CODE)  # the first step again: the mailed code starts a new setup
-                expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
-                page.get_by_label("Authenticator code", exact=True).fill(CODE)
-                page.get_by_role("button", name="Verify setup", exact=True).click()
+                # The account has its authenticator now, so the server also refuses to start another setup for it. The page
+                # says the same thing (not "check your password"), and a reload reads the account again: nothing to set up.
+                state.update(verify=None, mfa=True, enable=problem("TOTP_ALREADY_ENABLED", 400))
+                mailed.press_sequentially(ENROL_CODE)
+                expect(already).to_be_visible()
+                page.reload()
+                expect(page.get_by_text("Authenticator enabled.", exact=True)).to_be_visible()
+                expect(setup).to_have_count(0)
+                # A setup the account cannot start is not a page left behind. The page tries the first step once more, then
+                # says so and offers nothing to reload or retry. A reload sends the same two requests and ends here again.
+                support = page.get_by_role("alert").filter(has_text="We can’t set up an authenticator on this account right now. Contact support.")
+                state.update(mfa=False, enable=problem("enrollment_changed", 409))
+                page.goto(origin + "/account/security")
+                before = len(enables)
+                mailed.press_sequentially(ENROL_CODE)
+                expect(support).to_be_visible()
+                expect(setup).to_have_count(0)
+                expect(page.get_by_label("Email code", exact=True)).to_have_count(0)
+                expect(page.get_by_text("Reload", exact=False)).to_have_count(0)
+                assert enables[before:] == [({}, ENROL_CODE)] * 2, enables
+                shot("account-security-contact-support")
+                page.reload()
+                expect(page.get_by_text("We’ll email a 6-digit code to", exact=False)).to_be_visible()
+                mailed.press_sequentially(ENROL_CODE)
+                expect(support).to_be_visible()
+                expect(setup).to_have_count(0)
+                assert enables[before:] == [({}, ENROL_CODE)] * 4, enables
+                # The account's flag says an authenticator is enabled while it has none that can confirm anything: the same
+                # sentence, where the page used to say "Authenticator enabled." with nothing to set up.
+                state.update(mfa=True, usable=False, enable=None)
+                page.reload()
+                expect(support).to_be_visible()
+                expect(page.get_by_text("Authenticator enabled.", exact=True)).to_have_count(0)
+                expect(setup).to_have_count(0)
+                assert len(enables) == before + 4, enables
+                # An account that can enrol: the first step, then the confirming one, shows the backup codes.
+                state.update(mfa=False, usable=True)
+                page.goto(origin + "/account/security")
+                mailed.press_sequentially(ENROL_CODE)
+                expect(key).to_have_value("NOT-A-CREDENTIAL")
+                typed_code.fill(CODE)
+                verify.click()
                 expect(page.get_by_text(BACKUP_CODES[0], exact=True)).to_be_visible()
-                assert verifies == [ENROL_CODE, ENROL_CODE, ENROL_CODE], verifies  # the same code goes with every step that confirms the enrolment
+                assert enables[-1] == ({}, ENROL_CODE), enables
+                # Every step that tried to confirm the enrolment carried the code the first step was given.
+                assert verifies == [ENROL_CODE] * 5, verifies
                 assert sends[-1] == ("POST", {"purpose": "enroll"}), sends
                 # With a password, the provider asks for it and no code is mailed.
                 state["accounts"] = [{"providerId": "credential"}]
@@ -308,7 +378,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.get_by_label("Your password", exact=True).fill("fixture-only-password")
                 expect(setup).to_be_enabled()
                 setup.click()
-                expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
+                expect(key).to_have_value("NOT-A-CREDENTIAL")
                 assert enables[-1] == ({"password": "fixture-only-password"}, None), enables
                 # Without a password and without email codes there is no way to enrol: the page says so.
                 state.update(accounts=[], email=False)
@@ -318,6 +388,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert len(sends) == 3, sends
                 assert not errors, errors
                 context.close()
-                print(f"PASS step-up {width}px {theme}: authenticator and email methods, refusals, single-method, unavailable, enrolment by mailed code, its wrong-code budget and its stale-setup refusals", flush=True)
+                print(f"PASS step-up {width}px {theme}: authenticator and email methods, refusals, single-method, unavailable, enrolment by mailed code, its wrong-code budget, a busy account, a setup the page restarts by itself, and an account to refer to support", flush=True)
     finally:
         server.shutdown()
