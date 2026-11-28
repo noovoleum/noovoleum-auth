@@ -82,7 +82,8 @@ export function AccountSecurity() {
   const emailed = accounts.isSuccess && !hasPassword && AsyncResult.isSuccess(meta) && !!meta.value.emailCode
   const noEmail = accounts.isSuccess && !hasPassword && AsyncResult.isSuccess(meta) && !meta.value.emailCode
   // Without a password the server wants the code mailed to this session on both steps (server guards.ts). It is spent
-  // only once the authenticator is verified, so the code that started the setup is kept for the step that confirms it.
+  // by the step that confirms the setup (before the authenticator is written), so the code that started it is kept for
+  // that step.
   const mail = useMailedCode("enroll")
   const [setup, setSetup] = useState<{totpURI: string; backupCodes: string[]}>()
   const [confirmed, setConfirmed] = useState(false)
@@ -112,14 +113,17 @@ export function AccountSecurity() {
         body: JSON.stringify(setup ? { code: fields.get("code") } : hasPassword ? { password: fields.get("password") } : {}),
       })
       const body = await res.json().catch(() => ({})) as { code?: string; totpURI?: string; backupCodes?: string[] }
-      // The mailed code lives until the authenticator is verified. Expired, used, or wrong three times: start again.
+      // The mailed code is spent by the step that confirms the setup. Expired, used, or wrong three times: start again.
       const refusals: Record<string, string> = {
         enroll_code_required: "That emailed code has expired or was used. Send a new code and try again.",
         enroll_code_failed: "That emailed code isn’t right. Check it and try again.",
         enroll_code_locked: "Too many wrong tries. Send a new code.",
       }
-      const refusal = emailed ? refusals[body.code ?? ""] : undefined
-      if (refusal) { setSetup(undefined); setEnrol(""); setAttempt((n) => n + 1) }
+      // Too many wrong authenticator codes: the account waits a few minutes; the setup itself is still pending.
+      const waits: Record<string, string> = { enroll_totp_limit: "Too many wrong authenticator codes. Wait a few minutes, then try again." }
+      const startOver = emailed ? refusals[body.code ?? ""] : undefined
+      const refusal = startOver || waits[body.code ?? ""]
+      if (startOver) { setSetup(undefined); setEnrol(""); setAttempt((n) => n + 1) }
       if (!refusal && setup && (res.status === 409 || (res.ok && res.headers.get("x-auth-enrollment-confirmed") !== "true"))) {
         setSetup(undefined); setEnrol("")
         throw new Error("Could not confirm these backup codes. Reload Account security to check your setup before trying again.")

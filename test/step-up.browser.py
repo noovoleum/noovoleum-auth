@@ -56,7 +56,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
                 # What the server would answer about this operator and this installation.
-                state = {"mfa": True, "email": True, "accounts": [], "fail": None, "send": None, "enable": None}
+                state = {"mfa": True, "email": True, "accounts": [], "fail": None, "send": None, "enable": None, "verify": None}
                 user = {"id": "user-1", "name": "Nara Putri", "email": "nara@nusantara.example", "suspended": False, "memberships": [], "apps": [], "sessions": []}
                 patches, sends, enables, verifies = [], [], [], []
 
@@ -101,7 +101,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             json={"method": "totp", "totpURI": "otpauth://totp/Noovoleum?secret=NOT-A-CREDENTIAL", "backupCodes": BACKUP_CODES})
                     if path.endswith("/two-factor/verify-totp"):
                         verifies.append(r.request.headers.get("x-auth-enroll-code"))
-                        return r.fulfill(json={}, headers={"x-auth-enrollment-confirmed": "true"})
+                        return r.fulfill(**state["verify"]) if state["verify"] else r.fulfill(json={}, headers={"x-auth-enrollment-confirmed": "true"})
                     return r.fulfill(status=404, json={})
 
                 page.route("**/api/auth/**", auth)
@@ -165,10 +165,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(confirm.get_by_label("Authenticator code")).to_have_count(0)
                 expect(confirm.get_by_text(f"We’ll email a 6-digit code to {EMAIL}. It expires in 5 minutes; three wrong tries", exact=False)).to_be_visible()
                 shot("step-up-email-before-send")
-                # A refusal to send is said in plain words and leaves the dialog usable.
+                # A refusal to send is said in plain words and leaves the dialog usable. The wait may belong to an earlier
+                # dialog, which showed no countdown here, so the sentence names none.
                 state["send"] = problem("step_up_send_limit", 429)
                 confirm.get_by_role("button", name="Send code", exact=True).click()
-                expect(confirm.get_by_role("alert").filter(has_text="A code was just sent. Wait for the countdown before sending another.")).to_be_visible()
+                expect(confirm.get_by_role("alert").filter(has_text="Too many codes sent. Wait a few seconds, then send a new code.")).to_be_visible()
+                expect(confirm.get_by_text("Resend code in", exact=False)).to_have_count(0)
                 state["send"] = None
                 with page.expect_request("**/v1/step-up/email-code") as request:
                     confirm.get_by_role("button", name="Send code", exact=True).click()
@@ -269,10 +271,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state["enable"] = None
                 mailed.press_sequentially(ENROL_CODE)
                 expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
+                # Too many wrong authenticator codes: the account waits a few minutes, and the setup stays as it is.
+                state["verify"] = {"status": 429, "json": {"code": "enroll_totp_limit", "message": "Too many wrong authenticator codes. Wait a few minutes, then try again."}}
+                page.get_by_label("Authenticator code", exact=True).fill("000000")
+                page.get_by_role("button", name="Verify setup", exact=True).click()
+                expect(page.get_by_role("alert").filter(has_text="Too many wrong authenticator codes. Wait a few minutes, then try again.")).to_be_visible()
+                expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
+                expect(page.get_by_role("button", name="Send code", exact=True)).to_have_count(0)  # no new mailed code is asked for
+                shot("account-security-enrol-totp-limit")
+                state["verify"] = None
                 page.get_by_label("Authenticator code", exact=True).fill(CODE)
                 page.get_by_role("button", name="Verify setup", exact=True).click()
                 expect(page.get_by_text(BACKUP_CODES[0], exact=True)).to_be_visible()
-                assert verifies == [ENROL_CODE], verifies  # the same code goes with the step that confirms the enrolment
+                assert verifies == [ENROL_CODE, ENROL_CODE], verifies  # the same code goes with every step that confirms the enrolment
                 assert sends[-1] == ("POST", {"purpose": "enroll"}), sends
                 # With a password, the provider asks for it and no code is mailed.
                 state["accounts"] = [{"providerId": "credential"}]
@@ -292,6 +303,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert len(sends) == 3, sends
                 assert not errors, errors
                 context.close()
-                print(f"PASS step-up {width}px {theme}: authenticator and email methods, refusals, single-method, unavailable, enrolment by mailed code", flush=True)
+                print(f"PASS step-up {width}px {theme}: authenticator and email methods, refusals, single-method, unavailable, enrolment by mailed code and its wrong-code budget", flush=True)
     finally:
         server.shutdown()

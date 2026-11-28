@@ -16,7 +16,8 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "step_up_locked") throw new Error("Too many wrong tries. Send a new code.")
     if (code === "step_up_replayed") throw new Error("That authenticator code was already used. Wait for the next one.")
     if (code === "step_up_email_unavailable") throw new Error("Email codes aren’t available here. Use your authenticator app.")
-    if (code === "step_up_send_limit") throw new Error("A code was just sent. Wait for the countdown before sending another.")
+    // The 30 s wait may belong to an earlier dialog or page, which showed no countdown.
+    if (code === "step_up_send_limit") throw new Error("Too many codes sent. Wait a few seconds, then send a new code.")
     if (code === "step_up_send_budget") throw new Error("Too many codes were sent to this address in 15 minutes. Try again later.")
     if (code === "sessions_remain") throw new Error("Retry suspension to end the remaining sessions before reactivating.")
     if (res.status === 429) throw new Error("Too many attempts. Try again in five minutes.")

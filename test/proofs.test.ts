@@ -819,8 +819,8 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
       throw new Error("No fresh fixture TOTP within 65 seconds")
     }
     const {period, proof: credentials} = await fresh()
-    // A wrong code is refused and is not the fresh one.
-    const wrongCode = await write(`${user}/developer`,{enabled:true,method:"totp",code:otp(period)==="000000" ? "111111" : "000000"})
+    // A wrong code is refused and is not the fresh one: it is none of the codes the verifier accepts for the periods around it.
+    const wrongCode = await write(`${user}/developer`,{enabled:true,method:"totp",code:["000000","111111","222222"].find((c) => ![period-1,period,period+1].some((p) => otp(p) === c))!})
     expect([wrongCode.status, (await wrongCode.json()).code]).toEqual([403,"step_up_failed"])
     expect((await write(`${user}/developer`,{enabled:true,...credentials})).status).toBe(200)
     expect((await req(host,"/v1/developer/docs",{jar:target})).status).toBe(200)
@@ -3222,6 +3222,34 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
   }
   const totp = (encoded: string, period?: number) => hotp(Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2))), period)
+  /** A six-digit code the verifier refuses for every period around now (p-1..p+1): never the right one by accident. */
+  const wrongTotp = (secret: string) => {
+    const now = Math.floor(Date.now() / 30_000)
+    const accepted = new Set([now - 1, now, now + 1].map((p) => totp(secret, p)))
+    return ["000000", "111111", "222222"].find((c) => !accepted.has(c))!
+  }
+  const sessionOf = async (who: Jar) => ((await (await req(A_HOST, "/api/auth/get-session", { jar: who })).json()).session as { id: string }).id
+  /** Every send leaves a record that is its session's 30 s cooldown (r2 C4): move those of this user out of the way.
+   *  (The issuance rows go along, which is where the previous server kept that cooldown.) */
+  const pastCooldown = (userId: string) => q(`update verification set "createdAt"=clock_timestamp()-interval '31 seconds' where starts_with(identifier,$1) or starts_with(identifier,$2)`,
+    [`noov:step-up-send:${userId}`, `noov:step-up-enroll:${userId}:`])
+  /** A fresh account that signs in once with a password and then loses it: the passwordless state of an SSO, linked or
+   *  passkey account, with a live session to enrol from. */
+  const passwordless = async (n: number) => {
+    const email = `p25-code-${hex}-${n}@noov.test`, id = await cli("user", email, `P25 Code Only ${n}`)
+    const who = await signIn(A_HOST, email)
+    await qa(`delete from account where "userId"=$1 and "providerId"='credential'`, [id])
+    return { who, id, email }
+  }
+  /** Wait until a backend is blocked by `pid` inside a statement that looks like `statement` (default: any). */
+  const blockedBy = async (pid: number, statement = "%") => {
+    for (let n = 0; ; n++) {
+      const waiting = await q(`select 1 from pg_stat_activity where datname=current_database() and $1=any(pg_blocking_pids(pid)) and query like $2`, [pid, statement])
+      if (waiting.length) return
+      if (n > 2000) throw new Error("the request never waited for the test's lock")
+      await Bun.sleep(5)
+    }
+  }
   /** The console's proof that the verify step confirmed the backup codes the page received. */
   const binding = (codes: string[]) => createHash("sha256").update(JSON.stringify(codes)).digest("hex")
   /** Run against the main proof server, which has no email sender. */
@@ -3353,6 +3381,56 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     expect(mail).toHaveLength(5)
   })
 
+  test("the 15-minute budget is a trailing window: a burst at the edge of the old fixed window is refused", async () => {
+    // Nine browsers of one account. The first five codes went out together. It is now 15 minutes and a second after the
+    // first of them, and one minute and a second after the other four.
+    const browsers: Jar[] = []
+    for (let n = 0; n < 9; n++) browsers.push(await signIn(A_HOST, operator))
+    for (const who of browsers.slice(0, 5)) expect((await send(who)).status).toBe(200)
+    const budget = `noov:step-up-send:${operatorId}`
+    const [first] = await q<{ id: string }>(`select id from verification where identifier=$1 order by "createdAt",id limit 1`, [budget])
+    await q(`update verification set "createdAt"="createdAt"-case when id=$2 then interval '15 minutes 1 second' else interval '1 minute 1 second' end,
+      "expiresAt"="expiresAt"-case when id=$2 then interval '15 minutes 1 second' else interval '1 minute 1 second' end where identifier=$1`, [budget, first!.id])
+    // Four of the five are still inside the trailing 15 minutes: one more code fits, then the budget is spent.
+    expect((await send(browsers[5]!)).status).toBe(200)
+    for (const who of browsers.slice(6)) expect(await outcome(await send(who))).toEqual([429, "step_up_send_budget"])
+    expect(mail).toHaveLength(6)
+  })
+
+  test("the 30-second cooldown outlives the code it mailed", async () => {
+    expect((await send()).status).toBe(200)
+    expect((await suspend({ suspended: true, method: "email", code: codeIn() })).status).toBe(200)
+    expect(await codeRows()).toEqual([]) // the code is gone with the action
+    expect(await outcome(await send())).toEqual([429, "step_up_send_limit"]) // the record of its send is not
+    expect(mail).toHaveLength(1)
+    expect((await send(await signIn(A_HOST, operator))).status).toBe(200) // and it is that session's own
+  })
+
+  test("a session that expires while its code request waits to reserve does not spend the send budget", async () => {
+    const who = await signIn(A_HOST, operator), own = await sessionOf(who)
+    // Live for two more seconds only: it runs out while the request below waits for the reservation's lock. (It cannot
+    // be expired there by a fixture write: a write on `session` takes that same lock.)
+    await qa(`update session set "expiresAt"=clock_timestamp()+interval '2 seconds' where id=$1`, [own])
+    const holder = await db.connect()
+    let pending: Promise<Response> | undefined
+    try {
+      // The request has looked its session up, live, and now waits for the reservation's lock.
+      await holder.query("begin")
+      await holder.query("select revision from acl_revision where one for update")
+      const { rows: [{ pid }] } = await holder.query("select pg_backend_pid() pid")
+      pending = send(who)
+      void pending.catch(() => {})
+      await blockedBy(pid)
+      const left = (await q<{ left: number }>(`select extract(epoch from "expiresAt"-clock_timestamp())::float8 left from session where id=$1`, [own]))[0]!.left
+      expect(left).toBeGreaterThan(0) // seen while the session was still live
+      await Bun.sleep(Math.ceil(left * 1000) + 100)
+      expect(await q(`select 1 from session where id=$1 and "expiresAt">clock_timestamp()`, [own])).toEqual([])
+      await holder.query("rollback")
+    } finally { await holder.query("rollback").catch(() => {}); holder.release() }
+    expect(await outcome(await pending!)).toEqual([401, "unauthorized"])
+    expect([mail.length, (await q(`select 1 from verification where starts_with(identifier,$1)`, [`noov:step-up-send:${operatorId}`])).length]).toEqual([0, 0])
+  })
+
   test("a send the mail service refuses leaves no live code, even after a wrong try rewrote it meanwhile", async () => {
     let arrive!: () => void, release!: () => void
     const arrived = new Promise<void>((ok) => { arrive = ok }), gate = new Promise<void>((ok) => { release = ok })
@@ -3374,36 +3452,68 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
 
   test("an emailed code that expires while its action commits confirms nothing", async () => {
     expect((await send()).status).toBe(200)
-    const code = codeIn()
-    // Hold the commit between its recheck and the consume: every delete on `verification` (where the code is spent)
-    // now starts 1.5 s late, and in that time the code is expired directly in the database.
-    await q(`create function noov_p25_hold() returns trigger language plpgsql as $$ begin perform pg_sleep(1.5); return null; end $$`)
-    await q(`create trigger noov_p25_hold before delete on verification for each statement execute function noov_p25_hold()`)
+    const own = `noov:step-up-email:${operatorId}:${sid}`
+    // One counted attempt first, so that the action below does not delete anything before its issuance does.
+    expect(await outcome(await suspend({ suspended: true, method: "email", code: "000000" }))).toEqual([403, "step_up_failed"])
+    // Live for three more seconds only. The issuance DELETE itself is then held at a test-controlled point: a BEFORE
+    // STATEMENT trigger on `verification` waits on an advisory lock the test holds. It runs before the statement has
+    // looked at a single row, so what the DELETE's own WHERE clause sees is decided after the gate opens (r2 C8).
+    await q(`update verification set "expiresAt"=clock_timestamp()+interval '3 seconds' where identifier=$1`, [own])
+    await q(`create function noov_p25_gate() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(42525); return null; end $$`)
+    await q(`create trigger noov_p25_gate before delete on verification for each statement execute function noov_p25_gate()`)
+    const gate = await db.connect()
+    let action: Promise<Response> | undefined
     try {
-      const action = suspend({ suspended: true, method: "email", code })
-      // The action commits its counted try first; the committing transaction then takes the revision lock.
-      for (let n = 0; !(await q(`select 1 from verification where identifier=$1`, [`noov:step-up-attempt:${operatorId}`])).length; n++) {
-        if (n > 400) throw new Error("the attempt was never counted")
-        await Bun.sleep(5)
-      }
-      const probe = await db.connect()
-      try {
-        for (let n = 0; ; n++) {
-          let held = false
-          try { await probe.query("begin"); await probe.query("select revision from acl_revision where one for update nowait"); await probe.query("commit") }
-          catch { held = true; await probe.query("rollback").catch(() => {}) }
-          if (held) break
-          if (n > 400) throw new Error("the commit never took the revision lock")
-          await Bun.sleep(2)
-        }
-      } finally { probe.release() }
-      await Bun.sleep(60)
-      await qa(`update verification set "expiresAt"=clock_timestamp()-interval '1 second' where identifier=$1`, [`noov:step-up-email:${operatorId}:${sid}`])
+      await gate.query("select pg_advisory_lock(42525)")
+      const { rows: [{ pid }] } = await gate.query("select pg_backend_pid() pid")
+      action = suspend({ suspended: true, method: "email", code: codeIn() })
+      void action.catch(() => {}) // Observed below after the gate opens, including on fixture failure.
+      await blockedBy(pid, "delete from verification where id=%")
+      // The action was still looking at a live code, or the refusal below would say nothing about the delete.
+      const left = (await q<{ left: number }>(`select extract(epoch from "expiresAt"-clock_timestamp())::float8 left from verification where identifier=$1`, [own]))[0]!.left
+      expect(left).toBeGreaterThan(0)
+      // The code runs out while the delete cannot look yet.
+      await Bun.sleep(Math.ceil(left * 1000) + 100)
+      expect(await q(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [own])).toEqual([])
+      await gate.query("select pg_advisory_unlock(42525)")
+      expect(await outcome(await action)).toEqual([403, "step_up_required"])
+      expect([await banned(), mail.length, (await codeRows()).length]).toEqual([false, 1, 1]) // refused, and not consumed
+    } finally {
+      await gate.query("select pg_advisory_unlock(42525)").catch(() => {})
+      gate.release()
+      await action?.catch(() => {})
+      await q(`drop trigger if exists noov_p25_gate on verification`)
+      await q(`drop function if exists noov_p25_gate()`)
+    }
+  })
+
+  test("an emailed code that expires while its action waits for another transaction's lock on the code row confirms nothing", async () => {
+    expect((await send()).status).toBe(200)
+    const own = `noov:step-up-email:${operatorId}:${sid}`
+    await q(`update verification set "expiresAt"=clock_timestamp()+interval '3 seconds' where identifier=$1`, [own])
+    const holder = await db.connect()
+    let action: Promise<Response> | undefined
+    try {
+      // A lock and nothing else. A statement that waited on a lock-only holder is not re-checked against its WHERE
+      // clause when the lock is released: only a lock taken before the delete, and the delete's own expiry test after
+      // it, refuse here (r2 #3).
+      await holder.query("begin")
+      await holder.query(`select id from verification where identifier=$1 for update`, [own])
+      const { rows: [{ pid }] } = await holder.query("select pg_backend_pid() pid")
+      action = suspend({ suspended: true, method: "email", code: codeIn() })
+      void action.catch(() => {})
+      await blockedBy(pid)
+      const left = (await q<{ left: number }>(`select extract(epoch from "expiresAt"-clock_timestamp())::float8 left from verification where identifier=$1`, [own]))[0]!.left
+      expect(left).toBeGreaterThan(0) // seen while the code was still live
+      await Bun.sleep(Math.ceil(left * 1000) + 100)
+      expect(await q(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [own])).toEqual([])
+      await holder.query("rollback")
       expect(await outcome(await action)).toEqual([403, "step_up_required"])
       expect([await banned(), mail.length, (await codeRows()).length]).toEqual([false, 1, 1])
     } finally {
-      await q(`drop trigger if exists noov_p25_hold on verification`)
-      await q(`drop function if exists noov_p25_hold()`)
+      await holder.query("rollback").catch(() => {})
+      holder.release()
+      await action?.catch(() => {})
     }
   })
 
@@ -3420,14 +3530,22 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     expect([await banned(), (await codeRows()).length]).toEqual([true, 0])
   })
 
-  test("a code request and a step-up leave a session that is due for renewal exactly as it is, and never remove an expired one", async () => {
+  test("a code request and a step-up leave a session that is due for renewal exactly as it is, never remove an expired one, and an ordinary engine route still renews it", async () => {
     const sessions = () => q(`select id,"expiresAt","updatedAt" from session where "userId"=$1 order by id`, [operatorId])
-    // Past the daily renewal age (7 days, extended once a day while used): Better Auth's own session lookup would renew it.
+    // Past the daily renewal age (7 days, extended once a day while used): Better Auth's own session lookup renews it.
     await qa(`update session set "expiresAt"=clock_timestamp()+interval '6 days'-interval '1 minute' where "userId"=$1`, [operatorId])
     const aged = await sessions()
     expect((await send()).status).toBe(200)
     expect((await suspend({ suspended: false, method: "email", code: codeIn() })).status).toBe(200)
     expect(await sessions()).toEqual(aged)
+    // An ordinary engine route keeps that lookup (r2 C2): a console used only through the engine must not end seven
+    // days after sign-in. The capability check that follows is this operator's business; the lookup comes first.
+    expect((await req(A_HOST, `/v1/engine/users/${targetId}`, { jar })).status).toBe(403)
+    const renewed = await sessions()
+    expect(renewed.map((row) => row.id)).toEqual(aged.map((row) => row.id))
+    expect(renewed.find((row) => row.id === sid)!.expiresAt.getTime()).toBeGreaterThan(aged.find((row) => row.id === sid)!.expiresAt.getTime())
+    expect(renewed.find((row) => row.id === sid)!.expiresAt.getTime()).toBeGreaterThan(Date.now() + 6.9 * 24 * 3600 * 1000)
+    await qa(`update session set "expiresAt"=clock_timestamp()+interval '6 days'-interval '1 minute' where "userId"=$1`, [operatorId])
     const gone = await signIn(A_HOST, operator)
     const expired = (await q<{ id: string }>(`select id from session where "userId"=$1 order by "createdAt" desc limit 1`, [operatorId]))[0]!.id
     await qa(`update session set "expiresAt"=clock_timestamp()-interval '1 second' where id=$1`, [expired])
@@ -3472,7 +3590,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       expect((await enrolRows())[0]!.value.endsWith(`:${tries}`)).toBe(true)
     }
     expect(await outcome(await auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": code }))).toEqual([403, "enroll_code_locked"])
-    await q(`update verification set "createdAt"=clock_timestamp()-interval '31 seconds' where identifier=$1`, [own])
+    await pastCooldown(codelessId)
     expect((await send(who, { purpose: "enroll" })).status).toBe(200)
     const live = mailedTo(codeless)
     const pending = await auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": live })
@@ -3481,13 +3599,12 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     const secret = new URL(totpURI).searchParams.get("secret")!
     // The confirm step checks the mailed code again. A wrong authenticator code leaves both it and the factor pending.
     const headers = { "x-auth-enrollment": binding(backupCodes), "x-auth-enroll-code": live }
-    const wrongTotp = totp(secret) === "000000" ? "111111" : "000000"
-    expect(await outcome(await auth("/two-factor/verify-totp", { code: wrongTotp }, who, headers))).toEqual([401, "INVALID_CODE"])
+    expect(await outcome(await auth("/two-factor/verify-totp", { code: wrongTotp(secret) }, who, headers))).toEqual([401, "INVALID_CODE"])
     expect(await outcome(await auth("/two-factor/verify-totp", { code: totp(secret) }, who, { "x-auth-enrollment": headers["x-auth-enrollment"] }))).toEqual([403, "enroll_code_required"])
-    expect([(await enrolRows()).length, await q(`select verified from "twoFactor" where "userId"=$1`, [codelessId])]).toEqual([1, [{ verified: false }]])
+    expect([(await enrolRows()).map((row) => row.value.endsWith(":0")), await q(`select verified from "twoFactor" where "userId"=$1`, [codelessId])]).toEqual([[true], [{ verified: false }]]) // no try spent on either
     const confirmed = await auth("/two-factor/verify-totp", { code: totp(secret) }, who, headers)
     expect([confirmed.status, confirmed.headers.get("x-auth-enrollment-confirmed")]).toEqual([200, "true"])
-    expect(await enrolRows()).toEqual([]) // spent by the write that verified the factor
+    expect(await enrolRows()).toEqual([]) // spent by the request that verified the factor, before it was written
     expect((await (await req(A_HOST, "/v1/me", { jar: who })).json() as { mfaEnabled: boolean }).mfaEnabled).toBe(true)
     // An account with a password proves it with the password instead: no enrolment code is ever mailed to one.
     expect(await outcome(await send(jar, { purpose: "enroll" }))).toEqual([403, "forbidden"])
@@ -3495,6 +3612,150 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     for (const bad of [send(jar, { purpose: "disable" }), send(jar, { purpose: "enroll", to: target }), send(jar, undefined, "not json")])
       expect(await outcome(await bad)).toEqual([400, "invalid_request"])
     expect(mail.filter((m) => m.to === operator)).toHaveLength(0)
+  })
+
+  test("two wrong enrolment codes sent at once are two wrong tries; the third locks the code", async () => {
+    const { who, id, email } = await passwordless(1)
+    expect((await send(who, { purpose: "enroll" })).status).toBe(200)
+    const own = `noov:step-up-enroll:${id}:${await sessionOf(who)}`
+    const tries = async () => (await q<{ value: string }>(`select value from verification where identifier=$1`, [own]))[0]!.value.split(":")[1]
+    const code = mailedTo(email), wrong = code === "000000" ? "111111" : "000000"
+    // Both tries are in flight together: every counted write starts half a second late, so both read the code row first.
+    await q(`create function noov_p25_late() returns trigger language plpgsql as $$ begin perform pg_sleep(0.5); return null; end $$`)
+    await q(`create trigger noov_p25_late before update on verification for each statement execute function noov_p25_late()`)
+    try {
+      const pair = await Promise.all([1, 2].map(() => auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": wrong })))
+      expect(pair.map((r) => r.status)).toEqual([403, 403])
+      expect(await tries()).toBe("2")
+    } finally {
+      await q(`drop trigger if exists noov_p25_late on verification`)
+      await q(`drop function if exists noov_p25_late()`)
+    }
+    const third = await auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": wrong })
+    expect([third.status, (await third.json()).code, await tries()]).toEqual([403, "enroll_code_failed", "3"])
+    expect(await outcome(await auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": code }))).toEqual([403, "enroll_code_locked"])
+    expect((await q(`select 1 from "twoFactor" where "userId"=$1`, [id])).length).toBe(0)
+  })
+
+  test("the mailed enrolment code is spent before the authenticator is written: a failure after that leaves it spent", async () => {
+    const { who, id, email } = await passwordless(2)
+    const own = `noov:step-up-enroll:${id}:${await sessionOf(who)}`
+    const enrolRows = () => q(`select id from verification where identifier=$1`, [own])
+    const factor = () => q(`select verified from "twoFactor" where "userId"=$1`, [id])
+    /** The step that starts a setup with a mailed code: the pending secret and the headers of the step that confirms it. */
+    const pending = async (code: string) => {
+      const res = await auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": code })
+      expect(res.status).toBe(200)
+      const { totpURI, backupCodes } = await res.json() as { totpURI: string; backupCodes: string[] }
+      return { secret: new URL(totpURI).searchParams.get("secret")!, headers: { "x-auth-enrollment": binding(backupCodes), "x-auth-enroll-code": code } }
+    }
+    expect((await send(who, { purpose: "enroll" })).status).toBe(200)
+    const first = await pending(mailedTo(email))
+    // The right authenticator code with an expired mailed code verifies nothing; the expired row is left where it is.
+    await q(`update verification set "expiresAt"=clock_timestamp()-interval '1 second' where identifier=$1`, [own])
+    expect(await outcome(await auth("/two-factor/verify-totp", { code: totp(first.secret) }, who, first.headers))).toEqual([403, "enroll_code_required"])
+    expect(await factor()).toEqual([{ verified: false }])
+    // A new code. The provider's first write of the confirm step fails: the code spent just before stays spent.
+    await pastCooldown(id)
+    expect((await send(who, { purpose: "enroll" })).status).toBe(200)
+    const second = await pending(mailedTo(email))
+    await q(`create function noov_p25_refuse_enable() returns trigger language plpgsql as $$ begin
+      if new."twoFactorEnabled" and old."twoFactorEnabled" is not true then raise exception 'fixture: provider write refused'; end if; return new; end $$`)
+    await q(`create trigger noov_p25_refuse_enable before update on "user" for each row execute function noov_p25_refuse_enable()`)
+    try {
+      expect((await auth("/two-factor/verify-totp", { code: totp(second.secret) }, who, second.headers)).status).toBeGreaterThanOrEqual(500)
+    } finally {
+      await q(`drop trigger if exists noov_p25_refuse_enable on "user"`)
+      await q(`drop function if exists noov_p25_refuse_enable()`)
+    }
+    expect([await enrolRows(), await factor()]).toEqual([[], [{ verified: false }]])
+    expect((await req(A_HOST, "/api/auth/get-session", { jar: who })).status).toBe(200) // the session was not rotated either
+    // That code now confirms nothing, not even with the right authenticator code. A fresh one does.
+    expect(await outcome(await auth("/two-factor/verify-totp", { code: totp(second.secret) }, who, second.headers))).toEqual([403, "enroll_code_required"])
+    await pastCooldown(id)
+    expect((await send(who, { purpose: "enroll" })).status).toBe(200)
+    const third = await pending(mailedTo(email))
+    const confirmed = await auth("/two-factor/verify-totp", { code: totp(third.secret) }, who, third.headers)
+    expect([confirmed.status, confirmed.headers.get("x-auth-enrollment-confirmed"), await factor()]).toEqual([200, "true", [{ verified: true }]])
+  })
+
+  test("a verified authenticator never meets its live enrolment code, and one code confirms one enrolment", async () => {
+    const { who, id, email } = await passwordless(3)
+    const own = `noov:step-up-enroll:${id}:${await sessionOf(who)}`
+    expect((await send(who, { purpose: "enroll" })).status).toBe(200)
+    const code = mailedTo(email)
+    const res = await auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": code })
+    expect(res.status).toBe(200)
+    const { totpURI, backupCodes } = await res.json() as { totpURI: string; backupCodes: string[] }
+    const headers = { "x-auth-enrollment": binding(backupCodes), "x-auth-enroll-code": code }
+    // The database itself refuses to verify this account's factor while its enrolment code is still there.
+    const [{ literal }] = await q<{ literal: string }>(`select quote_literal($1::text) literal`, [own])
+    await q(`create function noov_p25_bound() returns trigger language plpgsql as $$ begin
+      if new.verified and old.verified is not true and exists (select 1 from verification where identifier = TG_ARGV[0]) then
+        raise exception 'factor verified while its enrolment code is live'; end if; return new; end $$`)
+    await q(`create trigger noov_p25_bound before update on "twoFactor" for each row execute function noov_p25_bound(${literal})`)
+    try {
+      // Two confirms with the same code, sent at once: one spends it, the other has nothing left to spend.
+      const both = await Promise.all([1, 2].map(() => auth("/two-factor/verify-totp", { code: totp(new URL(totpURI).searchParams.get("secret")!) }, who, headers)))
+      expect(both.map((r) => r.status).sort()).toEqual([200, 403])
+      expect([both.find((r) => r.status === 200)!.headers.get("x-auth-enrollment-confirmed"), await outcome(both.find((r) => r.status === 403)!)])
+        .toEqual(["true", [403, "enroll_code_required"]])
+      expect([await q(`select verified from "twoFactor" where "userId"=$1`, [id]), await q(`select 1 from verification where identifier=$1`, [own])]).toEqual([[{ verified: true }], []])
+    } finally {
+      await q(`drop trigger if exists noov_p25_bound on "twoFactor"`)
+      await q(`drop function if exists noov_p25_bound()`)
+    }
+  })
+
+  test("while an authenticator is pending, wrong codes are limited per account, across its sessions", async () => {
+    const who = await signIn(A_HOST, target), other = await signIn(A_HOST, target)
+    await q(`delete from "twoFactor" where "userId"=$1`, [targetId])
+    try {
+      const started = await auth("/two-factor/enable", { password: PW }, who)
+      expect(started.status).toBe(200)
+      const { totpURI, backupCodes } = await started.json() as { totpURI: string; backupCodes: string[] }
+      const secret = new URL(totpURI).searchParams.get("secret")!, headers = { "x-auth-enrollment": binding(backupCodes) }
+      // Five wrong codes (the provider itself counts none for a live session)...
+      for (let n = 0; n < 5; n++) expect(await outcome(await auth("/two-factor/verify-totp", { code: wrongTotp(secret) }, who, headers))).toEqual([401, "INVALID_CODE"])
+      // ...then the right one from the account's other session is still refused, and nothing is verified.
+      expect(await outcome(await auth("/two-factor/verify-totp", { code: totp(secret) }, other, headers))).toEqual([429, "enroll_totp_limit"])
+      expect(await q(`select verified from "twoFactor" where "userId"=$1`, [targetId])).toEqual([{ verified: false }])
+      // Five minutes later it goes through.
+      await q(`update verification set "expiresAt"=clock_timestamp()-interval '1 second' where identifier=$1`, [`noov:step-up-enroll-totp:${targetId}`])
+      const confirmed = await auth("/two-factor/verify-totp", { code: totp(secret) }, other, headers)
+      expect([confirmed.status, confirmed.headers.get("x-auth-enrollment-confirmed")]).toEqual([200, "true"])
+    } finally {
+      await q(`delete from "twoFactor" where "userId"=$1`, [targetId])
+      await qa(`update "user" set "twoFactorEnabled"=false where id=$1`, [targetId])
+    }
+  })
+
+  test("the native enrolment routes decide on one read-only session lookup, after the Origin check", async () => {
+    const who = await signIn(A_HOST, target), own = await sessionOf(who)
+    const sessions = () => q(`select id,"expiresAt","updatedAt" from session where "userId"=$1 order by id`, [targetId])
+    await q(`delete from "twoFactor" where "userId"=$1`, [targetId])
+    try {
+      // Past the daily renewal age: the provider's own lookup inside the route would renew it.
+      await qa(`update session set "expiresAt"=clock_timestamp()+interval '6 days'-interval '1 minute' where "userId"=$1`, [targetId])
+      const aged = await sessions()
+      const started = await auth("/two-factor/enable", { password: PW }, who)
+      expect(started.status).toBe(200)
+      const { totpURI, backupCodes } = await started.json() as { totpURI: string; backupCodes: string[] }
+      const wrong = await auth("/two-factor/verify-totp", { code: wrongTotp(new URL(totpURI).searchParams.get("secret")!) }, who, { "x-auth-enrollment": binding(backupCodes) })
+      expect([wrong.status, (await wrong.json()).code]).toEqual([401, "INVALID_CODE"])
+      expect(await sessions()).toEqual(aged)
+      // An expired session cookie is refused where it is looked at, and its row stays.
+      await qa(`update session set "expiresAt"=clock_timestamp()-interval '1 second' where id=$1`, [own])
+      expect(await outcome(await auth("/two-factor/enable", { password: PW }, who))).toEqual([401, "UNAUTHORIZED"])
+      expect((await q(`select 1 from session where id=$1`, [own])).length).toBe(1)
+      // A cross-origin request with that cookie never gets as far as a lookup.
+      const cross = await req(A_HOST, "/api/auth/two-factor/enable", { method: "POST", jar: who, headers: { ...json(0), origin: "https://elsewhere.test" }, body: JSON.stringify({ password: PW }) })
+      expect(await outcome(cross)).toEqual([403, "INVALID_ORIGIN"])
+      expect((await q(`select 1 from session where id=$1`, [own])).length).toBe(1)
+    } finally {
+      await q(`delete from "twoFactor" where "userId"=$1`, [targetId])
+      await qa(`update "user" set "twoFactorEnabled"=false where id=$1`, [targetId])
+    }
   })
 
   test("the authenticator code confirms an action where email codes are off, leaves the session untouched, and cannot be replayed for as long as it can be verified", async () => {

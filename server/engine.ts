@@ -1,11 +1,9 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
-import { symmetricDecrypt } from "better-auth/crypto"
-import { createOTP } from "@better-auth/utils/otp"
 import { auth, emailFrom, sendCode } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES } from "./acl.ts"
-import { hashSecret, hasPassword, mailedCode, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, origin, signNotification } from "./keys.ts"
 import { fetchRegistry, registryTarget } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
@@ -81,18 +79,6 @@ const pinnedRole = async (c: Reader, user: string) => {
 // POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
 // step-up token or a trusted-device cookie.
 const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage"]
-/** +1 on a window counter kept in `verification` (the codes' own table and expiry sweep); false once `max` is reached. */
-const tick = async (c: Reader, identifier: string, max: number, window: string) => {
-  const { rows: [row] } = await c.query<{ id: string; value: string }>(`select id,value from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [identifier])
-  if (!row) {
-    await c.query(`delete from verification where identifier=$1`, [identifier])
-    await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'1',clock_timestamp()+$3::interval,now(),now())`, [randomUUID(), identifier, window])
-    return true
-  }
-  if (Number(row.value) >= max) return false
-  await c.query(`update verification set value=$2 where id=$1`, [row.id, String(Number(row.value) + 1)])
-  return true
-}
 async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown) {
   const permissions = Array.isArray(required) ? required : [required]
   const authorized = async (c: Reader) => {
@@ -128,13 +114,12 @@ async function stepUp(actor: string, sid: string, required: string | string[], m
     if (!row || extra) return { refused: "step_up_required" }
     if (!await tick(c, attempt, 5, "5 minutes")) return { refused: "step_up_rate_limit" }
     if (method === "email") {
-      const { id, value } = issuance(row.proof)
-      const verdict = await mailedCode(c, (await auth.$context).secret, id, value, code)
-      if (verdict !== "ok") return { refused: verdict === "locked" ? "step_up_locked" : "step_up_failed" }
+      const { id } = issuance(row.proof)
+      const verdict = await mailedCode(c, (await auth.$context).secret, id, code)
+      if (verdict !== "ok") return { refused: verdict === "locked" ? "step_up_locked" : verdict === "gone" ? "step_up_required" : "step_up_failed" }
     } else {
       // The plugin's own encryption and verifier settings (totp/index.mjs): 6 digits, a 30 s period, ±1 period.
-      const secret = await symmetricDecrypt({ key: (await auth.$context).secretConfig, data: row.secret! })
-      if (!await createOTP(secret, { period: 30, digits: 6 }).verify(code)) return { refused: "step_up_failed" }
+      if (!await totpVerified((await auth.$context).secretConfig, row.secret!, code)) return { refused: "step_up_failed" }
     }
     return { proof: row.proof }
   })
@@ -145,9 +130,12 @@ async function stepUp(actor: string, sid: string, required: string | string[], m
     if (!row || extra || checked.proof!==row.proof || !await authorized(c) || Date.now()-started>60_000) return err(403,"step_up_required")
     if (method === "email") {
       // Spent by this action's commit, and only while it is still this live issuance (r1 #3: the provider's expiry sweep
-      // can remove the row between the recheck above and here, outside the ACL lock). An action that rolls back leaves it usable.
+      // can remove the row between the recheck above and here, outside the ACL lock). The row is locked first: a DELETE
+      // that has waited for another transaction's lock does not look at its WHERE clause again, so the expiry is what
+      // the delete itself sees, once this transaction holds the row (r2 #3). An action that rolls back leaves it usable.
       const { id, value } = issuance(row.proof)
-      if ((await c.query(`delete from verification where id=$1 and identifier=$2 and value=$3 and "expiresAt">clock_timestamp()`, [id, mailed, value])).rowCount !== 1) return err(403,"step_up_required")
+      if (!(await c.query(`select id from verification where id=$1 and identifier=$2 for update`, [id, mailed])).rowCount) return err(403,"step_up_required")
+      if ((await c.query(`delete from verification where id=$1 and identifier=$2 and value=$3 and "expiresAt">clock_timestamp() returning id`, [id, mailed, value])).rowCount !== 1) return err(403,"step_up_required")
     } else {
       // Good for exactly one action. A code stays verifiable for up to 90 s (±1 period) and a verified request has 60 s to
       // commit, so a replay can arrive 150 s after the first one was spent: the marker outlives that whole window (r1 #2).
@@ -160,11 +148,13 @@ async function stepUp(actor: string, sid: string, required: string | string[], m
   }
 }
 
-/** POST /v1/step-up/email-code: mail a code to the signed-in user: to confirm one critical action, or (`purpose:
+/** POST /v1/step-up/email-code: mail a code to the signed-in user: to confirm one critical action, or (`purpose:`
  *  "enroll"`) to enrol an authenticator on an account with no password (guards.ts checks it on the provider routes).
  *  One live code per session and purpose, five minutes, three wrong tries; a new one replaces the old. At most five
- *  mails per user in 15 minutes: SES is shared with sign-in. The send runs outside the ACL lock; a failed send withdraws
- *  the one issuance it tried to mail. */
+ *  mails per user in the trailing 15 minutes, and one per session and purpose every 30 seconds: SES is shared with
+ *  sign-in. Each send leaves its own record for both, so the cooldown outlives the code it mailed and the budget does
+ *  not reset at a fixed window's edge. The send runs outside the ACL lock; a failed send withdraws the one issuance it
+ *  tried to mail and that send's record. */
 async function mailStepUpCode(r: Request) {
   if (!emailFrom) return err(404,"step_up_email_unavailable")
   if (r.headers.get("origin") !== origin) return err(403, "invalid_origin")
@@ -181,9 +171,10 @@ async function mailStepUpCode(r: Request) {
   if (purpose !== "confirm" && purpose !== "enroll") return err(400,"invalid_request")
   const enroll = purpose === "enroll", userId = s.userId
   const identifier = `noov:step-up-${enroll ? "enroll" : "email"}:${userId}:${s.id}`
+  const sends = `noov:step-up-send:${userId}`
   const code = String(randomInt(1_000_000)).padStart(6,"0")
   const value = `${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}:0`
-  const issuance = randomUUID()
+  const issuance = randomUUID(), sent = randomUUID()
   return asActor({ actor: `user:${userId}`, userId, op: `step-up.email-code${enroll ? ".enroll" : ""}` }, async () => {
     await transaction(async (c) => {
       // An account that has a password proves it with the password, and one already set up has nothing to enrol. Only an
@@ -192,14 +183,18 @@ async function mailStepUpCode(r: Request) {
         ? !await hasPassword(userId,c) && !(await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true`,[userId])).rowCount
         : (await platformPermissions(userId,c)).some((p) => STEP_UP_ACTIONS.includes(p))
       if (!allowed) return err(403,"forbidden")
-      if ((await c.query(`select 1 from verification where identifier=$1 and "createdAt">clock_timestamp()-interval '30 seconds'`,[identifier])).rowCount) return err(429,"step_up_send_limit")
-      if (!await tick(c, `noov:step-up-send:${userId}`, 5, "15 minutes")) return err(429,"step_up_send_budget")
+      // Still this live session when it spends its budget (r2 C5): the lookup above ran before the body arrived.
+      if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [s.id, userId])).rowCount) return err(401, "unauthorized")
+      await c.query(`delete from verification where identifier=$1 and "createdAt"<=clock_timestamp()-interval '15 minutes'`, [sends])
+      if ((await c.query(`select 1 from verification where identifier=$1 and value=$2 and "createdAt">clock_timestamp()-interval '30 seconds'`, [sends, `${purpose}:${s.id}`])).rowCount) return err(429,"step_up_send_limit")
+      if (Number((await c.query(`select count(*)::int n from verification where identifier=$1`, [sends])).rows[0]!.n) >= 5) return err(429,"step_up_send_budget")
       await c.query(`delete from verification where identifier=$1`,[identifier])
       await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '5 minutes',now(),now())`,[issuance,identifier,value])
+      await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '15 minutes',clock_timestamp(),clock_timestamp())`,[sent,sends,`${purpose}:${s.id}`])
     })
     if (!await sendCode(s.email, code, "confirmation")) {
-      // By its own id: wrong tries rewrite the value while this send is in flight (r1 #6).
-      await pool.query(`delete from verification where id=$1`,[issuance])
+      // By their own ids: wrong tries rewrite the code row's value while this send is in flight (r1 #6).
+      await pool.query(`delete from verification where id=any($1::text[])`, [[issuance, sent]])
       return err(503,"unavailable")
     }
     return reply({ ok: true })
@@ -320,14 +315,21 @@ async function consumer(r: Request, parts: string[], u: URL) {
   })
 }
 
+/** The engine actions that carry a step-up code: ending a session, the developer toggle, suspend and reactivate. */
+const stepUpRoute = (method: string, p: string[]) => p[0] === "users" && ((method === "POST" && p.length === 4 && p[2] === "sessions")
+  || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer"))))
+
 export async function engine(r: Request) {
   try {
     const u = new URL(r.url), p = u.pathname.slice("/v1/engine/".length).split("/").map(decodeURIComponent)
     if (["authorization", "changes"].includes(p[0]!)) return await consumer(r, p, u)
     // Cookie writes are same-origin only; no ambient cross-site CSRF or proxy-origin guessing. Checked before the session
-    // lookup, which is read-only: a step-up path never renews or removes the session it checks (r1 #5).
+    // lookup. A step-up action looks at its session read-only, so it never renews or removes the session it checks
+    // (r1 #5); every other route keeps the provider's own lookup, which renews a session that is due (r2 C2: a console
+    // used only through the engine must not end seven days after sign-in).
     if (r.method !== "GET" && r.headers.get("origin") !== origin) return err(403, "invalid_origin")
-    const s = await auth.api.noovLiveSession({ headers: r.headers })
+    const s = stepUpRoute(r.method, p) ? await auth.api.noovLiveSession({ headers: r.headers })
+      : await auth.api.getSession({ headers: r.headers }).then((g) => g && { id: g.session.id, userId: g.user.id, email: g.user.email })
     if (!s || !await activeUser(s.userId)) return err(401, "unauthorized")
     return await asActor({ actor: `user:${s.userId}`, userId: s.userId, op: `engine:${r.method}:${u.pathname}` }, async () => {
       if (p[0] === "apps" && p[2] === "icon" && p.length === 3 && APP.test(p[1] ?? "")) {

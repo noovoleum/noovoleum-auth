@@ -13,7 +13,7 @@ import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, social
 import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling } from "./acl.ts"
 import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
-import { assertOffer, evaluate, hasAppAccess, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { assertOffer, ENROLMENT_ROUTES, evaluate, hasAppAccess, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { engine, stepUpEmailCode } from "./engine.ts"
 import { appOverview } from "./my-apps.ts"
@@ -218,7 +218,27 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
     const meta = METADATA.get(url.pathname.replace(/\/+$/, "") as `/${string}`)
     if (meta) return HttpServerResponse.fromWeb(yield* db(() => metadataResponse(meta, web.method)))
     const res = yield* db(async () => {
-      const s = await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } })
+      let s: { user: { id: string } } | null
+      if (web.method === "POST" && ENROLMENT_ROUTES.has(url.pathname.replace(/^\/api\/auth/, ""))) {
+        // Native enrolment (Account security → authenticator) decides on one read-only session lookup, Origin first
+        // (r2 #5). The provider's /get-session deletes an expired row and renews a due one, and its own Origin check
+        // runs only later, inside the route.
+        const context = await auth.$context
+        // The provider's own rule (origin-check.mjs validateOrigin): a request that carries cookies names a trusted Origin, or Referer.
+        if (web.headers.has("cookie") && !context.isTrustedOrigin(web.headers.get("origin") || web.headers.get("referer") || ""))
+          return Response.json({ message: "Invalid origin", code: "INVALID_ORIGIN" }, { status: 403, headers: { "cache-control": "no-store" } })
+        const live = await auth.api.noovLiveSession({ headers: web.headers })
+        // A session cookie with a value that names no live session is refused here; looking at it removes nothing. The
+        // sign-in MFA challenge carries no such cookie (the provider clears it), so it still reaches verify-totp.
+        const name = context.authCookies.sessionToken.name
+        const carried = (web.headers.get("cookie") ?? "").split(";").some((part) => { const c = part.trim(); return c.startsWith(`${name}=`) && c.length > name.length + 1 })
+        if (!live && (carried || !url.pathname.endsWith("/two-factor/verify-totp")))
+          return Response.json({ message: "Unauthorized", code: "UNAUTHORIZED" }, { status: 401, headers: { "cache-control": "no-store" } })
+        s = live && { user: { id: live.userId } }
+      } else {
+        const current = await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } })
+        s = current && { user: { id: current.user.id } }
+      }
       if (s && url.pathname !== "/api/auth/sign-out" && !await activeUser(s.user.id)) {
         const headers = { "cache-control": "no-store" }
         return url.pathname === "/api/auth/get-session"

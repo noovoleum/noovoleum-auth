@@ -4,8 +4,10 @@
 //   §3.6 / CONSOLE §0  reserved platform_* roles only in the platform org, only by staff managers
 //   §8.0.3 two concurrently valid client secrets (storeClientSecret.verify)
 //   CONSOLE §3 an authenticator needs the password or a mailed enrolment code, never a session alone; that password stays
-import { createHash, createHmac, timingSafeEqual } from "node:crypto"
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { createLocalJWKSet, jwtVerify } from "jose"
+import { symmetricDecrypt, type SecretConfig } from "better-auth/crypto"
+import { createOTP } from "@better-auth/utils/otp"
 import { APIError, createAuthMiddleware, getSessionFromCtx, setShouldSkipSessionRefresh } from "better-auth/api"
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { activeUser, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
@@ -52,17 +54,39 @@ export const liveSession = async (
  *  shouldRequirePassword); an account without one needs a mailed enrolment code instead. */
 export const hasPassword = async (userId: string, c: Reader = pool) =>
   !!(await c.query(`select 1 from account where "userId"=$1 and "providerId"='credential' and password is not null`, [userId])).rowCount
-/** A mailed one-time code against the typed code. The row keeps a keyed hash of the code plus ":" + its wrong tries so
- *  far: a database reader cannot recover a live code by trying a million of them. "ok", "miss" (one wrong try recorded,
- *  the third locks it) or "locked". */
-export const mailedCode = async (c: Reader, secret: string, id: string, value: string, code: string) => {
-  const [stored, tries] = value.split(":") as [string, string]
+/** A mailed one-time code against the typed code. The caller's transaction holds the row's lock, or one that covers it
+ *  (the engine's ACL lock), until the verdict and the counted try are committed, so guesses sent at once take turns
+ *  instead of all reading the same count. The row keeps a keyed hash of the code plus ":" + its wrong tries so far, so a
+ *  database reader cannot recover a live code by trying a million of them.
+ *  "ok", "miss" (one wrong try recorded, the third locks it), "locked", or "gone" (no live row: replaced, spent, expired). */
+export const mailedCode = async (c: Reader, secret: string, id: string, code: string) => {
+  const { rows: [row] } = await c.query<{ value: string; live: boolean }>(`select value,"expiresAt">clock_timestamp() live from verification where id=$1`, [id])
+  if (!row?.live) return "gone" as const
+  const [stored, tries] = row.value.split(":") as [string, string]
   if (Number(tries) >= 3) return "locked" as const
   const digest = createHmac("sha256", secret).update(code).digest("base64url")
   if (stored.length === digest.length && timingSafeEqual(Buffer.from(stored), Buffer.from(digest))) return "ok" as const
-  await c.query(`update verification set value=$2 where id=$1`, [id, `${stored}:${Number(tries) + 1}`])
+  // Counted from the locked row in SQL, and never past three.
+  await c.query(`update verification set value=split_part(value,':',1)||':'||(split_part(value,':',2)::int+1) where id=$1 and split_part(value,':',2)::int<3`, [id])
   return "miss" as const
 }
+/** +1 on a window counter kept in `verification` (the codes' own table and expiry sweep); false once `max` is reached.
+ *  A read-modify-write: call it only under a lock that every other caller for that identifier takes too. */
+export const tick = async (c: Reader, identifier: string, max: number, window: string) => {
+  const { rows: [row] } = await c.query<{ id: string; value: string }>(`select id,value from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [identifier])
+  if (!row) {
+    await c.query(`delete from verification where identifier=$1`, [identifier])
+    await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'1',clock_timestamp()+$3::interval,now(),now())`, [randomUUID(), identifier, window])
+    return true
+  }
+  if (Number(row.value) >= max) return false
+  await c.query(`update verification set value=$2 where id=$1`, [row.id, String(Number(row.value) + 1)])
+  return true
+}
+/** An authenticator code against one stored factor secret, with the plugin's own encryption and verifier settings
+ *  (totp/index.mjs: 6 digits, a 30 s period, ±1 period). */
+export const totpVerified = (key: string | SecretConfig, secret: string, code: string) =>
+  symmetricDecrypt({ key, data: secret }).then((plain) => createOTP(plain, { period: 30, digits: 6 }).verify(code))
 
 // ---- client secrets: "<newest hash> [<previous hash>]" ------------------------------------------------------------
 export const hashSecret = (secret: string) => sha(secret)
@@ -96,7 +120,7 @@ type Ctx = {
   path?: string; body?: any; query?: any; method?: string; headers?: Headers; request?: Request
   authorizeSettings?: unknown; json: (b: unknown) => unknown; redirect: (url: string) => Error
   getSignedCookie: (name: string, secret: string) => Promise<string | false | null>
-  context: { authCookies: { sessionToken: { name: string } }; secret: string; internalAdapter: { findSession(token: string): Promise<any> }; enrolment?: Enrolment }
+  context: { authCookies: { sessionToken: { name: string } }; secret: string; secretConfig: string | SecretConfig; internalAdapter: { findSession(token: string): Promise<any> } }
 }
 
 /** Read-only offer eligibility, shared by authorize and the consent page (OIDC-PARITY §2.5, review r1 M1): an enabled
@@ -354,33 +378,72 @@ export async function evaluate(userId: string, audience: string, org: string, pe
 // ---- authenticator enrolment and the password account -------------------------------------------------------------
 // A session alone must not establish the factor that authorizes critical actions. An account with a password gives it
 // to the provider (shouldRequirePassword); one without needs the code that POST /v1/step-up/email-code { purpose:
-// "enroll" } mailed to this address and bound to this session: /two-factor/enable checks it, and the
-// /two-factor/verify-totp that confirms the enrolment spends it once the factor is written (afterHook).
+// "enroll" } mailed to this address and bound to this session. /two-factor/enable checks that code. /two-factor/verify-totp
+// checks the typed authenticator code itself and then spends the mailed code, both before the provider writes the factor
+// (hooks.before). Whatever fails after that (a provider error, the session rotation) leaves the code spent and the user
+// asks for a new one. Never the reverse: a verified factor with a live code.
 const ENROL_CODE = "x-auth-enroll-code"
-type Enrolment = { identifier: string; id: string; value: string; userId: string }
+/** The two provider routes a signed-in account enrols an authenticator with. main.ts resolves their session read-only. */
+export const ENROLMENT_ROUTES = new Set(["/two-factor/enable", "/two-factor/verify-totp"])
 const ENROL_REFUSAL = {
   required: "Send a code to your email, then enter it here.",
   failed: "That emailed code isn’t right. Check it and try again.",
   locked: "Too many wrong tries. Send a new code.",
 } as const
 const enrolRefusal = (why: keyof typeof ENROL_REFUSAL) => new APIError("FORBIDDEN", { code: `enroll_code_${why}`, message: ENROL_REFUSAL[why] })
+const alreadySetUp = () => new APIError("FORBIDDEN", { code: "totp_already_set_up", message: "This authenticator is already set up." })
+const invalidCode = () => new APIError("UNAUTHORIZED", { code: "INVALID_CODE", message: "Invalid code" })
+/** The account's wrong-code budget while a factor is pending: it waits, the setup itself stays. */
+const enrolLimit = () => new APIError("TOO_MANY_REQUESTS", { code: "enroll_totp_limit", message: "Too many wrong authenticator codes. Wait a few minutes, then try again." })
+/** One read-write transaction on a checked-out connection; the caller's locks are held until `f` returns. */
+const writeTransaction = async <A>(f: (c: Reader) => Promise<A>): Promise<A> => {
+  const c = await pool.connect()
+  try { await c.query("begin"); const r = await f(c); await c.query("commit"); return r }
+  catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+}
 async function factorGuard(c: Ctx) {
   // No live session: sign-in MFA with the provider's two-factor cookie, which this does not touch.
   const live = await liveSession(await c.getSignedCookie(c.context.authCookies.sessionToken.name, c.context.secret), (t) => c.context.internalAdapter.findSession(t))
   if (!live) return
+  const identifier = `noov:step-up-enroll:${live.userId}:${live.id}`
+  if (c.path === "/two-factor/enable") {
+    // An account with a password gives that to the provider instead.
+    if (await hasPassword(live.userId)) return
+    const code = c.headers?.get(ENROL_CODE)
+    const row = await one<{ id: string }>(`select id from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [identifier])
+    if (!row || typeof code !== "string" || !/^\d{6}$/.test(code)) throw enrolRefusal("required")
+    // The row is locked for the verdict and the counted try (r2 C1): two codes sent at once are two wrong tries.
+    const verdict = await writeTransaction(async (tx) => {
+      await tx.query(`select id from verification where id=$1 for update`, [row.id])
+      return mailedCode(tx, c.context.secret, row.id, code)
+    })
+    if (verdict !== "ok") throw enrolRefusal(verdict === "gone" ? "required" : verdict === "locked" ? "locked" : "failed")
+    return
+  }
   // With a live session this route only confirms a pending enrolment. An enrolled user's code is checked by step-up
   // against its one exact factor (engine.ts), not here, where it sits outside that attempt budget.
-  if (c.path === "/two-factor/verify-totp" && await one(`select 1 from "twoFactor" where "userId"=$1 and verified is true`, [live.userId])) {
-    throw new APIError("FORBIDDEN", { code: "totp_already_set_up", message: "This authenticator is already set up." })
-  }
-  if (await hasPassword(live.userId)) return
-  const identifier = `noov:step-up-enroll:${live.userId}:${live.id}`
-  const row = await one<{ id: string; value: string }>(`select id,value from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [identifier])
-  const code = c.headers?.get(ENROL_CODE)
-  if (!row || typeof code !== "string" || !/^\d{6}$/.test(code)) throw enrolRefusal("required")
-  const verdict = await mailedCode(pool, c.context.secret, row.id, row.value, code)
-  if (verdict !== "ok") throw enrolRefusal(verdict === "locked" ? "locked" : "failed")
-  c.context.enrolment = { identifier, id: row.id, value: row.value, userId: live.userId }
+  if (await one(`select 1 from "twoFactor" where "userId"=$1 and verified is true`, [live.userId])) throw alreadySetUp()
+  const code: unknown = c.body?.code
+  if (typeof code !== "string") return // anything else is the provider's own body validation's to refuse
+  const withPassword = await hasPassword(live.userId)
+  const mailed = c.headers?.get(ENROL_CODE)
+  if (!withPassword && (typeof mailed !== "string" || !/^\d{6}$/.test(mailed))) throw enrolRefusal("required")
+  // Returns, never throws, wherever a counted try must survive the refusal.
+  const refusal = await writeTransaction(async (tx): Promise<APIError | null> => {
+    // This account's one pending factor, locked until the verdict; the provider then marks that same row verified.
+    const pending = (await tx.query<{ secret: string }>(`select secret from "twoFactor" where "userId"=$1 and verified is false for update`, [live.userId])).rows
+    if (pending.length !== 1) return null // a state the provider's own routes cannot produce: its answer stands
+    // The provider counts attempts only for the sign-in challenge. While a factor is pending, a live session gets an
+    // account-scoped wrong-code budget instead; its IP/path throttle alone is not one (r2 #5).
+    if (!await tick(tx, `noov:step-up-enroll-totp:${live.userId}`, 5, "5 minutes")) return enrolLimit()
+    if (!await totpVerified(c.context.secretConfig, pending[0]!.secret, code)) return invalidCode()
+    if (withPassword) return null // the password is what that account gives; the provider's own check and write follow
+    // Without a password the mailed code is the proof. Spent here, exactly this live issuance, once.
+    const [row] = (await tx.query<{ id: string }>(`select id from verification where identifier=$1 for update`, [identifier])).rows
+    return row && (await tx.query(`delete from verification where id=$1 and identifier=$2 and "expiresAt">clock_timestamp() returning id`, [row.id, identifier])).rowCount === 1
+      ? null : enrolRefusal("required")
+  })
+  if (refusal) throw refusal
 }
 /** /unlink-account: the password is what an account gives to enrol its authenticator, so a session alone cannot remove
  *  it. Other linked accounts unlink as before. */
@@ -406,11 +469,6 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
       [`user:${uid}`, new URLSearchParams(String(ctx.body.oauth_query)).get("client_id")])
     return
   }
-  // The mailed enrolment code is spent by the write that made the factor verified, and only then.
-  const enrolment = (ctx.context as unknown as Ctx["context"]).enrolment
-  if (ctx.path === "/two-factor/verify-totp" && enrolment) await pool.query(`delete from verification where id=$1 and identifier=$2 and value=$3
-    and "expiresAt">clock_timestamp() and exists (select 1 from "twoFactor" where "userId"=$4 and verified is true)`,
-    [enrolment.id, enrolment.identifier, enrolment.value, enrolment.userId])
   const member = ctx.context.returned as { organizationId?: string; userId?: string; role?: string } | undefined
   if (ctx.path !== "/organization/leave" || !member?.organizationId || member instanceof Error) return
   const email = (await pool.query<{ email: string }>(`select email from "user" where id=$1`, [member.userId])).rows[0]?.email
@@ -449,7 +507,11 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
   if (ctx.path === "/email-otp/send-verification-otp" && c.body?.type !== "sign-in") throw new APIError("BAD_REQUEST", { message: "Invalid OTP type" })
   // The password is what an account gives to enrol its authenticator, so a session alone cannot remove it.
   if (ctx.path === "/unlink-account") await keepCredential(c)
-  if (ctx.path === "/two-factor/enable" || ctx.path === "/two-factor/verify-totp") await factorGuard(c)
+  // Native enrolment: the provider's own session lookup inside the route renews nothing either (r2 #5).
+  if (ENROLMENT_ROUTES.has(ctx.path ?? "")) {
+    await setShouldSkipSessionRefresh(true)
+    await factorGuard(c)
+  }
   if (ctx.path?.startsWith("/organization/")) {
     await roleNameGuard(c)
     return roleGuard(ctx as never)

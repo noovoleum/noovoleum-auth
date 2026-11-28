@@ -42,7 +42,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
             page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": "https://auth.noovoleum.example", "sso": True, "ssoProvider": "authentik", "emailCode": True, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
             # An account with no password proves an authenticator enrolment with a code mailed to its session (step-up v2).
-            page.route("**/v1/step-up/email-code", lambda r: r.fulfill(json={"ok": True}))
+            def send_enrol_code(route):
+                # The enrolment asks for its own code: a POST whose whole body is that purpose, nothing else.
+                assert route.request.method == "POST" and route.request.post_data_json == {"purpose": "enroll"}, "enrolment code request"
+                route.fulfill(json={"ok": True})
+
+            page.route("**/v1/step-up/email-code", send_enrol_code)
             page.route("**/api/auth/organization/get-full-organization?*", lambda r: r.fulfill(json={**org, "members": []}))
             page.route("**/api/auth/organization/list-roles?*", lambda r: r.fulfill(json=[]))
             apps = {name: {"app": name, "client_id": f"54f636a{i}-a98d-4255-93e6-b46fe36cb892", "audience": f"https://api.{name}.example", "disabled": name == "reporting-export", "scopes": ["openid", "offline_access", "profile", "email"], "machine_scopes": ["apps:register", "decisions"], "grant_types": ["authorization_code", "refresh_token", "client_credentials"], "token_auth_method": "client_secret_basic", "require_pkce": True, "skip_consent": True, "redirects": ["https://partner.example/auth/callback", "https://partner.example/integrations/identity/oidc/callback/long-path"]}
@@ -229,8 +234,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     route.fulfill(status=status, json={}, headers={"x-auth-enrollment-confirmed": "true"} if confirmed else {})
                 page.route("**/api/auth/two-factor/verify-totp", verify_enrollment)
                 expect(setup).to_be_enabled()
-                # The mailed code is entered again for each attempt: the server spends it only once the enrolment is
-                # confirmed. The sixth digit submits.
+                # The mailed code is entered again for each attempt: the server spends it on the step that confirms the
+                # enrolment, before the authenticator is written. The sixth digit submits.
                 page.get_by_label("Email code", exact=True).press_sequentially(mailed_code)
                 expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
                 page.get_by_label("Authenticator code", exact=True).fill("000000")
