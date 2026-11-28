@@ -28,7 +28,15 @@ function SignInMethods() {
   const social = AsyncResult.isSuccess(meta) ? meta.value.social ?? [] : []
   const accounts = useQuery(linkedAccounts)
   const passkeys = useQuery({ queryKey: ["passkeys"], queryFn: () => call<{ id: string }[]>("/passkey/list-user-passkeys").then((a) => (Array.isArray(a) ? a : [])) })
-  const [busy, setBusy] = useState(false), [error, setError] = useState(""), [done, setDone] = useState("")
+  // A failed Google/Microsoft link returns here with ?error=… (Better Auth's errorCallbackURL); say so once.
+  const [busy, setBusy] = useState(false), [done, setDone] = useState("")
+  const [error, setError] = useState(() => {
+    const code = new URLSearchParams(location.search).get("error")
+    if (!code) return ""
+    return code === "account_already_linked_to_different_user"
+      ? "That account is already linked to another Noovoleum user. Link a different account here, or sign in as that user instead."
+      : "Linking didn't finish. Use an account with the same email address, then try again."
+  })
   const run = async (f: () => Promise<void>) => {
     setBusy(true); setError(""); setDone("")
     try { await f() } catch (e) { setError(e instanceof Error ? e.message : "Could not complete that.") } finally { setBusy(false) }

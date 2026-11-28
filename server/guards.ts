@@ -6,7 +6,7 @@
 //   CONSOLE §3 an authenticator needs the password or a mailed enrolment code, never a session alone; that password stays
 import { createHash, createHmac, timingSafeEqual } from "node:crypto"
 import { createLocalJWKSet, jwtVerify } from "jose"
-import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api"
+import { APIError, createAuthMiddleware, getSessionFromCtx, setShouldSkipSessionRefresh } from "better-auth/api"
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { activeUser, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
 import { chains, orgAccess, pathCeiling, roleGuard, platformOrgId } from "./acl.ts"
@@ -99,19 +99,9 @@ type Ctx = {
   context: { authCookies: { sessionToken: { name: string } }; secret: string; internalAdapter: { findSession(token: string): Promise<any> }; enrolment?: Enrolment }
 }
 
-/**
- * /oauth2/authorize. Consent, continue and post-sign-in all re-enter this route through dispatchAuthEndpoint
- * (oauth-provider authorize-*.mjs:7114, :7219, :7285, :7319), so this one hook sees every code-producing path.
- * It re-validates client + redirect_uri + resource itself first (the provider's routine is not exported), so a denial
- * never redirects anywhere unregistered; anything it cannot validate fails closed with a 400 instead of passing through.
- */
-async function authorizeGuard(ctx: Ctx) {
-  const direct = ctx.authorizeSettings === undefined // HTTP call; re-entries carry authorizeSettings
-  const q = (direct && ctx.method === "POST" ? ctx.body : ctx.query) as Record<string, unknown> | undefined
-  const session = await getSessionFromCtx(ctx as never).catch(() => null)
-  if (q?.dpop_jkt !== undefined) throw await denyDpop(q.client_id, session) // before sign-in, so it never enters signed state
-  if (!session || !q?.client_id) return // not signed in: the provider sends the user to sign-in, no code yet
-  if (!await activeUser(session.user.id)) throw badRequest("user_banned")
+/** Read-only offer eligibility, shared by authorize and the consent page (OIDC-PARITY §2.5, review r1 M1): an enabled
+ *  client, a currently registered redirect_uri, and one linked, non-machine resource. Throws the authorize refusal. */
+export async function assertOffer(q: Record<string, unknown>) {
   const client = await one<{ redirectUris: unknown; disabled: boolean | null }>(
     `select "redirectUris", disabled from "oauthClient" where "clientId" = $1`, [q.client_id])
   if (!client || client.disabled) throw badRequest("invalid client")
@@ -125,6 +115,23 @@ async function authorizeGuard(ctx: Ctx) {
   for (const r of requested) {
     if (!(await one(`select 1 from "oauthClientResource" where "clientId" = $1 and "resourceId" = $2`, [q.client_id, r]))) throw badRequest("invalid resource")
   }
+  return { redirect, requested }
+}
+
+/**
+ * /oauth2/authorize. Consent, continue and post-sign-in all re-enter this route through dispatchAuthEndpoint
+ * (oauth-provider authorize-*.mjs:7114, :7219, :7285, :7319), so this one hook sees every code-producing path.
+ * It re-validates client + redirect_uri + resource itself first (the provider's routine is not exported), so a denial
+ * never redirects anywhere unregistered; anything it cannot validate fails closed with a 400 instead of passing through.
+ */
+async function authorizeGuard(ctx: Ctx) {
+  const direct = ctx.authorizeSettings === undefined // HTTP call; re-entries carry authorizeSettings
+  const q = (direct && ctx.method === "POST" ? ctx.body : ctx.query) as Record<string, unknown> | undefined
+  const session = await getSessionFromCtx(ctx as never).catch(() => null)
+  if (q?.dpop_jkt !== undefined) throw await denyDpop(q.client_id, session) // before sign-in, so it never enters signed state
+  if (!session || !q?.client_id) return // not signed in: the provider sends the user to sign-in, no code yet
+  if (!await activeUser(session.user.id)) throw badRequest("user_banned")
+  const { redirect, requested } = await assertOffer(q)
   if (await hasAppAccess(session.user.id, requested)) return
   // CONSOLE §4.1 oauth.denied.no_app_access (unsampled).
   await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.no_app_access', $1, 'authorize', $2)`,
@@ -386,7 +393,19 @@ async function keepCredential(c: Ctx) {
 
 // ---- the one hooks.before -----------------------------------------------------------------------------------------
 // Better Auth's /organization/leave deletes the membership without calling afterRemoveMember; record it here.
+// OIDC-PARITY §6 oauth.consent.denied: a deny writes nothing, so it is one standalone attempt row. Recorded only when the
+// provider's endpoint returned normally for an accept:false body: after its signature check, body checks and session
+// middleware every refusal throws, so its denial branch is the only normal return (authorize-*.mjs consentEndpoint).
+// r1 B1: the returned callback URL is never read; its query text is RP-owned and can carry its own `error`. The actor is
+// the session the bridge already validated (actorCtx, read-only lookup), never a second getSession.
 export const afterHook = createAuthMiddleware(async (ctx) => {
+  const returned = ctx.context.returned
+  const uid = actorCtx.getStore()?.userId
+  if (ctx.path === "/oauth2/consent" && ctx.body?.accept === false && uid && returned !== undefined && !(returned instanceof Error)) {
+    await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.consent', $1, 'oauth.consent.denied', $2)`,
+      [`user:${uid}`, new URLSearchParams(String(ctx.body.oauth_query)).get("client_id")])
+    return
+  }
   // The mailed enrolment code is spent by the write that made the factor verified, and only then.
   const enrolment = (ctx.context as unknown as Ctx["context"]).enrolment
   if (ctx.path === "/two-factor/verify-totp" && enrolment) await pool.query(`delete from verification where id=$1 and identifier=$2 and value=$3
@@ -409,6 +428,20 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
   if (resumed?.has("dpop_jkt") && await verifyOAuthQueryParams(c.body.oauth_query, ctx.context.secret)) {
     const uid = actorCtx.getStore()?.userId
     throw await denyDpop(resumed.get("client_id"), uid ? { user: { id: uid } } : null)
+  }
+  if (ctx.path === "/oauth2/consent") {
+    // r1 B2: no rolling refresh inside a consent decision. A refreshed session cookie makes the provider's generic
+    // post-login after-hook re-enter authorize with this offer (authorize-*.mjs hooks.after), which can replace a Deny
+    // with a code. Better Auth request state, so it covers only this dispatch; other routes keep rolling sessions.
+    await setShouldSkipSessionRefresh(true)
+    // r1 M3: the decision applies to the account the page showed (consent-context `binding`). A session switched in
+    // another tab is refused before any provider write, with no audit row; the page reloads its facts.
+    // r2 M1: enforced only when the header is sent, so native callers that never saw the page keep the provider's
+    // body contract (the header is a stale-page check, not an authorization; session + signature still apply).
+    const uid = actorCtx.getStore()?.userId
+    const shown = c.headers?.get("x-noov-consent-user")
+    if (uid && shown != null && shown !== uid)
+      throw new APIError("CONFLICT", { error: "account_changed", error_description: "The signed-in account changed. Reload the consent page." })
   }
   if (ctx.path === "/oauth2/authorize") return authorizeGuard(c)
   if (ctx.path === "/oauth2/token") return tokenGuard(c)

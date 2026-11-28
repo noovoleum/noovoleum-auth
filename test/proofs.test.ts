@@ -1161,7 +1161,7 @@ describe("P2 pre-code app-access guard (§11.2)", () => {
     const role = (await q(`select role from member where "userId" = $1`, [uid]))[0].role
     await qa(`update member set role = 'member' where "userId" = $1`, [uid]) // access lost
     try {
-      const r = await req(A_HOST, "/api/auth/oauth2/consent", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` },
+      const r = await req(A_HOST, "/api/auth/oauth2/consent", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}`, "x-noov-consent-user": ids["staff@agrinas.test"]! },
         body: JSON.stringify({ accept: true, oauth_query: consentUrl.search.slice(1) }) })
       const url = new URL((await r.json()).url)
       expect(url.searchParams.get("error_description")).toBe("no_app_access")
@@ -2823,7 +2823,9 @@ describe("P20 OIDC parity: bridge-owned metadata, DPoP refusal, consent mutators
     for (const path of ["/api/auth/oauth2/consent", "/api/auth/oauth2/continue", "/api/auth/sign-in/email"]) {
       const r = await req(A_HOST, path, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` },
         body: JSON.stringify({ accept: true, postLogin: true, email: "staff@agrinas.test", password: PW, oauth_query: forged }) })
-      expect([path, (await r.text()).includes("dpop_not_supported")]).toEqual([path, false])
+      const text = await r.text()
+      expect([path, text.includes("dpop_not_supported")]).toEqual([path, false])
+      if (path.endsWith("/consent")) expect(text).toContain("invalid_signature") // reaches the provider's own verifier
     }
     expect(await dpopRows(since)).toEqual([])
   })
@@ -3566,5 +3568,296 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     expect(await outcome(await auth("/unlink-account", { accountId: account!.id }, secondJar))).toEqual([403, "credential_unlink_refused"])
     expect((await q(`select 1 from account where id=$1`, [account!.id])).length).toBe(1)
     expect((await auth("/sign-in/email", { email: second, password: PW }, {})).status).toBe(200) // and still signs in with it
+  })
+})
+
+// ---- P23: OIDC-PARITY P1-A consent page facts and consent audit (§2.5, §6 C7 + event map) -----------------------------
+describe("P23 OIDC P1-A consent: consent-context facts, deny audit, stored consent and prompt=consent", () => {
+  const CANON = () => new URL(ORIGIN).host
+  const REDIRECT = "https://p23-consent.test/cb"
+  let client: Client, email = "", uid = "", jar: Jar = {}
+  const lastAudit = async () => Number((await q(`select coalesce(max(id),0)::int m from audit_event`))[0].m)
+  const deniedRows = async (since: number) => q<{ actor: string; operation: string; row_id: string | null }>(
+    `select actor, operation, row_id from audit_event where id > $1 and tbl='oauth' and op='denied.consent' order by id`, [since])
+  const consents = async (u = uid, c = client) => q<{ id: string; scopes: unknown }>(`select id, scopes from "oauthConsent" where "userId"=$1 and "clientId"=$2`, [u, c.id])
+  const sessions = async (u: string) => q(`select id, "expiresAt", "updatedAt" from session where "userId"=$1 order by id`, [u])
+  /** Direct authorize as a signed-in user; returns the redirect (consent page or callback). */
+  const authz = async (extra: Record<string, string> = {}, o: { host?: string; prefix?: string; jar?: Jar; client?: Client } = {}) => {
+    const host = o.host ?? A_HOST
+    const qs = authorizeQs(o.client ?? client, pkce().challenge)
+    for (const [k, v] of Object.entries(extra)) qs.set(k, v)
+    const r = await req(host, `${o.prefix ?? "/api/auth"}/oauth2/authorize?${qs}`, { jar: o.jar ?? jar, headers: { accept: "application/json" } })
+    return new URL(r.headers.get("location") ?? (await r.json()).url, `http://${host}`)
+  }
+  const context = (signed: string, host = CANON(), j: Jar | null = jar) =>
+    req(host, `/v1/consent-context?${signed}`, { ...(j && { jar: j }), headers: { accept: "application/json" } })
+  /** The page's decision POST: `user` is the binding consent-context returned (x-noov-consent-user); null omits it. */
+  const decide = (accept: boolean, oauth_query: string, o: { jar?: Jar; user?: string | null } = {}) => {
+    const user = o.user === undefined ? uid : o.user
+    return req(A_HOST, "/api/auth/oauth2/consent", { method: "POST", jar: o.jar ?? jar,
+      headers: { ...json(0), origin: `http://${A_HOST}`, ...(user !== null && { "x-noov-consent-user": user }) }, body: JSON.stringify({ accept, oauth_query }) })
+  }
+  /** Re-sign offer fields exactly as the provider does (same canonicalization and HMAC), with a chosen expiry. */
+  const resign = async (signed: string, exp: number, set: Record<string, string> = {}) => {
+    const { makeSignature } = await import("better-auth/crypto")
+    const p = new URLSearchParams(signed)
+    for (const k of ["sig", "ba_param"]) p.delete(k)
+    p.set("exp", String(exp))
+    for (const [k, v] of Object.entries(set)) p.set(k, v)
+    for (const k of [...new Set([...p.keys(), "ba_param"])].sort()) p.append("ba_param", k)
+    const canon = new URLSearchParams([...p.entries()].sort(([a, x], [b, y]) => (a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0)))
+    p.set("sig", await makeSignature(canon.toString(), env.BETTER_AUTH_SECRET!))
+    return p.toString()
+  }
+  const ROWS = {
+    profile: { scope: "profile", title: "See your name and profile", detail: "profile" },
+    email: { scope: "email", title: "See your email address", detail: "email" },
+    resource: (app: string) => ({ scope: "resource", title: `Act as you in ${app}`, detail: "Only what your organisation roles already allow there" }),
+    offline: { scope: "offline_access", title: "Stay signed in while this browser session lasts", detail: "Sign out here to stop it" },
+  }
+  // The app line is the acl_app display name of the signed resource (earlier proofs may have renamed it).
+  const appName = async () => (await q<{ name: string }>(`select manifest->>'display_name' name from acl_app where audience=$1`, [AUD]))[0]?.name ?? ""
+  /** A disposable signed-in user, with (site_manager) or without (member) nexus access. */
+  const person = async (label: string, access = true) => {
+    const e = `p23${label}-${randomBytes(4).toString("hex")}@agrinas.test`
+    await cli("user", e, `P23 ${label}`)
+    await cli("member", "agrinas", e, "member")
+    if (access) await qa(`update member set role='site_manager' where "userId"=(select id from "user" where email=$1)`, [e])
+    return { email: e, uid: (await q(`select id from "user" where email=$1`, [e]))[0].id as string, jar: await signIn(A_HOST, e) }
+  }
+  const mkClient = async (name: string, redirect: string) => {
+    const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", name, redirect], { RESOURCE: AUD, SKIP_CONSENT: "0" }))
+    return { id: c.client_id, secret: c.client_secret, redirect, aud: AUD } as Client
+  }
+
+  beforeAll(async () => {
+    client = await mkClient("P23 Consent Fixture", REDIRECT)
+    const p = await person("main")
+    ;[email, uid, jar] = [p.email, p.uid, p.jar]
+  })
+
+  test("consent-context: a valid signed offer returns exactly the server-held facts and the account binding; unsigned additions are refused", async () => {
+    const offer = await authz()
+    expect(offer.pathname).toBe("/consent")
+    const r = await context(offer.search.slice(1))
+    expect([r.status, r.headers.get("cache-control")]).toEqual([200, "no-store"])
+    const app = await appName()
+    expect(app).toBeTruthy()
+    expect(await r.json()).toEqual({ client: "P23 Consent Fixture", redirectHost: "p23-consent.test", user: { name: "P23 main", email }, binding: uid,
+      permissions: [ROWS.profile, ROWS.email, ROWS.resource(app), ROWS.offline] })
+    // Caller-echoed strings never become facts: any unsigned addition (even a display name) breaks the signature.
+    for (const extra of ["client_name=Evil%20Corp", "logo_uri=https%3A%2F%2Fevil.test%2Fx.png", `resource=${encodeURIComponent(AUD_B)}`]) {
+      const t = await context(`${offer.search.slice(1)}&${extra}`)
+      const body = await t.text()
+      expect([extra, t.status, body.includes("Evil"), body.includes("evil.test"), body.includes("P23 Consent Fixture")]).toEqual([extra, 400, false, false, false])
+    }
+  })
+
+  test("consent-context: tampered, expired, unsigned and empty offers are refused with no facts; no session is 401; alias host 404 and still needs consent", async () => {
+    const signed = (await authz()).search.slice(1)
+    const p = new URLSearchParams(signed)
+    const tampered = new URLSearchParams(signed); tampered.set("redirect_uri", "https://evil.test/cb")
+    const unsigned = new URLSearchParams(signed); unsigned.delete("sig")
+    const expired = await resign(signed, Math.floor(Date.now() / 1000) - 5)
+    expect((await context(await resign(signed, Number(p.get("exp"))))).status).toBe(200) // the re-signer itself is faithful
+    for (const [name, qs] of [["tampered", tampered.toString()], ["expired", expired], ["unsigned", unsigned.toString()], ["empty", ""]] as const) {
+      const r = await context(qs)
+      expect([name, r.status, r.headers.get("content-type")?.startsWith("application/problem+json")]).toEqual([name, 400, true])
+      const body = await r.json()
+      expect([name, "client" in body, "user" in body, "permissions" in body, JSON.stringify(body).includes(email)]).toEqual([name, false, false, false, false])
+    }
+    const anon = await context(signed, CANON(), null)
+    expect([anon.status, (await anon.json()).client]).toEqual([401, undefined])
+    // P1 serves consent on the canonical host only; the alias-host page waits for the §6.1a template (OIDC-PARITY §2.5).
+    // Today an alias-host authorize sends the browser to /consent on that host, whose context request is refused. r1 N2:
+    // the 404 is not authorization: the alias continuation issued no code, stored no consent, and the provider still asks.
+    const [codes, stored] = [await codeRows(), await consents()]
+    const viaAlias = await authz({}, { prefix: "/auth" })
+    expect([viaAlias.host, viaAlias.pathname, viaAlias.searchParams.get("code")]).toEqual([A_HOST, "/consent", null])
+    const alias = await context(viaAlias.search.slice(1), A_HOST)
+    expect([alias.status, (await alias.json()).client]).toEqual([404, undefined])
+    expect([await codeRows(), await consents()]).toEqual([codes, stored])
+    expect((await authz({}, { prefix: "/auth" })).pathname).toBe("/consent")
+    expect((await context(viaAlias.search.slice(1))).status).toBe(200)
+  })
+
+  test("Deny: access_denied to the redirect with state, no code, no consent row, one oauth.consent.denied row (user actor)", async () => {
+    const signed = (await authz()).search.slice(1)
+    const [codes, since] = [await codeRows(), await lastAudit()]
+    const r = await decide(false, signed)
+    expect(r.status).toBe(200)
+    const url = new URL((await r.json()).url)
+    expect(`${url.origin}${url.pathname}`).toBe(REDIRECT)
+    expect([url.searchParams.get("error"), url.searchParams.get("state"), url.searchParams.get("iss"), url.searchParams.get("code")])
+      .toEqual(["access_denied", "st", ISSUER, null])
+    expect(await codeRows()).toBe(codes)
+    expect(await consents()).toEqual([])
+    expect(await deniedRows(since)).toEqual([{ actor: `user:${uid}`, operation: "oauth.consent.denied", row_id: client.id }])
+  })
+
+  test("a forged, unsigned (sig omitted or bogus) or expired deny writes no audit row; a deny with no session writes none either", async () => {
+    const signed = (await authz()).search.slice(1)
+    const forged = new URLSearchParams(signed); forged.set("client_id", nexus.id)
+    const omitted = new URLSearchParams(signed); omitted.delete("sig")
+    const since = await lastAudit()
+    for (const qs of [forged.toString(), omitted.toString(), new URLSearchParams({ client_id: client.id, redirect_uri: REDIRECT, exp: "9999999999", sig: "x" }).toString(),
+      await resign(signed, Math.floor(Date.now() / 1000) - 5)]) {
+      const r = await decide(false, qs)
+      expect([r.status, (await r.text()).includes("access_denied")]).toEqual([400, false])
+    }
+    const anon = await req(A_HOST, "/api/auth/oauth2/consent", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` },
+      body: JSON.stringify({ accept: false, oauth_query: signed }) })
+    expect(anon.status).toBe(401)
+    expect(await deniedRows(since)).toEqual([])
+    expect((await decide(false, signed)).status).toBe(200) // the same offer, genuinely denied, is recorded once
+    expect(await deniedRows(since)).toEqual([{ actor: `user:${uid}`, operation: "oauth.consent.denied", row_id: client.id }])
+  })
+
+  test("Allow issues a code; the oauthConsent row is audited as oauth.consent by the user; stored consent then skips the page", async () => {
+    const signed = (await authz()).search.slice(1)
+    const [codes, since] = [await codeRows(), await lastAudit()]
+    const r = await decide(true, signed)
+    const url = new URL((await r.json()).url)
+    expect(`${url.origin}${url.pathname}`).toBe(REDIRECT)
+    expect(url.searchParams.get("code")).toBeTruthy()
+    expect(await codeRows()).toBe(codes + 1)
+    const [row] = await consents()
+    expect(row).toBeTruthy()
+    expect(await q(`select op, actor, operation, xact is not null has_xact from audit_event where id > $1 and tbl='oauthConsent' and row_id=$2`, [since, row!.id]))
+      .toEqual([{ op: "INSERT", actor: `user:${uid}`, operation: "oauth.consent", has_xact: true }])
+    expect(await deniedRows(since)).toEqual([])
+    // Stored consent is reused (provider behaviour): the next authorize goes straight to the client with a code.
+    const again = await authz()
+    expect(`${again.origin}${again.pathname}`).toBe(REDIRECT)
+    expect(again.searchParams.get("code")).toBeTruthy()
+  })
+
+  test("prompt=consent with its own stored consent still shows the page; its context loads and Allow updates the row as oauth.consent", async () => {
+    const p = await person("prompt")
+    const first = await authz({}, { jar: p.jar })
+    expect(first.pathname).toBe("/consent")
+    expect(new URL((await (await decide(true, first.search.slice(1), { jar: p.jar, user: p.uid })).json()).url).searchParams.get("code")).toBeTruthy()
+    const [row] = await consents(p.uid)
+    expect(row).toBeTruthy()
+    expect((await authz({}, { jar: p.jar })).searchParams.get("code")).toBeTruthy() // stored consent alone skips the page
+    const offer = await authz({ prompt: "consent" }, { jar: p.jar })
+    expect(offer.pathname).toBe("/consent")
+    const r = await context(offer.search.slice(1), CANON(), p.jar)
+    expect([r.status, (await r.json()).client]).toEqual([200, "P23 Consent Fixture"])
+    const since = await lastAudit()
+    const ok = new URL((await (await decide(true, offer.search.slice(1), { jar: p.jar, user: p.uid })).json()).url)
+    expect(ok.searchParams.get("code")).toBeTruthy()
+    expect(await q(`select op, actor, operation from audit_event where id > $1 and tbl='oauthConsent' and row_id=$2`, [since, row!.id]))
+      .toEqual([{ op: "UPDATE", actor: `user:${p.uid}`, operation: "oauth.consent" }])
+  })
+
+  test("r1 B1: a registered callback whose own query carries error=… still gets exactly one deny row", async () => {
+    const colliding = await mkClient("P23 Colliding Callback", "https://p23-collide.test/cb?error=rp_owned")
+    const offer = await authz({}, { client: colliding })
+    expect(offer.pathname).toBe("/consent")
+    const [codes, since] = [await codeRows(), await lastAudit()]
+    const r = await decide(false, offer.search.slice(1))
+    expect(r.status).toBe(200)
+    const url = new URL((await r.json()).url)
+    expect([url.searchParams.getAll("error"), url.searchParams.get("code")]).toEqual([["rp_owned", "access_denied"], null])
+    expect(await codeRows()).toBe(codes)
+    expect(await deniedRows(since)).toEqual([{ actor: `user:${uid}`, operation: "oauth.consent.denied", row_id: colliding.id }])
+  })
+
+  test("r1 B2: Deny on a session due for rolling refresh returns only access_denied; no code, one row, stored consent kept, session untouched", async () => {
+    const p = await person("refresh")
+    // Two pending offers; Allow the first so stored consent covers the second (the provider's re-entry would code it).
+    const [o1, o2] = [await authz({}, { jar: p.jar }), await authz({}, { jar: p.jar })]
+    expect([o1.pathname, o2.pathname]).toEqual(["/consent", "/consent"])
+    expect(new URL((await (await decide(true, o1.search.slice(1), { jar: p.jar, user: p.uid })).json()).url).searchParams.get("code")).toBeTruthy()
+    expect(await consents(p.uid)).toHaveLength(1)
+    // Past updateAge (1 day) and inside expiresIn: any session lookup that may renew would rewrite both columns.
+    await qa(`update session set "updatedAt" = now() - interval '2 days', "expiresAt" = now() + interval '5 days' where "userId"=$1`, [p.uid])
+    const [s0, codes, since] = [await sessions(p.uid), await codeRows(), await lastAudit()]
+    const r = await decide(false, o2.search.slice(1), { jar: p.jar, user: p.uid })
+    expect(r.status).toBe(200)
+    expect(r.headers.getSetCookie().some((c) => /session_token=/.test(c))).toBe(false)
+    const url = new URL((await r.json()).url)
+    expect([`${url.origin}${url.pathname}`, url.searchParams.get("error"), url.searchParams.get("code")]).toEqual([REDIRECT, "access_denied", null])
+    expect(await codeRows()).toBe(codes)
+    expect(await deniedRows(since)).toEqual([{ actor: `user:${p.uid}`, operation: "oauth.consent.denied", row_id: client.id }])
+    expect(await consents(p.uid)).toHaveLength(1)
+    expect(await sessions(p.uid)).toEqual(s0)
+  })
+
+  test("r1 M1: a still-signed offer that is no longer eligible gets no facts: removed callback, disabled or unknown client, no app access, deleted user", async () => {
+    const mutable = await mkClient("P23 Mutable", "https://p23-mutable.test/cb")
+    const signed = (await authz({}, { client: mutable })).search.slice(1)
+    expect((await context(signed)).status).toBe(200)
+    const refused = async (name: string, r: Response, status = 400) => {
+      const body = await r.text()
+      expect([name, r.status, body.includes("P23 Mutable"), body.includes("p23-mutable.test"), body.includes("permissions")]).toEqual([name, status, false, false, false])
+    }
+    try {
+      await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [mutable.id, JSON.stringify(["https://p23-mutable.test/other"])])
+      await refused("callback removed after signing", await context(signed))
+      await qa(`update "oauthClient" set "redirectUris"=$2, disabled=true where "clientId"=$1`, [mutable.id, JSON.stringify([mutable.redirect])])
+      await refused("client disabled", await context(signed))
+      await qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [mutable.id])
+      await qa(`update "oauthResource" set disabled=true where identifier=$1`, [new URLSearchParams(signed).get("resource")])
+      await refused("resource disabled", await context(signed))
+      // r3 M1: authorize still reaches the provider, which sends invalid_target to the registered callback (RFC 8707)
+      const back = await authz({}, { client: mutable })
+      expect([back.origin + back.pathname, back.searchParams.get("error"), back.searchParams.has("code")])
+        .toEqual([mutable.redirect, "invalid_target", false])
+    } finally {
+      await qa(`update "oauthClient" set "redirectUris"=$2, disabled=false where "clientId"=$1`, [mutable.id, JSON.stringify([mutable.redirect])])
+      await qa(`update "oauthResource" set disabled=false where identifier=$1`, [new URLSearchParams(signed).get("resource")])
+    }
+    expect((await context(signed)).status).toBe(200)
+    await refused("unknown client", await context(await resign(signed, Number(new URLSearchParams(signed).get("exp")), { client_id: "p23-unknown" })))
+    const outsider = await person("outsider", false)
+    await refused("no app access", await context(signed, CANON(), outsider.jar))
+    const gone = await person("deleted")
+    await qa(`delete from member where "userId"=$1`, [gone.uid])
+    await qa(`delete from "user" where id=$1`, [gone.uid])
+    await refused("deleted user", await context(signed, CANON(), gone.jar), 401)
+  })
+
+  test("r1 M3: a decision bound to the displayed account is refused after an account switch; no consent, no code, no audit row", async () => {
+    const other = await person("switch")
+    const sw: Jar = { ...jar }
+    const offer = (await authz({ prompt: "consent" }, { jar: sw })).search.slice(1) // the main user already holds stored consent
+    const shown = await (await context(offer, CANON(), sw)).json() as { binding?: string }
+    Object.assign(sw, other.jar) // another tab signed in as a different account; this page still shows the first
+    const [codes, since] = [await codeRows(), await lastAudit()]
+    // The page sends the binding it was shown (the first account); it is refused before any write.
+    for (const user of [uid]) {
+      const r = await decide(true, offer, { jar: sw, user })
+      expect([String(user), r.status, (await r.json()).error]).toEqual([String(user), 409, "account_changed"])
+    }
+    expect((await decide(false, offer, { jar: sw, user: uid })).status).toBe(409)
+    expect(await codeRows()).toBe(codes)
+    expect(await consents(other.uid)).toEqual([])
+    expect(await lastAudit()).toBe(since)
+    expect(shown.binding).toBe(uid)
+    // Reloaded for the account now signed in, the same offer proceeds for that account only.
+    const now = await (await context(offer, CANON(), sw)).json() as { binding: string; user: { email: string } }
+    expect([now.binding, now.user.email]).toEqual([other.uid, other.email])
+    expect(new URL((await (await decide(true, offer, { jar: sw, user: now.binding })).json()).url).searchParams.get("code")).toBeTruthy()
+    expect(await consents(other.uid)).toHaveLength(1)
+  })
+
+  test("r2 M1: a native decision without the page's header keeps the provider contract (code for the session user)", async () => {
+    const p = await person("native")
+    const offer = (await authz({}, { jar: p.jar })).search.slice(1)
+    const r = await decide(true, offer, { jar: p.jar, user: null })
+    expect(r.status).toBe(200)
+    expect(new URL((await r.json()).url).searchParams.get("code")).toBeTruthy()
+    expect(await consents(p.uid)).toHaveLength(1)
+  })
+
+  test("r1 M4: a provider-issued offer requesting a UserInfo claim its scope does not cover discloses that claim's row", async () => {
+    const p = await person("claims")
+    const offer = await authz({ scope: "openid", claims: JSON.stringify({ userinfo: { email: null, unknown_claim: null } }) }, { jar: p.jar })
+    expect(offer.pathname).toBe("/consent")
+    const r = await context(offer.search.slice(1), CANON(), p.jar)
+    expect(r.status).toBe(200)
+    expect((await r.json()).permissions).toEqual([ROWS.email, ROWS.resource(await appName())])
   })
 })
