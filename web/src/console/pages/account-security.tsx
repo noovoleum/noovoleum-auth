@@ -81,9 +81,9 @@ export function AccountSecurity() {
   const hasPassword = accounts.isError || !!accounts.data?.some((a) => a.providerId === "credential")
   const emailed = accounts.isSuccess && !hasPassword && AsyncResult.isSuccess(meta) && !!meta.value.emailCode
   const noEmail = accounts.isSuccess && !hasPassword && AsyncResult.isSuccess(meta) && !meta.value.emailCode
-  // Without a password the server wants the code mailed to this session on both steps (server guards.ts). It is spent
-  // by the step that confirms the setup (before the authenticator is written), so the code that started it is kept for
-  // that step.
+  // Without a password the server wants the code mailed to this session on both steps (server enrollment.ts): it is
+  // checked on the step that starts the setup and verified and spent by the step that confirms it, in the same
+  // transaction that writes the authenticator, so the code that started it is kept for that step.
   const mail = useMailedCode("enroll")
   const [setup, setSetup] = useState<{totpURI: string; backupCodes: string[]}>()
   const [confirmed, setConfirmed] = useState(false)
@@ -121,9 +121,16 @@ export function AccountSecurity() {
       }
       // Too many wrong authenticator codes: the account waits a few minutes; the setup itself is still pending.
       const waits: Record<string, string> = { enroll_totp_limit: "Too many wrong authenticator codes. Wait a few minutes, then try again." }
-      const startOver = emailed ? refusals[body.code ?? ""] : undefined
-      const refusal = startOver || waits[body.code ?? ""]
+      // The setup this page shows no longer matches the account (replaced, or confirmed in another tab): drop it.
+      const changed: Record<string, string> = {
+        enrollment_changed: "The authenticator setup changed since this page loaded. Reload Account security before trying again.",
+        totp_already_set_up: "This authenticator is already set up. Reload Account security to check it.",
+      }
+      const code = body.code ?? ""
+      const startOver = emailed ? refusals[code] : undefined
+      const refusal = startOver || waits[code] || changed[code]
       if (startOver) { setSetup(undefined); setEnrol(""); setAttempt((n) => n + 1) }
+      if (changed[code]) setSetup(undefined)
       if (!refusal && setup && (res.status === 409 || (res.ok && res.headers.get("x-auth-enrollment-confirmed") !== "true"))) {
         setSetup(undefined); setEnrol("")
         throw new Error("Could not confirm these backup codes. Reload Account security to check your setup before trying again.")

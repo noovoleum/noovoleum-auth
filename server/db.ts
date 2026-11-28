@@ -1,15 +1,17 @@
 import pg from "pg"
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks"
+import type { AuthContext } from "better-auth"
 
-/** Who is writing (CONSOLE §4.2). Set per request / CLI run; written into each mutation's own transaction. */
-export type Actor = { actor: string; op: string; userId?: string; system?: boolean }
+/** Who is writing (CONSOLE §4.2). Set per request / CLI run; written into each mutation's own transaction.
+ *  `enrollmentSession`: the one read-only session decision of an enrolment request (enrollment.ts); null = sign-in MFA. */
+export type Actor = { actor: string; op: string; userId?: string; system?: boolean; enrollmentSession?: AuthContext["session"] | null }
 export const actorCtx = new AsyncLocalStorage<Actor>()
 export const asActor = <A>(a: Actor, f: () => Promise<A>) => actorCtx.run(a, f)
 
 const poolMax = process.env.DB_POOL_MAX === undefined ? 10 : Number(process.env.DB_POOL_MAX)
 if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 100) throw new Error("DB_POOL_MAX must be an integer in [1, 100]")
 export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: poolMax })
-export type Reader = Pick<pg.PoolClient, "query">
+export type Reader = { query<R extends pg.QueryResultRow = any>(text: string, values?: unknown[]): Promise<Pick<pg.QueryResult<R>, "rows" | "rowCount">> }
 export async function activeUser(id: string, c: Reader = pool) {
   return !!(await c.query(`select 1 from "user" where id=$1 and (not coalesce(banned,false) or "banExpires"<=now())`, [id])).rowCount
 }

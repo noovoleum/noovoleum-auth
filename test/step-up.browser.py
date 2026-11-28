@@ -268,6 +268,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("alert").filter(has_text="That emailed code isn’t right. Check it and try again.")).to_be_visible()
                 expect(mailed).to_have_value("")
                 assert enables == [({}, ENROL_CODE)], enables
+                # A setup that no longer matches the account (none pending, or two) is refused in plain words too.
+                state["enable"] = {"status": 409, "json": {"code": "enrollment_changed", "message": "Authenticator setup changed."}}
+                mailed.press_sequentially(ENROL_CODE)
+                expect(page.get_by_role("alert").filter(has_text="The authenticator setup changed since this page loaded. Reload Account security before trying again.")).to_be_visible()
+                expect(page.get_by_label("Setup key", exact=True)).to_have_count(0)
                 state["enable"] = None
                 mailed.press_sequentially(ENROL_CODE)
                 expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
@@ -279,11 +284,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
                 expect(page.get_by_role("button", name="Send code", exact=True)).to_have_count(0)  # no new mailed code is asked for
                 shot("account-security-enrol-totp-limit")
+                # Confirmed in another tab meanwhile: the page says so and drops the stale setup; a new setup confirms.
+                state["verify"] = {"status": 403, "json": {"code": "totp_already_set_up", "message": "This authenticator is already set up."}}
+                page.get_by_label("Authenticator code", exact=True).fill(CODE)
+                page.get_by_role("button", name="Verify setup", exact=True).click()
+                expect(page.get_by_role("alert").filter(has_text="This authenticator is already set up. Reload Account security to check it.")).to_be_visible()
+                expect(page.get_by_label("Setup key", exact=True)).to_have_count(0)
+                expect(page.get_by_role("button", name="Set up authenticator", exact=True)).to_be_visible()
+                shot("account-security-already-set-up")
                 state["verify"] = None
+                mailed.press_sequentially(ENROL_CODE)  # the first step again: the mailed code starts a new setup
+                expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
                 page.get_by_label("Authenticator code", exact=True).fill(CODE)
                 page.get_by_role("button", name="Verify setup", exact=True).click()
                 expect(page.get_by_text(BACKUP_CODES[0], exact=True)).to_be_visible()
-                assert verifies == [ENROL_CODE, ENROL_CODE], verifies  # the same code goes with every step that confirms the enrolment
+                assert verifies == [ENROL_CODE, ENROL_CODE, ENROL_CODE], verifies  # the same code goes with every step that confirms the enrolment
                 assert sends[-1] == ("POST", {"purpose": "enroll"}), sends
                 # With a password, the provider asks for it and no code is mailed.
                 state["accounts"] = [{"providerId": "credential"}]
@@ -303,6 +318,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert len(sends) == 3, sends
                 assert not errors, errors
                 context.close()
-                print(f"PASS step-up {width}px {theme}: authenticator and email methods, refusals, single-method, unavailable, enrolment by mailed code and its wrong-code budget", flush=True)
+                print(f"PASS step-up {width}px {theme}: authenticator and email methods, refusals, single-method, unavailable, enrolment by mailed code, its wrong-code budget and its stale-setup refusals", flush=True)
     finally:
         server.shutdown()

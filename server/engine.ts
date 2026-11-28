@@ -127,7 +127,11 @@ async function stepUp(actor: string, sid: string, required: string | string[], m
   const started = Date.now(), replay = `noov:step-up-used:${actor}:${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}`
   return async (c: Reader) => {
     const [row, extra] = await factor(c,true)
-    if (!row || extra || checked.proof!==row.proof || !await authorized(c) || Date.now()-started>60_000) return err(403,"step_up_required")
+    if (!row || extra || checked.proof!==row.proof || !await authorized(c)) return err(403,"step_up_required")
+    const fresh = async () => {
+      if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [sid, actor])).rowCount
+        || Date.now()-started>60_000) return err(403,"step_up_required")
+    }
     if (method === "email") {
       // Spent by this action's commit, and only while it is still this live issuance (r1 #3: the provider's expiry sweep
       // can remove the row between the recheck above and here, outside the ACL lock). The row is locked first: a DELETE
@@ -135,13 +139,14 @@ async function stepUp(actor: string, sid: string, required: string | string[], m
       // the delete itself sees, once this transaction holds the row (r2 #3). An action that rolls back leaves it usable.
       const { id, value } = issuance(row.proof)
       if (!(await c.query(`select id from verification where id=$1 and identifier=$2 for update`, [id, mailed])).rowCount) return err(403,"step_up_required")
+      await fresh()
       if ((await c.query(`delete from verification where id=$1 and identifier=$2 and value=$3 and "expiresAt">clock_timestamp() returning id`, [id, mailed, value])).rowCount !== 1) return err(403,"step_up_required")
     } else {
       // Good for exactly one action. A code stays verifiable for up to 90 s (±1 period) and a verified request has 60 s to
       // commit, so a replay can arrive 150 s after the first one was spent: the marker outlives that whole window (r1 #2).
       if ((await c.query(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`,[replay])).rowCount) return err(409,"step_up_replayed")
       await c.query(`delete from verification where starts_with(identifier,$1) and "expiresAt"<=clock_timestamp()`,[`noov:step-up-used:${actor}:`])
-      if (Date.now()-started>60_000) return err(403,"step_up_required")
+      await fresh()
       await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'used',clock_timestamp()+interval '3 minutes',now(),now())`,[randomUUID(),replay])
     }
     await c.query(`delete from verification where identifier=$1`,[attempt])
@@ -149,7 +154,7 @@ async function stepUp(actor: string, sid: string, required: string | string[], m
 }
 
 /** POST /v1/step-up/email-code: mail a code to the signed-in user: to confirm one critical action, or (`purpose:`
- *  "enroll"`) to enrol an authenticator on an account with no password (guards.ts checks it on the provider routes).
+ *  "enroll"`) to enrol an authenticator on an account with no password (enrollment.ts verifies it on the provider routes).
  *  One live code per session and purpose, five minutes, three wrong tries; a new one replaces the old. At most five
  *  mails per user in the trailing 15 minutes, and one per session and purpose every 30 seconds: SES is shared with
  *  sign-in. Each send leaves its own record for both, so the cooldown outlives the code it mailed and the budget does
@@ -158,8 +163,8 @@ async function stepUp(actor: string, sid: string, required: string | string[], m
 async function mailStepUpCode(r: Request) {
   if (!emailFrom) return err(404,"step_up_email_unavailable")
   if (r.headers.get("origin") !== origin) return err(403, "invalid_origin")
-  const s = await auth.api.noovLiveSession({ headers: r.headers })
-  if (!s || !await activeUser(s.userId)) return err(401, "unauthorized")
+  const { active: s } = await auth.api.noovLiveSession({ headers: r.headers })
+  if (!s || !await activeUser(s.user.id)) return err(401, "unauthorized")
   const text = (await boundedBody(r)).toString("utf8")
   let purpose: unknown = "confirm"
   if (text) {
@@ -169,8 +174,8 @@ async function mailStepUpCode(r: Request) {
     purpose = (b as Record<string, unknown>).purpose ?? "confirm"
   }
   if (purpose !== "confirm" && purpose !== "enroll") return err(400,"invalid_request")
-  const enroll = purpose === "enroll", userId = s.userId
-  const identifier = `noov:step-up-${enroll ? "enroll" : "email"}:${userId}:${s.id}`
+  const enroll = purpose === "enroll", userId = s.user.id, sid = s.session.id
+  const identifier = `noov:step-up-${enroll ? "enroll" : "email"}:${userId}:${sid}`
   const sends = `noov:step-up-send:${userId}`
   const code = String(randomInt(1_000_000)).padStart(6,"0")
   const value = `${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}:0`
@@ -184,15 +189,15 @@ async function mailStepUpCode(r: Request) {
         : (await platformPermissions(userId,c)).some((p) => STEP_UP_ACTIONS.includes(p))
       if (!allowed) return err(403,"forbidden")
       // Still this live session when it spends its budget (r2 C5): the lookup above ran before the body arrived.
-      if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [s.id, userId])).rowCount) return err(401, "unauthorized")
+      if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [sid, userId])).rowCount) return err(401, "unauthorized")
       await c.query(`delete from verification where identifier=$1 and "createdAt"<=clock_timestamp()-interval '15 minutes'`, [sends])
-      if ((await c.query(`select 1 from verification where identifier=$1 and value=$2 and "createdAt">clock_timestamp()-interval '30 seconds'`, [sends, `${purpose}:${s.id}`])).rowCount) return err(429,"step_up_send_limit")
+      if ((await c.query(`select 1 from verification where identifier=$1 and value=$2 and "createdAt">clock_timestamp()-interval '30 seconds'`, [sends, `${purpose}:${sid}`])).rowCount) return err(429,"step_up_send_limit")
       if (Number((await c.query(`select count(*)::int n from verification where identifier=$1`, [sends])).rows[0]!.n) >= 5) return err(429,"step_up_send_budget")
       await c.query(`delete from verification where identifier=$1`,[identifier])
       await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '5 minutes',now(),now())`,[issuance,identifier,value])
-      await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '15 minutes',clock_timestamp(),clock_timestamp())`,[sent,sends,`${purpose}:${s.id}`])
+      await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '15 minutes',clock_timestamp(),clock_timestamp())`,[sent,sends,`${purpose}:${sid}`])
     })
-    if (!await sendCode(s.email, code, "confirmation")) {
+    if (!await sendCode(s.user.email, code, "confirmation")) {
       // By their own ids: wrong tries rewrite the code row's value while this send is in flight (r1 #6).
       await pool.query(`delete from verification where id=any($1::text[])`, [[issuance, sent]])
       return err(503,"unavailable")
@@ -320,6 +325,11 @@ const stepUpRoute = (method: string, p: string[]) => p[0] === "users" && ((metho
   || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer"))))
 
 export async function engine(r: Request) {
+  const cookies: string[] = []
+  const respond = (response: Response) => {
+    for (const cookie of cookies) response.headers.append("set-cookie", cookie)
+    return response
+  }
   try {
     const u = new URL(r.url), p = u.pathname.slice("/v1/engine/".length).split("/").map(decodeURIComponent)
     if (["authorization", "changes"].includes(p[0]!)) return await consumer(r, p, u)
@@ -328,10 +338,14 @@ export async function engine(r: Request) {
     // (r1 #5); every other route keeps the provider's own lookup, which renews a session that is due (r2 C2: a console
     // used only through the engine must not end seven days after sign-in).
     if (r.method !== "GET" && r.headers.get("origin") !== origin) return err(403, "invalid_origin")
-    const s = stepUpRoute(r.method, p) ? await auth.api.noovLiveSession({ headers: r.headers })
-      : await auth.api.getSession({ headers: r.headers }).then((g) => g && { id: g.session.id, userId: g.user.id, email: g.user.email })
+    const s = stepUpRoute(r.method, p) ? await auth.api.noovLiveSession({ headers: r.headers }).then(({ active }) =>
+      active && { id: active.session.id, userId: active.user.id })
+      : await auth.api.getSession({ headers: r.headers, returnHeaders: true }).then(({ response, headers }) => {
+        cookies.push(...(headers?.getSetCookie() ?? []))
+        return response && { id: response.session.id, userId: response.user.id }
+      })
     if (!s || !await activeUser(s.userId)) return err(401, "unauthorized")
-    return await asActor({ actor: `user:${s.userId}`, userId: s.userId, op: `engine:${r.method}:${u.pathname}` }, async () => {
+    return respond(await asActor({ actor: `user:${s.userId}`, userId: s.userId, op: `engine:${r.method}:${u.pathname}` }, async () => {
       if (p[0] === "apps" && p[2] === "icon" && p.length === 3 && APP.test(p[1] ?? "")) {
         const app = p[1]!
         if (r.method === "GET") return readSnapshot(async (c) => {
@@ -586,9 +600,9 @@ export async function engine(r: Request) {
         return reply({ id,version:b.version })
       })
       return err(404,"not_found")
-    })
+    }))
   } catch (e) {
-    return failure(e)
+    return respond(failure(e))
   }
 }
 /** POST /v1/step-up/email-code (routed by main.ts). */

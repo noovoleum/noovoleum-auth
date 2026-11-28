@@ -116,9 +116,11 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     are never sign-in codes. These checks never renew or end the session they look at. SSO freshness and backup codes do
     not authorize these writes. Staff/owner suspension and session termination remain protected.
   - Adding an authenticator (Account security) takes the password, or, for an account without one, a code mailed to
-    that same session (`purpose: "enroll"`). That code is spent by the request that confirms the setup, before the
-    authenticator is written; if anything fails after that, the user asks for a new code. While a setup is pending,
-    wrong authenticator codes are limited per account. The password sign-in
+    that same session (`purpose: "enroll"`), on the step that starts the setup and again on the one that confirms it.
+    The confirming request checks the typed authenticator code, verifies and spends the mailed code and writes the
+    authenticator in one database transaction: if any part fails, nothing is written and the same code still confirms a
+    retry. It acts on exactly one pending setup; none, two, or one replaced or confirmed meanwhile is refused. While a
+    setup is pending, wrong authenticator codes are limited per account. The password sign-in
     of an account cannot be unlinked, and an account that already has an authenticator cannot verify a code through
     that route again.
     Suspension and retrying session cleanup require both user management and session revocation;

@@ -13,13 +13,13 @@ import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, social
 import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling } from "./acl.ts"
 import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
-import { assertOffer, ENROLMENT_ROUTES, evaluate, hasAppAccess, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { assertOffer, evaluate, hasAppAccess, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { engine, stepUpEmailCode } from "./engine.ts"
 import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
-import { createHash, timingSafeEqual } from "node:crypto"
-import { symmetricDecrypt } from "better-auth/crypto"
+import { createHash } from "node:crypto"
 import { bootstrapEmail, checkOwnerInvite, createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
 
 const env = process.env
@@ -218,69 +218,31 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
     const meta = METADATA.get(url.pathname.replace(/\/+$/, "") as `/${string}`)
     if (meta) return HttpServerResponse.fromWeb(yield* db(() => metadataResponse(meta, web.method)))
     const res = yield* db(async () => {
-      let s: { user: { id: string } } | null
-      if (web.method === "POST" && ENROLMENT_ROUTES.has(url.pathname.replace(/^\/api\/auth/, ""))) {
-        // Native enrolment (Account security → authenticator) decides on one read-only session lookup, Origin first
-        // (r2 #5). The provider's /get-session deletes an expired row and renews a due one, and its own Origin check
-        // runs only later, inside the route.
+      const enrollment = web.method === "POST" && ENROLMENT_ROUTES.has(url.pathname.replace(/^\/api\/auth/, ""))
+      let enrollmentSession: Awaited<ReturnType<typeof auth.api.noovLiveSession>>["active"] | undefined
+      let uid: string | undefined
+      if (enrollment) {
+        // Origin before the single read-only session decision. An expired cookie is not a pre-session MFA challenge.
         const context = await auth.$context
-        // The provider's own rule (origin-check.mjs validateOrigin): a request that carries cookies names a trusted Origin, or Referer.
         if (web.headers.has("cookie") && !context.isTrustedOrigin(web.headers.get("origin") || web.headers.get("referer") || ""))
           return Response.json({ message: "Invalid origin", code: "INVALID_ORIGIN" }, { status: 403, headers: { "cache-control": "no-store" } })
-        const live = await auth.api.noovLiveSession({ headers: web.headers })
-        // A session cookie with a value that names no live session is refused here; looking at it removes nothing. The
-        // sign-in MFA challenge carries no such cookie (the provider clears it), so it still reaches verify-totp.
-        const name = context.authCookies.sessionToken.name
-        const carried = (web.headers.get("cookie") ?? "").split(";").some((part) => { const c = part.trim(); return c.startsWith(`${name}=`) && c.length > name.length + 1 })
-        if (!live && (carried || !url.pathname.endsWith("/two-factor/verify-totp")))
+        const { active, carried } = await auth.api.noovLiveSession({ headers: web.headers })
+        if (!active && (carried || !url.pathname.endsWith("/two-factor/verify-totp")))
           return Response.json({ message: "Unauthorized", code: "UNAUTHORIZED" }, { status: 401, headers: { "cache-control": "no-store" } })
-        s = live && { user: { id: live.userId } }
+        enrollmentSession = active
+        uid = active?.user.id
       } else {
-        const current = await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } })
-        s = current && { user: { id: current.user.id } }
+        uid = (await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } }))?.user.id
       }
-      if (s && url.pathname !== "/api/auth/sign-out" && !await activeUser(s.user.id)) {
+      if (uid && !enrollment && url.pathname !== "/api/auth/sign-out" && !await activeUser(uid)) {
         const headers = { "cache-control": "no-store" }
         return url.pathname === "/api/auth/get-session"
           ? Response.json(null, { headers })
           : Response.json({ error: "forbidden" }, { status: 403, headers })
       }
-      const actor = s ? `user:${s.user.id}` : "" // anonymous: allowed on open tables only (sign-in, token)
       // OIDC-PARITY §6 event map: an accepted consent's oauthConsent row carries the event name, not the raw route.
       const op = web.method === "POST" && url.pathname === "/api/auth/oauth2/consent" ? "oauth.consent" : `${web.method} ${url.pathname}`
-      const handle = () => asActor({ actor, op, userId: s?.user.id }, () => auth.handler(web))
-      const enrollment = web.method === "POST" && url.pathname === "/api/auth/two-factor/verify-totp"
-        ? web.headers.get("x-auth-enrollment") : null
-      if (enrollment === null) return handle() // ordinary sign-in continuation is unchanged
-
-      const stale = () => Response.json({ error: "enrollment_changed" }, { status: 409, headers: { "cache-control": "no-store" } })
-      if (!s || !/^[a-f0-9]{64}$/.test(enrollment)) return stale()
-      const { rows } = await pool.query<{ id: string; secret: string; backupCodes: string; verified: boolean }>(
-        `select id, secret, "backupCodes", verified from "twoFactor" where "userId"=$1 limit 2`, [s.user.id])
-      const factor = rows[0]
-      if (rows.length !== 1 || !factor || factor.verified !== false) return stale()
-      // Compare the exact list that the page received; the provider can reuse a pending factor's row ID.
-      const codes = await symmetricDecrypt({ key: (await auth.$context).secretConfig, data: factor.backupCodes })
-      const digest = createHash("sha256").update(codes).digest()
-      if (!timingSafeEqual(digest, Buffer.from(enrollment, "hex"))) return stale()
-      const result = await handle()
-      if (!result.ok) return result
-
-      // Only acknowledge the same factor if it was verified and its codes did not change during verification.
-      const unchanged = await pool.query(`select 1 from "twoFactor"
-        where id=$1 and "userId"=$2 and verified is true and secret=$3 and "backupCodes"=$4
-        and not exists (select 1 from "twoFactor" where "userId"=$2 and id<>$1)`,
-      [factor.id, s.user.id, factor.secret, factor.backupCodes])
-      if (!unchanged.rowCount) {
-        // The provider may already have rotated the session. Forward its cookies even on a conflict.
-        const response = stale()
-        for (const cookie of result.headers.getSetCookie()) response.headers.append("set-cookie", cookie)
-        return response
-      }
-      const headers = new Headers(result.headers)
-      headers.set("cache-control", "no-store")
-      headers.set("x-auth-enrollment-confirmed", "true")
-      return new Response(result.body, { status: result.status, headers })
+      return asActor({ actor: uid ? `user:${uid}` : "", op, userId: uid, enrollmentSession }, () => auth.handler(web))
     })
     return HttpServerResponse.fromWeb(res)
   }).pipe(Effect.orDie)
@@ -520,7 +482,7 @@ const Security = HttpRouter.middleware(
         if (!await publicSetupStatus()) return false
         if (!req.headers.cookie) return true
         const live = await auth.api.noovLiveSession({ headers: new Headers(req.headers as Record<string, string>) })
-        return !live
+        return !live.active
       } catch {
         console.error("First-time setup landing check failed")
         return false // Setup is optional; keep serving the console shell.

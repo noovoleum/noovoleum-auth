@@ -1,14 +1,15 @@
 import { betterAuth } from "better-auth"
 import { createAuthEndpoint, APIError } from "better-auth/api"
 import { z } from "zod"
-import { admin, emailOTP, genericOAuth, jwt, openAPI, organization, twoFactor } from "better-auth/plugins"
+import { admin, emailOTP, genericOAuth, jwt, openAPI, organization } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
 import { passkey } from "@better-auth/passkey"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
-import { afterHook, beforeHook, hashSecret, liveSession, organizationHooks, verifySecret } from "./guards.ts"
+import { afterHook, beforeHook, hashSecret, organizationHooks, verifySecret } from "./guards.ts"
+import { authenticator } from "./enrollment.ts"
 
 const env = process.env
 const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
@@ -47,9 +48,14 @@ const sessionPlugin = {
     // Setup landing and every step-up path (engine.ts) resolve the session through this instead.
     noovLiveSession: createAuthEndpoint("/noov/live-session", {
       method: "GET", requireHeaders: true, metadata: { SERVER_ONLY: true },
-    }, async (ctx) => ctx.json(await liveSession(
-      await ctx.getSignedCookie(ctx.context.authCookies.sessionToken.name, ctx.context.secret),
-      (token) => ctx.context.internalAdapter.findSession(token)))),
+    }, async (ctx) => {
+      const name = ctx.context.authCookies.sessionToken.name
+      const token = await ctx.getSignedCookie(name, ctx.context.secret)
+      const found = token ? await ctx.context.internalAdapter.findSession(token) : null
+      const active = found && found.session.expiresAt.getTime() > Date.now() ? found : null
+      // `carried` distinguishes an expired/stale signed-in cookie from a pre-session MFA challenge.
+      return ctx.json({ active, carried: !!ctx.getCookie(name) })
+    }),
     noovEndSession: createAuthEndpoint("/noov/end-session", {
       method: "POST", body: z.object({ token: z.string().min(1) }), metadata: { SERVER_ONLY: true },
     }, async (ctx) => {
@@ -184,7 +190,7 @@ export const auth = betterAuth({
     admin(),
     // allowPasswordless: sign-in is passwordless now, so an account with no local password (SSO, linked, passkey) can
     // still enrol an authenticator for step-up. An account that has a password still gives it to enrol.
-    twoFactor({ issuer: "Noovoleum Auth", allowPasswordless: true }),
+    authenticator,
     openAPI({ disableDefaultReference: true }),
     organization({
       allowUserToCreateOrganization: (u) => providerCapability(u.id,"auth:org:manage"), ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true },
