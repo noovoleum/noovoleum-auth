@@ -8,7 +8,7 @@ import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
-import { afterHook, beforeHook, hashSecret, organizationHooks, verifySecret } from "./guards.ts"
+import { afterHook, beforeHook, hashSecret, liveSession, organizationHooks, verifySecret } from "./guards.ts"
 
 const env = process.env
 const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
@@ -41,14 +41,13 @@ const claims = async ({ user, resources }: { user?: { id: string; email: string;
 const sessionPlugin = {
   id: "noov-session",
   endpoints: {
-    // Setup landing only: getSession can delete expired sessions even with disableRefresh.
-    noovHasLiveSession: createAuthEndpoint("/noov/has-live-session", {
+    // Read-only: Better Auth's /get-session can renew a due session and delete an expired one, even with disableRefresh.
+    // Setup landing and every step-up path (engine.ts) resolve the session through this instead.
+    noovLiveSession: createAuthEndpoint("/noov/live-session", {
       method: "GET", requireHeaders: true, metadata: { SERVER_ONLY: true },
-    }, async (ctx) => {
-      const token = await ctx.getSignedCookie(ctx.context.authCookies.sessionToken.name, ctx.context.secret)
-      const session = token ? await ctx.context.internalAdapter.findSession(token) : null
-      return ctx.json({ live: !!session && session.session.expiresAt.getTime() > Date.now() })
-    }),
+    }, async (ctx) => ctx.json(await liveSession(
+      await ctx.getSignedCookie(ctx.context.authCookies.sessionToken.name, ctx.context.secret),
+      (token) => ctx.context.internalAdapter.findSession(token)))),
     noovEndSession: createAuthEndpoint("/noov/end-session", {
       method: "POST", body: z.object({ token: z.string().min(1) }), metadata: { SERVER_ONLY: true },
     }, async (ctx) => {

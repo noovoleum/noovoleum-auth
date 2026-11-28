@@ -444,7 +444,7 @@ const Security = HttpRouter.middleware(
       try {
         if (!await publicSetupStatus()) return false
         if (!req.headers.cookie) return true
-        const { live } = await auth.api.noovHasLiveSession({ headers: new Headers(req.headers as Record<string, string>) })
+        const live = await auth.api.noovLiveSession({ headers: new Headers(req.headers as Record<string, string>) })
         return !live
       } catch {
         console.error("First-time setup landing check failed")

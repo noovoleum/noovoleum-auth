@@ -3,7 +3,8 @@
 //   §7.1/§7.3 refresh refused after ban, after the session ended, and when authTime is older than 90 days
 //   §3.6 / CONSOLE §0  reserved platform_* roles only in the platform org, only by staff managers
 //   §8.0.3 two concurrently valid client secrets (storeClientSecret.verify)
-import { createHash, timingSafeEqual } from "node:crypto"
+//   CONSOLE §3 an authenticator needs the password or a mailed enrolment code, never a session alone; that password stays
+import { createHash, createHmac, timingSafeEqual } from "node:crypto"
 import { createLocalJWKSet, jwtVerify } from "jose"
 import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api"
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
@@ -37,6 +38,32 @@ const singleResource = (rs: string[]) => {
 const MACHINE_AUDIENCES = [`${origin}/v1/apps`, `${origin}/v1/decisions`]
 const MAX_AUTH_AGE_MS = 90 * 24 * 3600 * 1000
 
+// ---- the session and the mailed codes behind step-up and authenticator enrolment ----------------------------------------
+/** The live session behind a signed cookie token, read-only. Better Auth's /get-session renews a session that is due and
+ *  deletes one that expired, even with disableRefresh; a step-up or enrolment check must do neither. */
+export const liveSession = async (
+  token: string | false | null | undefined, // what getSignedCookie answers: the token, false (bad signature) or null (absent)
+  find: (token: string) => Promise<{ session: { id: string; expiresAt: Date }; user: { id: string; email: string } } | null>,
+) => {
+  const s = token ? await find(token) : null
+  return s && s.session.expiresAt.getTime() > Date.now() ? { id: s.session.id, userId: s.user.id, email: s.user.email } : null
+}
+/** True when the account signs in with a local password. The provider asks for it to enrol a factor (its
+ *  shouldRequirePassword); an account without one needs a mailed enrolment code instead. */
+export const hasPassword = async (userId: string, c: Reader = pool) =>
+  !!(await c.query(`select 1 from account where "userId"=$1 and "providerId"='credential' and password is not null`, [userId])).rowCount
+/** A mailed one-time code against the typed code. The row keeps a keyed hash of the code plus ":" + its wrong tries so
+ *  far: a database reader cannot recover a live code by trying a million of them. "ok", "miss" (one wrong try recorded,
+ *  the third locks it) or "locked". */
+export const mailedCode = async (c: Reader, secret: string, id: string, value: string, code: string) => {
+  const [stored, tries] = value.split(":") as [string, string]
+  if (Number(tries) >= 3) return "locked" as const
+  const digest = createHmac("sha256", secret).update(code).digest("base64url")
+  if (stored.length === digest.length && timingSafeEqual(Buffer.from(stored), Buffer.from(digest))) return "ok" as const
+  await c.query(`update verification set value=$2 where id=$1`, [id, `${stored}:${Number(tries) + 1}`])
+  return "miss" as const
+}
+
 // ---- client secrets: "<newest hash> [<previous hash>]" ------------------------------------------------------------
 export const hashSecret = (secret: string) => sha(secret)
 export const verifySecret = (secret: string, stored: string) => {
@@ -68,6 +95,8 @@ async function denyDpop(clientId: unknown, session: { user: { id: string } } | n
 type Ctx = {
   path?: string; body?: any; query?: any; method?: string; headers?: Headers; request?: Request
   authorizeSettings?: unknown; json: (b: unknown) => unknown; redirect: (url: string) => Error
+  getSignedCookie: (name: string, secret: string) => Promise<string | false | null>
+  context: { authCookies: { sessionToken: { name: string } }; secret: string; internalAdapter: { findSession(token: string): Promise<any> }; enrolment?: Enrolment }
 }
 
 /**
@@ -315,9 +344,54 @@ export async function evaluate(userId: string, audience: string, org: string, pe
   return !!app && (await pathCeiling(c.path, app, tx)).includes(permission)
 }
 
+// ---- authenticator enrolment and the password account -------------------------------------------------------------
+// A session alone must not establish the factor that authorizes critical actions. An account with a password gives it
+// to the provider (shouldRequirePassword); one without needs the code that POST /v1/step-up/email-code { purpose:
+// "enroll" } mailed to this address and bound to this session: /two-factor/enable checks it, and the
+// /two-factor/verify-totp that confirms the enrolment spends it once the factor is written (afterHook).
+const ENROL_CODE = "x-auth-enroll-code"
+type Enrolment = { identifier: string; id: string; value: string; userId: string }
+const ENROL_REFUSAL = {
+  required: "Send a code to your email, then enter it here.",
+  failed: "That emailed code isn’t right. Check it and try again.",
+  locked: "Too many wrong tries. Send a new code.",
+} as const
+const enrolRefusal = (why: keyof typeof ENROL_REFUSAL) => new APIError("FORBIDDEN", { code: `enroll_code_${why}`, message: ENROL_REFUSAL[why] })
+async function factorGuard(c: Ctx) {
+  // No live session: sign-in MFA with the provider's two-factor cookie, which this does not touch.
+  const live = await liveSession(await c.getSignedCookie(c.context.authCookies.sessionToken.name, c.context.secret), (t) => c.context.internalAdapter.findSession(t))
+  if (!live) return
+  // With a live session this route only confirms a pending enrolment. An enrolled user's code is checked by step-up
+  // against its one exact factor (engine.ts), not here, where it sits outside that attempt budget.
+  if (c.path === "/two-factor/verify-totp" && await one(`select 1 from "twoFactor" where "userId"=$1 and verified is true`, [live.userId])) {
+    throw new APIError("FORBIDDEN", { code: "totp_already_set_up", message: "This authenticator is already set up." })
+  }
+  if (await hasPassword(live.userId)) return
+  const identifier = `noov:step-up-enroll:${live.userId}:${live.id}`
+  const row = await one<{ id: string; value: string }>(`select id,value from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [identifier])
+  const code = c.headers?.get(ENROL_CODE)
+  if (!row || typeof code !== "string" || !/^\d{6}$/.test(code)) throw enrolRefusal("required")
+  const verdict = await mailedCode(pool, c.context.secret, row.id, row.value, code)
+  if (verdict !== "ok") throw enrolRefusal(verdict === "locked" ? "locked" : "failed")
+  c.context.enrolment = { identifier, id: row.id, value: row.value, userId: live.userId }
+}
+/** /unlink-account: the password is what an account gives to enrol its authenticator, so a session alone cannot remove
+ *  it. Other linked accounts unlink as before. */
+async function keepCredential(c: Ctx) {
+  const uid = actorCtx.getStore()?.userId // the session the bridge already validated, read-only
+  if (uid && typeof c.body?.accountId === "string" && await one(`select 1 from account where id=$1 and "userId"=$2 and "providerId"='credential'`, [c.body.accountId, uid])) {
+    throw new APIError("FORBIDDEN", { code: "credential_unlink_refused", message: "The password sign-in of this account cannot be removed." })
+  }
+}
+
 // ---- the one hooks.before -----------------------------------------------------------------------------------------
 // Better Auth's /organization/leave deletes the membership without calling afterRemoveMember; record it here.
 export const afterHook = createAuthMiddleware(async (ctx) => {
+  // The mailed enrolment code is spent by the write that made the factor verified, and only then.
+  const enrolment = (ctx.context as unknown as Ctx["context"]).enrolment
+  if (ctx.path === "/two-factor/verify-totp" && enrolment) await pool.query(`delete from verification where id=$1 and identifier=$2 and value=$3
+    and "expiresAt">clock_timestamp() and exists (select 1 from "twoFactor" where "userId"=$4 and verified is true)`,
+    [enrolment.id, enrolment.identifier, enrolment.value, enrolment.userId])
   const member = ctx.context.returned as { organizationId?: string; userId?: string; role?: string } | undefined
   if (ctx.path !== "/organization/leave" || !member?.organizationId || member instanceof Error) return
   const email = (await pool.query<{ email: string }>(`select email from "user" where id=$1`, [member.userId])).rows[0]?.email
@@ -340,6 +414,9 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
   if (ctx.path === "/oauth2/token") return tokenGuard(c)
   // Codes are only for sign-in; the other code types' routes are disabled, so never mail one.
   if (ctx.path === "/email-otp/send-verification-otp" && c.body?.type !== "sign-in") throw new APIError("BAD_REQUEST", { message: "Invalid OTP type" })
+  // The password is what an account gives to enrol its authenticator, so a session alone cannot remove it.
+  if (ctx.path === "/unlink-account") await keepCredential(c)
+  if (ctx.path === "/two-factor/enable" || ctx.path === "/two-factor/verify-totp") await factorGuard(c)
   if (ctx.path?.startsWith("/organization/")) {
     await roleNameGuard(c)
     return roleGuard(ctx as never)

@@ -109,10 +109,16 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
   - Unknown assurance means deny.
   - The Users console sends the code in the action request itself (`method` + `code`). The server rechecks the
     session, the code and the capability before committing, shares attempt limits across replicas and rejects reuse
-    of the same code for another action. An emailed code is requested per session
-    (`POST /v1/step-up/email-code`), lives five minutes, accepts three wrong tries and confirms exactly one
-    action; it is stored hashed and is never a sign-in code. SSO freshness and backup codes do not authorize these
-    writes. Staff/owner suspension and session termination remain protected.
+    of the same code for another action. An authenticator code is checked against the account's one enrolled
+    authenticator: an account with none, or with more than one, cannot step up. An emailed code is requested per
+    session (`POST /v1/step-up/email-code`), at most five per user in 15 minutes; it lives five minutes, accepts
+    three wrong tries and is spent by the one action that commits with it. Codes are stored hashed and are never
+    sign-in codes. These checks never renew or end the session they look at. SSO freshness and backup codes do not
+    authorize these writes. Staff/owner suspension and session termination remain protected.
+  - Adding an authenticator (Account security) takes the password, or, for an account without one, a code mailed to
+    that same session (`purpose: "enroll"`), which is spent when the authenticator is verified. The password sign-in
+    of an account cannot be unlinked, and an account that already has an authenticator cannot verify a code through
+    that route again.
     Suspension and retrying session cleanup require both user management and session revocation;
     reactivation does not require session revocation. Auth session termination does not confirm delivery
     of logout notifications to connected apps. Operators with MFA can register app-bound clients in
