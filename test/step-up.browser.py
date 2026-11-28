@@ -1,8 +1,9 @@
 """Step-up v2 against the built SPA with synthetic HTTP fixtures (no live accounts or secrets).
 
 "Confirm it's you" on a critical action takes an authenticator code or a code mailed to the operator, never a
-password; Account security enrols an authenticator without one for an account that has no password.
-Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark, of both methods."""
+password. Account security enrols an authenticator with the password, or, for an account that has none, with a code
+mailed to that same session.
+Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark, of both methods and of the enrolment."""
 import json
 import os
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +33,7 @@ if screenshots:
 EMAIL = "raisal@noovoleum.example"
 ISSUER = "https://auth.noovoleum.example/api/auth"
 CODE = "481207"
+ENROL_CODE = "530918"
 ORG = {"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": []}
 BACKUP_CODES = ["DEMO RECOVERY CODE — NOT A CREDENTIAL"]
 
@@ -54,9 +56,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
                 # What the server would answer about this operator and this installation.
-                state = {"mfa": True, "email": True, "accounts": [], "fail": None, "send": None}
+                state = {"mfa": True, "email": True, "accounts": [], "fail": None, "send": None, "enable": None}
                 user = {"id": "user-1", "name": "Nara Putri", "email": "nara@nusantara.example", "suspended": False, "memberships": [], "apps": [], "sessions": []}
-                patches, sends, enables = [], [], []
+                patches, sends, enables, verifies = [], [], [], []
 
                 def fixture(pattern, body, status=200):
                     page.route(pattern, lambda r: r.fulfill(status=status, json=body))
@@ -83,7 +85,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/engine/users/user-1", detail)
 
                 def send_code(r):
-                    sends.append((r.request.method, r.request.post_data))
+                    sends.append((r.request.method, r.request.post_data_json))
                     return r.fulfill(**state["send"]) if state["send"] else r.fulfill(json={"ok": True})
 
                 page.route("**/v1/step-up/email-code", send_code)
@@ -93,9 +95,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if path.endswith("/list-accounts"):
                         return r.fulfill(json=state["accounts"])
                     if path.endswith("/two-factor/enable"):
-                        enables.append(r.request.post_data_json)
-                        return r.fulfill(json={"method": "totp", "totpURI": "otpauth://totp/Noovoleum?secret=NOT-A-CREDENTIAL", "backupCodes": BACKUP_CODES})
+                        # The action's own body, and the mailed enrolment code the server asks for without a password.
+                        enables.append((r.request.post_data_json, r.request.headers.get("x-auth-enroll-code")))
+                        return r.fulfill(**state["enable"]) if state["enable"] else r.fulfill(
+                            json={"method": "totp", "totpURI": "otpauth://totp/Noovoleum?secret=NOT-A-CREDENTIAL", "backupCodes": BACKUP_CODES})
                     if path.endswith("/two-factor/verify-totp"):
+                        verifies.append(r.request.headers.get("x-auth-enroll-code"))
                         return r.fulfill(json={}, headers={"x-auth-enrollment-confirmed": "true"})
                     return r.fulfill(status=404, json={})
 
@@ -178,13 +183,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(confirm).to_have_count(0)
                 expect(page.get_by_role("button", name="Suspend user", exact=True)).to_be_visible()
                 assert patches[-1] == {"suspended": False, "method": "email", "code": CODE}, patches
-                assert sends == [("POST", None), ("POST", None)], sends
+                assert sends == [("POST", None), ("POST", None)], sends  # an action's code names no purpose
 
-                # 3. Server refusals read as plain language; a used authenticator code says so.
+                # 3. Server refusals read as plain language; a used authenticator code says so, and so does a locked
+                #    emailed code and a mailbox that was sent too many codes.
                 for name, status, message in [
                     ("step_up_replayed", 409, "That authenticator code was already used. Wait for the next one."),
                     ("step_up_required", 403, "This needs a fresh code. Enter one from your authenticator app, or ask for an email code."),
                     ("step_up_rate_limit", 429, "Too many attempts. Try again in five minutes."),
+                    ("step_up_locked", 403, "Too many wrong tries. Send a new code."),
+                    ("step_up_send_budget", 429, "Too many codes were sent to this address in 15 minutes. Try again later."),
                 ]:
                     confirm = open_action("Suspend user")
                     state["fail"] = problem(name, status)
@@ -220,30 +228,70 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("step-up-unavailable")
                 assert patches[-1]["code"] == CODE, "the unavailable dialog must not send anything"
 
-                # 6. Account security: an account with no local password enrols without one; with one, the form asks.
+                # 6. Account security, an account with no local password: a session alone is not enough. The enrolment
+                #    needs the code mailed to this session, on the step that starts it and on the one that confirms it.
                 state.update(email=True)
                 page.goto(origin + "/account/security")
                 setup = page.get_by_role("button", name="Set up authenticator", exact=True)
                 expect(setup).to_be_enabled()
                 expect(page.get_by_label("Your password", exact=True)).to_have_count(0)
                 expect(page.get_by_text("Critical actions ask for a code from this app instead of your password.")).to_be_visible()
+                mailed = page.get_by_label("Email code", exact=True)
+                expect(mailed).to_be_focused()
+                expect(page.get_by_text(f"We’ll email a 6-digit code to {EMAIL}. It expires in 5 minutes; three wrong tries", exact=False)).to_be_visible()
                 shot("account-security-no-password")
+                # An empty or a partial code is stopped by the form itself (six digits required); nothing leaves.
                 setup.click()
+                assert enables == [], enables
+                assert "fill out" in mailed.evaluate("el => el.validationMessage")
+                mailed.press_sequentially("481")
+                setup.click()
+                assert enables == [], enables
+                assert "lengthen" in mailed.evaluate("el => el.validationMessage")
+                page.reload()  # a clean field for the real attempt
+                expect(page.get_by_text("We’ll email a 6-digit code to", exact=False)).to_be_visible()
+                if phone:
+                    assert page.get_by_role("button", name="Send code", exact=True).bounding_box()["height"] >= 44
+                with page.expect_request("**/v1/step-up/email-code") as request:
+                    page.get_by_role("button", name="Send code", exact=True).click()
+                assert (request.value.method, request.value.post_data_json) == ("POST", {"purpose": "enroll"})
+                # No message of its own: the only role=alert on the page is the code field's empty live region.
+                assert not [t for t in page.get_by_role("alert").all_inner_texts() if t.strip()]
+                expect(page.get_by_text(f"We emailed a 6-digit code to {EMAIL}. It expires in 5 minutes; three wrong tries", exact=False)).to_be_visible()
+                expect(page.get_by_text("Resend code in 0:", exact=False)).to_be_visible()
+                shot("account-security-enrol-sent")
+                # A wrong mailed code is said in plain words and clears the boxes. The sixth digit submits.
+                state["enable"] = problem("enroll_code_failed", 403)
+                mailed.press_sequentially(ENROL_CODE)
+                expect(page.get_by_role("alert").filter(has_text="That emailed code isn’t right. Check it and try again.")).to_be_visible()
+                expect(mailed).to_have_value("")
+                assert enables == [({}, ENROL_CODE)], enables
+                state["enable"] = None
+                mailed.press_sequentially(ENROL_CODE)
                 expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
                 page.get_by_label("Authenticator code", exact=True).fill(CODE)
                 page.get_by_role("button", name="Verify setup", exact=True).click()
                 expect(page.get_by_text(BACKUP_CODES[0], exact=True)).to_be_visible()
-                assert enables == [{}], enables
+                assert verifies == [ENROL_CODE], verifies  # the same code goes with the step that confirms the enrolment
+                assert sends[-1] == ("POST", {"purpose": "enroll"}), sends
+                # With a password, the provider asks for it and no code is mailed.
                 state["accounts"] = [{"providerId": "credential"}]
                 page.goto(origin + "/account/security")
                 expect(page.get_by_label("Your password", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name="Send code", exact=True)).to_have_count(0)
                 page.get_by_label("Your password", exact=True).fill("fixture-only-password")
                 expect(setup).to_be_enabled()
                 setup.click()
                 expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
-                assert enables[-1] == {"password": "fixture-only-password"}, enables
+                assert enables[-1] == ({"password": "fixture-only-password"}, None), enables
+                # Without a password and without email codes there is no way to enrol: the page says so.
+                state.update(accounts=[], email=False)
+                page.goto(origin + "/account/security")
+                expect(page.get_by_text("Adding an authenticator needs a code by email, and email codes aren’t available here.")).to_be_visible()
+                expect(setup).to_have_count(0)
+                assert len(sends) == 3, sends
                 assert not errors, errors
                 context.close()
-                print(f"PASS step-up {width}px {theme}: authenticator and email methods, refusals, single-method, unavailable, enrolment without password", flush=True)
+                print(f"PASS step-up {width}px {theme}: authenticator and email methods, refusals, single-method, unavailable, enrolment by mailed code", flush=True)
     finally:
         server.shutdown()

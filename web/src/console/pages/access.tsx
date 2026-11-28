@@ -126,6 +126,30 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
 }
 type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, boolean>; description: string }
 type Method = "totp" | "email"
+/** The code that POST /v1/step-up/email-code mails to the signed-in user: to confirm one critical action, or (`enroll`)
+ *  to add an authenticator on an account with no password. Send, then a 30 s countdown before Resend. */
+export function useMailedCode(purpose: "confirm" | "enroll") {
+  const [sent, setSent] = useState(false), [wait, setWait] = useState(0)
+  useEffect(() => {
+    if (wait <= 0) return
+    const t = setTimeout(() => setWait(wait - 1), 1000)
+    return () => clearTimeout(t)
+  }, [wait])
+  const send = async () => {
+    await json("/v1/step-up/email-code", { method: "POST", ...(purpose === "enroll" && { body: JSON.stringify({ purpose }) }) })
+    setSent(true); setWait(30)
+  }
+  return { sent, wait, send }
+}
+/** Where the mailed code goes and how to ask for it; the same words in the step-up dialog and Account security. */
+export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail: ReturnType<typeof useMailedCode>; onSend: () => void }) {
+  return <div className="space-y-2 text-sm">
+    <p>{mail.sent ? <>We emailed a 6-digit code to <b className="font-medium text-foreground">{email}</b>.</>
+      : <>We’ll email a 6-digit code to <b className="font-medium text-foreground">{email}</b>.</>} It expires in 5 minutes; three wrong tries and you’ll need a new one.</p>
+    {mail.sent && mail.wait > 0 ? <span aria-live="polite" className="inline-block text-muted-foreground">Resend code in {Math.floor(mail.wait / 60)}:{String(mail.wait % 60).padStart(2, "0")}</span>
+      : <Button type="button" variant="outline" size="sm" className="pointer-coarse:h-11" onClick={onSend}>{mail.sent ? "Resend code" : <><Mail aria-hidden /> Send code</>}</Button>}
+  </div>
+}
 /** Critical actions (CONSOLE §3): the operator proves it is them with an authenticator code or a code mailed to their
  *  own address, carried in the action request itself. There is no password. */
 function ConfirmUserAction({ action, close, refresh }: { action: UserAction; close: () => void; refresh: () => Promise<unknown> }) {
@@ -136,23 +160,16 @@ function ConfirmUserAction({ action, close, refresh }: { action: UserAction; clo
   const [chosen, setChosen] = useState<Method>(methods[0]!)
   // The list can grow once /v1/meta answers; never keep a method that isn't available.
   const method = methods.includes(chosen) ? chosen : methods[0]
-  const [sent, setSent] = useState(false), [wait, setWait] = useState(0), [attempt, setAttempt] = useState(0)
+  const mail = useMailedCode("confirm")
+  const [attempt, setAttempt] = useState(0)
   const [busy, setBusy] = useState(false), [error, setError] = useState("")
-  useEffect(() => {
-    if (wait <= 0) return
-    const t = setTimeout(() => setWait(wait - 1), 1000)
-    return () => clearTimeout(t)
-  }, [wait])
   const run = async (fallback: string, f: () => Promise<void>) => {
     if (busy) return
     setBusy(true); setError("")
     try { await f() } catch (e) { setError(e instanceof Error ? e.message : fallback); setAttempt((n) => n + 1) }
     finally { setBusy(false) }
   }
-  const send = () => run("Could not send the code.", async () => {
-    await json("/v1/step-up/email-code", { method: "POST" })
-    setSent(true); setWait(30)
-  })
+  const send = () => run("Could not send the code.", mail.send)
   const confirm = (code: string) => run("Could not complete the action.", async () => {
     const result = await json<{ok: boolean; failed?: number}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, method, code })})
     await refresh()
@@ -171,12 +188,7 @@ function ConfirmUserAction({ action, close, refresh }: { action: UserAction; clo
         <ToggleGroupItem value="totp" className="pointer-coarse:h-11">Authenticator app</ToggleGroupItem>
         <ToggleGroupItem value="email" className="pointer-coarse:h-11">Email me a code</ToggleGroupItem>
       </ToggleGroup>}
-      {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p> : <div className="space-y-2 text-sm">
-        <p>{sent ? <>We emailed a 6-digit code to <b className="font-medium text-foreground">{me.user.email}</b>.</>
-          : <>We’ll email a 6-digit code to <b className="font-medium text-foreground">{me.user.email}</b>.</>} It expires in 5 minutes; three wrong tries and you’ll need a new one.</p>
-        {sent && wait > 0 ? <span aria-live="polite" className="inline-block text-muted-foreground">Resend code in {Math.floor(wait / 60)}:{String(wait % 60).padStart(2, "0")}</span>
-          : <Button type="button" variant="outline" size="sm" className="pointer-coarse:h-11" onClick={send}>{sent ? "Resend code" : <><Mail aria-hidden /> Send code</>}</Button>}
-      </div>}
+      {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p> : <MailedCodePrompt email={me.user.email} mail={mail} onSend={send} />}
       <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy} onCommit={confirm} />
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11">{busy ? "Verifying…" : "Verify and confirm"}</Button></div>
