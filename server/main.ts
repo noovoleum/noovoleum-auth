@@ -14,12 +14,12 @@ import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, 
 import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
-import { engine } from "./engine.ts"
+import { engine, stepUpEmailCode } from "./engine.ts"
 import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
-import { createHash, timingSafeEqual } from "node:crypto"
-import { symmetricDecrypt } from "better-auth/crypto"
+import { createHash } from "node:crypto"
 import { bootstrapEmail, checkOwnerInvite, createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
 
 const env = process.env
@@ -79,8 +79,11 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           const platform = orgs.find((o) => o.id === pin)
           const permissions = new Set(await platformPermissions(user.id, c, entries))
           // Membership is a label, not an override for a restricted ceiling.
+          // `mfaEnabled` is the account's flag. `authenticator` is what an authenticator step-up needs besides it (engine.ts:
+          // exactly one verified factor). The flag without one is a state the console cannot repair itself, so it says so.
           const mfaEnabled = !!(await c.query(`select 1 from "user" where id=$1 and "twoFactorEnabled" is true`,[user.id])).rowCount
-          return { user, orgs, mfaEnabled, platformOwner: platform?.role.split(",").some((role) => role.trim() === "platform_owner") ?? false,
+          const authenticator = (await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true limit 2`,[user.id])).rows.length === 1
+          return { user, orgs, mfaEnabled, authenticator, platformOwner: platform?.role.split(",").some((role) => role.trim() === "platform_owner") ?? false,
             platformDeveloper: platform?.role.split(",").some((role) => role.trim() === "platform_developer") ?? false,
             appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
             settingsRead: permissions.has("auth:settings:read"), auditRead: permissions.has("auth:audit:read"),
@@ -223,49 +226,31 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
       if (refused) return HttpServerResponse.fromWeb(refused)
     }
     const res = yield* db(async () => {
-      const s = await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } })
-      if (s && url.pathname !== "/api/auth/sign-out" && !await activeUser(s.user.id)) {
+      const enrollment = web.method === "POST" && ENROLMENT_ROUTES.has(url.pathname.replace(/^\/api\/auth/, ""))
+      let enrollmentSession: Awaited<ReturnType<typeof auth.api.noovLiveSession>>["active"] | undefined
+      let uid: string | undefined
+      if (enrollment) {
+        // Origin before the single read-only session decision. An expired cookie is not a pre-session MFA challenge.
+        const context = await auth.$context
+        if (web.headers.has("cookie") && !context.isTrustedOrigin(web.headers.get("origin") || web.headers.get("referer") || ""))
+          return Response.json({ message: "Invalid origin", code: "INVALID_ORIGIN" }, { status: 403, headers: { "cache-control": "no-store" } })
+        const { active, carried } = await auth.api.noovLiveSession({ headers: web.headers })
+        if (!active && (carried || !url.pathname.endsWith("/two-factor/verify-totp")))
+          return Response.json({ message: "Unauthorized", code: "UNAUTHORIZED" }, { status: 401, headers: { "cache-control": "no-store" } })
+        enrollmentSession = active
+        uid = active?.user.id
+      } else {
+        uid = (await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } }))?.user.id
+      }
+      if (uid && !enrollment && url.pathname !== "/api/auth/sign-out" && !await activeUser(uid)) {
         const headers = { "cache-control": "no-store" }
         return url.pathname === "/api/auth/get-session"
           ? Response.json(null, { headers })
           : Response.json({ error: "forbidden" }, { status: 403, headers })
       }
-      const actor = s ? `user:${s.user.id}` : "" // anonymous: allowed on open tables only (sign-in, token)
       // OIDC-PARITY §6 event map: an accepted consent's oauthConsent row carries the event name, not the raw route.
       const op = web.method === "POST" && url.pathname === "/api/auth/oauth2/consent" ? "oauth.consent" : `${web.method} ${url.pathname}`
-      const handle = () => asActor({ actor, op, userId: s?.user.id }, () => auth.handler(web))
-      const enrollment = web.method === "POST" && url.pathname === "/api/auth/two-factor/verify-totp"
-        ? web.headers.get("x-auth-enrollment") : null
-      if (enrollment === null) return handle() // ordinary sign-in continuation is unchanged
-
-      const stale = () => Response.json({ error: "enrollment_changed" }, { status: 409, headers: { "cache-control": "no-store" } })
-      if (!s || !/^[a-f0-9]{64}$/.test(enrollment)) return stale()
-      const { rows } = await pool.query<{ id: string; secret: string; backupCodes: string; verified: boolean }>(
-        `select id, secret, "backupCodes", verified from "twoFactor" where "userId"=$1 limit 2`, [s.user.id])
-      const factor = rows[0]
-      if (rows.length !== 1 || !factor || factor.verified !== false) return stale()
-      // Compare the exact list that the page received; the provider can reuse a pending factor's row ID.
-      const codes = await symmetricDecrypt({ key: (await auth.$context).secretConfig, data: factor.backupCodes })
-      const digest = createHash("sha256").update(codes).digest()
-      if (!timingSafeEqual(digest, Buffer.from(enrollment, "hex"))) return stale()
-      const result = await handle()
-      if (!result.ok) return result
-
-      // Only acknowledge the same factor if it was verified and its codes did not change during verification.
-      const unchanged = await pool.query(`select 1 from "twoFactor"
-        where id=$1 and "userId"=$2 and verified is true and secret=$3 and "backupCodes"=$4
-        and not exists (select 1 from "twoFactor" where "userId"=$2 and id<>$1)`,
-      [factor.id, s.user.id, factor.secret, factor.backupCodes])
-      if (!unchanged.rowCount) {
-        // The provider may already have rotated the session. Forward its cookies even on a conflict.
-        const response = stale()
-        for (const cookie of result.headers.getSetCookie()) response.headers.append("set-cookie", cookie)
-        return response
-      }
-      const headers = new Headers(result.headers)
-      headers.set("cache-control", "no-store")
-      headers.set("x-auth-enrollment-confirmed", "true")
-      return new Response(result.body, { status: result.status, headers })
+      return asActor({ actor: uid ? `user:${uid}` : "", op, userId: uid, enrollmentSession }, () => auth.handler(web))
     })
     return HttpServerResponse.fromWeb(res)
   }).pipe(Effect.orDie)
@@ -501,6 +486,9 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
       return HttpServerResponse.fromWeb(await engine(new Request(web, { signal: controller.signal })))
     } finally { response.off("close", disconnect) }
   }))
+  // Same session and Origin rules as /v1/engine/* (engine.ts checks both itself).
+  yield* router.add("POST", "/v1/step-up/email-code", (req) => db(async () =>
+    HttpServerResponse.fromWeb(await stepUpEmailCode(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
   yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
   yield* router.add("GET", "/v1/setup", (req) => (bootstrapEmail || setupPort) && req.headers.host === setupHost
     ? setupInfo(true) : Effect.sync(setupUnavailable))
@@ -519,8 +507,8 @@ const Security = HttpRouter.middleware(
       try {
         if (!await publicSetupStatus()) return false
         if (!req.headers.cookie) return true
-        const { live } = await auth.api.noovHasLiveSession({ headers: new Headers(req.headers as Record<string, string>) })
-        return !live
+        const live = await auth.api.noovLiveSession({ headers: new Headers(req.headers as Record<string, string>) })
+        return !live.active
       } catch {
         console.error("First-time setup landing check failed")
         return false // Setup is optional; keep serving the console shell.

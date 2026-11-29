@@ -101,16 +101,45 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
   ceilings on partner orgs, setting or clearing `pending_review`, registration-policy changes, signing keys,
   security settings, sink changes, audit export, client creation and secret rotation, redirect-URI
   edits, impersonation start, recovery.
-- **What step-up means:** a fresh password + MFA (or a passkey) within the last 5 minutes, bound to the
-  session.
+- **What step-up means:** an authenticator code or an emailed code, entered in the action itself and bound to the
+  session. No password, and no step-up token that outlives the request.
   - Refreshing the session does not reset the clock, and neither does impersonation or a "remember this
     device" cookie.
   - Permission and target revision are rechecked when the action executes.
   - Unknown assurance means deny.
-  - The Users console uses the local password and a fresh authenticator code in the action request itself.
-    The server rechecks the session, credentials and capability before committing, shares attempt limits
-    across replicas and rejects reuse of the same code for another action. SSO freshness and backup codes
-    do not authorize these writes. Staff/owner suspension and session termination remain protected.
+  - The Users console sends the code in the action request itself (`method` + `code`). The server rechecks the
+    session, the code and the capability before committing, shares attempt limits across replicas and rejects reuse
+    of the same code for another action. An authenticator code is checked against the account's one enrolled
+    authenticator: an account with none, or with more than one, cannot step up with an authenticator code. An emailed
+    code is requested per session (`POST /v1/step-up/email-code`), at most five per user in 15 minutes; it lives five
+    minutes, accepts three wrong tries and is spent by the one action that commits with it. Codes are stored hashed and
+    are never sign-in codes. These checks never renew or end the session they look at. SSO freshness and backup codes do
+    not authorize these writes. Staff/owner suspension and session termination remain protected.
+  - Adding an authenticator (Account security): accounts with a password send `{password}` to `/api/auth/two-factor/enable`.
+    Accounts without one send `{}` and an `x-auth-enroll-code` header with a code mailed to that session (`purpose: "enroll"`).
+    Both confirm with `{code}` (the authenticator code) at `/api/auth/two-factor/verify-totp`; the console sends an
+    `x-auth-enrollment` acknowledgement of the setup it received. Passwordless accounts also resend the same mailed
+    code in `x-auth-enroll-code`; password accounts do not resend the password.
+    Confirm checks exactly one pending setup and, when required, verifies and spends the mailed code in the same
+    transaction as the enrolment. A rollback leaves those changes unwritten; a wrong code can commit an attempt
+    increment. A retry with the same mailed code requires the issuance to still be live and unlocked.
+    After the live-session lookup, an instance refuses a concurrent enrolment for the same account before taking a pool
+    slot (`503 enroll_busy`). A nonblocking PostgreSQL advisory lock covers other instances once they have a slot. The
+    slot is held through lock admission, transaction and cleanup; the five-second lock timeout and ten-second statement
+    timeout apply inside the transaction. Queued post-commit work (revoking the ended session's tokens) uses its own
+    checkout. While a setup is pending, wrong authenticator codes
+    are limited per account. Account security starts the setup once more by itself when the one it showed no
+    longer matches (a password account is asked for its password again); a refusal that repeats, or an enabled
+    flag with no usable authenticator, is a state the page cannot repair, so it says to contact support and
+    deletes or replaces nothing. Repairing such an account is an operator's database action, not a route: with the
+    account holder present and the audit actor set, remove its pending setups and clear the flag, or keep the one
+    verified factor the holder proves with a code and remove the other.
+    `GET /v1/me` carries an optional `authenticator` boolean for the signed-in user: true when the account has
+    exactly one verified authenticator, which is what an authenticator step-up needs besides `mfaEnabled`. It is
+    its own member, so an older console ignores it, and it counts rows only: it does not certify that the stored
+    secret still decrypts or produces a valid code.
+    The password sign-in of an account cannot be unlinked, and an account that already has an authenticator cannot
+    verify a code through that route again.
     Suspension and retrying session cleanup require both user management and session revocation;
     reactivation does not require session revocation. Auth session termination does not confirm delivery
     of logout notifications to connected apps. Operators with MFA can register app-bound clients in

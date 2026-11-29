@@ -13,8 +13,10 @@
   },
   "dependencies": {
     "@aws-sdk/client-sesv2": "3.1172.0",
+    "@better-auth/core": "1.7.15",
     "@better-auth/oauth-provider": "1.7.15",
     "@better-auth/passkey": "1.7.15",
+    "@better-auth/utils": "0.5.1",
     "@effect/atom-react": "4.1.2",
     "@effect/platform-node": "4.1.2",
     "@scalar/api-reference": "1.76.4",
@@ -30,6 +32,7 @@
     "clsx": "^2.1.1",
     "effect": "4.1.2",
     "jose": "^6.2.15",
+    "kysely": "0.29.8",
     "lucide-react": "^1.66.0",
     "next-themes": "^0.4.6",
     "pg": "^8.23.1",

@@ -1,7 +1,7 @@
 import { betterAuth } from "better-auth"
 import { createAuthEndpoint, APIError } from "better-auth/api"
 import { z } from "zod"
-import { admin, emailOTP, genericOAuth, jwt, openAPI, organization, twoFactor } from "better-auth/plugins"
+import { admin, emailOTP, genericOAuth, jwt, openAPI, organization } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
 import { passkey } from "@better-auth/passkey"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
@@ -9,6 +9,7 @@ import { pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
 import { afterHook, beforeHook, codeIssuance, hashSecret, organizationHooks, sessionAuthMethod, verifySecret } from "./guards.ts"
+import { authenticator } from "./enrollment.ts"
 
 const env = process.env
 const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
@@ -43,13 +44,17 @@ const claims = async ({ user, resources }: { user?: { id: string; email: string;
 const sessionPlugin = {
   id: "noov-session",
   endpoints: {
-    // Setup landing only: getSession can delete expired sessions even with disableRefresh.
-    noovHasLiveSession: createAuthEndpoint("/noov/has-live-session", {
+    // Read-only: Better Auth's /get-session can renew a due session and delete an expired one, even with disableRefresh.
+    // Setup landing and every step-up path (engine.ts) resolve the session through this instead.
+    noovLiveSession: createAuthEndpoint("/noov/live-session", {
       method: "GET", requireHeaders: true, metadata: { SERVER_ONLY: true },
     }, async (ctx) => {
-      const token = await ctx.getSignedCookie(ctx.context.authCookies.sessionToken.name, ctx.context.secret)
-      const session = token ? await ctx.context.internalAdapter.findSession(token) : null
-      return ctx.json({ live: !!session && session.session.expiresAt.getTime() > Date.now() })
+      const name = ctx.context.authCookies.sessionToken.name
+      const token = await ctx.getSignedCookie(name, ctx.context.secret)
+      const found = token ? await ctx.context.internalAdapter.findSession(token) : null
+      const active = found && found.session.expiresAt.getTime() > Date.now() ? found : null
+      // `carried` distinguishes an expired/stale signed-in cookie from a pre-session MFA challenge.
+      return ctx.json({ active, carried: !!ctx.getCookie(name) })
     }),
     noovEndSession: createAuthEndpoint("/noov/end-session", {
       method: "POST", body: z.object({ token: z.string().min(1) }), metadata: { SERVER_ONLY: true },
@@ -65,20 +70,23 @@ export const emailFrom = env.AUTH_EMAIL_FROM
 /** Email domains that get the Noovoleum SSO button. Empty = always shown when SSO is configured. */
 export const ssoDomains = list(env.SSO_EMAIL_DOMAINS).map((d) => d.toLowerCase())
 let ses: SESv2Client | undefined
-const sendCode = async (email: string, otp: string) => {
+/** One-time codes by email: `sign-in` and the step-up `confirmation` code (engine.ts). True when SES took the message. */
+export const sendCode = async (email: string, otp: string, kind: "sign-in" | "confirmation" = "sign-in") => {
   try {
     ses ??= new SESv2Client({ maxAttempts: 2 })
     await ses.send(new SendEmailCommand({
       FromEmailAddress: emailFrom,
       Destination: { ToAddresses: [email] },
       Content: { Simple: {
-        Subject: { Data: "Your Noovoleum sign-in code" },
-        Body: { Text: { Data: `Your Noovoleum sign-in code is ${otp}. It expires in 5 minutes.\n\nIf you didn't try to sign in, ignore this email.` } },
+        Subject: { Data: `Your Noovoleum ${kind} code` },
+        Body: { Text: { Data: `Your Noovoleum ${kind} code is ${otp}. It expires in 5 minutes.\n\nIf you didn't ${kind === "sign-in" ? "try to sign in" : "start this change"}, ignore this email.` } },
       } },
     }), { abortSignal: AbortSignal.timeout(5000) })
+    return true
   } catch (e) {
     // SDK errors can carry the address; log only the error type.
-    console.error(`Sign-in code email failed (${e instanceof Error ? e.name : "unknown"})`)
+    console.error(`${kind === "sign-in" ? "Sign-in" : "Confirmation"} code email failed (${e instanceof Error ? e.name : "unknown"})`)
+    return false
   }
 }
 const emailCodes = emailFrom
@@ -186,7 +194,9 @@ export const auth = betterAuth({
     // OIDC-PARITY §2.1: keyPairConfig.alg = the ID-token mode (at_hash + discovery follow it); no keyPairConfigs extras.
     jwt({ disableSettingJwtHeader: true, jwks: { remoteUrl: `${issuer}/jwks`, keyPairConfig: { alg: ID_TOKEN_ALG } }, jwt: { issuer, sign: signWithKeyTable } }),
     admin(),
-    twoFactor({ issuer: "Noovoleum Auth" }),
+    // allowPasswordless: sign-in is passwordless now, so an account with no local password (SSO, linked, passkey) can
+    // still enrol an authenticator for step-up. An account that has a password still gives it to enrol.
+    authenticator,
     openAPI({ disableDefaultReference: true }),
     organization({
       allowUserToCreateOrganization: (u) => providerCapability(u.id,"auth:org:manage"), ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true },
