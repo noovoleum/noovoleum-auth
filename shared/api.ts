@@ -44,6 +44,8 @@ export const Me = Schema.Struct({
   userRead: Schema.optional(Schema.Boolean), userManage: Schema.optional(Schema.Boolean),
   staffManage: Schema.optional(Schema.Boolean),
   mfaEnabled: Schema.optional(Schema.Boolean),
+  /** Exactly one verified authenticator, what an authenticator step-up needs. Off while `mfaEnabled` is on: an account the console cannot repair. */
+  authenticator: Schema.optional(Schema.Boolean),
   sessionRead: Schema.optional(Schema.Boolean), sessionRevoke: Schema.optional(Schema.Boolean),
   devDocsRead: Schema.optional(Schema.Boolean), devDesignRead: Schema.optional(Schema.Boolean),
 })

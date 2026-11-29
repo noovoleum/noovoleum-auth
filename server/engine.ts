@@ -1,10 +1,9 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
-import { createHmac, randomBytes, randomUUID } from "node:crypto"
-import { isAPIError } from "better-auth/api"
-import { auth } from "./auth.ts"
+import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
+import { auth, emailFrom, sendCode } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES } from "./acl.ts"
-import { hashSecret, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, origin, signNotification } from "./keys.ts"
 import { fetchRegistry, registryTarget } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
@@ -76,51 +75,135 @@ const pinnedRole = async (c: Reader, user: string) => {
   return rows[0]
 }
 
-// Check both factors for this request only. No refreshable step-up token or trusted-device cookie.
-async function stepUp(headers: Headers, actor: string, sid: string, required: string | string[], password: unknown, code: unknown) {
+// One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
+// POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
+// step-up token or a trusted-device cookie.
+const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage"]
+async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown) {
   const permissions = Array.isArray(required) ? required : [required]
   const authorized = async (c: Reader) => {
     const actual = await platformPermissions(actor,c)
     return permissions.every((permission) => actual.includes(permission))
   }
   if (!await readSnapshot(authorized)) return err(403,"forbidden")
-  if (typeof password !== "string" || !password || password.length > 128 || typeof code !== "string" || !/^\d{6}$/.test(code)) return err(403,"step_up_required")
-  const factor = async (c: Reader, lock = false) => (await c.query<{ proof: string }>(`select encode(sha256(convert_to(jsonb_build_array(a.id,a.password,t.id,t.secret)::text,'UTF8')),'hex') proof
-    from "user" u join account a on a."userId"=u.id and a."providerId"='credential' and a.password is not null
-    join "twoFactor" t on t."userId"=u.id and t.verified is true
-    join session s on s."userId"=u.id and s.id=$2 and s."expiresAt">clock_timestamp()
-    where u.id=$1 and u."twoFactorEnabled" is true${lock ? " for share of a,t" : ""}`,[actor,sid])).rows[0]?.proof
-  const attempt = `noov:step-up-attempt:${actor}`
-  const verified = await transaction(async (c) => {
-    const proof = await factor(c)
-    if (!proof) return err(403,"step_up_required")
-    const {rows:[limit]} = await c.query(`select id,value from verification where identifier=$1 and "expiresAt">clock_timestamp()`,[attempt])
-    if (limit) {
-      if (Number(limit.value)>=5) return err(429,"step_up_rate_limit")
-      await c.query(`update verification set value=$2 where id=$1`,[limit.id,String(Number(limit.value)+1)])
-    } else {
-      await c.query(`delete from verification where identifier=$1`,[attempt])
-      await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'1',clock_timestamp()+interval '5 minutes',now(),now())`,[randomUUID(),attempt])
+  if ((method !== "totp" && method !== "email") || typeof code !== "string" || !/^\d{6}$/.test(code)) return err(403,"step_up_required")
+  if (method === "email" && !emailFrom) return err(403,"step_up_email_unavailable")
+  const mailed = `noov:step-up-email:${actor}:${sid}`
+  // The row the code proves: the one enrolled authenticator, or the live mailed issuance (row id + keyed hash).
+  // Exactly one factor row, or none (r1 #1): the provider's own verifier picks any row for the user and can fall back to
+  // the sign-in challenge, so the code is checked here against this row, which the transaction recheck binds again.
+  const factor = async (c: Reader, lock = false): Promise<{ proof: string; secret?: string }[]> => {
+    if (method === "email") {
+      const { rows } = await c.query<{ proof: string }>(`select v.id||':'||split_part(v.value,':',1) proof from verification v
+        join session s on s."userId"=$2 and s.id=$3 and s."expiresAt">clock_timestamp()
+        where v.identifier=$1 and v."expiresAt">clock_timestamp()`, [mailed, actor, sid])
+      return rows
     }
-    return proof
-  })
-  const started = Date.now()
-  try {
-    await auth.api.verifyPassword({headers,body:{password}})
-    await auth.api.verifyTOTP({headers,body:{code}})
-  } catch (e) {
-    if (isAPIError(e) && e.statusCode >= 400 && e.statusCode < 500) return err(403,"step_up_failed")
-    throw e
+    return (await c.query<{ proof: string; secret: string }>(`select encode(sha256(convert_to(jsonb_build_array(t.id,t.secret)::text,'UTF8')),'hex') proof,t.secret
+      from "twoFactor" t join "user" u on u.id=t."userId" and u."twoFactorEnabled" is true
+      join session s on s."userId"=u.id and s.id=$2 and s."expiresAt">clock_timestamp()
+      where t."userId"=$1 and t.verified is true${lock ? " for share of t" : ""} limit 2`, [actor, sid])).rows
   }
-  const replay = `noov:step-up-used:${actor}:${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}`
+  const attempt = `noov:step-up-attempt:${actor}`
+  /** The mailed code's row id and digest from its proof string `id:digest`. */
+  const issuance = (proof: string) => { const id = proof.slice(0, proof.indexOf(":")); return { id, digest: proof.slice(id.length + 1) } }
+  // A refusal returns, not throws, wherever a write must survive it (the counted try, the attempt limit).
+  type Checked = { proof: string } | { refused: "step_up_required" | "step_up_rate_limit" | "step_up_failed" | "step_up_locked" }
+  const checked = await transaction(async (c): Promise<Checked> => {
+    const [row, extra] = await factor(c)
+    if (!row || extra) return { refused: "step_up_required" }
+    if (!await tick(c, attempt, 5, "5 minutes")) return { refused: "step_up_rate_limit" }
+    if (method === "email") {
+      const { id } = issuance(row.proof)
+      const verdict = await mailedCode(c, (await auth.$context).secret, id, code)
+      if (verdict !== "ok") return { refused: verdict === "locked" ? "step_up_locked" : verdict === "gone" ? "step_up_required" : "step_up_failed" }
+    } else {
+      // The plugin's own encryption and verifier settings (totp/index.mjs): 6 digits, a 30 s period, ±1 period.
+      if (!await totpVerified((await auth.$context).secretConfig, row.secret!, code)) return { refused: "step_up_failed" }
+    }
+    return { proof: row.proof }
+  })
+  if ("refused" in checked) return err(checked.refused==="step_up_rate_limit" ? 429 : 403, checked.refused)
+  const started = Date.now(), replay = `noov:step-up-used:${actor}:${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}`
   return async (c: Reader) => {
-    if (verified!==await factor(c,true) || !await authorized(c) || Date.now()-started>60_000) return err(403,"step_up_required")
-    if ((await c.query(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`,[replay])).rowCount) return err(409,"step_up_replayed")
-    await c.query(`delete from verification where starts_with(identifier,$1) and "expiresAt"<=clock_timestamp()`,[`noov:step-up-used:${actor}:`])
-    if (Date.now()-started>60_000) return err(403,"step_up_required")
-    await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'used',clock_timestamp()+interval '2 minutes',now(),now())`,[randomUUID(),replay])
+    const [row, extra] = await factor(c,true)
+    if (!row || extra || checked.proof!==row.proof || !await authorized(c)) return err(403,"step_up_required")
+    const fresh = async () => {
+      if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [sid, actor])).rowCount
+        || Date.now()-started>60_000) return err(403,"step_up_required")
+    }
+    if (method === "email") {
+      // Lock before spending: the provider's expiry sweep is outside the ACL lock, and a DELETE that waits for a
+      // lock-only holder need not re-evaluate its expiry predicate. Check expiry and the current attempt count in the
+      // delete, under the row lock. An intervening miss below the limit doesn't change which issuance was checked.
+      const { id, digest } = issuance(row.proof)
+      if (!(await c.query(`select id from verification where id=$1 and identifier=$2 for update`, [id, mailed])).rowCount) return err(403,"step_up_required")
+      await fresh()
+      if ((await c.query(`delete from verification where id=$1 and identifier=$2 and split_part(value,':',1)=$3
+        and split_part(value,':',2) in ('0','1','2') and "expiresAt">clock_timestamp() returning id`, [id, mailed, digest])).rowCount !== 1) return err(403,"step_up_required")
+    } else {
+      // Good for exactly one action. A code stays verifiable for up to 90 s (±1 period) and a verified request has 60 s to
+      // commit, so a replay can arrive 150 s after the first one was spent: the marker outlives that whole window (r1 #2).
+      if ((await c.query(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`,[replay])).rowCount) return err(409,"step_up_replayed")
+      await c.query(`delete from verification where starts_with(identifier,$1) and "expiresAt"<=clock_timestamp()`,[`noov:step-up-used:${actor}:`])
+      await fresh()
+      await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'used',clock_timestamp()+interval '3 minutes',now(),now())`,[randomUUID(),replay])
+    }
     await c.query(`delete from verification where identifier=$1`,[attempt])
   }
+}
+
+/** POST /v1/step-up/email-code: mail a code to the signed-in user: to confirm one critical action, or (`purpose:`
+ *  "enroll"`) to enrol an authenticator on an account with no password (enrollment.ts verifies it on the provider routes).
+ *  One live code per session and purpose, five minutes, three wrong tries; a new one replaces the old. At most five
+ *  mails per user in the trailing 15 minutes, and one per session and purpose every 30 seconds: SES is shared with
+ *  sign-in. Each send leaves its own record for both, so the cooldown outlives the code it mailed and the budget does
+ *  not reset at a fixed window's edge. The send runs outside the ACL lock; a failed send withdraws the one issuance it
+ *  tried to mail and that send's record. */
+async function mailStepUpCode(r: Request) {
+  if (!emailFrom) return err(404,"step_up_email_unavailable")
+  if (r.headers.get("origin") !== origin) return err(403, "invalid_origin")
+  const { active: s } = await auth.api.noovLiveSession({ headers: r.headers })
+  if (!s || !await activeUser(s.user.id)) return err(401, "unauthorized")
+  const text = (await boundedBody(r)).toString("utf8")
+  let purpose: unknown = "confirm"
+  if (text) {
+    let b: unknown
+    try { b = JSON.parse(text) } catch { return err(400,"invalid_request") }
+    if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).some((k) => k !== "purpose")) return err(400,"invalid_request")
+    purpose = (b as Record<string, unknown>).purpose ?? "confirm"
+  }
+  if (purpose !== "confirm" && purpose !== "enroll") return err(400,"invalid_request")
+  const enroll = purpose === "enroll", userId = s.user.id, sid = s.session.id
+  const identifier = `noov:step-up-${enroll ? "enroll" : "email"}:${userId}:${sid}`
+  const sends = `noov:step-up-send:${userId}`
+  const code = String(randomInt(1_000_000)).padStart(6,"0")
+  const value = `${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}:0`
+  const issuance = randomUUID(), sent = randomUUID()
+  return asActor({ actor: `user:${userId}`, userId, op: `step-up.email-code${enroll ? ".enroll" : ""}` }, async () => {
+    await transaction(async (c) => {
+      // An account that has a password proves it with the password, and one already set up has nothing to enrol. Only an
+      // operator who can perform a critical action can have the platform send a confirmation code.
+      const allowed = enroll
+        ? !await hasPassword(userId,c) && !(await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true`,[userId])).rowCount
+        : (await platformPermissions(userId,c)).some((p) => STEP_UP_ACTIONS.includes(p))
+      if (!allowed) return err(403,"forbidden")
+      // Still this live session when it spends its budget (r2 C5): the lookup above ran before the body arrived.
+      if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [sid, userId])).rowCount) return err(401, "unauthorized")
+      await c.query(`delete from verification where identifier=$1 and "createdAt"<=clock_timestamp()-interval '15 minutes'`, [sends])
+      if ((await c.query(`select 1 from verification where identifier=$1 and value=$2 and "createdAt">clock_timestamp()-interval '30 seconds'`, [sends, `${purpose}:${sid}`])).rowCount) return err(429,"step_up_send_limit")
+      if (Number((await c.query(`select count(*)::int n from verification where identifier=$1`, [sends])).rows[0]!.n) >= 5) return err(429,"step_up_send_budget")
+      await c.query(`delete from verification where identifier=$1`,[identifier])
+      await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '5 minutes',now(),now())`,[issuance,identifier,value])
+      await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '15 minutes',clock_timestamp(),clock_timestamp())`,[sent,sends,`${purpose}:${sid}`])
+    })
+    if (!await sendCode(s.user.email, code, "confirmation")) {
+      // By their own ids: wrong tries rewrite the code row's value while this send is in flight (r1 #6).
+      await pool.query(`delete from verification where id=any($1::text[])`, [[issuance, sent]])
+      return err(503,"unavailable")
+    }
+    return reply({ ok: true })
+  })
 }
 
 async function endSessions(tokens: string[]) {
@@ -237,35 +320,52 @@ async function consumer(r: Request, parts: string[], u: URL) {
   })
 }
 
+/** The engine actions that carry a step-up code: ending a session, the developer toggle, suspend and reactivate. */
+const stepUpRoute = (method: string, p: string[]) => p[0] === "users" && ((method === "POST" && p.length === 4 && p[2] === "sessions")
+  || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer"))))
+
 export async function engine(r: Request) {
+  const cookies: string[] = []
+  const respond = (response: Response) => {
+    for (const cookie of cookies) response.headers.append("set-cookie", cookie)
+    return response
+  }
   try {
     const u = new URL(r.url), p = u.pathname.slice("/v1/engine/".length).split("/").map(decodeURIComponent)
     if (["authorization", "changes"].includes(p[0]!)) return await consumer(r, p, u)
-    const s = await auth.api.getSession({ headers: r.headers })
-    if (!s || !await activeUser(s.user.id)) return err(401, "unauthorized")
-    // Cookie writes are same-origin only; no ambient cross-site CSRF or proxy-origin guessing.
+    // Cookie writes are same-origin only; no ambient cross-site CSRF or proxy-origin guessing. Checked before the session
+    // lookup. A step-up action looks at its session read-only, so it never renews or removes the session it checks
+    // (r1 #5); every other route keeps the provider's own lookup, which renews a session that is due (r2 C2: a console
+    // used only through the engine must not end seven days after sign-in).
     if (r.method !== "GET" && r.headers.get("origin") !== origin) return err(403, "invalid_origin")
-    return await asActor({ actor: `user:${s.user.id}`, userId: s.user.id, op: `engine:${r.method}:${u.pathname}` }, async () => {
+    const s = stepUpRoute(r.method, p) ? await auth.api.noovLiveSession({ headers: r.headers }).then(({ active }) =>
+      active && { id: active.session.id, userId: active.user.id })
+      : await auth.api.getSession({ headers: r.headers, returnHeaders: true }).then(({ response, headers }) => {
+        cookies.push(...(headers?.getSetCookie() ?? []))
+        return response && { id: response.session.id, userId: response.user.id }
+      })
+    if (!s || !await activeUser(s.userId)) return err(401, "unauthorized")
+    return respond(await asActor({ actor: `user:${s.userId}`, userId: s.userId, op: `engine:${r.method}:${u.pathname}` }, async () => {
       if (p[0] === "apps" && p[2] === "icon" && p.length === 3 && APP.test(p[1] ?? "")) {
         const app = p[1]!
         if (r.method === "GET") return readSnapshot(async (c) => {
-          if (!await platform(s.user.id,c,true) && !(await appOverview(s.user.id,c)).some((item) => item.id === app)) return err(403,"forbidden")
+          if (!await platform(s.userId,c,true) && !(await appOverview(s.userId,c)).some((item) => item.id === app)) return err(403,"forbidden")
           const icon = (await c.query<{ icon_png: Buffer }>(`select icon_png from acl_app where app=$1 and client_id is not null`,[app])).rows[0]?.icon_png
           if (!icon) return err(404,"not_found")
           return new Response(new Uint8Array(icon), { headers: { "content-type":"image/png", "cache-control":"private, no-store", "x-content-type-options":"nosniff" } })
         })
         if (r.method !== "PUT" && r.method !== "DELETE") return err(404,"not_found")
-        if (!await platform(s.user.id,pool)) return err(403,"forbidden")
+        if (!await platform(s.userId,pool)) return err(403,"forbidden")
         const icon = r.method === "PUT" ? checkedIcon(await boundedBody(r)) : null
         return transaction(async (c) => {
-          if (!await platform(s.user.id,c)) return err(403,"forbidden")
+          if (!await platform(s.userId,c)) return err(403,"forbidden")
           if (!(await c.query(`update acl_app set icon_png=$2 where app=$1 and client_id is not null`,[app,icon])).rowCount) return err(404,"not_found")
           return reply({ ok:true })
         })
       }
       const b = r.method === "GET" || r.method === "DELETE" ? {} : await data(r)
       if (p[0] === "apps") {
-        if (!await platform(s.user.id, pool,r.method==="GET")) return err(403, "forbidden")
+        if (!await platform(s.userId, pool,r.method==="GET")) return err(403, "forbidden")
         const app = p[1]
         if (!app && r.method === "GET") return reply({items:(await pool.query(`select ${appFields} from acl_app a join "oauthClient" c on c."clientId"=a.client_id order by a.app`)).rows})
         if (!app || !APP.test(app) || ["auth","system","platform"].includes(app)) return err(400, "invalid_app")
@@ -273,19 +373,19 @@ export async function engine(r: Request) {
           const a = (await pool.query(`select client_id,registry_url from acl_app where app=$1`, [app])).rows[0]
           if (!a?.registry_url) return err(404, "not_found")
           const fetched = await fetchRegistry(a.registry_url)
-          if (!await platform(s.user.id,pool)) return err(403,"forbidden")
-          const result = await registerApp(app,a.client_id,{ ...fetched.body, ...(b.confirm_removals && { confirm_removals:b.confirm_removals }), ...(b.confirm_restores && { confirm_restores:b.confirm_restores }) },Object.fromEntries(r.headers),a.registry_url,(c) => platform(s.user.id,c))
+          if (!await platform(s.userId,pool)) return err(403,"forbidden")
+          const result = await registerApp(app,a.client_id,{ ...fetched.body, ...(b.confirm_removals && { confirm_removals:b.confirm_removals }), ...(b.confirm_restores && { confirm_restores:b.confirm_restores }) },Object.fromEntries(r.headers),a.registry_url,(c) => platform(s.userId,c))
           await pool.query(`update acl_app set registry_hash=$2,registry_fetched_at=now() where app=$1 and registry_url=$3`,[app,fetched.hash,a.registry_url])
           return reply(result)
         }
         if (p[2] === "custom-permissions" && p.length === 3 && r.method === "PUT")
-          return reply(await setCustomPermissions(app,s.user.id,b,(c) => platform(s.user.id,c)))
+          return reply(await setCustomPermissions(app,s.userId,b,(c) => platform(s.userId,c)))
         return transaction(async (c) => {
-          if (!await platform(s.user.id,c,r.method==="GET")) return err(403,"forbidden")
+          if (!await platform(s.userId,c,r.method==="GET")) return err(403,"forbidden")
           const a = (await c.query(`select client_id from acl_app where app=$1 for update`,[app])).rows[0]
           if (r.method === "POST" && !p[2]) {
             if (a) return err(409,"conflict")
-            return reply(await provisionApp(c,s.user.id,app,b),201)
+            return reply(await provisionApp(c,s.userId,app,b),201)
           }
           if (!a) return err(404,"not_found")
           if (r.method === "GET" && !p[2]) return reply((await c.query(`select ${appFields} from acl_app a join "oauthClient" c on c."clientId"=a.client_id where a.app=$1`,[app])).rows[0])
@@ -335,9 +435,9 @@ export async function engine(r: Request) {
       }
       if (p[0] === "users" && p.length === 4 && p[2] === "sessions" && r.method === "POST") {
         const [,id,,sid] = p
-        if (!id || !sid || !ID.test(id) || !ID.test(sid) || Object.keys(b).some((k) => !["password","code"].includes(k))) return err(400,"invalid_request")
-        const actor = s.user.id
-        const verify = await stepUp(r.headers,actor,s.session.id,"auth:session:revoke",b.password,b.code)
+        if (!id || !sid || !ID.test(id) || !ID.test(sid) || Object.keys(b).some((k) => !["method","code"].includes(k))) return err(400,"invalid_request")
+        const actor = s.userId
+        const verify = await stepUp(actor,s.id,"auth:session:revoke",b.method,b.code)
         const token = await transaction(async (c) => {
           await verify(c)
           if (actor===id || hasStaffRole((await pinnedRole(c,id))?.role ?? "")) return err(403,"protected_user")
@@ -348,9 +448,9 @@ export async function engine(r: Request) {
         return reply(await endSessions([token]))
       }
       if (p[0] === "users" && p.length === 3 && p[2] === "developer" && r.method === "PATCH") {
-        const id = p[1], actor = s.user.id
-        if (!id || !ID.test(id) || typeof b.enabled !== "boolean" || Object.keys(b).some((k) => !["enabled","password","code"].includes(k))) return err(400,"invalid_request")
-        const verify = await stepUp(r.headers,actor,s.session.id,"auth:platform.staff:manage",b.password,b.code)
+        const id = p[1], actor = s.userId
+        if (!id || !ID.test(id) || typeof b.enabled !== "boolean" || Object.keys(b).some((k) => !["enabled","method","code"].includes(k))) return err(400,"invalid_request")
+        const verify = await stepUp(actor,s.id,"auth:platform.staff:manage",b.method,b.code)
         return transaction(async (c) => {
           await verify(c)
           if (id===actor) return err(403,"protected_user")
@@ -374,7 +474,7 @@ export async function engine(r: Request) {
         })
       }
       if ((p[0] === "users" || p[0] === "orgs") && p.length <= 2) {
-        const isUser = p[0] === "users", id = p[1], actor = s.user.id
+        const isUser = p[0] === "users", id = p[1], actor = s.userId
         if (id && !ID.test(id)) return err(400,"invalid_id")
         if (r.method === "GET") return readSnapshot(async (c) => {
           if (!await platformCapability(actor,isUser ? "auth:user:read" : "auth:org:read",c)) return err(403,"forbidden")
@@ -405,8 +505,8 @@ export async function engine(r: Request) {
             members: members.slice(0,100), more_members: members.length>100, roles: roles.slice(0,100).map((r) => r.role) })
         })
         if (isUser) {
-          if (!id || r.method !== "PATCH" || typeof b.suspended !== "boolean" || Object.keys(b).some((k) => !["suspended","password","code"].includes(k))) return err(400,"invalid_request")
-          const verify = await stepUp(r.headers,actor,s.session.id,b.suspended ? ["auth:user:manage", "auth:session:revoke"] : "auth:user:manage",b.password,b.code)
+          if (!id || r.method !== "PATCH" || typeof b.suspended !== "boolean" || Object.keys(b).some((k) => !["suspended","method","code"].includes(k))) return err(400,"invalid_request")
+          const verify = await stepUp(actor,s.id,b.suspended ? ["auth:user:manage", "auth:session:revoke"] : "auth:user:manage",b.method,b.code)
           const tokens = await transaction(async (c) => {
             await verify(c)
             if (actor===id || hasStaffRole((await pinnedRole(c,id))?.role ?? "")) return err(403,"protected_user")
@@ -451,7 +551,7 @@ export async function engine(r: Request) {
       if (p[0] === "orgs" && p[2] === "members" && p.length === 4 && (r.method === "PATCH" || r.method === "DELETE")) return transaction(async (c) => {
         const [,org,,member] = p
         if (!org || !member || !ID.test(org) || !ID.test(member)) return err(400,"invalid_id")
-        if (!await platformCapability(s.user.id,"auth:org:manage",c) || org === await platformOrgId(c)) return err(403,"forbidden")
+        if (!await platformCapability(s.userId,"auth:org:manage",c) || org === await platformOrgId(c)) return err(403,"forbidden")
         if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
         const role: unknown = b.role
         if (r.method === "PATCH") {
@@ -460,20 +560,20 @@ export async function engine(r: Request) {
         }
         const target = (await c.query<{role: string; userId: string}>(`select role,"userId" from member where id=$1 and "organizationId"=$2`,[member,org])).rows[0]
         if (!target) return err(404,"not_found")
-        if (target.userId === s.user.id || hasStaffRole(target.role) || target.role.split(",").some((role) => role.trim() === "owner")) return err(403,"protected_member")
+        if (target.userId === s.userId || hasStaffRole(target.role) || target.role.split(",").some((role) => role.trim() === "owner")) return err(403,"protected_member")
         if (r.method === "DELETE") {
           await c.query(`update session set "activeOrganizationId"=null where "userId"=$1 and "activeOrganizationId"=$2`,[target.userId,org])
           await c.query(`delete from member where id=$1`,[member])
-          await auditMember(c,s.user.id,"member.remove",{ orgId:org, userId:target.userId, role:target.role })
+          await auditMember(c,s.userId,"member.remove",{ orgId:org, userId:target.userId, role:target.role })
         } else if (target.role !== role) {
           await c.query(`update member set role=$2 where id=$1`,[member,role])
-          await auditMember(c,s.user.id,"member.role",{ orgId:org, userId:target.userId, previousRole:target.role, role })
+          await auditMember(c,s.userId,"member.role",{ orgId:org, userId:target.userId, previousRole:target.role, role })
         }
         return reply({ ok:true })
       })
       if (p[0] === "orgs" && ID.test(p[1] ?? "") && p[2] === "templates") return transaction(async (c) => {
         const org = p[1]!, id = p[3]
-        await policyAdmin(s.user.id,org,c)
+        await policyAdmin(s.userId,org,c)
         if (r.method === "GET" && !id) return reply({items:(await c.query(`select id,name,permissions,version from acl_template where org_id=$1 order by id`,[org])).rows})
         if (!id || !/^[a-z][a-z0-9_-]{0,47}$/.test(id)) return err(400,"invalid_template")
         if (p[4] === "members" && ID.test(p[5] ?? "")) {
@@ -500,12 +600,19 @@ export async function engine(r: Request) {
         return reply({ id,version:b.version })
       })
       return err(404,"not_found")
-    })
+    }))
   } catch (e) {
-    if (e instanceof ManifestError) return Response.json({ type:"about:blank",title:e.code,status:e.status,code:e.code,detail:e.message,...e.extra },{ status:e.status,headers:{ "content-type":"application/problem+json","cache-control":"no-store",...(e.status===401?{"www-authenticate":"Bearer"}:{}) } })
+    return respond(failure(e))
+  }
+}
+/** POST /v1/step-up/email-code (routed by main.ts). */
+export async function stepUpEmailCode(r: Request) {
+  try { return await mailStepUpCode(r) } catch (e) { return failure(e) }
+}
+function failure(e: unknown) {
+  if (e instanceof ManifestError) return Response.json({ type:"about:blank",title:e.code,status:e.status,code:e.code,detail:e.message,...e.extra },{ status:e.status,headers:{ "content-type":"application/problem+json","cache-control":"no-store",...(e.status===401?{"www-authenticate":"Bearer"}:{}) } })
     if ((e as {code?:string})?.code==="23505") return reply({code:"conflict"},409)
     // Do not serialize DB/provider errors: they may include credential-bearing queries.
     console.error("engine request failed", e instanceof Error ? e.name : "unknown")
     return reply({ code:"unavailable" },503)
-  }
 }

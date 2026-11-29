@@ -40,7 +40,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             org = {"id": "cedar", "slug": "cedar", "name": "Cedar Logistics", "role": "admin", "permissions": []}
             page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "actor", "name": "Ayu Nara", "email": "ayu@cedar.example", "platformAdmin": False}, "orgs": [org], **authority}))
             page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
-            page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": "https://auth.noovoleum.example", "sso": True, "ssoProvider": "authentik", "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
+            page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": "https://auth.noovoleum.example", "sso": True, "ssoProvider": "authentik", "emailCode": True, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
+            # An account with no password proves an authenticator enrolment with a code mailed to its session (step-up v2).
+            def send_enrol_code(route):
+                # The enrolment asks for its own code: a POST whose whole body is that purpose, nothing else.
+                assert route.request.method == "POST" and route.request.post_data_json == {"purpose": "enroll"}, "enrolment code request"
+                route.fulfill(json={"ok": True})
+
+            page.route("**/v1/step-up/email-code", send_enrol_code)
             page.route("**/api/auth/organization/get-full-organization?*", lambda r: r.fulfill(json={**org, "members": []}))
             page.route("**/api/auth/organization/list-roles?*", lambda r: r.fulfill(json=[]))
             apps = {name: {"app": name, "client_id": f"54f636a{i}-a98d-4255-93e6-b46fe36cb892", "audience": f"https://api.{name}.example", "disabled": name == "reporting-export", "scopes": ["openid", "offline_access", "profile", "email"], "machine_scopes": ["apps:register", "decisions"], "grant_types": ["authorization_code", "refresh_token", "client_credentials"], "token_auth_method": "client_secret_basic", "require_pkce": True, "skip_consent": True, "redirects": ["https://partner.example/auth/callback", "https://partner.example/integrations/identity/oidc/callback/long-path"]}
@@ -170,13 +177,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def change_status(route):
                 if route.request.method == "PATCH":
                     body = route.request.post_data_json
-                    assert body == {"suspended": True, "password": "fixture-only-password", "code": "000000"}
+                    assert body == {"suspended": True, "method": "totp", "code": "000000"}
                     user["suspended"] = True
                     route.fulfill(json={"ok": True, "failed": 0})
                 else:
                     route.fulfill(json=user)
             page.route("**/v1/engine/users/user-1", change_status)
-            authority.update(userManage=True, sessionRevoke=False)
+            authority.update(userManage=True, sessionRevoke=False, mfaEnabled=True)
             page.reload()
             expect(page.get_by_role("heading", name="Nara Putri", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Suspend user", exact=True)).to_have_count(0)
@@ -185,12 +192,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Suspend user", exact=True).click()
             confirm = page.get_by_role("dialog", name="Suspend Nara Putri")
             expect(confirm.get_by_text("Blocks sign-in", exact=False)).to_be_visible()
+            expect(confirm.get_by_label("Your password")).to_have_count(0)  # step-up is a code, never a password
+            expect(confirm.get_by_role("button", name="Verify and confirm", exact=True)).to_be_visible()
             shot("suspend-confirmation")
-            confirm.get_by_label("Your password").fill("fixture-only-password")
-            confirm.get_by_label("Authenticator code").fill("000000")
-            confirm.get_by_role("button", name="Verify and confirm", exact=True).click()
+            # The sixth digit submits the action.
+            confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(confirm).to_have_count(0)
             expect(page.get_by_role("button", name="Reactivate user", exact=True)).to_be_visible()
+            authority["mfaEnabled"] = False  # the enrolment form below needs an account without an authenticator
             # A failed Google/Microsoft link lands back here with ?error=…; the page says so.
             page.goto(origin + "/account/security?error=account_already_linked_to_different_user")
             expect(page.get_by_text("already linked to another Noovoleum user", exact=False)).to_be_visible()
@@ -199,20 +208,36 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/account/security")
             expect(page.get_by_role("heading", name="Account security", exact=True)).to_be_visible()
             expect(page.get_by_text("Linking didn't finish", exact=False)).to_have_count(0)
-            expect(page.get_by_role("button", name="Set up authenticator", exact=True)).to_be_visible()
+            setup = page.get_by_role("button", name="Set up authenticator", exact=True)
+            expect(setup).to_be_enabled()
+            # This fixture account has no local password (/api/auth/list-accounts answers nothing): none is asked.
+            expect(page.get_by_label("Your password", exact=True)).to_have_count(0)
+            # It proves the enrolment with a code mailed to this session instead (x-auth-enroll-code on both steps).
+            expect(page.get_by_text("We’ll email a 6-digit code to ayu@cedar.example.", exact=False)).to_be_visible()
             shot("account-security")
+            page.get_by_role("button", name="Send code", exact=True).click()
+            expect(page.get_by_text("We emailed a 6-digit code to ayu@cedar.example.", exact=False)).to_be_visible()
             fixture_codes = ["DEMO RECOVERY CODE — NOT A CREDENTIAL"]
             binding = hashlib.sha256(json.dumps(fixture_codes, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-            page.route("**/api/auth/two-factor/enable", lambda r: r.fulfill(json={
-                "totpURI": "otpauth://totp/Fixture?secret=NOT-A-CREDENTIAL", "backupCodes": fixture_codes,
-            }))
+            enables = []
+            mailed_code = "530918"
+
+            def enable(route):
+                enables.append((route.request.post_data_json, route.request.headers.get("x-auth-enroll-code")))
+                route.fulfill(json={"method": "totp", "totpURI": "otpauth://totp/Fixture?secret=NOT-A-CREDENTIAL", "backupCodes": fixture_codes})
+
+            page.route("**/api/auth/two-factor/enable", enable)
             for status, confirmed in [(409, False), (200, False), (200, True)]:
                 def verify_enrollment(route):
                     assert route.request.headers.get("x-auth-enrollment") == binding, "Enrollment binding missing or incorrect"
+                    assert route.request.headers.get("x-auth-enroll-code") == mailed_code, "Emailed enrolment code missing on the confirm step"
                     route.fulfill(status=status, json={}, headers={"x-auth-enrollment-confirmed": "true"} if confirmed else {})
                 page.route("**/api/auth/two-factor/verify-totp", verify_enrollment)
-                page.get_by_label("Your password", exact=True).fill("fixture-only-password")
-                page.get_by_role("button", name="Set up authenticator", exact=True).click()
+                expect(setup).to_be_enabled()
+                # The mailed code is entered again for each attempt: the server spends it on the step that confirms the
+                # enrolment, before the authenticator is written. The sixth digit submits.
+                page.get_by_label("Email code", exact=True).press_sequentially(mailed_code)
+                expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
                 page.get_by_label("Authenticator code", exact=True).fill("000000")
                 expect(page.get_by_text(fixture_codes[0], exact=True)).to_have_count(0)
                 page.get_by_role("button", name="Verify setup", exact=True).click()
@@ -227,6 +252,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(page.get_by_text(fixture_codes[0], exact=True)).to_have_count(0)
                     shot("account-security-unconfirmed")
                 page.unroute("**/api/auth/two-factor/verify-totp", verify_enrollment)
+            assert enables == [({}, mailed_code)] * 3, enables  # an account with no local password enrols with the mailed code
             page.goto(origin + "/applications")
             expect(page.get_by_role("heading", name="Applications", exact=True)).to_be_visible()
             expect(page.get_by_title("System · all organizations", exact=True)).to_be_visible()

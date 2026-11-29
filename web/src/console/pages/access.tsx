@@ -1,12 +1,17 @@
-import { useState, type FormEvent } from "react"
+import { useEffect, useState, type FormEvent } from "react"
 import { Link } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useAtomValue } from "@effect/atom-react"
+import { AsyncResult } from "effect/reactivity"
 import { AppIcon } from "@noovoleum/ui"
-import { ArrowUpRight } from "lucide-react"
+import { ArrowUpRight, Mail } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { PageHeader, useMe } from "../shell"
+import { metaAtom } from "../data"
+import { Code } from "../sign-in"
 import { directoryDetailQuery, json, path, type Detail, type Row } from "../directory-data"
 import type { PersonalApp } from "../../../../shared/api.ts"
 
@@ -120,29 +125,75 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
   </form>
 }
 type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, boolean>; description: string }
+type Method = "totp" | "email"
+/** The code that POST /v1/step-up/email-code mails to the signed-in user: to confirm one critical action, or (`enroll`)
+ *  to add an authenticator on an account with no password. Send, then a 30 s countdown before Resend. */
+export function useMailedCode(purpose: "confirm" | "enroll") {
+  const [sent, setSent] = useState(false), [wait, setWait] = useState(0)
+  useEffect(() => {
+    if (wait <= 0) return
+    const t = setTimeout(() => setWait(wait - 1), 1000)
+    return () => clearTimeout(t)
+  }, [wait])
+  const send = async () => {
+    await json("/v1/step-up/email-code", { method: "POST", ...(purpose === "enroll" && { body: JSON.stringify({ purpose }) }) })
+    setSent(true); setWait(30)
+  }
+  return { sent, wait, send }
+}
+/** Where the mailed code goes and how to ask for it; the same words in the step-up dialog and Account security. */
+export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail: ReturnType<typeof useMailedCode>; onSend: () => void }) {
+  return <div className="space-y-2 text-sm">
+    <p>{mail.sent ? <>We emailed a 6-digit code to <b className="font-medium text-foreground">{email}</b>.</>
+      : <>We’ll email a 6-digit code to <b className="font-medium text-foreground">{email}</b>.</>} It expires in 5 minutes; three wrong tries and you’ll need a new one.</p>
+    {mail.sent && mail.wait > 0 ? <span aria-live="polite" className="inline-block text-muted-foreground">Resend code in {Math.floor(mail.wait / 60)}:{String(mail.wait % 60).padStart(2, "0")}</span>
+      : <Button type="button" variant="outline" size="sm" className="pointer-coarse:h-11" onClick={onSend}>{mail.sent ? "Resend code" : <><Mail aria-hidden /> Send code</>}</Button>}
+  </div>
+}
+/** Critical actions (CONSOLE §3): the operator proves it is them with an authenticator code or a code mailed to their
+ *  own address, carried in the action request itself. There is no password. */
 function ConfirmUserAction({ action, close, refresh }: { action: UserAction; close: () => void; refresh: () => Promise<unknown> }) {
+  const me = useMe()
+  const meta = useAtomValue(metaAtom)
+  const email = AsyncResult.isSuccess(meta) && !!meta.value.emailCode
+  const methods = ([["totp", !!me.mfaEnabled], ["email", email]] as const).filter(([, on]) => on).map(([m]) => m)
+  const [chosen, setChosen] = useState<Method>(methods[0]!)
+  // The list can grow once /v1/meta answers; never keep a method that isn't available.
+  const method = methods.includes(chosen) ? chosen : methods[0]
+  const mail = useMailedCode("confirm")
+  const [attempt, setAttempt] = useState(0)
   const [busy, setBusy] = useState(false), [error, setError] = useState("")
+  const run = async (fallback: string, f: () => Promise<void>) => {
+    if (busy) return
+    setBusy(true); setError("")
+    try { await f() } catch (e) { setError(e instanceof Error ? e.message : fallback); setAttempt((n) => n + 1) }
+    finally { setBusy(false) }
+  }
+  const send = () => run("Could not send the code.", mail.send)
+  const confirm = (code: string) => run("Could not complete the action.", async () => {
+    const result = await json<{ok: boolean; failed?: number}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, method, code })})
+    await refresh()
+    if (!result.ok) setError("Some sessions could not be ended. Check the current state before retrying.")
+    else close()
+  })
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
     <DialogHeader><DialogTitle>{action.title}</DialogTitle><DialogDescription>{action.description}</DialogDescription></DialogHeader>
-    <Link to="/account/security" className="text-sm underline">Account security</Link>
-    <form onSubmit={async (event) => {
+    {!method ? <p className="text-sm">This action needs an authenticator code or an emailed code, and neither is available for your account.</p> : <form onSubmit={(event) => {
       event.preventDefault()
-      if (busy) return
-      const form = event.currentTarget, fields = new FormData(form)
-      setBusy(true); setError(""); form.reset()
-      try {
-        const result = await json<{ok: boolean; failed?: number}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, password:fields.get("password"), code:fields.get("code") })})
-        await refresh()
-        if (!result.ok) setError("Some sessions could not be ended. Check the current state before retrying.")
-        else close()
-      } catch (e) {setError(e instanceof Error ? e.message : "Could not complete the action.")}
-      finally {setBusy(false)}
+      confirm(String(new FormData(event.currentTarget).get("code") ?? ""))
     }}><fieldset disabled={busy} className="space-y-3">
-      <label className="block text-sm">Your password<Input name="password" type="password" autoComplete="current-password" maxLength={128} required /></label>
-      <label className="block text-sm">Authenticator code<Input name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required /></label>
+      <h3 className="text-sm font-semibold">Confirm it’s you</h3>
+      {methods.length > 1 && <ToggleGroup type="single" variant="outline" size="sm" value={method} aria-label="Confirm with"
+        onValueChange={(next) => { if (next) setChosen(next as Method); setError(""); setAttempt((n) => n + 1) }}>
+        <ToggleGroupItem value="totp" className="pointer-coarse:h-11">Authenticator app</ToggleGroupItem>
+        <ToggleGroupItem value="email" className="pointer-coarse:h-11">Email me a code</ToggleGroupItem>
+      </ToggleGroup>}
+      {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p> : <MailedCodePrompt email={me.user.email} mail={mail} onSend={send} />}
+      <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy} onCommit={confirm} />
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" onClick={close}>Cancel</Button><Button>{busy ? "Verifying…" : "Verify and confirm"}</Button></div>
-    </fieldset></form>
+      <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11">{busy ? "Verifying…" : "Verify and confirm"}</Button></div>
+    </fieldset></form>}
+    <Link to="/account/security" className="text-sm underline">Account security</Link>
   </DialogContent></Dialog>
 }
 export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
