@@ -44,7 +44,14 @@ const BEGIN = /^(begin|start transaction)\b/i, END = /^(commit|rollback|end|abor
 const MUTATION = /^(insert|update|delete|with|merge|truncate|copy|call)\b/i
 const MULTI = /;\s*\S/ // a second statement after the first (string literals stripped before testing)
 const multi = (s: string) => MULTI.test(s.replace(/'(?:[^']|'')*'/g, "''"))
+// A lost database socket makes pg reject the running query AND emit `error` on the client. While a client is checked out
+// pg-pool has taken its own listener off, and an `error` nobody listens to ends the process. The query's rejection reaches
+// its caller: this only keeps the server alive for it. The pool's own `error` is that same event of an idle client (which
+// the pool then drops); the client's listener below has already said it. Log the code alone; a message can carry the address.
+const lost = (e: Error & { code?: string }) => console.error(`database connection lost (${e.code ?? e.name})`)
+pool.on("error", () => {})
 pool.on("connect", (client) => {
+  client.on("error", lost)
   const raw = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>
   let inTx = false
   const lit = (v: string) => (client as unknown as { escapeLiteral: (s: string) => string }).escapeLiteral(v)

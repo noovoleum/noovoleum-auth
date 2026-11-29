@@ -380,6 +380,41 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 setup.click()
                 expect(key).to_have_value("NOT-A-CREDENTIAL")
                 assert enables[-1] == ({"password": "fixture-only-password"}, None), enables
+                # The confirming step no longer matches the account: the stale setup goes and the password is asked for again.
+                # Nothing is sent again by itself, and nothing is mailed. (The page keeps no password; the browser may
+                # refill the field on its own, so the field's value says nothing either way.)
+                password = page.get_by_label("Your password", exact=True)
+                state["verify"] = problem("enrollment_changed", 409)
+                typed_code.fill(CODE)
+                verify.click()
+                expect(page.get_by_role("alert").filter(has_text="The authenticator setup changed since this page loaded. Set it up again.")).to_be_visible()
+                expect(key).to_have_count(0)
+                expect(password).to_be_visible()
+                assert enables[-1] == ({"password": "fixture-only-password"}, None), enables
+                shot("account-security-password-again")
+                # Typed again, the setup starts, and its confirming step confirms.
+                password.fill("fixture-only-password")
+                setup.click()
+                expect(key).to_have_value("NOT-A-CREDENTIAL")
+                state["verify"] = None
+                typed_code.fill(CODE)
+                verify.click()
+                expect(page.get_by_role("status").filter(has_text="Authenticator enabled.")).to_be_visible()
+                expect(page.get_by_text(BACKUP_CODES[0], exact=True)).to_be_visible()
+                # A first step the account keeps refusing is not repaired by asking for the password again: after one more
+                # try the page says so, and no password field, setup button or reload is left.
+                state.update(mfa=False, enable=problem("enrollment_changed", 409), verify=None)
+                page.goto(origin + "/account/security")
+                before = len(enables)
+                password.fill("fixture-only-password")
+                setup.click()
+                expect(support).to_be_visible()
+                expect(setup).to_have_count(0)
+                expect(password).to_have_count(0)
+                expect(page.get_by_text("Reload", exact=False)).to_have_count(0)
+                assert enables[before:] == [({"password": "fixture-only-password"}, None)] * 2, enables
+                # The password account's two confirm steps carried no mailed code; nothing was mailed to it.
+                assert verifies == [ENROL_CODE] * 5 + [None, None], verifies
                 # Without a password and without email codes there is no way to enrol: the page says so.
                 state.update(accounts=[], email=False)
                 page.goto(origin + "/account/security")
@@ -388,6 +423,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert len(sends) == 3, sends
                 assert not errors, errors
                 context.close()
-                print(f"PASS step-up {width}px {theme}: authenticator and email methods, refusals, single-method, unavailable, enrolment by mailed code, its wrong-code budget, a busy account, a setup the page restarts by itself, and an account to refer to support", flush=True)
+                print(f"PASS step-up {width}px {theme}: authenticator and email methods, refusals, single-method, unavailable, enrolment by mailed code, its wrong-code budget, a busy account, a setup the page restarts by itself, a password asked for again, and an account to refer to support", flush=True)
     finally:
         server.shutdown()

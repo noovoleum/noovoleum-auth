@@ -13,10 +13,10 @@ import { getAdapter } from "better-auth/db/adapter"
 import { twoFactor } from "better-auth/plugins"
 import { runWithTransaction } from "@better-auth/core/context"
 import { CompiledQuery, Kysely, PostgresDialect } from "kysely"
+import type { PoolClient } from "pg"
 import { actorCtx, pool, type Reader } from "./db.ts"
 import { hasPassword, mailedCode, tick, totpVerified } from "./guards.ts"
 
-const db = new Kysely({ dialect: new PostgresDialect({ pool }) })
 const plugin = twoFactor({ issuer: "Noovoleum Auth", allowPasswordless: true })
 const { enableTwoFactor, verifyTOTP } = plugin.endpoints
 const unauthorized = () => new APIError("UNAUTHORIZED", { code: "UNAUTHORIZED", message: "Unauthorized" })
@@ -36,40 +36,59 @@ const live = () => {
   return session
 }
 
-/** Raw checks and Better Auth's model writes use one physical PostgreSQL transaction. Its session-delete hooks
- *  still prepare logout inside it and deliver after commit. Do not run the provider's HTTP dispatcher inside it.
- *  A request is admitted before its transaction, without waiting; every wait inside the transaction is bounded. */
+/** The checked-out connection as the one client of a pool Kysely may use: it begins, commits and rolls back on it. Its
+ *  release does nothing; releasing the real client stays with `locked`. pg keeps two members Kysely reads that its types
+ *  leave out (the client's backend id, the pool's client class). */
+const alone = (client: PoolClient) => ({
+  connect: async () => ({ processID: (client as unknown as { processID: number }).processID, query: (sql: string, values: unknown[]) => client.query(sql, values), release() {} }),
+  end: async () => {}, options: pool.options, Client: (pool as unknown as { Client: unknown }).Client,
+}) as unknown as typeof pool
+
+/** One pooled connection for one enrolment request. It takes the account's lock before any transaction and without
+ *  waiting, runs `work` in one transaction on the same session, and is back in the pool before Better Auth runs the hooks
+ *  the commit queued: the provider revokes the ended session's tokens there, on a connection of its own from this pool.
+ *  The lock is session-level and ends only here. The release is trusted when the database acknowledges it, or when the
+ *  admission had answered "not acquired". After anything else (the admission never answered, the unlock failed or said
+ *  the lock was not held) the connection is set aside: pg-pool destroys a client released with an error, so the lock dies
+ *  with its session instead of going back to the pool on an idle connection. */
+async function locked<A>(key: string, work: (trx: Kysely<any>) => Promise<A>): Promise<A> {
+  const client = await pool.connect()
+  let held: boolean | undefined // unknown until the admission has answered
+  try {
+    held = (await client.query(`select pg_try_advisory_lock(hashtext($1)) ok`, [key])).rows[0].ok
+    if (!held) throw busy()
+    return await new Kysely({ dialect: new PostgresDialect({ pool: alone(client) }) }).transaction().execute(work)
+  } catch (e) {
+    throw timedOut(e)
+  } finally {
+    const released = held === false || await client.query(`select pg_advisory_unlock(hashtext($1)) ok`, [key]).then((r) => r.rows[0]?.ok === true, () => false)
+    client.release(released ? undefined : new Error("enrolment connection set aside: its account lock was not released"))
+  }
+}
+
+/** Raw checks and Better Auth's model writes use one physical PostgreSQL transaction, on the connection that carries the
+ *  account's lock from admission to release. Its session-delete hooks still prepare logout inside it; the queued part runs
+ *  once `transaction` has returned the connection. Do not run the provider's HTTP dispatcher inside it. A request is
+ *  admitted before its transaction, without waiting; every wait inside the transaction is bounded. */
 function transact<A>(context: AuthContext, f: (tx: Reader, adapter: DBTransactionAdapter) => Promise<A>) {
   const active = live(), key = `enroll:${active.user.id}`
   let reader: Reader | undefined, adapter: DBTransactionAdapter | undefined
-  // One pooled connection carries the lock, the transaction and the release, so an enrolment never holds two. The lock is
-  // session-level on that connection and the transaction runs on the same session: it needs no lock of its own.
-  return db.connection().execute(async (conn) => {
-    if (!(await conn.executeQuery<{ ok: boolean }>(CompiledQuery.raw(`select pg_try_advisory_lock(hashtext($1)) ok`, [key]))).rows[0]?.ok) throw busy()
-    try {
-      return await runWithTransaction({ ...context.adapter, transaction: (fn) => conn.transaction().execute(async (trx) => {
-        reader = { query: async <R>(text: string, values: unknown[] = []) => {
-          const result = await trx.executeQuery<R>(CompiledQuery.raw(text, values))
-          return { rows: result.rows, rowCount: Number(result.numAffectedRows ?? result.rows.length) }
-        } }
-        adapter = await getAdapter({ ...context.options, database: { db: trx, type: "postgres" } })
-        return fn(adapter)
-      }) }, async () => {
-        if (!reader || !adapter) throw new Error("enrolment requires a database transaction")
-        await reader.query(`set local lock_timeout = '5s'`)
-        await reader.query(`set local statement_timeout = '10s'`)
-        // ponytail: the existing ACL fence serializes session/user writes and issuance. Take it before their rows, after at
-        // most five seconds; revisit the fence granularity if enrolment lock waits show up in production.
-        await reader.query(`select revision from acl_revision where one for update`)
-        return f(reader, adapter)
-      }, { onAfterCommitHookError: () => context.logger.error("Post-commit authenticator enrolment hook failed") })
-    } catch (e) {
-      throw timedOut(e)
-    } finally {
-      // Session-level, so it ends here and only here. A connection that died took its lock with it.
-      await conn.executeQuery(CompiledQuery.raw(`select pg_advisory_unlock(hashtext($1))`, [key])).catch(() => {})
-    }
-  })
+  return runWithTransaction({ ...context.adapter, transaction: (fn) => locked(key, async (trx) => {
+    reader = { query: async <R>(text: string, values: unknown[] = []) => {
+      const result = await trx.executeQuery<R>(CompiledQuery.raw(text, values))
+      return { rows: result.rows, rowCount: Number(result.numAffectedRows ?? result.rows.length) }
+    } }
+    adapter = await getAdapter({ ...context.options, database: { db: trx, type: "postgres" } })
+    return fn(adapter)
+  }) }, async () => {
+    if (!reader || !adapter) throw new Error("enrolment requires a database transaction")
+    await reader.query(`set local lock_timeout = '5s'`)
+    await reader.query(`set local statement_timeout = '10s'`)
+    // ponytail: the existing ACL fence serializes session/user writes and issuance. Take it before their rows, after at
+    // most five seconds; revisit the fence granularity if enrolment lock waits show up in production.
+    await reader.query(`select revision from acl_revision where one for update`)
+    return f(reader, adapter)
+  }, { onAfterCommitHookError: () => context.logger.error("Post-commit authenticator enrolment hook failed") })
 }
 
 /** Fence the exact token, session and subject from the Origin-checked lookup, without renewing or deleting it. */

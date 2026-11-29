@@ -121,16 +121,21 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     authenticator in one database transaction: if any part fails, nothing is written and the same code still confirms a
     retry. It acts on exactly one pending setup; none, two, or one replaced or confirmed meanwhile is refused. One
     enrolment request per account runs at a time: a second is refused at once (`503 enroll_busy`), no enrolment
-    statement waits longer than five seconds for a lock or runs for ten, and a refusal writes nothing. While a
-    setup is pending, wrong authenticator codes are limited per account. Account security starts the setup once more
-    by itself when the one it showed no longer matches; a refusal that repeats, or an enabled flag with no usable
-    authenticator, is a state the page cannot repair, so it says to contact support and deletes or replaces nothing.
-    Repairing such an account is an operator's database action, not a route: with the account holder present and the
-    audit actor set, remove its pending setups and clear the flag, or keep the one verified factor the holder proves
-    with a code and remove the other.
-    The password sign-in
-    of an account cannot be unlinked, and an account that already has an authenticator cannot verify a code through
-    that route again.
+    statement waits longer than five seconds for a lock or runs for ten, and a refusal writes nothing. An enrolment
+    holds its database connection for its own transaction only: what the commit queues (revoking the ended
+    session's tokens) runs afterwards like any other request. While a setup is pending, wrong authenticator codes
+    are limited per account. Account security starts the setup once more by itself when the one it showed no
+    longer matches (a password account is asked for its password again); a refusal that repeats, or an enabled
+    flag with no usable authenticator, is a state the page cannot repair, so it says to contact support and
+    deletes or replaces nothing. Repairing such an account is an operator's database action, not a route: with the
+    account holder present and the audit actor set, remove its pending setups and clear the flag, or keep the one
+    verified factor the holder proves with a code and remove the other.
+    `GET /v1/me` carries an optional `authenticator` boolean for the signed-in user: true when the account has
+    exactly one verified authenticator, which is what an authenticator step-up needs besides `mfaEnabled`. It is
+    its own member, so an older console ignores it, and it counts rows only: it does not certify that the stored
+    secret still decrypts or produces a valid code.
+    The password sign-in of an account cannot be unlinked, and an account that already has an authenticator cannot
+    verify a code through that route again.
     Suspension and retrying session cleanup require both user management and session revocation;
     reactivation does not require session revocation. Auth session termination does not confirm delivery
     of logout notifications to connected apps. Operators with MFA can register app-bound clients in

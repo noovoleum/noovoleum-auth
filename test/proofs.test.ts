@@ -3260,12 +3260,55 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
   const codeLive = `select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`
   /** The console's proof that the verify step confirmed the backup codes the page received. */
   const binding = (codes: string[]) => createHash("sha256").update(JSON.stringify(codes)).digest("hex")
-  /** An account's enrolment lock as PostgreSQL lists it: one row per session holding it, so none once a request is over.
-   *  An int4 key is sign-extended to PostgreSQL's 64-bit advisory key: `objid` is its low half, `classid` 0, or
-   *  4294967295 when the hash is negative. */
-  const enrolLocks = (id: string) => q(`select 1 from pg_locks where locktype='advisory' and database=(select oid from pg_database where datname=current_database())
+  /** An account's enrolment lock as PostgreSQL lists it: one row (the backend that holds it) per session holding it, so
+   *  none once a request is over. An int4 key is sign-extended to PostgreSQL's 64-bit advisory key: `objid` is its low
+   *  half, `classid` 0, or 4294967295 when the hash is negative. */
+  const enrolLocks = (id: string) => q(`select pid from pg_locks where locktype='advisory' and database=(select oid from pg_database where datname=current_database())
     and classid=((hashtext($1)::bigint>>32)&4294967295)::oid and objid=(hashtext($1)::bigint&4294967295)::oid`, [`enroll:${id}`])
   const sessionsOf = (id: string) => q(`select id,"expiresAt","updatedAt" from session where "userId"=$1 order by id`, [id])
+  /** A step-up server (the email sender pointed at the fixture): the group's own, or one more for a single proof. */
+  const stepUp = (at: number, sesPort: number) => Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(at),
+    AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${sesPort}`,
+    AWS_ENDPOINT_URL: `http://127.0.0.1:${sesPort}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
+    AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+  let solo = 0
+  /** A step-up server of its own, on the same database: the two connections of its pool are one proof's whole budget, and
+   *  nothing a proof does to them reaches the other proofs. `stop` it when done. */
+  const alone = async () => {
+    const at = port + 100 + solo++, base = `http://127.0.0.1:${at}`, own = stepUp(at, ses!.port)
+    try {
+      for (let n = 0; ; n++) {
+        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) return { base, stop: () => own.kill() }
+        if (n > 120) throw new Error("a step-up server of its own did not start")
+        await Bun.sleep(100)
+      }
+    } catch (e) { own.kill(); throw e }
+  }
+  /** Every request `f` makes goes to one server of its own; afterwards back to the group's. */
+  const on = async <A>(at: string, f: () => Promise<A>): Promise<A> => { const was = reqBase; reqBase = at; try { return await f() } finally { reqBase = was } }
+  /** Hold an enrolment's transaction just before it writes `table`: inside the account lock and past the ACL fence, until
+   *  `open()`. `held` waits until a request is there. */
+  const heldAt = async (table: '"twoFactor"' | "verification", key: number) => {
+    await q(`create function noov_p25_gate${key}() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(${key}); return null; end $$`)
+    await q(`create trigger noov_p25_gate${key} before insert or update on ${table} for each statement execute function noov_p25_gate${key}()`)
+    const gate = await db.connect()
+    let opened = false
+    const open = async () => {
+      if (opened) return
+      opened = true
+      await gate.query(`select pg_advisory_unlock(${key})`).catch(() => {})
+      gate.release()
+    }
+    try {
+      await gate.query(`select pg_advisory_lock(${key})`)
+      const { rows: [{ pid }] } = await gate.query("select pg_backend_pid() pid")
+      return { held: () => blockedBy(pid), open, drop: async () => {
+        await open()
+        await q(`drop trigger if exists noov_p25_gate${key} on ${table}`)
+        await q(`drop function if exists noov_p25_gate${key}()`)
+      } }
+    } catch (e) { await open(); throw e }
+  }
   /** Run against the main proof server, which has no email sender. */
   const withoutEmail = async (f: () => Promise<void>) => { reqBase = BASE; try { await f() } finally { reqBase = base } }
   beforeAll(async () => {
@@ -3289,10 +3332,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     // platform_admin holds user management and session revocation; the ceiling leaves exactly those two.
     for (const who of [operatorId, secondId]) await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, who])
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["manage"], "auth:session": ["revoke"] }))
-    srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
-      AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
-      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
-      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+    srv = stepUp(port, ses.port)
     for (let n = 0; ; n++) {
       if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
       if (n > 120 || srv.exitCode !== null) throw new Error("step-up email server did not start")
@@ -3685,9 +3725,10 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
   })
 
   /** A passwordless account with a started setup: the live mailed code, the pending factor, and a `confirm` that sends the
-   *  right authenticator code with whichever mailed code it is given, plus the page's backup-code acknowledgement. */
-  const setup = async (n: number) => {
-    const { who, id, email } = await passwordless(n), own = await sessionOf(who)
+   *  right authenticator code with whichever mailed code it is given, plus the page's backup-code acknowledgement.
+   *  `account` is one made before this (a session that holds an app's tokens), else a fresh one. */
+  const setup = async (account: number | Awaited<ReturnType<typeof passwordless>>) => {
+    const { who, id, email } = typeof account === "number" ? await passwordless(account) : account, own = await sessionOf(who)
     const identifier = `noov:step-up-enroll:${id}:${own}`
     const issuance = () => q<{ id: string; value: string }>(`select id,value from verification where identifier=$1`, [identifier])
     const factors = () => q(`select id,verified from "twoFactor" where "userId"=$1 order by id`, [id])
@@ -3821,6 +3862,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       await q(`drop function if exists noov_p25_refuse_enable()`)
     }
     expect(await state()).toEqual(before) // the spend rolled back with everything else
+    expect(await enrolLocks(id)).toEqual([]) // and no connection kept the account
     const confirmed = await confirm(code)
     expect([confirmed.status, confirmed.headers.get("x-auth-enrollment-confirmed"), await factors(), await issuance(), await flags()])
       .toEqual([200, "true", [{ ...before[1]![0], verified: true }], [], [{ twoFactorEnabled: true }]])
@@ -4071,7 +4113,9 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       const started = Date.now()
       const refused = await Promise.race([confirm(code), Bun.sleep(9_000).then(() => null)])
       elapsed = Date.now() - started
-      expect(refused ? await outcome(refused) : "still waiting").toEqual([503, "enroll_busy"])
+      // The status on its own first: a body that does not decode must not hide it.
+      expect(refused?.status).toBe(503)
+      expect(await refused!.json()).toMatchObject({ code: "enroll_busy" })
     } finally {
       await holder.query("rollback").catch(() => {})
       holder.release()
@@ -4097,8 +4141,11 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     let elapsed = 0
     try {
       const started = Date.now()
-      expect(await outcome(await confirm(code))).toEqual([503, "enroll_busy"])
+      const refused = await confirm(code)
       elapsed = Date.now() - started
+      // The status on its own first: a body that does not decode must not hide it.
+      expect(refused.status).toBe(503)
+      expect(await refused.json()).toMatchObject({ code: "enroll_busy" })
     } finally {
       await q(`drop trigger if exists noov_p25_slow on "twoFactor"`)
       await q(`drop function if exists noov_p25_slow()`)
@@ -4136,6 +4183,212 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     }
     // The operator's enrolled authenticator from the proofs above.
     expect(await me(jar)).toMatchObject({ mfaEnabled: true, authenticator: true })
+  })
+
+  // ---- review r5: the enrolment's connection is back in the pool before the work its commit queues runs, and a lock
+  // release is believed only when the database acknowledges it ----
+
+  test("review r5 H1: two enrolments whose commit makes the provider revoke tokens, and an unrelated step-up, all complete on the pool's two connections", async () => {
+    const one = await alone()
+    try {
+      await on(one.base, async () => {
+        /** A passwordless account whose session holds a token the provider revokes when the session ends: a refresh
+         *  token narrowed to scopes without `offline_access` (one that kept it outlives the browser session by design).
+         *  Ending that session (the enrolment rotates it) makes the provider revoke it once the commit is in. */
+        const holder = async (n: number) => {
+          const p = await passwordless(n)
+          await cli("member", "agrinas", p.email, "member")
+          await qa(`update member set role='site_manager' where "userId"=(select id from "user" where email=$1)`, [p.email]) // nexus access
+          const issued = await login(p.who, nexus)
+          expect((await token(nexus, { grant_type: "refresh_token", refresh_token: issued.refresh_token, resource: AUD, scope: "openid profile" })).status).toBe(200)
+          return setup(p)
+        }
+        const a = await holder(51), b = await holder(52)
+        // The work each commit queues is the same: revoking the old session's refresh token. A gate holds both there, so
+        // that "in flight together" is read from the database, not timed. It stops a revocation only (a token going from
+        // not revoked to revoked): ending the session also rewrites that table, by a foreign-key action inside the
+        // enrolment's own transaction, for every token of the session, the one rotated out and already revoked included.
+        await q(`create function noov_p25_revoke() returns trigger language plpgsql as $$ begin if new.revoked is not null and old.revoked is null then perform pg_advisory_xact_lock(4252526); end if; return new; end $$`)
+        await q(`create trigger noov_p25_revoke before update on "oauthRefreshToken" for each row execute function noov_p25_revoke()`)
+        const gate = await db.connect()
+        try {
+          await gate.query("select pg_advisory_lock(4252526)")
+          const { rows: [{ pid }] } = await gate.query("select pg_backend_pid() pid")
+          const doomed = async (id: string) => (await q<{ id: string }>(`select id from "oauthRefreshToken" where "sessionId"=$1 and coalesce(scopes::text,'') not like '%offline_access%'`, [id])).map((t) => t.id)
+          const [ta, tb] = [await doomed(a.own), await doomed(b.own)]
+          expect([ta.length, tb.length]).toEqual([1, 1])
+          expect((await send()).status).toBe(200) // an unrelated operator's code, mailed while connections are free
+          const both = [a.confirm(a.code), b.confirm(b.code)]
+          for (const p of both) void p.catch(() => {})
+          const waiting = () => q(`select 1 from pg_stat_activity where datname=current_database() and $1=any(pg_blocking_pids(pid))`, [pid])
+          for (let n = 0; n < 500 && (await waiting()).length < 2; n++) await Bun.sleep(20)
+          // The previous server kept each enrolment's connection until the work it queued was over: with both held, each
+          // revocation waited for a connection for good, so at most one ever reached the gate.
+          expect((await waiting()).length).toBe(2)
+          // Both commits are in, and nothing of either enrolment is held for the work it queued: no account lock is left,
+          // and the pool's two connections are the two revocations themselves.
+          expect([(await a.factors())[0]!.verified, (await b.factors())[0]!.verified]).toEqual([true, true])
+          expect([await enrolLocks(a.id), await enrolLocks(b.id)]).toEqual([[], []])
+          // An unrelated step-up asked now waits only for a revocation to end, not for an enrolment.
+          const step = suspend({ suspended: true, method: "email", code: codeIn() })
+          await gate.query("select pg_advisory_unlock(4252526)")
+          const [first, second, stepped] = await Promise.all([both[0]!, both[1]!, step])
+          expect([first.status, second.status, first.headers.get("x-auth-enrollment-confirmed"), second.headers.get("x-auth-enrollment-confirmed")]).toEqual([200, 200, "true", "true"])
+          expect([await outcome(stepped), await banned()]).toEqual([[200, undefined], true])
+          // The queued work ran to its end: each narrowed refresh token is revoked.
+          const revoked = (ids: string[]) => q(`select 1 from "oauthRefreshToken" where id=any($1::text[]) and revoked is not null`, [ids])
+          expect([(await revoked(ta)).length, (await revoked(tb)).length]).toEqual([ta.length, tb.length])
+          expect([await enrolLocks(a.id), await enrolLocks(b.id)]).toEqual([[], []])
+        } finally {
+          await gate.query("select pg_advisory_unlock(4252526)").catch(() => {})
+          gate.release()
+          await q(`drop trigger if exists noov_p25_revoke on "oauthRefreshToken"`)
+          await q(`drop function if exists noov_p25_revoke()`)
+        }
+      })
+    } finally { one.stop() }
+  })
+
+  test("review r5 H2a: an error in the middle of an enrolment leaves the account's lock on no connection, idle or busy, and the next request for it proceeds", async () => {
+    const { id, code, confirm, factors, issuance } = await setup(53)
+    const before = [await factors(), await issuance(), await sessionsOf(id)] as const
+    // The factor write itself fails: after the code was spent, inside the account lock.
+    await q(`create function noov_p25_fail() returns trigger language plpgsql as $$ begin raise exception 'fixture: the factor write failed'; end $$`)
+    await q(`create trigger noov_p25_fail before update on "twoFactor" for each statement execute function noov_p25_fail()`)
+    try {
+      const failed = await confirm(code)
+      expect([failed.status, failed.headers.getSetCookie()]).toEqual([500, []])
+    } finally {
+      await q(`drop trigger if exists noov_p25_fail on "twoFactor"`)
+      await q(`drop function if exists noov_p25_fail()`)
+    }
+    // Rolled back with the error; the lock went with the rollback, not to the pool's next user.
+    expect([await factors(), await issuance(), await sessionsOf(id), await enrolLocks(id)]).toEqual([...before, []])
+    // The same request goes through next, and leaves nothing behind either.
+    expect((await confirm(code)).status).toBe(200)
+    expect(await enrolLocks(id)).toEqual([])
+  })
+
+  test("review r5 H2b: a release of the account lock the database does not acknowledge sets the connection aside: no backend keeps the lock, and the account's next enrolment proceeds", async () => {
+    // The runtime role looks for functions in its own schema first, so a shadow of pg_advisory_unlock there is the release
+    // the server calls: one that answers without releasing, then one that refuses. A server started after the role's
+    // setting took effect opens its connections with it.
+    await q(`alter role ${APP_ROLE} set search_path to public, pg_catalog`)
+    const one = await alone()
+    try {
+      await on(one.base, async () => {
+        for (const [n, body] of [[57, "return false"], [58, "raise exception 'fixture: the release of the account lock was refused'"]] as const) {
+          await q(`create or replace function public.pg_advisory_unlock(bigint) returns boolean language plpgsql as $$ begin ${body}; end $$`)
+          const { who, id, email, code, confirm, factors } = await setup(n)
+          const before = await factors()
+          const gate = await heldAt('"twoFactor"', 4252525)
+          let backend = 0
+          try {
+            const action = confirm(code)
+            void action.catch(() => {})
+            await gate.held()
+            backend = (await enrolLocks(id))[0]!.pid // the connection whose release is about to fail
+            await gate.open()
+            // The enrolment stands: its commit came before the release, and a release that failed undoes nothing.
+            const done = await action
+            expect([done.status, done.headers.get("x-auth-enrollment-confirmed")]).toEqual([200, "true"])
+          } finally { await gate.drop() }
+          expect(await factors()).toEqual([{ ...before[0]!, verified: true }])
+          // The connection that might still hold the lock was not pooled: no backend, idle or not, owns the account now.
+          for (let left = 0; left < 250 && (await enrolLocks(id)).length; left++) await Bun.sleep(20)
+          expect(await enrolLocks(id)).toEqual([])
+          expect(await q(`select 1 from pg_stat_activity where pid=$1`, [backend])).toEqual([])
+          // The account is free: its next enrolment runs start to finish.
+          await q(`delete from "twoFactor" where "userId"=$1`, [id])
+          await qa(`update "user" set "twoFactorEnabled"=false where id=$1`, [id])
+          await pastCooldown(id)
+          expect((await send(who, { purpose: "enroll" })).status).toBe(200)
+          expect((await auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": mailedTo(email) })).status).toBe(200)
+          expect(await enrolLocks(id)).toEqual([])
+        }
+      })
+    } finally {
+      one.stop()
+      await q(`drop function if exists public.pg_advisory_unlock(bigint)`)
+      await q(`alter role ${APP_ROLE} reset search_path`)
+    }
+  })
+
+  test("review r5 H2c: a database connection that dies on an enrolment is set aside: the server goes on, nothing was written, no lock is left and the same account enrols next", async () => {
+    const one = await alone()
+    try {
+      await on(one.base, async () => {
+        const { who, id, code, confirm, factors, issuance } = await setup(55)
+        const before = [await factors(), await issuance(), await sessionsOf(id)] as const
+        const alive = () => fetch(`${one.base}/healthz`).then((r) => r.ok).catch(() => false)
+        const ended = (pid: number) => q<{ t: boolean }>(`select pg_terminate_backend($1) t`, [pid])
+        const gate = await heldAt('"twoFactor"', 4252525)
+        let action!: Promise<Response>
+        try {
+          action = confirm(code)
+          void action.catch(() => {})
+          await gate.held()
+          // The enrolment's own backend, mid-transaction behind the account lock: its socket is gone from one statement to the next.
+          expect((await ended((await enrolLocks(id))[0]!.pid))[0]!.t).toBe(true)
+        } finally { await gate.drop() }
+        const answer = await Promise.race([action.then((r) => r.status, () => "no answer"), Bun.sleep(10_000).then(() => "still waiting")])
+        // The previous server did not survive this: pg reports a dead socket as an `error` on the checked-out client, and
+        // nobody listened.
+        expect([await alive(), answer]).toEqual([true, 500])
+        expect((await action).headers.getSetCookie()).toEqual([])
+        // The backend took its transaction with it, and its lock; the dead client was not put back for anyone.
+        expect([await factors(), await issuance(), await sessionsOf(id), await enrolLocks(id)]).toEqual([...before, []])
+        // The same request goes through next, on a sound connection.
+        const again = await heldAt('"twoFactor"', 4252525)
+        let second!: Promise<Response>, sound = 0
+        try {
+          second = confirm(code)
+          void second.catch(() => {})
+          await again.held()
+          sound = (await enrolLocks(id))[0]!.pid
+        } finally { await again.drop() }
+        const done = await second
+        expect([done.status, await enrolLocks(id)]).toEqual([200, []])
+        // An idle connection of the pool that dies is dropped the same way, and is no loss either.
+        expect((await ended(sound))[0]!.t).toBe(true)
+        await Bun.sleep(200)
+        expect([await alive(), (await req(A_HOST, "/v1/me", { jar: who })).status]).toEqual([true, 200])
+      })
+    } finally { one.stop() }
+  })
+
+  test("review r5 H2d: a browser that goes away mid-enrolment cancels nothing: the request refuses whole or finishes whole, and its lock is released either way", async () => {
+    const { who, id, own, secret, backupCodes, code, factors, issuance } = await setup(56)
+    const before = await factors(), live = await issuance(), miss = `noov:step-up-enroll-totp:${id}`
+    /** The confirming step as the page sends it. The browser's connection drops once the request waits at the gate (just
+     *  before it writes `table`); the work goes on from there. */
+    const attempt = async (typed: string, table: '"twoFactor"' | "verification", key: number) => {
+      const gate = await heldAt(table, key), gone = new AbortController()
+      let request!: Promise<Response>
+      try {
+        request = req(A_HOST, "/api/auth/two-factor/verify-totp", { method: "POST", jar: who, signal: gone.signal,
+          headers: { ...json(0), origin: `http://${A_HOST}`, "x-auth-enroll-code": code, "x-auth-enrollment": binding(backupCodes) }, body: JSON.stringify({ code: typed }) })
+        void request.catch(() => {})
+        await gate.held()
+        gone.abort()
+      } finally { await gate.drop() }
+      await request.catch(() => {}) // observed: the request the browser made answers nothing
+    }
+    // Refused whole: the browser leaves while its counted miss waits to be written. The count is written; the setup, its
+    // code and the session stay; the account is free again.
+    await attempt(wrongTotp(secret), "verification", 4252525)
+    for (let n = 0; n < 500 && (await q(`select 1 from verification where identifier=$1`, [miss])).length === 0; n++) await Bun.sleep(20)
+    expect([(await q(`select 1 from verification where identifier=$1 and value='1'`, [miss])).length, await factors(), await issuance(), await enrolLocks(id)]).toEqual([1, before, live, []])
+    expect([(await sessionsOf(id)).map((s) => s.id), (await req(A_HOST, "/v1/me", { jar: who })).status]).toEqual([[own], 200])
+    // Finished whole, as if the browser had stayed: the browser leaves while the factor write waits; the code is spent, the
+    // factor verified, the flag on and the session rotated.
+    await attempt(totp(secret), '"twoFactor"', 4252526)
+    for (let n = 0; n < 500 && !(await factors())[0]!.verified; n++) await Bun.sleep(20)
+    const sessions = (await sessionsOf(id)).map((s) => s.id)
+    expect([await factors(), await issuance(), await q(`select "twoFactorEnabled" from "user" where id=$1`, [id]), await enrolLocks(id)])
+      .toEqual([[{ ...before[0]!, verified: true }], [], [{ twoFactorEnabled: true }], []])
+    expect([sessions.length, sessions]).toEqual([1, expect.not.arrayContaining([own])])
+    expect((await req(A_HOST, "/v1/me", { jar: who })).status).toBe(401) // the browser that left holds the session that was ended
   })
 })
 
