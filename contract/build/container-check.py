@@ -91,7 +91,7 @@ def check_console(base, origin, app):
     protected = {entry['title']: entry['content'] for entry in json.loads(docs)}
     assert 'Console contract' in protected
     doc_markers = {'Authorization engine': '# Authorization engine implementation',
-                   'Handover publication': 'Outline publication receipt'}
+                   'App control draft': '# App control and live authorization'}
     for title, marker in doc_markers.items():
         assert marker in protected[title], f'Protected document marker missing: {title}'
     public_bundle = run('docker', 'exec', app, 'node', '-e', r'''

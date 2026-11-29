@@ -62,6 +62,10 @@ Effect 4 `HttpApi` server on Node (bundled by bun), Better Auth mounted at `/api
 
 Contract tags (`contract-vX.Y.Z`) describe wire compatibility and never publish SDKs. TS packages use `clients/ts/vX.Y.Z`, with a version-match guard and full verification before publication; Go module releases use `clients/go/vX.Y.Z`. Do not tag or publish until the conformance release gates and user approval are complete.
 
+## CI and deployment
+
+`CI` (`.github/workflows/ci.yml`) runs on pull requests and as a reusable gate. `Deploy dev` runs on pushes to `main` and can be manually dispatched from `main` to redeploy it: CI → publish the arm64 ECR image tagged with the commit SHA → update the nonprod GitOps values. `Deploy prod` is a manual, production-disabled placeholder until a production target exists. SDK and UI publish workflows reuse `CI`.
+
 ## Build and run
 `bun install && bun run build`, then `node dist/server/server/main.js` (or the Dockerfile). Docs at `/docs`.
 
@@ -72,8 +76,7 @@ standalone Node 24 server/CLI and web assets. The container runs as `node`.
 `DB_POOL_MAX` defaults to 10 and accepts integers 1–100; the planned nonprod runtime
 uses 2 plus one dedicated LISTEN connection. Owner migrations use pool 1 while runtime is quiesced.
 
-`deploy/fxcluster` contains historical deployment evidence,
-not the company deployment path. No development runtime is permitted on Terminus;
+No development runtime is permitted on Terminus;
 fxbuilder/fxcompute remain suspended. Existing private runtime configuration must
 not be overwritten with examples or the planned company issuer. UI mockups remain
 unapproved concepts; dev API/design-board delivery is separate scope.

@@ -3,9 +3,14 @@
 //   §7.1/§7.3 refresh refused after ban, after the session ended, and when authTime is older than 90 days
 //   §3.6 / CONSOLE §0  reserved platform_* roles only in the platform org, only by staff managers
 //   §8.0.3 two concurrently valid client secrets (storeClientSecret.verify)
-import { createHash, timingSafeEqual } from "node:crypto"
+//   CONSOLE §3 an authenticator needs the password or a mailed enrolment code, never a session alone (enrollment.ts); that
+//   password stays
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { createLocalJWKSet, jwtVerify } from "jose"
-import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api"
+import { symmetricDecrypt, type SecretConfig } from "better-auth/crypto"
+import { createOTP } from "@better-auth/utils/otp"
+import { base32 } from "@better-auth/utils/base32"
+import { APIError, createAuthMiddleware, getSessionFromCtx, setShouldSkipSessionRefresh } from "better-auth/api"
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { activeUser, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
 import { chains, orgAccess, pathCeiling, roleGuard, platformOrgId } from "./acl.ts"
@@ -36,6 +41,46 @@ const singleResource = (rs: string[]) => {
 /** User flows may never target the two machine audiences (M1, §5). */
 const MACHINE_AUDIENCES = [`${origin}/v1/apps`, `${origin}/v1/decisions`]
 const MAX_AUTH_AGE_MS = 90 * 24 * 3600 * 1000
+
+// ---- the session and the mailed codes behind step-up and authenticator enrolment ----------------------------------------
+/** True when the account signs in with a local password. The provider asks for it to enrol a factor (its
+ *  shouldRequirePassword); an account without one needs a mailed enrolment code instead. */
+export const hasPassword = async (userId: string, c: Reader = pool) =>
+  !!(await c.query(`select 1 from account where "userId"=$1 and "providerId"='credential' and password is not null`, [userId])).rowCount
+/** A mailed one-time code against the typed code. The caller's transaction holds the row's lock, or one that covers it
+ *  (the engine's ACL lock), until the verdict and the counted try are committed, so guesses sent at once take turns
+ *  instead of all reading the same count. The row keeps a keyed hash of the code plus ":" + its wrong tries so far, so a
+ *  database reader cannot recover a live code by trying a million of them.
+ *  "ok", "miss" (one wrong try recorded, the third locks it), "locked", or "gone" (no live row: replaced, spent, expired). */
+export const mailedCode = async (c: Reader, secret: string, id: string, code: string) => {
+  const { rows: [row] } = await c.query<{ value: string; live: boolean }>(`select value,"expiresAt">clock_timestamp() live from verification where id=$1`, [id])
+  if (!row?.live) return "gone" as const
+  const [stored, tries] = row.value.split(":") as [string, string]
+  if (Number(tries) >= 3) return "locked" as const
+  const digest = createHmac("sha256", secret).update(code).digest("base64url")
+  if (stored.length === digest.length && timingSafeEqual(Buffer.from(stored), Buffer.from(digest))) return "ok" as const
+  // Counted from the locked row in SQL, and never past three.
+  await c.query(`update verification set value=split_part(value,':',1)||':'||(split_part(value,':',2)::int+1) where id=$1 and split_part(value,':',2)::int<3`, [id])
+  return "miss" as const
+}
+/** +1 on a window counter kept in `verification` (the codes' own table and expiry sweep); false once `max` is reached.
+ *  A read-modify-write: call it only under a lock that every other caller for that identifier takes too. */
+export const tick = async (c: Reader, identifier: string, max: number, window: string) => {
+  const { rows: [row] } = await c.query<{ id: string; value: string }>(`select id,value from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [identifier])
+  if (!row) {
+    await c.query(`delete from verification where identifier=$1`, [identifier])
+    await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'1',clock_timestamp()+$3::interval,now(),now())`, [randomUUID(), identifier, window])
+    return true
+  }
+  if (Number(row.value) >= max) return false
+  await c.query(`update verification set value=$2 where id=$1`, [row.id, String(Number(row.value) + 1)])
+  return true
+}
+/** An authenticator code against one stored factor secret, with the plugin's own encryption and verifier settings
+ *  (totp/index.mjs: 6 digits, a 30 s period, ±1 period; a `base32:` secret imported from another provider is decoded). */
+export const totpVerified = (key: string | SecretConfig, secret: string, code: string) =>
+  symmetricDecrypt({ key, data: secret }).then((plain) =>
+    createOTP(plain.startsWith("base32:") ? base32.decode(plain.slice(7).toUpperCase()) : plain, { period: 30, digits: 6 }).verify(code))
 
 // ---- client secrets: "<newest hash> [<previous hash>]" ------------------------------------------------------------
 export const hashSecret = (secret: string) => sha(secret)
@@ -68,6 +113,27 @@ async function denyDpop(clientId: unknown, session: { user: { id: string } } | n
 type Ctx = {
   path?: string; body?: any; query?: any; method?: string; headers?: Headers; request?: Request
   authorizeSettings?: unknown; json: (b: unknown) => unknown; redirect: (url: string) => Error
+  getSignedCookie: (name: string, secret: string) => Promise<string | false | null>
+  context: { authCookies: { sessionToken: { name: string } }; secret: string; secretConfig: string | SecretConfig; internalAdapter: { findSession(token: string): Promise<any> } }
+}
+
+/** Read-only offer eligibility, shared by authorize and the consent page (OIDC-PARITY §2.5, review r1 M1): an enabled
+ *  client, a currently registered redirect_uri, and one linked, non-machine resource. Throws the authorize refusal. */
+export async function assertOffer(q: Record<string, unknown>) {
+  const client = await one<{ redirectUris: unknown; disabled: boolean | null }>(
+    `select "redirectUris", disabled from "oauthClient" where "clientId" = $1`, [q.client_id])
+  if (!client || client.disabled) throw badRequest("invalid client")
+  const redirect = String(q.redirect_uri ?? "")
+  if (!col(client.redirectUris).includes(redirect)) throw badRequest("invalid redirect_uri")
+  const requested = input(q.resource) // authorize has no cloneRequest: the provider sees exactly the parsed values
+  // §6.2: resource is required; user flows never target a machine audience (M1); one application resource (§4.3.1).
+  if (!requested.length) throw invalidTarget("resource is required")
+  singleResource(requested)
+  if (requested.some((r) => MACHINE_AUDIENCES.includes(r))) throw invalidTarget("machine audience")
+  for (const r of requested) {
+    if (!(await one(`select 1 from "oauthClientResource" where "clientId" = $1 and "resourceId" = $2`, [q.client_id, r]))) throw badRequest("invalid resource")
+  }
+  return { redirect, requested }
 }
 
 /**
@@ -83,19 +149,7 @@ async function authorizeGuard(ctx: Ctx) {
   if (q?.dpop_jkt !== undefined) throw await denyDpop(q.client_id, session) // before sign-in, so it never enters signed state
   if (!session || !q?.client_id) return // not signed in: the provider sends the user to sign-in, no code yet
   if (!await activeUser(session.user.id)) throw badRequest("user_banned")
-  const client = await one<{ redirectUris: unknown; disabled: boolean | null }>(
-    `select "redirectUris", disabled from "oauthClient" where "clientId" = $1`, [q.client_id])
-  if (!client || client.disabled) throw badRequest("invalid client")
-  const redirect = String(q.redirect_uri ?? "")
-  if (!col(client.redirectUris).includes(redirect)) throw badRequest("invalid redirect_uri")
-  const requested = input(q.resource) // authorize has no cloneRequest: the provider sees exactly the parsed values
-  // §6.2: resource is required; user flows never target a machine audience (M1); one application resource (§4.3.1).
-  if (!requested.length) throw invalidTarget("resource is required")
-  singleResource(requested)
-  if (requested.some((r) => MACHINE_AUDIENCES.includes(r))) throw invalidTarget("machine audience")
-  for (const r of requested) {
-    if (!(await one(`select 1 from "oauthClientResource" where "clientId" = $1 and "resourceId" = $2`, [q.client_id, r]))) throw badRequest("invalid resource")
-  }
+  const { redirect, requested } = await assertOffer(q)
   if (await hasAppAccess(session.user.id, requested)) return
   // CONSOLE §4.1 oauth.denied.no_app_access (unsampled).
   await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.no_app_access', $1, 'authorize', $2)`,
@@ -315,9 +369,31 @@ export async function evaluate(userId: string, audience: string, org: string, pe
   return !!app && (await pathCeiling(c.path, app, tx)).includes(permission)
 }
 
+// ---- protect the credential sign-in method -------------------------------------------------------------------------
+/** /unlink-account: the password is what an account gives to enrol its authenticator, so a session alone cannot remove
+ *  it. Other linked accounts unlink as before. */
+async function keepCredential(c: Ctx) {
+  const uid = actorCtx.getStore()?.userId // the session the bridge already validated, read-only
+  if (uid && typeof c.body?.accountId === "string" && await one(`select 1 from account where id=$1 and "userId"=$2 and "providerId"='credential'`, [c.body.accountId, uid])) {
+    throw new APIError("FORBIDDEN", { code: "credential_unlink_refused", message: "The password sign-in of this account cannot be removed." })
+  }
+}
+
 // ---- the one hooks.before -----------------------------------------------------------------------------------------
 // Better Auth's /organization/leave deletes the membership without calling afterRemoveMember; record it here.
+// OIDC-PARITY §6 oauth.consent.denied: a deny writes nothing, so it is one standalone attempt row. Recorded only when the
+// provider's endpoint returned normally for an accept:false body: after its signature check, body checks and session
+// middleware every refusal throws, so its denial branch is the only normal return (authorize-*.mjs consentEndpoint).
+// r1 B1: the returned callback URL is never read; its query text is RP-owned and can carry its own `error`. The actor is
+// the session the bridge already validated (actorCtx, read-only lookup), never a second getSession.
 export const afterHook = createAuthMiddleware(async (ctx) => {
+  const returned = ctx.context.returned
+  const uid = actorCtx.getStore()?.userId
+  if (ctx.path === "/oauth2/consent" && ctx.body?.accept === false && uid && returned !== undefined && !(returned instanceof Error)) {
+    await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.consent', $1, 'oauth.consent.denied', $2)`,
+      [`user:${uid}`, new URLSearchParams(String(ctx.body.oauth_query)).get("client_id")])
+    return
+  }
   const member = ctx.context.returned as { organizationId?: string; userId?: string; role?: string } | undefined
   if (ctx.path !== "/organization/leave" || !member?.organizationId || member instanceof Error) return
   const email = (await pool.query<{ email: string }>(`select email from "user" where id=$1`, [member.userId])).rows[0]?.email
@@ -336,10 +412,26 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
     const uid = actorCtx.getStore()?.userId
     throw await denyDpop(resumed.get("client_id"), uid ? { user: { id: uid } } : null)
   }
+  if (ctx.path === "/oauth2/consent") {
+    // r1 B2: no rolling refresh inside a consent decision. A refreshed session cookie makes the provider's generic
+    // post-login after-hook re-enter authorize with this offer (authorize-*.mjs hooks.after), which can replace a Deny
+    // with a code. Better Auth request state, so it covers only this dispatch; other routes keep rolling sessions.
+    await setShouldSkipSessionRefresh(true)
+    // r1 M3: the decision applies to the account the page showed (consent-context `binding`). A session switched in
+    // another tab is refused before any provider write, with no audit row; the page reloads its facts.
+    // r2 M1: enforced only when the header is sent, so native callers that never saw the page keep the provider's
+    // body contract (the header is a stale-page check, not an authorization; session + signature still apply).
+    const uid = actorCtx.getStore()?.userId
+    const shown = c.headers?.get("x-noov-consent-user")
+    if (uid && shown != null && shown !== uid)
+      throw new APIError("CONFLICT", { error: "account_changed", error_description: "The signed-in account changed. Reload the consent page." })
+  }
   if (ctx.path === "/oauth2/authorize") return authorizeGuard(c)
   if (ctx.path === "/oauth2/token") return tokenGuard(c)
   // Codes are only for sign-in; the other code types' routes are disabled, so never mail one.
   if (ctx.path === "/email-otp/send-verification-otp" && c.body?.type !== "sign-in") throw new APIError("BAD_REQUEST", { message: "Invalid OTP type" })
+  // The password is what an account gives to enrol its authenticator, so a session alone cannot remove it.
+  if (ctx.path === "/unlink-account") await keepCredential(c)
   if (ctx.path?.startsWith("/organization/")) {
     await roleNameGuard(c)
     return roleGuard(ctx as never)

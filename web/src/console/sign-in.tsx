@@ -188,7 +188,8 @@ export function SignIn() {
     const r = await fetch("/api/auth/passkey/generate-authenticate-options", { cache: "no-store" })
     if (!r.ok) throw new Error("Passkey sign-in is unavailable. Use your email instead.")
     let response: unknown
-    try { response = await passkeyCredential("get", await r.json()) } catch { throw new Error("Passkey sign-in was cancelled or failed. Try again or use your email.") }
+    // The plugin asks for "preferred" UV; the server refuses assertions without it, so require it up front.
+    try { response = await passkeyCredential("get", { ...await r.json(), userVerification: "required" }) } catch { throw new Error("Passkey sign-in was cancelled or failed. Try again or use your email.") }
     finish(await post("/passkey/verify-authentication", { response }))
   })
   // WebAuthn is bound to the Auth host; on a service alias the passkey button is hidden.
@@ -196,6 +197,7 @@ export function SignIn() {
   const resume = (p: Profile) => {
     setEmail(p.email)
     if (p.method === "sso") startSso(p.email)
+    else if (passwordMode) setStep({ kind: "start" }) // codes off or #password: pre-fill; the password form takes over
     else sendCode(p.email)
   }
 
@@ -215,7 +217,7 @@ export function SignIn() {
   if (step.kind === "saved" && profile) {
     body = <>
       <Title>Sign in to Noovoleum</Title>
-      <button type="button" disabled={busy} onClick={() => resume(profile)}
+      <button type="button" disabled={busy || !AsyncResult.isSuccess(meta) && !AsyncResult.isFailure(meta)} onClick={() => resume(profile)}
         className="flex h-[46px] w-full items-center gap-2.5 rounded-md border border-muted-foreground/40 pr-3.5 pl-4 text-left text-sm font-medium hover:bg-accent disabled:opacity-60">
         {profile.method === "sso" ? <Building2 className="size-4 shrink-0 text-muted-foreground" /> : <Mail className="size-4 shrink-0 text-muted-foreground" />}
         <span className="min-w-0 flex-1 truncate">{profile.email}</span>
@@ -232,7 +234,7 @@ export function SignIn() {
   } else if (step.kind === "profiles" && profile) {
     body = <>
       <Title sub="Kept in this browser only. You still sign in each time.">Saved profile</Title>
-      <button type="button" disabled={busy} onClick={() => resume(profile)}
+      <button type="button" disabled={busy || !AsyncResult.isSuccess(meta) && !AsyncResult.isFailure(meta)} onClick={() => resume(profile)}
         className="flex w-full items-center gap-2.5 rounded-md border border-muted-foreground/40 px-3.5 py-3 text-left hover:bg-accent disabled:opacity-60">
         <span className="grid size-9 shrink-0 place-items-center rounded-full bg-primary/15 text-[13px] font-semibold">{initials(profile)}</span>
         <span className="flex min-w-0 flex-1 flex-col gap-1">
