@@ -8,7 +8,7 @@ import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
-import { afterHook, beforeHook, hashSecret, organizationHooks, verifySecret } from "./guards.ts"
+import { afterHook, beforeHook, codeIssuance, hashSecret, organizationHooks, sessionAuthMethod, verifySecret } from "./guards.ts"
 import { authenticator } from "./enrollment.ts"
 
 const env = process.env
@@ -174,7 +174,13 @@ export const auth = betterAuth({
   emailAndPassword: { enabled: true, disableSignUp: true, minPasswordLength: 12 },
   socialProviders,
   // Browser session at noovoleum-auth: 7 days, extended once a day while used.
-  session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600 },
+  // OIDC-PARITY §2.2: authMethod records how the session was made; input: false, so no route writes it from a body.
+  session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600,
+    additionalFields: { authMethod: { type: "string", required: false, input: false } } },
+  databaseHooks: {
+    session: { create: { before: async (session, ctx) => ({ data: { ...session, authMethod: await sessionAuthMethod(ctx, session.userId) } }) } },
+    verification: { create: { before: (row, ctx) => codeIssuance(row, ctx) } }, // §2.2 C11: max_age held at code issuance
+  },
   advanced: {
     ...(env.COOKIE_DOMAIN && { crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN } }),
     // Rate limits key on the client IP. Only the edge in front of this deployment may set the header it names

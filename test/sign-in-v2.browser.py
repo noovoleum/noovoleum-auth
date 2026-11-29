@@ -89,7 +89,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 1b. Google / Microsoft: each is offered only when configured, and returns to the app (or this page on error).
                 with page.expect_request("**/api/auth/sign-in/social") as request:
                     page.get_by_role("button", name="Google", exact=True).click()
-                assert request.value.post_data_json == {"provider": "google", "callbackURL": "/api/auth/oauth2/authorize?client_id=fixture&state=example",
+                assert request.value.post_data_json == {"provider": "google", "callbackURL": "/api/auth/oauth2/authorize?" + query,
                                                         "errorCallbackURL": "/sign-in?" + query, "oauth_query": query}, request.value.post_data_json
                 page.goto(origin + "/sign-in?" + query + "&error=account_not_linked")
                 expect(page.get_by_text("That sign-in method isn't available.", exact=False)).to_be_visible()
@@ -110,7 +110,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("sso-email")
                 with page.expect_request("**/api/auth/sign-in/social") as request:
                     sso.click()
-                assert request.value.post_data_json == {"provider": "authentik", "callbackURL": "/api/auth/oauth2/authorize?client_id=fixture&state=example",
+                assert request.value.post_data_json == {"provider": "authentik", "callbackURL": "/api/auth/oauth2/authorize?" + query,
                                                         "errorCallbackURL": "/sign-in?" + query, "loginHint": "raisal.wardana@noovoleum.com", "oauth_query": query}, request.value.post_data_json
                 expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
                 email.fill("devi@nusantara-energi.co.id")
