@@ -5381,11 +5381,15 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     }
     const forced = async (j?: Jar) => { const qs = authorizeQs(nexus, pkce().challenge); qs.set("prompt", "login"); return loginQuery(qs, j) }
     const codes = await codeRows()
-    // Empty and stale session-cookie values beside the two-factor cookie: the verify runs the sign-in branch, labelled null.
-    for (const value of ["", "stale.value"]) {
-      const j = { ...await pendingTwoFactor(), [name]: value }
-      refused(await urlOf(await post("/two-factor/verify-totp", { code: otp(), oauth_query: await forced() }, j)))
-    }
+    // Empty cookie: the sign-in branch may run, but the session is not labelled local.
+    const empty = { ...await pendingTwoFactor(), [name]: "" }
+    refused(await urlOf(await post("/two-factor/verify-totp", { code: otp(), oauth_query: await forced() }, empty)))
+    // #59 refuses a non-empty stale session cookie before dispatching to the provider.
+    const stale = { ...await pendingTwoFactor(), [name]: "stale.value" }
+    const beforeStale = await sessions(u2.id)
+    const denied = await post("/two-factor/verify-totp", { code: otp(), oauth_query: await forced() }, stale)
+    expect([denied.status, await denied.json(), renewed(denied)]).toEqual([401, { message: "Unauthorized", code: "UNAUTHORIZED" }, false])
+    expect(await sessions(u2.id)).toEqual(beforeStale)
     // Mid-enrolment on a warm SSO session, its cookie sent as `name =value` (better-call trims the name, so this is the
     // live-session enrolment branch), plus the other user's signed two-factor cookie: the replacement session is null.
     const u1 = await mkUser("cookie-enrol")
