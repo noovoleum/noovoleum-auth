@@ -3363,8 +3363,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     const code = /code is (\d{6})\./.exec(mail[0]!.text)![1]!
     expect([mail[0]!.to, mail[0]!.subject, mail[0]!.text]).toEqual([operator, "Your Noovoleum confirmation code", expect.stringContaining(`confirmation code is ${code}. It expires in 5 minutes.`)])
     const [row] = await codeRows()
-    expect(row!.value).not.toContain(code) // a keyed hash: a database reader cannot try a million codes offline
-    expect(row!.value).toMatch(/^[\w-]{43}:0$/)
+    expect(row!.value).toBe(`${createHmac("sha256", env.BETTER_AUTH_SECRET!).update(code).digest("base64url")}:0`)
     // It is a confirmation code, not a sign-in code.
     expect((await auth("/sign-in/email-otp", { email: operator, otp: code })).status).toBe(400)
     const confirmed = await suspend({ suspended: true, method: "email", code })
@@ -3384,6 +3383,40 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     // A locked code says so: only a new one can work.
     expect(await outcome(await suspend({ suspended: true, method: "email", code }))).toEqual([403, "step_up_locked"])
     expect([await banned(), mail.length]).toEqual([false, 1])
+  })
+
+  for (const misses of [0, 2]) test(`review r6 K2: an intervening miss at ${misses} misses ${misses ? "locks the code" : "leaves the code usable"}`, async () => {
+    expect((await send()).status).toBe(200)
+    const code = codeIn(), wrong = code === "000000" ? "111111" : "000000"
+    const confirm = (code: string) => suspend({ suspended: true, method: "email", code }).then(outcome)
+    for (let n = 0; n < misses; n++) expect(await confirm(wrong)).toEqual([403, "step_up_failed"])
+    const attempt = `noov:step-up-attempt:${operatorId}`
+    if (!misses) await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt")
+      values($1,$2,'0',clock_timestamp()+interval '5 minutes',now(),now())`, [randomUUID(), attempt])
+    const holder = await db.connect()
+    let correct: ReturnType<typeof confirm> | undefined, incorrect: ReturnType<typeof confirm> | undefined
+    try {
+      await holder.query("begin")
+      await holder.query(`select id from verification where identifier=$1 for update`, [attempt])
+      const { rows: [{ pid }] } = await holder.query("select pg_backend_pid() pid")
+      correct = confirm(code)
+      void correct.catch(() => {})
+      await blockedBy(pid, "update verification set value=%") // correct request holds the ACL fence while verifying
+      const [{ pid: verifier }] = await q(`select pid from pg_stat_activity where $1=any(pg_blocking_pids(pid))`, [pid])
+      incorrect = confirm(wrong)
+      void incorrect.catch(() => {})
+      await blockedBy(verifier, "select revision from acl_revision%") // first in line for the fence once verification commits
+      await holder.query("rollback")
+      expect(await incorrect).toEqual([403, "step_up_failed"])
+      expect(await correct).toEqual(misses ? [403, "step_up_required"] : [200, undefined])
+      expect(await banned()).toBe(!misses)
+      if (misses) expect((await codeRows())[0]!.value.endsWith(":3")).toBe(true)
+      else expect(await codeRows()).toEqual([])
+    } finally {
+      await holder.query("rollback").catch(() => {})
+      holder.release()
+      await Promise.allSettled([correct, incorrect])
+    }
   })
 
   test("a code belongs to the session that asked for it", async () => {
@@ -3746,6 +3779,21 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
   }
   const other = (code: string) => (code === "000000" ? "111111" : "000000") // a six-digit code that is not `code`
 
+  for (const [n, mode] of ["saturated", "rollback", "rollback-ack", "begin"].entries()) {
+    test(`review r6 ${n === 0 ? "K1" : "J1"}: enrolment checkout ${mode}`, async () => {
+      const { id, who, email } = await passwordless(60 + n)
+      expect((await send(who, { purpose: "enroll" })).status).toBe(200)
+      const code = mailedTo(email), identifier = `noov:step-up-enroll:${id}:${await sessionOf(who)}`
+      const state = async () => [await sessionsOf(id), await q(`select id,value from verification where identifier=$1`, [identifier])]
+      const factors = () => q(`select verified from "twoFactor" where "userId"=$1`, [id])
+      const before = await state()
+      expect(await sh([process.execPath, "test/enrollment-pool.fixture.ts"], { DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0",
+        PROOF_ENROLL_MODE: mode, PROOF_ENROLL_COOKIE: cookie(who), PROOF_ENROLL_CODE: code })).toBe("PASS")
+      expect([await state(), await enrolLocks(id), await factors()]).toEqual([before, [], n ? [] : [{ verified: false }]])
+      if (n) expect((await auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": code })).status).toBe(200)
+    })
+  }
+
   test("passwordless confirm refuses a wrong emailed code and counts it; under the try limit the right one still confirms", async () => {
     const { confirm, factors, tries, code } = await setup(41)
     const before = await factors()
@@ -3886,12 +3934,12 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     await q(`create trigger noov_p25_bound before update on "twoFactor" for each row execute function noov_p25_bound(${literal})`)
     try {
       // Two confirms with the same code, sent at once: one spends it. The other is refused without touching anything:
-      // the account is busy while the first is in progress, or already set up once the first has committed.
+      // the account is busy, already set up, or the lookup sees the session the first request just rotated.
       const both = await Promise.all([1, 2].map(() => auth("/two-factor/verify-totp", { code: totp(new URL(totpURI).searchParams.get("secret")!) }, who, headers)))
       const [ok, refused] = [both.filter((r) => r.ok), both.filter((r) => !r.ok)]
       expect([ok.length, refused.length]).toEqual([1, 1])
       expect(ok[0]!.headers.get("x-auth-enrollment-confirmed")).toBe("true")
-      expect([[503, "enroll_busy"], [403, "totp_already_set_up"]]).toContainEqual(await outcome(refused[0]!))
+      expect([[503, "enroll_busy"], [403, "totp_already_set_up"], [401, "UNAUTHORIZED"]]).toContainEqual(await outcome(refused[0]!))
       expect([await q(`select verified from "twoFactor" where "userId"=$1`, [id]), await q(`select 1 from verification where identifier=$1`, [own])]).toEqual([[{ verified: true }], []])
     } finally {
       await q(`drop trigger if exists noov_p25_bound on "twoFactor"`)
@@ -4041,13 +4089,17 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
   test("a secret imported from another provider (stored as base32:) verifies at step-up", async () => {
     const { symmetricEncrypt } = await import("better-auth/crypto"), { base32 } = await import("@better-auth/utils/base32")
     const imported = base32.encode(randomBytes(20), { padding: false })
-    // The operator's enrolled authenticator from the proofs above, re-stored the way the provider keeps imported secrets.
-    const [{ id, secret: generated }] = await q<{ id: string; secret: string }>(`select id,secret from "twoFactor" where "userId"=$1 and verified is true`, [operatorId])
-    await qa(`update "twoFactor" set secret=$2 where id=$1`, [id, await symmetricEncrypt({ key: env.BETTER_AUTH_SECRET!, data: `base32:${imported}` })])
+    const email = `p25-import-step-${hex}@noov.test`, uid = await cli("user", email, "P25 Imported Step-up"), who = await signIn(A_HOST, email)
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, uid])
+    const started = await auth("/two-factor/enable", { password: PW }, who)
+    expect(started.status).toBe(200)
+    const { backupCodes } = await started.json() as { backupCodes: string[] }
+    await qa(`update "twoFactor" set secret=$2 where "userId"=$1 and verified is false`, [uid, await symmetricEncrypt({ key: env.BETTER_AUTH_SECRET!, data: `base32:${imported}` })])
+    expect((await auth("/two-factor/verify-totp", { code: totp(imported) }, who, { "x-auth-enrollment": binding(backupCodes) })).status).toBe(200)
     try {
-      expect((await suspend({ suspended: false, method: "totp", code: totp(imported) })).status).toBe(200)
+      expect((await suspend({ suspended: false, method: "totp", code: totp(imported) }, who)).status).toBe(200)
     } finally {
-      await qa(`update "twoFactor" set secret=$2 where id=$1`, [id, generated])
+      await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, uid])
     }
   })
 
@@ -4181,8 +4233,6 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       await q(`delete from "twoFactor" where "userId"=$1`, [id])
       await qa(`update "user" set "twoFactorEnabled"=false where id=$1`, [id])
     }
-    // The operator's enrolled authenticator from the proofs above.
-    expect(await me(jar)).toMatchObject({ mfaEnabled: true, authenticator: true })
   })
 
   // ---- review r5: the enrolment's connection is back in the pool before the work its commit queues runs, and a lock

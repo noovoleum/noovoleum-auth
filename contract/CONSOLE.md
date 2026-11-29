@@ -115,15 +115,19 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     minutes, accepts three wrong tries and is spent by the one action that commits with it. Codes are stored hashed and
     are never sign-in codes. These checks never renew or end the session they look at. SSO freshness and backup codes do
     not authorize these writes. Staff/owner suspension and session termination remain protected.
-  - Adding an authenticator (Account security) takes the password, or, for an account without one, a code mailed to
-    that same session (`purpose: "enroll"`), on the step that starts the setup and again on the one that confirms it.
-    The confirming request checks the typed authenticator code, verifies and spends the mailed code and writes the
-    authenticator in one database transaction: if any part fails, nothing is written and the same code still confirms a
-    retry. It acts on exactly one pending setup; none, two, or one replaced or confirmed meanwhile is refused. One
-    enrolment request per account runs at a time: a second is refused at once (`503 enroll_busy`), no enrolment
-    statement waits longer than five seconds for a lock or runs for ten, and a refusal writes nothing. An enrolment
-    holds its database connection for its own transaction only: what the commit queues (revoking the ended
-    session's tokens) runs afterwards like any other request. While a setup is pending, wrong authenticator codes
+  - Adding an authenticator (Account security): accounts with a password send `{password}` to `/api/auth/two-factor/enable`.
+    Accounts without one send `{}` and an `x-auth-enroll-code` header with a code mailed to that session (`purpose: "enroll"`).
+    Both confirm with `{code}` (the authenticator code) at `/api/auth/two-factor/verify-totp`; the console sends an
+    `x-auth-enrollment` acknowledgement of the setup it received. Passwordless accounts also resend the same mailed
+    code in `x-auth-enroll-code`; password accounts do not resend the password.
+    Confirm checks exactly one pending setup and, when required, verifies and spends the mailed code in the same
+    transaction as the enrolment. A rollback leaves those changes unwritten; a wrong code can commit an attempt
+    increment. A retry with the same mailed code requires the issuance to still be live and unlocked.
+    After the live-session lookup, an instance refuses a concurrent enrolment for the same account before taking a pool
+    slot (`503 enroll_busy`). A nonblocking PostgreSQL advisory lock covers other instances once they have a slot. The
+    slot is held through lock admission, transaction and cleanup; the five-second lock timeout and ten-second statement
+    timeout apply inside the transaction. Queued post-commit work (revoking the ended session's tokens) uses its own
+    checkout. While a setup is pending, wrong authenticator codes
     are limited per account. Account security starts the setup once more by itself when the one it showed no
     longer matches (a password account is asked for its password again); a refusal that repeats, or an enabled
     flag with no usable authenticator, is a state the page cannot repair, so it says to contact support and

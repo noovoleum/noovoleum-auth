@@ -68,8 +68,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "platformAdmin": False}, "orgs": [ORG],
                                                                      "userRead": True, "userManage": True, "sessionRead": True, "sessionRevoke": True,
                                                                      "mfaEnabled": state["mfa"], "authenticator": state["mfa"] and state["usable"]}))
-                page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": ISSUER, "sso": False, "ssoProvider": "authentik", "emailCode": state["email"],
-                                                                    "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
+                def meta(r):
+                    return r.fulfill(json={"issuer": ISSUER, "sso": False, "ssoProvider": "authentik", "emailCode": state["email"],
+                                           "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
+
+                page.route("**/v1/meta", meta)
                 fixture("**/v1/setup", {"code": "not_found"}, 404)
                 fixture("**/v1/me/apps", [])
                 fixture("**/v1/me/apps/overview", [])
@@ -385,12 +388,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # refill the field on its own, so the field's value says nothing either way.)
                 password = page.get_by_label("Your password", exact=True)
                 state["verify"] = problem("enrollment_changed", 409)
+                before = len(enables)
                 typed_code.fill(CODE)
                 verify.click()
                 expect(page.get_by_role("alert").filter(has_text="The authenticator setup changed since this page loaded. Set it up again.")).to_be_visible()
                 expect(key).to_have_count(0)
                 expect(password).to_be_visible()
-                assert enables[-1] == ({"password": "fixture-only-password"}, None), enables
+                assert len(enables) == before, enables
                 shot("account-security-password-again")
                 # Typed again, the setup starts, and its confirming step confirms.
                 password.fill("fixture-only-password")
@@ -421,6 +425,41 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("Adding an authenticator needs a code by email, and email codes aren’t available here.")).to_be_visible()
                 expect(setup).to_have_count(0)
                 assert len(sends) == 3, sends
+
+                # Hold the actual metadata request while linked accounts have loaded; never submit a proofless form.
+                pattern = "**/v1/meta"
+                pending_meta = []
+                state["email"] = True
+                def hold_meta(r):
+                    pending_meta.append(r)
+
+                page.route(pattern, hold_meta)
+                with page.expect_response("**/api/auth/list-accounts"):
+                    page.reload()
+                expect(setup).to_be_disabled()
+                expect(page.get_by_text("Checking available setup methods…")).to_be_visible()
+                shot("account-security-meta-pending")
+                assert pending_meta
+                page.unroute(pattern, hold_meta)
+                for r in pending_meta:
+                    r.fulfill(status=503, json={})
+                retry = page.get_by_role("button", name="Retry", exact=True)
+                expect(retry).to_be_visible()
+                expect(setup).to_be_disabled()
+                shot("account-security-meta-retry")
+                before = len(enables)
+                retry.click()
+                expect(mailed).to_be_visible()
+                expect(setup).to_be_enabled()
+                assert len(enables) == before, enables
+
+                # The password path depends on the account list, not on the email metadata.
+                state["accounts"] = [{"providerId": "credential"}]
+                page.route(pattern, lambda r: r.fulfill(status=503, json={}))
+                page.reload()
+                expect(password).to_be_visible()
+                expect(setup).to_be_enabled()
+                expect(retry).to_have_count(0)
                 assert not errors, errors
                 context.close()
                 print(f"PASS step-up {width}px {theme}: authenticator and email methods, refusals, single-method, unavailable, enrolment by mailed code, its wrong-code budget, a busy account, a setup the page restarts by itself, a password asked for again, and an account to refer to support", flush=True)

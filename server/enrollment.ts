@@ -1,8 +1,8 @@
 // Authenticator enrolment for an account with a live session, on the provider's two routes. main.ts decides the session
 // once per request (Origin first, read-only) and passes it here through actorCtx; the bridge hands /two-factor/verify-totp
 // to the provider's own endpoint only when there is no live session (sign-in MFA). Each request's checks and the
-// provider's model writes run in ONE database transaction: a failure anywhere leaves the factor pending, and for an
-// account without a password the mailed code unspent, so the same code can confirm a retry.
+// provider's model writes run in ONE database transaction. A rollback leaves the factor pending and the mailed code
+// unspent; a counted refusal can commit just the attempt increment.
 import { createHash, timingSafeEqual } from "node:crypto"
 import type { AuthContext, DBTransactionAdapter } from "better-auth"
 import { APIError, createAuthEndpoint } from "better-auth/api"
@@ -36,33 +36,42 @@ const live = () => {
   return session
 }
 
-/** The checked-out connection as the one client of a pool Kysely may use: it begins, commits and rolls back on it. Its
- *  release does nothing; releasing the real client stays with `locked`. pg keeps two members Kysely reads that its types
- *  leave out (the client's backend id, the pool's client class). */
-const alone = (client: PoolClient) => ({
-  connect: async () => ({ processID: (client as unknown as { processID: number }).processID, query: (sql: string, values: unknown[]) => client.query(sql, values), release() {} }),
-  end: async () => {}, options: pool.options, Client: (pool as unknown as { Client: unknown }).Client,
-}) as unknown as typeof pool
+// Refuse same-account enrolment on this instance before it can queue for a connection. PostgreSQL covers other instances.
+const enrolling = new Set<string>()
 
-/** One pooled connection for one enrolment request. It takes the account's lock before any transaction and without
- *  waiting, runs `work` in one transaction on the same session, and is back in the pool before Better Auth runs the hooks
- *  the commit queued: the provider revokes the ended session's tokens there, on a connection of its own from this pool.
- *  The lock is session-level and ends only here. The release is trusted when the database acknowledges it, or when the
- *  admission had answered "not acquired". After anything else (the admission never answered, the unlock failed or said
- *  the lock was not held) the connection is set aside: pg-pool destroys a client released with an error, so the lock dies
- *  with its session instead of going back to the pool on an idle connection. */
+/** The checkout owns admission through cleanup and returns the connection before Better Auth runs post-commit hooks. */
 async function locked<A>(key: string, work: (trx: Kysely<any>) => Promise<A>): Promise<A> {
-  const client = await pool.connect()
-  let held: boolean | undefined // unknown until the admission has answered
+  if (enrolling.has(key)) throw busy()
+  enrolling.add(key)
+  let client: PoolClient | undefined, held: boolean | undefined, discard = false
+  let original: { error: unknown } | undefined
   try {
-    held = (await client.query(`select pg_try_advisory_lock(hashtext($1)) ok`, [key])).rows[0].ok
+    const checkedOut = client = await pool.connect()
+    held = (await client.query(`select pg_try_advisory_lock(hashtext($1)) ok`, [key])).rows[0]?.ok
     if (!held) throw busy()
-    return await new Kysely({ dialect: new PostgresDialect({ pool: alone(client) }) }).transaction().execute(work)
-  } catch (e) {
-    throw timedOut(e)
+    // Kysely manages the transaction, not the checkout. pg's types omit the backend id and pool client class it reads.
+    const query = async (sql: string, values: unknown[]) => {
+      try { return await checkedOut.query(sql, values) }
+      catch (error) { if (sql === "commit") original = { error }; throw error }
+    }
+    const oneClient = {
+      connect: async () => ({ processID: (checkedOut as unknown as { processID: number }).processID, query, release(destroy: boolean) { discard ||= destroy } }),
+      end: async () => {}, options: pool.options, Client: (pool as unknown as { Client: unknown }).Client,
+    } as unknown as typeof pool
+    return await new Kysely({ dialect: new PostgresDialect({ pool: oneClient }) }).transaction().execute(async (trx) => {
+      try { return await work(trx) } catch (error) { original = { error }; throw error }
+    })
+  } catch (error) {
+    throw timedOut(original ? original.error : error)
   } finally {
-    const released = held === false || await client.query(`select pg_advisory_unlock(hashtext($1)) ok`, [key]).then((r) => r.rows[0]?.ok === true, () => false)
-    client.release(released ? undefined : new Error("enrolment connection set aside: its account lock was not released"))
+    try {
+      if (client) {
+        const unlocked = held === false || (held === true && await client.query(`select pg_advisory_unlock(hashtext($1)) ok`, [key]).then((r) => r.rows[0]?.ok === true, () => false))
+        // An acknowledged unlock doesn't make an open or failed transaction safe to reuse. In particular, Kysely can
+        // skip rollback after BEGIN succeeded but the db.ts actor setup failed. Discard on any uncertainty.
+        client.release(!discard && unlocked && client.getTransactionStatus() === "I" ? undefined : new Error("enrolment connection cleanup was not confirmed"))
+      }
+    } finally { enrolling.delete(key) }
   }
 }
 

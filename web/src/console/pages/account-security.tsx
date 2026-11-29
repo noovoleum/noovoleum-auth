@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { useAtomValue } from "@effect/atom-react"
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Fingerprint } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -80,12 +80,15 @@ function SignInMethods() {
 export function AccountSecurity() {
   const me = useMe()
   const meta = useAtomValue(metaAtom)
+  const refreshMeta = useAtomRefresh(metaAtom)
   const accounts = useQuery(linkedAccounts)
   // The provider drops the password only for an account that has none (twoFactor allowPasswordless); an account with
   // one still gives it to enrol. Unknown (the list failed) asks for it.
   const hasPassword = accounts.isError || !!accounts.data?.some((a) => a.providerId === "credential")
   const emailed = accounts.isSuccess && !hasPassword && AsyncResult.isSuccess(meta) && !!meta.value.emailCode
   const noEmail = accounts.isSuccess && !hasPassword && AsyncResult.isSuccess(meta) && !meta.value.emailCode
+  const unavailable = accounts.isPending || (!hasPassword && !emailed)
+  const metaFailed = accounts.isSuccess && !hasPassword && AsyncResult.isFailure(meta) && !meta.waiting
   // Without a password the server wants the code mailed to this session on both steps (server enrollment.ts): it is
   // checked on the step that starts the setup and verified and spent by the step that confirms it, in the same
   // transaction that writes the authenticator, so the code that started it is kept for that step.
@@ -108,7 +111,7 @@ export function AccountSecurity() {
   }
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy) return
+    if (busy || unavailable) return
     const form = event.currentTarget, fields = new FormData(form)
     form.reset(); setBusy(true); setError(""); setNotice("")
     // The field's own value (the form insists on six digits before it submits); the confirm step re-sends it from memory.
@@ -199,8 +202,11 @@ export function AccountSecurity() {
         </> : <><p className="text-sm text-muted-foreground">Critical actions ask for a code from this app instead of your password.</p>
           {hasPassword ? <label className="block text-sm">Your password<Input type="password" name="password" autoComplete="current-password" maxLength={128} required /></label>
             : emailed && <><MailedCodePrompt email={me.user.email} mail={mail} onSend={send} /><Code key={attempt} label="Email code" busy={busy} onCommit={() => form?.requestSubmit()} /></>}</>}
+        {metaFailed && <div role="alert" className="flex items-center gap-3 text-sm">Could not check whether email codes are available.
+          <Button type="button" variant="outline" onClick={refreshMeta}>Retry</Button></div>}
+        {!metaFailed && unavailable && <p role="status" className="text-sm text-muted-foreground">Checking available setup methods…</p>}
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-        <Button disabled={busy || accounts.isPending}>{busy ? "Working…" : setup ? "Verify setup" : "Set up authenticator"}</Button>
+        <Button disabled={busy || unavailable}>{busy ? "Working…" : setup ? "Verify setup" : "Set up authenticator"}</Button>
       </fieldset>
     </form>}
   </>

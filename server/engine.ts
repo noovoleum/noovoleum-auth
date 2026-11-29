@@ -89,12 +89,12 @@ async function stepUp(actor: string, sid: string, required: string | string[], m
   if ((method !== "totp" && method !== "email") || typeof code !== "string" || !/^\d{6}$/.test(code)) return err(403,"step_up_required")
   if (method === "email" && !emailFrom) return err(403,"step_up_email_unavailable")
   const mailed = `noov:step-up-email:${actor}:${sid}`
-  // The row the code proves: the one enrolled authenticator, or the live mailed code (row id + keyed hash + wrong tries).
+  // The row the code proves: the one enrolled authenticator, or the live mailed issuance (row id + keyed hash).
   // Exactly one factor row, or none (r1 #1): the provider's own verifier picks any row for the user and can fall back to
   // the sign-in challenge, so the code is checked here against this row, which the transaction recheck binds again.
   const factor = async (c: Reader, lock = false): Promise<{ proof: string; secret?: string }[]> => {
     if (method === "email") {
-      const { rows } = await c.query<{ proof: string }>(`select v.id||':'||v.value proof from verification v
+      const { rows } = await c.query<{ proof: string }>(`select v.id||':'||split_part(v.value,':',1) proof from verification v
         join session s on s."userId"=$2 and s.id=$3 and s."expiresAt">clock_timestamp()
         where v.identifier=$1 and v."expiresAt">clock_timestamp()`, [mailed, actor, sid])
       return rows
@@ -105,8 +105,8 @@ async function stepUp(actor: string, sid: string, required: string | string[], m
       where t."userId"=$1 and t.verified is true${lock ? " for share of t" : ""} limit 2`, [actor, sid])).rows
   }
   const attempt = `noov:step-up-attempt:${actor}`
-  /** The mailed code's row id and stored value from its proof string `id:value`. */
-  const issuance = (proof: string) => { const id = proof.slice(0, proof.indexOf(":")); return { id, value: proof.slice(id.length + 1) } }
+  /** The mailed code's row id and digest from its proof string `id:digest`. */
+  const issuance = (proof: string) => { const id = proof.slice(0, proof.indexOf(":")); return { id, digest: proof.slice(id.length + 1) } }
   // A refusal returns, not throws, wherever a write must survive it (the counted try, the attempt limit).
   type Checked = { proof: string } | { refused: "step_up_required" | "step_up_rate_limit" | "step_up_failed" | "step_up_locked" }
   const checked = await transaction(async (c): Promise<Checked> => {
@@ -133,14 +133,14 @@ async function stepUp(actor: string, sid: string, required: string | string[], m
         || Date.now()-started>60_000) return err(403,"step_up_required")
     }
     if (method === "email") {
-      // Spent by this action's commit, and only while it is still this live issuance (r1 #3: the provider's expiry sweep
-      // can remove the row between the recheck above and here, outside the ACL lock). The row is locked first: a DELETE
-      // that has waited for another transaction's lock does not look at its WHERE clause again, so the expiry is what
-      // the delete itself sees, once this transaction holds the row (r2 #3). An action that rolls back leaves it usable.
-      const { id, value } = issuance(row.proof)
+      // Lock before spending: the provider's expiry sweep is outside the ACL lock, and a DELETE that waits for a
+      // lock-only holder need not re-evaluate its expiry predicate. Check expiry and the current attempt count in the
+      // delete, under the row lock. An intervening miss below the limit doesn't change which issuance was checked.
+      const { id, digest } = issuance(row.proof)
       if (!(await c.query(`select id from verification where id=$1 and identifier=$2 for update`, [id, mailed])).rowCount) return err(403,"step_up_required")
       await fresh()
-      if ((await c.query(`delete from verification where id=$1 and identifier=$2 and value=$3 and "expiresAt">clock_timestamp() returning id`, [id, mailed, value])).rowCount !== 1) return err(403,"step_up_required")
+      if ((await c.query(`delete from verification where id=$1 and identifier=$2 and split_part(value,':',1)=$3
+        and split_part(value,':',2) in ('0','1','2') and "expiresAt">clock_timestamp() returning id`, [id, mailed, digest])).rowCount !== 1) return err(403,"step_up_required")
     } else {
       // Good for exactly one action. A code stays verifiable for up to 90 s (±1 period) and a verified request has 60 s to
       // commit, so a replay can arrive 150 s after the first one was spent: the marker outlives that whole window (r1 #2).
