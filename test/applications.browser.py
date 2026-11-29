@@ -71,6 +71,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.evaluate("navigator.clipboard.writeText('')")
                 assert page.evaluate("value => ![location.href, JSON.stringify(history.state), JSON.stringify(localStorage), JSON.stringify(sessionStorage)].some(s => s?.includes(value))", value)
 
+            def hold(button, ms=1600):
+                # ConfirmButton fires after a 1.2 s press-and-hold; releasing early cancels.
+                button.scroll_into_view_if_needed()
+                box = button.bounding_box()
+                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                page.mouse.down()
+                page.wait_for_timeout(ms)
+                page.mouse.up()
+
             def engine(r):
                 method = r.request.method
                 app = urlsplit(r.request.url).path.split("/apps", 1)[1].strip("/")
@@ -162,8 +171,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert saved.value.ok
             expect(role_select).to_have_value("dispatcher")
             shot("organization-detail")
-            page.once("dialog", lambda dialog: dialog.accept())
-            page.get_by_role("button", name="Remove member", exact=True).click()
+            remove = page.get_by_role("button", name="Remove member", exact=True)
+            before = remove.bounding_box()
+            remove.click()  # a click is not a hold
+            expect(page.get_by_role("status").filter(has_text="Hold to confirm")).to_be_visible()
+            assert remove.bounding_box() == before, (remove.bounding_box(), before)  # the hint never moves the target
+            page.mouse.move(before["x"] + before["width"] / 2, before["y"] + before["height"] / 2)
+            page.mouse.down()  # retry: pressing again clears the hint; still the same target
+            expect(page.get_by_role("status").filter(has_text="Hold to confirm")).to_have_count(0)
+            assert remove.bounding_box() == before, (remove.bounding_box(), before)
+            page.mouse.up()
+            page.wait_for_timeout(1400)
+            expect(role_select).to_have_count(1)
+            hold(page.get_by_role("button", name="Remove member", exact=True))
             expect(role_select).to_have_count(0)
             user["apps"] = [{"id": "dispatch-console", "title": "Dispatch Console", "href": None, "icon": "/fixture-missing.png", "organizations": []}]
             page.route("**/fixture-missing.png", lambda r: r.fulfill(status=403))
@@ -313,7 +333,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             with page.expect_request(detail_url):
                 page.evaluate(reconnect)
             assert len(held_reads) == 1, "Reconnect must start an independent detail read before rotation"
-            credentials.get_by_role("button", name="Confirm", exact=True).click()
+            hold(credentials.get_by_role("button", name="Confirm", exact=True))
             expect(credentials.get_by_text(rotated_placeholder, exact=True)).to_be_visible()
             assert writes[-1] == ("POST", "partner-portal/rotate-secret", {})
             held_reads[0].fulfill(status=403, json={"error": "fixture_late_read"})
@@ -352,8 +372,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert edit.bounding_box()["height"] >= 44
             shot("redirects")
             edit.click()
+            # Adding only: a plain click saves.
+            page.get_by_label("Redirect URIs", exact=True).fill("https://partner.example/auth/callback\nhttps://partner.example/integrations/identity/oidc/callback/long-path\nhttps://partner.example/extra")
+            page.get_by_role("button", name="Save redirects", exact=True).click()
+            expect(page.get_by_text("https://partner.example/extra", exact=True)).to_be_visible()
+            assert writes[-1][2]["redirects"][-1] == "https://partner.example/extra", writes[-1]
+            edit.click()
+            # Replacing drops saved URIs: a click does nothing (the form refuses a plain submit too); only a full hold saves.
+            n = len(writes)
             page.get_by_label("Redirect URIs", exact=True).fill("https://partner.example/new/callback")
             page.get_by_role("button", name="Save redirects", exact=True).click()
+            page.wait_for_timeout(1400)
+            assert len(writes) == n, writes[n:]
+            hold(page.get_by_role("button", name="Save redirects", exact=True))
             expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
             assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/new/callback"]})
             page.get_by_role("main").get_by_role("link", name="Applications", exact=True).click()
@@ -448,7 +479,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("design-playground")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (6 if theme == "light" else 5)
+            assert len(writes) == (7 if theme == "light" else 6), writes  # +1: the add-only redirect save
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")
