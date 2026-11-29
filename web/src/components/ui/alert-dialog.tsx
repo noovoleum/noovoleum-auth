@@ -2,7 +2,7 @@ import * as React from "react"
 import {
   AlertDialog,
   AlertDialogBackdrop,
-  AlertDialogClose,
+  AlertDialogClose as SdkAlertDialogClose,
   AlertDialogContent as SdkAlertDialogContent,
   AlertDialogDescription as SdkAlertDialogDescription,
   AlertDialogTitle as SdkAlertDialogTitle,
@@ -44,20 +44,26 @@ function AlertDialogDescription({ className, ...props }: Omit<React.ComponentPro
   return <SdkAlertDialogDescription className={cn("text-sm text-muted-foreground", className)} {...props} />
 }
 
-type CloseProps = Omit<React.ComponentProps<typeof AlertDialogClose>, "className" | "value"> & Cls
+type CloseProps = Omit<React.ComponentProps<typeof SdkAlertDialogClose>, "className" | "value"> & Cls
 
 function AlertDialogAction({ className, ...props }: CloseProps) {
-  return <AlertDialogClose value="confirm" className={cn(buttonVariants(), className)} {...props} />
+  return <SdkAlertDialogClose value="confirm" className={cn(buttonVariants(), className)} {...props} />
 }
 
 function AlertDialogCancel({ className, ...props }: CloseProps) {
-  return <AlertDialogClose value="cancel" className={cn(buttonVariants({ variant: "outline" }), className)} {...props} />
+  return <SdkAlertDialogClose value="cancel" className={cn(buttonVariants({ variant: "outline" }), className)} {...props} />
+}
+
+// Close part without a preset value or variant; `action` can hold the dialog open while it settles.
+function AlertDialogClose({ className, ...props }: CloseProps) {
+  return <SdkAlertDialogClose className={cn(buttonVariants(), className)} {...props} />
 }
 
 export {
   AlertDialog,
   AlertDialogAction,
   AlertDialogCancel,
+  AlertDialogClose,
   AlertDialogContent,
   AlertDialogDescription,
   AlertDialogFooter,

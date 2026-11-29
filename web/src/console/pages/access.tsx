@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { PageHeader, useMe } from "../shell"
+import { ConfirmButton } from "../confirm"
 import { metaAtom } from "../data"
 import { Code } from "../sign-in"
 import { directoryDetailQuery, json, path, type Detail, type Row } from "../directory-data"
@@ -111,15 +112,16 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
         {options.map((role) => <option key={role}>{role}</option>)}
       </select>
       <Button size="sm" variant="outline">{busy ? "Saving…" : "Save role"}</Button>
-      <Button size="sm" variant="ghost" type="button" onClick={async () => {
-        if (busy || !window.confirm(`Remove ${member.name} from this organization? This does not delete their account.`)) return
-        setBusy(true); setError("")
-        try {
-          await json(`${path("orgs",org)}/members/${encodeURIComponent(member.member_id)}`, {method:"DELETE"})
-          await Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])
-        } catch (e) { setError(e instanceof Error ? e.message : "Could not remove the member.") }
-        finally { setBusy(false) }
-      }}>Remove member</Button>
+      <ConfirmButton size="sm" variant="ghost" mode="hold" label="Remove member" description="This does not delete their account."
+        onConfirm={async () => {
+          if (busy) return
+          setBusy(true); setError("")
+          try {
+            await json(`${path("orgs",org)}/members/${encodeURIComponent(member.member_id)}`, {method:"DELETE"})
+            await Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])
+          } catch (e) { setError(e instanceof Error ? e.message : "Could not remove the member.") }
+          finally { setBusy(false) }
+        }} />
     </fieldset>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </form>

@@ -135,6 +135,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             page.route("**/v1/engine/apps**", engine)
 
+            def hold(button, ms=1600):
+                # ConfirmButton fires after a 1.2 s press-and-hold; releasing early cancels.
+                button.scroll_into_view_if_needed()
+                box = button.bounding_box()
+                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                page.mouse.down()
+                page.wait_for_timeout(ms)
+                page.mouse.up()
+
             def shot(name):
                 page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running')")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
@@ -262,7 +271,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Refetch permissions", exact=True).click()
             confirm = page.get_by_role("group", name="Confirm permission changes")
             expect(confirm.get_by_text("orders:delete", exact=True)).to_be_visible()
-            confirm.get_by_role("button", name="Remove and refetch", exact=True).click()
+            confirm.get_by_role("button", name="Remove and refetch", exact=True).click()  # a click is not a hold
+            page.wait_for_timeout(1400)
+            assert pulls == [("*", {})], pulls
+            hold(confirm.get_by_role("button", name="Remove and refetch", exact=True))
             expect(confirm).to_have_count(0)
             expect(perms.get_by_text("invoices:read", exact=True)).to_be_visible()
             expect(perms.get_by_text("orders:delete", exact=True)).to_have_count(0)
@@ -302,6 +314,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.evaluate("scrollTo(0, document.documentElement.scrollHeight)")  # custom list + badges under the sticky top bar
             shot("permissions-custom")
             # Removing a custom permission a role still grants asks first, like Refetch.
+            customs_region.get_by_role("button", name="Remove exports:run", exact=True).click()  # first click only arms
+            expect(custom_list.get_by_text("exports:run", exact=True)).to_have_count(1)
             customs_region.get_by_role("button", name="Remove exports:run", exact=True).click()
             expect(custom_list.get_by_text("exports:run", exact=True)).to_have_count(0)
             customs_region.get_by_role("button", name="Save custom permissions", exact=True).click()
@@ -312,7 +326,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(customs_region.get_by_role("button", name="Save custom permissions", exact=True)).to_have_count(0)  # one way forward
             confirm.evaluate("e => e.scrollIntoView({ block: 'center' })")
             shot("permissions-confirm-removal")
-            confirm.get_by_role("button", name="Remove and save", exact=True).click()
+            n = len(customs)
+            hold(confirm.get_by_role("button", name="Remove and save", exact=True), ms=400)  # a short press is not a hold
+            page.wait_for_timeout(1200)
+            assert len(customs) == n, customs[n:]
+            hold(confirm.get_by_role("button", name="Remove and save", exact=True))
             expect(confirm).to_have_count(0)
             expect(badge("exports:run")).to_have_count(0)
             assert customs[-2:] == [{"permissions": {"audit.logs": {"actions": ["export"], "description": "Download audit logs"}, "orders": {"actions": ["read"]}}},
@@ -320,7 +338,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                      "confirm_removals": ["partner-portal:exports:run"]}], customs
             # Dropping the custom copy of an app permission keeps it, now from the app only.
             dismiss_toasts()
-            customs_region.get_by_role("button", name="Remove orders:read", exact=True).click()
+            customs_region.get_by_role("button", name="Remove orders:read", exact=True).dblclick()
             customs_region.get_by_role("button", name="Save custom permissions", exact=True).click()
             expect(badge("orders:read")).to_have_text("orders:readApp")
             expect(customs_region.get_by_role("group", name="Confirm permission changes")).to_have_count(0)
