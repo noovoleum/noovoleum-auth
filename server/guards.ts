@@ -310,7 +310,7 @@ function redirectError(ctx: Ctx, redirect: string, q: Record<string, unknown>, e
 
 // The parts of Better Auth's endpoint context these guards read (its full generic type is not worth spelling out).
 type Ctx = {
-  path?: string; body?: any; query?: any; method?: string; headers?: Headers; request?: Request; context: { secret: string }
+  path?: string; body?: any; query?: any; method?: string; headers?: Headers; request?: Request
   authorizeSettings?: unknown; json: (b: unknown) => unknown; redirect: (url: string) => Error
   getSignedCookie: (name: string, secret: string) => Promise<string | false | null>
   context: { authCookies: { sessionToken: { name: string } }; secret: string; secretConfig: string | SecretConfig; internalAdapter: { findSession(token: string): Promise<any> } }
