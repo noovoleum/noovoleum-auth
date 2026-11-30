@@ -305,6 +305,7 @@ export function SignIn() {
       const to = email.trim().toLowerCase()
       if (!passwordMode) {
         if (emailCode) sendCode(to, !forced && save)
+        else if (emailUnavailable && to && canSso(to)) startSso(to)
         return
       }
       const password = String(new FormData(e.currentTarget).get("password") ?? "")

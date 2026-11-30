@@ -227,6 +227,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(save).to_have_count(0)
                 expect(sso).to_be_visible()
                 expect(page.get_by_role("button", name="Google", exact=True)).to_have_count(0)
+                meta["ssoDomains"] = ["noovoleum.com"]
+                page.reload()
+                email.fill("devi@example.test")
+                expect(sso).to_have_count(0)
+                n = len(posts)
+                email.press("Enter")
+                email.fill("staff@noovoleum.com")
+                expect(sso).to_be_enabled()
+                email.press("Enter")
+                expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
+                assert posts[n:] == [("/api/auth/sign-in/social", {
+                    "provider": "authentik", "callbackURL": "/", "errorCallbackURL": "/sign-in",
+                    "loginHint": "staff@noovoleum.com",
+                })], posts[n:]
+                assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
                 # An unavailable saved method must not dispatch a different one.
                 meta.update(emailCode=True, sso=False)
                 legacy = {"email": "staff@example.test", "method": "sso"}
