@@ -10,6 +10,7 @@ import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
 import { afterHook, beforeHook, codeIssuance, hashSecret, organizationHooks, sessionAuthMethod, verifySecret } from "./guards.ts"
 import { authenticator } from "./enrollment.ts"
+import { microsoftSignIn } from "./microsoft.ts"
 
 const env = process.env
 const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
@@ -101,13 +102,12 @@ const emailCodes = emailFrom
 // Google / Microsoft sign-in: on per provider when its client is configured. Never creates an account
 // (disableSignUp) and never attaches to one by email (disableImplicitLinking): only identities the user linked
 // while signed in (Account security, same email) can sign in.
+const microsoft = microsoftSignIn(env.MICROSOFT_CLIENT_ID, env.MICROSOFT_CLIENT_SECRET, env.MICROSOFT_TENANT_ID)
 const socialProviders = {
   ...(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && {
     google: { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET, disableSignUp: true, prompt: "select_account" as const },
   }),
-  ...(env.MICROSOFT_CLIENT_ID && env.MICROSOFT_CLIENT_SECRET && {
-    microsoft: { clientId: env.MICROSOFT_CLIENT_ID, clientSecret: env.MICROSOFT_CLIENT_SECRET, tenantId: env.MICROSOFT_TENANT_ID || "common", disableSignUp: true, prompt: "select_account" as const },
-  }),
+  ...(microsoft && { microsoft }),
 }
 export const socialSignIn = Object.keys(socialProviders)
 
