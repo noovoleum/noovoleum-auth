@@ -22,11 +22,11 @@ const MESSAGES: Record<string, string> = {
   "OTP expired": "That code has expired. Send a new one.",
   "Too many attempts": "Too many tries with that code. Send a new one.",
 }
-async function post(path: string, body: Record<string, unknown>, resume = true): Promise<Result> {
+async function post(path: string, body: Record<string, unknown>, resume = true, remember = false): Promise<Result> {
   const q = signedQuery()
   const r = await fetch(`/api/auth${path}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...(remember && { "x-noov-remember-sign-in": "1" }) },
     body: JSON.stringify({ ...body, ...(resume && q.includes("client_id") && { oauth_query: q }) }),
   })
   const j = (await r.json().catch(() => ({}))) as Result & { message?: string; error_description?: string }
@@ -56,19 +56,38 @@ export async function passkeyCredential(kind: "get" | "create", options: unknown
 const NOT_AVAILABLE = "That sign-in method isn't available. Use your email instead. You can link Google or Microsoft after you sign in."
 
 // Saved profile: this browser only, never a credential. Choosing it starts that method again.
-type Method = "email" | "sso"
+type Method = "email" | "sso" | "google" | "microsoft"
 type Profile = { email: string; name?: string; method: Method }
 const PROFILE_KEY = "noov.signin.profile"
+const isProfile = (p: Profile | null): p is Profile => !!p && typeof p.email === "string" &&
+  (p.method === "email" || p.method === "sso" || p.method === "google" || p.method === "microsoft")
+const completionCookie = () => `${location.protocol === "https:" ? "__Host-" : ""}noov.signin.completed=`
 const readProfile = (): Profile | null => {
+  const cookie = completionCookie()
+  const pending = document.cookie.split(/;\s*/).find((part) => part.startsWith(cookie))
+  if (pending) {
+    clearCompletion()
+    try {
+      const p = JSON.parse(decodeURIComponent(pending.slice(cookie.length))) as Profile | null
+      if (isProfile(p)) writeProfile(p)
+    } catch { /* ignore malformed hints */ }
+  }
   try {
     const p = JSON.parse(localStorage.getItem(PROFILE_KEY) ?? "null") as Profile | null
-    return p && typeof p.email === "string" && (p.method === "email" || p.method === "sso") ? p : null
+    return isProfile(p) ? p : null
   } catch { return null }
 }
+const clearCompletion = () => {
+  document.cookie = `${completionCookie()}; Path=/; Max-Age=0; SameSite=Lax${location.protocol === "https:" ? "; Secure" : ""}`
+}
 const writeProfile = (p: Profile | null) => {
+  // A newer local save or an explicit removal supersedes earlier OAuth completions.
+  clearCompletion()
   try { if (p) localStorage.setItem(PROFILE_KEY, JSON.stringify(p)); else localStorage.removeItem(PROFILE_KEY) } catch { /* storage blocked */ }
 }
 const initials = (p: Profile) => (p.name || p.email).split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((w) => w[0]!.toUpperCase()).join("")
+const profileMethod = (method: Method) => SOCIAL[method] ?? (method === "sso"
+  ? { label: "SSO", Mark: Building2 } : { label: "Email", Mark: Mail })
 
 export const Or = () => <div className="flex items-center gap-3.5 text-[13px] text-muted-foreground before:flex-1 before:border-t before:border-muted-foreground/35 after:flex-1 after:border-t after:border-muted-foreground/35">or</div>
 const big = "h-[42px] text-sm [&_svg:not([class*='size-'])]:size-[18px]"
@@ -190,8 +209,8 @@ export function SignIn() {
     finish(await post("/sign-in/social", { provider: m?.ssoProvider ?? "authentik", callbackURL, errorCallbackURL, ...(hint && { loginHint: hint }) }))
   })
   const errorCallbackURL = `${location.pathname}${location.search}`
-  const startSocial = (provider: string) => run(async () => {
-    finish(await post("/sign-in/social", { provider, callbackURL, errorCallbackURL }))
+  const startSocial = (provider: string, remember = false) => run(async () => {
+    finish(await post("/sign-in/social", { provider, callbackURL, errorCallbackURL }, true, remember))
   })
   const startPasskey = () => run(async () => {
     const r = await fetch("/api/auth/passkey/generate-authenticate-options", { cache: "no-store" })
@@ -207,6 +226,7 @@ export function SignIn() {
     setEmail(p.email)
     if (!passwordMode && p.method === "sso" && canSso(p.email)) startSso(p.email)
     else if (!passwordMode && p.method === "email" && emailCode) sendCode(p.email, false)
+    else if (!passwordMode && (p.method === "google" || p.method === "microsoft") && social?.includes(p.method)) startSocial(p.method)
     else go({ kind: "start" })
   }
 
@@ -222,13 +242,14 @@ export function SignIn() {
     </div>
   )
 
+  const method = profile && profileMethod(profile.method)
   let body: ReactNode
-  if (step.kind === "saved" && profile) {
+  if (step.kind === "saved" && profile && method) {
     body = <>
       <Title>Sign in to Noovoleum</Title>
       <button type="button" disabled={busy || !AsyncResult.isSuccess(meta) && !AsyncResult.isFailure(meta)} onClick={() => resume(profile)}
         className="flex h-[46px] w-full items-center gap-2.5 rounded-md border border-muted-foreground/40 pr-3.5 pl-4 text-left text-sm font-medium hover:bg-accent disabled:opacity-60">
-        {profile.method === "sso" ? <Building2 className="size-4 shrink-0 text-muted-foreground" /> : <Mail className="size-4 shrink-0 text-muted-foreground" />}
+        <span aria-hidden="true" className="size-4 shrink-0 text-muted-foreground [&>svg]:size-full"><method.Mark /></span>
         <span className="min-w-0 flex-1 truncate">{profile.email}</span>
         <span className="ml-auto inline-flex h-[22px] shrink-0 items-center rounded-full bg-primary/15 px-2.5 text-xs font-medium text-primary">Last used</span>
         <ArrowRight className="size-4 shrink-0" />
@@ -240,7 +261,7 @@ export function SignIn() {
       </button>
       <div className="mt-1.5 text-center text-sm text-muted-foreground">No account? Ask your admin for an invite.</div>
     </>
-  } else if (step.kind === "profiles" && profile) {
+  } else if (step.kind === "profiles" && profile && method) {
     body = <>
       <Title sub="Kept in this browser only. You still sign in each time.">Saved profile</Title>
       <button type="button" disabled={busy || !AsyncResult.isSuccess(meta) && !AsyncResult.isFailure(meta)} onClick={() => resume(profile)}
@@ -251,7 +272,7 @@ export function SignIn() {
           <span className="text-[13px] break-all text-muted-foreground">{profile.email}</span>
         </span>
         <span className="inline-flex h-[22px] shrink-0 items-center gap-1.5 rounded-full bg-primary/15 px-2.5 text-xs font-medium text-primary">
-          {profile.method === "sso" ? <><Building2 className="size-3" />SSO</> : <><Mail className="size-3" />Email</>}
+          <span aria-hidden="true" className="size-3 [&>svg]:size-full"><method.Mark /></span>{method.label}
         </span>
         <ArrowRight className="size-4 shrink-0" />
       </button>
@@ -320,7 +341,7 @@ export function SignIn() {
       {!!social?.length && <div className={cn("grid gap-2", social.length > 1 && "grid-cols-2")}>
         {social.filter((id) => SOCIAL[id]).map((id) => {
           const { label, Mark } = SOCIAL[id]!
-          return <Button key={id} type="button" variant="outline" className={cn(big, "px-2")} disabled={busy} onClick={() => startSocial(id)}><Mark />{label}</Button>
+          return <Button key={id} type="button" variant="outline" className={cn(big, "px-2")} disabled={busy} onClick={() => startSocial(id, !passwordMode && save)}><Mark />{label}</Button>
         })}
       </div>}
       {passkeyHere && <Button type="button" variant="outline" className={big} disabled={busy} onClick={startPasskey}><Fingerprint /> Sign in with a passkey</Button>}
@@ -334,7 +355,7 @@ export function SignIn() {
         <label htmlFor="password" className="sr-only">Password</label>
         <Input id="password" name="password" type="password" autoComplete="current-password" placeholder="Password" required minLength={12} className={cn(big, "px-3")} />
       </>}
-      {emailCode && !passwordMode && !forced && <label className="flex items-start gap-2 text-sm">
+      {(emailCode || !!social?.length) && !passwordMode && !forced && <label className="flex items-start gap-2 text-sm">
         <Checkbox checked={save} onCheckedChange={(next) => setSave(next === true)} className="mt-0.5" />
         Remember my sign-in method on this device
       </label>}

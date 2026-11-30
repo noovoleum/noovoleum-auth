@@ -10,7 +10,7 @@ import { createLocalJWKSet, jwtVerify } from "jose"
 import { symmetricDecrypt, type SecretConfig } from "better-auth/crypto"
 import { createOTP } from "@better-auth/utils/otp"
 import { base32 } from "@better-auth/utils/base32"
-import { APIError, createAuthMiddleware, getSessionFromCtx, setShouldSkipSessionRefresh } from "better-auth/api"
+import { APIError, addOAuthServerContext, createAuthMiddleware, getOAuthState, getSessionFromCtx, setShouldSkipSessionRefresh } from "better-auth/api"
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 // The exact parser better-call builds every endpoint context with (pinned 1.4.4 via better-auth): our cookie decision
 // must agree with the one getSignedCookie/getSession make (review r1 B3).
@@ -596,7 +596,18 @@ async function keepCredential(c: Ctx) {
 // middleware every refusal throws, so its denial branch is the only normal return (authorize-*.mjs consentEndpoint).
 // r1 B1: the returned callback URL is never read; its query text is RP-owned and can carry its own `error`. The actor is
 // the session the bridge already validated (actorCtx, read-only lookup), never a second getSession.
+const rememberableSocial = (id: unknown): id is "google" | "microsoft" => id === "google" || id === "microsoft"
+
 export const afterHook = createAuthMiddleware(async (ctx) => {
+  const method = ctx.params?.id ?? ctx.path?.slice("/callback/".length)
+  const user = ctx.context.newSession?.user
+  if (ctx.path?.startsWith("/callback/") && rememberableSocial(method) && user?.email &&
+      (await getOAuthState())?.serverContext?.rememberSignIn === method) {
+    const secure = ctx.context.baseURL.startsWith("https:")
+    ctx.setCookie(`${secure ? "__Host-" : ""}noov.signin.completed`, JSON.stringify({ email: user.email, method }), {
+      path: "/", secure, sameSite: "lax", maxAge: 30 * 24 * 3600,
+    })
+  }
   const returned = ctx.context.returned
   const uid = actorCtx.getStore()?.userId
   if (ctx.path === "/oauth2/consent" && ctx.body?.accept === false && uid && returned !== undefined && !(returned instanceof Error)) {
@@ -618,6 +629,10 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
   // the provider's invalid_signature (no audit row for unverified input). r2 N2: the actor is the session the bridge
   // already validated (actorCtx, read-only lookup), never a second getSession that could renew it.
   const resumed = typeof c.body?.oauth_query === "string" ? new URLSearchParams(c.body.oauth_query) : null
+  if (ctx.path === "/sign-in/social" && ctx.headers?.get("x-noov-remember-sign-in") === "1" &&
+      rememberableSocial(ctx.body?.provider) && !resumed?.has("noov_local")) {
+    await addOAuthServerContext({ rememberSignIn: ctx.body.provider })
+  }
   if (resumed?.has("dpop_jkt") && await verifyOAuthQueryParams(c.body.oauth_query, ctx.context.secret)) {
     const uid = actorCtx.getStore()?.userId
     throw await denyDpop(resumed.get("client_id"), uid ? { user: { id: uid } } : null)

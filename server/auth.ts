@@ -1,5 +1,7 @@
 import { betterAuth } from "better-auth"
-import { createAuthEndpoint, APIError } from "better-auth/api"
+import { createAuthEndpoint, getOAuthState, APIError } from "better-auth/api"
+import { google } from "@better-auth/core/social-providers"
+import { verifyProviderIdToken } from "@better-auth/core/oauth2"
 import { z } from "zod"
 import { admin, emailOTP, genericOAuth, jwt, openAPI, organization } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
@@ -99,14 +101,21 @@ const emailCodes = emailFrom
     })]
   : []
 
-// Google / Microsoft sign-in: on per provider when its client is configured. Never creates an account
-// (disableSignUp) and never attaches to one by email (disableImplicitLinking): only identities the user linked
-// while signed in (Account security, same email) can sign in.
+// Social sign-in can link an existing verified account, but never creates one.
 const microsoft = microsoftSignIn(env.MICROSOFT_CLIENT_ID, env.MICROSOFT_CLIENT_SECRET, env.MICROSOFT_TENANT_ID)
+const googleOptions = env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
+  ? { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET, disableSignUp: true, prompt: "select_account" as const }
+  : undefined
+const stockGoogle = googleOptions && google(googleOptions)
 const socialProviders = {
-  ...(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && {
-    google: { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET, disableSignUp: true, prompt: "select_account" as const },
-  }),
+  ...(googleOptions && stockGoogle && { google: {
+    ...googleOptions,
+    // Like Microsoft, verify the ID token before the stock mapper reads its claims.
+    async getUserInfo(tokens: Parameters<typeof stockGoogle.getUserInfo>[0]) {
+      return tokens.idToken && await verifyProviderIdToken(stockGoogle, tokens.idToken, tokens.expectedIdTokenNonce)
+        ? stockGoogle.getUserInfo(tokens) : null
+    },
+  } }),
   ...(microsoft && { microsoft }),
 }
 export const socialSignIn = Object.keys(socialProviders)
@@ -148,8 +157,21 @@ export const auth = betterAuth({
   baseURL,
   secret: env.BETTER_AUTH_SECRET,
   database: pool,
-  // Verified email is not consent to merge two identities. Explicit linking remains supported.
-  account: { accountLinking: { disableImplicitLinking: true } },
+  // Better Auth requires verified matching emails on both sides. Do not trust a provider by name.
+  account: { accountLinking: { requireLocalEmailVerified: true } },
+  user: { async validateUserInfo({ user, source }) {
+    if (source.action !== "link-account") return
+    // Explicit links already require authentication and Better Auth's same-email check.
+    if ((await getOAuthState())?.link) return
+    const provider = source.oauth?.providerId
+    if (!provider || !socialSignIn.includes(provider) || user.emailVerified !== true) return { error: "account_not_linked" }
+    // Google is authoritative for Gmail and Workspace, not third-party addresses on consumer Google accounts.
+    if (provider === "google") {
+      const domain = user.email?.match(/^[^@]+@([^@]+)$/)?.[1]?.toLowerCase()
+      const hosted = source.oauth?.profile?.hd
+      if (!domain || (domain !== "gmail.com" && (typeof hosted !== "string" || domain !== hosted.toLowerCase()))) return { error: "account_not_linked" }
+    }
+  } },
   trustedOrigins: list(env.TRUSTED_ORIGINS),
   // CONSOLE §0/§5: native routes outside the allow-list are off (exact paths; BA does not glob, api/index.mjs:169).
   // Console/admin actions go through /v1 adapters or the CLI. /token = the jwt plugin's session->JWT endpoint.
