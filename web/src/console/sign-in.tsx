@@ -1,9 +1,8 @@
 // Sign-in v2 (contract/mockups/signin-v2, approved 2026-11-27): a one-time code by email is the primary sign-in and
-// counts as both factors. "Continue with SSO" appears for email domains with SSO set up. Password sign-in stays available but
-// hidden (`#password`, or when no email sender is configured). Also the OAuth login page: it posts the signed
-// authorize query back so the flow resumes at the app that asked.
+// counts as both factors. "Continue with SSO" appears for email domains with SSO set up.
+// Also the OAuth login page: it posts the signed authorize query back so the flow resumes at the app that asked.
 import { useEffect, useState, type ReactNode } from "react"
-import { useAtomValue } from "@effect/atom-react"
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { ArrowRight, Building2, Fingerprint, KeyRound, Mail, TriangleAlert, X } from "lucide-react"
 import { OTPInput, OTPInputGroup, OTPInputSeparator, OTPInputSlot } from "@ui-sdk/react/otp-input"
@@ -106,21 +105,31 @@ export const Notice = ({ children }: { children: ReactNode }) => (
   </div>
 )
 
-type Step = { kind: "start" } | { kind: "saved" } | { kind: "profiles" } | { kind: "code"; email: string } | { kind: "totp" }
+type Step = { kind: "start" } | { kind: "saved" } | { kind: "profiles" } | { kind: "code"; email: string; remember: boolean } | { kind: "totp" }
 
 export function SignIn() {
   const meta = useAtomValue(metaAtom)
+  const refreshMeta = useAtomRefresh(metaAtom)
   const m = AsyncResult.isSuccess(meta) ? meta.value : undefined
+  const metaFailed = AsyncResult.isFailure(meta)
+  const metaLoading = !m && !metaFailed
+  const [passwordMode, setPasswordMode] = useState(() => location.hash === "#password")
+  useEffect(() => {
+    const update = () => setPasswordMode(location.hash === "#password")
+    window.addEventListener("hashchange", update)
+    return () => window.removeEventListener("hashchange", update)
+  }, [])
   const query = new URLSearchParams(signedQuery())
   const client = query.get("client_id")
   // Display hint only; the server authenticates the signed requirement before resuming.
   const forced = !!client && query.has("sig") && query.has("noov_mark") && query.get("noov_local") === "1"
-  // Password stays for development and break-glass; it is not offered on the page unless asked for or codes are off.
-  const passwordMode = location.hash === "#password" || (!!m && !m.emailCode) || AsyncResult.isFailure(meta)
+  const emailCode = m?.emailCode === true
+  const emailUnavailable = !!m && !emailCode
+  const showEmail = passwordMode || emailCode || metaLoading || (!forced && !!m?.sso)
   const [profile, setProfile] = useState(readProfile)
   const [step, setStep] = useState<Step>(() => (profile && !forced ? { kind: "saved" } : { kind: "start" }))
   const [email, setEmail] = useState(profile?.email ?? "")
-  const [save, setSave] = useState(!!profile)
+  const [save, setSave] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
   const [backup, setBackup] = useState(false)
@@ -146,15 +155,12 @@ export function SignIn() {
     return () => clearTimeout(t)
   }, [wait])
 
-  const domain = email.trim().toLowerCase().split("@")[1] ?? ""
-  const ssoHere = !forced && !!m?.sso && (!m.ssoDomains?.length || m.ssoDomains.includes(domain))
+  const canSso = (address: string) => !forced && !!m?.sso &&
+    (!m.ssoDomains?.length || m.ssoDomains.includes(address.trim().toLowerCase().split("@")[1] ?? ""))
+  const ssoHere = canSso(email)
   const social = forced ? undefined : m?.social
   const go = (next: Step) => { setError(undefined); setStep(next) }
-  const remember = (p: Profile) => {
-    const next = save ? p : null
-    writeProfile(next)
-    setProfile(next)
-  }
+  const useAnotherProfile = () => { setEmail(""); setSave(true); go({ kind: "start" }) }
 
   const run = async (f: () => Promise<void>) => {
     if (busy) return
@@ -169,19 +175,18 @@ export function SignIn() {
   }
   const callbackURL = client ? `/api/auth/oauth2/authorize?${signedQuery()}` : "/"
 
-  const sendCode = (to: string) => run(async () => {
+  const sendCode = (to: string, remember: boolean) => run(async () => {
     await post("/email-otp/send-verification-otp", { email: to, type: "sign-in" }, false)
     setWait(60)
     setBusy(false)
-    go({ kind: "code", email: to })
+    go({ kind: "code", email: to, remember })
   })
-  const verifyCode = (to: string, otp: string) => run(async () => {
+  const verifyCode = ({ email: to, remember }: Extract<Step, { kind: "code" }>, otp: string) => run(async () => {
     const result = await post("/sign-in/email-otp", { email: to, otp })
-    remember({ email: to, name: result.user?.name, method: "email" })
+    if (remember && (!client || result.url)) writeProfile({ email: to, name: result.user?.name, method: "email" })
     finish(result)
   })
   const startSso = (hint?: string) => run(async () => {
-    if (hint) remember({ email: hint, method: "sso" })
     finish(await post("/sign-in/social", { provider: m?.ssoProvider ?? "authentik", callbackURL, errorCallbackURL, ...(hint && { loginHint: hint }) }))
   })
   const errorCallbackURL = `${location.pathname}${location.search}`
@@ -200,9 +205,9 @@ export function SignIn() {
   const passkeyHere = !!m && passkeySupported() && location.host === new URL(m.issuer).host
   const resume = (p: Profile) => {
     setEmail(p.email)
-    if (p.method === "sso") startSso(p.email)
-    else if (passwordMode) setStep({ kind: "start" }) // codes off or #password: pre-fill; the password form takes over
-    else sendCode(p.email)
+    if (!passwordMode && p.method === "sso" && canSso(p.email)) startSso(p.email)
+    else if (!passwordMode && p.method === "email" && emailCode) sendCode(p.email, false)
+    else go({ kind: "start" })
   }
 
   const ssoButton = (hint?: string) => (
@@ -230,7 +235,7 @@ export function SignIn() {
       </button>
       {error && <Notice>{error}</Notice>}
       <Or />
-      <button type="button" className="flex h-[42px] items-center justify-center rounded-md text-sm font-semibold hover:bg-accent" onClick={() => { setEmail(""); go({ kind: "start" }) }}>
+      <button type="button" className="flex h-[42px] items-center justify-center rounded-md text-sm font-semibold hover:bg-accent" onClick={useAnotherProfile}>
         Sign in with another profile
       </button>
       <div className="mt-1.5 text-center text-sm text-muted-foreground">No account? Ask your admin for an invite.</div>
@@ -251,28 +256,28 @@ export function SignIn() {
         <ArrowRight className="size-4 shrink-0" />
       </button>
       {error && <Notice>{error}</Notice>}
-      <Button type="button" variant="ghost" className="h-[38px] text-destructive" onClick={() => { writeProfile(null); setProfile(null); setSave(false); setEmail(""); go({ kind: "start" }) }}>
+      <Button type="button" variant="ghost" className="h-[38px] text-destructive" onClick={() => { writeProfile(null); setProfile(null); useAnotherProfile() }}>
         <X /> Remove from this device
       </Button>
       <Or />
-      <button type="button" className="flex h-[42px] items-center justify-center rounded-md text-sm font-semibold hover:bg-accent" onClick={() => { setEmail(""); go({ kind: "start" }) }}>
+      <button type="button" className="flex h-[42px] items-center justify-center rounded-md text-sm font-semibold hover:bg-accent" onClick={useAnotherProfile}>
         Sign in with another profile
       </button>
     </>
   } else if (step.kind === "code") {
     body = <form className="flex flex-col gap-4" onSubmit={(e) => {
       e.preventDefault()
-      verifyCode(step.email, String(new FormData(e.currentTarget).get("code") ?? ""))
+      verifyCode(step, String(new FormData(e.currentTarget).get("code") ?? ""))
     }}>
       <Title sub={<>We sent a 6-digit code to <b className="whitespace-nowrap text-foreground">{step.email}</b>. It expires in 5 minutes.</>}>Check your email</Title>
-      <Code key={attempt} label="Sign-in code" busy={busy} onCommit={(code) => verifyCode(step.email, code)} />
+      <Code key={attempt} label="Sign-in code" busy={busy} onCommit={(code) => verifyCode(step, code)} />
       {error && <Notice>{error}</Notice>}
       <Button className={cn(big, "font-semibold")} disabled={busy}>{busy ? "Verifying…" : "Verify"}</Button>
       <div className="mt-1.5 flex flex-col items-center gap-2.5 text-center text-sm">
         <span className="text-muted-foreground">Didn't get it?{" "}
           {wait > 0
             ? <span aria-live="polite">Resend code in {Math.floor(wait / 60)}:{String(wait % 60).padStart(2, "0")}</span>
-            : <button type="button" className="underline" disabled={busy} onClick={() => sendCode(step.email)}>Resend code</button>}
+            : <button type="button" className="underline" disabled={busy} onClick={() => sendCode(step.email, step.remember)}>Resend code</button>}
         </span>
         <button type="button" className="text-muted-foreground underline" onClick={() => go({ kind: "start" })}>Use a different email</button>
       </div>
@@ -298,7 +303,10 @@ export function SignIn() {
     body = <form className="flex flex-col gap-4" onSubmit={(e) => {
       e.preventDefault()
       const to = email.trim().toLowerCase()
-      if (!passwordMode) return sendCode(to)
+      if (!passwordMode) {
+        if (emailCode) sendCode(to, !forced && save)
+        return
+      }
       const password = String(new FormData(e.currentTarget).get("password") ?? "")
       run(async () => {
         const result = await post("/sign-in/email", { email: to, password })
@@ -315,21 +323,28 @@ export function SignIn() {
         })}
       </div>}
       {passkeyHere && <Button type="button" variant="outline" className={big} disabled={busy} onClick={startPasskey}><Fingerprint /> Sign in with a passkey</Button>}
-      {(!!social?.length || passkeyHere) && <Or />}
-      <label htmlFor="email" className="sr-only">Email</label>
-      <Input id="email" name="email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username"
-        placeholder="you@company.com" required autoFocus className={cn(big, "px-3")} />
+      {showEmail && (!!social?.length || passkeyHere) && <Or />}
+      {showEmail && <>
+        <label htmlFor="email" className="sr-only">Email</label>
+        <Input id="email" name="email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username"
+          placeholder="you@company.com" required={passwordMode || emailCode} autoFocus className={cn(big, "px-3")} />
+      </>}
       {passwordMode && <>
         <label htmlFor="password" className="sr-only">Password</label>
         <Input id="password" name="password" type="password" autoComplete="current-password" placeholder="Password" required minLength={12} className={cn(big, "px-3")} />
       </>}
-      <label className="flex items-start gap-2 text-sm">
+      {emailCode && !passwordMode && !forced && <label className="flex items-start gap-2 text-sm">
         <Checkbox checked={save} onCheckedChange={(next) => setSave(next === true)} className="mt-0.5" />
-        Save my sign-in method on this device
-      </label>
-      <Button className={cn(big, "font-semibold")} disabled={busy || (!m && !passwordMode)}>
+        Remember my sign-in method on this device
+      </label>}
+      {!passwordMode && metaFailed && <>
+        <Notice>Could not load sign-in options.</Notice>
+        <Button type="button" variant="outline" disabled={meta.waiting} onClick={refreshMeta}>Retry</Button>
+      </>}
+      {!passwordMode && emailUnavailable && <Notice>Email codes are unavailable right now.</Notice>}
+      {(passwordMode || emailCode || metaLoading) && <Button className={cn(big, "font-semibold")} disabled={busy || (!emailCode && !passwordMode)}>
         {passwordMode ? <><KeyRound /> {busy ? "Signing in…" : "Sign in"}</> : busy ? "Sending code…" : "Continue with email"}
-      </Button>
+      </Button>}
       {ssoHere && ssoButton(email.trim() || undefined)}
       {foot}
       {setup && <p className="mt-2 border-t pt-3.5 text-center text-[13px]">

@@ -46,6 +46,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/meta", serve_meta)
                 page.route("**/v1/setup", lambda route: route.fulfill(status=404, json={}))
 
+                otp_user = {"name": "Devi Pratama"}
                 def auth(route):
                     path, body = urlsplit(route.request.url).path, route.request.post_data_json
                     posts.append((path, body))
@@ -54,7 +55,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if path.endswith("/sign-in/email-otp"):
                         if body["otp"] != "481207":
                             return route.fulfill(status=400, json={"code": "INVALID_OTP", "message": "Invalid OTP"})
-                        return route.fulfill(json={"token": "t", "user": {"name": "Devi Pratama", "email": body["email"]}, "url": origin + "/signed-in"})
+                        return route.fulfill(json={"token": "t", "user": {**otp_user, "email": body["email"]}, "url": origin + "/signed-in"})
                     if path.endswith("/sign-in/social"):
                         return route.fulfill(status=400, json={"message": "Fixture response"})
                     if path.endswith("/passkey/generate-authenticate-options"):
@@ -76,6 +77,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(sso).to_have_count(0)
                 expect(page.get_by_text("No account? Ask your admin for an invite.", exact=True)).to_be_visible()
                 expect(page.get_by_role("button", name="View saved profile")).to_have_count(0)
+                save = page.get_by_role("checkbox", name="Remember my sign-in method on this device", exact=True)
+                expect(save).to_be_checked()
                 expect(page.get_by_role("button", name="Sign in with a passkey")).to_be_visible()
                 page.evaluate("""() => { window.__uv = []; navigator.credentials.get = async (o) => { window.__uv.push(o.publicKey.userVerification); throw new Error("fixture") } }""")
                 page.get_by_role("button", name="Sign in with a passkey").click()
@@ -113,11 +116,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert request.value.post_data_json == {"provider": "authentik", "callbackURL": "/api/auth/oauth2/authorize?" + query,
                                                         "errorCallbackURL": "/sign-in?" + query, "loginHint": "raisal.wardana@noovoleum.com", "oauth_query": query}, request.value.post_data_json
                 expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
+                assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
                 email.fill("devi@nusantara-energi.co.id")
                 expect(sso).to_have_count(0)
 
                 # 3. Code: send never carries the OAuth query; a wrong code shows a plain message; the right one finishes.
-                page.get_by_text("Save my sign-in method on this device").click()
+                expect(save).to_be_checked()
+                save.uncheck()
+                cont.click()
+                page.get_by_role("button", name="Use a different email").click()
+                expect(save).not_to_be_checked()
+                cont.click()
+                page.get_by_label("Sign-in code", exact=True).press_sequentially("481207")
+                expect(page).to_have_url(origin + "/signed-in")
+                assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
+                page.goto(origin + "/sign-in?" + query)
+                email.fill("devi@nusantara-energi.co.id")
+                expect(save).to_be_checked()
                 cont.click()
                 expect(page.get_by_role("heading", name="Check your email")).to_be_visible()
                 assert posts[-1] == ("/api/auth/email-otp/send-verification-otp", {"email": "devi@nusantara-energi.co.id", "type": "sign-in"}), posts[-1]
@@ -130,6 +145,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert posts[-1] == ("/api/auth/sign-in/email-otp", {"email": "devi@nusantara-energi.co.id", "otp": "481999", "oauth_query": query}), posts[-1]
                 expect(code).to_have_value("")  # a failed try clears the boxes and keeps focus for the retry
                 expect(code).to_be_focused()
+                assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
                 shot("otp-wrong")
                 code.press_sequentially("481207")
                 expect(page).to_have_url(origin + "/signed-in")
@@ -142,6 +158,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(row).to_be_visible()
                 shot("saved")
                 page.get_by_role("button", name="Sign in with another profile").click()
+                expect(save).to_be_checked()
                 expect(page.get_by_role("button", name="View saved profile")).to_be_visible()
                 page.get_by_role("button", name="View saved profile").click()
                 expect(page.get_by_role("heading", name="Saved profile")).to_be_visible()
@@ -156,7 +173,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("heading", name="Check your email")).to_be_visible()
                 assert posts[n:] == [("/api/auth/email-otp/send-verification-otp", {"email": "devi@nusantara-energi.co.id", "type": "sign-in"})], posts[n:]
                 page.get_by_role("button", name="Use a different email").click()
-                # While /v1/meta is still loading the page can't tell code vs password mode: the profile waits.
+                expect(save).to_be_checked()
+                page.get_by_role("button", name="View saved profile").click()
+                page.get_by_role("button", name="Devi Pratama", exact=False).click()
+                otp_user["name"] = "Updated fixture name"
+                page.get_by_label("Sign-in code", exact=True).press_sequentially("481207")
+                expect(page).to_have_url(origin + "/signed-in")
+                assert page.evaluate("JSON.parse(localStorage.getItem('noov.signin.profile'))") == saved
+                # While /v1/meta is still loading, the saved method waits for capability discovery.
                 page.goto("about:blank")
                 held.append(True)
                 page.goto(origin + "/sign-in")
@@ -192,15 +216,59 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_label("Authenticator code", exact=True)).to_be_visible()
                 shot("totp")
 
-                # 6. Without an email sender the page falls back to password sign-in; SSO follows the domain list.
+                # 6. Without a sender, explain the outage without showing a password or sending mail.
                 meta.update(emailCode=False, ssoDomains=[], social=[])
                 page.goto("about:blank")
                 page.goto(origin + "/sign-in")
-                expect(page.get_by_label("Password", exact=True)).to_be_visible()
+                expect(page.get_by_text("Email codes are unavailable right now.", exact=False)).to_be_visible()
+                expect(page.get_by_label("Password", exact=True)).to_have_count(0)
+                expect(cont).to_have_count(0)
+                expect(save).to_have_count(0)
                 expect(sso).to_be_visible()
                 expect(page.get_by_role("button", name="Google", exact=True)).to_have_count(0)
+                # An unavailable saved method must not dispatch a different one.
+                meta.update(emailCode=True, sso=False)
+                legacy = {"email": "staff@example.test", "method": "sso"}
+                page.evaluate("p => localStorage.setItem('noov.signin.profile', JSON.stringify(p))", legacy)
+                page.reload()
+                n = len(posts)
+                page.get_by_role("button", name="staff@example.test Last used").click()
+                expect(email).to_have_value(legacy["email"])
+                expect(cont).to_be_enabled()
+                assert posts[n:] == [], posts[n:]
+                assert page.evaluate("JSON.parse(localStorage.getItem('noov.signin.profile'))") == legacy
+
+                # Forced re-auth has no remember control and must not overwrite the existing profile.
+                page.goto(origin + "/sign-in?" + query + "&noov_mark=fixture&noov_local=1")
+                expect(save).to_have_count(0)
+                cont.click()
+                page.get_by_label("Sign-in code", exact=True).press_sequentially("481207")
+                expect(page).to_have_url(origin + "/signed-in")
+                assert page.evaluate("JSON.parse(localStorage.getItem('noov.signin.profile'))") == legacy
+                n = len(posts)
+
+                # A failed capabilities request is retryable, unlike a configured no-sender state.
+                page.evaluate("localStorage.removeItem('noov.signin.profile')")
+                page.route("**/v1/meta", lambda route: route.fulfill(status=503, json={}))
+                page.goto(origin + "/sign-in")
+                retry = page.get_by_role("button", name="Retry", exact=True)
+                expect(retry).to_be_visible()
+                expect(email).to_have_count(0)
+                expect(page.get_by_label("Password", exact=True)).to_have_count(0)
+                page.unroute("**/v1/meta")
+                page.route("**/v1/meta", serve_meta)
+                retry.click()
+                expect(cont).to_be_enabled()
+                assert posts[n:] == [], posts[n:]
+
+                meta.update(emailCode=False, sso=False)
+                page.reload()
+                expect(page.get_by_text("Email codes are unavailable right now.", exact=True)).to_be_visible()
+                expect(email).to_have_count(0)
+                page.evaluate("location.hash = '#password'")
+                expect(page.get_by_label("Password", exact=True)).to_be_visible()
                 assert not errors, errors
                 page.close()
-                print(f"PASS {width} {theme}: email code, SSO domain, saved profile, hidden password, no-sender fallback", flush=True)
+                print(f"PASS {width} {theme}: OTP, saved profile, SSO, capability retry, and explicit break-glass", flush=True)
     finally:
         server.shutdown()
