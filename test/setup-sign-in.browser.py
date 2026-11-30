@@ -59,7 +59,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(setup).to_be_visible()
                 expect(page).to_have_url(url)
                 expect(sso).to_be_visible()
-                expect(password).to_be_visible()
+                expect(password).to_have_count(0)
+                expect(page.get_by_text("Email codes are unavailable right now.", exact=True)).to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if os.environ.get("AUTH_SCREENSHOTS"):
                     page.screenshot(path=f"sign-in-{width}-{theme}.png")
@@ -88,7 +89,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("button", name="Create platform owner", exact=True)).to_have_count(0)
                 page.get_by_role("link", name="Go to sign in", exact=True).click()
                 expect(page).to_have_url(origin + "/sign-in")
-                expect(password).to_be_visible()
+                expect(password).to_have_count(0)
+                expect(page.get_by_text("Email codes are unavailable right now.", exact=True)).to_be_visible()
                 page.unroute("**/v1/setup")
                 page.route("**/v1/setup", lambda route: route.fulfill(
                     status=201 if route.request.method == "POST" else 200,
@@ -141,7 +143,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert status.value.status == 404
                 expect(page).to_have_url(origin + "/sign-in")
                 expect(sso).to_be_visible()
-                expect(password).to_be_visible()
+                expect(password).to_have_count(0)
+                expect(page.get_by_text("Email codes are unavailable right now.", exact=True)).to_be_visible()
                 expect(setup).to_have_count(0)
                 if os.environ.get("AUTH_SCREENSHOTS") and (width, theme) in [(1440, "light"), (390, "dark")]:
                     page.screenshot(path=f"sign-in-setup-closed-{width}-{theme}.png")
@@ -149,7 +152,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     page.goto(url)
                 assert status.value.status == 404
                 expect(sso).to_be_visible()
-                expect(password).to_be_visible()
+                expect(password).to_have_count(0)
+                expect(page.get_by_text("Email codes are unavailable right now.", exact=True)).to_be_visible()
                 expect(setup).to_have_count(0)
                 assert not errors, errors
                 page.close()
