@@ -5,7 +5,7 @@ import os
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -206,6 +206,41 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.get_by_role("button", name="Remove from this device").click()
                 assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
                 expect(page.get_by_role("button", name="View saved profile")).to_have_count(0)
+
+                # Opted-in Microsoft is remembered after a completed provider return and sign-out, even without OTP.
+                meta["emailCode"] = False
+                page.goto("about:blank")
+                page.goto(origin + "/sign-in")
+                expect(save).not_to_be_checked()
+                expect(save).to_be_visible()
+                shot("social-remember")
+                save.check()
+                provider_url = origin + "/provider-return"
+                page.route("**/api/auth/sign-in/social", lambda route: route.fulfill(json={"url": provider_url}))
+                profile = {"email": "pilot@example.test", "method": "microsoft"}
+                page.route(provider_url, lambda route: route.fulfill(status=302, headers={
+                    "location": origin + "/", "set-cookie": f"noov.signin.completed={quote(json.dumps(profile))}; Path=/; SameSite=Lax"
+                }))
+                with page.expect_request("**/api/auth/sign-in/social") as request:
+                    page.get_by_role("button", name="Microsoft", exact=True).click()
+                assert request.value.headers.get("x-noov-remember-sign-in") == "1"
+                expect(page).to_have_url(origin + "/")
+                page.route("**/api/auth/sign-out", lambda route: route.fulfill(json={"success": True}))
+                page.evaluate("fetch('/api/auth/sign-out', {method:'POST'})")
+                page.goto(origin + "/sign-in")
+                expect(page.get_by_role("button", name="pilot@example.test Last used")).to_be_visible()
+                assert page.evaluate("JSON.parse(localStorage.getItem('noov.signin.profile'))") == profile
+                assert "noov.signin.completed" not in page.evaluate("document.cookie")
+                shot("social-remembered")
+                with page.expect_request("**/api/auth/sign-in/social") as request:
+                    page.get_by_role("button", name="pilot@example.test Last used").click()
+                assert request.value.post_data_json["provider"] == "microsoft"
+                assert "x-noov-remember-sign-in" not in request.value.headers
+                page.unroute("**/api/auth/sign-in/social")
+                page.goto("about:blank")
+                page.goto(origin + "/sign-in")
+                page.evaluate("localStorage.removeItem('noov.signin.profile')")
+                meta["emailCode"] = True
 
                 # 5. Hidden password path: only on #password, and it still reaches the authenticator step.
                 page.goto("about:blank")

@@ -1,7 +1,11 @@
 import { test, expect, mock } from "bun:test"
-import { handleOAuthUserInfo, linkOAuthAccount } from "better-auth/oauth2"
-import { microsoft } from "@better-auth/core/social-providers"
+import { handleOAuthUserInfo as handleOAuth, linkOAuthAccount as linkOAuth } from "better-auth/oauth2"
+import { google, microsoft } from "@better-auth/core/social-providers"
+import { runWithRequestState } from "@better-auth/core/context"
 import { exportJWK, generateKeyPair, SignJWT } from "jose"
+
+const handleOAuthUserInfo = (...args: Parameters<typeof handleOAuth>) => runWithRequestState(new Map(), () => handleOAuth(...args))
+const linkOAuthAccount = (...args: Parameters<typeof linkOAuth>) => runWithRequestState(new Map(), () => linkOAuth(...args))
 
 // Preserve the actual application options, but do not initialize the provider/DB.
 // The callback helpers below are real upstream code; only persistence is stubbed.
@@ -11,14 +15,16 @@ const clientId = "22222222-2222-4222-8222-222222222222"
 process.env.MICROSOFT_TENANT_ID = tenant
 process.env.MICROSOFT_CLIENT_ID = clientId
 process.env.MICROSOFT_CLIENT_SECRET = "test-only"
+process.env.GOOGLE_CLIENT_ID = "google-fixture"
+process.env.GOOGLE_CLIENT_SECRET = "test-only"
 mock.module("better-auth", () => ({ betterAuth: (options: any) => ({ options }) }))
 const { auth } = await import("../server/auth.ts")
 const { pool } = await import("../server/db.ts")
 await pool.end()
 const user = { id: "existing-owner", email: "owner@noovoleum.test", emailVerified: true, name: "Owner", createdAt: new Date(), updatedAt: new Date() }
-const account = { providerId: "authentik", accountId: "exact-upstream-sub" }
+const account = { providerId: "microsoft", accountId: "exact-upstream-sub" }
 
-function fixture() {
+function fixture(local = user) {
   const accounts = [{ ...account, providerId: "old-provider", accountId: "old-sub", userId: user.id }]
   const calls: string[] = []
   const context = {
@@ -29,7 +35,7 @@ function fixture() {
         const owned = accounts.find(a => a.providerId === key.providerId && a.accountId === key.accountId)
         return owned ? { kind: "owned", user, account: owned } : null
       },
-      async findUserByEmail(email: string) { return email === user.email ? { user, accounts } : null },
+      async findUserByEmail(email: string) { return email === local.email ? { user: local, accounts } : null },
       async findAccountByKey(key: typeof account) { return accounts.find(a => a.providerId === key.providerId && a.accountId === key.accountId) },
       async updateAccount() { calls.push("update"); return accounts.at(-1) },
       async linkAccount(a: typeof accounts[number]) { calls.push("link"); accounts.push(a); return a },
@@ -40,18 +46,12 @@ function fixture() {
   return { ctx: { context } as any, calls, accounts }
 }
 
-test("verified email-only match refuses merge, creates neither account nor session", async () => {
+test("staff SSO cannot implicitly link an existing account", async () => {
   const f = fixture(), before = structuredClone(f.accounts)
-  expect(auth.options.account?.accountLinking?.disableImplicitLinking).toBe(true)
-  const result = await handleOAuthUserInfo(f.ctx, { userInfo: user, account })
-  expect(result.error).toBe("account not linked")
-  expect(result.data).toBeNull()
+  await expect(handleOAuthUserInfo(f.ctx, { userInfo: user, account: { ...account, providerId: "authentik" } }))
+    .rejects.toMatchObject({ body: { code: "account_not_linked" } })
   expect(f.accounts).toEqual(before)
   expect(f.calls).toEqual([])
-  // Control demonstrates the same callback would implicitly merge without the application policy.
-  f.ctx.context.options = { ...auth.options, account: { accountLinking: { disableImplicitLinking: false } } }
-  expect((await handleOAuthUserInfo(f.ctx, { userInfo: user, account })).error).toBeNull()
-  expect(f.calls).toEqual(["link", "session"])
 })
 
 test("explicit link preserves previous provider; different email and foreign subject refuse without writes", async () => {
@@ -99,7 +99,6 @@ test("Microsoft reads only verified identity claims from the configured client a
     const signIn = (identity: NonNullable<typeof info>) => handleOAuthUserInfo(f.ctx, {
       userInfo: identity.user, account: identity.account, disableSignUp: provider.options.disableSignUp,
     })
-    expect((await signIn(info!)).error).toBe("account not linked")
     const unknown = await read({ email: "unknown@noovoleum.test", verified_primary_email: ["unknown@noovoleum.test"] })
     expect((await signIn(unknown!)).error).toBe("signup disabled")
     const unverified = await read({ verified_primary_email: undefined })
@@ -107,12 +106,14 @@ test("Microsoft reads only verified identity claims from the configured client a
     expect((await linkOAuthAccount(f.ctx, { link, userInfo: unverified!.user, account: unverified!.account, profile: unverified!.data })).linked).toBe(false)
     expect(f.accounts).toEqual(before)
     expect(f.calls).toEqual([])
-    expect(await linkOAuthAccount(f.ctx, { link, userInfo: info!.user, account: info!.account, profile: info!.data })).toEqual({ linked: true })
+    expect((await signIn(unverified!)).error).toBe("account not linked")
+    expect(f.calls).toEqual([])
+    expect((await signIn(info!)).data?.session.userId).toBe(user.id)
     expect(f.accounts).toEqual([...before, expect.objectContaining({ providerId: "microsoft", accountId: profile.oid, userId: user.id })])
     const signedIn = await signIn(info!)
     expect(signedIn.error).toBeNull()
     expect(signedIn.data?.session.userId).toBe(user.id)
-    expect(f.calls).toEqual(["create", "update", "session"])
+    expect(f.calls).toEqual(["link", "session", "update", "session"])
 
     expect(await provider.getUserInfo({})).toBeNull()
     for (const invalid of [
@@ -126,6 +127,38 @@ test("Microsoft reads only verified identity claims from the configured client a
   } finally {
     globalThis.fetch = fetchBefore
   }
+})
+
+test("Google auto-links only where Google and Auth both verify the address", async () => {
+  const provider = google(auth.options.socialProviders.google!)
+  const { publicKey, privateKey } = await generateKeyPair("RS256", { extractable: true })
+  const jwk = { ...await exportJWK(publicKey), kid: "google-fixture", alg: "RS256" }
+  const fetchBefore = globalThis.fetch
+  globalThis.fetch = (async (input) => {
+    expect(String(input)).toBe("https://www.googleapis.com/oauth2/v3/certs")
+    return Response.json({ keys: [jwk] })
+  }) as typeof fetch
+  try {
+    for (const [email, hd, localVerified, allowed] of [
+      ["owner@gmail.com", undefined, true, true],
+      [user.email, "noovoleum.test", true, true],
+      [user.email, undefined, true, false],
+      ["owner@gmail.com", undefined, false, false],
+    ] as const) {
+      const f = fixture({ ...user, email, emailVerified: localVerified })
+      const idToken = await new SignJWT({ email, hd, email_verified: true, name: user.name })
+        .setProtectedHeader({ alg: "RS256", kid: jwk.kid }).setIssuer("https://accounts.google.com")
+        .setAudience("google-fixture").setSubject("google-subject").setIssuedAt().setExpirationTime("5m").sign(privateKey)
+      const info = await provider.getUserInfo({ idToken })
+      expect(info?.user.emailVerified).toBe(true)
+      const result = await handleOAuthUserInfo(f.ctx, {
+        userInfo: info!.user, account: { providerId: "google", accountId: "google-subject" }, disableSignUp: true,
+        source: { method: "oauth", oauth: { providerId: "google", profile: info!.data } },
+      }).catch((e) => ({ error: e.body?.code, data: null }))
+      expect(result.error).toBe(allowed ? null : localVerified ? "account_not_linked" : "account not linked")
+      expect(f.calls).toEqual(allowed ? ["link", "session"] : [])
+    }
+  } finally { globalThis.fetch = fetchBefore }
 })
 
 test("Microsoft stays off without complete work-tenant configuration", async () => {
