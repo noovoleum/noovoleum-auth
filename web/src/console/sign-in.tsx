@@ -129,7 +129,7 @@ export function SignIn() {
   const [profile, setProfile] = useState(readProfile)
   const [step, setStep] = useState<Step>(() => (profile && !forced ? { kind: "saved" } : { kind: "start" }))
   const [email, setEmail] = useState(profile?.email ?? "")
-  const [save, setSave] = useState(true)
+  const [save, setSave] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
   const [backup, setBackup] = useState(false)
@@ -160,7 +160,7 @@ export function SignIn() {
   const ssoHere = canSso(email)
   const social = forced ? undefined : m?.social
   const go = (next: Step) => { setError(undefined); setStep(next) }
-  const useAnotherProfile = () => { setEmail(""); setSave(true); go({ kind: "start" }) }
+  const useAnotherProfile = () => { setEmail(""); setSave(false); go({ kind: "start" }) }
 
   const run = async (f: () => Promise<void>) => {
     if (busy) return

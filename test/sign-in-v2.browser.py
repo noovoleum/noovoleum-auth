@@ -78,7 +78,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("No account? Ask your admin for an invite.", exact=True)).to_be_visible()
                 expect(page.get_by_role("button", name="View saved profile")).to_have_count(0)
                 save = page.get_by_role("checkbox", name="Remember my sign-in method on this device", exact=True)
-                expect(save).to_be_checked()
+                expect(save).not_to_be_checked()
                 expect(page.get_by_role("button", name="Sign in with a passkey")).to_be_visible()
                 page.evaluate("""() => { window.__uv = []; navigator.credentials.get = async (o) => { window.__uv.push(o.publicKey.userVerification); throw new Error("fixture") } }""")
                 page.get_by_role("button", name="Sign in with a passkey").click()
@@ -121,8 +121,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(sso).to_have_count(0)
 
                 # 3. Code: send never carries the OAuth query; a wrong code shows a plain message; the right one finishes.
-                expect(save).to_be_checked()
-                save.uncheck()
+                expect(save).not_to_be_checked()
                 cont.click()
                 page.get_by_role("button", name="Use a different email").click()
                 expect(save).not_to_be_checked()
@@ -132,7 +131,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
                 page.goto(origin + "/sign-in?" + query)
                 email.fill("devi@nusantara-energi.co.id")
-                expect(save).to_be_checked()
+                expect(save).not_to_be_checked()
+                save.check()
                 cont.click()
                 expect(page.get_by_role("heading", name="Check your email")).to_be_visible()
                 assert posts[-1] == ("/api/auth/email-otp/send-verification-otp", {"email": "devi@nusantara-energi.co.id", "type": "sign-in"}), posts[-1]
@@ -158,7 +158,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(row).to_be_visible()
                 shot("saved")
                 page.get_by_role("button", name="Sign in with another profile").click()
-                expect(save).to_be_checked()
+                expect(save).not_to_be_checked()
                 expect(page.get_by_role("button", name="View saved profile")).to_be_visible()
                 page.get_by_role("button", name="View saved profile").click()
                 expect(page.get_by_role("heading", name="Saved profile")).to_be_visible()
@@ -173,7 +173,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("heading", name="Check your email")).to_be_visible()
                 assert posts[n:] == [("/api/auth/email-otp/send-verification-otp", {"email": "devi@nusantara-energi.co.id", "type": "sign-in"})], posts[n:]
                 page.get_by_role("button", name="Use a different email").click()
-                expect(save).to_be_checked()
+                expect(save).not_to_be_checked()
+                save.check()
                 page.get_by_role("button", name="View saved profile").click()
                 page.get_by_role("button", name="Devi Pratama", exact=False).click()
                 otp_user["name"] = "Updated fixture name"
