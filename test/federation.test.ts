@@ -1,5 +1,5 @@
 import { test, expect, mock } from "bun:test"
-import { handleOAuthUserInfo as handleOAuth, linkOAuthAccount as linkOAuth } from "better-auth/oauth2"
+import { generateState, handleOAuthUserInfo as handleOAuth, linkOAuthAccount as linkOAuth } from "better-auth/oauth2"
 import { google, microsoft } from "@better-auth/core/social-providers"
 import { runWithRequestState } from "@better-auth/core/context"
 import { exportJWK, generateKeyPair, SignJWT } from "jose"
@@ -159,6 +159,26 @@ test("Google auto-links only where Google and Auth both verify the address", asy
       expect(f.calls).toEqual(allowed ? ["link", "session"] : [])
     }
   } finally { globalThis.fetch = fetchBefore }
+})
+
+test("a signed-in user can explicitly link a matching third-party address on Google", async () => {
+  const f = fixture(), link = { userId: user.id, email: user.email }
+  const previous = structuredClone(f.accounts[0])
+  f.ctx.body = { callbackURL: "/account/security" }
+  f.ctx.setSignedCookie = async () => {}
+  Object.assign(f.ctx.context, {
+    oauthConfig: { storeStateStrategy: "database" }, secret: "fixture-only",
+    createAuthCookie: () => ({ name: "state", attributes: {} }),
+  })
+  f.ctx.context.internalAdapter.createVerificationValue = async (value: unknown) => value
+  await runWithRequestState(new WeakMap(), async () => {
+    await generateState(f.ctx, { link })
+    expect(await linkOAuth(f.ctx, {
+      link, userInfo: user, account: { providerId: "google", accountId: "explicit-google" }, profile: {},
+    })).toEqual({ linked: true })
+  })
+  expect(f.accounts).toEqual([previous, expect.objectContaining({ providerId: "google", accountId: "explicit-google", userId: user.id })])
+  expect(f.calls).toEqual(["create"])
 })
 
 test("Microsoft stays off without complete work-tenant configuration", async () => {

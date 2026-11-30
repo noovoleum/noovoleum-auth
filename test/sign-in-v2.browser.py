@@ -147,6 +147,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(code).to_be_focused()
                 assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
                 shot("otp-wrong")
+                # Another tab completed Microsoft before this newer remembered email sign-in.
+                older = {"email": "older@example.test", "method": "microsoft"}
+                page.context.add_cookies([{"name": "noov.signin.completed", "value": quote(json.dumps(older)), "url": origin}])
                 code.press_sequentially("481207")
                 expect(page).to_have_url(origin + "/signed-in")
                 saved = page.evaluate("JSON.parse(localStorage.getItem('noov.signin.profile'))")
@@ -203,8 +206,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + "/sign-in")
                 page.get_by_role("button", name="Sign in with another profile").click()
                 page.get_by_role("button", name="View saved profile").click()
+                page.context.add_cookies([{"name": "noov.signin.completed", "value": quote(json.dumps(older)), "url": origin}])
                 page.get_by_role("button", name="Remove from this device").click()
                 assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
+                assert "noov.signin.completed" not in page.evaluate("document.cookie")
                 expect(page.get_by_role("button", name="View saved profile")).to_have_count(0)
 
                 # Opted-in Microsoft is remembered after a completed provider return and sign-out, even without OTP.

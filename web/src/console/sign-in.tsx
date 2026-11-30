@@ -61,12 +61,12 @@ type Profile = { email: string; name?: string; method: Method }
 const PROFILE_KEY = "noov.signin.profile"
 const isProfile = (p: Profile | null): p is Profile => !!p && typeof p.email === "string" &&
   (p.method === "email" || p.method === "sso" || p.method === "google" || p.method === "microsoft")
+const completionCookie = () => `${location.protocol === "https:" ? "__Host-" : ""}noov.signin.completed=`
 const readProfile = (): Profile | null => {
-  const secure = location.protocol === "https:"
-  const cookie = `${secure ? "__Host-" : ""}noov.signin.completed=`
+  const cookie = completionCookie()
   const pending = document.cookie.split(/;\s*/).find((part) => part.startsWith(cookie))
   if (pending) {
-    document.cookie = `${cookie}; Path=/; Max-Age=0; SameSite=Lax${secure ? "; Secure" : ""}`
+    clearCompletion()
     try {
       const p = JSON.parse(decodeURIComponent(pending.slice(cookie.length))) as Profile | null
       if (isProfile(p)) writeProfile(p)
@@ -77,7 +77,12 @@ const readProfile = (): Profile | null => {
     return isProfile(p) ? p : null
   } catch { return null }
 }
+const clearCompletion = () => {
+  document.cookie = `${completionCookie()}; Path=/; Max-Age=0; SameSite=Lax${location.protocol === "https:" ? "; Secure" : ""}`
+}
 const writeProfile = (p: Profile | null) => {
+  // A newer local save or an explicit removal supersedes earlier OAuth completions.
+  clearCompletion()
   try { if (p) localStorage.setItem(PROFILE_KEY, JSON.stringify(p)); else localStorage.removeItem(PROFILE_KEY) } catch { /* storage blocked */ }
 }
 const initials = (p: Profile) => (p.name || p.email).split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((w) => w[0]!.toUpperCase()).join("")

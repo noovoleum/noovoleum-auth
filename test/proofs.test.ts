@@ -1079,12 +1079,14 @@ test("federation verified-email-only collision leaves actual user/account rows u
       const {auth}=await import("./server/auth.ts");
       const {pool}=await import("./server/db.ts");
       const {handleOAuthUserInfo}=await import("better-auth/oauth2");
+      const {runWithRequestState}=await import("@better-auth/core/context");
       try {
-        const result=await handleOAuthUserInfo({context:await auth.$context}, {
+        const context=await auth.$context;
+        const outcome=await runWithRequestState(new WeakMap(),()=>handleOAuthUserInfo({context}, {
           userInfo:{id:"unlinked-upstream-sub",email:"owner@agrinas.test",emailVerified:true,name:"Unlinked provider"},
           account:{providerId:"authentik",accountId:"unlinked-upstream-sub"}
-        });
-        if(result.error!=="account not linked"||result.data!==null)throw new Error("email-only merge accepted");
+        })).then(()=>null,e=>e.body?.code);
+        if(outcome!=="account_not_linked")throw new Error("expected staff SSO link refusal; got "+outcome);
       } finally {await pool.end()}
     `], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", ALLOW_DB_OWNER: "0" }, stdout: "pipe", stderr: "pipe" })
     const [code, out, error] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()])
@@ -3148,30 +3150,38 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
     } finally { await qa(`update "user" set banned=false where id=$1`, [id]) }
   })
 
-  test("social: only configured providers start; an unlinked or unknown identity never gets or creates an account", async () => {
+  test("social: only configured providers start; unknown and non-authoritative Google identities cannot link or sign up", async () => {
     const start = (provider: string) => req(A_HOST, "/api/auth/sign-in/social", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ provider, callbackURL: "/" }) })
     const google = await start("google")
     expect(new URL((await google.json()).url).host).toBe("accounts.google.com")
     expect((await start("microsoft")).status).toBe(404) // not configured on this server
-    // The provider's own callback path, with the exact options the server runs (disableSignUp + no implicit linking).
     const stranger = `p22-social-${randomBytes(4).toString("hex")}@noov.test`
-    const before = { users: await q(`select id from "user" order by id`), accounts: await q(`select id from account order by id`) }
-    const p = Bun.spawn([process.execPath, "-e", `
-      const {auth}=await import("./server/auth.ts");
-      const {pool}=await import("./server/db.ts");
-      const {handleOAuthUserInfo}=await import("better-auth/oauth2");
-      try {
-        const ctx=await auth.$context, google=ctx.socialProviders.find((p)=>p.id==="google");
-        const run=(email,id)=>handleOAuthUserInfo({context:ctx}, {userInfo:{id,email,emailVerified:true,name:"P22"},
-          account:{providerId:"google",accountId:id}, disableSignUp:google.options.disableSignUp});
-        const out=[await run(${JSON.stringify(stranger)},"g-stranger"), await run(${JSON.stringify(user)},"g-unlinked")];
-        console.log(JSON.stringify(out.map((r)=>[r.error,r.data])));
-      } finally {await pool.end()}
-    `], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", GOOGLE_CLIENT_ID: "p22-google", GOOGLE_CLIENT_SECRET: "p22-secret" }, stdout: "pipe", stderr: "pipe" })
-    const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()])
-    expect({ code, err: code ? err : "" }).toEqual({ code: 0, err: "" })
-    expect(JSON.parse(out.trim().split("\n").at(-1)!)).toEqual([["signup disabled", null], ["account not linked", null]])
-    expect({ users: await q(`select id from "user" order by id`), accounts: await q(`select id from account order by id`) }).toEqual(before)
+    const [local] = await q(`select id, "emailVerified" from "user" where email=$1`, [user])
+    try {
+      // Isolate the Google authority check from the local verification gate.
+      await qa(`update "user" set "emailVerified"=true where id=$1`, [local.id])
+      const snapshot = async () => ({ users: await q(`select id from "user" order by id`), accounts: await q(`select id from account order by id`), sessions: await q(`select id from session order by id`) })
+      const before = await snapshot()
+      const p = Bun.spawn([process.execPath, "-e", `
+        const {auth}=await import("./server/auth.ts");
+        const {pool}=await import("./server/db.ts");
+        const {handleOAuthUserInfo}=await import("better-auth/oauth2");
+        const {runWithRequestState}=await import("@better-auth/core/context");
+        try {
+          const context=await auth.$context, google=context.socialProviders.find((p)=>p.id==="google");
+          const run=(email,id)=>runWithRequestState(new WeakMap(),()=>handleOAuthUserInfo({context}, {
+            userInfo:{id,email,emailVerified:true,name:"P22"},
+            account:{providerId:"google",accountId:id}, disableSignUp:google.options.disableSignUp,
+            source:{method:"oauth",oauth:{providerId:"google",profile:{email,email_verified:true}}}
+          })).then(r=>r.error,e=>e.body?.code);
+          console.log(JSON.stringify([await run(${JSON.stringify(stranger)},"g-stranger"),await run(${JSON.stringify(user)},"g-unlinked")]));
+        } finally {await pool.end()}
+      `], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", GOOGLE_CLIENT_ID: "p22-google", GOOGLE_CLIENT_SECRET: "p22-secret" }, stdout: "pipe", stderr: "pipe" })
+      const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()])
+      expect({ code, err: code ? err : "" }).toEqual({ code: 0, err: "" })
+      expect(JSON.parse(out.trim().split("\n").at(-1)!)).toEqual(["signup disabled", "account_not_linked"])
+      expect(await snapshot()).toEqual(before)
+    } finally { await qa(`update "user" set "emailVerified"=$2 where id=$1`, [local.id, local.emailVerified]) }
   })
 
   test("passkeys: canonical RP ID, required user verification on enrolment, enrolment needs a session, rows audited", async () => {
