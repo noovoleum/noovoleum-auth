@@ -3042,7 +3042,7 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
 
 describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () => {
   const port = PORT + 5000, base = `http://127.0.0.1:${port}`
-  const mail: { to: string; text: string }[] = []
+  const mail: { to: string; text: string; html?: string }[] = []
   let ses: ReturnType<typeof Bun.serve> | undefined, srv: ReturnType<typeof Bun.spawn> | undefined, user = ""
   const send = (email: string, type = "sign-in", host = A_HOST, prefix = "/api/auth") => req(host, `${prefix}/email-otp/send-verification-otp`,
     { method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ email, type }) })
@@ -3058,8 +3058,8 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
   beforeAll(async () => {
     ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
       if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
-      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Body: { Text: { Data: string } } } } }
-      mail.push({ to: b.Destination.ToAddresses[0]!, text: b.Content.Simple.Body.Text.Data })
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Body: { Text: { Data: string }; Html?: { Data: string } } } } }
+      mail.push({ to: b.Destination.ToAddresses[0]!, text: b.Content.Simple.Body.Text.Data, html: b.Content.Simple.Body.Html?.Data })
       return Response.json({ MessageId: "fixture" })
     } })
     user = `p22-${randomBytes(4).toString("hex")}@noov.test`
@@ -3078,11 +3078,12 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
   afterAll(() => { reqBase = BASE; srv?.kill(); ses?.stop(true) })
 
   test("meta advertises email codes and SSO domains only when configured; without a sender the routes do not exist", async () => {
-    expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: true, ssoDomains: ["noovoleum.com", "noov.test"], social: ["google"] })
+    expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: true, emailMagicLink: true, ssoDomains: ["noovoleum.com", "noov.test"], social: ["google"] })
     reqBase = BASE
     try {
-      expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: false, ssoDomains: [], social: [] })
+      expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: false, emailMagicLink: false, ssoDomains: [], social: [] })
       expect((await send(user)).status).toBe(404)
+      expect((await req(A_HOST, "/api/auth/sign-in/send-magic-link", { method: "POST", headers: { ...json(0), origin: `https://${A_HOST}` }, body: JSON.stringify({ email: user }) })).status).toBe(404)
     } finally { reqBase = base }
   })
 
@@ -3094,6 +3095,9 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
       const code = await codeIn(user, n)
       expect(code).toMatch(/^\d{6}$/)
       expect(mail.length - n).toBe(1)
+      const html = mail[n]?.html ?? ""
+      expect(html.includes("Your sign-in code") && html.includes(`>${code}</`) && html.includes("5 minutes")).toBe(true)
+      expect(/<(a|img|script)\b/i.test(html)).toBe(false)
       const [row] = await otpRows(user)
       expect(row!.value).not.toContain(code) // storeOTP: "hashed"
       const jar: Jar = {}
@@ -3103,6 +3107,106 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
       expect((await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).user.email).toBe(user)
       expect((await signInCode(user, code)).status).toBe(400) // single use
     } finally { await qa(`update "user" set "twoFactorEnabled"=false where email=$1`, [user]) }
+  })
+
+  test("magic link: the initiating browser alone can redeem once, and the original app offer resumes", async () => {
+    const browser: Jar = {}, other: Jar = {}
+    const post = (path: string, jar: Jar, body: object, origin = `https://${A_HOST}`) => req(A_HOST, `/api/auth/sign-in/${path}`,
+      { method: "POST", jar, headers: { ...json(0), origin }, body: JSON.stringify(body) })
+    const qs = authorizeQs(nexus, pkce().challenge)
+    qs.set("prompt", "login")
+    const first = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { headers: { accept: "application/json" } })
+    const offer = new URL(first.headers.get("location") ?? (await first.json()).url, base).search.slice(1)
+    expect(new URLSearchParams(offer).get("noov_local")).toBe("1")
+    const n = mail.length, sessions = await q(`select id from session order by id`)
+    const start = await post("send-magic-link", browser, { email: "nobody@agrinas.test", oauth_query: offer })
+    expect([start.status, await start.json()]).toEqual([200, { success: true }])
+    const binding = start.headers.getSetCookie().find((c) => c.startsWith("__Host-noov.magic="))
+    expect(binding?.toLowerCase()).toMatch(/(?=.*httponly)(?=.*secure)(?=.*samesite=lax)(?=.*path=\/)(?=.*max-age=300)/)
+    expect(binding?.toLowerCase().includes("domain=")).toBe(false)
+    for (let i = 0; i < 40 && mail.length === n; i++) await Bun.sleep(50)
+    const link = new URL(/https:\/\/\S+/.exec(mail[n]?.text ?? "")?.[0] ?? "")
+    expect([link.host, link.pathname, link.search]).toEqual([A_HOST, "/sign-in", ""])
+    const token = new URLSearchParams(link.hash.slice(1)).get("magic")!
+    expect(token).toMatch(/^[\w-]{43}$/)
+    expect(mail[n]?.html).toContain(`href="${link.href}"`)
+    expect((await req(A_HOST, `/api/auth/sign-in/magic-link?token=${token}`, { jar: browser })).status).toBe(404)
+    expect((await post("magic-link", other, { token })).status).toBe(400)
+    expect((await post("magic-link", { ...browser }, { token }, "https://unrelated.test")).status).toBe(403)
+    expect((await post("magic-link", { ...browser }, { token, oauth_query: offer })).status).toBe(400)
+    expect(await q(`select id from session order by id`)).toEqual(sessions)
+    const results = await Promise.all([post("magic-link", browser, { token }), post("magic-link", { ...browser }, { token })])
+    expect(results.map((r) => r.status).sort()).toEqual([200, 400])
+    const result = await results.find((r) => r.status === 200)!.json()
+    expect(new URL(result.url).searchParams.get("error_description")).toBe("no_app_access")
+    expect((await q(`select "authMethod" from session where id not in (select unnest($1::text[]))`, [sessions.map((s) => s.id)]))).toEqual([{ authMethod: "local" }])
+  })
+
+  test("magic link: a successful opt-in returns the profile alongside the app continuation, without a profile cookie", async () => {
+    const jar: Jar = {}, email = "nobody@agrinas.test", n = mail.length
+    const first = await req(A_HOST, `/api/auth/oauth2/authorize?${authorizeQs(nexus, pkce().challenge)}`, { headers: { accept: "application/json" } })
+    const oauth_query = new URL(first.headers.get("location") ?? (await first.json()).url, base).search.slice(1)
+    const post = (path: string, body: object) => req(A_HOST, `/api/auth/sign-in/${path}`, {
+      method: "POST", jar, headers: { ...json(0), origin: `https://${A_HOST}` }, body: JSON.stringify(body),
+    })
+    expect((await post("send-magic-link", { email, oauth_query, remember: true })).status).toBe(200)
+    for (let i = 0; i < 40 && mail.length === n; i++) await Bun.sleep(50)
+    const token = /#magic=([A-Za-z0-9_-]{43})/.exec(mail[n]?.text ?? "")?.[1]
+    expect(typeof token).toBe("string")
+    const response = await post("magic-link", { token })
+    expect(response.status).toBe(200)
+    const result = await response.json()
+    expect(new URL(result.url).searchParams.get("error_description")).toBe("no_app_access")
+    expect(result.rememberProfile).toEqual({ email, name: "No Access", method: "email" })
+    expect(response.headers.getSetCookie().some((c) => c.startsWith("__Host-noov.signin.completed="))).toBe(false)
+    expect((await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).user.email).toBe(email)
+  })
+
+  test("magic link: the same email carries a sign-in code that works in any browser", async () => {
+    const n = mail.length
+    expect((await req(A_HOST, "/api/auth/sign-in/send-magic-link", { method: "POST", jar: {}, headers: { ...json(0), origin: `https://${A_HOST}` },
+      body: JSON.stringify({ email: user }) })).status).toBe(200)
+    const code = await codeIn(user, n)
+    expect(mail.length - n).toBe(1) // one email, both ways in
+    const m = mail[n]!
+    expect(m.text).toMatch(/#magic=[A-Za-z0-9_-]{43}/)
+    expect(m.html?.includes(`>${code}</`) && m.html.includes("Open sign-in link")).toBe(true)
+    const jar: Jar = {}
+    expect((await signInCode(user, code, jar)).status).toBe(200) // a different browser: no magic cookie
+    expect((await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).user.email).toBe(user)
+    expect((await signInCode(user, code)).status).toBe(400)
+  })
+
+  test("magic link: an unknown address gets no link, and an expired link cannot create a session", async () => {
+    const jar: Jar = {}
+    const post = (path: string, body: object) => req(A_HOST, `/auth/sign-in/${path}`, {
+      method: "POST", jar, headers: { ...json(0), origin: `https://${A_HOST}` }, body: JSON.stringify(body),
+    })
+    const stranger = `missing-${randomBytes(4).toString("hex")}@noov.test`
+    const rows = () => q(`select id from verification where identifier like 'noov-magic:%' order by id`)
+    const n = mail.length, before = await rows()
+    const unknown = await post("send-magic-link", { email: stranger })
+    expect([unknown.status, await unknown.json()]).toEqual([200, { success: true }])
+    expect(Object.keys(jar)).toEqual(["__Host-noov.magic"])
+    expect(await rows()).toEqual(before)
+    expect((await post("send-magic-link", { email: user })).status).toBe(200)
+    for (let i = 0; i < 40 && !mail.slice(n).some((m) => m.to === user); i++) await Bun.sleep(50)
+    expect(mail.slice(n).map((m) => m.to)).toEqual([user])
+    const token = /#magic=([A-Za-z0-9_-]{43})/.exec(mail[n]?.text ?? "")?.[1]
+    expect(typeof token).toBe("string")
+    const [row] = await q(`select id, identifier, value from verification where identifier like 'noov-magic:%' and value::jsonb->>'email'=$1 order by "createdAt" desc limit 1`, [user])
+    expect(`${row.identifier} ${row.value}`).not.toContain(token!)
+    expect(`${row.identifier} ${row.value}`).not.toContain(jar["__Host-noov.magic"]!)
+    for (const invalidValue of ["{", "{}"]) {
+      await qa(`update verification set value=$2 where id=$1`, [row.id, invalidValue])
+      const invalid = await post("magic-link", { token })
+      expect([invalid.status, (await invalid.json()).code, invalid.headers.get("cache-control")]).toEqual([400, "INVALID_MAGIC_LINK", "no-store"])
+      expect(invalid.headers.getSetCookie()).toEqual([])
+    }
+    await qa(`update verification set value=$2, "expiresAt"=clock_timestamp()-interval '1 second' where id=$1`, [row.id, row.value])
+    const expired = await post("magic-link", { token })
+    expect(expired.status).toBe(400)
+    expect(expired.headers.getSetCookie()).toEqual([])
   })
 
   test("an unknown address gets the same answer, no email and no stored code (invite only, no enumeration)", async () => {
@@ -3211,7 +3315,7 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
 
 describe("P25 step-up v2: a critical action takes an authenticator code or an emailed code, never a password", () => {
   const port = PORT + 6000, base = `http://127.0.0.1:${port}`
-  const mail: { to: string; subject: string; text: string }[] = []
+  const mail: { to: string; subject: string; text: string; html?: string }[] = []
   /** SES fixture failure mode: while set, every send signals `arrived`, waits for `release`, then answers 500 (the SDK
    *  retries once, so a one-shot failure would be masked by its second attempt). */
   let sesFailure: { codes: string[]; arrived: () => void; release: Promise<void> } | undefined
@@ -3334,14 +3438,14 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
   beforeAll(async () => {
     ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
       if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
-      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Subject: { Data: string }; Body: { Text: { Data: string } } } } }
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Subject: { Data: string }; Body: { Text: { Data: string }; Html?: { Data: string } } } } }
       const failure = sesFailure
       if (failure) {
         failure.codes.push(/code is (\d{6})\./.exec(b.Content.Simple.Body.Text.Data)![1]!)
         failure.arrived(); await failure.release
         return new Response(null, { status: 500 })
       }
-      mail.push({ to: b.Destination.ToAddresses[0]!, subject: b.Content.Simple.Subject.Data, text: b.Content.Simple.Body.Text.Data })
+      mail.push({ to: b.Destination.ToAddresses[0]!, subject: b.Content.Simple.Subject.Data, text: b.Content.Simple.Body.Text.Data, html: b.Content.Simple.Body.Html?.Data })
       return Response.json({ MessageId: "fixture" })
     } })
     operator = `p25-ops-${hex}@noov.test`, target = `p25-user-${hex}@noov.test`, codeless = `p25-code-${hex}@noov.test`, second = `p25-second-${hex}@noov.test`
@@ -3382,6 +3486,9 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     expect(mail).toHaveLength(1)
     const code = /code is (\d{6})\./.exec(mail[0]!.text)![1]!
     expect([mail[0]!.to, mail[0]!.subject, mail[0]!.text]).toEqual([operator, "Your Noovoleum confirmation code", expect.stringContaining(`confirmation code is ${code}. It expires in 5 minutes.`)])
+    const html = mail[0]?.html ?? ""
+    expect(html.includes("Confirm a security action") && html.includes(`>${code}</`) && html.includes("5 minutes")).toBe(true)
+    expect(/<(a|img|script)\b/i.test(html)).toBe(false)
     const [row] = await codeRows()
     expect(row!.value).toBe(`${createHmac("sha256", env.BETTER_AUTH_SECRET!).update(code).digest("base64url")}:0`)
     // It is a confirmation code, not a sign-in code.

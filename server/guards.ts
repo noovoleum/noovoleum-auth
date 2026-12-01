@@ -12,6 +12,7 @@ import { createOTP } from "@better-auth/utils/otp"
 import { base32 } from "@better-auth/utils/base32"
 import { APIError, addOAuthServerContext, createAuthMiddleware, getOAuthState, getSessionFromCtx, setShouldSkipSessionRefresh } from "better-auth/api"
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
+import { restoreMagicOffer } from "./magic-link.ts"
 // The exact parser better-call builds every endpoint context with (pinned 1.4.4 via better-auth): our cookie decision
 // must agree with the one getSignedCookie/getSession make (review r1 B3).
 import { parseCookies } from "better-call"
@@ -115,7 +116,7 @@ async function denyDpop(clientId: unknown, session: { user: { id: string } } | n
 // ---- OIDC-PARITY §2.2 / C11: forced re-authentication ---------------------------------------------------------------
 /** The fields `noov_mark` binds, in MAC order. Each is a scalar wire string on the direct request. */
 const BOUND = ["client_id", "redirect_uri", "state", "code_challenge", "noov_fresh_after", "noov_local", "noov_max_age"] as const
-const LOCAL_SIGN_IN = new Set(["/sign-in/email-otp", "/passkey/verify-authentication"])
+const LOCAL_SIGN_IN = new Set(["/sign-in/email-otp", "/sign-in/magic-link", "/passkey/verify-authentication"])
 const LOCAL_VERIFY = new Set(["/two-factor/verify-totp", "/two-factor/verify-otp", "/two-factor/verify-backup-code"])
 const noStore = { "cache-control": "no-store" }
 /** HMAC under a key label no earlier release used, so neither a caller nor a pre-release signer can mint a valid mark. */
@@ -622,6 +623,7 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
 })
 
 export const beforeHook = createAuthMiddleware(async (ctx) => {
+  if (ctx.path === "/sign-in/magic-link") await restoreMagicOffer(ctx)
   const c = ctx as unknown as Ctx
   // R1: a signed oauth_query minted before this release can still carry dpop_jkt; consent would store it before the
   // authorize re-entry refuses. Refuse it on every resume path (consent, continue, sign-in) before any provider write.

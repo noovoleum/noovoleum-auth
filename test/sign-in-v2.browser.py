@@ -50,6 +50,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 def auth(route):
                     path, body = urlsplit(route.request.url).path, route.request.post_data_json
                     posts.append((path, body))
+                    if path.endswith("/sign-in/send-magic-link"):
+                        return route.fulfill(json={"success": True})
+                    if path.endswith("/sign-in/magic-link"):
+                        if body != {"token": "A" * 43}:
+                            return route.fulfill(status=400, json={"code": "INVALID_MAGIC_LINK", "message": "This link is expired, already used, or was opened in a different browser profile."})
+                        return route.fulfill(json={"url": origin + "/signed-in", "rememberProfile": {"email": "devi@example.test", "name": "Devi Pratama", "method": "email"}})
                     if path.endswith("/email-otp/send-verification-otp"):
                         return route.fulfill(json={"success": True})
                     if path.endswith("/sign-in/email-otp"):
@@ -88,6 +94,46 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + "/sign-in?" + query)
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 shot("default")
+
+                # Links are optional, and opening one must not send an authentication request.
+                meta["emailMagicLink"] = True
+                page.goto("about:blank")
+                page.goto(origin + "/sign-in?" + query)
+                email.fill("devi@example.test")
+                page.get_by_role("button", name="Email me a sign-in link").click()
+                expect(page.get_by_role("heading", name="Check your email")).to_be_visible()
+                assert posts[-1] == ("/api/auth/sign-in/send-magic-link", {"email": "devi@example.test", "oauth_query": query})
+                expect(page.get_by_text("We sent a sign-in link and a 6-digit code", exact=False)).to_be_visible()
+                shot("magic-sent")
+                # The same email carries a code: entering it signs in without the link.
+                page.get_by_label("Sign-in code", exact=True).press_sequentially("481207")
+                expect(page).to_have_url(origin + "/signed-in")
+                assert posts[-1] == ("/api/auth/sign-in/email-otp", {"email": "devi@example.test", "otp": "481207", "oauth_query": query}), posts[-1]
+                page.goto("about:blank")
+                n = len(posts)
+                page.goto(origin + "/sign-in#magic=" + "B" * 43)
+                confirm = page.get_by_role("button", name="Confirm sign-in", exact=True)
+                expect(confirm).to_be_visible()
+                expect(page).to_have_url(origin + "/sign-in")
+                assert posts[n:] == [], posts[n:]
+                shot("magic-confirm")
+                confirm.click()
+                expect(page.get_by_role("alert").filter(has_text="opened in a different browser")).to_be_visible()
+                expect(confirm).to_have_count(0)
+                expect(page.get_by_role("link", name="Start over or use an email code")).to_be_visible()
+                shot("magic-refused")
+                page.goto(origin + "/sign-in#magic=" + "A" * 43)
+                confirm.click()
+                expect(page).to_have_url(origin + "/signed-in")
+                assert posts[-1] == ("/api/auth/sign-in/magic-link", {"token": "A" * 43})
+                page.goto(origin + "/sign-in")
+                expect(page.get_by_role("button", name="devi@example.test Last used")).to_be_visible()
+                assert page.evaluate("JSON.parse(localStorage.getItem('noov.signin.profile'))") == {"email": "devi@example.test", "name": "Devi Pratama", "method": "email"}
+                page.evaluate("localStorage.removeItem('noov.signin.profile')")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                del meta["emailMagicLink"]
+                page.goto("about:blank")
+                page.goto(origin + "/sign-in?" + query)
 
                 # 1b. Google / Microsoft: each is offered only when configured, and returns to the app (or this page on error).
                 with page.expect_request("**/api/auth/sign-in/social") as request:
