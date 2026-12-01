@@ -212,11 +212,11 @@ export function SignIn() {
   }
   const callbackURL = client ? `/api/auth/oauth2/authorize?${signedQuery()}` : "/"
 
-  const sendLink = (to: string, remember: boolean) => run(async () => {
+  const sendLink = (to: string, remember: boolean, typing = false) => run(async () => {
     await post("/sign-in/send-magic-link", { email: to, ...(remember && { remember: true }) })
     setWait(60)
     setBusy(false)
-    go({ kind: "code", email: to, remember, link: true })
+    go({ kind: "code", email: to, remember, link: true, typing })
   })
   const sendCode = (to: string, remember: boolean) => run(async () => {
     await post("/email-otp/send-verification-otp", { email: to, type: "sign-in" }, false)
@@ -274,7 +274,7 @@ export function SignIn() {
       <span className="text-muted-foreground">Didn't get it?{" "}
         {wait > 0
           ? <span aria-live="polite">Resend {step.link ? "email" : "code"} in {Math.floor(wait / 60)}:{String(wait % 60).padStart(2, "0")}</span>
-          : <button type="button" className="underline" disabled={busy} onClick={() => (step.link ? sendLink : sendCode)(step.email, step.remember)}>Resend {step.link ? "email" : "code"}</button>}
+          : <button type="button" className="underline" disabled={busy} onClick={() => (step.link ? sendLink(step.email, step.remember, step.typing) : sendCode(step.email, step.remember))}>Resend {step.link ? "email" : "code"}</button>}
       </span>
       <button type="button" className="text-muted-foreground underline" onClick={() => go({ kind: "start" })}>Use a different email</button>
     </div>

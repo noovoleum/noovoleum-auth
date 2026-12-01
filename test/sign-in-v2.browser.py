@@ -98,6 +98,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # Links are optional, and opening one must not send an authentication request.
                 meta["emailMagicLink"] = True
                 page.goto("about:blank")
+                page.clock.install()  # time flows normally; lets the resend cooldown be skipped below
                 page.goto(origin + "/sign-in?" + query)
                 email.fill("devi@example.test")
                 page.get_by_role("button", name="Continue with email", exact=True).click()
@@ -110,6 +111,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 n = len(posts)
                 page.get_by_role("button", name="Use a code instead").click()
                 shot("magic-code")
+                # Resending from the code screen sends the same link+code email and keeps the code boxes open.
+                for _ in range(61):  # the countdown chains one-second timers; React re-renders between them
+                    page.clock.run_for(1000)
+                page.get_by_role("button", name="Resend email").click()
+                expect(page.get_by_text("Resend email in", exact=False)).to_be_visible()
+                assert posts[n:] == [("/api/auth/sign-in/send-magic-link", {"email": "devi@example.test", "oauth_query": query})], posts[n:]
+                expect(page.get_by_label("Sign-in code", exact=True)).to_be_visible()
+                n = len(posts)
                 page.get_by_label("Sign-in code", exact=True).press_sequentially("481207")
                 expect(page).to_have_url(origin + "/signed-in")
                 assert posts[n:] == [("/api/auth/sign-in/email-otp", {"email": "devi@example.test", "otp": "481207", "oauth_query": query})], posts[n:]
