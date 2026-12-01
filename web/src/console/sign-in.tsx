@@ -16,12 +16,14 @@ import { metaAtom } from "./data"
 
 const signedQuery = () => location.search.slice(1)
 
-type Result = { url?: string; twoFactorRedirect?: boolean; user?: { name?: string } }
+type Result = { url?: string; twoFactorRedirect?: boolean; user?: { name?: string }; rememberProfile?: Profile }
 const MESSAGES: Record<string, string> = {
   "Invalid OTP": "That code isn't right. Check the email and try again.",
   "OTP expired": "That code has expired. Send a new one.",
   "Too many attempts": "Too many tries with that code. Send a new one.",
 }
+class InvalidMagicLink extends Error {}
+
 async function post(path: string, body: Record<string, unknown>, resume = true, remember = false): Promise<Result> {
   const q = signedQuery()
   const r = await fetch(`/api/auth${path}`, {
@@ -29,7 +31,8 @@ async function post(path: string, body: Record<string, unknown>, resume = true, 
     headers: { "content-type": "application/json", ...(remember && { "x-noov-remember-sign-in": "1" }) },
     body: JSON.stringify({ ...body, ...(resume && q.includes("client_id") && { oauth_query: q }) }),
   })
-  const j = (await r.json().catch(() => ({}))) as Result & { message?: string; error_description?: string }
+  const j = (await r.json().catch(() => ({}))) as Result & { code?: string; message?: string; error_description?: string }
+  if (!r.ok && j.code === "INVALID_MAGIC_LINK") throw new InvalidMagicLink(j.message)
   if (r.status === 429) throw new Error("Too many attempts. Wait a minute and try again.")
   if (!r.ok) throw new Error(MESSAGES[j.message ?? ""] ?? j.message ?? j.error_description ?? "Sign-in failed")
   return j
@@ -124,9 +127,24 @@ export const Notice = ({ children }: { children: ReactNode }) => (
   </div>
 )
 
-type Step = { kind: "start" } | { kind: "saved" } | { kind: "profiles" } | { kind: "code"; email: string; remember: boolean } | { kind: "totp" }
+type Step = { kind: "start" } | { kind: "saved" } | { kind: "profiles" } | { kind: "code"; email: string; remember: boolean; link?: boolean } | { kind: "totp" }
 
 export function SignIn() {
+  const [magic, setMagic] = useState<string>()
+  const [magicRefused, setMagicRefused] = useState(false)
+  useEffect(() => {
+    const readLink = () => {
+      const token = /^#magic=([A-Za-z0-9_-]{43})$/.exec(location.hash)?.[1]
+      if (!token) return
+      history.replaceState(history.state, "", location.pathname + location.search)
+      setMagic(token)
+      setMagicRefused(false)
+      setError(undefined)
+    }
+    readLink()
+    window.addEventListener("hashchange", readLink)
+    return () => window.removeEventListener("hashchange", readLink)
+  }, [])
   const meta = useAtomValue(metaAtom)
   const refreshMeta = useAtomRefresh(metaAtom)
   const m = AsyncResult.isSuccess(meta) ? meta.value : undefined
@@ -194,6 +212,12 @@ export function SignIn() {
   }
   const callbackURL = client ? `/api/auth/oauth2/authorize?${signedQuery()}` : "/"
 
+  const sendLink = (to: string, remember: boolean) => run(async () => {
+    await post("/sign-in/send-magic-link", { email: to, ...(remember && { remember: true }) })
+    setWait(60)
+    setBusy(false)
+    go({ kind: "code", email: to, remember, link: true })
+  })
   const sendCode = (to: string, remember: boolean) => run(async () => {
     await post("/email-otp/send-verification-otp", { email: to, type: "sign-in" }, false)
     setWait(60)
@@ -244,7 +268,24 @@ export function SignIn() {
 
   const method = profile && profileMethod(profile.method)
   let body: ReactNode
-  if (step.kind === "saved" && profile && method) {
+  if (magic) {
+    body = <form className="flex flex-col gap-4" onSubmit={(e) => {
+      e.preventDefault()
+      if (magicRefused) return
+      run(async () => {
+        try {
+          const result = await post("/sign-in/magic-link", { token: magic }, false)
+          if (result.rememberProfile) writeProfile(result.rememberProfile)
+          finish(result)
+        } catch (e) { if (e instanceof InvalidMagicLink) setMagicRefused(true); throw e }
+      })
+    }}>
+      <Title sub={!magicRefused ? "Confirm to finish signing in. The link only works in the browser profile that requested it." : undefined}>{magicRefused ? "Sign-in link unavailable" : "Confirm email sign-in"}</Title>
+      {error && <Notice>{error}</Notice>}
+      {!magicRefused && <Button className="min-h-11 text-sm font-semibold" disabled={busy}>{busy ? "Signing in…" : "Confirm sign-in"}</Button>}
+      <a className="inline-flex min-h-11 items-center justify-center text-center text-sm underline" href={`/sign-in${location.search}`}>Start over or use an email code</a>
+    </form>
+  } else if (step.kind === "saved" && profile && method) {
     body = <>
       <Title>Sign in to Noovoleum</Title>
       <button type="button" disabled={busy || !AsyncResult.isSuccess(meta) && !AsyncResult.isFailure(meta)} onClick={() => resume(profile)}
@@ -290,15 +331,17 @@ export function SignIn() {
       e.preventDefault()
       verifyCode(step, String(new FormData(e.currentTarget).get("code") ?? ""))
     }}>
-      <Title sub={<>We sent a 6-digit code to <b className="whitespace-nowrap text-foreground">{step.email}</b>. It expires in 5 minutes.</>}>Check your email</Title>
+      <Title sub={step.link
+        ? <>We sent a sign-in link and a 6-digit code to <b className="[overflow-wrap:anywhere] text-foreground">{step.email}</b>. Open the link in this browser, or enter the code. Both expire in 5 minutes.</>
+        : <>We sent a 6-digit code to <b className="whitespace-nowrap text-foreground">{step.email}</b>. It expires in 5 minutes.</>}>Check your email</Title>
       <Code key={attempt} label="Sign-in code" busy={busy} onCommit={(code) => verifyCode(step, code)} />
       {error && <Notice>{error}</Notice>}
       <Button className={cn(big, "font-semibold")} disabled={busy}>{busy ? "Verifying…" : "Verify"}</Button>
       <div className="mt-1.5 flex flex-col items-center gap-2.5 text-center text-sm">
         <span className="text-muted-foreground">Didn't get it?{" "}
           {wait > 0
-            ? <span aria-live="polite">Resend code in {Math.floor(wait / 60)}:{String(wait % 60).padStart(2, "0")}</span>
-            : <button type="button" className="underline" disabled={busy} onClick={() => sendCode(step.email, step.remember)}>Resend code</button>}
+            ? <span aria-live="polite">Resend {step.link ? "email" : "code"} in {Math.floor(wait / 60)}:{String(wait % 60).padStart(2, "0")}</span>
+            : <button type="button" className="underline" disabled={busy} onClick={() => (step.link ? sendLink : sendCode)(step.email, step.remember)}>Resend {step.link ? "email" : "code"}</button>}
         </span>
         <button type="button" className="text-muted-foreground underline" onClick={() => go({ kind: "start" })}>Use a different email</button>
       </div>
@@ -366,6 +409,11 @@ export function SignIn() {
       {!passwordMode && emailUnavailable && <Notice>Email codes are unavailable right now.</Notice>}
       {(passwordMode || emailCode || metaLoading) && <Button className={cn(big, "font-semibold")} disabled={busy || (!emailCode && !passwordMode)}>
         {passwordMode ? <><KeyRound /> {busy ? "Signing in…" : "Sign in"}</> : busy ? "Sending code…" : "Continue with email"}
+      </Button>}
+      {!passwordMode && m?.emailMagicLink && <Button type="button" variant="outline" className={big} disabled={busy} onClick={(e) => {
+        if (e.currentTarget.form?.reportValidity()) sendLink(email.trim().toLowerCase(), !forced && save)
+      }}>
+        <Mail /> Email me a sign-in link
       </Button>}
       {ssoHere && ssoButton(email.trim() || undefined)}
       {foot}

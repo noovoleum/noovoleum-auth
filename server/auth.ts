@@ -13,6 +13,8 @@ import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.t
 import { afterHook, beforeHook, codeIssuance, hashSecret, organizationHooks, sessionAuthMethod, verifySecret } from "./guards.ts"
 import { authenticator } from "./enrollment.ts"
 import { microsoftSignIn } from "./microsoft.ts"
+import { codeEmail, magicLinkEmail } from "./code-email.ts"
+import { emailMagicLinks } from "./magic-link.ts"
 
 const env = process.env
 const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
@@ -74,23 +76,28 @@ export const emailFrom = env.AUTH_EMAIL_FROM
 export const ssoDomains = list(env.SSO_EMAIL_DOMAINS).map((d) => d.toLowerCase())
 let ses: SESv2Client | undefined
 /** One-time codes by email: `sign-in` and the step-up `confirmation` code (engine.ts). True when SES took the message. */
-export const sendCode = async (email: string, otp: string, kind: "sign-in" | "confirmation" = "sign-in") => {
+export const sendCode = (email: string, otp: string, kind: "sign-in" | "confirmation" = "sign-in") =>
+  sendMail(email, () => codeEmail(otp, kind))
+
+async function sendMail(email: string, render: () => ReturnType<typeof codeEmail>) {
   try {
     ses ??= new SESv2Client({ maxAttempts: 2 })
     await ses.send(new SendEmailCommand({
       FromEmailAddress: emailFrom,
       Destination: { ToAddresses: [email] },
-      Content: { Simple: {
-        Subject: { Data: `Your Noovoleum ${kind} code` },
-        Body: { Text: { Data: `Your Noovoleum ${kind} code is ${otp}. It expires in 5 minutes.\n\nIf you didn't ${kind === "sign-in" ? "try to sign in" : "start this change"}, ignore this email.` } },
-      } },
+      Content: { Simple: render() },
     }), { abortSignal: AbortSignal.timeout(5000) })
     return true
   } catch (e) {
-    // SDK errors can carry the address; log only the error type.
-    console.error(`${kind === "sign-in" ? "Sign-in" : "Confirmation"} code email failed (${e instanceof Error ? e.name : "unknown"})`)
+    // SDK errors can carry addresses or credentials; log only the error type.
+    console.error(`Auth email failed (${e instanceof Error ? e.name : "unknown"})`)
     return false
   }
+}
+/** The link email also carries a stock sign-in code, so a different device or browser can still finish. */
+const sendSignInLink = async (email: string, link: string): Promise<boolean> => {
+  const otp = await auth.api.createVerificationOTP({ body: { email, type: "sign-in" } }).catch(() => undefined)
+  return otp ? sendMail(email, () => magicLinkEmail(link, otp)) : false
 }
 const emailCodes = emailFrom
   ? [emailOTP({
@@ -256,6 +263,7 @@ export const auth = betterAuth({
     sessionPlugin,
     passkeys,
     ...emailCodes,
+    ...(emailFrom ? [emailMagicLinks(sendSignInLink)] : []),
     ...federation,
   ],
 })

@@ -54,7 +54,7 @@ const RegistrationAuthLive = Layer.succeed(RegistrationAuth)({
 // ---- handlers ---------------------------------------------------------------------------------
 
 const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
-  h.handle("meta", () => Effect.succeed({ issuer, sso: ssoEnabled, ssoProvider, emailCode: !!emailFrom, ssoDomains, social: socialSignIn, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl })))
+  h.handle("meta", () => Effect.succeed({ issuer, sso: ssoEnabled, ssoProvider, emailCode: !!emailFrom, emailMagicLink: !!emailFrom, ssoDomains, social: socialSignIn, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl })))
 
 const requireCapability = (permission: string) => Effect.gen(function*() {
   const me = yield* CurrentUser
@@ -517,10 +517,11 @@ const Security = HttpRouter.middleware(
     // Retired demo URLs must not fall through to the SPA or an OAuth callback.
     const res = openSetup ? HttpServerResponse.redirect("/setup", { status: 302 })
       : /^\/apps(?:\/|$)/.test(path) ? HttpServerResponse.empty({ status: 404 }) : yield* app
+    const sensitivePage = /^\/(setup|sign-in)\/?$/.test(path)
     return HttpServerResponse.setHeaders(res, {
-      ...((setupLanding || path === "/setup" || path === "/setup/") && { "cache-control": "no-store" }),
+      ...((setupLanding || sensitivePage || /\/(?:send-)?magic-link\/?$/.test(path)) && { "cache-control": "no-store" }),
       "x-content-type-options": "nosniff",
-      "referrer-policy": /^\/setup\/?$/.test(path) ? "no-referrer" : "strict-origin-when-cross-origin",
+      "referrer-policy": sensitivePage ? "no-referrer" : "strict-origin-when-cross-origin",
       "x-frame-options": path === "/v1/developer/design/index.html" ? "SAMEORIGIN" : "DENY",
     })
   }),
