@@ -100,15 +100,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto("about:blank")
                 page.goto(origin + "/sign-in?" + query)
                 email.fill("devi@example.test")
-                page.get_by_role("button", name="Email me a sign-in link").click()
+                page.get_by_role("button", name="Continue with email", exact=True).click()
                 expect(page.get_by_role("heading", name="Check your email")).to_be_visible()
                 assert posts[-1] == ("/api/auth/sign-in/send-magic-link", {"email": "devi@example.test", "oauth_query": query})
-                expect(page.get_by_text("We sent a sign-in link and a 6-digit code", exact=False)).to_be_visible()
+                expect(page.get_by_text("We sent a sign-in link", exact=False)).to_be_visible()
+                expect(page.get_by_label("Sign-in code", exact=True)).to_have_count(0)
                 shot("magic-sent")
-                # The same email carries a code: entering it signs in without the link.
+                # The same email carries a code: "Use a code instead" sends nothing new and signs in with it.
+                n = len(posts)
+                page.get_by_role("button", name="Use a code instead").click()
+                shot("magic-code")
                 page.get_by_label("Sign-in code", exact=True).press_sequentially("481207")
                 expect(page).to_have_url(origin + "/signed-in")
-                assert posts[-1] == ("/api/auth/sign-in/email-otp", {"email": "devi@example.test", "otp": "481207", "oauth_query": query}), posts[-1]
+                assert posts[n:] == [("/api/auth/sign-in/email-otp", {"email": "devi@example.test", "otp": "481207", "oauth_query": query})], posts[n:]
                 page.goto("about:blank")
                 n = len(posts)
                 page.goto(origin + "/sign-in#magic=" + "B" * 43)
