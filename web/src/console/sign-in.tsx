@@ -127,7 +127,7 @@ export const Notice = ({ children }: { children: ReactNode }) => (
   </div>
 )
 
-type Step = { kind: "start" } | { kind: "saved" } | { kind: "profiles" } | { kind: "code"; email: string; remember: boolean; link?: boolean } | { kind: "totp" }
+type Step = { kind: "start" } | { kind: "saved" } | { kind: "profiles" } | { kind: "code"; email: string; remember: boolean; link?: boolean; typing?: boolean } | { kind: "totp" }
 
 export function SignIn() {
   const [magic, setMagic] = useState<string>()
@@ -212,11 +212,11 @@ export function SignIn() {
   }
   const callbackURL = client ? `/api/auth/oauth2/authorize?${signedQuery()}` : "/"
 
-  const sendLink = (to: string, remember: boolean) => run(async () => {
+  const sendLink = (to: string, remember: boolean, typing = false) => run(async () => {
     await post("/sign-in/send-magic-link", { email: to, ...(remember && { remember: true }) })
     setWait(60)
     setBusy(false)
-    go({ kind: "code", email: to, remember, link: true })
+    go({ kind: "code", email: to, remember, link: true, typing })
   })
   const sendCode = (to: string, remember: boolean) => run(async () => {
     await post("/email-otp/send-verification-otp", { email: to, type: "sign-in" }, false)
@@ -224,6 +224,8 @@ export function SignIn() {
     setBusy(false)
     go({ kind: "code", email: to, remember })
   })
+  // One email entry point: the link email also carries a code, so links win whenever they are on.
+  const sendEmail = (to: string, remember: boolean) => (m?.emailMagicLink ? sendLink : sendCode)(to, remember)
   const verifyCode = ({ email: to, remember }: Extract<Step, { kind: "code" }>, otp: string) => run(async () => {
     const result = await post("/sign-in/email-otp", { email: to, otp })
     if (remember && (!client || result.url)) writeProfile({ email: to, name: result.user?.name, method: "email" })
@@ -249,7 +251,7 @@ export function SignIn() {
   const resume = (p: Profile) => {
     setEmail(p.email)
     if (!passwordMode && p.method === "sso" && canSso(p.email)) startSso(p.email)
-    else if (!passwordMode && p.method === "email" && emailCode) sendCode(p.email, false)
+    else if (!passwordMode && p.method === "email" && emailCode) sendEmail(p.email, false)
     else if (!passwordMode && (p.method === "google" || p.method === "microsoft") && social?.includes(p.method)) startSocial(p.method)
     else go({ kind: "start" })
   }
@@ -267,6 +269,16 @@ export function SignIn() {
   )
 
   const method = profile && profileMethod(profile.method)
+  const resend = (step: Extract<Step, { kind: "code" }>) => (
+    <div className="mt-1.5 flex flex-col items-center gap-2.5 text-center text-sm">
+      <span className="text-muted-foreground">Didn't get it?{" "}
+        {wait > 0
+          ? <span aria-live="polite">Resend {step.link ? "email" : "code"} in {Math.floor(wait / 60)}:{String(wait % 60).padStart(2, "0")}</span>
+          : <button type="button" className="underline" disabled={busy} onClick={() => (step.link ? sendLink(step.email, step.remember, step.typing) : sendCode(step.email, step.remember))}>Resend {step.link ? "email" : "code"}</button>}
+      </span>
+      <button type="button" className="text-muted-foreground underline" onClick={() => go({ kind: "start" })}>Use a different email</button>
+    </div>
+  )
   let body: ReactNode
   if (magic) {
     body = <form className="flex flex-col gap-4" onSubmit={(e) => {
@@ -326,25 +338,25 @@ export function SignIn() {
         Sign in with another profile
       </button>
     </>
+  } else if (step.kind === "code" && step.link && !step.typing) {
+    body = <div className="flex flex-col gap-4">
+      <Title sub={<>We sent a sign-in link to <b className="[overflow-wrap:anywhere] text-foreground">{step.email}</b>. Open it in this browser to finish. It expires in 5 minutes.</>}>Check your email</Title>
+      {error && <Notice>{error}</Notice>}
+      <Button type="button" variant="outline" className={big} disabled={busy} onClick={() => go({ ...step, typing: true })}>Use a code instead</Button>
+      {resend(step)}
+    </div>
   } else if (step.kind === "code") {
     body = <form className="flex flex-col gap-4" onSubmit={(e) => {
       e.preventDefault()
       verifyCode(step, String(new FormData(e.currentTarget).get("code") ?? ""))
     }}>
       <Title sub={step.link
-        ? <>We sent a sign-in link and a 6-digit code to <b className="[overflow-wrap:anywhere] text-foreground">{step.email}</b>. Open the link in this browser, or enter the code. Both expire in 5 minutes.</>
+        ? <>Enter the 6-digit code from the email sent to <b className="[overflow-wrap:anywhere] text-foreground">{step.email}</b>. It works on any device for 5 minutes.</>
         : <>We sent a 6-digit code to <b className="whitespace-nowrap text-foreground">{step.email}</b>. It expires in 5 minutes.</>}>Check your email</Title>
       <Code key={attempt} label="Sign-in code" busy={busy} onCommit={(code) => verifyCode(step, code)} />
       {error && <Notice>{error}</Notice>}
       <Button className={cn(big, "font-semibold")} disabled={busy}>{busy ? "Verifying…" : "Verify"}</Button>
-      <div className="mt-1.5 flex flex-col items-center gap-2.5 text-center text-sm">
-        <span className="text-muted-foreground">Didn't get it?{" "}
-          {wait > 0
-            ? <span aria-live="polite">Resend {step.link ? "email" : "code"} in {Math.floor(wait / 60)}:{String(wait % 60).padStart(2, "0")}</span>
-            : <button type="button" className="underline" disabled={busy} onClick={() => (step.link ? sendLink : sendCode)(step.email, step.remember)}>Resend {step.link ? "email" : "code"}</button>}
-        </span>
-        <button type="button" className="text-muted-foreground underline" onClick={() => go({ kind: "start" })}>Use a different email</button>
-      </div>
+      {resend(step)}
     </form>
   } else if (step.kind === "totp") {
     body = <form className="flex flex-col gap-4" onSubmit={(e) => {
@@ -368,7 +380,7 @@ export function SignIn() {
       e.preventDefault()
       const to = email.trim().toLowerCase()
       if (!passwordMode) {
-        if (emailCode) sendCode(to, !forced && save)
+        if (emailCode) sendEmail(to, !forced && save)
         else if (emailUnavailable && to && canSso(to)) startSso(to)
         return
       }
@@ -408,12 +420,7 @@ export function SignIn() {
       </>}
       {!passwordMode && emailUnavailable && <Notice>Email codes are unavailable right now.</Notice>}
       {(passwordMode || emailCode || metaLoading) && <Button className={cn(big, "font-semibold")} disabled={busy || (!emailCode && !passwordMode)}>
-        {passwordMode ? <><KeyRound /> {busy ? "Signing in…" : "Sign in"}</> : busy ? "Sending code…" : "Continue with email"}
-      </Button>}
-      {!passwordMode && m?.emailMagicLink && <Button type="button" variant="outline" className={big} disabled={busy} onClick={(e) => {
-        if (e.currentTarget.form?.reportValidity()) sendLink(email.trim().toLowerCase(), !forced && save)
-      }}>
-        <Mail /> Email me a sign-in link
+        {passwordMode ? <><KeyRound /> {busy ? "Signing in…" : "Sign in"}</> : busy ? "Sending…" : "Continue with email"}
       </Button>}
       {ssoHere && ssoButton(email.trim() || undefined)}
       {foot}
