@@ -10,6 +10,7 @@
 // Every row gets exactly one class from the table below. A route with no entry, a table entry that matches nothing,
 // a disabledPaths entry the provider no longer ships, or a public-alias row the bridge would not serve under /auth/*
 // each stop the run with exit 1, so a new route has to be classified deliberately.
+import { randomBytes } from "node:crypto"
 import { readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -20,10 +21,12 @@ type Class = (typeof CLASSES)[number]
 type Row = { path: string; method: string; class: Class }
 
 // ---- 1. provider table -------------------------------------------------------------------------------
-// Fixed dummy values, assigned (not defaulted) so CI, a laptop and any shell produce the same table.
+// Dummy values, assigned (not defaulted) so CI, a laptop and any shell see the same configuration. The endpoint
+// table does not depend on any of their values; the secret is random only to keep a credential-looking literal out
+// of the file (the proofs do the same).
 Object.assign(process.env, {
   BETTER_AUTH_URL: "https://auth.localhost", ISSUER: "https://auth.localhost/api/auth",
-  BETTER_AUTH_SECRET: "routes-inventory-dummy-secret-0123456789abcdef0123456789",
+  BETTER_AUTH_SECRET: randomBytes(32).toString("base64url"),
   DATABASE_URL: "postgres://unused:unused@127.0.0.1:1/unused", DB_POOL_MAX: "2", ID_TOKEN_ALG: "ES256",
   AUTH_EMAIL_FROM: "noreply@auth.localhost", // email codes + magic links
   GOOGLE_CLIENT_ID: "routes-google", GOOGLE_CLIENT_SECRET: "routes-google-secret", // social links
