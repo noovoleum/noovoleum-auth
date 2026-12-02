@@ -140,6 +140,10 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     secret still decrypts or produces a valid code.
     The password sign-in of an account cannot be unlinked, and an account that already has an authenticator cannot
     verify a code through that route again.
+    Account security also lets a person rename themselves (`/update-user`, 1–120 characters, email read-only), remove
+    passkeys, unlink Google/Microsoft, list their sessions and sign out one or all others. `/unlink-account` and
+    `/passkey/delete-passkey` refuse (`403 last_sign_in_method`) when nothing else would let the account sign in: another
+    linked account, a passkey, a password, or the email code (only where `/v1/meta` `emailCode` is true).
     Suspension and retrying session cleanup require both user management and session revocation;
     reactivation does not require session revocation. Auth session termination does not confirm delivery
     of logout notifications to connected apps. Operators with MFA can register app-bound clients in
