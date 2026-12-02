@@ -185,11 +185,12 @@ export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: stri
   return { kind: "rows", rows: rows.slice(0, 10_000) }
 }
 
-// Every `@` before a dotted (or bracketed) domain is an address, Unicode domains included: its local part is everything
+// Every `@` before a dotted (or bracketed) domain is an address. A domain label is any run of non-delimiters, so no Unicode
+// letter, combining mark or invisible character can take a domain out of the match: its local part is everything
 // back to whitespace, `@` or a list/angle delimiter, so apostrophes, stars and quotes inside it are masked with the rest.
 // A quote anywhere except as one balanced pair around the whole local part means a quoted local part may run back across
 // whitespace we cannot bound (`"john doe"@x`, `"a\"b"@x`, `o'brien@x`): the whole value is redacted.
-const EMAIL = /([^\s<>()[\],;@]*)@(\[[^\]\s]+\]|[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+)/gu
+const EMAIL = /([^\s<>()[\],;@]*)@(\[[^\]\s]+\]|[^\s<>()[\],;@"'.]+(?:\.[^\s<>()[\],;@"'.]+)+)/gu
 const WRAPPED = /^(["'])[^"']*\1$/
 const maskEmails = (s: string) => {
   let open = false

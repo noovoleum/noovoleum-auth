@@ -28,6 +28,9 @@ const forms: Array<[string, string]> = [
   ["apostrophe alice.family'lastname@example.com", "[redacted]"],
   ['escaped-quote "john doe\\"x"@example.com', "[redacted]"],
   ["unicode user@münchen.de", "unicode u***@münchen.de"],
+  ["combining user@mu\u0308nchen.de", "combining u***@mu\u0308nchen.de"],
+  ["zero-width user@ex\u200bample.com", "zero-width u***@ex\u200bample.com"],
+  ["sentence mail devi@x.io.", "sentence mail d***@x.io."],
   ["unicode-local ä.b@x.io", "unicode-local ä***@x.io"],
 ]
 
