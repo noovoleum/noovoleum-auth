@@ -49,8 +49,6 @@ export const meAtom = AuthApi.query("console", "me", { reactivityKeys: ["me"] })
 export const myAppsAtom = AuthApi.query("console", "myApps", {})
 export const appsAtom = AuthApi.query("console", "apps", { reactivityKeys: ["apps"] })
 export const metaAtom = AuthApi.query("meta", "meta", {})
-export const auditAtom = AuthApi.query("console", "audit", { reactivityKeys: ["audit"] })
-export const orgAuditAtom = Atom.family((orgId: string) => AuthApi.query("console", "orgAudit", { params: { orgId }, reactivityKeys: [`audit:${orgId}`] }))
 export const ceilingAtom = Atom.family((orgId: string) => AuthApi.query("console", "ceiling", { params: { orgId }, reactivityKeys: [`ceiling:${orgId}`] }))
 export const setCeiling = AuthApi.mutation("console", "setCeiling")
 

@@ -2438,7 +2438,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
   const host = () => new URL(ORIGIN).host
   const post = (jar: Jar, path: string, body: unknown) =>
     req(host(), `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
-  const orgAudit = (jar: Jar, org: string) => req(host(), `/v1/orgs/${org}/audit`, { jar, headers: { accept: "application/json" } })
+  const orgAudit = (jar: Jar, org: string) => req(host(), `/v1/orgs/${org}/audit?limit=200`, { jar, headers: { accept: "application/json" } })
   const ceilingOf = async (org: string) => {
     const rows = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [org])
     const map: Record<string, string[]> = {}
@@ -2456,7 +2456,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     try {
       const own = await orgAudit(owner, agr)
       expect(own.status).toBe(200)
-      const rows = await own.json() as { at: string; detail: { orgId?: string } }[]
+      const rows = (await own.json() as { items: { at: string; detail: { orgId?: string } }[] }).items
       expect(rows.length).toBeGreaterThan(0)
       expect(rows.every((r) => r.detail.orgId === agr)).toBe(true)
       expect(rows.map((r) => r.at)).toEqual([...rows.map((r) => r.at)].sort().reverse())
@@ -2474,7 +2474,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       for (const org of [agr, platform]) {
         const r = await orgAudit(admin, org)
         expect(r.status).toBe(200)
-        expect((await r.json() as { detail: { orgId?: string } }[]).every((x) => x.detail.orgId === org)).toBe(true)
+        expect((await r.json() as { items: { detail: { orgId?: string } }[] }).items.every((x) => x.detail.orgId === org)).toBe(true)
       }
     } finally {
       if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
@@ -2519,18 +2519,18 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     expect((await post(await signIn(host(), leaver), "leave", { organizationId: agr })).status).toBe(200)
     const response = await orgAudit(owner, agr)
     expect(response.status).toBe(200)
-    const rows = (await response.json() as { at: string; actor: string; what: string; detail: Record<string, unknown> }[]).filter((r) => r.at >= new Date(since).toISOString())
+    const rows = (await response.json() as { items: { at: string; actor: string; what: string; detail: Record<string, unknown> }[] }).items.filter((r) => r.at >= new Date(since).toISOString())
     const kinds = rows.map((r) => r.what)
     for (const what of ["member.add", "member.remove", "member.role", "invitation.create", "invitation.cancel"]) expect(kinds).toContain(what)
     const ownerActor = `user:${ids["owner@agrinas.test"]}`
-    expect(rows.find((r) => r.what === "member.add" && r.detail.email === email)?.detail).toMatchObject({ orgId: agr, email, role: "member" })
-    expect(rows.find((r) => r.what === "member.remove" && r.detail.via !== "leave")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email } })
-    expect(rows.find((r) => r.what === "member.remove" && r.detail.via === "leave")).toMatchObject({ detail: { orgId: agr, email: leaver, role: "member" } })
+    expect(rows.find((r) => r.what === "member.add" && r.detail.email === `r***@agrinas.test`)?.detail).toMatchObject({ orgId: agr, email: `r***@agrinas.test`, role: "member" })
+    expect(rows.find((r) => r.what === "member.remove" && r.detail.via !== "leave")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: `r***@agrinas.test` } })
+    expect(rows.find((r) => r.what === "member.remove" && r.detail.via === "leave")).toMatchObject({ detail: { orgId: agr, email: `r***@agrinas.test`, role: "member" } })
     expect(rows.filter((r) => r.what === "member.role" && r.actor === ownerActor).map((r) => [r.detail.previousRole, r.detail.role]))
       .toEqual([["site_manager", "member"], ["member", "site_manager"]])
     expect(rows.filter((r) => r.what === "member.role" && r.actor === `user:${ids["admin@noov.test"]}`).map((r) => [r.detail.previousRole, r.detail.role]))
       .toEqual([["admin", "member"], ["member", "admin"]])
-    expect(rows.find((r) => r.what === "invitation.create")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: "r5-invitee@agrinas.test", role: "member" } })
+    expect(rows.find((r) => r.what === "invitation.create")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: "r***@agrinas.test", role: "member" } })
     expect(JSON.stringify(rows)).not.toContain(invitationId)
   })
 
@@ -5641,5 +5641,188 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       expect(await refusals(since)).toEqual([0, 1].map(() => ({ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: nexus.id })))
       coded(await viaSso(await loginQuery(authorizeQs(nexus, pkce().challenge)))) // control: the same callback completes a plain request
     } finally { reqBase = BASE; sso.kill(); up.stop(true) }
+  })
+})
+
+// ---- F4: audit filters, keyset paging, masking and export ---------------------------------------------------------
+describe("F4 audit", () => {
+  const host = () => new URL(ORIGIN).host
+  const hex = randomBytes(5).toString("hex")
+  const emails = {
+    security: `f4-sari-security-${hex}@noovoleum.test`,
+    reader: `f4-devi-reader-${hex}@noovoleum.test`,
+    nusantara: `f4-raisal-${hex}@nusantara.test`,
+    bangchak: `f4-budi-${hex}@bangchak.test`,
+  }
+  let pin = "", nusantara = "", bangchak = "", securityId = ""
+  let securityJar: Jar, readerJar: Jar, nusantaraJar: Jar
+  let savedCeiling: { resource: string; action: string }[] = []
+  type AuditRow = { at: string; actor: string; what: string; detail: any }
+  type Page = { items: AuditRow[]; next: string | null }
+  const ceilingJson = (rows: { resource: string; action: string }[]) =>
+    JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.resource)).map(([resource, rs]) => [resource, rs!.map((r) => r.action)])))
+  const addRows = async (rows: { at: string; actor: string; what: string; detail: unknown }[]) => {
+    for (const row of rows) await qa(`insert into acl_audit(at,actor,what,detail) values($1,$2,$3,$4)`, [row.at, row.actor, row.what, JSON.stringify(row.detail)])
+  }
+  const list = async (jar: Jar, path: string, params: Record<string, string> = {}) => {
+    const qs = new URLSearchParams(params).toString()
+    return req(host(), `${path}${qs ? `?${qs}` : ""}`, { jar, headers: { accept: "application/json" } })
+  }
+  const page = async (r: Response) => {
+    expect(r.status).toBe(200)
+    return await r.json() as Page
+  }
+  const postExport = (jar: Jar, path: string, body: unknown = {}) =>
+    req(host(), path, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const key = (encoded: string) => Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
+  const totp = (encoded: string, period = Math.floor(Date.now() / 30_000)) => {
+    const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+    const digest = createHmac("sha1", key(encoded)).update(counter).digest()
+    return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+  }
+  const enrolTotp = async (jar: Jar) => {
+    const enable = await req(host(), "/api/auth/two-factor/enable", { method: "POST", jar, headers: { ...json(0), origin: `http://${host()}` }, body: JSON.stringify({ password: PW }) })
+    expect(enable.status).toBe(200)
+    const enrollment = await enable.json() as { totpURI: string; backupCodes: string[] }
+    const secret = new URL(enrollment.totpURI).searchParams.get("secret")!
+    const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+    const verified = await req(host(), "/api/auth/two-factor/verify-totp", { method: "POST", jar,
+      headers: { ...json(0), origin: `http://${host()}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code: totp(secret) }) })
+    expect(verified.status).toBe(200)
+    return secret
+  }
+
+  beforeAll(async () => {
+    pin = await ORG("noovoleum")
+    savedCeiling = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    securityId = await cli("user", emails.security, "Sari Security")
+    await cli("user", emails.reader, "Devi Reader")
+    await cli("user", emails.nusantara, "Raisal Wardana")
+    await cli("user", emails.bangchak, "Budi Santoso")
+    await cli("member", "noovoleum", emails.security, "platform_security")
+    await cli("member", "noovoleum", emails.reader, "platform_admin")
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"], "auth:audit.pii": ["read"] }))
+    nusantara = await cli("org", `f4nus${hex}`, "Nusantara Energi", emails.nusantara)
+    bangchak = await cli("org", `f4bang${hex}`, "Bangchak Partners", emails.bangchak)
+    securityJar = await signIn(host(), emails.security)
+    readerJar = await signIn(host(), emails.reader)
+    nusantaraJar = await signIn(host(), emails.nusantara)
+  }, 180_000)
+
+  afterAll(async () => {
+    if (pin) await cli("ceiling", "noovoleum", ceilingJson(savedCeiling))
+  })
+
+  test("keyset pages are stable when newer matching rows are inserted", async () => {
+    const marker = `f4-page-${hex}`
+    const at = "2026-10-12T10:00:00.000Z"
+    await addRows(["one", "two", "three"].map((part) => ({ at, actor: "user:f4-page", what: `${marker}.${part}`, detail: { orgId: nusantara, token: marker } })))
+    const first = await page(await list(securityJar, "/v1/audit", { action: marker, limit: "2" }))
+    expect(first.items.map((r) => r.what)).toEqual([`${marker}.three`, `${marker}.two`])
+    expect(first.next).toEqual(expect.any(String))
+    await addRows([{ at: "2026-10-12T10:00:01.000Z", actor: "user:f4-page", what: `${marker}.four`, detail: { orgId: nusantara, token: marker } }])
+    const second = await page(await list(securityJar, "/v1/audit", { action: marker, limit: "2", before: first.next! }))
+    expect(second.items.map((r) => r.what)).toEqual([`${marker}.one`])
+    expect(second.next).toBeNull()
+    for (const [params, code] of [
+      [{ action: marker, limit: "201" }, "invalid_limit"],
+      [{ action: marker, limit: "0" }, "invalid_limit"],
+      [{ action: marker, before: "not-an-opaque-cursor" }, "invalid_cursor"],
+    ] as const) {
+      const r = await list(securityJar, "/v1/audit", params)
+      expect([r.status, (await r.json()).code]).toEqual([400, code])
+    }
+  })
+
+  test("time, actor, action-prefix and substring filters apply independently", async () => {
+    const marker = `f4-filter-${hex}`
+    await addRows([
+      { at: "2026-10-10T09:00:00.000Z", actor: "user:exact-a", what: `${marker}.alpha`, detail: { orgId: nusantara, token: "alpha-token" } },
+      { at: "2026-10-10T12:00:00.000Z", actor: "user:exact-b", what: `${marker}.beta`, detail: { orgId: nusantara, token: "beta-token" } },
+      { at: "2026-10-10T15:00:00.000Z", actor: "user:exact-a", what: `${marker}.gamma`, detail: { orgId: nusantara, token: "needle-in-detail" } },
+      { at: "2026-10-11T09:00:00.000Z", actor: "user:exact-a", what: `${marker}.outside`, detail: { orgId: nusantara, token: "outside-token" } },
+    ])
+    const day = await page(await list(securityJar, "/v1/audit", { action: marker, from: "2026-10-10", to: "2026-10-10" }))
+    expect(day.items.map((r) => r.what)).toEqual([`${marker}.gamma`, `${marker}.beta`, `${marker}.alpha`])
+    const bounded = await page(await list(securityJar, "/v1/audit", { action: marker, from: "2026-10-10T10:00:00.000Z", to: "2026-10-10T13:00:00.000Z" }))
+    expect(bounded.items.map((r) => r.what)).toEqual([`${marker}.beta`])
+    const actor = await page(await list(securityJar, "/v1/audit", { action: marker, actor: "user:exact-a" }))
+    expect(actor.items.map((r) => r.what)).toEqual([`${marker}.outside`, `${marker}.gamma`, `${marker}.alpha`])
+    const prefix = await page(await list(securityJar, "/v1/audit", { action: `${marker}.al` }))
+    expect(prefix.items.map((r) => r.what)).toEqual([`${marker}.alpha`])
+    const detail = await page(await list(securityJar, "/v1/audit", { q: "needle-in-detail" }))
+    expect(detail.items.map((r) => r.what)).toEqual([`${marker}.gamma`])
+    const inWhat = await page(await list(securityJar, "/v1/audit", { q: `${marker}.beta` }))
+    expect(inWhat.items.map((r) => r.what)).toEqual([`${marker}.beta`])
+    const tooLong = await list(securityJar, "/v1/audit", { q: "x".repeat(101) })
+    expect([tooLong.status, (await tooLong.json()).code]).toEqual([400, "invalid_query"])
+  })
+
+  test("email addresses and IPs are masked unless the reader has auth:audit.pii:read", async () => {
+    const marker = `f4-pii-${hex}`
+    await addRows([{ at: "2026-10-13T10:00:00.000Z", actor: "raisal.f4@noovoleum.example", what: marker,
+      detail: { orgId: nusantara, email: "devi.f4@nusantara.example", ip: "203.0.113.45", note: "contact sari.f4@bangchak.example from 198.51.100.23", nested: ["budi.f4@bangchak.example"] } }])
+    const unmasked = (await page(await list(securityJar, "/v1/audit", { action: marker }))).items[0]!
+    expect(unmasked.actor).toBe("raisal.f4@noovoleum.example")
+    expect(unmasked.detail).toMatchObject({ email: "devi.f4@nusantara.example", ip: "203.0.113.45", note: "contact sari.f4@bangchak.example from 198.51.100.23", nested: ["budi.f4@bangchak.example"] })
+    const masked = (await page(await list(readerJar, "/v1/audit", { action: marker }))).items[0]!
+    expect(masked.actor).toBe("r***@noovoleum.example")
+    expect(masked.detail).toMatchObject({ email: "d***@nusantara.example", ip: "203.0.113.x", note: "contact s***@bangchak.example from 198.51.100.x", nested: ["b***@bangchak.example"] })
+  })
+
+  test("org audit keeps tenant authority, filters rows and never shows another org or user-level events", async () => {
+    const marker = `f4-org-${hex}`
+    await addRows([
+      { at: "2026-10-14T10:00:00.000Z", actor: "user:org-a", what: `${marker}.alpha`, detail: { orgId: nusantara, token: `shared-needle-${hex}` } },
+      { at: "2026-10-14T11:00:00.000Z", actor: "user:org-b", what: `${marker}.beta`, detail: { orgId: bangchak, token: `shared-needle-${hex}` } },
+      { at: "2026-10-14T12:00:00.000Z", actor: "user:org-none", what: `${marker}.user`, detail: { token: `shared-needle-${hex}` } },
+    ])
+    const own = await page(await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { action: marker }))
+    expect(own.items.map((r) => r.what)).toEqual([`${marker}.alpha`])
+    const search = await page(await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { q: `shared-needle-${hex}` }))
+    expect(search.items.map((r) => r.what)).toEqual([`${marker}.alpha`])
+    for (const org of [bangchak, pin, "no-such-org"]) expect((await list(nusantaraJar, `/v1/orgs/${org}/audit`)).status).toBe(403)
+    expect((await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { before: "bad" })).status).toBe(400)
+  })
+
+  test("export is POST + step-up, audited, filter-scoped, CSV-safe and org-scoped", async () => {
+    const marker = `f4-export-${hex}`
+    await addRows([
+      { at: "2026-10-15T10:00:00.000Z", actor: "=HYPERLINK(\"https://evil.test\")", what: `${marker}.alpha`, detail: { orgId: nusantara, note: "formula cell fixture" } },
+      { at: "2026-10-15T11:00:00.000Z", actor: "user:export-b", what: `${marker}.beta`, detail: { orgId: nusantara, note: "plain" } },
+      { at: "2026-10-15T12:00:00.000Z", actor: "user:export-other", what: `${marker}.other`, detail: { orgId: bangchak, note: "other org" } },
+    ])
+    const systemPath = `/v1/audit/export?${new URLSearchParams({ action: marker })}`
+    expect((await req(host(), systemPath, { jar: securityJar })).status).toBe(405)
+    expect((await postExport(readerJar, systemPath)).status).toBe(403)
+    const noProof = await postExport(securityJar, systemPath)
+    expect([noProof.status, (await noProof.json()).code]).toEqual([403, "step_up_required"])
+    const secret = await enrolTotp(securityJar)
+    const exported = await postExport(securityJar, systemPath, { method: "totp", code: totp(secret) })
+    expect(exported.status).toBe(200)
+    expect(exported.headers.get("content-type")).toMatch(/^text\/csv/)
+    expect(exported.headers.get("content-disposition")).toContain("attachment")
+    const csv = await exported.text()
+    expect(csv.split("\n")[0]).toBe("id,at,actor,what,detail")
+    expect(csv).toContain(`${marker}.alpha`)
+    expect(csv).toContain(`${marker}.beta`)
+    expect(csv).toContain(`${marker}.other`)
+    expect(csv).toContain("'=HYPERLINK")
+    expect(csv).not.toContain("audit.exported")
+    const auditRows = await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='audit.exported' order by at desc limit 20`)
+    const receipt = auditRows.find((r) => r.detail?.filters?.action === marker && !r.detail?.orgId)
+    expect(receipt).toMatchObject({ actor: `user:${securityId}`, detail: { rowCount: 3, filters: { action: marker } } })
+
+    const orgPath = `/v1/orgs/${nusantara}/audit/export?${new URLSearchParams({ action: marker })}`
+    expect((await postExport(nusantaraJar, orgPath)).status).toBe(403) // tenant admin, but no auth:audit:export
+    const period = Math.floor(Date.now() / 30_000)
+    const orgExport = await postExport(securityJar, orgPath, { method: "totp", code: totp(secret, period + 1) })
+    expect(orgExport.status).toBe(200)
+    const orgCsv = await orgExport.text()
+    expect(orgCsv).toContain(`${marker}.alpha`)
+    expect(orgCsv).not.toContain(`${marker}.other`)
+    const orgReceipt = (await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='audit.exported' order by at desc limit 20`))
+      .find((r) => r.detail?.filters?.action === marker && r.detail?.orgId === nusantara)
+    expect(orgReceipt).toMatchObject({ actor: `user:${securityId}`, detail: { orgId: nusantara, rowCount: 2 } })
   })
 })

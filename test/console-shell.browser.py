@@ -95,8 +95,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fixture("**/v1/setup", {"code": "not_found"}, 404)
             page.route("**/v1/apps", lambda r: r.fulfill(json=catalog))
             fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": ["nexus:box:read"]})
-            page.route("**/v1/orgs/*/audit", lambda r: r.fulfill(json=audit_rows(urlsplit(r.request.url).path.split("/")[3])))
-            fixture("**/v1/audit", SYSTEM_AUDIT)
+            page.route("**/v1/orgs/*/audit**", lambda r: r.fulfill(json={"items": audit_rows(urlsplit(r.request.url).path.split("/")[3]), "next": None}))
+            fixture("**/v1/audit**", {"items": SYSTEM_AUDIT, "next": None})
             page.route("**/api/auth/organization/get-full-organization?*", lambda r: r.fulfill(json={**ORGS[0], "members": MEMBERS}))
             fixture("**/api/auth/organization/list-roles?*", [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}])
 

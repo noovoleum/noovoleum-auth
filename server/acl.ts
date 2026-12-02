@@ -89,6 +89,10 @@ export async function migrate() {
     create table if not exists acl_permission (app text not null references acl_app on delete cascade, resource text not null, action text not null, primary key (resource, action));
     create table if not exists acl_org_ceiling (org_id text not null, resource text not null, action text not null, primary key (org_id, resource, action));
     create table if not exists acl_audit (at timestamptz not null default now(), actor text not null, what text not null, detail jsonb);
+    alter table acl_audit add column if not exists id bigint generated always as identity;
+    create unique index if not exists acl_audit_id_key on acl_audit(id);
+    create index if not exists acl_audit_at_id_idx on acl_audit(at desc, id desc);
+    create index if not exists acl_audit_org_at_id_idx on acl_audit((detail->>'orgId'), at desc, id desc);
     alter table acl_app add column if not exists client_id text unique;
     alter table acl_app add column if not exists manifest jsonb;
     alter table acl_app add column if not exists display_name_override text;

@@ -1,63 +1,186 @@
 import { useAtomValue } from "@effect/atom-react"
+import { useInfiniteQuery } from "@tanstack/react-query"
 import { AsyncResult } from "effect/reactivity"
-import { Card } from "@/components/ui/card"
+import { ChevronDown, Download, Eraser, FileClock, Search, ShieldCheck } from "lucide-react"
+import { Fragment, useMemo, useState, type ChangeEvent } from "react"
 import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Card } from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { Skeleton } from "@/components/ui/skeleton"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { PageHeader, isOrgAdmin, useMe } from "../shell"
-import { auditAtom, orgAuditAtom } from "../data"
-import type { AuditEntry } from "../../../../shared/api.ts"
-
-type Row = typeof AuditEntry.Type
-const tone: Record<string, "default" | "secondary" | "outline"> = { register: "secondary", ceiling: "default", "role.create": "outline", "role.update": "outline" }
+import { MailedCodePrompt, useMailedCode } from "./access"
+import { Code } from "../sign-in"
+import { PageHeader, useMe } from "../shell"
+import { json } from "../directory-data"
+import { metaAtom } from "../data"
+import { cn } from "@/lib/utils"
+type AuditRow = { at: string; actor: string; what: string; detail: unknown }
+type AuditPageData = { items: AuditRow[]; next: string | null }
+type Filters = { from: string; to: string; actor: string; action: string; q: string }
+const EMPTY: Filters = { from: "", to: "", actor: "", action: "", q: "" }
 const LABEL: Record<string, string> = {
-  register: "App permissions registered", "app.custom_permissions": "Custom permissions changed", ceiling: "Allowed permissions changed", "role.create": "Role created", "role.update": "Role updated",
-  "member.add": "Member added", "member.remove": "Member removed", "member.role": "Member role changed",
-  "invitation.create": "Invitation sent", "invitation.cancel": "Invitation cancelled",
-  "organization.status": "Organization status changed", "organization.rename": "Organization renamed",
-  "bootstrap-owner": "First platform owner created", boot: "Server started",
+  "org.created": "Org created", "org.status.changed": "Org status", "role.changed": "Role changed", "member.invited": "Member invited",
+  "permission.updated": "Permission updated", "permission.added": "Permission added", "permission.removed": "Permission removed",
+  "app.merged": "App merged", "app.registered": "App registered", "launch.updated": "Launch settings updated",
+  "audit.exported": "Audit exported", "member.role": "Member role changed", "invitation.create": "Invitation sent",
+  "member.add": "Member added", "role.create": "Role created", "ceiling": "Allowed permissions changed",
+  "register": "App permissions registered", "organization.status": "Organization status changed", "oauth.consent.granted": "OAuth consent granted",
+}
+const toWords = (what: string) => LABEL[what] ?? what.split(/[.:_-]+/).filter(Boolean).map((w) => w[0]!.toUpperCase() + w.slice(1)).join(" ")
+const tone = (what: string): "destructive" | "secondary" | "outline" => what.includes("denied") || what.includes("failed") || what.includes("locked") || what.includes("removed") || what.includes("revoked") ? "destructive"
+  : what.includes("export") ? "secondary" : "outline"
+
+const qs = (filters: Filters, before?: string) => {
+  const p = new URLSearchParams()
+  for (const [k, v] of Object.entries(filters)) if (v.trim()) p.set(k, v.trim())
+  p.set("limit", "50")
+  if (before) p.set("before", before)
+  const s = p.toString()
+  return s ? `?${s}` : ""
 }
 
-function AuditTable({ rows }: { rows: AsyncResult.AsyncResult<readonly Row[], { readonly message: string }> }) {
-  return (
-    <Card className="py-0">
-      <Table>
-        <TableHeader><TableRow><TableHead className="pl-4">When</TableHead><TableHead>Who</TableHead><TableHead>What</TableHead><TableHead className="pr-4">Detail</TableHead></TableRow></TableHeader>
-        <TableBody>
-          {AsyncResult.builder(rows)
-            .onInitial(() => <TableRow><TableCell colSpan={4} className="px-4 text-muted-foreground">Loading…</TableCell></TableRow>)
-            .onError((e) => <TableRow><TableCell colSpan={4} className="px-4 text-destructive">{e.message}</TableCell></TableRow>)
-            .onSuccess((rs) => rs.length ? rs.map((r, i) => (
-              <TableRow key={i}>
-                <TableCell className="pl-4 whitespace-nowrap text-xs text-muted-foreground tabular-nums">{new Date(r.at).toLocaleString()}</TableCell>
-                <TableCell className="text-sm">{r.actor}</TableCell>
-                <TableCell><Badge variant={tone[r.what] ?? "outline"} title={r.what}>{LABEL[r.what] ?? r.what}</Badge></TableCell>
-                <TableCell className="max-w-[40ch] truncate pr-4 font-mono text-xs text-muted-foreground" title={JSON.stringify(r.detail)}>{JSON.stringify(r.detail)}</TableCell>
-              </TableRow>
-            )) : <TableRow><TableCell colSpan={4} className="px-4 text-muted-foreground">No changes recorded yet.</TableCell></TableRow>)
-            .render()}
-        </TableBody>
-      </Table>
-    </Card>
-  )
+function ExportDialog({ path, close }: { path: string; close: () => void }) {
+  const me = useMe()
+  const meta = useAtomValue(metaAtom)
+  const methods = ([["totp", !!me?.mfaEnabled && !!me?.authenticator], ["email", AsyncResult.isSuccess(meta) && !!meta.value.emailCode]] as const)
+    .filter(([, on]) => on).map(([m]) => m)
+  const [chosen, setChosen] = useState<"totp" | "email" | undefined>(methods[0])
+  const method = chosen && methods.includes(chosen) ? chosen : methods[0]
+  const mail = useMailedCode("confirm")
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const choose = async (m: "totp" | "email") => {
+    setChosen(m); setError("")
+    if (m === "email") await mail.send().catch(() => setError("Could not send the confirmation email."))
+  }
+  const download = async (code: string) => {
+    if (!method || busy) return
+    setBusy(true); setError("")
+    try {
+      const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ method, code }) })
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}))
+        throw new Error(body.code === "step_up_failed" || body.code === "step_up_invalid" ? "That confirmation code was not accepted. Try again."
+          : body.code === "step_up_required" ? "Confirm this action first."
+          : body.code === "forbidden" ? "You are not allowed to export this audit log."
+          : body.code === "rate_limited" ? "Too many attempts. Wait before trying again."
+          : "The export could not be prepared.")
+      }
+      const blob = await res.blob()
+      const href = URL.createObjectURL(blob)
+      const a = document.createElement("a")
+      a.href = href
+      a.download = /filename="?([^";]+)/.exec(res.headers.get("content-disposition") ?? "")?.[1] ?? "audit.csv"
+      a.click()
+      URL.revokeObjectURL(href)
+      close()
+    } catch (e) { setError(e instanceof Error ? e.message : "The export could not be prepared.") }
+    finally { setBusy(false) }
+  }
+  return <Card className="fixed inset-x-4 top-1/2 z-50 mx-auto max-w-sm -translate-y-1/2 p-5 shadow-xl">
+    <div className="space-y-1.5">
+      <h2 className="flex items-center gap-2 text-lg font-semibold"><ShieldCheck className="size-5" />Confirm export</h2>
+      <p className="text-sm text-muted-foreground">The CSV keeps the filters on this page. Its download is recorded in the audit log.</p>
+    </div>
+    {!method ? <p className="mt-4 text-sm">This action needs an authenticator code or an emailed code, and neither is available for your account.</p> : <>
+      {methods.length > 1 && <div className="mt-4 grid grid-cols-2 gap-2">
+        {methods.map((m) => <Button key={m} type="button" variant={method === m ? "default" : "secondary"} onClick={() => void choose(m)}>{m === "totp" ? "Authenticator" : "Email code"}</Button>)}
+      </div>}
+      <div className="mt-5 space-y-3">
+        {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p>
+          : me && <MailedCodePrompt email={me.user.email} mail={mail} onSend={() => void choose("email")} />}
+        <Code label={method === "email" ? "Email code" : "Authenticator code"} busy={busy} onCommit={(code) => void download(code)} />
+      </div>
+    </>}
+    {error && <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
+    <div className="mt-5 flex justify-end gap-2"><Button variant="ghost" onClick={close}>Cancel</Button>{busy && <span className="self-center text-sm text-muted-foreground">Preparing…</span>}</div>
+  </Card>
+}
+
+function AuditLog({ orgId, title, description }: { orgId?: string; title: string; description: string }) {
+  const me = useMe()
+  const [draft, setDraft] = useState(EMPTY)
+  const [filters, setFilters] = useState(EMPTY)
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const [exporting, setExporting] = useState(false)
+  const base = orgId ? `/v1/orgs/${encodeURIComponent(orgId)}/audit` : "/v1/audit"
+  const query = useInfiniteQuery({
+    queryKey: ["audit", orgId ?? "system", filters],
+    initialPageParam: "",
+    queryFn: ({ pageParam, signal }) => json<AuditPageData>(`${base}${qs(filters, pageParam || undefined)}`, { signal }),
+    getNextPageParam: (last) => last.next ?? undefined,
+  })
+  const rows = useMemo(() => query.data?.pages.flatMap((p) => p.items) ?? [], [query.data])
+  const shownFilters = Object.entries(filters).filter(([, v]) => v)
+  const nextPageError = query.isError && rows.length > 0
+  const canExport = !!me.auditExport
+  const exportPath = `${base}/export${qs({ ...filters }, undefined)}`
+
+  const set = (k: keyof Filters) => (e: ChangeEvent<HTMLInputElement>) => setDraft((d) => ({ ...d, [k]: e.target.value }))
+  const toggle = (key: string) => setExpanded((old) => { const next = new Set(old); next.has(key) ? next.delete(key) : next.add(key); return next })
+
+  return <>
+    <PageHeader title={title} description={description} actions={canExport && <Button variant="secondary" onClick={() => setExporting(true)}><Download />Export CSV</Button>} />
+    <form className="grid grid-cols-1 gap-3 rounded-xl border bg-card p-3 sm:grid-cols-2 lg:grid-cols-[repeat(5,minmax(0,1fr))_auto]" onSubmit={(e) => { e.preventDefault(); setFilters(draft) }}>
+      <div className="space-y-1"><Label htmlFor="audit-from">From</Label><Input id="audit-from" type="date" value={draft.from} onChange={set("from")} /></div>
+      <div className="space-y-1"><Label htmlFor="audit-to">To</Label><Input id="audit-to" type="date" value={draft.to} onChange={set("to")} /></div>
+      <div className="space-y-1"><Label htmlFor="audit-actor">Actor</Label><Input id="audit-actor" maxLength={200} value={draft.actor} onChange={set("actor")} placeholder="user:… or email" /></div>
+      <div className="space-y-1"><Label htmlFor="audit-action">Action prefix</Label><Input id="audit-action" maxLength={128} value={draft.action} onChange={set("action")} placeholder="member." /></div>
+      <div className="space-y-1"><Label htmlFor="audit-q">Search</Label><Input id="audit-q" maxLength={100} value={draft.q} onChange={set("q")} placeholder="Text in action or detail" /></div>
+      <div className="flex items-end gap-2"><Button type="submit"><Search />Apply</Button><Button type="button" variant="ghost" aria-label="Clear filters" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}><Eraser /></Button></div>
+    </form>
+
+    {query.isError && rows.length === 0 && <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm">
+      <span>Couldn’t load audit activity. {query.error.message}</span><Button variant="outline" size="sm" onClick={() => void query.refetch()}>Retry</Button></div>}
+    {query.isPending && <div className="space-y-2 rounded-lg border p-4" aria-label="Loading audit activity">{Array.from({ length: 8 }, (_, i) => <Skeleton key={i} className="h-8 w-full" />)}</div>}
+    {query.isSuccess && rows.length === 0 && <div className="rounded-lg border px-4 py-8 text-center">
+      <FileClock className="mx-auto size-6 text-muted-foreground" />
+      <h2 className="mt-2 font-medium">{shownFilters.length ? "No matching audit events" : "No audit events yet"}</h2>
+      <p className="mt-1 text-sm text-muted-foreground">{shownFilters.length ? "Try widening the dates or clearing part of the filter." : orgId ? "Access-control changes for this organization will appear here." : "Access-control changes will appear here."}</p>
+      {shownFilters.length > 0 && <Button className="mt-4" variant="secondary" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}>Clear filters</Button>}
+    </div>}
+    {query.isSuccess && rows.length > 0 && <>
+      <div className="overflow-x-auto rounded-lg border bg-card">
+        <Table className="min-w-[680px]">
+          <TableHeader><TableRow><TableHead>Time</TableHead><TableHead>Actor</TableHead><TableHead>Action</TableHead><TableHead>Detail</TableHead></TableRow></TableHeader>
+          <TableBody>
+            {rows.map((row, i) => {
+              const key = `${row.at}:${row.actor}:${row.what}:${i}`
+              const detail = JSON.stringify(row.detail ?? null, null, 2)
+              const open = expanded.has(key)
+              return <Fragment key={key}>
+                <TableRow>
+                  <TableCell className="whitespace-nowrap tabular-nums">{new Date(row.at).toLocaleString()}</TableCell>
+                  <TableCell className="max-w-56 truncate font-medium" title={row.actor}>{row.actor}</TableCell>
+                  <TableCell><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge></TableCell>
+                  <TableCell>
+                    <button type="button" aria-expanded={open} onClick={() => toggle(key)} className="inline-flex max-w-full items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
+                      <ChevronDown className={cn("size-4 transition-transform", open && "rotate-180")} /><span className="max-w-72 truncate font-mono text-xs">{detail.replace(/\s+/g, " ")}</span>
+                    </button>
+                  </TableCell>
+                </TableRow>
+                {open && <TableRow><TableCell colSpan={4} className="bg-muted/40"><pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words p-2 font-mono text-xs">{detail}</pre></TableCell></TableRow>}
+              </Fragment>
+            })}
+          </TableBody>
+        </Table>
+      </div>
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-sm text-muted-foreground">{rows.length} event{rows.length === 1 ? "" : "s"}{shownFilters.length ? " matching the filters" : ""}</p>
+        {query.hasNextPage && <Button variant="secondary" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{query.isFetchingNextPage ? "Loading…" : "Load more"}</Button>}
+      </div>
+    </>}
+      {nextPageError && <div role="alert" className="flex items-center gap-3 text-sm"><span>Couldn’t load more audit activity.</span><Button variant="outline" size="sm" onClick={() => void query.fetchNextPage()}>Retry</Button></div>}
+    {exporting && <ExportDialog path={exportPath} close={() => setExporting(false)} />}
+  </>
 }
 
 export function AuditPage() {
-  return <>
-    <PageHeader title="Audit log" description="Every app registration, ceiling change and role write across the system. Newest first, last 200." />
-    <AuditTable rows={useAtomValue(auditAtom)} />
-  </>
+  return <AuditLog title="Audit log" description="Who changed access control, and when." />
 }
 
 export function OrgAuditPage({ orgId }: { orgId: string }) {
-  const me = useMe()
-  const org = me.orgs.find((o) => o.id === orgId)
-  const allowed = !!me.auditRead || (!!org && isOrgAdmin(org.role))
-  return <>
-    <PageHeader title="Audit log" description={`Membership, invitation, role and allowed-permission changes in ${org?.name ?? "this organization"}. Newest first, last 200.`} />
-    {allowed ? <OrgAuditRows orgId={orgId} /> : <p role="alert" className="text-sm">You don’t have permission to view this organization’s audit log.</p>}
-  </>
-}
-
-function OrgAuditRows({ orgId }: { orgId: string }) {
-  return <AuditTable rows={useAtomValue(orgAuditAtom(orgId))} />
+  return <AuditLog orgId={orgId} title="Audit log" description="Access-control changes in this organization." />
 }

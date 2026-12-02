@@ -5,7 +5,7 @@ import { guide } from "./guide.ts"
 
 export class Unauthorized extends Schema.TaggedError<Unauthorized>()("Unauthorized", { message: Schema.String }, { httpApiStatus: 401 }) {}
 export class Forbidden extends Schema.TaggedError<Forbidden>()("Forbidden", { message: Schema.String }, { httpApiStatus: 403 }) {}
-export class InvalidRequest extends Schema.TaggedError<InvalidRequest>()("InvalidRequest", { message: Schema.String }, { httpApiStatus: 400 }) {}
+export class InvalidRequest extends Schema.TaggedError<InvalidRequest>()("InvalidRequest", { message: Schema.String, code: Schema.optional(Schema.String) }, { httpApiStatus: 400 }) {}
 
 /** `{ "<resource>": ["<action>", ...] }`, e.g. `{ "box": ["read", "command"] }`. */
 export const PermissionMap = Schema.Record(Schema.String, Schema.Array(Schema.String))
@@ -40,7 +40,7 @@ export const Me = Schema.Struct({
   appRead: Schema.optional(Schema.Boolean),
   appManage: Schema.optional(Schema.Boolean),
   settingsRead: Schema.optional(Schema.Boolean),
-  auditRead: Schema.optional(Schema.Boolean),
+  auditRead: Schema.optional(Schema.Boolean), auditExport: Schema.optional(Schema.Boolean), auditPiiRead: Schema.optional(Schema.Boolean),
   orgRead: Schema.optional(Schema.Boolean), orgManage: Schema.optional(Schema.Boolean),
   userRead: Schema.optional(Schema.Boolean), userManage: Schema.optional(Schema.Boolean),
   staffManage: Schema.optional(Schema.Boolean),
@@ -69,6 +69,16 @@ export const RegisterApp = Schema.Struct({
 export const Ceiling = Schema.Struct({ everything: Schema.Boolean, permissions: Schema.Array(Schema.String) })
 export const SetCeiling = Schema.Struct({ permissions: PermissionMap })
 export const AuditEntry = Schema.Struct({ at: Schema.String, actor: Schema.String, what: Schema.String, detail: Schema.Unknown })
+export const AuditPage = Schema.Struct({ items: Schema.Array(AuditEntry), next: Schema.NullOr(Schema.String) })
+export const AuditQuery = Schema.Struct({
+  before: Schema.optional(Schema.String),
+  limit: Schema.optional(Schema.String),
+  from: Schema.optional(Schema.String),
+  to: Schema.optional(Schema.String),
+  actor: Schema.optional(Schema.String),
+  action: Schema.optional(Schema.String),
+  q: Schema.optional(Schema.String),
+})
 
 export class CurrentUser extends Context.Service<CurrentUser, {
   readonly id: string
@@ -109,10 +119,10 @@ export class ConsoleGroup extends HttpApiGroup.make("console")
       .annotate(OpenApi.Summary, "What an org may ever grant"),
     HttpApiEndpoint.put("setCeiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, payload: SetCeiling, success: Ceiling, error: Forbidden })
       .annotate(OpenApi.Summary, "Replace an org ceiling (platform admin)"),
-    HttpApiEndpoint.get("audit", "/v1/audit", { success: Schema.Array(AuditEntry), error: Forbidden })
-      .annotate(OpenApi.Summary, "Last 200 access-control changes (platform admin)"),
-    HttpApiEndpoint.get("orgAudit", "/v1/orgs/:orgId/audit", { params: OrgId, success: Schema.Array(AuditEntry), error: Forbidden })
-      .annotate(OpenApi.Summary, "Last 200 changes in one organization (its owners and admins, or platform audit readers)"),
+    HttpApiEndpoint.get("audit", "/v1/audit", { query: AuditQuery, success: AuditPage, error: [Forbidden, InvalidRequest] })
+      .annotate(OpenApi.Summary, "Filtered access-control changes, keyset-paged (platform admin)"),
+    HttpApiEndpoint.get("orgAudit", "/v1/orgs/:orgId/audit", { params: OrgId, query: AuditQuery, success: AuditPage, error: [Forbidden, InvalidRequest] })
+      .annotate(OpenApi.Summary, "Filtered changes in one organization, keyset-paged (its owners and admins, or platform audit readers)"),
   )
   .middleware(SessionAuth)
   .annotateMerge(OpenApi.annotations({
