@@ -90,7 +90,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if phone:
                     page.get_by_role("button", name="Toggle Sidebar").first.click()
                     expect(page.get_by_role("dialog", name="Sidebar")).to_be_visible()
-                return page.get_by_role("dialog", name="Sidebar") if phone else page.locator("[data-sidebar=sidebar-container]")
+                return page.get_by_role("dialog", name="Sidebar") if phone else page.locator("[data-slot=sidebar-container]")
 
             def close_sidebar():
                 if phone:
