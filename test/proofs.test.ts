@@ -723,6 +723,14 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
   const ceiling = await q<{resource:string;action:string}>(`select resource,action from acl_org_ceiling where org_id=$1`,[pin])
   const write = (path: string, body: unknown, jar = actor, method = "PATCH", origin = ORIGIN, signal?: AbortSignal) => req(host,path,{jar,method,signal,headers:{...json(0),origin},body:JSON.stringify(body)})
   const user = `/v1/engine/users/${id}`
+  // The platform must always keep a usable owner (noov_owner_invariant), or no member change in it can commit. The full
+  // suite inherits one from the bootstrap proof; the step-up CI shard runs this proof alone, so seed one here.
+  const usable = await q(`select 1 from member m join passkey p on p."userId"=m."userId" where m."organizationId"=$1 and m.role ~ '(^|,)platform_owner(,|$)'`,[pin])
+  if (!usable.length) {
+    const keeper = await cli("user", `keeper-${randomBytes(4).toString("hex")}@noov.test`, "Fixture Owner")
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), keeper, randomUUID()])
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, keeper])
+  }
   try {
     await qa(`update member set role='platform_owner' where id=$1`,[member.id])
     await cli("ceiling","noovoleum",JSON.stringify({"auth:user":["manage"],"auth:session":["revoke"],"auth:platform.staff":["manage"],"auth:developer.docs":["read"]}))
