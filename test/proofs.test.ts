@@ -1468,6 +1468,11 @@ describe("P6 reserved platform_* roles (§3.6, CONSOLE §0)", () => {
     expect(r.status).toBe(400)
     r = await post(owner, "invite-member", { organizationId: agr, email: "x@agrinas.test", role: "member, owner" })
     expect(r.status).toBe(400)
+    for (const role of ["member,", ",member", "member,,owner", ["member", ""], []] as unknown[]) {
+      expect((await post(owner, "update-member-role", { organizationId: agr, memberId: m, role })).status).toBe(400)
+      expect((await post(owner, "invite-member", { organizationId: agr, email: "empty-token@agrinas.test", role })).status).toBe(400)
+    }
+    expect(await q(`select 1 from invitation where email = 'empty-token@agrinas.test'`)).toEqual([])
     // addMember has no HTTP route (server-only); the organizationHooks gate covers it (here via the CLI path).
     await expect(cli("member", "agrinas", "owner@noov.test", "platform_admin")).rejects.toThrow(/reserved_role/)
     expect((await q(`select count(*)::int n from "organizationRole" where role like 'platform%'`))[0].n).toBe(0)
@@ -6260,9 +6265,12 @@ describe("F2A owner invariant", () => {
     await qa(`insert into organization (id, name, slug, "createdAt", kind, status) values ($1,$2,$3,now(),'unit','active')`, [tenantId, `F2A tenant legacy ${hex}`, `f2a-legacy-${hex}`])
     await qaRepair(`alter table member drop constraint member_role_canonical`)
     try {
-      await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,' owner ',now())`, [randomUUID(), tenantId, u.id])
-      await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow(tenantId)
-      expect((await q<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [tenantId, u.id]))[0]!.role).toBe(" owner ")
+      for (const legacy of [" owner ", "\towner", "owner\n", "Owner"]) {
+        await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), tenantId, u.id, legacy])
+        await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow(tenantId)
+        expect((await q<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [tenantId, u.id]))[0]!.role).toBe(legacy)
+        await qaRepair(`delete from member where "organizationId"=$1`, [tenantId])
+      }
     } finally {
       await qaRepair(`delete from member where "organizationId"=$1`, [tenantId])
       await qaRepair(`delete from organization where id=$1`, [tenantId])

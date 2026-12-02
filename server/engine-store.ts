@@ -14,7 +14,7 @@ export async function migrateEngine(c: Reader = pool) {
         from public.member m
         where pin is null or m."organizationId"<>pin
         group by m."organizationId"
-        having bool_or(exists(select 1 from unnest(string_to_array(m.role,',')) x where btrim(x)='owner' and x<>'owner'))
+        having bool_or(exists(select 1 from unnest(string_to_array(m.role,',')) x where x<>'owner' and regexp_replace(lower(x),'[^a-z0-9_-]','','g')='owner'))
           and not bool_or(exists(select 1 from unnest(string_to_array(m.role,',')) x where x='owner'))
       ) lost;
       if bad_orgs is not null then

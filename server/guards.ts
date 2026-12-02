@@ -480,8 +480,9 @@ async function roleNameGuard(ctx: Ctx) {
     if (reserved(names)) throw forbidden("reserved_role: platform_* roles are defined in code")
   }
   if (ctx.path === "/organization/update-member-role" || ctx.path === "/organization/invite-member") {
-    const roles = roleList(body.role)
-    for (const role of roles) if (!ROLE_NAME.test(role)) throw new APIError("BAD_REQUEST", { message: "role outside canonical comma-token grammar" })
+    // Raw admission splits without dropping empty segments: "a,", ",a", "a,,b" and ["a",""] are refused here, not at the CHECK.
+    const roles = (Array.isArray(body.role) ? body.role : [body.role]).flatMap((x) => String(x ?? "").split(","))
+    if (!roles.length || roles.some((role) => !ROLE_NAME.test(role))) throw new APIError("BAD_REQUEST", { message: "role outside canonical comma-token grammar" })
     await assertAssignable(orgId, roles)
   }
 }
