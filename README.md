@@ -1,6 +1,6 @@
 # F4 audit screenshots
 
-Same synthetic fixtures in every pair. Before is merge-base `09a3d16` (the merged PR-68 main revision); after is PR head `432990373d25bc912e7d9a599d0c07ef917a94ca`. The audit UI is new/changed, so filter/detail/empty/export states are marked `n/a (new)`.
+Same synthetic fixtures in every pair. Before is merge-base `09a3d16` (the merged PR-68 main revision); after is PR head `a528806ca6717052366015abf9e3c3b3b277af93`. The audit UI is new/changed, so filter/detail/empty/export states are marked `n/a (new)`.
 
 ## Desktop light (1440px)
 
