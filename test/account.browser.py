@@ -210,6 +210,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state.update(accounts=[], passkeys=[{"id": "pk-only", "name": "YubiKey", "createdAt": "2026-10-04T08:00:00Z"}])
                 state.update(sso=False)
                 load()
+                # Only the email code left: nothing is removable, so no passkey is named that does not exist.
+                state.update(email=True, accounts=[], passkeys=[])
+                load()
+                expect(page.get_by_text("Your email code always works.", exact=False)).to_be_visible()
+                expect(page.get_by_text("is your only way to sign in", exact=False)).to_have_count(0)
+                state.update(email=False)
                 # ... and a linked account on its own is the same. A passkey added next to it frees it again.
                 state.update(accounts=[{"id": "acc-google", "providerId": "google"}], passkeys=[])
                 load()

@@ -94,7 +94,9 @@ function SignInMethods() {
   const loading = accounts.isPending || passkeys.isPending
   const last = loading || ways <= 1
   // Name the one way left, so "only way to sign in" always points at something on the page or in the account.
-  const only = live[0] ? (live[0].providerId === "credential" ? "Your password" : SOCIAL[live[0].providerId]?.label ?? "Noovoleum SSO") : "Your passkey"
+  // With only the email code left there is nothing here to remove, so nothing to explain (R-pr69-r2 n1).
+  const only = live[0] ? (live[0].providerId === "credential" ? "Your password" : SOCIAL[live[0].providerId]?.label ?? "Noovoleum SSO")
+    : passkeys.data?.length ? "Your passkey" : undefined
   return <section className="max-w-lg space-y-3 rounded-lg border p-4">
     <h2 className="font-semibold">Sign-in methods</h2>
     <p className="text-sm text-muted-foreground">{emailCode && "Your email code always works. "}Linked accounts must use the same email address as this account.</p>
@@ -131,7 +133,7 @@ function SignInMethods() {
           onConfirm={() => run(async () => { await call("/passkey/delete-passkey", { id: p.id }); await passkeys.refetch(); return "Passkey removed." })} />
       </li>)}
     </ul>
-    {!loading && ways <= 1 && <p role="status" className="text-sm text-muted-foreground">{only} is your only way to sign in, so it can't be removed. Add another method first.</p>}
+    {!loading && ways <= 1 && only && <p role="status" className="text-sm text-muted-foreground">{only} is your only way to sign in, so it can't be removed. Add another method first.</p>}
     <Notes done={done} error={error} />
   </section>
 }
