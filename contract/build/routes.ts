@@ -1,7 +1,8 @@
 // Generates contract/routes.json (CONSOLE §5). Run: bun contract/build/routes.ts   (CI fails on any diff.)
 //
 // Sources, in order: the pinned provider's endpoint table (server/auth.ts `auth.api`, every optional sign-in plugin
-// switched on so the table does not depend on the caller's env), its `disabledPaths`, the public listener's own routes
+// switched on so the table does not depend on the caller's env), its `disabledPaths` (plus the open-api plugin's
+// disableDefaultReference, which removes /reference the same way), the public listener's own routes
 // (`router.add` in server/main.ts), the typed /v1 API (shared/api.ts) and the engine's dispatch (server/engine.ts,
 // listed by hand below: it is not statically routable). Not inventoried: the loopback-only installer listener, the
 // SPA/static shell.
@@ -35,6 +36,10 @@ const { auth } = await import("../../server/auth.ts")
 type ProviderEndpoint = { path: string; options?: { method?: string | string[]; metadata?: { SERVER_ONLY?: boolean } } }
 const provider = Object.values(auth.api as Record<string, ProviderEndpoint>).filter((e) => typeof e?.path === "string")
 const disabled = new Set((auth.options as { disabledPaths?: string[] }).disabledPaths ?? [])
+// The open-api plugin drops its /reference page through its own option (server/auth.ts disableDefaultReference),
+// outside disabledPaths; on the wire it is a 404 like any disabled path.
+const plugins = (auth.options as { plugins: { id: string; options?: Record<string, unknown> }[] }).plugins
+if (plugins.find((p) => p.id === "open-api")?.options?.disableDefaultReference === true) disabled.add("/reference")
 const methodsOf = (e: ProviderEndpoint) => (Array.isArray(e.options?.method) ? e.options.method : [e.options?.method ?? "GET"])
 
 // ---- 2. the bridge's own rules and routes (server/main.ts) -------------------------------------------

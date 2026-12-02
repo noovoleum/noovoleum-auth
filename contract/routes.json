@@ -577,7 +577,7 @@
   {
     "method": "GET",
     "path": "/api/auth/reference",
-    "class": "public-canonical"
+    "class": "disabled"
   },
   {
     "method": "POST",
