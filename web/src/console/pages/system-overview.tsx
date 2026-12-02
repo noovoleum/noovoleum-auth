@@ -11,7 +11,7 @@ import { overviewAtom } from "../data"
 import type { PlatformOverview } from "../../../../shared/api.ts"
 
 type Overview = typeof PlatformOverview.Type
-type Fact = Overview["users"]
+type Fact = Overview[keyof Overview]
 const clock = (at: string) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
 
 function Tile({ icon: Icon, label, value, foot, fact }: { icon: LucideIcon; label: string; value: React.ReactNode; foot?: React.ReactNode; fact: Fact }) {
@@ -43,17 +43,20 @@ function Facts() {
         <span className="text-muted-foreground">{e.message}</span>
       </div>
     ))
-    .onSuccess((o) => (
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        <Tile icon={Users} label="Users" fact={o.users} value={o.users.value!.active}
-          foot={<p className="mt-1 text-xs text-muted-foreground tabular-nums">{o.users.value!.suspended} suspended</p>} />
-        <Tile icon={Building2} label="Organizations" fact={o.organizations} value={o.organizations.value!} />
-        <Tile icon={LayoutGrid} label="Registered apps" fact={o.apps} value={o.apps.value!} />
-        <Tile icon={Activity} label="Active sessions" fact={o.sessions} value={o.sessions.value!} />
-        <Tile icon={KeyRound} label="Signing keys" fact={o.keys} value={o.keys.value!.alg ? `${o.keys.value!.alg} · ${o.keys.value!.ageDays} d` : "none"}
-          foot={o.keys.value!.notBefore && <p className="mt-1 text-xs text-muted-foreground">newest not_before {new Date(o.keys.value!.notBefore).toLocaleString()}</p>} />
-      </div>
-    ))
+    .onSuccess((o) => {
+      const u = o.users.value, k = o.keys.value
+      return (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <Tile icon={Users} label="Users" fact={o.users} value={u && `${u.active}`}
+            foot={u && <p className="mt-1 text-xs text-muted-foreground tabular-nums">{u.suspended} suspended</p>} />
+          <Tile icon={Building2} label="Organizations" fact={o.organizations} value={o.organizations.value && o.organizations.value} />
+          <Tile icon={LayoutGrid} label="Registered apps" fact={o.apps} value={o.apps.value && o.apps.value} />
+          <Tile icon={Activity} label="Active sessions" fact={o.sessions} value={o.sessions.value && o.sessions.value} />
+          <Tile icon={KeyRound} label="Signing keys" fact={o.keys} value={k && (k.alg ? `${k.alg} · ${k.ageDays} d` : "none")}
+            foot={k && k.notBefore && <p className="mt-1 text-xs text-muted-foreground">newest not_before {new Date(k.notBefore).toLocaleString()}</p>} />
+        </div>
+      )
+    })
     .render()
 }
 
