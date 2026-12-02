@@ -59,7 +59,15 @@ const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
     // A fault in the SSO-domain row or its read hides only the SSO button (fail closed: an empty list would mean
     // everyone); email, social and passkey discovery never depend on that row.
     let sso = ssoEnabled, domains: string[] = []
-    try { domains = await effectiveSsoDomains(pool) }
+    try {
+      // ponytail: fixed 750 ms budget for the domains read; make it configurable if production latency needs it.
+      // A stalled read degrades exactly like a rejected one: SSO hidden for this response, everything else normal.
+      let timer: ReturnType<typeof setTimeout>
+      domains = await Promise.race([
+        effectiveSsoDomains(pool).finally(() => clearTimeout(timer)),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("sso domains read timed out")), 750) }),
+      ])
+    }
     catch (e) { sso = false; console.error("sso email domains unreadable; hiding SSO for this response:", e instanceof Error ? e.message : "unknown") }
     return { issuer, sso, ssoProvider, emailCode: !!emailFrom, emailMagicLink: !!emailFrom,
       ssoDomains: domains, social: socialSignIn, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl }

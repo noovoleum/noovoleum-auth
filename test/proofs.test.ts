@@ -6338,6 +6338,7 @@ describe("F2A owner invariant", () => {
     expect(await memberOf(u.id)).toEqual([])
     expect(await probe([u.id])).toEqual(before)
   }, 90_000)
+})
 
 describe("F3D security settings", () => {
   const port = PORT + 7300, base = `http://127.0.0.1:${port}`
@@ -6394,7 +6395,7 @@ describe("F3D security settings", () => {
       await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), pin, id, role])
     const spawn = (portN: number, ssoEnv: Record<string, string>) => {
       const pinned: Record<string, string | undefined> = { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(portN),
-        AUTH_EMAIL_FROM: "noreply@auth.test", SSO_EMAIL_DOMAINS: env2.join(","), AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses!.port}`,
+        AUTH_EMAIL_FROM: "noreply@auth.test", SSO_EMAIL_DOMAINS: [...env2].reverse().join(",") /* deliberately unsorted: the boot list is normalized at load (E1) */, AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses!.port}`,
         AWS_ENDPOINT_URL: `http://127.0.0.1:${ses!.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }
       // SSO provider variables are pinned by absence: a set-but-empty variable counts as environment configuration.
       for (const k of ["ZITADEL_ISSUER", "ZITADEL_CLIENT_ID", "ZITADEL_CLIENT_SECRET", "AUTHENTIK_ISSUER", "AUTHENTIK_CLIENT_ID", "AUTHENTIK_CLIENT_SECRET"]) delete pinned[k]
@@ -6513,8 +6514,9 @@ describe("F3D security settings", () => {
     // No proof at all.
     const missing = await patchSettings({ key, value: target, expected: env2 })
     expect([missing.status, (await missing.json()).code]).toEqual([403, "step_up_required"])
-    // A wrong proof.
-    const bad = await patchSettings({ key, value: target, expected: env2, method: "email", code: "000000" })
+    // A wrong proof, derived from the issued one so the random fixture can never issue it by chance.
+    const wrong = String((Number(code[0]) + 1) % 10) + code.slice(1)
+    const bad = await patchSettings({ key, value: target, expected: env2, method: "email", code: wrong })
     expect([bad.status, (await bad.json()).code]).toEqual([403, "step_up_failed"])
     expect(await stored()).toEqual([])
     // A read-only key with a valid, unspent proof: 400 invalid_setting, and the proof still works afterwards.
@@ -6532,6 +6534,9 @@ describe("F3D security settings", () => {
   test("a no-op write returns unchanged before step-up and needs no proof", async () => {
     const audits = () => q<{ n: number }>(`select count(*)::int n from acl_audit where what='settings.updated' and detail->>'key'=$1`, [key])
     const beforeCount = (await audits())[0]!.n
+    // A read-only actor gets exactly 403 even for a no-op body: capability gates before any value is read.
+    const auditorNoop = await patchSettings({ key, value: env2, expected: env2 }, auditorJar)
+    expect([auditorNoop.status, (await auditorNoop.json()).code]).toEqual([403, "forbidden"])
     const r = await patchSettings({ key, value: ["staff.example", "noovoleum.example"], expected: env2 })
     expect([r.status, (await r.json()).unchanged]).toEqual([200, true])
     expect(await stored()).toEqual([]) // no row written for the environment value already in effect
@@ -6548,7 +6553,8 @@ describe("F3D security settings", () => {
     const conflict = await stale.json()
     expect(conflict.code).toBe("setting_changed")
     expect(conflict.current).toEqual(["alpha.example", "staff.example"])
-    // The conflict happened before the proof was spent: the same mailed code still works.
+    // The conflict is decided before step-up: neither the shared attempt budget nor the proof was touched.
+    expect(await attempts()).toEqual([])
     const live = await liveCode()
     expect(live.length).toBeGreaterThan(0)
     const written = await patchSettings({ key, value: ["beta.example"], expected: ["alpha.example", "staff.example"], method: "email", code: mailedCode() })
@@ -6560,8 +6566,8 @@ describe("F3D security settings", () => {
     await qa(`create or replace function f3d_fail_audit() returns trigger language plpgsql as $$ begin raise exception 'f3d forced audit failure'; end $$`)
     await qa(`drop trigger if exists f3d_fail_audit on acl_audit`)
     await qa(`create trigger f3d_fail_audit before insert on acl_audit for each row execute function f3d_fail_audit()`)
+    const code = await freshProof()
     try {
-      const code = await freshProof()
       const r = await patchSettings({ key, value: ["gamma.example"], expected: env2, method: "email", code })
       expect(r.status).toBeGreaterThanOrEqual(500)
       expect(await stored()).toEqual([]) // the write rolled back
@@ -6570,7 +6576,7 @@ describe("F3D security settings", () => {
       await qa(`drop trigger if exists f3d_fail_audit on acl_audit`)
       await qa(`drop function if exists f3d_fail_audit()`)
     }
-    const control = await patchSettings({ key, value: ["gamma.example"], expected: env2, method: "email", code: await freshProof() })
+    const control = await patchSettings({ key, value: ["gamma.example"], expected: env2, method: "email", code })
     expect(control.status).toBe(200)
   })
 
@@ -6587,7 +6593,9 @@ describe("F3D security settings", () => {
     const healthy = await (await req(A_HOST, "/v1/meta")).json()
     await seed(["zz.example", "aa.example"]) // valid domains, but not the canonical sorted form
     expect((await getSettings(jar)).status).toBe(503)
-    const degraded = await (await req(A_HOST, "/v1/meta")).json()
+    const degradedRes = await req(A_HOST, "/v1/meta")
+    expect(degradedRes.status).toBe(200)
+    const degraded = await degradedRes.json()
     expect(degraded.sso).toBe(false)
     expect(degraded.emailCode).toBe(healthy.emailCode)
     expect(degraded.social).toEqual(healthy.social)
@@ -6598,7 +6606,7 @@ describe("F3D security settings", () => {
 
   test("domain policy: ASCII-only, punycode A-labels canonical, wildcards and trailing dots rejected", async () => {
     const code = await freshProof()
-    for (const value of [["bücher.example"], ["xn--"], ["a.example."]]) {
+    for (const value of [["bücher.example"], ["\u212a.example"], ["xn--"], ["xn--a.example"], ["a.example."]]) {
       const r = await patchSettings({ key, value, expected: env2, method: "email", code })
       expect([r.status, (await r.json()).code]).toEqual([400, "invalid_setting_value"])
     }
@@ -6606,5 +6614,78 @@ describe("F3D security settings", () => {
     const written = await patchSettings({ key, value: ["xn--bcher-kva.example", "example.xn--p1ai"], expected: env2, method: "email", code })
     expect(written.status).toBe(200)
     expect((await stored())[0]?.value).toEqual(["example.xn--p1ai", "xn--bcher-kva.example"])
+  })
+
+  test("an invalid SSO_EMAIL_DOMAINS boot list refuses to boot", async () => {
+    // Env configuration fails closed like any other bad env: the server never starts serving.
+    const badPort = port + 2
+    const badEnv: Record<string, string> = { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(badPort), SSO_EMAIL_DOMAINS: "bücher.example",
+      AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses!.port}`,
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses!.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }
+    for (const k of ["ZITADEL_ISSUER", "ZITADEL_CLIENT_ID", "ZITADEL_CLIENT_SECRET", "AUTHENTIK_ISSUER", "AUTHENTIK_CLIENT_ID", "AUTHENTIK_CLIENT_SECRET"]) delete badEnv[k]
+    const bad = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: badEnv, stdout: "ignore", stderr: "ignore" })
+    try {
+      for (let n = 0; n < 50 && bad.exitCode === null; n++) await Bun.sleep(100)
+      expect(bad.exitCode).not.toBeNull()
+      expect(bad.exitCode).not.toBe(0)
+      expect(await fetch(`http://127.0.0.1:${badPort}/healthz`).then((r) => r.ok).catch(() => false)).toBe(false)
+    } finally { bad.kill() }
+  })
+
+  test("/v1/meta cannot hang on the domains read: a stalled read degrades to sso:false within two seconds", async () => {
+    const healthy = await (await req(A_HOST, "/v1/meta")).json()
+    const blocker = await db.connect()
+    try {
+      await blocker.query("begin")
+      await blocker.query("lock table auth_settings in access exclusive mode")
+      const started = Date.now()
+      const r = await req(A_HOST, "/v1/meta", { signal: AbortSignal.timeout(5000) } as never)
+      const elapsed = Date.now() - started
+      expect(r.status).toBe(200)
+      const meta = await r.json()
+      expect(meta.sso).toBe(false)
+      expect(meta.ssoDomains).toEqual([])
+      expect(meta.emailCode).toBe(healthy.emailCode)
+      expect(meta.social).toEqual(healthy.social)
+      expect(meta.accessTokenTtlSeconds).toBe(healthy.accessTokenTtlSeconds)
+      expect(elapsed).toBeLessThan(2000)
+    } finally { await blocker.query("rollback").catch(() => {}); blocker.release() }
+    // The lock is gone: the read is healthy again.
+    expect((await (await req(A_HOST, "/v1/meta")).json()).sso).toBe(true)
+  })
+
+  test("a concurrent same-edit race returns unchanged under the lock: no audit row, no proof spent", async () => {
+    // Drive the locked-path race deterministically: a fixture transaction holds the ACL fence, so the PATCH
+    // blocks inside step-up (after its unlocked read) until the fixture's own write of the same value commits.
+    // The fixture write is uncommitted while the unlocked read runs, so the read always sees the seeded list.
+    await seed(["aardvark.example"])
+    const audits = () => q<{ n: number }>(`select count(*)::int n from acl_audit where what='settings.updated' and detail->>'key'=$1`, [key])
+    const beforeCount = (await audits())[0]!.n
+    const code = await freshProof()
+    const fence = await db.connect()
+    try {
+      await fence.query("begin")
+      await fence.query("select set_config('noov.actor', 'test:fixture', true)")
+      await fence.query("select revision from acl_revision where one for update")
+      const pending = patchSettings({ key, value: ["behemoth.example"], expected: ["aardvark.example"], method: "email", code })
+      // Wait until the PATCH is visibly blocked on the fence: then its unlocked read has definitely finished.
+      let blocked = false
+      for (let n = 0; n < 100 && !blocked; n++) {
+        blocked = (await q<{ n: number }>(`select count(*)::int n from pg_locks where locktype in ('tuple','transactionid') and not granted`, []))[0]!.n > 0
+        if (!blocked) await Bun.sleep(50)
+      }
+      expect(blocked).toBe(true)
+      // A concurrent operator applies the same edit. Committed only now, it lands between the two reads.
+      await fence.query(`insert into auth_settings(key,value,updated_by) values($1,$2,'f3d-race') on conflict(key) do update set value=excluded.value`, [key, JSON.stringify(["behemoth.example"])])
+      await fence.query("commit")
+      const r = await pending
+      expect([r.status, (await r.json()).unchanged]).toEqual([200, true])
+    } finally { fence.release() }
+    expect((await audits())[0]!.n).toBe(beforeCount) // no settings.updated row for the raced write
+    expect((await stored())[0]?.value).toEqual(["behemoth.example"])
+    // The proof was never spent: the same issuance still completes a real write.
+    const written = await patchSettings({ key, value: ["caribou.example"], expected: ["behemoth.example"], method: "email", code })
+    expect(written.status).toBe(200)
+    expect((await stored())[0]?.value).toEqual(["caribou.example"])
   })
 })

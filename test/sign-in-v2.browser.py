@@ -334,6 +334,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 email.press("Enter")
                 email.fill("staff@noovoleum.com")
                 expect(sso).to_be_enabled()
+                # An internationalized typed address matches the stored punycode A-label form (and vice versa never).
+                meta["ssoDomains"] = ["xn--bcher-kva.example"]
+                page.reload()
+                email.fill("staff@xn--bcher-kva.example")
+                expect(sso).to_be_enabled()
+                email.fill("staff@bücher.example")
+                expect(sso).to_be_enabled()
+                email.fill("staff@BÜCHER.EXAMPLE")  # case folding stays, since DNS ignores case
+                expect(sso).to_be_enabled()
+                meta["ssoDomains"] = ["noovoleum.com"]
+                page.reload()
+                email.fill("staff@noovoleum.com")
+                expect(sso).to_be_enabled()
                 email.press("Enter")
                 expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
                 assert posts[n:] == [("/api/auth/sign-in/social", {

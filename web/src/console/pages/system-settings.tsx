@@ -54,7 +54,8 @@ const problemMessage = (status: number, code?: string) => {
 
 async function request<A>(url: string, options?: RequestInit): Promise<A> {
   const res = await fetch(url, { ...options, cache: "no-store", redirect: "error", headers: { accept: "application/json", ...(options?.body ? { "content-type": "application/json" } : {}) } })
-  const body = await res.json().catch(() => ({})) as { code?: string; detail?: string }
+  const parsed = await res.json().catch(() => ({})) as unknown
+  const body = (parsed && typeof parsed === "object" ? parsed : {}) as { code?: string; detail?: string }
   if (!res.ok) throw new HttpError(res.status, body.code, problemMessage(res.status, body.code), body as Record<string, unknown>)
   return body as A
 }
@@ -75,6 +76,12 @@ function valueText(value: SettingValue, type: SecuritySetting["type"]) {
 }
 
 const appliesText = { live: "Applies live", "next-sign-in": "Applies at next sign-in", restart: "Applies after restart" } as const
+/** The only live setting is SSO domain display, and it is editable only while the federation is mounted. Live but
+ *  not editable means inactive: the row must not suggest anyone sees SSO or that a change is staged. */
+const inactive = (setting: SecuritySetting) => setting.applies === "live" && !setting.editable
+const effectiveText = (setting: SecuritySetting) =>
+  inactive(setting) && Array.isArray(setting.effective) && setting.effective.length === 0 ? "None" : valueText(setting.effective, setting.type)
+const appliesLabel = (setting: SecuritySetting) => inactive(setting) ? "Inactive until SSO is enabled" : appliesText[setting.applies]
 const sourceText = { database: "database", environment: "environment", default: "server default", code: "this build" } as const
 const DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 
@@ -142,11 +149,11 @@ function SettingCard({ setting, onEdit }: { setting: SecuritySetting; onEdit?: (
   const rows: [string, ReactNode][] = [
     ["Configured", valueText(setting.configured, setting.type)],
     ["Effective", <>
-      {valueText(setting.effective, setting.type)}
+      {effectiveText(setting)}
       {setting.pending && <Badge variant="secondary" className="ml-2">Pending</Badge>}
     </>],
     ["Source", sourceText[setting.source]],
-    ["When it applies", appliesText[setting.applies]],
+    ["When it applies", appliesLabel(setting)],
   ]
   return <li className="px-4 py-3">
     <SettingHeading setting={setting} noteId={noteId} />
@@ -171,10 +178,10 @@ function SettingRow({ setting, onEdit }: { setting: SecuritySetting; onEdit?: ()
       <div className="mt-1 text-xs text-muted-foreground">Source: {sourceText[setting.source]}</div>
     </TableCell>
     <TableCell className="whitespace-normal align-top">
-      <div className="[overflow-wrap:anywhere]">{valueText(setting.effective, setting.type)}</div>
+      <div className="[overflow-wrap:anywhere]">{effectiveText(setting)}</div>
       {setting.pending && <Badge variant="secondary" className="mt-2">Pending</Badge>}
     </TableCell>
-    <TableCell className="whitespace-normal align-top pr-4 text-muted-foreground">{appliesText[setting.applies]}</TableCell>
+    <TableCell className="whitespace-normal align-top pr-4 text-muted-foreground">{appliesLabel(setting)}</TableCell>
   </TableRow>
 }
 
@@ -196,7 +203,9 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
   const method = chosen && methods.includes(chosen) ? chosen : methods[0]
   const mail = useMailedCode("confirm")
   const domains = () => draft.split(/[\n,]+/).map((domain) => domain.trim().toLowerCase()).filter(Boolean)
-  const invalid = () => domains().some((domain) => !DOMAIN.test(domain)) || domains().length > 100
+  // ASCII is checked on the raw token before any folding: a non-ASCII letter must not lowercase into an ASCII one.
+  const invalid = () => draft.split(/[\n,]+/).map((domain) => domain.trim()).filter(Boolean).some((domain) => /[^\x00-\x7f]/.test(domain))
+    || domains().some((domain) => !DOMAIN.test(domain)) || domains().length > 100
   const run = async (fallback: string, f: () => Promise<void>) => {
     if (busy) return
     setBusy(true); setError("")

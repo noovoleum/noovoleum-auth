@@ -1,8 +1,7 @@
 // Security settings contract (CONSOLE §6): one code table, with the configured value, the value this
 // running stack honors, and the point at which a change applies. Database overrides are additive and
 // validated again on every read: unresolved or corrupt configuration fails closed instead of falling back.
-import { domainToASCII } from "node:url"
-import { accessTokenTtl, emailFrom, refreshTokenTtl, socialSignIn, ssoDomains, ssoEnabled, ssoProvider } from "./auth.ts"
+import { accessTokenTtl, emailFrom, normalizeSsoDomains, refreshTokenTtl, socialSignIn, ssoDomains, ssoEnabled, ssoProvider } from "./auth.ts"
 import { issuer } from "./keys.ts"
 import type { Reader } from "./db.ts"
 
@@ -92,32 +91,9 @@ const SECURITY_SETTINGS: Definition[] = [
   },
 ]
 
-/** Domain policy (documented in the settings UI): ASCII-only. Internationalized names are welcome in their
- *  punycode A-label (xn--) form, and an xn-- label is accepted only when it is its own canonical ASCII form.
- *  Wildcards, trailing dots and label shape rules are enforced; input is folded to lowercase. */
-const ASCII_SHAPE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/
-const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
-/** Normalize operator input: trim, lowercase, drop duplicates, sort, cap the list. Null means the input is invalid. */
-export function normalizeSsoDomains(value: unknown): string[] | null {
-  if (!Array.isArray(value) || value.length > 100) return null
-  const out: string[] = []
-  for (const item of value) {
-    if (typeof item !== "string") return null
-    if (!normalizeDomain(item)) return null
-    const domain = normalizeDomain(item)!
-    if (!out.includes(domain)) out.push(domain)
-  }
-  return out.sort()
-}
-function normalizeDomain(raw: string): string | null {
-  const domain = raw.trim().toLowerCase()
-  if (!domain || /[^\x00-\x7f]/.test(domain)) return null // use the punycode (xn--) form
-  if (!ASCII_SHAPE.test(domain) || domain.includes("..") || domain.endsWith(".")) return null
-  const labels = domain.split(".")
-  if (labels.length < 2 || labels.some((label) => !LABEL.test(label))) return null
-  if (labels.some((label) => label.startsWith("xn--")) && domainToASCII(domain) !== domain) return null
-  return domain
-}
+// The domain policy and normalizer live in auth.ts (the boot list is normalized there at load); re-exported here
+// so the settings engine and its proofs share one canonical form.
+export { normalizeSsoDomains }
 /** Database state must already be normalized; unknown state is never repaired silently. */
 function storedSsoDomains(value: unknown): string[] | null {
   const normalized = normalizeSsoDomains(value)
@@ -153,7 +129,9 @@ export async function securitySettings(c: Reader): Promise<SecuritySetting[]> {
     const effective = definition.key === SSO_DOMAINS_KEY
       ? (ssoEnabled ? configured : [])
       : definition.applies === "live" ? configured : definition.effective
-    return { ...definition, configured, effective, source, pending: JSON.stringify(configured) !== JSON.stringify(effective) }
+    // With SSO off the row is inactive: the empty effective list is not a staged change, so nothing is pending.
+    const inactive = definition.key === SSO_DOMAINS_KEY && !ssoEnabled
+    return { ...definition, configured, effective, source, pending: !inactive && JSON.stringify(configured) !== JSON.stringify(effective) }
   })
 }
 

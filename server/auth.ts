@@ -8,6 +8,7 @@ import { admin, emailOTP, genericOAuth, jwt, openAPI, organization } from "bette
 import { oauthProvider } from "@better-auth/oauth-provider"
 import { passkey } from "@better-auth/passkey"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
+import { domainToASCII } from "node:url"
 import { pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
@@ -73,8 +74,41 @@ const sessionPlugin = {
 
 /** Sign-in codes by email (SIGNIN-V2): on only when a sender is configured. Invite-only: unknown addresses get no email. */
 export const emailFrom = env.AUTH_EMAIL_FROM
-/** Email domains that get the Noovoleum SSO button. Empty = always shown when SSO is configured. */
-export const ssoDomains = list(env.SSO_EMAIL_DOMAINS).map((d) => d.toLowerCase())
+/** Domain policy: ASCII-only. Internationalized names are welcome in their punycode A-label (xn--) form, and an
+ *  xn-- label is accepted only when it is its own canonical ASCII form. Sign-in matching converts the typed domain
+ *  with the same IDNA rules; case folding stays because DNS ignores case. */
+const ASCII_SHAPE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/
+const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+function normalizeDomain(raw: string): string | null {
+  if (/[^\x00-\x7f]/.test(raw)) return null // any non-ASCII input is rejected: use the punycode (xn--) form
+  const domain = raw.trim().toLowerCase()
+  if (!domain) return null
+  if (!ASCII_SHAPE.test(domain) || domain.includes("..") || domain.endsWith(".")) return null
+  const labels = domain.split(".")
+  if (labels.length < 2 || labels.some((label) => !LABEL.test(label))) return null
+  if (labels.some((label) => label.startsWith("xn--")) && domainToASCII(domain) !== domain) return null
+  return domain
+}
+/** Normalize operator input: ASCII check before any folding, then trim, lowercase, drop duplicates, sort, cap the list. Null means invalid. */
+export function normalizeSsoDomains(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length > 100) return null
+  const out: string[] = []
+  for (const item of value) {
+    if (typeof item !== "string") return null
+    const domain = normalizeDomain(item)
+    if (!domain) return null
+    if (!out.includes(domain)) out.push(domain)
+  }
+  return out.sort()
+}
+/** Email domains that get the Noovoleum SSO button. Empty = always shown when SSO is configured. Normalized once at
+ *  load so the environment list and a PATCHed list share one canonical form; an invalid list refuses to boot,
+ *  failing closed like any other bad environment configuration. */
+export const ssoDomains = (() => {
+  const normalized = normalizeSsoDomains(list(env.SSO_EMAIL_DOMAINS))
+  if (!normalized) throw new Error("SSO_EMAIL_DOMAINS must be a comma list of ASCII domain names; use the punycode (xn--) form for internationalized names")
+  return normalized
+})()
 let ses: SESv2Client | undefined
 /** One-time codes by email: `sign-in` and the step-up `confirmation` code (engine.ts). True when SES took the message. */
 export const sendCode = (email: string, otp: string, kind: "sign-in" | "confirmation" = "sign-in") =>

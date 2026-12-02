@@ -380,19 +380,27 @@ export async function engine(r: Request) {
         if (!value) return err(400,"invalid_setting_value")
         const expected = normalizeSsoDomains(b.expected)
         if (!expected) return err(400,"invalid_setting_value")
+        // Capability before any value read. The remaining race — manage revoked between this snapshot and the value
+        // reads — is accepted: it can produce a stale admission decision but can never authorise a write, because the
+        // step-up closure re-checks the permission under the lock before anything is spent or written.
         if (!await platformCapability(s.userId,"auth:settings:manage")) return err(403,"forbidden")
-        // A no-op needs no proof and writes nothing; the read happens outside the lock because a race here is
-        // harmless — a real write still checks the expected list under the lock.
+        // Decide before step-up, so a conflict or a no-op costs no attempt and no proof. The read happens outside the
+        // lock: a race here only moves the decision to the locked re-check below, never weakens it.
         const configured = async (c: Reader) => (await securitySettings(c)).find((item) => item.key === SSO_DOMAINS_KEY)?.configured as string[] | undefined
         const outside = await readSnapshot(configured)
-        if (outside !== undefined && JSON.stringify(outside) === JSON.stringify(value)) return reply({ unchanged: true })
+        if (outside !== undefined) {
+          if (JSON.stringify(outside) !== JSON.stringify(expected)) throw new ManifestError(409, "setting_changed", "setting_changed", { current: outside })
+          if (JSON.stringify(outside) === JSON.stringify(value)) return reply({ unchanged: true })
+        }
         if (!ssoEnabled) return err(409,"sso_disabled")
         const verify = await stepUp(s.userId,s.id,"auth:settings:manage",b.method,b.code)
         return transaction(async (c) => {
           const before = await configured(c)
           if (before === undefined) return err(404,"not_found")
-          // Optimistic concurrency: the editor proves it saw this list. The conflict is returned before the proof
-          // is spent, so a stale draft never consumes a code.
+          // Re-check both decisions under the lock. Equality first: a concurrent operator may have applied this very
+          // edit — then there is nothing to write and nothing to audit, and the proof stays unspent. An attempt
+          // charged by the step-up verification that already ran is accepted in this race window.
+          if (JSON.stringify(before) === JSON.stringify(value)) return reply({ unchanged: true })
           if (JSON.stringify(before) !== JSON.stringify(expected)) throw new ManifestError(409, "setting_changed", "setting_changed", { current: before })
           await verify(c)
           await writeSsoDomains(c,`user:${s.userId}`,value)

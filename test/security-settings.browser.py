@@ -115,6 +115,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(status=400, content_type="application/problem+json", body=json.dumps({"code": "invalid_setting"}))
                 if any(not isinstance(d, str) or "." not in d or d == "rejected.example" for d in body["value"]):
                     return r.fulfill(status=400, content_type="application/problem+json", body=json.dumps({"code": "invalid_setting_value"}))
+                if "null-body.example" in body["value"]:
+                    return r.fulfill(status=400, content_type="application/problem+json", body="null")
                 if sorted(body.get("value", [])) == sorted(state["domains"]):
                     return r.fulfill(json={"unchanged": True})
                 if body.get("expected") != state["domains"]:
@@ -224,7 +226,29 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(dialog.get_by_role("alert").filter(has_text="That code isn’t right. Check it and try again.")).to_be_visible()
             expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
 
+            # 5b. A 400 that is not a draft verdict — even with a null JSON body — closes generically instead of
+            # blaming the input or hanging in the confirm step.
+            dialog.get_by_role("button", name="Cancel").click()
+            expect(dialog).to_have_count(0)
+            page.get_by_role("button", name="Edit domains").click()
+            dialog = page.get_by_role("dialog")
+            box = dialog.get_by_label("Email domains")
+            box.fill("null-body.example")
+            dialog.get_by_role("button", name="Continue").click()
+            expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
+            dialog.get_by_label("Email code", exact=True).press_sequentially("424242")
+            expect(dialog).to_have_count(0)
+            expect(page.get_by_text("Could not complete the request.").first).to_be_visible()
+            assert not errors, errors  # in particular: no TypeError from decoding the null body
+
             # 6. The right code writes, refetches the table (database source) and closes with a toast.
+            page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
+            page.get_by_role("button", name="Edit domains").click()
+            dialog = page.get_by_role("dialog")
+            box = dialog.get_by_label("Email domains")
+            box.fill("nusantara.example, noovoleum.example")
+            dialog.get_by_role("button", name="Continue").click()
+            expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
             dialog.get_by_label("Email code", exact=True).press_sequentially("424242")
             expect(dialog).to_have_count(0)
             expect(page.get_by_text("SSO email domains updated. Applies live.").first).to_be_visible()

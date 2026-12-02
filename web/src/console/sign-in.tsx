@@ -192,8 +192,14 @@ export function SignIn() {
     return () => clearTimeout(t)
   }, [wait])
 
+  // Matching converts the typed domain to its punycode A-label form (the same IDNA rules the server enforces),
+  // so an internationalized address matches the stored xn-- form; case folding stays because DNS ignores case.
+  const domainOf = (address: string) => {
+    const raw = address.trim().toLowerCase().split("@")[1] ?? ""
+    try { return new URL(`http://${raw}`).hostname } catch { return raw }
+  }
   const canSso = (address: string) => !forced && !!m?.sso &&
-    (!m.ssoDomains?.length || m.ssoDomains.includes(address.trim().toLowerCase().split("@")[1] ?? ""))
+    (!m.ssoDomains?.length || m.ssoDomains.includes(domainOf(address)))
   const ssoHere = canSso(email)
   const social = forced ? undefined : m?.social
   const go = (next: Step) => { setError(undefined); setStep(next) }
