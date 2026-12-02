@@ -10,7 +10,7 @@ import { getMigrations } from "better-auth/db/migration"
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoDomains, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
-import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens } from "./acl.ts"
+import { ManifestError, getManifest, audit, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens } from "./acl.ts"
 import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
@@ -589,7 +589,7 @@ const boot = Effect.promise(async () => {
   const ddl = env.RUN_MIGRATIONS !== "0"
   if (ddl) await (await getMigrations(auth.options)).runMigrations()
   await asActor({ actor: "system", op: "boot", system: true }, async () => {
-    if (ddl) { await migrate(); await prepareInstallation(); await migrateKeys(); await seedResources(); await grantRuntime() }
+    if (ddl) { await migrate(); await prepareInstallation(); await migrateKeys(); await seedResources() }
     await requireRestrictedRole()
     await requirePlatformOrg()
     await requireIdTokenKey()

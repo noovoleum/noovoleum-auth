@@ -13,7 +13,7 @@ import { getMigrations } from "better-auth/db/migration"
 import { generateRandomString } from "better-auth/crypto"
 import { auth, seedResources } from "./auth.ts"
 import { asActor, pool } from "./db.ts"
-import { migrate, loadCatalog, setCeiling, setPlatformOrg, grantRuntime, requireRestrictedRole, ORG_KINDS, assertPlatformOwners, platformOrgId, roleTokens } from "./acl.ts"
+import { migrate, loadCatalog, setCeiling, setPlatformOrg, requireRestrictedRole, ORG_KINDS, assertPlatformOwners, platformOrgId, roleTokens } from "./acl.ts"
 import { addKey, migrateKeys, origin } from "./keys.ts"
 import { hashSecret } from "./guards.ts"
 import { provisionAppFromCLI } from "./engine.ts"
@@ -31,7 +31,6 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     if (cmd === "migrate") await prepareInstallation()
     await migrateKeys()
     await seedResources()
-    await grantRuntime()
   }
   await loadCatalog()
   const one = async (sql: string, v: string) => (await pool.query<{ id: string }>(sql, [v])).rows[0]?.id ?? (() => { throw new Error(`not found: ${v}`) })()

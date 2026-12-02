@@ -25,6 +25,7 @@ export const roles = {
 }
 const builtin = new Set(Object.keys(defaultStatements))
 /** Canonical stored member roles: comma-separated exact tokens. Input validation rejects whitespace before storage. */
+// Stored roles use exact comma splitting: admission never repairs whitespace or case, and readers never trim tokens.
 export const roleTokens = (role: string) => role.split(",").filter(Boolean)
 
 // ---- platform org + platform roles (CONSOLE §0, M7/B1) -------------------------------------------------------------
@@ -96,7 +97,10 @@ export async function requirePlatformOrg() {
 }
 
 export async function migrate() {
-  await pool.query(`
+  const client = await pool.connect()
+  try {
+    await client.query("begin")
+    await client.query(`
     create table if not exists acl_app (app text primary key, audience text unique not null, updated_at timestamptz not null default now());
     create table if not exists acl_permission (app text not null references acl_app on delete cascade, resource text not null, action text not null, primary key (resource, action));
     create table if not exists acl_org_ceiling (org_id text not null, resource text not null, action text not null, primary key (org_id, resource, action));
@@ -141,17 +145,23 @@ export async function migrate() {
     create trigger noov_key_truncate before truncate on signing_key for each statement execute function noov_key_identity();
     drop trigger if exists noov_key_truncate on signing_key_rsa;
     create trigger noov_key_truncate before truncate on signing_key_rsa for each statement execute function noov_key_identity();`)
-  await asActor({ actor: "system:migration", op: "db.migrate" }, () => migrateEngine())
-  await pool.query(AUDIT_TRIGGERS)
+    await asActor({ actor: "system:migration", op: "db.migrate" }, () => migrateEngine(client))
+    await client.query(AUDIT_TRIGGERS)
   // System-owned capabilities are code-defined, never an application-supplied manifest.
-  await pool.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin])
-  for (const p of PLATFORM_ROLES.platform_owner!) await pool.query(`insert into acl_permission(app,resource,action) values('auth',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
-  // §3.4 org tree columns (Better Auth additionalFields, input: false): DB defaults + backfill for pre-existing rows.
-  await pool.query(`alter table organization alter column kind set default 'partner', alter column status set default 'active'`)
-  await pool.query(`update organization set kind = 'partner' where kind is null`)
-  await pool.query(`update organization set status = 'active' where status is null`)
-  await pool.query(`update organization set kind = 'platform' where id = (select org_id from noov_platform) and kind is distinct from 'platform'`)
-  await pool.query(`update "organizationRole" set "appliesToDescendants" = false where "appliesToDescendants" is null`)
+    await client.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin])
+    for (const p of PLATFORM_ROLES.platform_owner!) await client.query(`insert into acl_permission(app,resource,action) values('auth',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
+    // §3.4 org tree columns (Better Auth additionalFields, input: false): DB defaults + backfill for pre-existing rows.
+    await client.query(`alter table organization alter column kind set default 'partner', alter column status set default 'active'`)
+    await client.query(`update organization set kind = 'partner' where kind is null`)
+    await client.query(`update organization set status = 'active' where status is null`)
+    await client.query(`update organization set kind = 'platform' where id = (select org_id from noov_platform) and kind is distinct from 'platform'`)
+    await client.query(`update "organizationRole" set "appliesToDescendants" = false where "appliesToDescendants" is null`)
+    await grantRuntime(client)
+    await client.query("commit")
+  } catch (e) {
+    await client.query("rollback").catch(() => {})
+    throw e
+  } finally { client.release() }
 }
 
 // CONSOLE §4.2: the change and its audit row commit together, by construction. The actor/op come from the
@@ -204,11 +214,11 @@ const AUDIT_TRIGGERS = `
  *  that runs migrate(); audit_event is INSERT/SELECT only. Signing keys are read-only to the runtime (review B1: JWKS
  *  publishes every stored row, so an INSERT grant would let runtime SQL authority add a trusted key); only the
  *  migration role writes them (bootstrap in migrate, `cli key rotate`). No-op when the runtime role IS the migration role (dev). */
-export async function grantRuntime() {
+export async function grantRuntime(c: Reader = pool) {
   const role = process.env.APP_DB_ROLE
   if (!role) return
   if (!/^[a-z_][a-z0-9_]{0,62}$/.test(role)) throw new Error("APP_DB_ROLE: bad role name")
-  await pool.query(`
+  await c.query(`
     grant usage on schema public to ${role};
     grant select, insert, update, delete on all tables in schema public to ${role};
     grant usage, select on all sequences in schema public to ${role};

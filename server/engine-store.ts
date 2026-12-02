@@ -1,12 +1,25 @@
-import { pool } from "./db.ts"
+import { pool, type Reader } from "./db.ts"
 
 /** Dense commit-ordered invalidation revision: the row lock is held until commit, not a sequence. */
-export async function migrateEngine() {
-  await pool.query(`
+export async function migrateEngine(c: Reader = pool) {
+  await c.query(`
     select set_config('noov.actor','system:migration',true), set_config('noov.op','db.migrate',true);
     do $$
-    declare r record; normalized text; over_cap int;
+    declare r record; normalized text; over_cap int; pin text; bad_orgs text;
     begin
+      select org_id into pin from public.noov_platform where one;
+      select string_agg(org, ', ') into bad_orgs
+      from (
+        select m."organizationId" org
+        from public.member m
+        where pin is null or m."organizationId"<>pin
+        group by m."organizationId"
+        having bool_or(exists(select 1 from unnest(string_to_array(m.role,',')) x where btrim(x)='owner' and x<>'owner'))
+          and not bool_or(exists(select 1 from unnest(string_to_array(m.role,',')) x where x='owner'))
+      ) lost;
+      if bad_orgs is not null then
+        raise exception 'owner invariant migration refuses tenant owner loss in orgs: %; repair non-canonical owner roles before migrating', bad_orgs;
+      end if;
       for r in select id,role from public.member loop
         select string_agg(token, ',' order by ord) into normalized
         from (
@@ -29,7 +42,10 @@ export async function migrateEngine() {
       end if;
     end $$;
   `)
-  await pool.query(`
+  // Flush deferred owner/tenant trigger events from the role backfill before ALTER TABLE; PostgreSQL refuses DDL
+  // on a table with pending trigger events even though the whole migration is one transaction.
+  await c.query("set constraints all immediate")
+  await c.query(`
     select set_config('noov.actor','system:migration',true), set_config('noov.op','db.migrate',true);
     alter table acl_app add column if not exists launch_url text;
     alter table acl_app add column if not exists registry_url text;
@@ -110,7 +126,7 @@ export async function migrateEngine() {
             and (select count(*) from public."twoFactor" t where t."userId"=u.id)=1
             and (select t.verified from public."twoFactor" t where t."userId"=u.id limit 1) is true
             and exists(select 1 from public.account a where a."userId"=u.id and
-              a."providerId"='credential' and a."accountId"=u.id and a.password is not null)))
+              a."providerId"='credential' and a."accountId"=u.id and a.password is not null and a.password<>'')))
         then m."userId" end)::int
       from public.member m join public."user" u on u.id=m."userId"
       where m."organizationId"=pin and exists(select 1 from unnest(string_to_array(m.role,',')) r where r='platform_owner')
@@ -119,6 +135,9 @@ export async function migrateEngine() {
       set search_path = pg_catalog, public, pg_temp as $$
     declare pin text; enrolled boolean; uid_new text; uid_old text; org_new text; org_old text; owners int; usable int; bumped int; touches boolean;
     begin
+      update public.acl_revision set revision=revision+1 where one;
+      get diagnostics bumped = row_count;
+      if bumped=0 then raise exception 'owner_invariant' using errcode='NO001'; end if;
       select org_id,owner_enrolled into pin,enrolled from public.noov_platform where one;
       if pin is null then return null; end if;
       if TG_TABLE_NAME = 'member' then
@@ -138,9 +157,6 @@ export async function migrateEngine() {
           and exists(select 1 from unnest(string_to_array(m.role,',')) r where r='platform_owner'));
       end if;
       if not touches then return null; end if;
-      update public.acl_revision set revision=revision+1 where one;
-      get diagnostics bumped = row_count;
-      if bumped=0 then raise exception 'owner_invariant' using errcode='NO001'; end if;
       select c.owners,c.usable into owners,usable from public.noov_count_platform_owners(pin) c;
       if owners>3 or (enrolled and usable<1) then raise exception 'owner_invariant' using errcode='NO001'; end if;
       if not enrolled and usable>=1 then
@@ -160,8 +176,9 @@ export async function migrateEngine() {
     create constraint trigger noov_owner_invariant after insert or delete or update of "userId",verified on "twoFactor" deferrable initially deferred for each row execute function noov_assert_platform_owners();
     drop trigger if exists noov_owner_invariant on account;
     create constraint trigger noov_owner_invariant after insert or delete or update of "userId","providerId","accountId",password on account deferrable initially deferred for each row execute function noov_assert_platform_owners();
-    -- ponytail: every factor or account write now serializes on this one fence row, the same cost user/member writes
-    -- already pay. If sign-in throughput ever shows contention, replace this with a per-user advisory fence.
+    -- ponytail: every factor or account write now serializes on this one fence row and advances its revision,
+    -- including non-owner writes, so RR handoffs cannot reuse a stale snapshot. If sign-in throughput ever shows
+    -- contention, replace this with a per-user advisory fence that still shares one quorum version.
     ${["passkey","twoFactor","account"].map((t) => `
       drop trigger if exists noov_invalidation_lock on "${t}";
       create trigger noov_invalidation_lock before insert or update or delete on "${t}" for each statement execute function noov_invalidation_lock();`).join("\n")}
