@@ -134,6 +134,9 @@ def main():
     reject(check_workflows, ci.replace('  hygiene:\n', '  hygiene:\n    permissions:\n      packages: write\n', 1), dev, prod)
     reject(check_workflows, ci.replace('          bun contract/build/routes.ts\n          git ls-files --error-unmatch contract/routes.json\n          git diff --exit-code contract/routes.json\n', '', 1), dev, prod)
     reject(check_workflows, ci.replace('          git diff --exit-code contract/routes.json\n', '', 1), dev, prod)
+    gate = ci[ci.index('      - name: Route inventory is current\n'):ci.index('      - name: Build full server and web\n')]
+    moved = ci.replace(gate, '', 1)
+    reject(check_workflows, moved.replace('\n  container:\n', '\n' + gate.rstrip('\n') + '\n  container:\n', 1), dev, prod)
     proofs = (root / 'test/proofs.test.ts').read_text()
     launch = next(l for l in proofs.splitlines() if 'await sh(["docker", "run"' in l)
     assert launch.count('PG_IMAGE') == 2 and 'postgres:16' not in launch

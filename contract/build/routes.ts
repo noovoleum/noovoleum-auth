@@ -86,7 +86,7 @@ const OURS: Record<string, Class> = {
   // The four metadata URLs the bridge owns (server/main.ts METADATA; OIDC-PARITY §2.3), in front of the provider's.
   "GET /api/auth/.well-known/openid-configuration": "public-canonical", "GET /.well-known/openid-configuration": "public-canonical",
   "GET /api/auth/.well-known/oauth-authorization-server": "public-canonical", "GET /.well-known/oauth-authorization-server/api/auth": "public-canonical",
-  "GET /v1/openapi.json": "public-canonical", // HttpApiBuilder openapiPath (server/main.ts)
+  "GET /v1/openapi.json": "public-canonical", // HttpApiBuilder openapiPath (server/main.ts; the key follows that option)
   // Public, signed-query pages of the sign-in flow; no session.
   "GET /v1/sign-in/cancel": "public-canonical",
   "GET /v1/consent-context": "public-v1", // the consent page's facts: session + signed offer, canonical host only
@@ -153,12 +153,13 @@ for (const key of Object.keys(PATTERNS)) if (!bridgeKeys.includes(key)) throw ne
 // Engine and openapiPath rows (the engine's concrete sub-routes sit behind the `* /v1/engine/*` pattern).
 for (const [key, klass] of Object.entries(OURS)) {
   const path = key.slice(key.indexOf(" ") + 1)
-  if (bridgeKeys.includes(key) || !/^\/v1\/(engine\/|developer\/(?:docs|design\/)|openapi\.json$)/.test(path)) continue
+  if (bridgeKeys.includes(key) || !/^\/v1\/(engine\/|developer\/(?:docs|design\/))/.test(path)) continue
   for (const segment of engineSegment(path)) if (key.includes("/engine/") && !engineSource.includes(`"${segment}"`)) throw new Error(`server/engine.ts has no branch "${segment}" for ${key}`)
   put(key, klass)
 }
 const openapiPath = /openapiPath: "([^"]+)"/.exec(mainSource)?.[1]
-if (!openapiPath || !used.has(`GET ${openapiPath}`)) throw new Error(`server/main.ts: openapiPath ${openapiPath} has no classified row`)
+if (!openapiPath) throw new Error("server/main.ts: openapiPath missing")
+put(`GET ${openapiPath}`, classify(`GET ${openapiPath}`))
 // Typed /v1 API: the contract object itself lists the routes; the class comes from the table.
 for (const e of typed) put(`${e.method} ${e.path}`, classify(`${e.method} ${e.path}`))
 // Provider: one row per method (some endpoints answer GET and POST).
@@ -174,7 +175,9 @@ for (const e of provider) for (const method of methodsOf(e)) {
 // Both declarations must start a line (a `//` comment or an indented string cannot), and an argument must BE the
 // binding. ponytail: a source-shape check, not a parser; that the shell is actually served is proven at runtime
 // (proofs GET / → 200 text/html; every browser suite deep-links SPA routes such as /system/users).
-const staticLayer = /^const (\w+) = HttpStaticServer\.layer\(\{(?:[^}]*,)?\s*spa: true\s*[,}]/m.exec(mainSource)?.[1]
+const staticDecl = /^const (\w+) = HttpStaticServer\.layer\(\{([^}]*)\}\)/m.exec(mainSource)
+const staticOptions = (staticDecl?.[2] ?? "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "")
+const staticLayer = /(?:^|,)\s*spa:\s*true\s*(?:,|$)/.test(staticOptions) ? staticDecl![1] : undefined
 const mainLayers = /^const Main = HttpRouter\.serve\(Layer\.mergeAll\(([^)]*)\)/m.exec(mainSource)?.[1]?.split(",").map((arg) => arg.trim())
 if (!staticLayer || !mainLayers?.includes(staticLayer))
   throw new Error("server/main.ts: the static SPA layer is not served by Main")
