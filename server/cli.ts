@@ -13,7 +13,7 @@ import { getMigrations } from "better-auth/db/migration"
 import { generateRandomString } from "better-auth/crypto"
 import { auth, seedResources } from "./auth.ts"
 import { asActor, pool } from "./db.ts"
-import { migrate, loadCatalog, setCeiling, setPlatformOrg, grantRuntime, requireRestrictedRole, ORG_KINDS, assertPlatformOwners, platformOrgId } from "./acl.ts"
+import { migrate, loadCatalog, setCeiling, setPlatformOrg, grantRuntime, requireRestrictedRole, ORG_KINDS, assertPlatformOwners, platformOrgId, roleTokens } from "./acl.ts"
 import { addKey, migrateKeys, origin } from "./keys.ts"
 import { hashSecret } from "./guards.ts"
 import { provisionAppFromCLI } from "./engine.ts"
@@ -158,7 +158,7 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     console.log("ok")
   } else if (cmd === "member") {
     const org = await orgId(a[0]!), user = await userId(a[1]!), role = a[2]!
-    const ownerRole = role.split(",").some((r) => r.trim() === "platform_owner")
+    const ownerRole = roleTokens(role).some((r) => r === "platform_owner")
     if (!ownerRole || org !== await platformOrgId()) {
       console.log((await auth.api.addMember({ body: { organizationId: org, userId: user, role: role as "member" } }))?.id)
     } else {

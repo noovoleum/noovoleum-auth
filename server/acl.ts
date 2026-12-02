@@ -4,7 +4,7 @@ import { createAccessControl } from "better-auth/plugins/access"
 import { defaultStatements, ownerAc, adminAc, memberAc } from "better-auth/plugins/organization/access"
 import { createHash } from "node:crypto"
 import { APIError, getSessionFromCtx } from "better-auth/api"
-import { activeUser, actorCtx, pool, readSnapshot, type Reader } from "./db.ts"
+import { activeUser, actorCtx, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { migrateEngine } from "./engine-store.ts"
 import { ManifestError } from "./manifest-error.ts"
 
@@ -24,6 +24,8 @@ export const roles = {
   member: ac.newRole({ ...memberAc.statements } as never),
 }
 const builtin = new Set(Object.keys(defaultStatements))
+/** Canonical stored member roles: comma-separated exact tokens. Input validation rejects whitespace before storage. */
+export const roleTokens = (role: string) => role.split(",").filter(Boolean)
 
 // ---- platform org + platform roles (CONSOLE §0, M7/B1) -------------------------------------------------------------
 /** Platform roles are code constants: their exact permission strings, never organizationRole rows. */
@@ -36,24 +38,15 @@ export const PLATFORM_ROLES: Record<string, string[]> = {
   platform_support: ["auth:user:read", "auth:org:read", "auth:invitation:resend", "auth:session:revoke"],
 }
 PLATFORM_ROLES.platform_owner = [...new Set(["auth:platform.staff:manage", ...Object.values(PLATFORM_ROLES).flat()])].sort()
-/** CONSOLE §1: call after an owner-affecting write in its own transaction. The platform-org row serializes writers;
- *  the owner member/user rows are then locked as a set before the post-write count is judged. Usable MFA is local
- *  (a verified TOTP enrollment or a user-verified passkey); main persists no IdP amr state to count. */
+/** CONSOLE §1: the application precheck uses the same SQL usability predicate as the deferred database trigger;
+ *  the trigger remains the final serialized authority at commit. */
 export async function assertPlatformOwners(c: Reader) {
   const pin = await platformOrgId(c)
   if (!pin) throw new ManifestError(409, "owner_invariant")
   await c.query(`select id from organization where id=$1 for update`, [pin])
-  const { rows } = await c.query<{ userId: string; active: boolean; mfa: boolean }>(`
-    select m."userId",
-      (not coalesce(u.banned,false) or u."banExpires"<=clock_timestamp()) active,
-      ((u."twoFactorEnabled" is true and (select count(*) from "twoFactor" t where t."userId"=u.id and t.verified is true)=1)
-        or exists(select 1 from passkey p where p."userId"=u.id)) mfa
-    from member m join "user" u on u.id=m."userId"
-    where m."organizationId"=$1 and exists(select 1 from unnest(string_to_array(m.role,',')) role where role='platform_owner')
-    order by m.id for update of m,u`, [pin])
-  const owners = new Set(rows.map((r) => r.userId)).size
-  const usable = new Set(rows.filter((r) => r.active && r.mfa).map((r) => r.userId)).size
-  if (usable < 1 || owners > 3) throw new ManifestError(409, "owner_invariant")
+  const { rows: [count] } = await c.query<{ owners: number; usable: number }>(`select owners,usable from noov_count_platform_owners($1)`, [pin])
+  const { rows: [state] } = await c.query<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`)
+  if ((count?.owners ?? 0) > 3 || (state?.owner_enrolled && (count?.usable ?? 0) < 1)) throw new ManifestError(409, "owner_invariant")
 }
 /** The platform org is pinned by immutable id (one-row config written at bootstrap), never by slug. */
 // The pin is write-once (runtime role has no write grant), so a found id is cached; absence never is (N1).
@@ -148,7 +141,7 @@ export async function migrate() {
     create trigger noov_key_truncate before truncate on signing_key for each statement execute function noov_key_identity();
     drop trigger if exists noov_key_truncate on signing_key_rsa;
     create trigger noov_key_truncate before truncate on signing_key_rsa for each statement execute function noov_key_identity();`)
-  await migrateEngine()
+  await asActor({ actor: "system:migration", op: "db.migrate" }, () => migrateEngine())
   await pool.query(AUDIT_TRIGGERS)
   // System-owned capabilities are code-defined, never an application-supplied manifest.
   await pool.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin])
@@ -406,7 +399,7 @@ export async function roleGuard(ctx: any) {
 export async function tenantAdmin(userId: string, orgId: string, c: Reader) {
   if (orgId === await platformOrgId(c) || !(await chains([orgId], c)).get(orgId)?.eligible) return false
   const m = (await c.query<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [orgId, userId])).rows[0]
-  return !!m?.role.split(",").some((r) => r.trim() === "owner" || r.trim() === "admin")
+  return !!m && roleTokens(m.role).some((r) => r === "owner" || r === "admin")
 }
 
 /** Org kinds (§3.4); `platform` is set only by the bootstrap pin. */
@@ -458,7 +451,7 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
   for (const m of mem) {
     const ancestry = chain.get(m.id)
     if (!ancestry?.eligible) continue
-    const names = m.role.split(",").map((s) => s.trim()).filter((n) => ROLE_NAME.test(n))
+    const names = roleTokens(m.role).filter((n) => ROLE_NAME.test(n))
     const groups: Record<"org" | "subtree", { roles: string[]; perms: Set<string> }> = { org: { roles: [], perms: new Set() }, subtree: { roles: [], perms: new Set() } }
     const add = (scope: "org" | "subtree", role: string, perms: Iterable<string>) => {
       groups[scope].roles.push(role)

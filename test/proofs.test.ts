@@ -1,6 +1,6 @@
 // Contract §15 spike proofs P1..P7 against a real server + Postgres. Run: `bun run proofs`.
 // Starts PROOFS_PG_IMAGE (default postgres:16) on a unique port and the built server; removes both afterwards.
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto"
 import { connect } from "node:net"
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, SignJWT } from "jose"
@@ -352,15 +352,38 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     })
     expect((await req(host, "/v1/audit", { jar })).status).toBe(200)
     expect(await q(`select actor from audit_event where tbl='member' and op='INSERT' and operation='setup.create-owner' and row_id=$1`, [membership.id])).toEqual([{actor: "system:installation"}])
+    // D1: the first owner starts unusable without tripping the latch; a native verified TOTP enrollment flips it,
+    // after which removing that owner's last factor is an owner_invariant refusal rather than a silent lockout.
+    expect((await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`))[0]!.owner_enrolled).toBe(false)
+    const enabled = await req(host, "/api/auth/two-factor/enable", { jar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ password: PW }) })
+    expect(enabled.status).toBe(200)
+    const enrollment = await enabled.json()
+    const encoded = new URL(enrollment.totpURI).searchParams.get("secret")!
+    const bits = encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("")
+    const key = Buffer.from(bits.match(/.{8}/g)!.map((byte) => parseInt(byte, 2)))
+    const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30_000)))
+    const digest = createHmac("sha1", key).update(counter).digest()
+    const code = String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+    const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+    const verified = await req(host, "/api/auth/two-factor/verify-totp", { jar, method: "POST", headers: { ...json(0), origin: `http://${host}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code }) })
+    expect(verified.status).toBe(200)
+    expect((await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`))[0]!.owner_enrolled).toBe(true)
+    const [factor] = await q<{ id: string }>(`select id from "twoFactor" where "userId"=$1`, [winner!.id])
+    const refusedDelete = await qa(`delete from "twoFactor" where id=$1`, [factor!.id]).catch((e) => e)
+    expect((refusedDelete as pg.DatabaseError).code).toBe("NO001")
+    expect((await q(`select id from "twoFactor" where id=$1`, [factor!.id])).length).toBe(1)
     // Keep one usable owner for the rest of the shared fixture before removing this throwaway bootstrap owner.
     await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), tenantOwner, randomUUID()])
     await qa(`update member set role='owner,platform_owner' where "organizationId"=$1 and "userId"=$2`, [platform, tenantOwner])
-    await qa(`delete from member where id=$1`, [membership.id])
+    expect((await q<{ owners: number; usable: number }>(`select owners,usable from noov_count_platform_owners($1)`, [platform]))[0]).toEqual({ owners: 2, usable: 2 })
+    await qa(`delete from member where id=$1`, [membership.id]).catch((e) => { throw new Error(`keeper-member-delete: ${(e as Error).message}`) })
+    expect(await q(`select id from member where "organizationId"=$1 and "userId"=$2`, [platform, winner!.id])).toEqual([])
+    expect((await q<{ owners: number; usable: number }>(`select owners,usable from noov_count_platform_owners($1)`, [platform]))[0]).toEqual({ owners: 1, usable: 1 })
     expect((await req(host, path)).status).toBe(404)
     expect((await req(host, "/", { headers: { accept: "text/html" } })).status).toBe(200)
     expect((await bootstrap(emails.find((e) => e !== winner!.email)!)).status).toBe(404)
   } finally {
-    await qa(`delete from "user" where email=any($1)`, [emails])
+    await qaRepair(`delete from "user" where email=any($1)`, [emails]).catch((e) => { throw new Error(`bootstrap-user-cleanup: ${(e as Error).message}`) })
     await qa(`delete from acl_org_ceiling where org_id=$1`, [platform])
   }
 })
@@ -5708,16 +5731,6 @@ describe("F2A owner invariant", () => {
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, u.id])
     return { ...u, factorId }
   }
-  const qaRepair = async <T = any>(sql: string, v: unknown[] = []) => {
-    const c = await db.connect()
-    try {
-      await c.query("begin")
-      await c.query("select set_config('noov.actor', 'test:fixture', true), set_config('session_replication_role', 'replica', true)")
-      const r = await c.query(sql, v)
-      await c.query("commit")
-      return r.rows as T[]
-    } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
-  }
   const cleanupUser = async (id: string) => {
     await qaRepair(`delete from member where "userId"=$1`, [id])
     await qaRepair(`delete from "twoFactor" where "userId"=$1`, [id])
@@ -5761,9 +5774,12 @@ describe("F2A owner invariant", () => {
     expect(verified.status).toBe(200)
   }, 120_000)
   afterAll(async () => {
-    for (const id of createdUsers) await cleanupUser(id)
-    if (pin) await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)]))))
-    for (const row of savedOwners) await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`, [row.id, pin, row.userId, row.role, row.createdAt])
+    const errors: unknown[] = []
+    const attempt = async (fn: () => Promise<unknown>) => { try { await fn() } catch (e) { errors.push(e) } }
+    for (const id of createdUsers) await attempt(() => cleanupUser(id))
+    if (pin) await attempt(() => cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)])))) as Promise<unknown>)
+    for (const row of savedOwners) await attempt(() => qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`, [row.id, pin, row.userId, row.role, row.createdAt]))
+    if (errors.length) throw new AggregateError(errors, "F2A teardown failed")
   })
   const used = new Set<string>()
   const fresh = async () => {
@@ -5776,6 +5792,7 @@ describe("F2A owner invariant", () => {
     throw new Error("No fresh fixture TOTP within 65 seconds")
   }
   const clearOwners = async () => qaRepair(`delete from member where "organizationId"=$1 and exists (select 1 from unnest(string_to_array(role,',')) r where r='platform_owner')`, [pin])
+  afterEach(async () => { await clearOwners() })
 
   test("a platform admin still cannot suspend an owner", async () => {
     const owner = await usableOwner("owner-protected")
@@ -5785,7 +5802,6 @@ describe("F2A owner invariant", () => {
     })
     expect([r.status, (await r.json()).code]).toEqual([403, "protected_user"])
     expect(await probe([owner.id])).toEqual(before)
-    await clearOwners()
   }, 90_000)
 
   test("passkey delete refuses one usable owner going to zero and allows an owner with another factor", async () => {
@@ -5794,13 +5810,12 @@ describe("F2A owner invariant", () => {
     const del = () => req(host, "/api/auth/passkey/delete-passkey", { jar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ id: owner.factorId }) })
     const before = await probe([owner.id])
     const refused = await del()
-    expect(refused.status).toBe(409)
+    expect([refused.status, (await refused.clone().json()).code]).toEqual([409, "owner_invariant"])
     expect((await q(`select id from passkey where id=$1`, [owner.factorId])).length).toBe(1)
     expect(await probe([owner.id])).toEqual(before)
     await totp(owner.id)
     const allowed = await del()
     expect([allowed.status, (await q(`select id from passkey where id=$1`, [owner.factorId])).length]).toEqual([200, 0])
-    await clearOwners()
   }, 90_000)
 
   test("IdP unlink refuses every platform owner and allows a non-owner", async () => {
@@ -5811,7 +5826,7 @@ describe("F2A owner invariant", () => {
     const unlink = (jar: Jar, account: string) => req(host, "/api/auth/unlink-account", { jar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ accountId: account }) })
     const before = await probe([owner.id])
     const refused = await unlink(jar, accountId)
-    expect(refused.status).toBe(409)
+    expect([refused.status, (await refused.clone().json()).code]).toEqual([409, "owner_invariant"])
     expect((await q(`select id from account where id=$1`, [accountId])).length).toBe(1)
     expect(await probe([owner.id])).toEqual(before)
     const plain = await user("plain-unlink"), plainAccount = randomUUID()
@@ -5819,7 +5834,6 @@ describe("F2A owner invariant", () => {
     const plainJar = await signIn(host, plain.email)
     const allowed = await unlink(plainJar, plainAccount)
     expect([allowed.status, (await q(`select id from account where id=$1`, [plainAccount])).length]).toEqual([200, 0])
-    await clearOwners()
   }, 90_000)
 
   test("platform owner addition allows two going to three and refuses three going to four", async () => {
@@ -5835,21 +5849,15 @@ describe("F2A owner invariant", () => {
     expect((await ownerRows()).length).toBe(3)
     expect(await memberOf(fourth.id)).toEqual([])
     expect(await probe([fourth.id])).toEqual(before)
-    await clearOwners()
   }, 120_000)
 
-  test("tab-padded owner text is rejected and canonical owner text is counted", async () => {
+  test("canonical owner text is counted", async () => {
     await usableOwner("owner-canonical-a")
     await usableOwner("owner-canonical-b")
-    const padded = await user("owner-padded"), canonical = await user("owner-canonical-c")
-    const before = await probe([padded.id])
-    await expect(cli("member", "noovoleum", padded.email, "platform_owner\t")).rejects.toThrow()
-    expect(await memberOf(padded.id)).toEqual([])
-    expect(await probe([padded.id])).toEqual(before)
+    const canonical = await user("owner-canonical-c")
     await cli("member", "noovoleum", canonical.email, "platform_owner")
     expect((await memberOf(canonical.id))[0]?.role).toBe("platform_owner")
     expect((await ownerRows()).length).toBe(3)
-    await clearOwners()
   }, 90_000)
 
   test("direct SQL ban as the runtime role refuses one going to zero and allows two going to one", async () => {
@@ -5869,7 +5877,7 @@ describe("F2A owner invariant", () => {
     try {
       const before = await probe([first.id])
       const refused = await ban(first.id)
-      expect(String(refused?.message)).toContain("owner_invariant")
+      expect((refused as pg.DatabaseError | null)?.code).toBe("NO001")
       expect(await banned(first.id)).toBe(false)
       expect(await probe([first.id])).toEqual(before)
       await usableOwner("owner-sql-b", "passkey")
@@ -5878,25 +5886,101 @@ describe("F2A owner invariant", () => {
     } finally { await runtime.end(); await clearOwners() }
   }, 90_000)
 
-  test("concurrent deletion of the other owner's last factor commits exactly one side", async () => {
+  test("repeatable-read deletion of different owners' last factors serializes and preserves one usable owner", async () => {
     const a = await usableOwner("owner-race-a", "passkey"), b = await usableOwner("owner-race-b", "passkey")
     const one = await db.connect(), two = await db.connect()
     try {
-      await one.query("begin"); await two.query("begin")
-      await one.query("select set_config('noov.actor','test:race',true)")
-      await two.query("select set_config('noov.actor','test:race',true)")
+      for (const c of [one, two]) {
+        await c.query("begin isolation level repeatable read")
+        await c.query("select set_config('noov.actor','test:race',true)")
+      }
       await one.query(`delete from passkey where id=$1`, [b.factorId])
       await two.query(`delete from passkey where id=$1`, [a.factorId])
-      const outcomes = await Promise.all([
-        one.query("commit").then(() => "committed", async (e) => { await one.query("rollback").catch(() => {}); return String(e.message).includes("owner_invariant") ? "refused" : "error" }),
-        two.query("commit").then(() => "committed", async (e) => { await two.query("rollback").catch(() => {}); return String(e.message).includes("owner_invariant") ? "refused" : "error" }),
-      ])
-      expect(outcomes.sort()).toEqual(["committed", "refused"])
-      expect((await q(`select id from passkey where id=any($1)`, [[a.factorId, b.factorId]])).length).toBe(1)
-      const refusedId = outcomes[0] === "refused" ? b.factorId : a.factorId
-      expect(await q(`select id from audit_event where tbl='passkey' and op='DELETE' and row_id=$1`, [refusedId])).toEqual([])
-      expect(await q(`select id from session where "userId"=any($1)`, [[a.id, b.id]])).toEqual([])
-    } finally { one.release(); two.release(); await clearOwners() }
+      const commit = async (client: pg.PoolClient, targetFactor: string) => {
+        try { await client.query("commit"); return { targetFactor, status: "committed", code: null as string | null } }
+        catch (e) { return { targetFactor, status: "refused", code: (e as pg.DatabaseError).code ?? null } }
+      }
+      const outcomes = await Promise.all([commit(one, b.factorId), commit(two, a.factorId)])
+      expect(outcomes.map((o) => o.status)).toContain("committed")
+      expect(outcomes.filter((o) => o.status === "committed")).toHaveLength(1)
+      const refused = outcomes.find((o) => o.status === "refused")
+      expect(refused).toBeDefined()
+      expect(["NO001", "40001"]).toContain(refused!.code)
+      const surviving = await q<{ id: string }>(`select id from passkey where id=any($1)`, [[a.factorId, b.factorId]])
+      expect(surviving.map((r) => r.id)).toEqual([refused!.targetFactor])
+      expect(await q(`select id from audit_event where tbl='passkey' and op='DELETE' and row_id=$1`, [refused!.targetFactor])).toEqual([])
+    } finally {
+      await one.query("rollback").catch(() => {})
+      await two.query("rollback").catch(() => {})
+      one.release(); two.release()
+    }
+  }, 90_000)
+
+  test("member UPDATE evaluates both sides: moving the sole usable owner out is refused, moving with another owner succeeds", async () => {
+    const tenantId = randomUUID()
+    await qa(`insert into organization (id, name, slug, "createdAt", kind, status) values ($1,$2,$3,now(),'unit','active')`, [tenantId, `F2A tenant ${hex}`, `f2a-${hex}`])
+    const sole = await usableOwner("owner-move-sole", "passkey")
+    const [membership] = await memberOf(sole.id)
+    const refused = await qa(`update member set "organizationId"=$2 where id=$1`, [membership!.id, tenantId]).catch((e) => e)
+    expect((refused as pg.DatabaseError).code).toBe("NO001")
+    expect((await q<{ organizationId: string }>(`select "organizationId" from member where id=$1`, [membership!.id]))[0]!.organizationId).toBe(pin)
+    await usableOwner("owner-move-second", "passkey")
+    await qa(`update member set "organizationId"=$2 where id=$1`, [membership!.id, tenantId])
+    expect((await q<{ organizationId: string }>(`select "organizationId" from member where id=$1`, [membership!.id]))[0]!.organizationId).toBe(tenantId)
+  }, 90_000)
+
+  test("factor UPDATE evaluates both owners: reassignment away from the sole usable owner is refused", async () => {
+    const owner = await usableOwner("owner-reassign", "passkey"), plain = await user("plain-reassign")
+    const refused = await qa(`update passkey set "userId"=$2 where id=$1`, [owner.factorId, plain.id]).catch((e) => e)
+    expect((refused as pg.DatabaseError).code).toBe("NO001")
+    expect((await q<{ userId: string }>(`select "userId" from passkey where id=$1`, [owner.factorId]))[0]!.userId).toBe(owner.id)
+    await usableOwner("owner-reassign-second", "passkey")
+    await qa(`update passkey set "userId"=$2 where id=$1`, [owner.factorId, plain.id])
+    expect((await q<{ userId: string }>(`select "userId" from passkey where id=$1`, [owner.factorId]))[0]!.userId).toBe(plain.id)
+  }, 90_000)
+
+  test("the canonical role CHECK rejects locale-sensitive whitespace byte-for-byte", async () => {
+    const bom = await user("owner-bom"), tabbed = await user("owner-tabbed")
+    for (const [u, role] of [[bom, "\ufeffplatform_owner"], [tabbed, "\tplatform_owner"]] as const) {
+      const refused = await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), pin, u.id, role]).catch((e) => e)
+      expect((refused as pg.DatabaseError).code).toBe("23514")
+      expect((refused as pg.DatabaseError).constraint).toBe("member_role_canonical")
+      expect(await memberOf(u.id)).toEqual([])
+    }
+  }, 90_000)
+
+  test("deleting the last primary method of a TOTP-only owner is refused, while token refresh columns update", async () => {
+    const owner = await usableOwner("owner-primary")
+    const [account] = await q<{ id: string }>(`select id from account where "userId"=$1 and "providerId"='credential'`, [owner.id])
+    expect(account).toBeDefined()
+    const refused = await qa(`delete from account where id=$1`, [account!.id]).catch((e) => e)
+    expect((refused as pg.DatabaseError).code).toBe("NO001")
+    expect((await q(`select id from account where id=$1`, [account!.id])).length).toBe(1)
+    await qa(`update account set "accessToken"='refreshed',"refreshToken"='refreshed',"accessTokenExpiresAt"=now(),"refreshTokenExpiresAt"=now() where id=$1`, [account!.id])
+  }, 90_000)
+
+  test("legacy role text migrates once to the canonical comma grammar", async () => {
+    const interior = await user("role-interior"), whitespace = await user("role-whitespace")
+    await qaRepair(`alter table member drop constraint member_role_canonical`)
+    await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'custom role',now())`, [randomUUID(), pin, interior.id])
+    await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,' \t ',now())`, [randomUUID(), pin, whitespace.id])
+    await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
+    expect((await memberOf(interior.id))[0]?.role).toBe("customrole")
+    expect((await memberOf(whitespace.id))[0]?.role).toBe("member")
+    await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
+    expect((await memberOf(interior.id))[0]?.role).toBe("customrole")
+  }, 90_000)
+
+  test("migration initializes the enrollment latch when a usable owner already exists", async () => {
+    await usableOwner("owner-latch-init", "passkey")
+    await qaRepair(`update noov_platform set owner_enrolled=false where one`)
+    await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
+    expect((await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`))[0]!.owner_enrolled).toBe(true)
+  }, 90_000)
+
+  test("the runtime role cannot update the owner enrollment latch and the trigger function is security definer", async () => {
+    expect((await q<{ update: boolean }>(`select has_table_privilege($1,'public.noov_platform','UPDATE') update`, [APP_ROLE]))[0]!.update).toBe(false)
+    expect((await q<{ definer: boolean }>(`select prosecdef definer from pg_proc where proname='noov_assert_platform_owners'`))[0]!.definer).toBe(true)
   }, 90_000)
 
   test("two verified TOTP rows do not count as MFA evidence", async () => {

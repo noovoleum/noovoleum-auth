@@ -17,7 +17,7 @@ import { restoreMagicOffer } from "./magic-link.ts"
 // must agree with the one getSignedCookie/getSession make (review r1 B3).
 import { parseCookies } from "better-call"
 import { activeUser, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
-import { chains, orgAccess, pathCeiling, roleGuard, platformOrgId } from "./acl.ts"
+import { chains, orgAccess, pathCeiling, roleGuard, platformOrgId, roleTokens } from "./acl.ts"
 import { issuer, jwks, origin } from "./keys.ts"
 
 const sha = (v: string) => createHash("sha256").update(v).digest("base64url") // = provider defaultHasher (utils:451)
@@ -427,7 +427,7 @@ async function tokenGuard(ctx: Ctx) {
 
 // ---- §3.6 reserved platform_* roles, platform org pinned by id (M7) -----------------------------------------------
 const ROLE_NAME = /^[a-z][a-z0-9_-]{0,63}$/
-const roleList = (r: unknown) => (Array.isArray(r) ? r : [r]).flatMap((x) => String(x ?? "").split(",")).map((s) => s.trim()).filter(Boolean)
+const roleList = (r: unknown) => (Array.isArray(r) ? r : [r]).flatMap((x) => roleTokens(String(x ?? "")))
 const reserved = (roles: string[]) => roles.some((r) => r.toLowerCase().startsWith("platform_"))
 const forbidden = (message: string) => new APIError("FORBIDDEN", { message })
 

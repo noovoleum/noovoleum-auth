@@ -2,7 +2,7 @@
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
 import { auth, emailFrom, sendCode } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
-import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES } from "./acl.ts"
+import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, origin, signNotification } from "./keys.ts"
 import { fetchRegistry, registryTarget } from "./registry.ts"
@@ -68,8 +68,8 @@ const transaction = async <T>(f: (c: Reader) => Promise<T>) => {
   catch (e) { await c.query("rollback"); throw e } finally { c.release() }
 }
 const platform = (user: string,c: Reader,read=false) => platformCapability(user,read?"auth:app:read":"auth:app:manage",c)
-const hasStaffRole = (role: string) => role.split(",").some((r) => r.trim().toLowerCase().startsWith("platform_"))
-const hasOwnerRole = (role: string) => role.split(",").some((r) => r.trim() === "platform_owner")
+const hasStaffRole = (role: string) => roleTokens(role).some((r) => r.toLowerCase().startsWith("platform_"))
+const hasOwnerRole = (role: string) => roleTokens(role).some((r) => r === "platform_owner")
 const pinnedRole = async (c: Reader, user: string) => {
   const {rows} = await c.query<{id: string; role: string}>(`select m.id,m.role from member m join noov_platform p on p.org_id=m."organizationId" where m."userId"=$1 limit 2`,[user])
   if (rows.length > 1) return err(409,"ambiguous_platform_membership")
@@ -459,9 +459,9 @@ export async function engine(r: Request) {
           const pin = await platformOrgId(c)
           if (!pin) return err(409,"pinned_org_missing")
           const target = await pinnedRole(c,id)
-          const roles = (target?.role ?? "").split(",").filter(Boolean)
-          if (roles.some((role) => role.trim()==="platform_owner")) return err(403,"protected_user")
-          const next = roles.filter((role) => role.trim()!=="platform_developer")
+          const roles = roleTokens(target?.role ?? "")
+          if (roles.some((role) => role==="platform_owner")) return err(403,"protected_user")
+          const next = roles.filter((role) => role!=="platform_developer")
           if (b.enabled) {
             if (!(await pathCeiling([pin],"auth",c)).some((p)=>PLATFORM_ROLES.platform_developer!.includes(p))) return err(409,"developer_ceiling_missing")
             next.push("platform_developer")
@@ -497,7 +497,7 @@ export async function engine(r: Request) {
             const sessions = await platformCapability(actor,"auth:session:read",c) ? (await c.query(`select id,"createdAt" created_at,"expiresAt" expires_at from session where "userId"=$1 and "expiresAt">now() order by "expiresAt" desc limit 50`,[id])).rows : null
             const staffRole = (await pinnedRole(c,id))?.role ?? ""
             const protected_user = id===actor || hasStaffRole(staffRole)
-            return reply({ ...item, protected_user, developer: staffRole.split(",").some((role)=>role.trim()==="platform_developer"),
+            return reply({ ...item, protected_user, developer: roleTokens(staffRole).some((role)=>role==="platform_developer"),
               developer_editable: id!==actor && !item.suspended && !hasOwnerRole(staffRole), memberships: memberships.slice(0,100), more_memberships: memberships.length>100, apps: await appOverview(id,c), sessions })
           }
           const members = (await c.query(`select u.id,u.name,u.email,m.id member_id,m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 order by u.name,u.id limit 101`,[id])).rows
@@ -562,7 +562,7 @@ export async function engine(r: Request) {
         }
         const target = (await c.query<{role: string; userId: string}>(`select role,"userId" from member where id=$1 and "organizationId"=$2`,[member,org])).rows[0]
         if (!target) return err(404,"not_found")
-        if (target.userId === s.userId || hasStaffRole(target.role) || target.role.split(",").some((role) => role.trim() === "owner")) return err(403,"protected_member")
+        if (target.userId === s.userId || hasStaffRole(target.role) || roleTokens(target.role).some((role) => role === "owner")) return err(403,"protected_member")
         if (r.method === "DELETE") {
           await c.query(`update session set "activeOrganizationId"=null where "userId"=$1 and "activeOrganizationId"=$2`,[target.userId,org])
           await c.query(`delete from member where id=$1`,[member])
