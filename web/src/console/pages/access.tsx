@@ -228,7 +228,7 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
     <section className="space-y-2"><h2 className="font-semibold">{org ? "Members" : "Memberships"}</h2>
       <ul className="divide-y rounded-lg border">{org ? item.members?.map((m) => <li key={m.member_id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm">
         <span className="[overflow-wrap:anywhere]">{m.name} · {m.email}</span>
-        {me.orgManage && item.eligible && !item.pinned && m.id !== me.user.id && !m.role.split(",").some((r) => r.trim() === "owner" || r.trim().toLowerCase().startsWith("platform_"))
+        {me.orgManage && item.eligible && !item.pinned && m.id !== me.user.id && !m.role.split(",").some((r) => r === "owner" || r.toLowerCase().startsWith("platform_"))
           ? <MemberRole org={id} member={m} roles={item.roles ?? []} /> : <span className="text-muted-foreground">{m.role}</span>}
       </li>) : item.memberships?.map((m) => <li key={m.id} className="flex flex-wrap justify-between gap-2 px-4 py-2 text-sm">
         {me.orgRead ? <Link to="/system/organizations/$id" params={{id:m.id}} className="underline">{m.name}</Link> : <span>{m.name}</span>}

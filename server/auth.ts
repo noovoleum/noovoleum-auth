@@ -1,5 +1,5 @@
 import { betterAuth } from "better-auth"
-import { createAuthEndpoint, getOAuthState, APIError } from "better-auth/api"
+import { createAuthEndpoint, getOAuthState } from "better-auth/api"
 import { google } from "@better-auth/core/social-providers"
 import { verifyProviderIdToken } from "@better-auth/core/oauth2"
 import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context"
@@ -133,13 +133,6 @@ const canonical = new URL(env.BETTER_AUTH_URL ?? "http://localhost")
 const passkeys = passkey({
   rpID: canonical.hostname, rpName: "Noovoleum", origin: canonical.origin,
   authenticatorSelection: { residentKey: "required", userVerification: "required" },
-  // A passkey is both factors only with user verification (PIN or biometric); the stock verifier does not require it.
-  registration: { afterVerification: async ({ verification }) => {
-    if (!verification.registrationInfo?.userVerified) throw new APIError("BAD_REQUEST", { message: "Passkey user verification is required" })
-  } },
-  authentication: { afterVerification: async ({ verification }) => {
-    if (!verification.authenticationInfo.userVerified) throw new APIError("UNAUTHORIZED", { message: "Passkey user verification is required" })
-  } },
 })
 
 const m2mTtl = Number(env.M2M_TOKEN_TTL ?? 300)

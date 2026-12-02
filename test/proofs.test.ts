@@ -118,6 +118,13 @@ const signIn = async (host: string, email: string, prefix = "/api/auth", extra: 
   expect(r.status).toBe(200)
   return jar
 }
+const expectSession = async (userId: string) => {
+  for (let i = 0; i < 20; i++) {
+    if ((await q(`select id from session where "userId"=$1`, [userId])).length) return
+    await Bun.sleep(50)
+  }
+  expect((await q(`select id from session where "userId"=$1`, [userId])).length).toBeGreaterThan(0)
+}
 const pkce = () => {
   const verifier = randomBytes(32).toString("base64url")
   return { verifier, challenge: createHash("sha256").update(verifier).digest("base64url") }
@@ -368,6 +375,7 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     const verified = await req(host, "/api/auth/two-factor/verify-totp", { jar, method: "POST", headers: { ...json(0), origin: `http://${host}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code }) })
     expect(verified.status).toBe(200)
     expect((await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`))[0]!.owner_enrolled).toBe(true)
+    // `/two-factor/disable` is intentionally disabled, so SQLSTATE NO001 is the correct TOTP-negative boundary here.
     const [factor] = await q<{ id: string }>(`select id from "twoFactor" where "userId"=$1`, [winner!.id])
     const refusedDelete = await qa(`delete from "twoFactor" where id=$1`, [factor!.id]).catch((e) => e)
     expect((refusedDelete as pg.DatabaseError).code).toBe("NO001")
@@ -383,6 +391,11 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     expect((await req(host, "/", { headers: { accept: "text/html" } })).status).toBe(200)
     expect((await bootstrap(emails.find((e) => e !== winner!.email)!)).status).toBe(404)
   } finally {
+    await qaRepair(`delete from member where "userId" in (select id from "user" where email=any($1))`, [emails])
+    await qaRepair(`delete from "twoFactor" where "userId" in (select id from "user" where email=any($1))`, [emails])
+    await qaRepair(`delete from passkey where "userId" in (select id from "user" where email=any($1))`, [emails])
+    await qaRepair(`delete from account where "userId" in (select id from "user" where email=any($1))`, [emails])
+    await qaRepair(`delete from session where "userId" in (select id from "user" where email=any($1))`, [emails])
     await qaRepair(`delete from "user" where email=any($1)`, [emails]).catch((e) => { throw new Error(`bootstrap-user-cleanup: ${(e as Error).message}`) })
     await qa(`delete from acl_org_ceiling where org_id=$1`, [platform])
   }
@@ -5732,12 +5745,14 @@ describe("F2A owner invariant", () => {
     return { ...u, factorId }
   }
   const cleanupUser = async (id: string) => {
-    await qaRepair(`delete from member where "userId"=$1`, [id])
-    await qaRepair(`delete from "twoFactor" where "userId"=$1`, [id])
-    await qaRepair(`delete from passkey where "userId"=$1`, [id])
-    await qaRepair(`delete from account where "userId"=$1`, [id])
-    await qaRepair(`delete from session where "userId"=$1`, [id])
-    await qaRepair(`delete from "user" where id=$1`, [id])
+    const errors: unknown[] = []
+    for (const sql of [
+      `delete from member where "userId"=$1`, `delete from "twoFactor" where "userId"=$1`, `delete from passkey where "userId"=$1`,
+      `delete from account where "userId"=$1`, `delete from session where "userId"=$1`, `delete from "user" where id=$1`,
+    ]) {
+      try { await qa(sql, [id]) } catch (e) { errors.push(e) }
+    }
+    if (errors.length) throw new AggregateError(errors, `cleanupUser ${id} failed`)
   }
   const probe = async (userIds: string[] = []) => ({
     owners: await ownerRows(),
@@ -5745,12 +5760,18 @@ describe("F2A owner invariant", () => {
     events: (await q<{ n: number; max: number | null }>(`select count(*)::int n,max(id)::int max from audit_event`))[0],
     receipts: (await q<{ n: number }>(`select count(*)::int n from acl_audit`))[0]!.n,
   })
+  let ceilingCaptured = false, ownerRestoreArmed = false
   beforeAll(async () => {
-    pin = await ORG("noovoleum")
-    ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    const capturedPin = await ORG("noovoleum")
+    ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [capturedPin])
+    ceilingCaptured = true
     savedOwners = await q<{ id: string; userId: string; role: string; createdAt: Date }>(`select id,"userId",role,"createdAt" from member
-      where "organizationId"=$1 and exists (select 1 from unnest(string_to_array(role,',')) r where r='platform_owner')`, [pin])
-    if (savedOwners.length) await qaRepair(`delete from member where id=any($1)`, [savedOwners.map((r) => r.id)])
+      where "organizationId"=$1 and exists (select 1 from unnest(string_to_array(role,',')) r where r='platform_owner')`, [capturedPin])
+    pin = capturedPin
+    if (savedOwners.length) {
+      await qaRepair(`delete from member where id=any($1)`, [savedOwners.map((r) => r.id)])
+      ownerRestoreArmed = true
+    }
     const operator = await user("operator")
     operatorId = operator.id
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, operatorId])
@@ -5777,8 +5798,8 @@ describe("F2A owner invariant", () => {
     const errors: unknown[] = []
     const attempt = async (fn: () => Promise<unknown>) => { try { await fn() } catch (e) { errors.push(e) } }
     for (const id of createdUsers) await attempt(() => cleanupUser(id))
-    if (pin) await attempt(() => cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)])))) as Promise<unknown>)
-    for (const row of savedOwners) await attempt(() => qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`, [row.id, pin, row.userId, row.role, row.createdAt]))
+    if (pin && ceilingCaptured) await attempt(() => cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)])))) as Promise<unknown>)
+    for (const row of ownerRestoreArmed ? savedOwners : []) await attempt(() => qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`, [row.id, pin, row.userId, row.role, row.createdAt]))
     if (errors.length) throw new AggregateError(errors, "F2A teardown failed")
   })
   const used = new Set<string>()
@@ -5795,7 +5816,9 @@ describe("F2A owner invariant", () => {
   afterEach(async () => { await clearOwners() })
 
   test("a platform admin still cannot suspend an owner", async () => {
-    const owner = await usableOwner("owner-protected")
+    const owner = await usableOwner("owner-protected", "passkey")
+    await signIn(host, owner.email)
+    await expectSession(owner.id)
     const before = await probe([owner.id])
     const r = await req(host, `/v1/engine/users/${owner.id}`, {
       jar: operatorJar, method: "PATCH", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ suspended: true, method: "totp", code: await fresh() }),
@@ -5840,6 +5863,10 @@ describe("F2A owner invariant", () => {
     await usableOwner("owner-c")
     await usableOwner("owner-d")
     const third = await user("owner-candidate-3"), fourth = await user("owner-candidate-4")
+    await signIn(host, third.email)
+    await signIn(host, fourth.email)
+    await expectSession(third.id)
+    await expectSession(fourth.id)
     expect((await ownerRows()).length).toBe(2)
     const added = await cli("member", "noovoleum", third.email, "platform_owner")
     expect(added).not.toBe("")
@@ -5861,7 +5888,9 @@ describe("F2A owner invariant", () => {
   }, 90_000)
 
   test("direct SQL ban as the runtime role refuses one going to zero and allows two going to one", async () => {
-    const first = await usableOwner("owner-sql-a")
+    const first = await usableOwner("owner-sql-a", "passkey")
+    await signIn(host, first.email)
+    await expectSession(first.id)
     const runtime = new pg.Pool({ connectionString: appUrl(), max: 1 })
     const ban = async (id: string) => {
       const c = await runtime.connect()
@@ -5888,19 +5917,24 @@ describe("F2A owner invariant", () => {
 
   test("repeatable-read deletion of different owners' last factors serializes and preserves one usable owner", async () => {
     const a = await usableOwner("owner-race-a", "passkey"), b = await usableOwner("owner-race-b", "passkey")
-    const one = await db.connect(), two = await db.connect()
+    let one: pg.PoolClient | undefined, two: pg.PoolClient | undefined
     try {
+      one = await db.connect()
+      try { two = await db.connect() } catch (e) { one.release(); one = undefined; throw e }
       for (const c of [one, two]) {
         await c.query("begin isolation level repeatable read")
         await c.query("select set_config('noov.actor','test:race',true)")
       }
-      await one.query(`delete from passkey where id=$1`, [b.factorId])
-      await two.query(`delete from passkey where id=$1`, [a.factorId])
-      const commit = async (client: pg.PoolClient, targetFactor: string) => {
+      const firstDelete = one.query(`delete from passkey where id=$1`, [b.factorId])
+      const secondDelete = two.query(`delete from passkey where id=$1`, [a.factorId])
+      await firstDelete
+      const commit = async (client: pg.PoolClient, targetFactor: string, write: Promise<unknown>) => {
+        const writeError = await write.then(() => null).catch((e) => e as pg.DatabaseError)
+        if (writeError) return { targetFactor, status: "refused", code: writeError.code ?? null }
         try { await client.query("commit"); return { targetFactor, status: "committed", code: null as string | null } }
         catch (e) { return { targetFactor, status: "refused", code: (e as pg.DatabaseError).code ?? null } }
       }
-      const outcomes = await Promise.all([commit(one, b.factorId), commit(two, a.factorId)])
+      const outcomes = await Promise.all([commit(one, b.factorId, firstDelete), commit(two, a.factorId, secondDelete)])
       expect(outcomes.map((o) => o.status)).toContain("committed")
       expect(outcomes.filter((o) => o.status === "committed")).toHaveLength(1)
       const refused = outcomes.find((o) => o.status === "refused")
@@ -5910,9 +5944,12 @@ describe("F2A owner invariant", () => {
       expect(surviving.map((r) => r.id)).toEqual([refused!.targetFactor])
       expect(await q(`select id from audit_event where tbl='passkey' and op='DELETE' and row_id=$1`, [refused!.targetFactor])).toEqual([])
     } finally {
-      await one.query("rollback").catch(() => {})
-      await two.query("rollback").catch(() => {})
-      one.release(); two.release()
+      for (const client of [one, two]) {
+        if (!client) continue
+        let discard = false
+        try { await client.query("rollback") } catch { discard = true }
+        client.release(discard)
+      }
     }
   }, 90_000)
 
@@ -5939,6 +5976,152 @@ describe("F2A owner invariant", () => {
     expect((await q<{ userId: string }>(`select "userId" from passkey where id=$1`, [owner.factorId]))[0]!.userId).toBe(plain.id)
   }, 90_000)
 
+  test("owner handoff races candidate factor deletion at read committed and repeatable read", async () => {
+    for (const isolation of ["read committed", "repeatable read"]) {
+      const owner = await usableOwner(`owner-handoff-${isolation === "read committed" ? "rc" : "rr"}`, "passkey")
+      const candidate = await user(`candidate-handoff-${isolation === "read committed" ? "rc" : "rr"}`)
+      const factorId = await passkey(candidate.id)
+      const [ownerMembership] = await memberOf(owner.id)
+      const membershipId = randomUUID()
+      let handoff: pg.PoolClient | undefined, factorDelete: pg.PoolClient | undefined
+      try {
+        handoff = await db.connect()
+        try { factorDelete = await db.connect() } catch (e) { handoff.release(); handoff = undefined; throw e }
+        for (const c of [handoff, factorDelete]) {
+          await c.query(`begin isolation level ${isolation}`)
+          await c.query("select set_config('noov.actor','test:handoff',true)")
+        }
+        await handoff.query(`delete from member where id=$1`, [ownerMembership!.id])
+        await handoff.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [membershipId, pin, candidate.id])
+        const candidateDelete = factorDelete.query(`delete from passkey where id=$1`, [factorId])
+        const handoffWrites = Promise.resolve()
+        const commit = async (client: pg.PoolClient, kind: string, write: Promise<unknown>) => {
+          const writeError = await write.then(() => null).catch((e) => e as pg.DatabaseError)
+          if (writeError) return { kind, status: "refused", code: writeError.code ?? null }
+          try { await client.query("commit"); return { kind, status: "committed", code: null as string | null } }
+          catch (e) { return { kind, status: "refused", code: (e as pg.DatabaseError).code ?? null } }
+        }
+        const outcomes = await Promise.all([commit(handoff, "handoff", handoffWrites), commit(factorDelete, "factor", candidateDelete)])
+        expect(outcomes.filter((o) => o.status === "committed")).toHaveLength(1)
+        expect((await q<{ owners: number; usable: number }>(`select owners,usable from noov_count_platform_owners($1)`, [pin]))[0]!.usable).toBeGreaterThanOrEqual(1)
+      } finally {
+        for (const client of [handoff, factorDelete]) {
+          if (!client) continue
+          let discard = false
+          try { await client.query("rollback") } catch { discard = true }
+          client.release(discard)
+        }
+        await clearOwners()
+      }
+    }
+  }, 120_000)
+
+  test("fence-first factor writes cannot deadlock the engine fence-then-factor order", async () => {
+    const owner = await usableOwner("owner-lock-order", "passkey")
+    const factorId = owner.factorId
+    let engineOrder: pg.PoolClient | undefined, writer: pg.PoolClient | undefined
+    try {
+      engineOrder = await db.connect()
+      try { writer = await db.connect() } catch (e) { engineOrder.release(); engineOrder = undefined; throw e }
+      await engineOrder.query("begin")
+      await engineOrder.query("select revision from acl_revision where one for update")
+      await writer.query("begin")
+      await writer.query("select set_config('noov.actor','test:lock-order',true)")
+      const deletion = writer.query(`delete from passkey where id=$1`, [factorId]).then(() => "deleted").catch((e) => e)
+      await Bun.sleep(150)
+      const share = engineOrder.query(`select id from passkey where id=$1 for share`, [factorId])
+      const writeLifecycle = (async () => {
+        const outcome = await deletion
+        if (outcome !== "deleted") return { outcome, writeCommit: null as pg.DatabaseError | null }
+        const writeCommit = await writer!.query("commit").then(() => null).catch((e) => e as pg.DatabaseError)
+        return { outcome, writeCommit }
+      })()
+      const shareOutcome = await share.then(() => null).catch((e) => e as pg.DatabaseError)
+      expect(shareOutcome?.code).not.toBe("40P01")
+      await engineOrder.query("rollback").catch(() => {})
+      const { outcome, writeCommit } = await writeLifecycle
+      expect((outcome as pg.DatabaseError)?.code).not.toBe("40P01")
+      expect(writeCommit?.code).not.toBe("40P01")
+    } finally {
+      for (const client of [engineOrder, writer]) {
+        if (!client) continue
+        let discard = false
+        try { await client.query("rollback") } catch { discard = true }
+        client.release(discard)
+      }
+    }
+  }, 90_000)
+
+  test("flag-only loss refuses the sole TOTP owner and flag-only repair arms the latch", async () => {
+    const owner = await usableOwner("owner-flag")
+    const runtime = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    const flag = async (value: boolean) => {
+      const c = await runtime.connect()
+      try {
+        await c.query("begin")
+        await c.query("select set_config('noov.actor','test:runtime',true)")
+        await c.query(`update "user" set "twoFactorEnabled"=$2 where id=$1`, [owner.id, value])
+        await c.query("commit")
+        return null
+      } catch (e) { await c.query("rollback").catch(() => {}); return e as pg.DatabaseError } finally { c.release() }
+    }
+    try {
+      expect((await flag(false))?.code).toBe("NO001")
+      expect((await q<{ enabled: boolean }>(`select "twoFactorEnabled" enabled from "user" where id=$1`, [owner.id]))[0]!.enabled).toBe(true)
+      await qaRepair(`update noov_platform set owner_enrolled=false where one`)
+      await qa(`update "user" set "twoFactorEnabled"=false where id=$1`, [owner.id])
+      expect(await flag(true)).toBeNull()
+      expect((await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`))[0]!.owner_enrolled).toBe(true)
+    } finally { await runtime.end() }
+  }, 90_000)
+
+  test("a stale IdP link and a wrong credential accountId never count as the primary method", async () => {
+    const owner = await user("owner-stale-idp")
+    const factorId = await passkey(owner.id)
+    await totp(owner.id)
+    await qa(`update account set "accountId"=$2 where "userId"=$1 and "providerId"='credential'`, [owner.id, randomUUID()])
+    await qa(`insert into account(id,"userId","providerId","accountId","createdAt","updatedAt") values($1,$2,'authentik',$3,now(),now())`, [randomUUID(), owner.id, randomUUID()])
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, owner.id])
+    const refused = await qa(`delete from passkey where id=$1`, [factorId]).catch((e) => e)
+    expect((refused as pg.DatabaseError).code).toBe("NO001")
+    expect((await q(`select id from passkey where id=$1`, [factorId])).length).toBe(1)
+
+    await clearOwners()
+    const wrong = await user("owner-wrong-accountid")
+    await totp(wrong.id)
+    await qa(`update account set "accountId"=$2 where "userId"=$1 and "providerId"='credential'`, [wrong.id, randomUUID()])
+    const insert = await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, wrong.id]).catch((e) => e)
+    expect((insert as pg.DatabaseError).code).toBe("NO001")
+    expect(await memberOf(wrong.id)).toEqual([])
+  }, 90_000)
+
+  test("the revision singleton is protected and its absence fails an owner-factor delete closed", async () => {
+    expect((await q<{ insert: boolean; delete: boolean }>(`select has_table_privilege($1,'public.acl_revision','INSERT') insert, has_table_privilege($1,'public.acl_revision','DELETE') delete`, [APP_ROLE]))[0]).toEqual({ insert: false, delete: false })
+    const runtime = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    const runtimeDelete = await runtime.connect().then(async (c) => {
+      try {
+        await c.query("begin")
+        await c.query("select set_config('noov.actor','test:runtime',true)")
+        await c.query(`delete from acl_revision where one`)
+        await c.query("commit")
+        return null
+      } catch (e) { await c.query("rollback").catch(() => {}); return e as pg.DatabaseError } finally { c.release() }
+    })
+    await runtime.end()
+    expect(runtimeDelete?.code).toBe("42501")
+    const owner = await usableOwner("owner-missing-fence", "passkey")
+    await usableOwner("owner-missing-fence-control", "passkey")
+    const [fence] = await q<{ revision: number }>(`select revision from acl_revision where one`)
+    await qaRepair(`delete from acl_revision where one`)
+    try {
+      const refused = await qa(`delete from passkey where id=$1`, [owner.factorId]).catch((e) => e)
+      expect((refused as pg.DatabaseError).code).toBe("NO001")
+      expect((await q(`select id from passkey where id=$1`, [owner.factorId])).length).toBe(1)
+    } finally {
+      await qaRepair(`insert into acl_revision values(true,$1) on conflict(one) do nothing`, [fence!.revision])
+    }
+  }, 90_000)
+
   test("the canonical role CHECK rejects locale-sensitive whitespace byte-for-byte", async () => {
     const bom = await user("owner-bom"), tabbed = await user("owner-tabbed")
     for (const [u, role] of [[bom, "\ufeffplatform_owner"], [tabbed, "\tplatform_owner"]] as const) {
@@ -5959,23 +6142,44 @@ describe("F2A owner invariant", () => {
     await qa(`update account set "accessToken"='refreshed',"refreshToken"='refreshed',"accessTokenExpiresAt"=now(),"refreshTokenExpiresAt"=now() where id=$1`, [account!.id])
   }, 90_000)
 
-  test("legacy role text migrates once to the canonical comma grammar", async () => {
-    const interior = await user("role-interior"), whitespace = await user("role-whitespace")
+  test("legacy role migration drops non-canonical tokens without manufacturing identity", async () => {
+    const broken = await user("role-platform-broken"), mixed = await user("role-mixed"), whitespace = await user("role-whitespace")
     await qaRepair(`alter table member drop constraint member_role_canonical`)
-    await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'custom role',now())`, [randomUUID(), pin, interior.id])
-    await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,' \t ',now())`, [randomUUID(), pin, whitespace.id])
-    await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
-    expect((await memberOf(interior.id))[0]?.role).toBe("customrole")
-    expect((await memberOf(whitespace.id))[0]?.role).toBe("member")
-    await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
-    expect((await memberOf(interior.id))[0]?.role).toBe("customrole")
+    try {
+      await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_ owner',now())`, [randomUUID(), pin, broken.id])
+      await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'admin,platf orm_owner',now())`, [randomUUID(), pin, mixed.id])
+      await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,' \t ',now())`, [randomUUID(), pin, whitespace.id])
+      const eventsBefore = (await q<{ n: number }>(`select count(*)::int n from audit_event`))[0]!.n
+      await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
+      expect((await memberOf(broken.id))[0]?.role).toBe("member")
+      expect((await memberOf(mixed.id))[0]?.role).toBe("admin")
+      expect((await memberOf(whitespace.id))[0]?.role).toBe("member")
+      const eventsAfter = (await q<{ n: number }>(`select count(*)::int n from audit_event`))[0]!.n
+      await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
+      expect((await q<{ n: number }>(`select count(*)::int n from audit_event`))[0]!.n).toBe(eventsAfter)
+      expect(eventsAfter).toBeGreaterThan(eventsBefore)
+    } finally {
+      await qaRepair(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [broken.id, mixed.id, whitespace.id]])
+      await qaRepair(`do $$ begin if not exists(select 1 from pg_constraint where conname='member_role_canonical' and conrelid='public.member'::regclass) then alter table public.member add constraint member_role_canonical check(role ~ '^[a-z][a-z0-9_-]{0,63}(,[a-z][a-z0-9_-]{0,63})*$'); end if; end $$`)
+    }
+  }, 90_000)
+
+  test("migration refuses an existing over-cap platform owner set", async () => {
+    const owners = [await user("cap-owner-a"), await user("cap-owner-b"), await user("cap-owner-c"), await user("cap-owner-d")]
+    for (const u of owners) await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, u.id])
+    await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow("over-cap")
   }, 90_000)
 
   test("migration initializes the enrollment latch when a usable owner already exists", async () => {
     await usableOwner("owner-latch-init", "passkey")
+    const [latchBefore] = await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`)
     await qaRepair(`update noov_platform set owner_enrolled=false where one`)
-    await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
-    expect((await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`))[0]!.owner_enrolled).toBe(true)
+    try {
+      await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
+      expect((await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`))[0]!.owner_enrolled).toBe(true)
+    } finally {
+      await qaRepair(`update noov_platform set owner_enrolled=$1 where one`, [latchBefore!.owner_enrolled])
+    }
   }, 90_000)
 
   test("the runtime role cannot update the owner enrollment latch and the trigger function is security definer", async () => {
@@ -5983,9 +6187,11 @@ describe("F2A owner invariant", () => {
     expect((await q<{ definer: boolean }>(`select prosecdef definer from pg_proc where proname='noov_assert_platform_owners'`))[0]!.definer).toBe(true)
   }, 90_000)
 
-  test("two verified TOTP rows do not count as MFA evidence", async () => {
+  test("verified plus pending TOTP rows do not count as MFA evidence", async () => {
     const u = await user("owner-two-totp")
-    await totp(u.id, 2)
+    await qa(`insert into "twoFactor"(id,secret,"backupCodes","userId",verified) values($1,'fixture','fixture',$2,true)`, [randomUUID(), u.id])
+    await qa(`insert into "twoFactor"(id,secret,"backupCodes","userId",verified) values($1,'fixture','fixture',$2,false)`, [randomUUID(), u.id])
+    await qa(`update "user" set "twoFactorEnabled"=true where id=$1`, [u.id])
     const before = await probe([u.id])
     await expect(qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, u.id])).rejects.toThrow("owner_invariant")
     expect(await memberOf(u.id)).toEqual([])

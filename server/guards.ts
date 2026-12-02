@@ -433,7 +433,9 @@ const forbidden = (message: string) => new APIError("FORBIDDEN", { message })
 
 const isPlatformOrg = async (orgId: string | undefined | null) => !!orgId && orgId === (await platformOrgId())
 
-/** Shared write boundary for every role a member/invitation can receive. platform_* roles exist only in the platform org,
+/** Stored member roles are a byte-exact comma-separated canonical-token grammar (server/engine-store.ts member_role_canonical);
+ *  readers split on commas without trimming, so this guard intentionally treats whitespace as part of a token rather than repairing it.
+ *  Shared write boundary for every role a member/invitation can receive. platform_* roles exist only in the platform org,
  *  and only the platform admin path (system actor: CLI now, /v1/admin later with auth:platform.staff:manage + step-up)
  *  assigns them; native session routes on the platform org are locked anyway (N2: no role-name shortcut). */
 export async function assertAssignable(orgId: string | undefined, roles: string[]) {

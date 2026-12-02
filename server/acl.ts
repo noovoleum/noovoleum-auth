@@ -213,6 +213,7 @@ export async function grantRuntime() {
     grant select, insert, update, delete on all tables in schema public to ${role};
     grant usage, select on all sequences in schema public to ${role};
     revoke update, delete, truncate on audit_event, acl_audit, acl_change from ${role};
+    revoke insert, delete, truncate on acl_revision from ${role};
     revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa from ${role};`)
 }
 
