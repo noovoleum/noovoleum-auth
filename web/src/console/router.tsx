@@ -46,6 +46,8 @@ const redirects = createRoute({ getParentRoute: () => shell, path: "/application
   component: () => <ClientPage app={redirects.useParams().app} q={redirects.useSearch().q} tab="redirects" /> })
 const permissions = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/permissions", validateSearch: appSearch,
   component: () => <ClientPage app={permissions.useParams().app} q={permissions.useSearch().q} tab="permissions" /> })
+const agents = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/agents", validateSearch: appSearch,
+  component: () => <ClientPage app={agents.useParams().app} q={agents.useSearch().q} tab="agents" /> })
 const users = createRoute({ getParentRoute: () => shell, path: "/system/users", component: () => <Directory key="users" kind="users" /> })
 const user = createRoute({ getParentRoute: () => shell, path: "/system/users/$id", component: () => <DirectoryDetail key={user.useParams().id} kind="users" id={user.useParams().id} /> })
 const organizations = createRoute({ getParentRoute: () => shell, path: "/system/organizations", component: () => <Directory key="orgs" kind="orgs" /> })
@@ -63,7 +65,7 @@ const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integr
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, org.addChildren([orgIndex, overview, members, roles, ceiling, orgAudit]), applications, register, client, oauth, redirects, permissions, users, user, organizations, organization, systemSettings, apps, audit])]),
+  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, org.addChildren([orgIndex, overview, members, roles, ceiling, orgAudit]), applications, register, client, oauth, redirects, permissions, agents, users, user, organizations, organization, systemSettings, apps, audit])]),
   defaultPreload: "intent",
 })
 

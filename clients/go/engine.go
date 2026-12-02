@@ -349,9 +349,8 @@ func (c *Client) WatchAuthorizationChanges(ctx context.Context, cache *Authoriza
 
 // ProtectedResourceMetadata is RFC 9728 metadata to serve on the application's resource origin.
 func (c *Client) ProtectedResourceMetadata(audience string) (map[string]any, error) {
-	u, e := url.Parse(audience)
-	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
-		return nil, rejected
+	if _, e := ProtectedResourceMetadataURL(audience); e != nil {
+		return nil, e
 	}
 	return map[string]any{"resource": audience, "authorization_servers": []string{c.issuer}, "bearer_methods_supported": []string{"header"}}, nil
 }

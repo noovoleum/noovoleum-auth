@@ -856,6 +856,38 @@ func strictBase64(s string) ([]byte, error) {
 	return b, nil
 }
 
+// ProtectedResourceMetadataURL is the RFC 9728 §3.1 metadata URL for an exact resource audience.
+func ProtectedResourceMetadataURL(audience string) (string, error) {
+	if strings.ContainsAny(audience, " \t\r\n\\\"") {
+		return "", rejected
+	}
+	u, e := url.Parse(audience)
+	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return "", rejected
+	}
+	path := u.EscapedPath()
+	if path == "/" {
+		path = ""
+	}
+	metadata := u.Scheme + "://" + u.Host + "/.well-known/oauth-protected-resource" + path
+	if u.RawQuery != "" {
+		metadata += "?" + u.RawQuery
+	}
+	return metadata, nil
+}
+
+// WriteUnauthorized writes the resource server's RFC 9728 §5.1 invalid-token response.
+func WriteUnauthorized(w http.ResponseWriter, audience string) error {
+	metadata, e := ProtectedResourceMetadataURL(audience)
+	if e != nil {
+		return e
+	}
+	w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token", resource_metadata="`+metadata+`"`)
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	return json.NewEncoder(w).Encode(map[string]any{"type": "about:blank", "title": "Unauthorized", "status": 401, "code": "unauthorized", "detail": "Invalid bearer token"})
+}
+
 type claimsKey struct{}
 
 func Middleware(o Options, next http.Handler) http.Handler {
@@ -869,10 +901,12 @@ func Middleware(o Options, next http.Handler) http.Handler {
 			e = rejected
 		}
 		if e != nil {
-			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-			w.Header().Set("Content-Type", "application/problem+json")
-			w.WriteHeader(401)
-			json.NewEncoder(w).Encode(map[string]any{"type": "about:blank", "title": "Unauthorized", "status": 401, "code": "unauthorized", "detail": "Invalid bearer token"})
+			if WriteUnauthorized(w, o.Audience) != nil {
+				w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(401)
+				json.NewEncoder(w).Encode(map[string]any{"type": "about:blank", "title": "Unauthorized", "status": 401, "code": "unauthorized", "detail": "Invalid bearer token"})
+			}
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), claimsKey{}, c)))

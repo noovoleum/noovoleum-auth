@@ -197,6 +197,8 @@ const metadataResponse = async (handler: (request: Request) => Promise<Response>
   }
   without("prompt_values_supported", (p) => p === "select_account") // no account chooser until multi-session
   without("grant_types_supported", (g) => g.endsWith(":device_code"))
+  // OIDC-PARITY P2: public native agent clients authenticate at token with `none`; no other endpoint inherits that method.
+  doc.token_endpoint_auth_methods_supported = [...new Set([...(Array.isArray(doc.token_endpoint_auth_methods_supported) ? doc.token_endpoint_auth_methods_supported as string[] : []), "none"])]
   return new Response(method === "HEAD" ? null : JSON.stringify(doc),
     { headers: { "content-type": "application/json", "cache-control": "public, max-age=300" } })
 }

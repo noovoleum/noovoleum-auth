@@ -7,6 +7,7 @@ import { Schema } from "effect"
 import { AppIcon } from "@noovoleum/ui"
 import { ChevronRight, Plus, RefreshCw, Search } from "lucide-react"
 import { toast } from "@/components/ui/toast"
+import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -30,9 +31,12 @@ const Client = Schema.Struct({ app: Schema.String, client_id: Schema.String, aud
   rotation_pending: Schema.optional(Schema.Boolean), has_manifest: Schema.optional(Schema.Boolean),
   registry_url: Schema.optional(Schema.NullOr(Schema.String)), registry_hash: Schema.optional(Schema.NullOr(Schema.String)),
   registry_fetched_at: Schema.optional(Schema.NullOr(Schema.String)),
-  manifest_permissions: Schema.optional(PermissionMap), custom_permissions: Schema.optional(PermissionMap) })
+  manifest_permissions: Schema.optional(PermissionMap), custom_permissions: Schema.optional(PermissionMap),
+  agent_clients: Schema.optional(Schema.Array(Schema.Struct({ client_id: Schema.String, name: Schema.String, redirects: Schema.Array(Schema.String),
+    disabled: Schema.Boolean, created_at: Schema.String, updated_at: Schema.String, registered_by: Schema.NullOr(Schema.String) }))) })
 const Clients = Schema.Struct({ items: Schema.Array(Client) })
 const IssuedClient = Schema.Struct({ app: Schema.String, client_id: Schema.String, client_secret: Schema.String })
+const IssuedAgent = Schema.Struct({ client_id: Schema.String, name: Schema.String, redirects: Schema.Array(Schema.String) })
 const Saved = Schema.Struct({ ok: Schema.Literal(true) })
 const Pulled = Schema.Struct({ etag: Schema.String })
 const CustomSaved = Schema.Struct({ permissions: Schema.Array(Schema.String) })
@@ -44,6 +48,7 @@ const detailPath = "/applications/clients/$app" as const
 const oauthPath = "/applications/clients/$app/oauth" as const
 const redirectsPath = "/applications/clients/$app/redirects" as const
 const permissionsPath = "/applications/clients/$app/permissions" as const
+const agentsPath = "/applications/clients/$app/agents" as const
 const touch = "max-md:h-11 pointer-coarse:h-11"
 const grid = "grid grid-cols-[minmax(0,1fr)_1.25rem] items-center gap-x-3 px-4 md:grid-cols-[minmax(0,236fr)_minmax(0,300fr)_minmax(0,232fr)_1.5rem]"
 
@@ -129,7 +134,7 @@ function ApplicationsBack({ q }: { q: string }) {
   return <Link to="/applications" search={{ q }} className="rounded-sm text-sm font-medium text-muted-foreground hover:text-foreground">Applications</Link>
 }
 
-type Tab = "overview" | "oauth" | "redirects" | "permissions"
+type Tab = "overview" | "oauth" | "redirects" | "permissions" | "agents"
 type ClientPageProps = { app: string; q: string; tab: Tab }
 
 export function ClientPage(props: ClientPageProps) {
@@ -152,12 +157,13 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
     <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm"><ApplicationsBack q={q} /><ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" /><span className="min-w-0 truncate">{client.app}</span></nav>
     <PageHeader title={client.display_name ?? client.app} description={client.display_name && client.display_name !== client.app ? `${client.app} · OAuth client` : "OAuth client"} />
     <nav aria-label="Application sections" className="flex gap-6 overflow-x-auto border-b">
-      {([[detailPath, "Overview"], [oauthPath, "OAuth"], [redirectsPath, "Redirect URIs"], [permissionsPath, "Permissions"]] as const).map(([to, label]) =>
+      {([[detailPath, "Overview"], [oauthPath, "OAuth"], [redirectsPath, "Redirect URIs"], [permissionsPath, "Permissions"], [agentsPath, "Agents"]] as const).map(([to, label]) =>
         <Link key={to} to={to} params={{ app }} search={{ q }} activeOptions={{ exact: true }} className={tab}>{label}</Link>)}
     </nav>
     {query.isRefetchError && <LoadFailure error={query.error} message="Could not refresh this application. Retry before making more changes." retry={() => void query.refetch()} />}
     {current === "redirects" ? <Redirects key={app} client={client} canEdit={canEdit} />
       : current === "permissions" ? <Permissions key={app} client={client} canEdit={canEdit} />
+      : current === "agents" ? <Agents key={app} client={client} canEdit={canEdit} />
       : <>{current === "overview" && <dl className="divide-y border-y text-sm">
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)] sm:items-center">
           <dt className="font-medium">Client ID</dt><dd className="flex min-w-0 items-center justify-between gap-2"><code className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{client.client_id}</code><Button variant="outline" size="sm" className={touch} aria-label="Copy client ID" onClick={() => void copy(client.client_id)}>Copy</Button></dd>
@@ -535,6 +541,127 @@ function Redirects({ client, canEdit }: { client: Client; canEdit: boolean }) {
       </div>}
     </div>
   </section>
+}
+
+const loopbackRedirect = (value: string) => {
+  if (!/^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?:[/?]|$)/.test(value)) return false
+  try {
+    const url = new URL(value)
+    return !url.username && !url.password && !value.includes("#") && (url.port === "" || Number(url.port) <= 65535)
+  } catch { return false }
+}
+const agentRedirect = (value: string) => httpsUrl(value) && !new URL(value).hostname.replace(/\.+$/, "").toLowerCase().includes("localhost") || loopbackRedirect(value)
+const checkAgentRedirects = (uris: string[]) => !uris.length ? "Enter at least one redirect URI." : uris.length > 32 ? "Enter at most 32 redirect URIs."
+  : new Set(uris).size !== uris.length ? "Remove duplicate redirect URIs."
+  : uris.some((uri) => !agentRedirect(uri)) ? "Use loopback http URLs on 127.0.0.1 or [::1], or exact HTTPS URLs. localhost, credentials and fragments are not allowed." : undefined
+
+type AgentClient = NonNullable<Client["agent_clients"]>[number]
+
+function Agents({ client, canEdit }: { client: Client; canEdit: boolean }) {
+  const cache = useQueryClient()
+  const id = useId()
+  const formRef = useRef<HTMLFormElement>(null)
+  const [adding, setAdding] = useState(false)
+  const [editing, setEditing] = useState<AgentClient | null>(null)
+  const [issued, setIssued] = useState<typeof IssuedAgent.Type | null>(null)
+  const [disable, setDisable] = useState<AgentClient | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<{ message: string; field?: "name" | "redirects" }>()
+  const agents = client.agent_clients ?? []
+  const refresh = () => Promise.all([cache.invalidateQueries({ queryKey: registryKey }), cache.invalidateQueries({ queryKey: [...registryKey, client.app] })])
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!canEdit || busy) return
+    const form = new FormData(event.currentTarget)
+    const name = String(form.get("name") ?? "").trim(), redirects = redirectLines(form.get("redirects"))
+    if (!name || name.length > 100) { setError({ field: "name", message: "Enter a name of at most 100 characters." }); return }
+    const invalid = checkAgentRedirects(redirects)
+    if (invalid) { setError({ field: "redirects", message: invalid }); return }
+    setBusy(true); setError(undefined)
+    try {
+      if (editing) {
+        await request(Saved, client.app, { method: "PATCH", body: JSON.stringify({ name, redirects }) }, `/agent-clients/${encodeURIComponent(editing.client_id)}`)
+        setEditing(null); toast.success("Agent client saved"); void refresh()
+      } else {
+        const result = await request(IssuedAgent, client.app, { method: "POST", body: JSON.stringify({ name, redirects }) }, "/agent-clients")
+        setIssued(result); setAdding(false); void refresh()
+      }
+    } catch (e) { setError({ message: appError(e, editing ? "Could not save. Check the name and redirect URIs, then try again." : "Check the name and redirect URIs, then try again.") }) }
+    finally { setBusy(false) }
+  }
+  async function disableAgent() {
+    if (!disable || busy) return
+    setBusy(true); setError(undefined)
+    try {
+      await request(Saved, client.app, { method: "POST", body: "{}" }, `/agent-clients/${encodeURIComponent(disable.client_id)}/disable`)
+      setDisable(null); toast.success("Agent client disabled"); void refresh()
+    } catch (e) { setError({ message: appError(e, "Could not confirm disable. Check the current agent clients before trying again.") }); void refresh() }
+    finally { setBusy(false) }
+  }
+  const closeForm = () => { setAdding(false); setEditing(null); setError(undefined) }
+  const startEdit = (agent: AgentClient) => {
+    setEditing(agent); setAdding(false); setIssued(null); setError(undefined)
+    requestAnimationFrame(() => formRef.current?.scrollIntoView({ block: "start" }))
+  }
+  const described = (field: "name" | "redirects") => ({ "aria-invalid": error?.field === field, "aria-describedby": `${id}-${field}-help${error?.field === field ? ` ${id}-error` : ""}` })
+  return <div className="space-y-6">
+    <section className="space-y-3" aria-labelledby={`${id}-intro`}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="max-w-[620px] space-y-1">
+          <h2 id={`${id}-intro`} className="text-[17px] font-semibold">Agent clients</h2>
+          <p className="text-sm text-muted-foreground">Programs that act as a signed-in person in this app: CLIs, editor plugins and MCP clients. Each one is approved here. People sign in to them; they never get more than that person's roles allow.</p>
+        </div>
+        {canEdit && !adding && !editing && !issued && <Button className={touch} onClick={() => { setAdding(true); setError(undefined) }}><Plus aria-hidden="true" /> Register agent client</Button>}
+      </div>
+      <div className="rounded-lg border bg-muted/50 px-4 py-3 text-sm text-muted-foreground">Public client, PKCE required, no secret. No machine scopes or sensitive-action approval. Agent clients never use client credentials. Registration is the approval; people are not asked again unless the agent explicitly requests consent.</div>
+    </section>
+    {issued && <section className="max-w-[620px] space-y-4 rounded-lg border p-4" aria-labelledby={`${id}-issued`}>
+      <h2 id={`${id}-issued`} className="text-[17px] font-semibold">Agent client registered</h2>
+      <p className="text-sm text-muted-foreground">There is no secret to copy. Put the client ID in the agent's config; it signs people in through the browser.</p>
+      <dl className="space-y-3 text-sm">
+        <div><dt className="mb-1 font-medium">Name</dt><dd>{issued.name}</dd></div>
+        <div><dt className="mb-1 font-medium">Client ID</dt><dd className="flex items-center gap-2 rounded-md border pl-3"><code className="min-w-0 flex-1 select-all py-2 text-xs [overflow-wrap:anywhere]">{issued.client_id}</code><Button variant="ghost" className={touch} aria-label="Copy agent client ID" onClick={() => void copy(issued.client_id)}>Copy</Button></dd></div>
+      </dl>
+      <div className="flex flex-wrap gap-2"><Button variant="outline" className={touch} onClick={() => setIssued(null)}>Done</Button>{canEdit && <Button variant="outline" className={touch} onClick={() => { setIssued(null); setAdding(true) }}>Register another</Button>}</div>
+    </section>}
+    {(adding || editing) && <form key={editing?.client_id ?? "new"} ref={formRef} className="max-w-[620px] space-y-5 rounded-lg border p-4" onSubmit={submit} onChange={() => setError(undefined)} aria-labelledby={`${id}-register`}>
+      <h2 id={`${id}-register`} className="text-[17px] font-semibold">{editing ? `Edit ${editing.name}` : "Register agent client"}</h2>
+      <fieldset className="min-w-0 space-y-4" disabled={busy}>
+        <div className="space-y-2"><Label htmlFor={`${id}-name`}>Name</Label><Input id={`${id}-name`} name="name" required maxLength={100} className={touch} placeholder="Noovoleum CLI" defaultValue={editing?.name ?? ""} {...described("name")} />
+          <p id={`${id}-name-help`} className="text-xs text-muted-foreground">Shown to administrators in this list.</p></div>
+        <div className="space-y-2"><Label>Type</Label><p className="pt-1 text-sm">Public client, PKCE required, no secret.</p></div>
+        <div className="space-y-2"><Label htmlFor={`${id}-redirects`}>Redirect URIs</Label><Textarea id={`${id}-redirects`} name="redirects" required spellCheck={false} className="min-h-24 font-mono text-xs" placeholder={"http://127.0.0.1/callback\nhttp://[::1]:4321/callback"} defaultValue={editing?.redirects.join("\n") ?? ""} {...described("redirects")} />
+          <p id={`${id}-redirects-help`} className="text-xs text-muted-foreground">Use http://127.0.0.1/… or http://[::1]/…; any port is allowed and everything else must match exactly. Otherwise use exact HTTPS. localhost, fragments and user info are refused.</p></div>
+        <div className="space-y-1"><Label>Access</Label><p className="text-sm text-muted-foreground">User scopes only: openid, profile, email and offline_access. No machine scopes or sensitive-action approval.</p></div>
+      </fieldset>
+      {error && <p id={`${id}-error`} role="alert" className="text-sm text-destructive">{error.message}</p>}
+      <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" className={touch} disabled={busy} onClick={closeForm}>Cancel</Button><Button className={touch} disabled={busy}>{busy ? editing ? "Saving…" : "Registering…" : editing ? "Save agent client" : "Register agent client"}</Button></div>
+    </form>}
+    <section className="space-y-3" aria-labelledby={`${id}-list`}>
+      <h2 id={`${id}-list`} className="text-[17px] font-semibold">Registered agents · {agents.length}</h2>
+      {agents.length ? <div className="overflow-hidden rounded-lg border">
+        <div aria-hidden="true" className="hidden h-8 grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)_7rem_12rem] items-center gap-3 bg-muted/60 px-4 text-xs font-semibold text-muted-foreground md:grid"><span>Name</span><span>Client ID</span><span>Redirects</span><span>Status</span><span /></div>
+        <ul aria-label="Agent clients" className="divide-y border-t">
+          {agents.map((agent) => <li key={agent.client_id} className="grid min-h-14 gap-2 px-4 py-3 text-sm md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)_7rem_12rem] md:items-center md:gap-3 md:py-2">
+            <div className="min-w-0"><div className="font-medium [overflow-wrap:anywhere]">{agent.name}</div><div className="text-xs text-muted-foreground">Registered {new Date(agent.created_at).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })}</div></div>
+            <code className="min-w-0 truncate text-xs text-muted-foreground" title={agent.client_id}>{agent.client_id}</code>
+            <div className="min-w-0 text-xs text-muted-foreground">{agent.redirects.length} redirect{agent.redirects.length === 1 ? "" : "s"}<div className="truncate font-mono" title={agent.redirects[0]}>{agent.redirects[0]}</div></div>
+            <div>{agent.disabled ? <Badge variant="outline" className="bg-muted">Disabled</Badge> : <Badge variant="outline">Enabled</Badge>}</div>
+            <div className="flex flex-wrap gap-2 md:justify-end">{canEdit && !agent.disabled && <><Button variant="outline" size="sm" className={touch} onClick={() => startEdit(agent)}>Edit</Button><Button variant="outline" size="sm" className={touch} onClick={() => setDisable(agent)}>Disable…</Button></>}</div>
+          </li>)}
+        </ul>
+      </div> : <p className="rounded-lg border px-4 py-6 text-sm text-muted-foreground">No agent clients registered yet.</p>}
+    </section>
+    {error && !adding && !editing && <p role="alert" className="text-sm text-destructive">{error.message}</p>}
+    <p className="text-xs text-muted-foreground">To cut off one person's agent, end the browser session it came from on the Access page. Disabling here stops it for everyone.</p>
+    <AlertDialog open={!!disable} onOpenChange={(open) => { if (!open && !busy) setDisable(null) }}>
+      <AlertDialogContent>
+        <AlertDialogHeader><AlertDialogTitle>Disable {disable?.name} permanently?</AlertDialogTitle>
+          <AlertDialogDescription>Everyone using it is cut off at their next refresh, within 5 minutes. This can't be undone; to bring it back, register a new agent client and people sign in again. A sign-in finishing at this moment may still receive one 5-minute token.</AlertDialogDescription></AlertDialogHeader>
+        <AlertDialogFooter><AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel><Button variant="destructive" className={touch} disabled={busy} onClick={() => void disableAgent()}>{busy ? "Disabling…" : "Disable permanently"}</Button></AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  </div>
 }
 
 export function RegisterApplication({ q }: { q: string }) {
