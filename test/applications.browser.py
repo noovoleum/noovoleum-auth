@@ -157,10 +157,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
                 expect(page.locator("[data-slot=toast]")).to_have_count(0)
 
-            def shot(name):
+            def shot(name, full=False):
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if screenshots:
-                    page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled")
+                    page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled", full_page=full)
 
             page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[{"id": "partner-portal", "title": "Partner Portal", "href": None, "icon": None, "organizations": [{"id": "cedar", "name": "Cedar Logistics"}]}]))
             page.goto(origin + "/")
@@ -430,7 +430,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(staged.get_by_text("box:export", exact=True)).to_be_visible()
             expect(staged.get_by_text("box:read", exact=True)).to_be_visible()
             expect(staged.get_by_text("box:write", exact=True)).to_be_visible()
-            shot("registry-staged-diff")
+            dismiss_toasts()
+            shot("registry-staged-diff", full=True)
             apply_update = staged.get_by_role("button", name="Remove and apply", exact=True)
             write_count = len(writes)
             apply_update.click()  # a click is not the removal confirmation
@@ -440,7 +441,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(staged).to_have_count(0)
             expect(page.get_by_role("list", name="Registered permissions").get_by_text("box:export", exact=True)).to_be_visible()
             assert writes[-1] == ("POST", "partner-portal/pull/apply", {"candidate_hash": "b" * 64, "confirm_removals": ["partner-portal:box:write"]})
-            shot("registry-applied")
+            dismiss_toasts()
+            shot("registry-applied", full=True)
             page.get_by_role("main").get_by_role("link", name="Applications", exact=True).click()
             expect(search).to_have_value("54f636a2")
             page.get_by_role("link", name="Register application", exact=True).click()

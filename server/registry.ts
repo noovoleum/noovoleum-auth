@@ -150,10 +150,9 @@ export function startRegistryRefresh() {
     try {
       // The interval selects due apps; the per-app advisory transaction lock inside stageRegistry keeps pulls single-flight.
       const apps = (await pool.query<{ app: string }>(
-        `update acl_registry r set updated_at=now() from acl_app a
-         where r.app=a.app and a.registry_url is not null and a.client_id is not null
-           and (r.fetched_at is null or r.fetched_at < clock_timestamp() - ($1::int8 || ' milliseconds')::interval)
-         returning r.app`, [configured])).rows
+        `select r.app from acl_registry r join acl_app a on a.app=r.app
+         where a.registry_url is not null and a.client_id is not null
+           and (r.fetched_at is null or r.fetched_at < clock_timestamp() - ($1::int8 || ' milliseconds')::interval)`, [configured])).rows
       for (const row of apps) await stageRegistry(row.app, "system:registry-refresh").catch((e) => console.warn(`registry refresh ${row.app}: ${e instanceof Error ? e.message : e}`))
     } catch (e) { console.warn(`registry refresh: ${e instanceof Error ? e.message : e}`) } finally {
       running = false
