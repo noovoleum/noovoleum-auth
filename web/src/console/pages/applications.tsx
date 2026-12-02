@@ -480,10 +480,7 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
           {diff.removed.length > 0
             ? <ConfirmButton key={`${client.registry_hash}:remove`} mode="hold" destructive size="sm" className={touch} disabled={busy} label="Remove and apply"
                 description="The reviewed permissions are removed and the staged registry version is applied." onConfirm={() => apply(diff)} />
-            : diff.restores.length > 0
-              ? <ConfirmButton key={`${client.registry_hash}:restore`} mode="double" size="sm" className={touch} disabled={busy} label="Restore and apply"
-                  description="Previously removed permissions return and the staged registry version is applied." onConfirm={() => apply(diff)} />
-              : <Button size="sm" className={touch} disabled={busy} onClick={() => void apply(diff)}>Apply update</Button>}
+            : <Button size="sm" className={touch} disabled={busy} onClick={() => void apply(diff)}>{diff.restores.length > 0 ? "Restore and apply" : "Apply update"}</Button>}
           <span className="text-xs text-muted-foreground">Hash {client.registry_hash ? <code>sha256:{client.registry_hash.slice(0, 12)}</code> : "unknown"}</span>
         </div>
       </div>}
