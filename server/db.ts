@@ -1,6 +1,7 @@
 import pg from "pg"
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks"
 import type { AuthContext } from "better-auth"
+import { APIError } from "better-auth/api"
 
 /** Who is writing (CONSOLE §4.2). Set per request / CLI run; written into each mutation's own transaction.
  *  `enrollmentSession`: the one read-only session decision of an enrolment request (enrollment.ts); null = sign-in MFA. */
@@ -59,7 +60,13 @@ pool.on("connect", (client) => {
     const a = actorCtx.getStore()
     return `select set_config('noov.actor', ${lit(a?.actor ?? "")}, true), set_config('noov.op', ${lit(a?.op ?? "")}, true)`
   }
-  const run = async (text: string, rest: unknown[]) => {
+  const ownerError = (e: unknown) => {
+    if ((e as { code?: string })?.code !== "NO001") return e
+    const api = new APIError("CONFLICT", { code: "owner_invariant", message: "owner_invariant", cause: e }) as APIError & { code: string }
+    api.code = "NO001"
+    return api
+  }
+  const execute = async (text: string, rest: unknown[]) => {
     const h = head(text)
     if (BEGIN.test(h)) {
       if (multi(text)) throw new Error("db: multi-statement text starting a transaction is not allowed")
@@ -83,6 +90,9 @@ pool.on("connect", (client) => {
       await raw("rollback").catch(() => {})
       throw e
     }
+  }
+  const run = async (text: string, rest: unknown[]) => {
+    try { return await execute(text, rest) } catch (e) { throw ownerError(e) }
   }
   ;(client as unknown as { query: unknown }).query = (text: unknown, ...rest: unknown[]) => {
     if (typeof text !== "string") return raw(text, ...rest)

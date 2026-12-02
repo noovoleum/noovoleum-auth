@@ -46,10 +46,10 @@ export async function assertPlatformOwners(c: Reader) {
   const { rows } = await c.query<{ userId: string; active: boolean; mfa: boolean }>(`
     select m."userId",
       (not coalesce(u.banned,false) or u."banExpires"<=clock_timestamp()) active,
-      ((u."twoFactorEnabled" is true and exists(select 1 from "twoFactor" t where t."userId"=u.id and t.verified is true))
+      ((u."twoFactorEnabled" is true and (select count(*) from "twoFactor" t where t."userId"=u.id and t.verified is true)=1)
         or exists(select 1 from passkey p where p."userId"=u.id)) mfa
     from member m join "user" u on u.id=m."userId"
-    where m."organizationId"=$1 and exists(select 1 from unnest(string_to_array(m.role,',')) role where btrim(role)='platform_owner')
+    where m."organizationId"=$1 and exists(select 1 from unnest(string_to_array(m.role,',')) role where role='platform_owner')
     order by m.id for update of m,u`, [pin])
   const owners = new Set(rows.map((r) => r.userId)).size
   const usable = new Set(rows.filter((r) => r.active && r.mfa).map((r) => r.userId)).size

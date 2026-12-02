@@ -134,6 +134,9 @@ const passkeys = passkey({
   rpID: canonical.hostname, rpName: "Noovoleum", origin: canonical.origin,
   authenticatorSelection: { residentKey: "required", userVerification: "required" },
   // A passkey is both factors only with user verification (PIN or biometric); the stock verifier does not require it.
+  registration: { afterVerification: async ({ verification }) => {
+    if (!verification.registrationInfo?.userVerified) throw new APIError("BAD_REQUEST", { message: "Passkey user verification is required" })
+  } },
   authentication: { afterVerification: async ({ verification }) => {
     if (!verification.authenticationInfo.userVerified) throw new APIError("UNAUTHORIZED", { message: "Passkey user verification is required" })
   } },

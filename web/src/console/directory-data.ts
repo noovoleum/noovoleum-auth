@@ -20,7 +20,7 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "step_up_send_limit") throw new Error("Too many codes sent. Wait a few seconds, then send a new code.")
     if (code === "step_up_send_budget") throw new Error("Too many codes were sent to this address in 15 minutes. Try again later.")
     if (code === "sessions_remain") throw new Error("Retry suspension to end the remaining sessions before reactivating.")
-    if (code === "owner_invariant") throw new Error("Platform changes must leave one to three usable owners: active, not suspended, and enrolled in MFA.")
+    if (code === "owner_invariant") throw new Error("Keep at least one active owner with two-step verification and no more than three owners in total.")
     if (res.status === 429) throw new Error("Too many attempts. Try again in five minutes.")
     throw new Error(res.status===401 || res.status===403 ? "You don’t have access to this action." : res.status===409 ? "This change conflicts with current state." : res.status===404 ? "Not found." : "Could not complete the request.")
   }

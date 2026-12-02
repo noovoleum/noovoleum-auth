@@ -585,6 +585,8 @@ export async function evaluate(userId: string, audience: string, org: string, pe
  *  it. Other linked accounts unlink as before. */
 async function keepCredential(c: Ctx) {
   const uid = actorCtx.getStore()?.userId // the session the bridge already validated, read-only
+  if (uid && await one(`select 1 from member m join noov_platform p on p.org_id=m."organizationId" where m."userId"=$1 and exists(select 1 from unnest(string_to_array(m.role,',')) r where r='platform_owner')`, [uid]))
+    throw new APIError("CONFLICT", { code: "owner_invariant", message: "owner_invariant" })
   if (uid && typeof c.body?.accountId === "string" && await one(`select 1 from account where id=$1 and "userId"=$2 and "providerId"='credential'`, [c.body.accountId, uid])) {
     throw new APIError("FORBIDDEN", { code: "credential_unlink_refused", message: "The password sign-in of this account cannot be removed." })
   }

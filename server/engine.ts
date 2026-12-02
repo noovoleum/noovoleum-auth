@@ -2,7 +2,7 @@
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
 import { auth, emailFrom, sendCode } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
-import { approvalOwnedWrite, assertPlatformOwners, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES } from "./acl.ts"
+import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES } from "./acl.ts"
 import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, origin, signNotification } from "./keys.ts"
 import { fetchRegistry, registryTarget } from "./registry.ts"
@@ -511,7 +511,7 @@ export async function engine(r: Request) {
           const tokens = await transaction(async (c) => {
             await verify(c)
             const staffRole = (await pinnedRole(c,id))?.role ?? ""
-            if (actor===id || (hasStaffRole(staffRole) && !hasOwnerRole(staffRole))) return err(403,"protected_user")
+            if (actor===id || hasStaffRole(staffRole)) return err(403,"protected_user")
             const target = (await c.query(`select banned,"banExpires" from "user" where id=$1`,[id])).rows[0]
             if (!target) return err(404,"not_found")
             const tokens = (await c.query<{token: string}>(`select token from session where "userId"=$1`,[id])).rows.map((row) => row.token)
@@ -519,7 +519,6 @@ export async function engine(r: Request) {
             if (!b.suspended && target.banned && tokens.length) return err(409,"sessions_remain")
             await c.query(`update "user" set banned=$2,"banExpires"=null,"banReason"=null,"updatedAt"=now()
               where id=$1 and (banned is distinct from $2 or "banExpires" is not null)`,[id,b.suspended])
-            if (hasOwnerRole(staffRole)) await assertPlatformOwners(c)
             return b.suspended ? tokens : []
           })
           return reply(await endSessions(tokens))
@@ -614,6 +613,7 @@ export async function stepUpEmailCode(r: Request) {
 }
 function failure(e: unknown) {
   if (e instanceof ManifestError) return Response.json({ type:"about:blank",title:e.code,status:e.status,code:e.code,detail:e.message,...e.extra },{ status:e.status,headers:{ "content-type":"application/problem+json","cache-control":"no-store",...(e.status===401?{"www-authenticate":"Bearer"}:{}) } })
+    if ((e as {code?:string})?.code==="NO001") return reply({code:"owner_invariant"},409)
     if ((e as {code?:string})?.code==="23505") return reply({code:"conflict"},409)
     // Do not serialize DB/provider errors: they may include credential-bearing queries.
     console.error("engine request failed", e instanceof Error ? e.name : "unknown")

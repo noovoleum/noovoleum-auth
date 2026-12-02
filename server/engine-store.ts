@@ -63,6 +63,46 @@ export async function migrateEngine() {
     end $$;
     drop trigger if exists noov_session_active_user on session;
     create trigger noov_session_active_user before insert on session for each row execute function noov_session_active_user();
+    -- AUTH-6/CONSOLE §1: the owner quorum is data integrity, not a caller remember-to-check rule. Constraint triggers
+    -- cover provider adapter writes and runtime-role SQL; deferring to commit sees the whole transaction's post-write state.
+    update member set role=(select string_agg(regexp_replace(x,'^\\s+|\\s+$','','g'),',') from unnest(string_to_array(role,',')) x where regexp_replace(x,'^\\s+|\\s+$','','g')<>'') where role ~ '\\s';
+    alter table member drop constraint if exists member_role_no_whitespace;
+    alter table member add constraint member_role_no_whitespace check(role !~ '\\s');
+    create or replace function noov_assert_platform_owners() returns trigger language plpgsql
+      set search_path = pg_catalog, pg_temp as $$
+    declare pin text; uid text; org text; owners int; usable int;
+    begin
+      select org_id into pin from public.noov_platform where one;
+      if pin is null then return null; end if;
+      if TG_TABLE_NAME = 'member' then
+        org := coalesce(case when TG_OP <> 'DELETE' then NEW."organizationId" end, case when TG_OP <> 'INSERT' then OLD."organizationId" end);
+        if org is distinct from pin or not exists(
+          select 1 from unnest(string_to_array(coalesce(case when TG_OP <> 'DELETE' then NEW.role end,''),',')) r where r='platform_owner'
+          union select 1 from unnest(string_to_array(coalesce(case when TG_OP <> 'INSERT' then OLD.role end,''),',')) r where r='platform_owner') then return null; end if;
+      else
+        if TG_TABLE_NAME = 'user' then
+          uid := coalesce(case when TG_OP <> 'DELETE' then NEW.id end, case when TG_OP <> 'INSERT' then OLD.id end);
+        else
+          uid := coalesce(case when TG_OP <> 'DELETE' then NEW."userId" end, case when TG_OP <> 'INSERT' then OLD."userId" end);
+        end if;
+        if uid is null or not exists(select 1 from public.member m where m."organizationId"=pin and m."userId"=uid
+          and exists(select 1 from unnest(string_to_array(m.role,',')) r where r='platform_owner')) then return null; end if;
+      end if;
+      perform revision from public.acl_revision where one for update;
+      select count(distinct m."userId"), count(distinct case when
+        (not coalesce(u.banned,false) or u."banExpires"<=clock_timestamp()) and
+        ((u."twoFactorEnabled" is true and (select count(*) from public."twoFactor" t where t."userId"=u.id and t.verified is true)=1)
+          or exists(select 1 from public.passkey p where p."userId"=u.id)) then m."userId" end)
+      into owners, usable
+      from public.member m join public."user" u on u.id=m."userId"
+      where m."organizationId"=pin and exists(select 1 from unnest(string_to_array(m.role,',')) r where r='platform_owner');
+      if owners=1 and usable=0 and current_setting('noov.op',true)='setup.create-owner' then return null; end if;
+      if usable<1 or owners>3 then raise exception 'owner_invariant' using errcode='NO001'; end if;
+      return null;
+    end $$;
+    ${["member","user","passkey","twoFactor","account"].map((t) => `
+      drop trigger if exists noov_owner_invariant on "${t}";
+      create constraint trigger noov_owner_invariant after insert or update or delete on "${t}" deferrable initially deferred for each row execute function noov_assert_platform_owners();`).join("\n")}
     ${["user", "session", "organization", "member", "organizationRole", "oauthClient", "oauthClientResource", "oauthResource", "acl_app", "acl_permission", "acl_tombstone", "acl_org_ceiling", "acl_template", "acl_attachment"].map((t) => `
       drop trigger if exists noov_invalidation_lock on "${t}";
       create trigger noov_invalidation_lock before insert or update or delete on "${t}" for each statement execute function noov_invalidation_lock();
