@@ -115,7 +115,7 @@ const OURS: Record<string, Class> = {
   "POST /v1/engine/users/:id/sessions/:sid": "public-v1", "PATCH /v1/engine/users/:id/developer": "public-v1",
   "GET /v1/engine/orgs": "public-v1", "POST /v1/engine/orgs": "public-v1",
   "GET /v1/engine/orgs/:id": "public-v1", "PATCH /v1/engine/orgs/:id": "public-v1",
-  "PATCH /v1/engine/orgs/:org/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/members/:member": "public-v1",
+  "POST /v1/engine/orgs/:org/members": "public-v1", "PATCH /v1/engine/orgs/:org/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/members/:member": "public-v1",
   "GET /v1/engine/orgs/:org/templates": "public-v1",
   "GET /v1/engine/orgs/:org/templates/:id": "public-v1", "PUT /v1/engine/orgs/:org/templates/:id": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id": "public-v1",
   "GET /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1", "PUT /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1",

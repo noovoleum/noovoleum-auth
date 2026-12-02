@@ -2,7 +2,7 @@
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
 import { auth, emailFrom, sendCode } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
-import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES, roleTokens } from "./acl.ts"
+import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, origin, signNotification } from "./keys.ts"
 import { fetchRegistry, registryTarget } from "./registry.ts"
@@ -225,6 +225,20 @@ async function policyAdmin(user: string, org: string, c: Reader) {
 }
 const auditMember = (c: Reader, actor: string, what: string, detail: Record<string, unknown>) =>
   c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, what, JSON.stringify(detail)])
+const MEMBER_ROLE = /^[a-z][a-z0-9_-]{0,63}$/
+const MEMBER_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const reservedMemberRole = (role: string) => role === "owner" || role.toLowerCase().startsWith("platform_")
+const memberRoleName = (role: unknown) => {
+  if (typeof role !== "string" || !MEMBER_ROLE.test(role)) return err(400, "invalid_role")
+  if (reservedMemberRole(role)) return err(403, "forbidden")
+  return role
+}
+const assignableMemberRole = async (c: Reader, org: string, role: unknown) => {
+  const name = memberRoleName(role)
+  if (["admin", "member"].includes(name)) return name
+  if (!(await c.query(`select 1 from "organizationRole" where "organizationId"=$1 and role=$2`, [org, name])).rowCount) return err(400, "invalid_role")
+  return name
+}
 const safeURL = (s: unknown) => {
   if (typeof s !== "string" || s.length > 2048) return err(400, "invalid_url")
   let u: URL
@@ -550,20 +564,49 @@ export async function engine(r: Request) {
           return reply({ ok:true })
         })
       }
+      if (p[0] === "orgs" && p[2] === "members" && p.length === 3 && r.method === "POST") return transaction(async (c) => {
+        const org = p[1]
+        if (!org || !ID.test(org)) return err(400,"invalid_id")
+        if (Object.keys(b).some((k) => !["email","role"].includes(k)) || typeof b.email !== "string" || b.email.length > 254 || /[\u0000-\u001f\u007f]/.test(b.email)) return err(400,"invalid_request")
+        const email = b.email.trim().toLowerCase()
+        if (!MEMBER_EMAIL.test(email)) return err(400,"invalid_request")
+        const requestedRole = memberRoleName(b.role)
+        const operator = await platformCapability(s.userId,"auth:org:manage",c)
+        const tenant = await tenantAdmin(s.userId,org,c)
+        if (!operator && !tenant) return err(403,"forbidden")
+        if (org === await platformOrgId(c)) return err(403,"forbidden")
+        if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
+        const role = await assignableMemberRole(c,org,requestedRole)
+        const target = (await c.query<{id: string}>(`select id from "user" where lower(email)=$1`,[email])).rows[0]
+        if (!target) return err(404,"user_not_found")
+        if ((await c.query(`select 1 from member where "organizationId"=$1 and "userId"=$2`,[org,target.id])).rowCount) return err(409,"member_exists")
+        const member = randomUUID()
+        await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`,[member,org,target.id,role])
+        await auditMember(c,s.userId,"member.add",{ orgId:org, userId:target.id, role })
+        return reply({ id: member },201)
+      })
       if (p[0] === "orgs" && p[2] === "members" && p.length === 4 && (r.method === "PATCH" || r.method === "DELETE")) return transaction(async (c) => {
         const [,org,,member] = p
         if (!org || !member || !ID.test(org) || !ID.test(member)) return err(400,"invalid_id")
-        if (!await platformCapability(s.userId,"auth:org:manage",c) || org === await platformOrgId(c)) return err(403,"forbidden")
+        const operator = await platformCapability(s.userId,"auth:org:manage",c)
+        const tenant = r.method === "DELETE" && await tenantAdmin(s.userId,org,c)
+        if ((!operator && !tenant) || org === await platformOrgId(c)) return err(403,"forbidden")
         if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
         const role: unknown = b.role
         if (r.method === "PATCH") {
-          if (Object.keys(b).length !== 1 || typeof role !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(role) || role.startsWith("platform_") || role === "owner") return err(400,"invalid_role")
-          if (!["admin","member"].includes(role) && !(await c.query(`select 1 from "organizationRole" where "organizationId"=$1 and role=$2`,[org,role])).rowCount) return err(400,"invalid_role")
+          if (!operator) return err(403,"forbidden")
+          if (Object.keys(b).length !== 1) return err(400,"invalid_role")
+          try { await assignableMemberRole(c,org,role) } catch (e) { if (e instanceof ManifestError && e.status === 403) return err(400,"invalid_role"); throw e }
         }
         const target = (await c.query<{role: string; userId: string}>(`select role,"userId" from member where id=$1 and "organizationId"=$2`,[member,org])).rows[0]
         if (!target) return err(404,"not_found")
-        if (target.userId === s.userId || hasStaffRole(target.role) || roleTokens(target.role).some((role) => role === "owner")) return err(403,"protected_member")
+        const owner = roleTokens(target.role).includes("owner")
+        if (hasStaffRole(target.role) || (operator && !tenant && (target.userId === s.userId || owner))) return err(403,"protected_member")
         if (r.method === "DELETE") {
+          if (owner) {
+            const owners = (await c.query(`select id from member where "organizationId"=$1 and (role='owner' or role like 'owner,%' or role like '%,owner' or role like '%,owner,%') for update`,[org])).rowCount ?? 0
+            if (owners <= 1) return err(409,"last_owner")
+          }
           await c.query(`update session set "activeOrganizationId"=null where "userId"=$1 and "activeOrganizationId"=$2`,[target.userId,org])
           await c.query(`delete from member where id=$1`,[member])
           await auditMember(c,s.userId,"member.remove",{ orgId:org, userId:target.userId, role:target.role })

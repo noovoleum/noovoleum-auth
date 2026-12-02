@@ -6339,3 +6339,72 @@ describe("F2A owner invariant", () => {
     expect(await probe([u.id])).toEqual(before)
   }, 90_000)
 })
+
+describe("F1B org members", () => {
+  test("tenant owners and admins add and remove members only in their own org; reserved roles, the last owner, unknown users and foreign origins are refused", async () => {
+    const suffix = randomBytes(5).toString("hex")
+    const host = new URL(ORIGIN).host
+    const raisal = `raisal-${suffix}@noovoleum.test`, devi = `devi-${suffix}@nusantara.test`
+    const budi = `budi-${suffix}@bangchak.test`, sari = `sari-${suffix}@nusantara.test`
+    for (const [email, name] of [[raisal, "Raisal Wardana"], [devi, "Devi Lestari"], [budi, "Budi Santoso"], [sari, "Sari Wulandari"]] as const) await cli("user", email, name)
+    const nusantaraSlug = `nusantara-${suffix}`, bangchakSlug = `bangchak-${suffix}`
+    await cli("org", nusantaraSlug, "Nusantara", raisal)
+    await cli("org", bangchakSlug, "Bangchak", budi)
+    const own = await ORG(nusantaraSlug), other = await ORG(bangchakSlug)
+    const owner = await signIn(host, raisal), outsider = await signIn(host, budi)
+    const userId = async (email: string) => (await q<{ id: string }>(`select id from "user" where email=$1`, [email]))[0]!.id
+    const memberId = async (org: string, user: string) => (await q<{ id: string }>(`select id from member where "organizationId"=$1 and "userId"=$2`, [org, user]))[0]?.id
+    const [raisalId, deviId, budiId, sariId] = await Promise.all([userId(raisal), userId(devi), userId(budi), userId(sari)])
+    const post = (jar: Jar, org: string, body: Record<string, unknown>, origin = ORIGIN) => req(host, `/v1/engine/orgs/${org}/members`, {
+      jar, method: "POST", headers: { ...json(0), origin }, body: JSON.stringify(body),
+    })
+    const del = (jar: Jar, org: string, member: string, origin = ORIGIN) => req(host, `/v1/engine/orgs/${org}/members/${member}`, {
+      jar, method: "DELETE", headers: { origin },
+    })
+    const outcome = async (r: Response) => [r.status, (await r.json()).code]
+
+    expect(await outcome(await post(owner, other, { email: devi, role: "member" }))).toEqual([403, "forbidden"])
+    expect(await outcome(await post(owner, own, { email: devi, role: "member" }, "https://evil.test"))).toEqual([403, "invalid_origin"])
+    const missingEmail = `missing-${suffix}@nusantara.test`
+    const missing = await post(owner, own, { email: missingEmail, role: "member" })
+    const missingText = await missing.text()
+    expect([missing.status, JSON.parse(missingText).code, missingText.includes(missingEmail)]).toEqual([404, "user_not_found", false])
+    expect(await outcome(await post(owner, own, { email: devi, role: "platform_admin" }))).toEqual([403, "forbidden"])
+
+    const added = await post(owner, own, { email: devi, role: "admin" })
+    expect(added.status).toBe(201)
+    expect((await post(owner, own, { email: devi, role: "member" })).status).toBe(409)
+    const deviMember = (await memberId(own, deviId))!
+    expect(deviMember).toEqual(expect.any(String))
+    expect(await outcome(await del(outsider, own, deviMember))).toEqual([403, "forbidden"])
+    const otherOwnerMember = (await memberId(other, budiId))!
+    expect(await outcome(await del(owner, other, otherOwnerMember))).toEqual([403, "forbidden"])
+
+    const admin = await signIn(host, devi)
+    expect((await post(admin, own, { email: budi, role: "member" })).status).toBe(201)
+    const budiMember = (await memberId(own, budiId))!
+    expect(await outcome(await del(admin, own, budiMember, "https://evil.test"))).toEqual([403, "invalid_origin"])
+    expect((await del(admin, own, budiMember)).status).toBe(200)
+    expect(await memberId(own, budiId)).toBeUndefined()
+
+    const rows = await q<{ actor: string; what: string; detail: Record<string, unknown> }>(
+      `select actor,what,detail from acl_audit where detail->>'orgId'=$1 and detail->>'userId'=$2 order by at`, [own, budiId])
+    expect(rows).toEqual([
+      { actor: `user:${deviId}`, what: "member.add", detail: { orgId: own, userId: budiId, role: "member" } },
+      { actor: `user:${deviId}`, what: "member.remove", detail: { orgId: own, userId: budiId, role: "member" } },
+    ])
+    expect(JSON.stringify(rows)).not.toContain(budi)
+
+    const staffMembership = `f1b-platform-${suffix}`
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [staffMembership, own, sariId])
+    try {
+      expect(await outcome(await del(owner, own, staffMembership))).toEqual([403, "protected_member"])
+    } finally {
+      await qa(`delete from member where id=$1`, [staffMembership])
+    }
+
+    const ownerMember = (await memberId(own, raisalId))!
+    expect(await outcome(await del(owner, own, ownerMember))).toEqual([409, "last_owner"])
+    expect(await memberId(own, raisalId)).toBe(ownerMember)
+  })
+})
