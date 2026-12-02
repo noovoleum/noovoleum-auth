@@ -42,12 +42,13 @@ async function memberRequest(path: string, options: RequestInit) {
 
 function requestMessage(error: unknown, action: "add" | "remove") {
   if (error instanceof MemberRequestError) {
-    if (error.code === "user_not_found") return "No user account exists for that email address. Ask them to sign up first."
+    if (error.code === "user_not_found") return "No user account exists for that email address. Ask an administrator to create one first."
     if (error.code === "member_exists") return "That user is already a member of this organization."
-    if (error.code === "last_owner") return "The last owner cannot be removed. Transfer ownership or add another owner first."
+    if (error.code === "last_owner") return "The last owner cannot be removed. Make another member an owner first."
     if (error.code === "inactive_org") return "This organization is not active."
     if (error.code === "protected_member") return "This membership is protected."
     if (error.status === 401 || error.status === 403) return "You no longer have permission for this action."
+    if (error.status === 400) return action === "add" ? "Enter a valid email address." : "The request is not valid."
     if (error.status === 404) return action === "remove" ? "That membership no longer exists." : "The requested resource was not found."
     if (error.status === 409) return "This change conflicts with the current state."
   }
@@ -139,7 +140,7 @@ function MemberRow({ orgId, member, roleNames, canEdit, self, mobile, refresh }:
   }
   const removeButton = !self && <ConfirmButton mode="hold" label="Remove" variant="ghost" size="sm"
     description={`Remove ${memberName(member)} from this organization. This does not delete their account.`}
-    className={touch} onConfirm={remove} />
+    className={touch} aria-label={`Remove ${memberName(member)}`} onConfirm={remove} />
   return <>
     <TableRow>
       <TableCell className="px-4 whitespace-normal">
@@ -194,7 +195,8 @@ export function Members({ orgId }: { orgId: string }) {
   const roleNames = [...new Set(["owner", "admin", "member", ...(rolesResult.value as { role: string }[]).map((r) => r.role)])]
   const members = org.members ?? []
   const myRole = me.orgs.find((o) => o.id === orgId)?.role ?? ""
-  const canEdit = user?.platformAdmin === true || isOrgAdmin(myRole)
+  const pinned = me.orgs.find((o) => o.id === orgId)?.pinned === true
+  const canEdit = !pinned && (me.orgManage === true || isOrgAdmin(myRole))
   return (
     <div className="grid gap-4">
       <PageHeader title="Members" description="People in this organization and their roles." actions={canEdit && (
@@ -203,6 +205,7 @@ export function Members({ orgId }: { orgId: string }) {
           <AddMemberDialog orgId={orgId} roles={roleNames} close={() => setAddOpen(false)} added={refresh} />
         </Dialog>
       )} />
+      {myRole && <p className="text-sm text-muted-foreground">Your organization role: <span className="capitalize">{myRole.split(",").map((role) => role.replaceAll("_", " ")).map((role) => role.charAt(0).toUpperCase() + role.slice(1)).join(", ")}</span></p>}
       <Card className="py-0">
         <CardContent className="px-0">
           <Table className="table-fixed">

@@ -230,7 +230,7 @@ const MEMBER_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const reservedMemberRole = (role: string) => role === "owner" || role.toLowerCase().startsWith("platform_")
 const memberRoleName = (role: unknown) => {
   if (typeof role !== "string" || !MEMBER_ROLE.test(role)) return err(400, "invalid_role")
-  if (reservedMemberRole(role)) return err(403, "forbidden")
+  if (reservedMemberRole(role)) return err(400, "invalid_role")
   return role
 }
 const assignableMemberRole = async (c: Reader, org: string, role: unknown) => {
@@ -594,9 +594,8 @@ export async function engine(r: Request) {
         if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
         const role: unknown = b.role
         if (r.method === "PATCH") {
-          if (!operator) return err(403,"forbidden")
           if (Object.keys(b).length !== 1) return err(400,"invalid_role")
-          try { await assignableMemberRole(c,org,role) } catch (e) { if (e instanceof ManifestError && e.status === 403) return err(400,"invalid_role"); throw e }
+          await assignableMemberRole(c,org,role)
         }
         const target = (await c.query<{role: string; userId: string}>(`select role,"userId" from member where id=$1 and "organizationId"=$2`,[member,org])).rows[0]
         if (!target) return err(404,"not_found")
@@ -604,7 +603,8 @@ export async function engine(r: Request) {
         if (hasStaffRole(target.role) || (operator && !tenant && (target.userId === s.userId || owner))) return err(403,"protected_member")
         if (r.method === "DELETE") {
           if (owner) {
-            const owners = (await c.query(`select id from member where "organizationId"=$1 and (role='owner' or role like 'owner,%' or role like '%,owner' or role like '%,owner,%') for update`,[org])).rowCount ?? 0
+            const rows = (await c.query<{role: string}>(`select role from member where "organizationId"=$1 for update`,[org])).rows
+            const owners = rows.filter((row) => row.role.split(",").some((token) => token === "owner")).length
             if (owners <= 1) return err(409,"last_owner")
           }
           await c.query(`update session set "activeOrganizationId"=null where "userId"=$1 and "activeOrganizationId"=$2`,[target.userId,org])
@@ -656,9 +656,10 @@ export async function stepUpEmailCode(r: Request) {
 }
 function failure(e: unknown) {
   if (e instanceof ManifestError) return Response.json({ type:"about:blank",title:e.code,status:e.status,code:e.code,detail:e.message,...e.extra },{ status:e.status,headers:{ "content-type":"application/problem+json","cache-control":"no-store",...(e.status===401?{"www-authenticate":"Bearer"}:{}) } })
-    if ((e as {code?:string})?.code==="NO001") return reply({code:"owner_invariant"},409)
-    if ((e as {code?:string})?.code==="23505") return reply({code:"conflict"},409)
-    // Do not serialize DB/provider errors: they may include credential-bearing queries.
-    console.error("engine request failed", e instanceof Error ? e.name : "unknown")
-    return reply({ code:"unavailable" },503)
+  if ((e as {code?:string})?.code==="NO001") return reply({code:"owner_invariant"},409)
+  if ((e as {code?:string})?.code==="NO002") return Response.json({ type:"about:blank",title:"last_owner",status:409,code:"last_owner",detail:"last_owner" },{ status:409,headers:{ "content-type":"application/problem+json","cache-control":"no-store" } })
+  if ((e as {code?:string})?.code==="23505") return reply({code:"conflict"},409)
+  // Do not serialize DB/provider errors: they may include credential-bearing queries.
+  console.error("engine request failed", e instanceof Error ? e.name : "unknown")
+  return reply({ code:"unavailable" },503)
 }

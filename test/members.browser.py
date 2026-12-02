@@ -30,8 +30,9 @@ screenshots = os.environ.get("AUTH_SCREENSHOTS")
 if screenshots:
     Path(screenshots).mkdir(parents=True, exist_ok=True)
 
-ORGS = [{"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": ["nexus:box:read"]}]
-ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": False}, "orgs": ORGS,
+ORGS = [{"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": ["nexus:box:read"], "pinned": False}]
+PLATFORM_ORG = {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "platform_auditor", "permissions": [], "pinned": True}
+ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": False}, "orgs": [ORGS[0], PLATFORM_ORG],
       "platformOwner": False, "appRead": False, "appManage": False, "settingsRead": False, "auditRead": False, "orgRead": False,
       "orgManage": False, "userRead": False, "sessionRead": False}
 MEMBERS = [{"id": f"m{i}", "role": role, "createdAt": "2026-10-01T03:00:00Z", "user": {"id": u, "name": n, "email": f"{u}@nusantara.example"}}
@@ -51,6 +52,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
             members = deepcopy(MEMBERS)
             posts, deletes = [], []
+            refuse_sari = [True]
 
             def fixture(pattern, body, status=200):
                 page.route(pattern, lambda r: r.fulfill(status=status, json=body))
@@ -61,8 +63,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fixture("**/v1/me/apps/overview", [])
             fixture("**/v1/meta", {"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
             fixture("**/v1/setup", {"code": "not_found"}, 404)
-            page.route("**/api/auth/organization/get-full-organization?*", lambda r: r.fulfill(json={**ORGS[0], "members": members}))
-            fixture("**/api/auth/organization/list-roles?*", [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}])
+            def full_org(r):
+                org = urlsplit(r.request.url).query.split("organizationId=")[-1].split("&")[0]
+                if org == "noovoleum":
+                    return r.fulfill(json={**PLATFORM_ORG, "members": [{"id": "pm1", "role": "platform_auditor", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example"}}]})
+                return r.fulfill(json={**ORGS[0], "members": members})
+            page.route("**/api/auth/organization/get-full-organization?*", full_org)
+            fixture("**/api/auth/organization/list-roles?*", [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}, {"id": "r2", "role": "platform_auditor", "permission": {}, "createdAt": "2026-11-22T11:30:00Z"}])
 
             def engine_members(r):
                 method, path = r.request.method, urlsplit(r.request.url).path
@@ -77,6 +84,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if method == "DELETE" and "/v1/engine/orgs/nusantara/members/" in path:
                     member = unquote(path.rsplit("/", 1)[-1])
                     deletes.append(member)
+                    if member == "m3" and refuse_sari[0]:
+                        refuse_sari[0] = False
+                        return r.fulfill(status=409, content_type="application/problem+json", body=json.dumps({"code": "last_owner"}))
                     members[:] = [m for m in members if m["id"] != member]
                     return r.fulfill(json={"ok": True})
                 raise AssertionError(f"unexpected members engine call {method} {path}")
@@ -105,7 +115,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             if phone:
                 assert page.evaluate("matchMedia('(pointer: coarse)').matches"), "phone run must emulate a coarse pointer"
                 assert add.bounding_box()["height"] >= 44
-                assert page.get_by_role("button", name="Remove", exact=True).first.bounding_box()["height"] >= 44
+                assert page.get_by_role("button", name="Remove Devi Lestari", exact=True).bounding_box()["height"] >= 44
             shot("list")
 
             add.click()
@@ -123,6 +133,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             email.fill("putri@nusantara.example")
             dialog.get_by_label("Role", exact=True).click()
             expect(page.get_by_role("option", name="owner", exact=True)).to_have_count(0)
+            expect(page.get_by_role("option", name="platform_auditor", exact=True)).to_have_count(0)
+            if phone:
+                assert page.get_by_role("option", name="admin", exact=True).evaluate("e => parseFloat(getComputedStyle(e).height)") >= 44
             expect(page.get_by_role("option", name="dispatcher", exact=True)).to_be_visible()
             page.get_by_role("option", name="admin", exact=True).click()
             dialog.get_by_role("button", name="Add member", exact=True).click()
@@ -131,17 +144,34 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert posts[-1] == {"email": "putri@nusantara.example", "role": "admin"}, posts
             shot("added")
 
+            sari = page.get_by_role("row").filter(has_text="Sari Wulandari")
+            sari_remove = sari.get_by_role("button", name="Remove Sari Wulandari", exact=True)
+            hold(sari_remove)
+            expect(page.get_by_text("The last owner cannot be removed. Make another member an owner first.", exact=True)).to_be_visible()
+            expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
+            hold(sari_remove)
+            expect(page.get_by_text("Sari Wulandari", exact=True)).to_have_count(0)
+            assert deletes[-1] == "m3", deletes
+
             budi = page.get_by_role("row").filter(has_text="Budi Santoso")
-            remove = budi.get_by_role("button", name="Remove", exact=True)
+            expect(page.get_by_role("row").filter(has_text="Raisal Wardana").get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
+            remove = budi.get_by_role("button", name="Remove Budi Santoso", exact=True)
             hold(remove, ms=300)
             page.wait_for_timeout(1300)
             expect(page.get_by_text("Budi Santoso", exact=True)).to_be_visible()
-            assert deletes == [], deletes
+            assert deletes == ["m3", "m3"], deletes
             shot("remove-short")
             hold(remove)
             expect(page.get_by_text("Budi Santoso", exact=True)).to_have_count(0)
-            assert deletes == ["m2"], deletes
+            assert deletes == ["m3", "m3", "m2"], deletes
             shot("removed")
+
+            page.goto(origin + "/orgs/noovoleum/members")
+            expect(page.get_by_role("heading", name="Members", exact=True)).to_be_visible()
+            expect(page.get_by_text("Raisal Wardana (you)", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
+            shot("platform-org")
 
             assert not errors, errors
             context.close()
