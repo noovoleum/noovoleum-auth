@@ -195,11 +195,16 @@ export function SignIn() {
   // Matching converts the typed domain to its punycode A-label form (the same IDNA rules the server enforces),
   // so an internationalized address matches the stored xn-- form; case folding stays because DNS ignores case.
   const domainOf = (address: string) => {
-    const raw = address.trim().toLowerCase().split("@")[1] ?? ""
-    // Only letters, digits, dots and hyphens can be a mail domain; anything else (/, ?, #, :, …) never matches,
-    // rather than letting the URL parser cut it down to a host.
-    if (!/^[\p{L}\p{N}.-]+$/u.test(raw)) return raw
-    try { return new URL(`http://${raw}`).hostname } catch { return raw }
+    const parts = address.trim().toLowerCase().split("@")
+    if (parts.length !== 2) return ""
+    const raw = parts[1]!
+    // URL delimiters, whitespace and controls never match, rather than letting the URL parser cut them down to a host;
+    // the converted result must itself be a plain ASCII domain.
+    if (!raw || /[\s\p{C}/?#:@\\[\]%]/u.test(raw)) return ""
+    try {
+      const host = new URL(`http://${raw}`).hostname
+      return /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host) ? host : ""
+    } catch { return "" }
   }
   const canSso = (address: string) => !forced && !!m?.sso &&
     (!m.ssoDomains?.length || m.ssoDomains.includes(domainOf(address)))

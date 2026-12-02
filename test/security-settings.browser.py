@@ -53,10 +53,10 @@ def settings_items(domains, source, inactive=False):
         {"key": "signin.email_magic_link", "label": "Email magic-link sign-in", "type": "boolean", "configured": True, "effective": True,
          "applies": "restart", "editable": False, "pending": False, "source": "environment",
          "note": "Magic links require a configured sender and are mounted when the server starts."},
-        {"key": "signin.sso", "label": "Noovoleum SSO", "type": "boolean", "configured": True, "effective": True,
+        {"key": "signin.sso", "label": "Noovoleum SSO", "type": "boolean", "configured": not inactive, "effective": not inactive,
          "applies": "restart", "editable": False, "pending": False, "source": "environment",
          "note": "The federated connection is mounted when the server starts."},
-        {"key": "signin.sso_provider", "label": "SSO provider", "type": "text", "configured": "authentik", "effective": "authentik",
+        {"key": "signin.sso_provider", "label": "SSO provider", "type": "text", "configured": "none" if inactive else "authentik", "effective": "none" if inactive else "authentik",
          "applies": "restart", "editable": False, "pending": False, "source": "environment",
          "note": "The provider issuer and credentials are deployment configuration."},
         {"key": "signin.sso_email_domains", "label": "SSO email domains", "type": "domains", "configured": domains, "effective": [] if inactive else domains,
@@ -101,8 +101,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fixture("**/v1/me", me)
             fixture("**/v1/me/apps", [])
             fixture("**/v1/me/apps/overview", [])
-            fixture("**/v1/meta", {"issuer": ISSUER, "sso": True, "ssoProvider": "authentik", "emailCode": True, "emailMagicLink": True,
-                                   "ssoDomains": DOMAINS, "social": [], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
+            page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": ISSUER, "sso": not state.get("inactive"), "ssoProvider": "authentik", "emailCode": True, "emailMagicLink": True,
+                                   "ssoDomains": [] if state.get("inactive") else DOMAINS, "social": [], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
             fixture("**/v1/setup", {"code": "not_found"}, 404)
             page.route("**/v1/step-up/email-code", lambda r: (sends.append(r.request.method), r.fulfill(json={"ok": True})))
 
@@ -289,6 +289,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(row.get_by_text("Inactive until SSO is enabled", exact=True).first).to_be_visible()
             expect(row.get_by_text("Pending", exact=True)).to_have_count(0)
             expect(row.get_by_role("button", name="Edit domains")).to_have_count(0)
+            # The neighbouring SSO rows agree: SSO is off, so no "Enabled" next to "Inactive until SSO is enabled".
+            sso_row = layout.get_by_role("listitem" if phone else "row").filter(has=page.get_by_text("signin.sso", exact=True))
+            expect(sso_row.get_by_text("Disabled", exact=True).first).to_be_visible()
+            provider_row = layout.get_by_role("listitem" if phone else "row").filter(has=page.get_by_text("signin.sso_provider", exact=True))
+            expect(provider_row.get_by_text("none", exact=True).first).to_be_visible()
             shot("inactive")
 
             assert not errors, errors

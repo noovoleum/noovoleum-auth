@@ -90,7 +90,10 @@ function normalizeDomain(raw: string): string | null {
   return domain
 }
 /** An xn-- label must decode to non-ASCII text that encodes back to exactly itself. Checked by explicit round trip:
- *  `domainToASCII` alone passes malformed punycode through unchanged on Node 24 (it returned "" on Node 22). */
+ *  `domainToASCII` alone passes malformed punycode through unchanged on Node 24 (it returned "" on Node 22).
+ *  ponytail: the contract is WHATWG URL-host (UTS #46) acceptance on the pinned Node 24 line, not strict IDNA2008
+ *  (contextual/bidi rules differ, and across Node majors); this only gates which addresses see the SSO button. Use a
+ *  pinned strict IDNA library if a domain list must ever authorize anything. */
 function validALabel(label: string): boolean {
   const unicode = domainToUnicode(label)
   return unicode !== label && /[^\x00-\x7f]/.test(unicode) && domainToASCII(unicode) === label

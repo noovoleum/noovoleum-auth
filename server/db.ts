@@ -15,7 +15,7 @@ export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, ma
 /** Unauthenticated discovery reads (/v1/meta) get their own two-connection pool with a server-side statement timeout
  *  and a bounded checkout wait: a stalled read is cancelled by PostgreSQL and can never hold or queue ahead of the
  *  sign-in connections in `pool`. */
-export const discoveryPool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 2, statement_timeout: 750, connectionTimeoutMillis: 750 })
+export const discoveryPool = new pg.Pool({ connectionString: process.env.DATABASE_URL, application_name: "noov-discovery", max: 2, statement_timeout: 750, connectionTimeoutMillis: 750 })
 export type Reader = { query<R extends pg.QueryResultRow = any>(text: string, values?: unknown[]): Promise<Pick<pg.QueryResult<R>, "rows" | "rowCount">> }
 export async function activeUser(id: string, c: Reader = pool) {
   return !!(await c.query(`select 1 from "user" where id=$1 and (not coalesce(banned,false) or "banExpires"<=now())`, [id])).rowCount
@@ -55,6 +55,9 @@ const multi = (s: string) => MULTI.test(s.replace(/'(?:[^']|'')*'/g, "''"))
 // the pool then drops); the client's listener below has already said it. Log the code alone; a message can carry the address.
 const lost = (e: Error & { code?: string }) => console.error(`database connection lost (${e.code ?? e.name})`)
 pool.on("error", () => {})
+// An idle discovery client that loses its socket emits `error` on the pool; unheard, it would end the process. The
+// pool drops that client itself and the next read opens a replacement. Checked-out clients reject their query instead.
+discoveryPool.on("error", lost)
 pool.on("connect", (client) => {
   client.on("error", lost)
   const raw = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>

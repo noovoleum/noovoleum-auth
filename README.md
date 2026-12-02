@@ -77,7 +77,7 @@ Contract tags (`contract-vX.Y.Z`) describe wire compatibility and never publish 
 See [foundation and release holds](contract/NONPROD-FOUNDATION.md). Bun 1.4.5 builds
 standalone Node 24 server/CLI and web assets. The container runs as `node`.
 `DB_POOL_MAX` defaults to 10 and accepts integers 1–100; the planned nonprod runtime
-uses 2 plus one dedicated LISTEN connection. Owner migrations use pool 1 while runtime is quiesced.
+uses 2 plus one dedicated LISTEN connection plus up to 2 discovery connections (`/v1/meta`), so 5 per replica. Owner migrations use pool 1 while runtime is quiesced.
 
 No development runtime is permitted on Terminus;
 fxbuilder/fxcompute remain suspended. Existing private runtime configuration must

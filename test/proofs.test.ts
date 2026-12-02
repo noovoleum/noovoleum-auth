@@ -6652,10 +6652,28 @@ describe("F3D security settings", () => {
       expect(meta.social).toEqual(healthy.social)
       expect(meta.accessTokenTtlSeconds).toBe(healthy.accessTokenTtlSeconds)
       expect(elapsed).toBeLessThan(2000)
-      // More stalled discovery reads than the whole sign-in pool holds (DB_POOL_MAX defaults to 10) …
-      const burst = await Promise.all(Array.from({ length: 12 }, () =>
-        req(A_HOST, "/v1/meta", { signal: AbortSignal.timeout(5000) } as never).then((x) => x.json())))
-      expect(burst.every((x) => x.sso === false)).toBe(true)
+      // Isolation under overlap: keep discovery reads continuously blocked on the lock, and while a named discovery
+      // backend is confirmed waiting, a sign-in-pool request completes well inside the 750 ms cancellation window.
+      // (On a shared pool it would queue behind the stalled reads until they are cancelled.)
+      const blockerPid0 = (await blocker.query<{ pid: number }>("select pg_backend_pid() pid")).rows[0]!.pid
+      const discoveryWaiting = async () => (await q<{ n: number }>(`select count(*)::int n from pg_stat_activity
+        where application_name='noov-discovery' and $1 = any(pg_blocking_pids(pid))`, [blockerPid0]))[0]!.n
+      let stop = false
+      const metaLoop = (async () => { const out: boolean[] = []; while (!stop) {
+        for (const x of await Promise.all([0, 1, 2].map(() => req(A_HOST, "/v1/meta", { signal: AbortSignal.timeout(5000) } as never).then((y) => y.json()))))
+          out.push(x.sso)
+      } return out })()
+      try {
+        let seen = 0
+        for (let n = 0; n < 60 && !seen; n++) { seen = await discoveryWaiting(); if (!seen) await Bun.sleep(25) }
+        expect(seen).toBeGreaterThan(0)
+        const overlapStart = Date.now()
+        expect((await req(A_HOST, "/v1/me", { jar, signal: AbortSignal.timeout(5000) } as never)).status).toBe(200)
+        expect(Date.now() - overlapStart).toBeLessThan(400)
+      } finally { stop = true }
+      const burst = await metaLoop
+      expect(burst.length).toBeGreaterThan(0)
+      expect(burst.every((sso) => sso === false)).toBe(true)
       // … are cancelled by PostgreSQL, not abandoned: nothing from the server still waits on the held lock …
       const blockerPid = (await blocker.query<{ pid: number }>("select pg_backend_pid() pid")).rows[0]!.pid
       let waiting = -1
@@ -6671,6 +6689,16 @@ describe("F3D security settings", () => {
     } finally { await blocker.query("rollback").catch(() => {}); blocker.release() }
     // The lock is gone: the read is healthy again.
     expect((await (await req(A_HOST, "/v1/meta")).json()).sso).toBe(true)
+    // An idle discovery connection that dies (failover, maintenance restart) neither ends the process nor breaks
+    // the next read: the pool drops it and opens a replacement.
+    const idle = await q<{ pid: number }>(`select pid from pg_stat_activity where application_name='noov-discovery' and state='idle'`)
+    expect(idle.length).toBeGreaterThan(0)
+    for (const { pid } of idle) await q(`select pg_terminate_backend($1)`, [pid])
+    await Bun.sleep(200)
+    expect(srv!.exitCode).toBeNull()
+    expect((await fetch(`${base}/healthz`)).ok).toBe(true)
+    expect((await (await req(A_HOST, "/v1/meta")).json()).sso).toBe(true)
+    expect((await q(`select pid from pg_stat_activity where application_name='noov-discovery' and pid <> all($1::int[])`, [idle.map((r) => r.pid)])).length).toBeGreaterThan(0)
   })
 
   /** Hold the ACL fence in a fixture transaction, start the PATCH, wait until that PATCH (and nothing else) is blocked
@@ -6678,13 +6706,13 @@ describe("F3D security settings", () => {
    *  rolled back (or discarded) and the PATCH always settled, so a failure cannot strand a lock for later tests. */
   const raceUnderFence = async (winner: string[], patch: () => Promise<Response>) => {
     const fence = await db.connect()
-    let pending: Promise<Response> | undefined
+    let settled: Promise<{ ok: Response } | { err: unknown }> | undefined
     try {
       await fence.query("begin")
       await fence.query("select set_config('noov.actor', 'test:fixture', true)")
       await fence.query("select revision from acl_revision where one for update")
       const fencePid = (await fence.query<{ pid: number }>("select pg_backend_pid() pid")).rows[0]!.pid
-      pending = patch()
+      settled = patch().then((ok) => ({ ok }), (err) => ({ err })) // observed at once: no unhandled rejection while we wait
       let blocked = false
       for (let n = 0; n < 100 && !blocked; n++) {
         blocked = (await q<{ n: number }>(`select count(*)::int n from pg_stat_activity where $1 = any(pg_blocking_pids(pid))`, [fencePid]))[0]!.n > 0
@@ -6694,11 +6722,13 @@ describe("F3D security settings", () => {
       // The concurrent operator's write, committed only now: it lands between the PATCH's unlocked and locked reads.
       await fence.query(`insert into auth_settings(key,value,updated_by) values($1,$2,'f3d-race') on conflict(key) do update set value=excluded.value`, [key, JSON.stringify(winner)])
       await fence.query("commit")
-      return await pending
+      const out = await settled
+      if ("err" in out) throw out.err
+      return out.ok
     } finally {
       const clean = await fence.query("rollback").then(() => true, () => false)
       fence.release(!clean)
-      await pending?.catch(() => {})
+      await settled
     }
   }
   const raceAudits = () => q<{ n: number }>(`select count(*)::int n from acl_audit where what='settings.updated' and detail->>'key'=$1`, [key])
