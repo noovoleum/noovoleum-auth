@@ -13,6 +13,7 @@ import { Label } from "@/components/ui/label"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Skeleton } from "@/components/ui/skeleton"
 import { toast } from "@/components/ui/toast"
+import { useIsMobile } from "@/hooks/use-mobile"
 import { orgAtom, rolesAtom, ba } from "../data"
 import { ConfirmButton } from "../confirm"
 import { isOrgAdmin, PageHeader, useMe } from "../shell"
@@ -111,8 +112,8 @@ function AddMemberDialog({ orgId, roles, close, added }: { orgId: string; roles:
   </DialogContent>
 }
 
-function MemberRow({ orgId, member, roleNames, canEdit, self, refresh }: {
-  orgId: string; member: Member; roleNames: string[]; canEdit: boolean; self: boolean; refresh: () => void
+function MemberRow({ orgId, member, roleNames, canEdit, self, mobile, refresh }: {
+  orgId: string; member: Member; roleNames: string[]; canEdit: boolean; self: boolean; mobile: boolean; refresh: () => void
 }) {
   const [removeError, setRemoveError] = useState<string | null>(null)
   const roles = [...new Set([member.role, ...roleNames])]
@@ -136,14 +137,18 @@ function MemberRow({ orgId, member, roleNames, canEdit, self, refresh }: {
       setRemoveError(requestMessage(e, "remove"))
     }
   }
+  const removeButton = !self && <ConfirmButton mode="hold" label="Remove" variant="ghost" size="sm"
+    description={`Remove ${memberName(member)} from this organization. This does not delete their account.`}
+    className={touch} onConfirm={remove} />
   return <>
     <TableRow>
       <TableCell className="px-4 whitespace-normal">
         <div className="flex min-w-0 items-center gap-3">
-          <Avatar className="size-8 shrink-0"><AvatarFallback className="bg-accent text-xs text-accent-foreground">{memberName(member).slice(0, 2).toUpperCase()}</AvatarFallback></Avatar>
+          <Avatar className="size-8 shrink-0 max-md:hidden"><AvatarFallback className="bg-accent text-xs text-accent-foreground">{memberName(member).slice(0, 2).toUpperCase()}</AvatarFallback></Avatar>
           <div className="min-w-0">
-            <div className="truncate font-medium">{memberName(member)}{self && <span className="text-muted-foreground"> (you)</span>}</div>
-            {member.user.email && member.user.name && <div className="truncate text-xs text-muted-foreground">{member.user.email}</div>}
+            <div className="truncate font-medium max-md:whitespace-normal max-md:break-words">{memberName(member)}{self && <span className="text-muted-foreground"> (you)</span>}</div>
+            {member.user.email && member.user.name && <div className="truncate text-xs text-muted-foreground max-md:hidden">{member.user.email}</div>}
+            {mobile && canEdit && removeButton && <div className="mt-2">{removeButton}</div>}
           </div>
         </div>
       </TableCell>
@@ -158,11 +163,7 @@ function MemberRow({ orgId, member, roleNames, canEdit, self, refresh }: {
           : member.role}
       </TableCell>
       <TableCell className="max-md:hidden text-muted-foreground">{new Date(member.createdAt).toLocaleDateString()}</TableCell>
-      {canEdit && <TableCell className="pr-4 text-right">
-        {!self && <ConfirmButton mode="hold" label="Remove" variant="ghost" size="sm"
-          description={`Remove ${memberName(member)} from this organization. This does not delete their account.`}
-          className={touch} onConfirm={remove} />}
-      </TableCell>}
+      {canEdit && !mobile && <TableCell className="pr-4 text-right">{removeButton}</TableCell>}
     </TableRow>
     {removeError && <TableRow>
       <TableCell colSpan={canEdit ? 4 : 3} className="px-4 pt-0 whitespace-normal">
@@ -179,6 +180,7 @@ export function Members({ orgId }: { orgId: string }) {
   const rolesResult = useAtomValue(rolesAtom(orgId))
   const refresh = useAtomRefresh(orgAtom(orgId))
   const [addOpen, setAddOpen] = useState(false)
+  const mobile = useIsMobile()
 
   if (!AsyncResult.isSuccess(orgResult) || !AsyncResult.isSuccess(rolesResult)) {
     return <div className="grid gap-4">
@@ -206,14 +208,14 @@ export function Members({ orgId }: { orgId: string }) {
           <Table className="table-fixed">
             <TableHeader>
               <TableRow>
-                <TableHead className="w-[42%] px-4">Member</TableHead>
-                <TableHead className="w-[24%]">Role</TableHead>
+                <TableHead className="w-1/2 px-4 md:w-[42%]">Member</TableHead>
+                <TableHead className="w-1/2 md:w-[24%]">Role</TableHead>
                 <TableHead className="max-md:hidden">Since</TableHead>
-                {canEdit && <TableHead className="w-28 pr-4 text-right"><span className="sr-only">Actions</span></TableHead>}
+                {canEdit && !mobile && <TableHead className="w-28 pr-4 text-right"><span className="sr-only">Actions</span></TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
-              {members.map((m) => <MemberRow key={m.id} orgId={orgId} member={m} roleNames={roleNames} canEdit={canEdit} self={m.user.id === user?.id} refresh={refresh} />)}
+              {members.map((m) => <MemberRow key={m.id} orgId={orgId} member={m} roleNames={roleNames} canEdit={canEdit} self={m.user.id === user?.id} mobile={mobile} refresh={refresh} />)}
             </TableBody>
           </Table>
         </CardContent>
