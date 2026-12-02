@@ -5724,7 +5724,7 @@ describe("F1A add users", () => {
     expect(await q(`select 1 from account where "userId"=$1`, [id])).toEqual([])
     expect(await q(`select 1 from member where "userId"=$1`, [id])).toEqual([])
     expect(await q(`select actor,what,detail from acl_audit where what='user.created' and detail->>'userId'=$1`, [id]))
-      .toEqual([{ actor: `user:${operatorId}`, what: "user.created", detail: { userId: id, email } }])
+      .toEqual([{ actor: `user:${operatorId}`, what: "user.created", detail: { userId: id } }]) // B1: no email in the audit row
 
     // The console's meta flag is what enables email-code sign-in; the new row needs no password or pre-verified flag.
     expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: true })
@@ -5746,14 +5746,40 @@ describe("F1A add users", () => {
     expect(await outcome(await create(valid, operatorJar, "https://evil.test"))).toEqual([403, "invalid_origin"])
     for (const body of [
       { ...valid, email: "not-an-email" },
-      { ...valid, email: `${"x".repeat(256)}@noov.test` },
+      { ...valid, email: `${"x".repeat(64)}@${"d".repeat(63)}.${"d".repeat(63)}.${"d".repeat(57)}.test` }, // 255 chars: one over the sign-in form's 254
       { ...valid, name: "   " },
       { ...valid, name: "x".repeat(121) },
       { ...valid, role: "admin" },
       { ...valid, organizationId: pin },
     ]) expect((await create(body)).status).toBe(400)
     expect(await q(`select 1 from "user" where lower(email)=$1`, [email])).toEqual([])
+    // M1: a trailing slash is not the create route: refused before any session lookup, so no renewal cookie either.
+    const slash = await req(A_HOST, "/v1/engine/users/", { method: "POST", jar: { ...operatorJar }, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(valid) })
+    expect([slash.status, slash.headers.getSetCookie().length]).toEqual([404, 0])
   })
+
+  test("R-pr66: no email row in the audit for an audit-only reader; 254 chars accepted; no sender means no create", async () => {
+    const local = "a".repeat(64), email254 = `${local}@${"d".repeat(63)}.${"d".repeat(63)}.${"d".repeat(56)}.test`
+    expect(email254.length).toBe(254)
+    created.push(email254)
+    operatorJar = await signIn(A_HOST, operator)
+    const ok = await create({ email: email254, name: "Budi Long", method: "email", code: await proof() })
+    expect(ok.status).toBe(201)
+    const { id } = await ok.json() as { id: string }
+    const audit = await q(`select detail from acl_audit where what='user.created' and detail->>'userId'=$1`, [id])
+    expect(JSON.stringify(audit)).not.toContain("@")
+    // The main proof server runs with no mail sender: the same operator is refused before any step-up proof is asked for.
+    reqBase = BASE
+    try {
+      const jar = await signIn(A_HOST, operator)
+      const mailless = `sari+f1a-nomail-${hex}@noov.test`
+      const r = await req(A_HOST, "/v1/engine/users", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ email: mailless, name: "Sari" }) })
+      expect(await outcome(r)).toEqual([409, "email_sign_in_unavailable"])
+      const out = await req(A_HOST, "/v1/engine/users", { method: "POST", jar: await signIn(A_HOST, outsider), headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ email: mailless, name: "Sari" }) })
+      expect(await outcome(out)).toEqual([403, "forbidden"])
+      expect(await q(`select 1 from "user" where email=$1`, [mailless])).toEqual([])
+    } finally { reqBase = base }
+  }, 30_000)
 
   test("a duplicate email is refused case-insensitively with email_taken and writes no second user or audit row", async () => {
     const email = `budi+f1a-${hex}@noov.test`
@@ -5761,11 +5787,11 @@ describe("F1A add users", () => {
     operatorJar = await signIn(A_HOST, operator) // one mailed code per live session every 30 seconds
     const first = await create({ email, name: "Budi Santoso", method: "email", code: await proof() })
     expect(first.status).toBe(201)
-    const before = await q(`select count(*)::int n from acl_audit where what='user.created' and detail->>'email'=$1`, [email])
+    const before = await q(`select count(*)::int n from acl_audit where what='user.created'`)
     operatorJar = await signIn(A_HOST, operator)
     const duplicate = await create({ email: email.toUpperCase(), name: "Budi Santoso", method: "email", code: await proof() })
     expect(await outcome(duplicate)).toEqual([409, "email_taken"])
     expect(await q(`select count(*)::int n from "user" where lower(email)=$1`, [email])).toEqual([{ n: 1 }])
-    expect(await q(`select count(*)::int n from acl_audit where what='user.created' and detail->>'email'=$1`, [email])).toEqual(before)
+    expect(await q(`select count(*)::int n from acl_audit where what='user.created'`)).toEqual(before)
   })
 })

@@ -21,6 +21,9 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "step_up_send_budget") throw new Error("Too many codes were sent to this address in 15 minutes. Try again later.")
     if (code === "sessions_remain") throw new Error("Retry suspension to end the remaining sessions before reactivating.")
     if (code === "email_taken") throw new Error("A user with this email already exists.")
+    if (code === "invalid_email") throw new Error("Enter a valid email address (up to 254 characters).")
+    if (code === "invalid_name") throw new Error("Enter a name of 1 to 120 characters.")
+    if (code === "email_sign_in_unavailable") throw new Error("Email sign-in is off here, so a new user could not sign in.")
     if (res.status === 429) throw new Error("Too many attempts. Try again in five minutes.")
     throw new Error(res.status===401 || res.status===403 ? "You don’t have access to this action." : res.status===409 ? "This change conflicts with current state." : res.status===404 ? "Not found." : "Could not complete the request.")
   }

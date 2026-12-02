@@ -48,11 +48,15 @@ function AddUserDialog({ close, review }: { close: () => void; review: (draft: {
     <DialogHeader><DialogTitle>Add user</DialogTitle><DialogDescription>Create a passwordless account. The person signs in with a code emailed to this address.</DialogDescription></DialogHeader>
     <form className="space-y-3" onSubmit={(event) => {
       event.preventDefault()
-      const fields = new FormData(event.currentTarget)
-      review({ email: String(fields.get("email") ?? "").trim().toLowerCase(), name: String(fields.get("name") ?? "").trim() })
+      const form = event.currentTarget, fields = new FormData(form), name = form.elements.namedItem("name") as HTMLInputElement
+      const draft = { email: String(fields.get("email") ?? "").trim().toLowerCase(), name: String(fields.get("name") ?? "").trim() }
+      // The server refuses a blank or control-character name; catch it here, while the draft is still editable.
+      name.setCustomValidity(!draft.name || /[\u0000-\u001f\u007f]/.test(draft.name) ? "Enter a name." : "")
+      if (!form.reportValidity()) return
+      review(draft)
     }}>
-      <label className="block text-sm font-medium">Email<Input name="email" type="email" required maxLength={255} autoComplete="off" autoFocus className="pointer-coarse:h-11" /></label>
-      <label className="block text-sm font-medium">Name<Input name="name" required maxLength={120} autoComplete="off" className="pointer-coarse:h-11" /></label>
+      <label className="block text-sm font-medium">Email<Input name="email" type="email" required maxLength={254} autoComplete="off" autoFocus className="pointer-coarse:h-11" /></label>
+      <label className="block text-sm font-medium">Name<Input name="name" required maxLength={120} autoComplete="off" className="pointer-coarse:h-11" onInput={(e) => e.currentTarget.setCustomValidity("")} /></label>
       <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11">Continue</Button></div>
     </form>
   </DialogContent></Dialog>
@@ -66,11 +70,13 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
   const [creating,setCreating] = useState(false), [adding,setAdding] = useState(false)
   const [action,setAction] = useState<UserAction>()
   const canRead = org ? me.orgRead : me.userRead
+  const meta = useAtomValue(metaAtom), emailSignIn = AsyncResult.isSuccess(meta) && !!meta.value.emailCode
   const query = useQuery({ queryKey: ["directory",kind,me.user.id,q,after], enabled: !!canRead, retry: false,
     queryFn: ({signal}) => json<{items: Row[]; next: string | null}>(`${path(kind)}?${new URLSearchParams({q,after})}`,{signal}) })
   return <><PageHeader title={title} description={org ? "Search and manage organizations across the system." : "Find users, memberships, apps and active sessions."}
     actions={org && me.orgManage && !creating ? <Button onClick={() => setCreating(true)}>Create organization</Button> :
-      !org && me.userManage && !adding ? <Button className="pointer-coarse:h-11" onClick={() => setAdding(true)}>Add user</Button> : null} />
+      !org && me.userManage && !adding ? <Button className="pointer-coarse:h-11" disabled={!emailSignIn}
+        title={emailSignIn ? undefined : "New users sign in with an email code, and email sign-in is off here."} onClick={() => setAdding(true)}>Add user</Button> : null} />
     {creating && org && me.orgManage && <OrgEdit onDone={() => setCreating(false)} />}
     {!org && adding && <AddUserDialog close={() => setAdding(false)} review={(draft) => {
       setAdding(false)
@@ -79,7 +85,7 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
         onSuccess: ({ id }) => {
           if (!id) return
           toast.success(`${draft.email} can now sign in with an email code.`)
-          void navigate({ to: "/system/users/$id", params: { id } })
+          if (me.userRead) void navigate({ to: "/system/users/$id", params: { id } }) // R-pr66 N2: manage alone cannot read detail
         } })
     }} />}
     {action && <ConfirmUserAction action={action} close={() => setAction(undefined)} refresh={() => cache.invalidateQueries({queryKey:["directory"]})} />}

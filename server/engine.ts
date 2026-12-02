@@ -333,6 +333,8 @@ export async function engine(r: Request) {
   }
   try {
     const u = new URL(r.url), p = u.pathname.slice("/v1/engine/".length).split("/").map(decodeURIComponent)
+    // R-pr66 M1: `users/` would dodge stepUpRoute (no renewal) yet reach the create branch; refuse before any lookup.
+    if (p.some((segment) => segment === "")) return err(404, "not_found")
     if (["authorization", "changes"].includes(p[0]!)) return await consumer(r, p, u)
     // Cookie writes are same-origin only; no ambient cross-site CSRF or proxy-origin guessing. Checked before the session
     // lookup. A step-up action looks at its session read-only, so it never renews or removes the session it checks
@@ -507,10 +509,13 @@ export async function engine(r: Request) {
         })
         if (isUser && !id && r.method === "POST") {
           if (Object.keys(b).some((k) => !["email","name","method","code"].includes(k))) return err(400,"invalid_request")
-          const email = z.string().trim().toLowerCase().max(255).email().safeParse(b.email)
+          const email = z.string().trim().toLowerCase().max(254).email().safeParse(b.email)
           if (!email.success) return err(400,"invalid_email")
           const name = typeof b.name === "string" ? b.name.trim() : ""
           if (!name || name.length > 120 || /[\u0000-\u001f\u007f]/.test(name)) return err(400,"invalid_name")
+          // R-pr66 M2: the created account signs in by email only; with no sender it could never sign in. Refuse before any
+          // proof is spent (capability first, so the refusal reveals nothing to callers without it).
+          if (!emailFrom) return await platformCapability(actor,"auth:user:manage") ? err(409,"email_sign_in_unavailable") : err(403,"forbidden")
           const verify = await stepUp(actor,s.id,"auth:user:manage",b.method,b.code)
           return transaction(async (c) => {
             await verify(c)
@@ -518,7 +523,7 @@ export async function engine(r: Request) {
             const userId = randomUUID()
             // Passwordless by construction: no credential account, no Better Auth role, no organization membership.
             await c.query(`insert into "user"(id,name,email,"emailVerified","createdAt","updatedAt") values($1,$2,$3,false,now(),now())`,[userId,name,email.data])
-            await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`,[`user:${actor}`,"user.created",JSON.stringify({ userId, email: email.data })])
+            await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`,[`user:${actor}`,"user.created",JSON.stringify({ userId })]) // R-pr66 B1: ids only; the email stays behind auth:user:read
             return reply({ ok:true, id:userId },201)
           })
         }
