@@ -67,6 +67,14 @@ jobs:
       - run: bash contract/build/ci-tools.sh bun node
       - name: Install full repository
         run: timeout 180 bun install --frozen-lockfile
+      # CONSOLE §5: contract/routes.json is generated from the pinned provider's route table and our own; a new,
+      # removed or reclassified route fails here until the file is regenerated and reviewed.
+      - name: Route inventory is current
+        run: |
+          set -euo pipefail
+          bun contract/build/routes.ts
+          git ls-files --error-unmatch contract/routes.json
+          git diff --exit-code contract/routes.json
       - name: Typecheck full server and web
         run: timeout 180 bun run typecheck
       - name: Build full server and web

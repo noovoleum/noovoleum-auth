@@ -74,7 +74,7 @@ Contract tags (`contract-vX.Y.Z`) describe wire compatibility and never publish 
 
 ## Company nonprod foundation (not live)
 `https://auth.noovoleum.dev` is the planned company target, not a deployed endpoint.
-See [foundation and release holds](contract/NONPROD-FOUNDATION.md). Bun 1.4.4 builds
+See [foundation and release holds](contract/NONPROD-FOUNDATION.md). Bun 1.4.5 builds
 standalone Node 24 server/CLI and web assets. The container runs as `node`.
 `DB_POOL_MAX` defaults to 10 and accepts integers 1–100; the planned nonprod runtime
 uses 2 plus one dedicated LISTEN connection. Owner migrations use pool 1 while runtime is quiesced.
