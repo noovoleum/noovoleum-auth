@@ -5692,6 +5692,7 @@ describe("F3A overview", () => {
     const oldCeiling = await q(`select resource, action from acl_org_ceiling where org_id=$1`, [platform])
     await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
     await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1,$2,$3,'platform_auditor',now())`, [randomUUID(), platform, uid])
+    let hadSelect = true
     try {
       const jar = await signIn(A_HOST, auditor)
       const ok = await overview(jar)
@@ -5708,17 +5709,18 @@ describe("F3A overview", () => {
       expect([typeof k.alg, ["ES256", "RS256"].includes(k.alg), k.ageDays >= 0, Number.isNaN(Date.parse(k.notBefore))]).toEqual(["string", true, true, false])
       // C15: one unreachable source is that tile's "unknown", not a green lie and not a dead page.
       // signing_key is read only by the keys tile here (the authority path never touches it).
+      hadSelect = (await q(`select has_table_privilege($1, 'signing_key', 'SELECT') s`, [APP_ROLE]))[0].s as boolean
       await qa(`revoke select on signing_key from ${APP_ROLE}`)
       let broken = await overview(jar)
       expect(broken.status).toBe(200)
       expect([broken.body.keys!.value, typeof broken.body.keys!.error]).toEqual([null, "string"])
-      expect(broken.body.keys!.error).toContain("permission denied")
+      expect(broken.body.keys!.error).toBe("Source unavailable") // no database diagnostics reach the client
       expect(typeof broken.body.organizations!.value).toBe("number")
-      await qa(`grant select on signing_key to ${APP_ROLE}`)
+      if (hadSelect) await qa(`grant select on signing_key to ${APP_ROLE}`)
       broken = await overview(jar)
       expect(typeof broken.body.keys!.value.alg).toBe("string")
     } finally {
-      await qa(`grant select on signing_key to ${APP_ROLE}`)
+      if (hadSelect) await qa(`grant select on signing_key to ${APP_ROLE}`)
       await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [platform, uid])
       await qa(`delete from "user" where email=$1`, [auditor])
       const permissions: Record<string, string[]> = {}

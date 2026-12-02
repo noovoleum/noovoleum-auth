@@ -144,7 +144,7 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         return yield* db(() => readSnapshot(async (c) => {
           const checkedAt = new Date().toISOString()
           let n = 0
-          const tile = async <A>(f: () => Promise<A>): Promise<{ value: A | null; source: string; checkedAt: string; error?: string }> => {
+          const tile = async <A>(name: string, f: () => Promise<A>): Promise<{ value: A | null; source: string; checkedAt: string; error?: string }> => {
             const sp = `overview_tile_${++n}`
             try {
               await c.query(`savepoint ${sp}`)
@@ -154,19 +154,20 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
             } catch (e) {
               await c.query(`rollback to savepoint ${sp}`).catch(() => {})
               await c.query(`release savepoint ${sp}`).catch(() => {})
-              return { value: null, source: "database", checkedAt, error: String(e instanceof Error ? e.message : e).slice(0, 200) }
+              console.error(`Platform overview tile ${name} failed`, e instanceof Error ? e.message : e)
+              return { value: null, source: "database", checkedAt, error: "Source unavailable" }
             }
           }
           const count = async (sql: string) => (await c.query<{ n: number }>(sql)).rows[0]!.n
           return {
-            users: await tile(async () => (await c.query<{ active: number; suspended: number }>(`select
+            users: await tile("users", async () => (await c.query<{ active: number; suspended: number }>(`select
                 (count(*) filter (where not coalesce(banned, false) or "banExpires" <= now()))::int active,
                 (count(*) filter (where coalesce(banned, false) and ("banExpires" is null or "banExpires" > now())))::int suspended
               from "user"`)).rows[0]!),
-            organizations: await tile(() => count(`select count(*)::int n from organization`)),
-            apps: await tile(() => count(`select count(*)::int n from acl_app`)),
-            sessions: await tile(() => count(`select count(*)::int n from session where "expiresAt" > now()`)),
-            keys: await tile(async () => {
+            organizations: await tile("organizations", () => count(`select count(*)::int n from organization`)),
+            apps: await tile("apps", () => count(`select count(*)::int n from acl_app`)),
+            sessions: await tile("sessions", () => count(`select count(*)::int n from session where "expiresAt" > now()`)),
+            keys: await tile("keys", async () => {
               // Newest published key across both alg tables; age is its own age, not_before may still be in the future (24 h rotation lead).
               const k = (await c.query<{ alg: string | null; created_at: Date; not_before: Date }>(
                 `select public_jwk->>'alg' alg, created_at, not_before from (

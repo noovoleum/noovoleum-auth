@@ -51,7 +51,7 @@ def overview():
         "users": tile({"active": 412, "suspended": 7}),
         "organizations": tile(23),
         "apps": tile(3),
-        "sessions": tile(None, error="permission denied for table session"),  # C15: unknown, never green
+        "sessions": tile(None, error="Source unavailable"),  # C15: unknown, never green
         "keys": tile({"alg": "RS256", "ageDays": 12, "notBefore": "2026-11-20T00:00:00Z"}),
     }
 
@@ -112,11 +112,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("412", exact=True)).to_be_visible()
             expect(page.get_by_text("7 suspended", exact=True)).to_be_visible()
             expect(page.get_by_text("23", exact=True)).to_be_visible()
-            expect(page.get_by_text("RS256 · 12 d", exact=True)).to_be_visible()
-            expect(page.get_by_text("newest not_before", exact=False).first).to_be_visible()
+            expect(page.get_by_text("RS256", exact=True)).to_be_visible()
+            expect(page.get_by_text("Newest key 12 days old", exact=False).first).to_be_visible()
             expect(page.get_by_text("Unknown", exact=True)).to_be_visible()
-            expect(page.get_by_text("permission denied for table session", exact=True)).to_be_visible()
-            assert page.get_by_text("database · checked", exact=False).count() == 5, "each tile names its source and check time"
+            expect(page.get_by_text("Source unavailable", exact=True)).to_be_visible()
+            assert page.get_by_text("database · checked", exact=False).count() == 4, "each healthy tile names its source and check time"
+            assert page.get_by_text("database · unavailable", exact=False).count() == 1, "the failed tile never says checked"
             close_sidebar()
             shot("platform-overview")
 

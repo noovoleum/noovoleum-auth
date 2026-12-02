@@ -17,8 +17,8 @@ const clock = (at: string) => new Date(at).toLocaleTimeString([], { hour: "2-dig
 function Tile({ icon: Icon, label, value, foot, fact }: { icon: LucideIcon; label: string; value: React.ReactNode; foot?: React.ReactNode; fact: Fact }) {
   return (
     <Card className="h-full gap-0 py-5">
-      <CardContent className="px-5">
-        <div className="flex items-center justify-between text-sm text-muted-foreground">{label}<Icon className="size-4" /></div>
+      <CardContent className="flex h-full flex-col px-5">
+        <h2 className="flex items-center justify-between text-sm font-normal text-muted-foreground">{label}<Icon className="size-4" aria-hidden /></h2>
         {fact.value === null
           ? <>
               <div className="mt-2 text-3xl font-semibold tracking-tight text-muted-foreground">Unknown</div>
@@ -26,7 +26,7 @@ function Tile({ icon: Icon, label, value, foot, fact }: { icon: LucideIcon; labe
             </>
           : <div className="mt-2 text-3xl font-semibold tracking-tight tabular-nums">{value}</div>}
         {foot}
-        <p className="mt-1 text-xs text-muted-foreground">{fact.source} · checked {clock(fact.checkedAt)}</p>
+        <p className="mt-auto pt-2 text-xs text-muted-foreground">{fact.source} · {fact.value === null ? "unavailable" : "checked"} {clock(fact.checkedAt)}</p>
       </CardContent>
     </Card>
   )
@@ -52,8 +52,8 @@ function Facts() {
           <Tile icon={Building2} label="Organizations" fact={o.organizations} value={o.organizations.value && o.organizations.value} />
           <Tile icon={LayoutGrid} label="Registered apps" fact={o.apps} value={o.apps.value && o.apps.value} />
           <Tile icon={Activity} label="Active sessions" fact={o.sessions} value={o.sessions.value && o.sessions.value} />
-          <Tile icon={KeyRound} label="Signing keys" fact={o.keys} value={k && (k.alg ? `${k.alg} · ${k.ageDays} d` : "none")}
-            foot={k && k.notBefore && <p className="mt-1 text-xs text-muted-foreground">newest not_before {new Date(k.notBefore).toLocaleString()}</p>} />
+          <Tile icon={KeyRound} label="Signing keys" fact={o.keys} value={k && (k.alg ?? "none")}
+            foot={k && k.alg && <p className="mt-1 text-xs text-muted-foreground tabular-nums">Newest key {k.ageDays} days old · usable from {new Date(k.notBefore!).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}</p>} />
         </div>
       )
     })
