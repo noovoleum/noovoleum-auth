@@ -164,9 +164,11 @@ for (const e of provider) for (const method of methodsOf(e)) {
 // Static assets and the SPA shell: every other GET on any host the ingress routes here. It carries no authority (each
 // API the shell calls is a row above), so it sits with the canonical public pages. The mount itself is not host-scoped:
 // the ingress decides which hosts reach it.
-const staticLayer = /const (\w+) = HttpStaticServer\.layer\(\{[^}]*spa: true/.exec(mainSource)?.[1]
-// R-pr68-r3: an argument must BE the binding (a comment or string naming it does not count).
-const mainLayers = /const Main = HttpRouter\.serve\(Layer\.mergeAll\(([^)]*)\)/.exec(mainSource)?.[1]?.split(",").map((arg) => arg.trim())
+// Both declarations must start a line (a `//` comment or an indented string cannot), and an argument must BE the
+// binding. ponytail: a source-shape check, not a parser; that the shell is actually served is proven at runtime
+// (proofs GET / → 200 text/html; every browser suite deep-links SPA routes such as /system/users).
+const staticLayer = /^const (\w+) = HttpStaticServer\.layer\(\{[^}]*spa: true/m.exec(mainSource)?.[1]
+const mainLayers = /^const Main = HttpRouter\.serve\(Layer\.mergeAll\(([^)]*)\)/m.exec(mainSource)?.[1]?.split(",").map((arg) => arg.trim())
 if (!staticLayer || !mainLayers?.includes(staticLayer))
   throw new Error("server/main.ts: the static SPA layer is not served by Main")
 put("GET /*", "public-canonical")
