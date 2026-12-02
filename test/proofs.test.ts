@@ -5655,10 +5655,11 @@ describe("F4 audit", () => {
     bangchak: `f4-budi-${hex}@bangchak.test`,
     exporter: `f4-exporter-${hex}@noovoleum.test`,
     exporterTwo: `f4-exporter-two-${hex}@noovoleum.test`,
+    precheck: `f4-precheck-${hex}@noovoleum.test`,
   }
-  let pin = "", nusantara = "", bangchak = "", securityId = "", exporterId = ""
-  let securityJar: Jar, readerJar: Jar, nusantaraJar: Jar, exporterJar: Jar, exporterTwoJar: Jar
-  let exporterSecret = "", exporterTwoSecret = ""
+  let pin = "", nusantara = "", bangchak = "", securityId = "", exporterId = "", precheckId = ""
+  let securityJar: Jar, readerJar: Jar, nusantaraJar: Jar, exporterJar: Jar, exporterTwoJar: Jar, precheckJar: Jar
+  let exporterSecret = "", exporterTwoSecret = "", precheckSecret = ""
   let savedCeiling: { resource: string; action: string }[] = []
   type AuditRow = { at: string; actor: string; what: string; detail: any }
   type Page = { items: AuditRow[]; next: string | null }
@@ -5719,6 +5720,10 @@ describe("F4 audit", () => {
     await cli("member", "noovoleum", emails.exporter, "platform_owner")
     await cli("user", emails.exporterTwo, "Export Reviewer")
     await cli("member", "noovoleum", emails.exporterTwo, "platform_owner")
+    // The precheck proof reuses one code across 23 requests, so it gets its own actor and factor: no other proof can
+    // spend or collide with its code (R-pr70-r7). platform_security holds auth:audit:export and adds no owner.
+    precheckId = await cli("user", emails.precheck, "Export Precheck")
+    await cli("member", "noovoleum", emails.precheck, "platform_security")
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"], "auth:audit.pii": ["read"] }))
     nusantara = await cli("org", `f4nus${hex}`, "Nusantara Energi", emails.nusantara)
     bangchak = await cli("org", `f4bang${hex}`, "Bangchak Partners", emails.bangchak)
@@ -5729,6 +5734,8 @@ describe("F4 audit", () => {
     exporterTwoJar = await signIn(host(), emails.exporterTwo)
     exporterSecret = await enrolTotp(exporterJar)
     exporterTwoSecret = await enrolTotp(exporterTwoJar)
+    precheckJar = await signIn(host(), emails.precheck)
+    precheckSecret = await enrolTotp(precheckJar)
   }, 180_000)
 
   afterAll(async () => {
@@ -5930,12 +5937,12 @@ describe("F4 audit", () => {
   test("export rejects actor, date and cursor filters before step-up accounting", async () => {
     const marker = `f4-precheck-${hex}`
     const saved = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
-    const attempts = async () => (await q<{ value: string }>(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${exporterId}`]))[0]?.value ?? "0"
+    const attempts = async () => (await q<{ value: string }>(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${precheckId}`]))[0]?.value ?? "0"
     try {
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
       // One unspent code serves every refused request and then the control, proving the refusals neither spent nor
       // counted it. It stays valid for at least 60 s, the proof timeout (R-pr70-r4, R-pr70-r6).
-      const code = unspentTotp(exporterSecret, "next")
+      const code = unspentTotp(precheckSecret, "next")
       const before = await attempts()
       const yearCursor = Buffer.from(JSON.stringify(["0000-01-01T00:00:00.000000Z", "1"])).toString("base64url")
       const invalid: Array<[Record<string, string>, string]> = [
@@ -5954,12 +5961,12 @@ describe("F4 audit", () => {
       for (const path of ["/v1/audit/export", `/v1/orgs/${nusantara}/audit/export`]) {
         for (const [params, expectedError] of invalid) {
           const qs = new URLSearchParams(params).toString()
-          const r = await postExport(exporterJar, `${path}${qs ? `?${qs}` : ""}`, { method: "totp", code })
+          const r = await postExport(precheckJar, `${path}${qs ? `?${qs}` : ""}`, { method: "totp", code })
           expect([r.status, (await r.json()).code]).toEqual([400, expectedError])
         }
       }
       expect(await attempts()).toBe(before)
-      const valid = await postExport(exporterJar, `/v1/audit/export?${new URLSearchParams({ action: marker })}`, { method: "totp", code })
+      const valid = await postExport(precheckJar, `/v1/audit/export?${new URLSearchParams({ action: marker })}`, { method: "totp", code })
       expect(valid.status).toBe(200)
     } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
   })
