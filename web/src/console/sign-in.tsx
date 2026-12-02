@@ -196,6 +196,9 @@ export function SignIn() {
   // so an internationalized address matches the stored xn-- form; case folding stays because DNS ignores case.
   const domainOf = (address: string) => {
     const raw = address.trim().toLowerCase().split("@")[1] ?? ""
+    // Only letters, digits, dots and hyphens can be a mail domain; anything else (/, ?, #, :, …) never matches,
+    // rather than letting the URL parser cut it down to a host.
+    if (!/^[\p{L}\p{N}.-]+$/u.test(raw)) return raw
     try { return new URL(`http://${raw}`).hostname } catch { return raw }
   }
   const canSso = (address: string) => !forced && !!m?.sso &&

@@ -12,7 +12,7 @@ import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAu
 import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
 import { effectiveSsoDomains } from "./settings.ts"
 import { ManifestError, getManifest, audit, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens } from "./acl.ts"
-import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
+import { activeUser, asActor, discoveryPool, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
@@ -64,11 +64,19 @@ const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
       // A stalled read degrades exactly like a rejected one: SSO hidden for this response, everything else normal.
       let timer: ReturnType<typeof setTimeout>
       domains = await Promise.race([
-        effectiveSsoDomains(pool).finally(() => clearTimeout(timer)),
+        effectiveSsoDomains(discoveryPool).finally(() => clearTimeout(timer)),
         new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("sso domains read timed out")), 750) }),
       ])
     }
-    catch (e) { sso = false; console.error("sso email domains unreadable; hiding SSO for this response:", e instanceof Error ? e.message : "unknown") }
+    catch (e) {
+      sso = false
+      // A category, never the driver's message: that text can carry SQL or connection detail.
+      const code = (e as { code?: unknown })?.code
+      const category = e instanceof Error && /timed out|timeout/i.test(e.message) ? "timeout"
+        : e instanceof Error && e.message === "invalid stored SSO email domains" ? "invalid stored value"
+        : typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? `database ${code}` : "database error"
+      console.error("sso email domains unreadable; hiding SSO for this response:", category)
+    }
     return { issuer, sso, ssoProvider, emailCode: !!emailFrom, emailMagicLink: !!emailFrom,
       ssoDomains: domains, social: socialSignIn, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl }
   })))

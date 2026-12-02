@@ -36,7 +36,7 @@ DOMAINS = ["noovoleum.example", "staff.example"]
 WRITTEN = ["nusantara.example", "noovoleum.example"]
 
 
-def settings_items(domains, source):
+def settings_items(domains, source, inactive=False):
     return [
         {"key": "issuer", "label": "Issuer", "type": "text", "configured": ISSUER, "effective": ISSUER,
          "applies": "restart", "editable": False, "pending": False, "source": "environment",
@@ -59,8 +59,8 @@ def settings_items(domains, source):
         {"key": "signin.sso_provider", "label": "SSO provider", "type": "text", "configured": "authentik", "effective": "authentik",
          "applies": "restart", "editable": False, "pending": False, "source": "environment",
          "note": "The provider issuer and credentials are deployment configuration."},
-        {"key": "signin.sso_email_domains", "label": "SSO email domains", "type": "domains", "configured": domains, "effective": domains,
-         "applies": "live", "editable": True, "pending": False, "source": source,
+        {"key": "signin.sso_email_domains", "label": "SSO email domains", "type": "domains", "configured": domains, "effective": [] if inactive else domains,
+         "applies": "live", "editable": not inactive, "pending": False, "source": source,
          "note": "Only controls which email domains see the SSO button. Empty means every address; it does not create or disable the SSO connection."},
         {"key": "signin.social_providers", "label": "Social sign-in providers", "type": "list", "configured": [], "effective": [],
          "applies": "restart", "editable": False, "pending": False, "source": "environment",
@@ -108,7 +108,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def settings_route(r):
                 if r.request.method == "GET":
-                    return r.fulfill(json={"items": settings_items(state["domains"], state["source"]), "readAt": "2026-11-25T09:30:00Z"})
+                    return r.fulfill(json={"items": settings_items(state["domains"], state["source"], state.get("inactive", False)), "readAt": "2026-11-25T09:30:00Z"})
                 body = r.request.post_data_json
                 patches.append(body)
                 if body.get("key") != "signin.sso_email_domains" or not isinstance(body.get("value"), list):
@@ -279,6 +279,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("SSO email domains updated. Applies live.").first).to_be_visible()
             assert patches[-1]["expected"] == ["other.example"], patches  # reseeded onto the fresh value
             expect(layout.get_by_text("gamma.example", exact=True).first).to_be_visible()
+
+            # 8. SSO off: the domains row is inactive. No effective domains, no pending badge, no edit control.
+            state["inactive"] = True
+            page.reload()
+            row = layout.get_by_role("listitem" if phone else "row").filter(has=page.get_by_text("signin.sso_email_domains", exact=True))
+            expect(row).to_have_count(1)
+            expect(row.get_by_text("None", exact=True).first).to_be_visible()
+            expect(row.get_by_text("Inactive until SSO is enabled", exact=True).first).to_be_visible()
+            expect(row.get_by_text("Pending", exact=True)).to_have_count(0)
+            expect(row.get_by_role("button", name="Edit domains")).to_have_count(0)
+            shot("inactive")
 
             assert not errors, errors
             context.close()

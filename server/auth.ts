@@ -8,7 +8,7 @@ import { admin, emailOTP, genericOAuth, jwt, openAPI, organization } from "bette
 import { oauthProvider } from "@better-auth/oauth-provider"
 import { passkey } from "@better-auth/passkey"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
-import { domainToASCII } from "node:url"
+import { domainToASCII, domainToUnicode } from "node:url"
 import { pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
@@ -86,8 +86,14 @@ function normalizeDomain(raw: string): string | null {
   if (!ASCII_SHAPE.test(domain) || domain.includes("..") || domain.endsWith(".")) return null
   const labels = domain.split(".")
   if (labels.length < 2 || labels.some((label) => !LABEL.test(label))) return null
-  if (labels.some((label) => label.startsWith("xn--")) && domainToASCII(domain) !== domain) return null
+  if (labels.some((label) => label.startsWith("xn--") && !validALabel(label))) return null
   return domain
+}
+/** An xn-- label must decode to non-ASCII text that encodes back to exactly itself. Checked by explicit round trip:
+ *  `domainToASCII` alone passes malformed punycode through unchanged on Node 24 (it returned "" on Node 22). */
+function validALabel(label: string): boolean {
+  const unicode = domainToUnicode(label)
+  return unicode !== label && /[^\x00-\x7f]/.test(unicode) && domainToASCII(unicode) === label
 }
 /** Normalize operator input: ASCII check before any folding, then trim, lowercase, drop duplicates, sort, cap the list. Null means invalid. */
 export function normalizeSsoDomains(value: unknown): string[] | null {
@@ -105,7 +111,9 @@ export function normalizeSsoDomains(value: unknown): string[] | null {
  *  load so the environment list and a PATCHed list share one canonical form; an invalid list refuses to boot,
  *  failing closed like any other bad environment configuration. */
 export const ssoDomains = (() => {
-  const normalized = normalizeSsoDomains(list(env.SSO_EMAIL_DOMAINS))
+  // Non-ASCII is refused on the raw variable, before list() trims: a U+00A0-only token must not boot as "no list".
+  const raw = env.SSO_EMAIL_DOMAINS ?? ""
+  const normalized = /[^\x00-\x7f]/.test(raw) ? null : normalizeSsoDomains(list(raw))
   if (!normalized) throw new Error("SSO_EMAIL_DOMAINS must be a comma list of ASCII domain names; use the punycode (xn--) form for internationalized names")
   return normalized
 })()

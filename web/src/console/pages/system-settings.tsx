@@ -204,7 +204,7 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
   const mail = useMailedCode("confirm")
   const domains = () => draft.split(/[\n,]+/).map((domain) => domain.trim().toLowerCase()).filter(Boolean)
   // ASCII is checked on the raw token before any folding: a non-ASCII letter must not lowercase into an ASCII one.
-  const invalid = () => draft.split(/[\n,]+/).map((domain) => domain.trim()).filter(Boolean).some((domain) => /[^\x00-\x7f]/.test(domain))
+  const invalid = () => /[^\x00-\x7f]/.test(draft)
     || domains().some((domain) => !DOMAIN.test(domain)) || domains().length > 100
   const run = async (fallback: string, f: () => Promise<void>) => {
     if (busy) return
