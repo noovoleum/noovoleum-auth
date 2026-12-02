@@ -123,7 +123,7 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
 
   return <>
     <PageHeader title={title} description={description} actions={canExport && <Button variant="secondary" onClick={() => setExporting(true)}><Download />Export CSV</Button>} />
-    <form className="grid grid-cols-1 gap-3 rounded-xl border bg-card p-3 sm:grid-cols-2 lg:grid-cols-[repeat(5,minmax(0,1fr))_auto]" onSubmit={(e) => { e.preventDefault(); setFilters(draft) }}>
+    <form className="grid grid-cols-1 gap-3 rounded-xl border bg-card p-3 sm:grid-cols-2 lg:grid-cols-3" onSubmit={(e) => { e.preventDefault(); setFilters(draft) }}>
       <div className="space-y-1"><Label htmlFor="audit-from">From</Label><Input id="audit-from" type="date" value={draft.from} onChange={set("from")} /></div>
       <div className="space-y-1"><Label htmlFor="audit-to">To</Label><Input id="audit-to" type="date" value={draft.to} onChange={set("to")} /></div>
       <div className="space-y-1"><Label htmlFor="audit-actor">Actor</Label><Input id="audit-actor" maxLength={200} value={draft.actor} onChange={set("actor")} placeholder="user:… or email" /></div>

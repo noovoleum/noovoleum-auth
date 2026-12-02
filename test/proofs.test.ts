@@ -5724,6 +5724,15 @@ describe("F4 audit", () => {
     const second = await page(await list(securityJar, "/v1/audit", { action: marker, limit: "2", before: first.next! }))
     expect(second.items.map((r) => r.what)).toEqual([`${marker}.one`])
     expect(second.next).toBeNull()
+    const micro = `f4-micro-${hex}`
+    await addRows([
+      { at: "2026-10-12T10:00:00.123001Z", actor: "user:f4-page", what: `${micro}.lower`, detail: {} },
+      { at: "2026-10-12T10:00:00.123002Z", actor: "user:f4-page", what: `${micro}.higher`, detail: {} },
+    ])
+    const microFirst = await page(await list(securityJar, "/v1/audit", { action: micro, limit: "1" }))
+    expect(microFirst.items.map((r) => r.what)).toEqual([`${micro}.higher`])
+    const microSecond = await page(await list(securityJar, "/v1/audit", { action: micro, limit: "1", before: microFirst.next! }))
+    expect(microSecond.items.map((r) => r.what)).toEqual([`${micro}.lower`])
     for (const [params, code] of [
       [{ action: marker, limit: "201" }, "invalid_limit"],
       [{ action: marker, limit: "0" }, "invalid_limit"],

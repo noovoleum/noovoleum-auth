@@ -13,7 +13,7 @@ export type AuditFilters = {
   q?: string
   limit: number
 }
-export type AuditRow = { id: string; at: Date; actor: string; what: string; detail: unknown }
+export type AuditRow = { id: string; at: string; actor: string; what: string; detail: unknown }
 
 const bad = (code: string, detail = code): never => { throw new ManifestError(400, code, detail) }
 const iso = (value: string, endOfDay: boolean) => {
@@ -27,11 +27,11 @@ const cursor = (raw: string): AuditCursor => {
     if (raw.length > 200) throw 0
     const value = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown
     if (!Array.isArray(value) || value.length !== 2 || typeof value[0] !== "string" || typeof value[1] !== "string"
-      || !iso(value[0], false) || !/^\d{1,20}$/.test(value[1])) throw 0
-    return { at: new Date(value[0]).toISOString(), id: value[1] }
+      || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(value[0]) || !iso(value[0], false) || !/^\d{1,20}$/.test(value[1])) throw 0
+    return { at: value[0], id: value[1] }
   } catch { return bad("invalid_cursor") }
 }
-export const encodeCursor = (row: AuditRow) => Buffer.from(JSON.stringify([row.at.toISOString(), row.id])).toString("base64url")
+export const encodeCursor = (row: AuditRow) => Buffer.from(JSON.stringify([row.at, row.id])).toString("base64url")
 
 /** Parse list/export query parameters. Dates are ISO; a date-only `to` means the end of that UTC day, matching the console's date input. */
 export function auditFilters(input: URLSearchParams | Record<string, string | undefined>): AuditFilters {
@@ -99,14 +99,14 @@ function where(f: AuditFilters, orgId?: string) {
 
 export async function selectAuditPage(c: Reader, f: AuditFilters, orgId?: string) {
   const w = where(f, orgId)
-  const { rows } = await c.query<AuditRow>(`select id::text, at, actor, what, detail from acl_audit ${w.sql} order by at desc, id desc limit ${f.limit + 1}`, w.values)
+  const { rows } = await c.query<AuditRow>(`select id::text, to_char((at at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at, actor, what, detail from acl_audit ${w.sql} order by at desc, id desc limit ${f.limit + 1}`, w.values)
   const items = rows.slice(0, f.limit)
   return { items, next: rows.length > f.limit ? encodeCursor(items.at(-1)!) : null }
 }
 
 export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: string) {
   const w = where({ ...f, before: undefined, limit: 10_000 }, orgId)
-  const { rows } = await c.query<AuditRow>(`select id::text, at, actor, what, detail from acl_audit ${w.sql} order by at desc, id desc limit 10001`, w.values)
+  const { rows } = await c.query<AuditRow>(`select id::text, to_char((at at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at, actor, what, detail from acl_audit ${w.sql} order by at desc, id desc limit 10001`, w.values)
   return rows.slice(0, 10_000)
 }
 
@@ -124,7 +124,7 @@ export function maskPii(value: unknown): unknown {
   return value
 }
 export const presentAudit = (row: AuditRow, pii: boolean) => ({
-  at: row.at.toISOString(),
+  at: row.at,
   actor: pii ? row.actor : maskString(row.actor),
   what: row.what,
   detail: pii ? row.detail : maskPii(row.detail),
