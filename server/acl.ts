@@ -272,6 +272,27 @@ function normalizeManifest(body: unknown, previous?: Manifest | null): Manifest 
   checkConfirmations(body)
   return { manifest_version: Number(body.manifest_version), display_name: body.display_name, permissions: normalizePermissions(body.permissions, previous?.permissions) }
 }
+export const manifestEtag = (m: unknown) => etag(normalizeManifest(m))
+/** Validate a remotely fetched manifest without accepting operator-only confirmation fields from it. */
+export function validateManifest(body: unknown) {
+  if (!object(body) || "confirm_removals" in body || "confirm_restores" in body) return bad()
+  normalizeManifest(body)
+}
+export type RegistryDiff = { current_version: number | null; candidate_version: number; display_name_changed: boolean; added: string[]; changed: string[]; removed: string[]; restores: string[] }
+/** Permission-level diff shown before a staged registry candidate is applied. */
+export function manifestDiff(app: string, currentBody: unknown, candidateBody: unknown, tombstones: string[] = []): RegistryDiff {
+  const current = currentBody ? normalizeManifest(currentBody) : null
+  const candidate = normalizeManifest(candidateBody, current)
+  const flat = (m: Manifest): Map<string, string> => new Map(Object.entries(m.permissions).flatMap(([resource, p]) =>
+    p.actions.map((action) => [`${app}:${resource}:${action}`, p.description ?? ""] as const)))
+  const before = current ? flat(current) : new Map<string, string>(), after = flat(candidate)
+  const added = [...after.keys()].filter((p) => !before.has(p)).sort()
+  const removed = [...before.keys()].filter((p) => !after.has(p)).sort()
+  const changed = [...after.keys()].filter((p) => before.has(p) && before.get(p) !== after.get(p)).sort()
+  return { current_version: current?.manifest_version ?? null, candidate_version: candidate.manifest_version,
+    display_name_changed: current?.display_name !== candidate.display_name,
+    added, changed, removed, restores: added.filter((p) => tombstones.includes(p)) }
+}
 export async function getManifest(app: string, clientId: string) {
   if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
   const row = (await pool.query<{ client_id: string; manifest: Manifest | null }>(`select client_id, manifest from acl_app where app = $1`, [app])).rows[0]
@@ -280,13 +301,31 @@ export async function getManifest(app: string, clientId: string) {
   const body = normalizeManifest(row.manifest)
   return { body, etag: etag(body) }
 }
+type AppManifestRow = { client_id: string; manifest: Manifest | null; custom_permissions: Manifest["permissions"] | null; registry_url: string | null }
+type ManifestWrite = { body: Manifest; etag: string; changed: boolean }
+
+/** Validate, version-check and write a manifest inside the caller's acl_revision + acl_app locks. */
+async function storeManifest(c: Reader, app: string, row: AppManifestRow, body: unknown, confirmations: Confirmations, actor: string, what: string, detail: Record<string, unknown>): Promise<ManifestWrite> {
+  const previous = row.manifest ? normalizeManifest(row.manifest) : null
+  const m = normalizeManifest(body, previous)
+  // Admin-added custom permissions survive every app registration or refetch.
+  const want = union(manifestPerms(app, m.permissions), manifestPerms(app, row.custom_permissions ?? {}))
+  if (want.some((p) => p.length > 128)) throw new ManifestError(400, "invalid_request", "permission exceeds 128 bytes")
+  if (previous && m.manifest_version < previous.manifest_version) throw new ManifestError(409, "stale_manifest")
+  if (previous && etag(m) === etag(previous)) return { body: m, etag: etag(m), changed: false }
+  if (previous && m.manifest_version === previous.manifest_version) throw new ManifestError(409, "manifest_conflict")
+  await c.query(`update acl_app set manifest = $2, updated_at = now() where app = $1`, [app, JSON.stringify(m)])
+  await writeCatalog(c, app, want, confirmations, actor, what, { ...detail, manifest: m })
+  return { body: m, etag: etag(m), changed: true }
+}
+
 export async function registerApp(app: string, clientId: string, body: unknown, headers: Record<string, string | undefined>, expectedSource?: string, authorize?: (c: Reader) => Promise<boolean>) {
   if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
   const c = await pool.connect()
   try {
     await c.query("begin")
     await c.query(`select revision from acl_revision where one for update`)
-    const row = (await c.query<{ client_id: string; manifest: Manifest | null; custom_permissions: Manifest["permissions"] | null; registry_url: string | null }>(`select client_id, manifest, custom_permissions, registry_url from acl_app where app = $1 for update`, [app])).rows[0]
+    const row = (await c.query<AppManifestRow>(`select client_id, manifest, custom_permissions, registry_url from acl_app where app = $1 for update`, [app])).rows[0]
     if (!row || row.client_id !== clientId) throw new ManifestError(403, "forbidden")
     if (expectedSource !== undefined && row.registry_url !== expectedSource) throw new ManifestError(412, "registry_changed")
     if (authorize && !await authorize(c)) throw new ManifestError(403,"forbidden")
@@ -295,18 +334,36 @@ export async function registerApp(app: string, clientId: string, body: unknown, 
     if (!match && !none) throw new ManifestError(428, "precondition_required")
     if (match && none) throw new ManifestError(400, "invalid_request", "conflicting preconditions")
     if (previous ? (none !== undefined || !match?.split(",").map((s) => s.trim()).some((s) => s === "*" || s === etag(previous))) : none !== "*") throw new ManifestError(412, "precondition_failed")
-    const m = normalizeManifest(body, previous)
-    // Admin-added custom permissions survive every app registration or refetch.
-    const want = union(manifestPerms(app, m.permissions), manifestPerms(app, row.custom_permissions ?? {}))
-    if (want.some((p) => p.length > 128)) throw new ManifestError(400, "invalid_request", "permission exceeds 128 bytes")
-    if (previous && m.manifest_version < previous.manifest_version) throw new ManifestError(409, "stale_manifest")
-    if (previous && etag(m) === etag(previous)) { await c.query("commit"); return { body: m, etag: etag(m) } }
-    if (previous && m.manifest_version === previous.manifest_version) throw new ManifestError(409, "manifest_conflict")
-    await c.query(`update acl_app set manifest = $2, updated_at = now() where app = $1`, [app, JSON.stringify(m)])
-    await writeCatalog(c, app, want, body as Confirmations, `client:${clientId}`, "register", { app, manifest: m })
+    const result = await storeManifest(c, app, row, body, body as Confirmations, `client:${clientId}`, "register", { app })
+    if (result.changed) await c.query(`update acl_registry set candidate=null,base_etag=null,updated_at=now() where app=$1`, [app])
     await c.query("commit")
-    await loadCatalog(c)
-    return { body: m, etag: etag(m) }
+    if (result.changed) await loadCatalog(c)
+    return { body: result.body, etag: result.etag }
+  } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
+}
+
+/** Apply the exact staged candidate the administrator reviewed. The base etag makes a direct manifest write meanwhile stale the review. */
+export async function applyRegistryCandidate(app: string, clientId: string, candidateHash: string, confirmations: Confirmations, expectedSource: string, authorize: (c: Reader) => Promise<boolean>, actor: string) {
+  if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
+  const c = await pool.connect()
+  try {
+    await c.query("begin")
+    await c.query(`select revision from acl_revision where one for update`)
+    const row = (await c.query<AppManifestRow>(`select client_id, manifest, custom_permissions, registry_url from acl_app where app = $1 for update`, [app])).rows[0]
+    if (!row || row.client_id !== clientId) throw new ManifestError(403, "forbidden")
+    if (row.registry_url !== expectedSource) throw new ManifestError(412, "registry_changed")
+    if (authorize && !await authorize(c)) throw new ManifestError(403,"forbidden")
+    const staged = (await c.query<{ candidate: unknown; hash: string | null; base_etag: string | null }>(`select candidate,hash,base_etag from acl_registry where app=$1 for update`, [app])).rows[0]
+    if (!staged?.candidate) throw new ManifestError(404, "not_found", "no staged registry candidate")
+    const previous = row.manifest ? normalizeManifest(row.manifest) : null
+    const base = previous ? etag(previous) : null
+    if (staged.hash !== candidateHash || (staged.base_etag ?? null) !== base) throw new ManifestError(409, "staged_candidate_stale")
+    const result = await storeManifest(c, app, row, staged.candidate, confirmations, actor, "registry.apply", { app, hash: candidateHash })
+    await c.query(`update acl_registry set candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`, [app])
+    if (!result.changed) await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.apply", JSON.stringify({ app, hash: candidateHash, unchanged: true })])
+    await c.query("commit")
+    if (result.changed) await loadCatalog(c)
+    return { body: result.body, etag: result.etag }
   } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
 }
 

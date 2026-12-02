@@ -50,3 +50,116 @@ export async function fetchRegistry(source: string) {
   if (!body || typeof body !== "object" || Array.isArray(body) || "confirm_removals" in body || "confirm_restores" in body) throw new ManifestError(400, "registry_json")
   return { body, hash: createHash("sha256").update(bytes).digest("hex") }
 }
+
+import { pool, type Reader } from "./db.ts"
+import { validateManifest, manifestDiff, manifestEtag, type RegistryDiff } from "./acl.ts"
+
+export type RegistryStatus = {
+  app: string; fetched_at: Date | null; hash: string | null; candidate: Record<string, unknown> | null;
+  base_etag: string | null; error: string | null; error_at: Date | null; updated_at: Date
+}
+/** Registry state. `candidate` is remotely fetched input and is never applied without the explicit reviewed apply endpoint. */
+export async function registryStatus(app: string) {
+  return (await pool.query<RegistryStatus>(`select * from acl_registry where app=$1`, [app])).rows[0] ?? null
+}
+async function ensureStatus(c: Reader, app: string) {
+  await c.query(`insert into acl_registry(app) values($1) on conflict do nothing`, [app])
+}
+export async function noteRegistryApp(app: string) {
+  await pool.query(`insert into acl_registry(app) values($1) on conflict do nothing`, [app])
+}
+/** Diff the validated bytes against the catalog as it exists in this transaction. */
+async function stagedDiff(c: Reader, app: string, candidate: unknown): Promise<RegistryDiff> {
+  const rows = (await c.query<{ manifest: unknown }>(`select manifest from acl_app where app=$1`, [app])).rows
+  const tombstones = (await c.query<{ permission: string }>(`select permission from acl_tombstone where app=$1`, [app])).rows.map((r) => r.permission)
+  return manifestDiff(app, rows[0]?.manifest, candidate, tombstones)
+}
+const errorCode = (e: unknown) => e instanceof ManifestError ? e.code : "registry_unavailable"
+/** Stage a successful fetch or record a failure while preserving the last successful hash/candidate. Never writes the catalog. */
+export async function stageRegistry(app: string, actor: string, force = false) {
+  const c = await pool.connect()
+  let inTx = false, locked = false
+  try {
+    if ((await c.query<{ locked: boolean }>(`select pg_try_advisory_lock(hashtext($1)) locked`, [`registry-pull:${app}`])).rows[0]?.locked !== true)
+      throw new ManifestError(409, "registry_pull_in_progress")
+    locked = true
+    const configured = (await c.query<{ source: string | null }>(`select registry_url source from acl_app where app=$1`, [app])).rows[0]
+    if (!configured) throw new ManifestError(404, "not_found")
+    if (!configured.source) throw new ManifestError(400, "registry_unconfigured")
+    let fetched: Awaited<ReturnType<typeof fetchRegistry>> | undefined, failure: unknown
+    // Network I/O happens before the ACL revision and app row locks: a slow registry never stalls authorization writes.
+    try {
+      fetched = await fetchRegistry(configured.source)
+      validateManifest(fetched.body)
+    } catch (e) { failure = e }
+    await c.query("begin")
+    inTx = true
+    await c.query(`select revision from acl_revision where one for update`)
+    const row = (await c.query<{ source: string | null; manifest: unknown }>(`select registry_url source,manifest from acl_app where app=$1 for update`, [app])).rows[0]
+    if (!row || row.source !== configured.source) throw new ManifestError(412, "registry_changed")
+    await ensureStatus(c, app)
+    if (fetched) {
+      const prior = (await c.query<RegistryStatus>(`select * from acl_registry where app=$1 for update`, [app])).rows[0]
+      if (!force && prior?.candidate && prior.hash === fetched.hash) {
+        await c.query(`update acl_registry set fetched_at=clock_timestamp(),error=null,error_at=null,updated_at=now() where app=$1`, [app])
+      } else {
+        const base = row.manifest ? manifestEtag(row.manifest) : null
+        await c.query(`update acl_registry set fetched_at=clock_timestamp(),hash=$2,candidate=$3,base_etag=$4,error=null,error_at=null,updated_at=now() where app=$1`,
+          [app, fetched.hash, JSON.stringify(fetched.body), base])
+      }
+      await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.pull", JSON.stringify({ app, hash: fetched.hash })])
+    } else {
+      const code = errorCode(failure)
+      await c.query(`update acl_registry set error=$2,error_at=clock_timestamp(),updated_at=now() where app=$1`, [app, code])
+      await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.pull_error", JSON.stringify({ app, error: code })])
+    }
+    await c.query("commit")
+    inTx = false
+    if (failure) throw failure
+  } catch (e) {
+    if (inTx) await c.query("rollback").catch(() => {})
+    throw e
+  } finally {
+    if (locked) await c.query(`select pg_advisory_unlock(hashtext($1))`, [`registry-pull:${app}`]).catch(() => {})
+    c.release()
+  }
+  return registryStatus(app)
+}
+export async function registryDiff(app: string) {
+  return pool.connect().then(async (c) => {
+    try {
+      await c.query("begin isolation level repeatable read read only")
+      const status = (await c.query<RegistryStatus>(`select * from acl_registry where app=$1`, [app])).rows[0]
+      const diff = status?.candidate ? await stagedDiff(c, app, status.candidate) : null
+      await c.query("commit")
+      return diff
+    } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
+  })
+}
+/** Periodic pull service: jittered ticks, one pull at a time, and no live-catalog writes. */
+export function startRegistryRefresh() {
+  const enabled = (process.env.REGISTRY_REFRESH ?? "on") === "on"
+  if ((process.env.REGISTRY_REFRESH ?? "on") !== "off" && !enabled) throw new Error("REGISTRY_REFRESH must be 'on' or 'off'")
+  if (!enabled) return () => {}
+  const configured = process.env.REGISTRY_REFRESH_INTERVAL_MS === undefined ? 30 * 60_000 : Number(process.env.REGISTRY_REFRESH_INTERVAL_MS)
+  if (!Number.isSafeInteger(configured) || configured < 100) throw new Error("REGISTRY_REFRESH_INTERVAL_MS must be an integer >= 100")
+  let timer: NodeJS.Timeout | undefined, running = false, stopped = false
+  const tickRefresh = async () => {
+    if (running || stopped) return
+    running = true
+    try {
+      // The interval selects due apps; the per-app advisory transaction lock inside stageRegistry keeps pulls single-flight.
+      const apps = (await pool.query<{ app: string }>(
+        `update acl_registry r set updated_at=now() from acl_app a
+         where r.app=a.app and a.registry_url is not null and a.client_id is not null
+           and (r.fetched_at is null or r.fetched_at < clock_timestamp() - ($1::int8 || ' milliseconds')::interval)
+         returning r.app`, [configured])).rows
+      for (const row of apps) await stageRegistry(row.app, "system:registry-refresh").catch((e) => console.warn(`registry refresh ${row.app}: ${e instanceof Error ? e.message : e}`))
+    } catch (e) { console.warn(`registry refresh: ${e instanceof Error ? e.message : e}`) } finally {
+      running = false
+      if (!stopped) timer = setTimeout(tickRefresh, Math.floor(configured * (0.8 + Math.random() * 0.4)))
+    }
+  }
+  timer = setTimeout(tickRefresh, Math.floor(configured * (0.8 + Math.random() * 0.4)))
+  return () => { stopped = true; if (timer) clearTimeout(timer) }
+}

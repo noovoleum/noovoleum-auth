@@ -57,7 +57,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0}
             rotation_refreshes = []
             rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
-            apps["partner-portal"].update(display_name="Partner Portal", has_icon=True)
+            apps["partner-portal"].update(display_name="Partner Portal", has_icon=True,
+                registry_url="https://registry.partner.example/.well-known/permissions.json", registry_hash="a" * 64,
+                registry_fetched_at="2026-12-02T08:00:00.000Z", registry_error=None, registry_stale=False, registry_diff=None,
+                manifest_permissions={"box": {"actions": ["read", "write"], "description": "Operate the box"}})
+            apps["inventory-sync"].update(registry_url="https://registry.inventory.example/.well-known/permissions.json",
+                registry_hash="c" * 64, registry_fetched_at="2026-12-01T08:00:00.000Z", registry_error="registry_timeout", registry_stale=True, registry_diff=None)
             icon_gets = []
             png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNw0AAAAASUVORK5CYII=")
             placeholder = "DEMO ONLY — NOT A CREDENTIAL"
@@ -104,6 +109,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         apps["partner-portal"]["rotation_pending"] = True
                         flags["rotation_refresh_status"] = rotation_failure
                         return r.fulfill(json={"client_secret": rotated_placeholder})
+                    if app == "partner-portal/pull":
+                        assert method == "POST" and payload == {}
+                        apps["partner-portal"].update(registry_hash="b" * 64, registry_error=None, registry_stale=False, registry_diff={
+                            "current_version": 1, "candidate_version": 2, "display_name_changed": False,
+                            "added": ["partner-portal:box:export"], "changed": ["partner-portal:box:read"],
+                            "removed": ["partner-portal:box:write"], "restores": []})
+                        return r.fulfill(json={"ok": True})
+                    if app == "partner-portal/pull/apply":
+                        assert method == "POST" and payload == {"candidate_hash": "b" * 64, "confirm_removals": ["partner-portal:box:write"]}
+                        apps["partner-portal"].update(registry_diff=None,
+                            manifest_permissions={"box": {"actions": ["read", "export"], "description": "Read boxes differently"}})
+                        return r.fulfill(json={"etag": "fixture-etag"})
                     if flags["uncertain"]:
                         return r.fulfill(status=503, json={"error": "fixture_unavailable"})
                     apps[app] = {"app": app, "client_id": "fixture-client-id", "disabled": False, **payload}
@@ -121,6 +138,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(json={"items": list(apps.values())})
                 return r.fulfill(json=apps[app]) if app in apps else r.fulfill(status=404, json={"error": "not_found"})
 
+            def permission_catalog(r):
+                items = []
+                for app in apps.values():
+                    permissions = []
+                    for source in ("manifest_permissions", "custom_permissions"):
+                        for resource, spec in (app.get(source) or {}).items():
+                            permissions.extend(f"{app['app']}:{resource}:{action}" for action in spec["actions"])
+                    items.append({"app": app["app"], "audience": app["audience"], "permissions": sorted(permissions), "updatedAt": "2026-12-02T08:00:00Z"})
+                return r.fulfill(json=items)
+
+            page.route("**/v1/apps", permission_catalog)
             page.route("**/v1/engine/apps**", engine)
 
             def dismiss_toasts():
@@ -279,6 +307,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             partner = page.get_by_role("link", name="Partner Portal", exact=True)
             expect(partner).to_be_visible()
             expect(page.get_by_text("Disabled", exact=True)).to_have_count(1)
+            expect(page.get_by_text("Registry error", exact=True)).to_have_count(1)
+            expect(page.get_by_text("Registry stale", exact=True)).to_have_count(1)
             page.get_by_role("button", name="Account menu", exact=True).click()
             expect(page.get_by_role("menu").get_by_text("Platform owner", exact=True)).to_be_visible()
             page.keyboard.press("Escape")
@@ -387,6 +417,30 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             hold(page.get_by_role("button", name="Save redirects", exact=True))
             expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
             assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/new/callback"]})
+            page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
+            expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
+            fetch_permissions = page.get_by_role("button", name="Fetch permissions", exact=True)
+            expect(fetch_permissions).to_be_visible()
+            fetch_permissions.click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 1 → 2", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Added", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Changed", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Removed", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:export", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:read", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:write", exact=True)).to_be_visible()
+            shot("registry-staged-diff")
+            apply_update = staged.get_by_role("button", name="Remove and apply", exact=True)
+            write_count = len(writes)
+            apply_update.click()  # a click is not the removal confirmation
+            page.wait_for_timeout(1400)
+            assert len(writes) == write_count, writes[write_count:]
+            hold(apply_update)
+            expect(staged).to_have_count(0)
+            expect(page.get_by_role("list", name="Registered permissions").get_by_text("box:export", exact=True)).to_be_visible()
+            assert writes[-1] == ("POST", "partner-portal/pull/apply", {"candidate_hash": "b" * 64, "confirm_removals": ["partner-portal:box:write"]})
+            shot("registry-applied")
             page.get_by_role("main").get_by_role("link", name="Applications", exact=True).click()
             expect(search).to_have_value("54f636a2")
             page.get_by_role("link", name="Register application", exact=True).click()
@@ -479,7 +533,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("design-playground")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (7 if theme == "light" else 6), writes  # +1: the add-only redirect save
+            assert len(writes) == (9 if theme == "light" else 8), writes  # +1: the add-only redirect save
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

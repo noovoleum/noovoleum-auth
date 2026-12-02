@@ -81,7 +81,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                       "registry_fetched_at": "2026-11-20T00:00:00Z",
                       "manifest_permissions": {"orders": {"actions": ["delete", "read", "write"]}, "reports": {"actions": ["read"]}},
                       "custom_permissions": {"exports": {"actions": ["run"], "description": "Run CSV exports"}, "orders": {"actions": ["read"]}}}
-            pulls, patches, sign_outs, customs = [], [], [], []
+            pulls, applies, patches, sign_outs, customs = [], [], [], [], []
 
             def fixture(pattern, body, status=200):
                 page.route(pattern, lambda r: r.fulfill(status=status, json=body))
@@ -108,12 +108,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(json=client)
                 body = r.request.post_data_json
                 if (method, path) == ("POST", "partner-portal/pull"):
-                    pulls.append((r.request.headers.get("if-match"), body))
-                    if "partner-portal:orders:delete" not in body.get("confirm_removals", []):
-                        return r.fulfill(status=409, content_type="application/problem+json",
-                                         body=json.dumps({"code": "removal_unconfirmed", "permissions": ["partner-portal:orders:delete"]}))
-                    catalog[0]["permissions"] = [p for p in catalog[0]["permissions"] if p != "partner-portal:orders:delete"] + ["partner-portal:invoices:read"]
+                    assert body == {}, body
+                    pulls.append(body)
                     client.update(registry_hash="4be1d07c55aa" + "1" * 52, registry_fetched_at="2026-11-25T02:30:00Z",
+                                  registry_error=None, registry_stale=False,
+                                  registry_diff={"current_version": 8, "candidate_version": 9, "display_name_changed": False,
+                                                 "added": ["partner-portal:invoices:read"], "changed": [],
+                                                 "removed": ["partner-portal:orders:delete"], "restores": []})
+                    return r.fulfill(json={"ok": True, "hash": client["registry_hash"]})
+                if (method, path) == ("POST", "partner-portal/pull/apply"):
+                    applies.append(body)
+                    assert body == {"candidate_hash": "4be1d07c55aa" + "1" * 52, "confirm_removals": ["partner-portal:orders:delete"]}, body
+                    catalog[0]["permissions"] = sorted([p for p in catalog[0]["permissions"] if p != "partner-portal:orders:delete"] + ["partner-portal:invoices:read"])
+                    client.update(registry_diff=None,
                                   manifest_permissions={"invoices": {"actions": ["read"]}, "orders": {"actions": ["read", "write"]}, "reports": {"actions": ["read"]}})
                     return r.fulfill(json={"etag": "\"fixture\""})
                 if (method, path) == ("PUT", "partner-portal/custom-permissions"):
@@ -268,18 +275,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # Source badges: manifest only, admin custom only, both.
             for perm, source in (("orders:delete", "App"), ("exports:run", "Custom"), ("orders:read", "App + Custom"), ("reports:read", "App")):
                 expect(badge(perm)).to_have_text(perm + source)
-            page.get_by_role("button", name="Refetch permissions", exact=True).click()
-            confirm = page.get_by_role("group", name="Confirm permission changes")
+            page.get_by_role("button", name="Fetch permissions", exact=True).click()
+            confirm = page.get_by_role("group", name="Staged registry update")
+            expect(confirm.get_by_text("Version 8 → 9", exact=True)).to_be_visible()
+            expect(confirm.get_by_text("invoices:read", exact=True)).to_be_visible()
             expect(confirm.get_by_text("orders:delete", exact=True)).to_be_visible()
-            confirm.get_by_role("button", name="Remove and refetch", exact=True).click()  # a click is not a hold
+            confirm.get_by_role("button", name="Remove and apply", exact=True).click()  # a click is not a hold
             page.wait_for_timeout(1400)
-            assert pulls == [("*", {})], pulls
-            hold(confirm.get_by_role("button", name="Remove and refetch", exact=True))
+            assert pulls == [{}], pulls
+            assert applies == [], applies
+            hold(confirm.get_by_role("button", name="Remove and apply", exact=True))
             expect(confirm).to_have_count(0)
             expect(perms.get_by_text("invoices:read", exact=True)).to_be_visible()
             expect(perms.get_by_text("orders:delete", exact=True)).to_have_count(0)
             expect(page.get_by_text("sha256:4be1d07c55aa", exact=True)).to_be_visible()
-            assert pulls == [("*", {}), ("*", {"confirm_removals": ["partner-portal:orders:delete"]})], pulls
+            assert applies == [{"candidate_hash": "4be1d07c55aa" + "1" * 52, "confirm_removals": ["partner-portal:orders:delete"]}], applies
             # The refetch kept the admin's custom permissions.
             expect(badge("exports:run")).to_have_text("exports:runCustom")
             expect(badge("invoices:read")).to_have_text("invoices:readApp")
@@ -313,7 +323,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             dismiss_toasts()
             page.evaluate("scrollTo(0, document.documentElement.scrollHeight)")  # custom list + badges under the sticky top bar
             shot("permissions-custom")
-            # Removing a custom permission a role still grants asks first, like Refetch.
+            # Removing a custom permission a role still grants asks first, like registry removal.
             customs_region.get_by_role("button", name="Remove exports:run", exact=True).click()  # first click only arms
             expect(custom_list.get_by_text("exports:run", exact=True)).to_have_count(1)
             customs_region.get_by_role("button", name="Remove exports:run", exact=True).click()
@@ -366,7 +376,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(badge("audit.logs:export")).to_have_text("audit.logs:exportCustom")
             expect(badge("orders:write")).to_have_text("orders:writeApp")
             expect(page.get_by_text("https://partner.example/.well-known/permissions.json", exact=True)).to_be_visible()
-            for name in ("Add", "Remove audit.logs:export", "Save custom permissions", "Refetch permissions", "Edit registry URL"):
+            for name in ("Add", "Remove audit.logs:export", "Save custom permissions", "Fetch permissions", "Edit registry URL"):
                 expect(page.get_by_role("button", name=name, exact=True)).to_have_count(0)
             expect(page.get_by_label("Resource", exact=True)).to_have_count(0)
             page.unroute("**/v1/me", read_only)

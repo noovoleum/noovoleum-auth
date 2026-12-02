@@ -49,7 +49,7 @@ const env: Record<string, string> = {
   BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https",
-  SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0",
+  SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", REGISTRY_REFRESH: "off",
 }
 const appUrl = () => env.DATABASE_URL.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
 const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
@@ -210,11 +210,23 @@ beforeAll(async () => {
   await Bun.write(`${REG_DIR}/server.mjs`, `import https from 'node:https';import fs from 'node:fs';const dir=${JSON.stringify(REG_DIR)};
     https.createServer({key:fs.readFileSync(dir+'/key.pem'),cert:fs.readFileSync(dir+'/cert.pem')},(req,res)=>{
       const m=JSON.parse(fs.readFileSync(dir+'/mode.json','utf8'));
+      fs.appendFileSync(dir+'/hits',String(req.url)+'\\n');
       if(m.mode==='redirect'){res.writeHead(302,{location:'http://169.254.169.254/latest/meta-data/'});res.end();return;}
       if(m.mode==='timeout')return;
+      if(m.mode==='slow'){setTimeout(()=>{res.setHeader('content-type','application/json');res.end(JSON.stringify(m.body))},650);return;}
       res.setHeader('content-type','application/json');res.end(m.mode==='oversize'?'x'.repeat(300000):JSON.stringify(m.body));
     }).listen(${REG_PORT},'127.0.0.1');`)
-  registryServer=Bun.spawn([NODE,`${REG_DIR}/server.mjs`],{stdout:"ignore",stderr:"inherit"})
+  registryServer=Bun.spawn([NODE,`${REG_DIR}/server.mjs`],{stdout:"ignore",stderr:Bun.file(`${REG_DIR}/fixture.stderr`)})
+  for (let n = 0; ; n++) {
+    const open = await new Promise<boolean>((resolve) => {
+      const socket = connect({ host: "127.0.0.1", port: REG_PORT })
+      socket.once("connect", () => { socket.end(); resolve(true) })
+      socket.once("error", () => resolve(false))
+    })
+    if (open) break
+    if (n > 80 || registryServer.exitCode !== null) throw new Error(`registry fixture server did not start (exit ${registryServer.exitCode}): ${await Bun.file(`${REG_DIR}/fixture.stderr`).text()}`)
+    await Bun.sleep(50)
+  }
   env.NODE_EXTRA_CA_CERTS=`${REG_DIR}/cert.pem`
   env.REGISTRY_EGRESS_PINS=JSON.stringify({[`registry.test:${REG_PORT}`]:"127.0.0.1"})
   // CI builds only the server. Give its console route a real static fallback.
@@ -2401,30 +2413,38 @@ describe("P16 engine vertical slices", () => {
       expect((await call(admin,"/apps/engineapp","PATCH",{registry_url})).status).toBe(400)
     await sdk.administer(headers(admin),"/apps/engineapp","PATCH",{registry_url:REG_SOURCE})
     const manifest={manifest_version:1,display_name:"Engine",permissions:{box:{actions:["read","write"]}}}
+    const pullHash = async () => {
+      expect((await call(admin,"/apps/engineapp/pull","POST",{})).status).toBe(200)
+      const detail = await (await call(admin,"/apps/engineapp")).json()
+      expect(detail.registry_hash).toEqual(expect.any(String))
+      return detail.registry_hash
+    }
+    const applyPull = (hash: string, body: Record<string, unknown> = {}) => call(admin,"/apps/engineapp/pull/apply","POST",{candidate_hash:hash,...body})
     await registryMode("ok",manifest)
-    let pulled=await call(admin,"/apps/engineapp/pull","POST",{}, {"if-none-match":"*"})
-    expect(pulled.status).toBe(200)
-    let tag=(await pulled.json()).etag
+    let hash=await pullHash()
+    expect((await applyPull(hash)).status).toBe(200)
     await registryMode("ok",{...manifest,manifest_version:2,permissions:{box:{actions:["read"]}}})
-    expect((await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})).status).toBe(409)
-    pulled=await call(admin,"/apps/engineapp/pull","POST",{confirm_removals:["engineapp:box:write"]},{"if-match":tag})
-    expect(pulled.status).toBe(200);tag=(await pulled.json()).etag
+    hash=await pullHash()
+    expect((await applyPull(hash)).status).toBe(409)
+    expect((await applyPull(hash,{confirm_removals:["engineapp:box:write"]})).status).toBe(200)
     await registryMode("ok",{...manifest,manifest_version:3})
-    expect((await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})).status).toBe(409)
-    pulled=await call(admin,"/apps/engineapp/pull","POST",{confirm_restores:["engineapp:box:write"]},{"if-match":tag})
-    expect(pulled.status).toBe(200);tag=(await pulled.json()).etag
+    hash=await pullHash()
+    expect((await applyPull(hash)).status).toBe(409)
+    expect((await applyPull(hash,{confirm_restores:["engineapp:box:write"]})).status).toBe(200)
     await registryMode("ok",manifest)
-    expect((await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})).status).toBe(409)
+    hash=await pullHash()
+    expect((await applyPull(hash)).status).toBe(409) // stale_manifest: version 1 cannot overwrite version 3
     for(const mode of ["redirect","oversize","timeout"]) {
       await registryMode(mode,manifest)
-      expect((await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})).status).toBe(mode==="timeout"?503:400)
+      expect((await call(admin,"/apps/engineapp/pull","POST",{})).status).toBe(mode==="timeout"?503:400)
       expect((await q(`select manifest->>'manifest_version' v from acl_app where app='engineapp'`))[0].v).toBe("3")
     }
     await registryMode("ok",manifest)
     // V-E: template references participate in manifest removal confirmation, even without a member attachment.
     await qa(`insert into acl_template(org_id,id,name,permissions,version)values($1,'review-removal','Review',$2,1)`,[agr,JSON.stringify(["engineapp:box:write"])])
     await registryMode("ok",{...manifest,manifest_version:4,permissions:{box:{actions:["read"]}}})
-    const referenced=await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})
+    hash=await pullHash()
+    const referenced=await applyPull(hash)
     expect(referenced.status).toBe(409);expect((await referenced.json()).code).toBe("removal_unconfirmed")
     await qa(`delete from acl_template where org_id=$1 and id='review-removal'`,[agr])
     const creds={id:app.client_id,secret:app.client_secret}
@@ -2614,7 +2634,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     expect(JSON.stringify(rows)).not.toContain(invitationId)
   })
 
-  test("registry refetch: the console's if-match * pull, confirm diffs, hash/fetched readback and unsafe_registry code", async () => {
+  test("registry refetch: staged pull, confirm diffs, hash/fetched readback and unsafe_registry code", async () => {
     const admin = await signIn(host(), "admin@noov.test"), platform = await ORG("noovoleum")
     const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
     const savedCeiling = await ceilingOf(platform)
@@ -2628,21 +2648,29 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       const before = await detail()
       expect(before).toMatchObject({ has_manifest: true, registry_url: REG_SOURCE })
       await registryMode("ok", manifest(20, ["read"]))
-      let r = await call("/pull", "POST", {}, { "if-match": "*" })
+      let r = await call("/pull", "POST", {})
+      expect(r.status).toBe(200)
+      let staged = await detail()
+      expect(staged.registry_diff).toMatchObject({ removed: ["engineapp:box:write"] })
+      expect(staged.registry_hash).toBe(createHash("sha256").update(JSON.stringify(manifest(20, ["read"]))).digest("hex"))
+      r = await call("/pull/apply", "POST", { candidate_hash: staged.registry_hash })
       expect(r.status).toBe(409)
       expect(await r.json()).toMatchObject({ code: "removal_unconfirmed", permissions: ["engineapp:box:write"] })
-      r = await call("/pull", "POST", { confirm_removals: ["engineapp:box:write"] }, { "if-match": "*" })
+      r = await call("/pull/apply", "POST", { candidate_hash: staged.registry_hash, confirm_removals: ["engineapp:box:write"] })
       expect(r.status).toBe(200)
       expect((await r.json()).etag).toEqual(expect.any(String))
       const after = await detail()
-      expect(after.registry_hash).toBe(createHash("sha256").update(JSON.stringify(manifest(20, ["read"]))).digest("hex"))
+      expect(after.registry_hash).toBe(staged.registry_hash)
       expect(new Date(after.registry_fetched_at).getTime()).toBeGreaterThan(before.registry_fetched_at ? new Date(before.registry_fetched_at).getTime() - 1 : 0)
       const catalog = await (await req(host(), "/v1/apps", { jar: admin })).json() as { app: string; permissions: string[] }[]
       expect(catalog.find((a) => a.app === "engineapp")?.permissions).toEqual(["engineapp:box:read"])
       await registryMode("ok", manifest(21, ["read", "write"]))
-      r = await call("/pull", "POST", {}, { "if-match": "*" })
+      expect((await call("/pull", "POST", {})).status).toBe(200)
+      staged = await detail()
+      expect(staged.registry_diff.restores).toEqual(["engineapp:box:write"])
+      r = await call("/pull/apply", "POST", { candidate_hash: staged.registry_hash })
       expect(await r.json()).toMatchObject({ code: "restore_unconfirmed", permissions: ["engineapp:box:write"] })
-      expect((await call("/pull", "POST", { confirm_restores: ["engineapp:box:write"] }, { "if-match": "*" })).status).toBe(200)
+      expect((await call("/pull/apply", "POST", { candidate_hash: staged.registry_hash, confirm_restores: ["engineapp:box:write"] })).status).toBe(200)
       r = await call("", "PATCH", { registry_url: "https://unpinned.test/.well-known/permissions.json" })
       expect(r.status).toBe(400)
       expect((await r.json()).code).toBe("unsafe_registry")
@@ -2703,7 +2731,10 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       // Refetch from /.well-known/permissions.json also keeps them.
       expect((await call("", "PATCH", { registry_url: REG_SOURCE })).status).toBe(200)
       await registryMode("ok", manifest(3, { box: ["write"], reports: ["read"] }))
-      expect((await call("/pull", "POST", {}, { "if-match": "*" })).status).toBe(200)
+      expect((await call("/pull", "POST", {})).status).toBe(200)
+      expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export"]) // staged, not applied
+      const staged = await (await call("")).json()
+      expect((await call("/pull/apply", "POST", { candidate_hash: staged.registry_hash })).status).toBe(200)
       expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export", "customperm:reports:read"])
       // The app-owned manifest read is unchanged: only what the app registered.
       const own = await req(host(), "/v1/apps/customperm", { headers: sdk })
@@ -6338,4 +6369,165 @@ describe("F2A owner invariant", () => {
     expect(await memberOf(u.id)).toEqual([])
     expect(await probe([u.id])).toEqual(before)
   }, 90_000)
+})
+
+describe("F9 registry refresh: staged periodic pull, apply confirmations and trust boundary", () => {
+  const host = () => new URL(ORIGIN).host
+  const ceilingOf = async (org: string) => {
+    const rows = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [org])
+    const map: Record<string, string[]> = {}
+    for (const r of rows) (map[r.resource] ??= []).push(r.action)
+    return JSON.stringify(map)
+  }
+  const makeAdmin = async (label: string) => {
+    const suffix = randomBytes(5).toString("hex")
+    const email = `f9-${label}-${suffix}@noovoleum.test`
+    const userId = await cli("user", email, `F9 ${label}`)
+    await cli("member", "noovoleum", email, "member")
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), userId, randomUUID()])
+    await qa(`update member m set role='platform_owner' from "user" u where u.id=m."userId" and u.email=$1 and m."organizationId"=(select org_id from noov_platform)`, [email])
+    return signIn(host(), email)
+  }
+  const engine = (jar: Jar, app: string, path = "", method = "GET", body?: unknown, extra: Record<string, string> = {}) =>
+    req(host(), `/v1/engine/apps/${app}${path}`, { jar, method, headers: { ...json(0), origin: ORIGIN, ...extra }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+  const detail = async (jar: Jar, app: string) => {
+    const r = await engine(jar, app)
+    expect(r.status).toBe(200)
+    return r.json()
+  }
+  const catalog = async (jar: Jar, app: string) => ((await (await req(host(), "/v1/apps", { jar })).json()) as { app: string; permissions: string[] }[]).find((x) => x.app === app)?.permissions ?? []
+  const manifest = (v: number, actions: string[], description = "Operate the box") => ({ manifest_version: v, display_name: "Registry fixture", permissions: { box: { actions, description } } })
+  const hashOf = (body: unknown) => createHash("sha256").update(JSON.stringify(body)).digest("hex")
+  const waitFor = async (what: string, probe: () => Promise<boolean>, ms = 7000) => {
+    for (let n = 0; n * 50 < ms; n++) {
+      if (await probe()) return
+      await Bun.sleep(50)
+    }
+    throw new Error(`timed out waiting for ${what}`)
+  }
+  const hits = async () => {
+    try { return (await Bun.file(`${REG_DIR}/hits`).text()).split("\n").filter(Boolean).length } catch { return 0 }
+  }
+
+  test("pull stages a diff, apply needs removal confirmation, errors and staleness are visible, unsafe sources refuse", async () => {
+    const platform = await ORG("noovoleum"), savedCeiling = await ceilingOf(platform)
+    const jar = await makeAdmin("stage")
+    const app = `f9reg${randomBytes(4).toString("hex")}`
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+      const created = JSON.parse(await cli("app", "create", app, "--audience", `https://${app}.test`, "--registry-url", REG_SOURCE))
+      expect(created.client_id).toBeTruthy()
+      for (const bad of ["http://registry.test/.well-known/permissions.json", `${REG_SOURCE}?q=1`, `${REG_SOURCE}#frag`, REG_SOURCE.replace("permissions.json", "other.json"), "https://169.254.169.254/.well-known/permissions.json", "https://unpinned.test/.well-known/permissions.json"]) {
+        const refused = await engine(jar, app, "", "PATCH", { registry_url: bad })
+        expect([refused.status, (await refused.json()).code]).toEqual([400, "unsafe_registry"])
+      }
+
+      const first = manifest(1, ["read", "write"])
+      await registryMode("ok", first)
+      expect((await detail(jar, app)).registry_diff ?? null).toBe(null)
+      let r = await engine(jar, app, "/pull", "POST", {})
+      expect(r.status).toBe(200)
+      let d = await detail(jar, app)
+      expect(d.registry_hash).toBe(hashOf(first))
+      expect(d.registry_error).toBe(null)
+      expect(d.registry_stale).toBe(false)
+      expect(d.registry_diff).toMatchObject({ current_version: null, candidate_version: 1, added: [`${app}:box:read`, `${app}:box:write`], changed: [], removed: [] })
+      expect(await catalog(jar, app)).toEqual([]) // staging never applies by itself
+
+      r = await engine(jar, app, "/pull/apply", "POST", { candidate_hash: d.registry_hash })
+      expect(r.status).toBe(200)
+      expect((await r.json()).etag).toEqual(expect.any(String))
+      d = await detail(jar, app)
+      expect(d.registry_diff).toBe(null)
+      expect(await catalog(jar, app)).toEqual([`${app}:box:read`, `${app}:box:write`])
+
+      const second = { ...manifest(2, ["read", "export"], "Read boxes differently") }
+      await registryMode("ok", second)
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      d = await detail(jar, app)
+      expect(d.registry_diff).toMatchObject({ current_version: 1, candidate_version: 2, added: [`${app}:box:export`], changed: [`${app}:box:read`], removed: [`${app}:box:write`] })
+      expect(await catalog(jar, app)).toEqual([`${app}:box:read`, `${app}:box:write`])
+      for (const body of [{ candidate_hash: d.registry_hash }, { candidate_hash: d.registry_hash, confirm_removals: [] }]) {
+        r = await engine(jar, app, "/pull/apply", "POST", body)
+        expect([r.status, (await r.json()).code]).toEqual([409, "removal_unconfirmed"])
+        expect(await catalog(jar, app)).toEqual([`${app}:box:read`, `${app}:box:write`])
+        expect((await detail(jar, app)).registry_diff).toMatchObject({ removed: [`${app}:box:write`] })
+      }
+      r = await engine(jar, app, "/pull/apply", "POST", { candidate_hash: d.registry_hash, confirm_removals: [`${app}:box:write`] })
+      expect(r.status).toBe(200)
+      expect((await catalog(jar, app)).sort()).toEqual([`${app}:box:export`, `${app}:box:read`])
+
+      const third = manifest(3, ["read", "write", "export"])
+      await registryMode("ok", third)
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      d = await detail(jar, app)
+      expect(d.registry_diff.added).toContain(`${app}:box:write`)
+      expect(d.registry_diff.restores).toEqual([`${app}:box:write`])
+      r = await engine(jar, app, "/pull/apply", "POST", { candidate_hash: d.registry_hash })
+      expect([r.status, (await r.json()).code]).toEqual([409, "restore_unconfirmed"])
+      r = await engine(jar, app, "/pull/apply", "POST", { candidate_hash: d.registry_hash, confirm_restores: [`${app}:box:write`] })
+      expect(r.status).toBe(200)
+
+      const successfulHash = (await detail(jar, app)).registry_hash
+      await registryMode("redirect", third)
+      r = await engine(jar, app, "/pull", "POST", {})
+      expect([r.status, (await r.json()).code]).toEqual([400, "registry_response"])
+      d = await detail(jar, app)
+      expect([d.registry_error, d.registry_hash]).toEqual(["registry_response", successfulHash])
+      expect((await catalog(jar, app)).sort()).toEqual([`${app}:box:export`, `${app}:box:read`, `${app}:box:write`])
+      await qa(`update acl_registry set fetched_at = clock_timestamp() - interval '3 hours' where app=$1`, [app])
+      d = await detail(jar, app)
+      expect(d.registry_stale).toBe(true)
+      const list = await (await engine(jar, "")).json() as { items: { app: string; registry_stale: boolean; registry_error: string | null }[] }
+      expect(list.items.find((x) => x.app === app)).toMatchObject({ registry_stale: true, registry_error: "registry_response" })
+    } finally {
+      await cli("ceiling", "noovoleum", savedCeiling)
+      await registryMode("ok", {})
+    }
+  }, 30000)
+
+  test("periodic refresh is jittered single-flight, stages without applying, and a failure keeps the last candidate and catalog", async () => {
+    const platform = await ORG("noovoleum"), savedCeiling = await ceilingOf(platform)
+    const jar = await makeAdmin("periodic")
+    const app = `f9per${randomBytes(4).toString("hex")}`
+    const port = PORT + 7500
+    const first = manifest(10, ["read"])
+    const second = manifest(11, ["read", "export"])
+    const refresh = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), REGISTRY_REFRESH: "on", REGISTRY_REFRESH_INTERVAL_MS: "120" }, stdout: "ignore", stderr: "inherit" })
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+      for (let n = 0; ; n++) {
+        if (await fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok).catch(() => false)) break
+        if (n > 120 || refresh.exitCode !== null) throw new Error("registry refresh server did not start")
+        await Bun.sleep(100)
+      }
+      await registryMode("ok", first)
+      await cli("app", "create", app, "--audience", `https://${app}.test`, "--registry-url", REG_SOURCE)
+      await waitFor("periodic staged candidate", async () => (await q(`select hash from acl_registry where app=$1 and candidate is not null`, [app]))[0]?.hash === hashOf(first))
+      expect(await catalog(jar, app)).toEqual([])
+      let row = (await q(`select hash, error, fetched_at is not null fetched, candidate is not null staged from acl_registry where app=$1`, [app]))[0]
+      expect(row).toMatchObject({ hash: hashOf(first), error: null, fetched: true, staged: true })
+
+      const beforeSlow = await hits()
+      await registryMode("slow", second)
+      await waitFor("the first slow periodic fetch", async () => await hits() > beforeSlow)
+      await Bun.sleep(300)
+      expect(await hits()).toBe(beforeSlow + 1) // interval ticks queue behind the in-flight fetch instead of overlapping it
+      await waitFor("slow periodic candidate", async () => (await q(`select hash from acl_registry where app=$1`, [app]))[0]?.hash === hashOf(second))
+      row = (await q(`select hash, error, candidate is not null staged from acl_registry where app=$1`, [app]))[0]
+      expect(row).toMatchObject({ hash: hashOf(second), error: null, staged: true })
+      expect(await catalog(jar, app)).toEqual([])
+
+      const fetchedBeforeError = (await q<{ fetched_at: string }>(`select fetched_at from acl_registry where app=$1`, [app]))[0]!.fetched_at
+      await registryMode("redirect", second)
+      await waitFor("periodic error status", async () => (await q(`select error from acl_registry where app=$1`, [app]))[0]?.error === "registry_response")
+      row = (await q(`select hash, error, fetched_at, candidate is not null staged from acl_registry where app=$1`, [app]))[0]
+      expect(row).toMatchObject({ hash: hashOf(second), error: "registry_response", fetched_at: fetchedBeforeError, staged: true })
+      expect(await catalog(jar, app)).toEqual([])
+    } finally {
+      refresh.kill()
+      await cli("ceiling", "noovoleum", savedCeiling)
+      await registryMode("ok", {})
+    }
+  }, 30000)
 })

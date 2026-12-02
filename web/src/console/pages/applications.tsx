@@ -20,6 +20,9 @@ import { appsAtom, metaAtom, myAppsAtom } from "../data"
 const PermissionSpec = Schema.Struct({ actions: Schema.Array(Schema.String), description: Schema.optional(Schema.String) })
 const PermissionMap = Schema.Record(Schema.String, PermissionSpec)
 type PermissionMap = typeof PermissionMap.Type
+const RegistryDiff = Schema.Struct({ current_version: Schema.NullOr(Schema.Number), candidate_version: Schema.Number,
+  display_name_changed: Schema.Boolean, added: Schema.Array(Schema.String), changed: Schema.Array(Schema.String),
+  removed: Schema.Array(Schema.String), restores: Schema.Array(Schema.String) })
 const Client = Schema.Struct({ app: Schema.String, client_id: Schema.String, audience: Schema.String,
   disabled: Schema.NullOr(Schema.Boolean), redirects: Schema.NullOr(Schema.Array(Schema.String)),
   display_name: Schema.optional(Schema.String), display_name_override: Schema.optional(Schema.NullOr(Schema.String)),
@@ -29,12 +32,14 @@ const Client = Schema.Struct({ app: Schema.String, client_id: Schema.String, aud
   require_pkce: Schema.optional(Schema.NullOr(Schema.Boolean)), skip_consent: Schema.optional(Schema.NullOr(Schema.Boolean)),
   rotation_pending: Schema.optional(Schema.Boolean), has_manifest: Schema.optional(Schema.Boolean),
   registry_url: Schema.optional(Schema.NullOr(Schema.String)), registry_hash: Schema.optional(Schema.NullOr(Schema.String)),
-  registry_fetched_at: Schema.optional(Schema.NullOr(Schema.String)),
+  registry_fetched_at: Schema.optional(Schema.NullOr(Schema.String)), registry_error: Schema.optional(Schema.NullOr(Schema.String)),
+  registry_stale: Schema.optional(Schema.Boolean), registry_diff: Schema.optional(Schema.NullOr(RegistryDiff)),
   manifest_permissions: Schema.optional(PermissionMap), custom_permissions: Schema.optional(PermissionMap) })
 const Clients = Schema.Struct({ items: Schema.Array(Client) })
 const IssuedClient = Schema.Struct({ app: Schema.String, client_id: Schema.String, client_secret: Schema.String })
 const Saved = Schema.Struct({ ok: Schema.Literal(true) })
-const Pulled = Schema.Struct({ etag: Schema.String })
+const Pulled = Schema.Struct({ ok: Schema.Literal(true), hash: Schema.optional(Schema.NullOr(Schema.String)) })
+const Applied = Schema.Struct({ etag: Schema.String })
 const CustomSaved = Schema.Struct({ permissions: Schema.Array(Schema.String) })
 type Client = typeof Client.Type
 type IssuedClient = typeof IssuedClient.Type
@@ -110,6 +115,8 @@ export function ApplicationsPage({ q }: { q: string }) {
                 <span className="col-start-1 row-start-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
                   <span className="font-semibold [overflow-wrap:anywhere]">{a.display_name ?? a.app}</span>
                   {a.disabled && <Badge variant="outline" className="h-5 bg-muted text-[11px]">Disabled</Badge>}
+                  {a.registry_error && <Badge variant="destructive" className="h-5 text-[11px]">Registry error</Badge>}
+                  {a.registry_stale && <Badge variant="outline" className="h-5 border-tone-warning/50 text-[11px] text-tone-warning">Registry stale</Badge>}
                 </span>
                 <code className="col-start-1 row-start-2 truncate text-xs text-muted-foreground md:col-start-2 md:row-start-1" title={a.client_id}>
                   <span className="md:hidden">{a.client_id.length > 16 ? `${a.client_id.slice(0, 8)}…${a.client_id.slice(-4)}` : a.client_id}</span>
@@ -305,6 +312,11 @@ const PULL_ERRORS: Record<string, string> = {
   registry_json: "The app’s permissions file is not a valid permissions manifest.",
   registry_timeout: "The app did not answer within 5 seconds. Try again later.",
   registry_changed: "The registry URL changed while fetching. Reload and try again.",
+  registry_unconfigured: "Set a registry URL first.",
+  registry_pull_in_progress: "Another registry fetch is already running. Wait for it to finish.",
+  staged_candidate_stale: "The staged permissions changed since this page loaded. Fetch again and review the new diff.",
+  removal_unconfirmed: "The removal was not confirmed. Review the staged diff and confirm it deliberately.",
+  restore_unconfirmed: "The restore was not confirmed. Review the staged diff and confirm it deliberately.",
   precondition_failed: "This app’s permissions changed since the page loaded. Reload and try again.",
   stale_manifest: "The app serves an older manifest version than the one registered. Bump manifest_version in the app.",
   manifest_conflict: "The app serves different permissions under the same manifest_version. Bump manifest_version in the app.",
@@ -313,7 +325,7 @@ const PULL_ERRORS: Record<string, string> = {
 }
 const RESOURCE = /^[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*$/, ACTION = /^[a-z][a-z0-9_-]{0,31}$/
 const flatPerms = (m: PermissionMap | undefined) => Object.entries(m ?? {}).flatMap(([r, p]) => p.actions.map((a) => `${r}:${a}`))
-type Pending = { kind: "removals" | "restores"; source: "pull" | "custom"; permissions: string[] }
+type Pending = { kind: "removals" | "restores"; permissions: string[] }
 
 function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) {
   const cache = useQueryClient()
@@ -334,9 +346,9 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
   const short = (p: string) => p.startsWith(`${client.app}:`) ? p.slice(client.app.length + 1) : p
   const fromApp = new Set(flatPerms(client.manifest_permissions)), fromCustom = new Set(flatPerms(client.custom_permissions))
   const custom = draft ?? client.custom_permissions ?? {}
-  const confirmable = (e: unknown, source: Pending["source"]) => {
+  const confirmable = (e: unknown) => {
     if (!(e instanceof AppRequestError) || (e.code !== "removal_unconfirmed" && e.code !== "restore_unconfirmed")) return false
-    setPending({ kind: e.code === "removal_unconfirmed" ? "removals" : "restores", source, permissions: e.permissions })
+    setPending({ kind: e.code === "removal_unconfirmed" ? "removals" : "restores", permissions: e.permissions })
     return true
   }
   async function changed(message: string) {
@@ -345,14 +357,26 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
     await cache.invalidateQueries({ queryKey: registryKey })
     toast.success(message)
   }
-  async function pull(confirmations = confirmed) {
+  async function pull() {
     if (!canEdit || busy) return
     setBusy(true); setError("")
     try {
-      await request(Pulled, client.app, { method: "POST", body: JSON.stringify(confirmations), headers: client.has_manifest ? { "if-match": "*" } : { "if-none-match": "*" } }, "/pull")
-      await changed("Permissions refetched")
+      await request(Pulled, client.app, { method: "POST", body: "{}" }, "/pull")
+      await cache.invalidateQueries({ queryKey: registryKey })
+      toast.success("Registry update staged")
     } catch (e) {
-      if (!confirmable(e, "pull")) setError(e instanceof AppRequestError ? PULL_ERRORS[e.code] ?? appError(e, "Could not refetch permissions. Try again.") : "Could not refetch permissions. Try again.")
+      setError(e instanceof AppRequestError ? PULL_ERRORS[e.code] ?? appError(e, "Could not fetch permissions. Try again.") : "Could not fetch permissions. Try again.")
+    } finally { setBusy(false) }
+  }
+  async function apply(diff: NonNullable<Client["registry_diff"]>) {
+    if (!canEdit || busy || !client.registry_hash) return
+    setBusy(true); setError("")
+    try {
+      await request(Applied, client.app, { method: "POST", body: JSON.stringify({ candidate_hash: client.registry_hash,
+        ...(diff.removed.length && { confirm_removals: diff.removed }), ...(diff.restores.length && { confirm_restores: diff.restores }) }) }, "/pull/apply")
+      await changed("Registry update applied")
+    } catch (e) {
+      setError(e instanceof AppRequestError ? PULL_ERRORS[e.code] ?? appError(e, "Could not apply the staged registry update. Try again.") : "Could not apply the staged registry update. Try again.")
     } finally { setBusy(false) }
   }
   async function saveCustom(confirmations = confirmed) {
@@ -365,7 +389,7 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
       setDraft(null)
       await changed("Custom permissions saved")
     } catch (e) {
-      if (!confirmable(e, "custom")) setCustomError(e instanceof AppRequestError && e.code === "invalid_request"
+      if (!confirmable(e)) setCustomError(e instanceof AppRequestError && e.code === "invalid_request"
         ? "Use lowercase names: resource like orders or box.firmware, action like read; at most 32 characters each."
         : e instanceof AppRequestError && e.code === "not_found" ? "This application no longer exists." : appError(e, "Could not save custom permissions. Try again."))
     } finally { setBusy(false) }
@@ -401,21 +425,22 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
     } catch (e) { setError(e instanceof AppRequestError ? PULL_ERRORS[e.code] ?? appError(e, "Could not save the registry URL.") : "Could not save the registry URL.") }
     finally { setBusy(false) }
   }
-  const confirmStep = (source: Pending["source"]) => pending?.source === source && <div role="group" aria-label="Confirm permission changes" className="space-y-2 rounded-md border border-tone-warning/40 p-3 text-sm">
+  const confirmStep = () => pending && <div role="group" aria-label="Confirm permission changes" className="space-y-2 rounded-md border border-tone-warning/40 p-3 text-sm">
     <p className="font-semibold">{pending.kind === "removals" ? "These permissions are still granted by roles or templates and will be removed:" : "These previously removed permissions will come back:"}</p>
     <ul className="flex flex-wrap gap-1">{pending.permissions.map((p) => <li key={p}><Badge variant="outline" className="font-mono">{short(p)}</Badge></li>)}</ul>
     <p className="text-muted-foreground">{pending.kind === "removals" ? "Members lose them at their next token refresh. Roles keep showing them as stale." : "Roles that still reference them grant them again."}</p>
     <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" className={touch} disabled={busy} onClick={() => { setPending(null); setConfirmed({}) }}>Cancel</Button>
       {pending.kind === "removals"
-        ? <ConfirmButton key={pending.permissions.join("\n")} mode="hold" size="sm" destructive className={touch} disabled={busy} label={source === "pull" ? "Remove and refetch" : "Remove and save"}
+        ? <ConfirmButton key={pending.permissions.join("\n")} mode="hold" size="sm" destructive className={touch} disabled={busy} label="Remove and save"
             description="Members lose these permissions at their next token refresh."
-            onConfirm={() => { const next = { ...confirmed, confirm_removals: pending.permissions }; setConfirmed(next); return source === "pull" ? pull(next) : saveCustom(next) }} />
+            onConfirm={() => { const next = { ...confirmed, confirm_removals: pending.permissions }; setConfirmed(next); return saveCustom(next) }} />
         : <Button size="sm" className={touch} disabled={busy} onClick={() => {
             const next = { ...confirmed, confirm_restores: pending.permissions }
-            setConfirmed(next); void (source === "pull" ? pull(next) : saveCustom(next))
-          }}>{source === "pull" ? "Restore and refetch" : "Restore and save"}</Button>}</div>
+            setConfirmed(next); void saveCustom(next)
+          }}>Restore and save</Button>}</div>
   </div>
   const fetched = client.registry_fetched_at ? new Date(client.registry_fetched_at) : null
+  const diff = client.registry_diff ?? null
   const customRows = Object.entries(custom).flatMap(([r, p]) => p.actions.map((a) => ({ resource: r, action: a, description: p.description })))
   return <div className="space-y-6">
     <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-source`}>
@@ -424,20 +449,50 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
           <h2 id={`${id}-source`} className="font-semibold">Permission source</h2>
           <p className="mt-1 text-sm text-muted-foreground">Optional. If the app serves <code className="text-xs">/.well-known/permissions.json</code>, Auth can import its permissions from it. After updating the app, refetch. Apps that don’t serve this file can use custom permissions instead.</p>
         </div>
-        {canEdit && client.registry_url && !editing && <Button className={touch} disabled={busy} onClick={() => { setConfirmed({}); void pull({}) }}><RefreshCw className={busy ? "animate-spin" : ""} aria-hidden="true" /> {busy ? "Refetching…" : "Refetch permissions"}</Button>}
+        {canEdit && client.registry_url && !editing && <Button className={touch} disabled={busy} onClick={() => void pull()}><RefreshCw className={busy ? "animate-spin" : ""} aria-hidden="true" /> {busy ? "Fetching…" : "Fetch permissions"}</Button>}
       </div>
       <dl className="divide-y border-y text-sm">
         <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Registry URL</dt><dd className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">{client.registry_url ? <code className="text-xs">{client.registry_url}</code> : "Not set"}</dd></div>
         <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Last fetched</dt><dd className="text-muted-foreground tabular-nums">{fetched ? fetched.toLocaleString() : "Never"}</dd></div>
         <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Content hash</dt><dd className="text-muted-foreground">{client.registry_hash ? <code className="text-xs" title={client.registry_hash}>sha256:{client.registry_hash.slice(0, 12)}</code> : "—"}</dd></div>
+        <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Fetch status</dt><dd className="flex flex-wrap items-center gap-2 text-muted-foreground">
+          {client.registry_error && <Badge variant="destructive" className="h-5 text-[11px]">Registry error</Badge>}
+          {client.registry_stale && <Badge variant="outline" className="h-5 border-tone-warning/50 text-[11px] text-tone-warning">Registry stale</Badge>}
+          <span>{client.registry_error ? PULL_ERRORS[client.registry_error] ?? `Last fetch failed: ${client.registry_error}.` : client.registry_stale ? "No successful fetch in the last 2 hours." : client.registry_url ? "Current" : "Not configured"}</span>
+        </dd></div>
       </dl>
+      {diff && <div role="group" aria-label="Staged registry update" className="space-y-3 rounded-md border border-tone-info/50 bg-tone-info/5 p-3 text-sm">
+        <div>
+          <h3 className="font-semibold">Staged registry update</h3>
+          <p className="mt-1 font-medium">{`Version ${diff.current_version ?? "new"} → ${diff.candidate_version}`}</p>
+          <p className="mt-1 text-muted-foreground">Staged only: registered permissions do not change until you apply this exact fetched version. Review every addition, description change and removal first.</p>
+          {diff.display_name_changed && <p className="mt-1 text-muted-foreground">The app display name changes when applied.</p>}
+        </div>
+        <div className="grid gap-3 sm:grid-cols-3">
+          {([["Added", diff.added], ["Changed", diff.changed], ["Removed", diff.removed]] as const).map(([label, list]) => list.length > 0 && <div key={label} className="min-w-0">
+            <h4 className="text-[13px] font-semibold">{label}</h4>
+            <ul className="mt-1.5 flex flex-wrap gap-1">{list.map((perm) => <li key={`${label}:${perm}`}><Badge variant="outline" className="font-mono">{short(perm)}</Badge></li>)}</ul>
+          </div>)}
+        </div>
+        {diff.restores.length > 0 && <p className="text-muted-foreground">Restores previously removed permissions: {diff.restores.map(short).join(", ")}. Roles that still reference them grant them again.</p>}
+        {diff.removed.length > 0 && <p className="text-muted-foreground">Applying removes the listed permissions from the catalog. Roles or templates that still grant them lose that access.</p>}
+        <div className="flex flex-wrap items-center gap-2">
+          {diff.removed.length > 0
+            ? <ConfirmButton key={`${client.registry_hash}:remove`} mode="hold" destructive size="sm" className={touch} disabled={busy} label="Remove and apply"
+                description="The reviewed permissions are removed and the staged registry version is applied." onConfirm={() => apply(diff)} />
+            : diff.restores.length > 0
+              ? <ConfirmButton key={`${client.registry_hash}:restore`} mode="double" size="sm" className={touch} disabled={busy} label="Restore and apply"
+                  description="Previously removed permissions return and the staged registry version is applied." onConfirm={() => apply(diff)} />
+              : <Button size="sm" className={touch} disabled={busy} onClick={() => void apply(diff)}>Apply update</Button>}
+          <span className="text-xs text-muted-foreground">Hash {client.registry_hash ? <code>sha256:{client.registry_hash.slice(0, 12)}</code> : "unknown"}</span>
+        </div>
+      </div>}
       {canEdit && (editing ? <form onSubmit={saveUrl} className="space-y-2" onChange={() => setError("")}>
         <Label htmlFor={`${id}-url`}>Registry URL</Label>
         <Input id={`${id}-url`} name="registry_url" type="url" maxLength={2048} defaultValue={client.registry_url ?? ""} placeholder="https://app.example/.well-known/permissions.json" disabled={busy} className={touch} />
         <p className="text-xs text-muted-foreground">Exactly https://&lt;host&gt;/.well-known/permissions.json. Leave blank to stop fetching.</p>
         <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" className={touch} disabled={busy} onClick={() => { setEditing(false); setError("") }}>Cancel</Button><Button className={touch} disabled={busy}>Save registry URL</Button></div>
       </form> : <Button variant="outline" size="sm" className={touch} disabled={busy} onClick={() => { setEditing(true); setError("") }}>{client.registry_url ? "Edit registry URL" : "Set registry URL"}</Button>)}
-      {confirmStep("pull")}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     </section>
     <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-custom`}>
@@ -457,12 +512,12 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
         <div className="space-y-1"><Label htmlFor={`${id}-desc`}>Description (optional)</Label><Input id={`${id}-desc`} name="description" maxLength={200} placeholder="What this lets someone do" disabled={busy} className={touch} /></div>
         <Button variant="outline" className={touch} disabled={busy}><Plus aria-hidden="true" /> Add</Button>
       </form>}
-      {canEdit && draft !== null && pending?.source !== "custom" && <div className="flex flex-wrap items-center gap-2">
+      {canEdit && draft !== null && !pending && <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm text-muted-foreground">Unsaved changes.</span>
         <Button type="button" variant="outline" size="sm" className={touch} disabled={busy} onClick={() => { setDraft(null); setPending(null); setConfirmed({}); setCustomError("") }}>Discard</Button>
         <Button type="button" size="sm" className={touch} disabled={busy} onClick={() => { setConfirmed({}); void saveCustom({}) }}>Save custom permissions</Button>
       </div>}
-      {confirmStep("custom")}
+      {confirmStep()}
       {customError && <p role="alert" className="text-sm text-destructive">{customError}</p>}
     </section>
     <section className="space-y-3" aria-labelledby={`${id}-perms`}>
