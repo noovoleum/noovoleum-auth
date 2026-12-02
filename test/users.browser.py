@@ -153,8 +153,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 fixture("**/v1/meta", {"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "ssoProvider": "authentik", "emailCode": False,
                                        "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
                 page.goto(origin + "/system/users")
-                expect(page.get_by_role("button", name="Add user", exact=True)).to_be_disabled()
+                # The reason first, so the disabled check sees the settled state, not the loading one (R-pr66-r3 R2).
                 expect(page.get_by_text("Adding users needs email sign-in, which is off here.", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name="Add user", exact=True)).to_be_disabled()
+                expect(page.get_by_role("button", name="Add user", exact=True)).to_have_accessible_description("Adding users needs email sign-in, which is off here.")
                 shot("users-add-off")
                 state["manage"] = False
                 page.goto(origin + "/system/users")

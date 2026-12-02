@@ -72,9 +72,10 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
   const [creating,setCreating] = useState(false), [adding,setAdding] = useState<false | { draft?: Draft; error?: string }>(false)
   const [action,setAction] = useState<UserAction>()
   const canRead = org ? me.orgRead : me.userRead
-  // Known on, known off, or not known yet (loading/failed): only a confirmed off gets the explanation.
-  const meta = useAtomValue(metaAtom), emailSignIn = AsyncResult.isSuccess(meta) && !!meta.value.emailCode
-  const emailSignInOff = AsyncResult.isSuccess(meta) && !meta.value.emailCode
+  // Known on, known off, or not known yet (loading, refreshing, failed, field missing): only a settled, explicit
+  // value counts; anything else keeps Add user disabled without claiming email sign-in is off (R-pr66-r3 R1).
+  const meta = useAtomValue(metaAtom), settled = AsyncResult.isSuccess(meta) && !meta.waiting ? meta.value.emailCode : undefined
+  const emailSignIn = settled === true, emailSignInOff = settled === false
   const query = useQuery({ queryKey: ["directory",kind,me.user.id,q,after], enabled: !!canRead, retry: false,
     queryFn: ({signal}) => json<{items: Row[]; next: string | null}>(`${path(kind)}?${new URLSearchParams({q,after})}`,{signal}) })
   return <><PageHeader title={title} description={org ? "Search and manage organizations across the system." : "Find users, memberships, apps and active sessions."}
