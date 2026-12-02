@@ -51,8 +51,9 @@ function ExportDialog({ path, close }: { path: string; close: () => void }) {
   const mail = useMailedCode("confirm")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const [attempt, setAttempt] = useState(0)
   const choose = async (m: "totp" | "email") => {
-    setChosen(m); setError("")
+    setChosen(m); setError(""); setAttempt((n) => n + 1)
     if (m === "email") await mail.send().catch(() => setError("Could not send the confirmation email."))
   }
   const download = async (code: string) => {
@@ -91,7 +92,7 @@ function ExportDialog({ path, close }: { path: string; close: () => void }) {
       <div className="mt-5 space-y-3">
         {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p>
           : me && <MailedCodePrompt email={me.user.email} mail={mail} onSend={() => void choose("email")} />}
-        <Code label={method === "email" ? "Email code" : "Authenticator code"} busy={busy} onCommit={(code) => void download(code)} />
+        <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy} onCommit={(code) => void download(code)} />
       </div>
     </>}
     {error && <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
