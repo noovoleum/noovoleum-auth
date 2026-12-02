@@ -37,7 +37,8 @@ const localDateInstant = (date: string, end: boolean) => {
   if (!y || !m || !d) return date
   const at = new Date(y, m - 1, d + (end ? 1 : 0))
   if (end) at.setMilliseconds(at.getMilliseconds() - 1)
-  return at.toISOString()
+  const iso = at.toISOString()
+  return end ? iso.replace(".999Z", ".999999Z") : iso
 }
 const qs = (filters: Filters, before?: string) => {
   const p = new URLSearchParams()

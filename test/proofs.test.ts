@@ -5654,9 +5654,11 @@ describe("F4 audit", () => {
     nusantara: `f4-raisal-${hex}@nusantara.test`,
     bangchak: `f4-budi-${hex}@bangchak.test`,
     exporter: `f4-exporter-${hex}@noovoleum.test`,
+    exporterTwo: `f4-exporter-two-${hex}@noovoleum.test`,
   }
-  let pin = "", nusantara = "", bangchak = "", securityId = ""
-  let securityJar: Jar, readerJar: Jar, nusantaraJar: Jar, exporterJar: Jar
+  let pin = "", nusantara = "", bangchak = "", securityId = "", exporterId = ""
+  let securityJar: Jar, readerJar: Jar, nusantaraJar: Jar, exporterJar: Jar, exporterTwoJar: Jar
+  let exporterSecret = "", exporterTwoSecret = ""
   let savedCeiling: { resource: string; action: string }[] = []
   type AuditRow = { at: string; actor: string; what: string; detail: any }
   type Page = { items: AuditRow[]; next: string | null }
@@ -5700,10 +5702,12 @@ describe("F4 audit", () => {
     await cli("user", emails.reader, "Devi Reader")
     await cli("user", emails.nusantara, "Raisal Wardana")
     await cli("user", emails.bangchak, "Budi Santoso")
-    await cli("user", emails.exporter, "Export Auditor")
+    exporterId = await cli("user", emails.exporter, "Export Auditor")
     await cli("member", "noovoleum", emails.security, "platform_security")
     await cli("member", "noovoleum", emails.reader, "platform_admin")
     await cli("member", "noovoleum", emails.exporter, "platform_owner")
+    await cli("user", emails.exporterTwo, "Export Reviewer")
+    await cli("member", "noovoleum", emails.exporterTwo, "platform_owner")
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"], "auth:audit.pii": ["read"] }))
     nusantara = await cli("org", `f4nus${hex}`, "Nusantara Energi", emails.nusantara)
     bangchak = await cli("org", `f4bang${hex}`, "Bangchak Partners", emails.bangchak)
@@ -5711,6 +5715,9 @@ describe("F4 audit", () => {
     readerJar = await signIn(host(), emails.reader)
     nusantaraJar = await signIn(host(), emails.nusantara)
     exporterJar = await signIn(host(), emails.exporter)
+    exporterTwoJar = await signIn(host(), emails.exporterTwo)
+    exporterSecret = await enrolTotp(exporterJar)
+    exporterTwoSecret = await enrolTotp(exporterTwoJar)
   }, 180_000)
 
   afterAll(async () => {
@@ -5818,8 +5825,7 @@ describe("F4 audit", () => {
     try {
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
       const exportPath = `/v1/audit/export?${new URLSearchParams({ q: detailEmail })}`
-      const secret = await enrolTotp(exporterJar)
-      const blocked = await postExport(exporterJar, exportPath, { method: "totp", code: totp(secret, Math.floor(Date.now() / 30_000) + 1) })
+      const blocked = await postExport(exporterJar, exportPath, { method: "totp", code: totp(exporterSecret, Math.floor(Date.now() / 30_000) + 1) })
       expect(blocked.status).toBe(200)
       expect(await blocked.text()).not.toContain(marker)
     } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
@@ -5851,6 +5857,10 @@ describe("F4 audit", () => {
     expect((await page(await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { q: `${marker}.al` }))).items.map((r) => r.what)).toEqual([`${marker}.alpha`])
     for (const org of [bangchak, pin, "no-such-org"]) expect((await list(nusantaraJar, `/v1/orgs/${org}/audit`)).status).toBe(403)
     expect((await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { before: "bad" })).status).toBe(400)
+    for (const actor of [`org.actor.${hex}@nusantara.example`, "", `user:${"x".repeat(300)}`, "user:bad\u0000x"]) {
+      const r = await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { actor })
+      expect([r.status, (await r.json()).code]).toEqual([400, "invalid_filter"])
+    }
   })
 
   test("export is POST + step-up, audited, filter-scoped, CSV-safe and org-scoped", async () => {
@@ -5885,8 +5895,9 @@ describe("F4 audit", () => {
     expect(csv).toContain("'=HYPERLINK")
     expect(csv).not.toContain("audit.exported")
     const auditRows = await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='audit.exported' order by at desc limit 20`)
-    const receipt = auditRows.find((r) => r.detail?.action === marker && r.detail?.scope === "system")
-    expect(receipt).toMatchObject({ actor: `user:${securityId}`, detail: { scope: "system", rows: 3, action: marker, actorSet: false, qSet: false } })
+    const receipt = auditRows.find((r) => r.detail?.actionSet === true && r.detail?.scope === "system" && r.detail?.rows === 3)
+    expect(receipt).toMatchObject({ actor: `user:${securityId}`, detail: { scope: "system", rows: 3, actionSet: true, actorSet: false, qSet: false } })
+    expect(receipt!.detail).not.toHaveProperty("action")
     expect(receipt!.detail).not.toHaveProperty("filters")
 
     const orgPath = `/v1/orgs/${nusantara}/audit/export?${new URLSearchParams({ action: marker })}`
@@ -5898,7 +5909,82 @@ describe("F4 audit", () => {
     expect(orgCsv).toContain(`${marker}.alpha`)
     expect(orgCsv).not.toContain(`${marker}.other`)
     const orgReceipt = (await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='audit.exported' order by at desc limit 20`))
-      .find((r) => r.detail?.action === marker && r.detail?.orgId === nusantara)
-    expect(orgReceipt).toMatchObject({ actor: `user:${securityId}`, detail: { scope: "org", orgId: nusantara, rows: 2 } })
+      .find((r) => r.detail?.actionSet === true && r.detail?.orgId === nusantara && r.detail?.rows === 2)
+    expect(orgReceipt).toMatchObject({ actor: `user:${securityId}`, detail: { scope: "org", orgId: nusantara, rows: 2, actionSet: true } })
+    expect(orgReceipt!.detail).not.toHaveProperty("action")
+  })
+
+  test("export rejects actor, date and cursor filters before step-up accounting", async () => {
+    const marker = `f4-precheck-${hex}`
+    const saved = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    const attempts = async () => (await q<{ value: string }>(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${exporterId}`]))[0]?.value ?? "0"
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
+      const period = Math.floor(Date.now() / 30_000)
+      const before = await attempts()
+      const yearCursor = Buffer.from(JSON.stringify(["0000-01-01T00:00:00.000000Z", "1"])).toString("base64url")
+      const invalid: Array<[Record<string, string>, string]> = [
+        [{ action: marker, actor: `raw.actor.${hex}@nusantara.example` }, "invalid_filter"],
+        [{ action: marker, actor: "" }, "invalid_filter"],
+        [{ action: marker, actor: `user:${"x".repeat(300)}` }, "invalid_filter"],
+        [{ action: marker, actor: "user:bad\u0000x" }, "invalid_filter"],
+        [{ action: marker, from: "2026-10-10T00:00:00.123002Z", to: "2026-10-10T00:00:00.123001Z" }, "invalid_range"],
+        [{ action: marker, from: "" }, "invalid_filter"],
+        [{ action: marker, to: "" }, "invalid_filter"],
+        [{ action: marker, from: "0000-01-01" }, "invalid_filter"],
+        [{ action: marker, from: "0000-01-01T00:00:00Z" }, "invalid_filter"],
+        [{ action: marker, before: yearCursor }, "invalid_filter"],
+        [{ action: marker, before: "not-an-opaque-cursor" }, "invalid_cursor"],
+      ]
+      for (const path of ["/v1/audit/export", `/v1/orgs/${nusantara}/audit/export`]) {
+        for (const [params, code] of invalid) {
+          const qs = new URLSearchParams(params).toString()
+          const r = await postExport(exporterJar, `${path}${qs ? `?${qs}` : ""}`, { method: "totp", code: totp(exporterSecret, period - 1) })
+          expect([r.status, (await r.json()).code]).toEqual([400, code])
+        }
+      }
+      expect(await attempts()).toBe(before)
+      const valid = await postExport(exporterJar, `/v1/audit/export?${new URLSearchParams({ action: marker })}`, { method: "totp", code: totp(exporterSecret, period - 1) })
+      expect(valid.status).toBe(200)
+    } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
+  })
+
+  test("non-PII org export rows do not depend on detail email contents", async () => {
+    const marker = `f4-org-export-oracle-${hex}`
+    const saved = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    const parseCsv = (text: string) => {
+      const rows: string[][] = []
+      let row: string[] = [], cell = "", quoted = false
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i]!
+        if (quoted) {
+          if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++ }
+          else if (ch === '"') quoted = false
+          else cell += ch
+        } else if (ch === '"') quoted = true
+        else if (ch === ",") { row.push(cell); cell = "" }
+        else if (ch === "\n") { row.push(cell); rows.push(row); row = []; cell = "" }
+        else cell += ch
+      }
+      return rows.filter((r) => r.length > 1 || r[0] !== "")
+    }
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
+      await addRows([
+        { at: "2026-10-16T10:00:00.000000Z", actor: "user:org-export", what: marker,
+          detail: { orgId: nusantara, email: "alice.one@x.io", note: "oracle fixture" } },
+        { at: "2026-10-16T10:00:00.000000Z", actor: "user:org-export", what: marker,
+          detail: { orgId: nusantara, email: "alice.two@x.io", note: "oracle fixture" } },
+      ])
+      const path = `/v1/orgs/${nusantara}/audit/export?${new URLSearchParams({ action: marker })}`
+      const exported = await postExport(exporterTwoJar, path, { method: "totp", code: totp(exporterTwoSecret) })
+      expect(exported.status).toBe(200)
+      const rows = parseCsv(await exported.text()).slice(1)
+      expect(rows).toHaveLength(2)
+      expect(rows[0]!.slice(1)).toEqual(rows[1]!.slice(1))
+      expect(rows[0]![4]).toContain("a***@x.io")
+      expect(rows[0]![4]).not.toContain("alice.one")
+      expect(rows[0]![4]).not.toContain("alice.two")
+    } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
   })
 })

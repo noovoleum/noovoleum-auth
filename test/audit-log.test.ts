@@ -6,7 +6,14 @@ const forms: Array<[string, string]> = [
   ["mapped ::ffff:1.2.3.4", "mapped ::x"],
   ["compact ip:2001:db8::1", "compact ip:2001::x"],
   ["bracket [2001:db8::abcd]", "bracket 2001::x"],
+  ["sentence from fe80::1.", "sentence from fe80::x."],
+  ["addr:::1", "addr:::x"],
+  ["prefixed ip:fe80::1", "prefixed ip:fe80::x"],
+  ["v4 (10.0.0.1)", "v4 (10.0.0.x)"],
+  ["many a@x.io,b@y.io", "many a***@x.io,b***@y.io"],
+  ["angle Name <a@x.io>", "angle Name <a***@x.io>"],
   ['quoted "devi+test"@nusantara.example', 'quoted "***@nusantara.example'],
+  ['quoted-space "john doe"@x.io', "quoted-space \"***@x.io"],
 ]
 
 test("audit PII masker covers IP and email forms in values, arrays and keys", () => {
@@ -21,6 +28,17 @@ test("audit PII masker does not overwrite colliding masked object keys", () => {
   expect(maskPii({ "devi@nusantara.example": 1, "dana@nusantara.example": 2 })).toEqual({
     "d***@nusantara.example": 1,
     "d***@nusantara.example#2": 2,
+  })
+  expect(maskPii({
+    "a***@x.io": 0,
+    "alpha@x.io": 1,
+    "atwo@x.io": 2,
+    "a***@x.io#2": 3,
+  })).toEqual({
+    "a***@x.io": 0,
+    "a***@x.io#2": 1,
+    "a***@x.io#3": 2,
+    "a***@x.io#4": 3,
   })
 })
 

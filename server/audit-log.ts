@@ -11,6 +11,7 @@ export type AuditFilters = {
   to?: string
   toExclusive?: boolean
   actor?: string
+  actorInvalidSyntax?: boolean
   action?: string
   q?: string
   limit: number
@@ -22,41 +23,63 @@ const CONTROL = /[\u0000-\u001f\u007f]/
 const days = (year: number, month: number) => [31, year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!
 const validDate = (y: number, m: number, d: number) => m >= 1 && m <= 12 && d >= 1 && d <= days(y, m)
 
-function iso(value: string, endOfDay: boolean): { value: string; ms: number; exclusive: boolean } | undefined {
-  if (value.length > 64) return undefined
+type ParsedIso = { value: string; micros: bigint; exclusive: boolean }
+type IsoResult = { ok: true; parsed: ParsedIso } | { ok: false; code: "invalid_time" | "invalid_filter" }
+const DAY_MICROS = 86_400_000_000n
+const daysFromCivil = (year: number, month: number, day: number) => {
+  const y = month <= 2 ? year - 1 : year
+  const era = Math.floor(y / 400)
+  const yoe = y - era * 400
+  const mp = (month + 9) % 12
+  const doy = Math.floor((153 * mp + 2) / 5) + day - 1
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy
+  return era * 146097 + doe - 719468
+}
+const microsFrom = (y: number, m: number, d: number, h: number, min: number, sec: number, fraction: string, offsetMinutes: number) => {
+  const seconds = BigInt(daysFromCivil(y, m, d)) * 86_400n + BigInt(h * 3600 + min * 60 + sec - offsetMinutes * 60)
+  return seconds * 1_000_000n + BigInt(fraction.padEnd(6, "0"))
+}
+const isoFromMicros = (micros: bigint) => new Date(Number(micros / 1_000n)).toISOString().replace(".000Z", ".000000Z")
+
+function iso(value: string, endOfDay: boolean): IsoResult {
+  if (value.length > 64) return { ok: false, code: "invalid_time" }
+  if (/^\d{5,}-/.test(value) || value.startsWith("-") || value.startsWith("+")) return { ok: false, code: "invalid_filter" }
   const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
   if (dateOnly) {
     const [, y, m, d] = dateOnly.map(Number)
-    if (!validDate(y!, m!, d!)) return undefined
-    const ms = Date.parse(`${value}T00:00:00Z`)
-    if (!endOfDay) return { value: new Date(ms).toISOString(), ms, exclusive: false }
-    const next = ms + 86_400_000
-    return { value: new Date(next).toISOString(), ms: next, exclusive: true }
+    if (y! < 1 || y! > 9999) return { ok: false, code: "invalid_filter" }
+    if (!validDate(y!, m!, d!)) return { ok: false, code: "invalid_time" }
+    const midnight = microsFrom(y!, m!, d!, 0, 0, 0, "", 0)
+    const at = endOfDay ? midnight + DAY_MICROS : midnight
+    return { ok: true, parsed: { value: isoFromMicros(at), micros: at, exclusive: endOfDay } }
   }
-  const full = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/.exec(value)
-  if (!full) return undefined
-  const [, yy, mm, dd, hh, mi, ss, zone] = full
+  const full = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/.exec(value)
+  if (!full) return { ok: false, code: "invalid_time" }
+  const [, yy, mm, dd, hh, mi, ss, fraction = "", zone] = full
   const [y, m, d, h, min, sec] = [yy, mm, dd, hh, mi, ss].map(Number)
-  const offset = zone === "Z" ? 0 : Number(zone!.slice(1, 3))
-  if (!validDate(y!, m!, d!) || h! > 23 || min! > 59 || sec! > 59 || offset > 14 || Number(zone?.slice(4) ?? 0) > 59) return undefined
-  const ms = Date.parse(value)
-  return Number.isFinite(ms) ? { value, ms, exclusive: false } : undefined
+  if (y! < 1 || y! > 9999) return { ok: false, code: "invalid_filter" }
+  const offsetHours = Number(zone!.slice(1, 3)), offsetMins = Number(zone!.slice(4))
+  if (!validDate(y!, m!, d!) || h! > 23 || min! > 59 || sec! > 59 || offsetHours > 14 || offsetMins > 59) return { ok: false, code: "invalid_time" }
+  const sign = zone === "Z" || zone![0] === "+" ? 1 : -1
+  const micros = microsFrom(y!, m!, d!, h!, min!, sec!, fraction, zone === "Z" ? 0 : sign * (offsetHours * 60 + offsetMins))
+  return { ok: true, parsed: { value, micros, exclusive: false } }
 }
 
 const BIGINT_MAX = 9223372036854775807n
 const INSTANT_Z = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/
 const cursor = (raw: string): AuditCursor => {
-  try {
-    if (!raw || raw.length > 200 || !/^[A-Za-z0-9_-]+$/.test(raw)) throw 0
-    const text = Buffer.from(raw, "base64url").toString("utf8")
-    if (Buffer.from(text, "utf8").toString("base64url") !== raw) throw 0
-    const value = JSON.parse(text) as unknown
-    if (!Array.isArray(value) || value.length !== 2 || typeof value[0] !== "string" || typeof value[1] !== "string") throw 0
-    if (!INSTANT_Z.test(value[0]) || !iso(value[0], false) || !/^(0|[1-9]\d*)$/.test(value[1])) throw 0
-    const id = BigInt(value[1])
-    if (id < 1n || id > BIGINT_MAX) throw 0
-    return { at: value[0], id: value[1] }
-  } catch { return bad("invalid_cursor") }
+  if (!raw || raw.length > 200 || !/^[A-Za-z0-9_-]+$/.test(raw)) return bad("invalid_cursor")
+  const text = Buffer.from(raw, "base64url").toString("utf8")
+  if (Buffer.from(text, "utf8").toString("base64url") !== raw) return bad("invalid_cursor")
+  let value: unknown
+  try { value = JSON.parse(text) } catch { return bad("invalid_cursor") }
+  if (!Array.isArray(value) || value.length !== 2 || typeof value[0] !== "string" || typeof value[1] !== "string") return bad("invalid_cursor")
+  const at = iso(value[0], false)
+  if (!INSTANT_Z.test(value[0]) || !at.ok) return bad(!at.ok && at.code === "invalid_filter" ? "invalid_filter" : "invalid_cursor")
+  if (!/^(0|[1-9]\d*)$/.test(value[1])) return bad("invalid_cursor")
+  const id = BigInt(value[1])
+  if (id < 1n || id > BIGINT_MAX) return bad("invalid_cursor")
+  return { at: value[0], id: value[1] }
 }
 export const encodeCursor = (row: AuditRow) => Buffer.from(JSON.stringify([row.at, row.id])).toString("base64url")
 
@@ -69,22 +92,24 @@ export function auditFilters(input: URLSearchParams | Record<string, string | un
     if (!/^\d{1,3}$/.test(limit) || Number(limit) < 1 || Number(limit) > 200) bad("invalid_limit")
     out.limit = Number(limit)
   }
-  const parsed: Partial<Record<"from" | "to", { value: string; ms: number; exclusive: boolean }>> = {}
+  const parsed: Partial<Record<"from" | "to", ParsedIso>> = {}
   for (const name of ["from", "to"] as const) {
     const value = get(name)
-    if (value !== undefined && value !== "") {
+    if (value !== undefined) {
+      if (value === "") bad("invalid_filter")
       const p = iso(value, name === "to")
-      if (!p) bad("invalid_time")
-      const valid = p!
+      if (!p.ok) return bad(p.code)
+      const valid = p.parsed
       parsed[name] = valid
       out[name] = valid.value
       if (name === "to") out.toExclusive = valid.exclusive
     }
   }
-  if (parsed.from && parsed.to && parsed.from.ms > parsed.to.ms) bad("invalid_range")
+  if (parsed.from && parsed.to && parsed.from.micros > parsed.to.micros) bad("invalid_range")
   const actor = get("actor")
-  if (actor) {
-    if (actor.length > 200 || CONTROL.test(actor)) bad("invalid_actor")
+  if (actor !== undefined) {
+    if (actor === "") bad("invalid_filter")
+    if (actor.length > 200 || CONTROL.test(actor)) out.actorInvalidSyntax = true
     out.actor = actor
   }
   const action = get("action")
@@ -106,8 +131,16 @@ export function auditFilters(input: URLSearchParams | Record<string, string | un
 }
 
 const PSEUDONYMOUS_ACTOR = /^(user|client|system)(:[A-Za-z0-9._-]+)?$/
+export const auditActorError = (f: AuditFilters, pii: boolean) => {
+  if (f.actor === undefined) return undefined
+  if (f.actor === "") return new ManifestError(400, "invalid_filter")
+  if (f.actorInvalidSyntax) return new ManifestError(400, pii ? "invalid_actor" : "invalid_filter")
+  if (!pii && !PSEUDONYMOUS_ACTOR.test(f.actor)) return new ManifestError(400, "invalid_filter")
+  return undefined
+}
 function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
-  if (f.actor && !pii && !PSEUDONYMOUS_ACTOR.test(f.actor)) return { error: new ManifestError(400, "invalid_filter") }
+  const actorError = auditActorError(f, pii)
+  if (actorError) return { error: actorError }
   const sql: string[] = [], values: unknown[] = []
   const add = (expression: (n: number) => string, value: unknown) => {
     values.push(value)
@@ -152,41 +185,76 @@ export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: stri
   return { kind: "rows", rows: rows.slice(0, 10_000) }
 }
 
-const EMAIL_TOKEN = /\S+@\S+/g
-const IPV4 = /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g
+const QUOTED_EMAIL = /"[^"\r\n]+"@[^\s,;<>()"']+/g
+const EMAIL_TOKEN = /[^\s,;<>()"']+@[^\s,;<>()"']+/g
+const IPV4 = /(?<![\w.])((?:\d{1,3}\.){3}\d{1,3})([.,;:!?])?(?![\d.])/g
 const IPV6_TOKEN = /\[?[0-9A-Fa-f:.]+(?:%[A-Za-z0-9._-]+)?\]?/g
-const maskEmail = (token: string) => {
+const maskEmailMatch = (token: string, quoted = false) => {
   const at = token.indexOf("@")
-  if (at < 1 || !token.slice(at + 1).includes(".")) return token
-  return `${token[0]!}***@${token.slice(at + 1)}`
+  const domain = token.slice(at + 1)
+  if (at < 0 || !domain.includes(".")) return token
+  if (token.slice(0, at).includes("*")) return token
+  if (quoted) return `"***@${domain}`
+  if (at === 0) return `***@${domain}`
+  return `${token[0]!}***@${domain}`
 }
-const maskIpToken = (raw: string) => {
-  let token = raw
+const maskIpToken = (raw: string, offset: number, whole: string) => {
+  let token = raw, leading = "", trailing = ""
   if (token.startsWith("[") && token.endsWith("]")) token = token.slice(1, -1)
-  const leading = token.startsWith(":") && !token.startsWith("::") ? ":" : ""
-  const trailing = token.endsWith(":") && !token.endsWith("::") ? ":" : ""
-  if (leading) token = token.slice(1)
-  if (trailing) token = token.slice(0, -1)
+  while (/^[.,;!?]/.test(token)) { leading += token[0]!; token = token.slice(1) }
+  while (/[.,;!?]$/.test(token)) { trailing = token.at(-1)! + trailing; token = token.slice(0, -1) }
+  // A colon after a word character is a delimiter, not part of the address. This keeps `ip:fe80::1`
+  // and the compressed form in `addr:::1` without eating the leading colons of a standalone `::1`.
+  if (token.startsWith(":") && /[A-Za-z0-9]/.test(whole[offset - 1] ?? "")) {
+    leading += ":"
+    token = token.slice(1)
+  }
+  if (token.endsWith(":") && !token.endsWith("::")) {
+    trailing = `:${trailing}`
+    token = token.slice(0, -1)
+  }
   const address = token.split("%", 1)[0]!
   const version = isIP(address)
   if (!version) return raw
   const mask = version === 4 ? `${address.split(".").slice(0, 3).join(".")}.x` : `${address.split(":", 1)[0]}::x`
   return `${leading}${mask}${trailing}`
 }
-const maskString = (s: string) => s
-  .replace(EMAIL_TOKEN, maskEmail)
-  .replace(IPV6_TOKEN, maskIpToken)
-  .replace(IPV4, (ip) => isIP(ip) === 4 ? `${ip.split(".").slice(0, 3).join(".")}.x` : ip)
+const trimIpCandidate = (value: string) => value.replace(/^[.,;!?)\]}>"'([{<]+/, "").replace(/[.,;:!?)\]}>"'([{<]+$/, "")
+const hasUnmaskedIp = (s: string) => s.split(/[\s,;<>()"']+/).some((piece) => {
+  const variants = new Set<string>()
+  const add = (candidate: string) => {
+    const trimmed = trimIpCandidate(candidate).split("%", 1)[0]!
+    if (trimmed) variants.add(trimmed)
+  }
+  add(piece)
+  for (let i = 0; i < piece.length; i++) if (piece[i] === ":") add(piece.slice(i + 1))
+  return [...variants].some((candidate) => isIP(candidate) !== 0)
+})
+const hasUnmaskedEmail = (s: string) => s.split(/[\s,;<>()"']+/).some((piece) => {
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(piece)) return false
+  return !piece.slice(0, piece.indexOf("@")).includes("*")
+})
+const maskString = (s: string) => {
+  const masked = s
+    .replace(QUOTED_EMAIL, (token) => maskEmailMatch(token, true))
+    .replace(EMAIL_TOKEN, (token) => maskEmailMatch(token))
+    .replace(IPV6_TOKEN, maskIpToken)
+    .replace(IPV4, (match, ip: string, punctuation = "") => isIP(ip) === 4 ? `${ip.split(".").slice(0, 3).join(".")}.x${punctuation}` : match)
+  // ponytail: tokenization is necessarily heuristic, so the non-PII path fails closed if any punctuation-trimmed IP or unmasked email survives.
+  return hasUnmaskedIp(masked) || hasUnmaskedEmail(masked) ? "[redacted]" : masked
+}
 export function maskPii(value: unknown): unknown {
   if (typeof value === "string") return maskString(value)
   if (Array.isArray(value)) return value.map(maskPii)
   if (value && typeof value === "object") {
-    const seen = new Map<string, number>()
+    const used = new Set<string>()
     return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, v]) => {
       const base = maskString(key)
-      const count = (seen.get(base) ?? 0) + 1
-      seen.set(base, count)
-      return [count === 1 ? base : `${base}#${count}`, maskPii(v)]
+      const root = base.replace(/#\d+$/, "")
+      let final = base, suffix = 2
+      while (used.has(final)) final = `${root}#${suffix++}`
+      used.add(final)
+      return [final, maskPii(v)]
     }))
   }
   return value
@@ -217,7 +285,7 @@ export const auditReceipt = (f: AuditFilters, orgId: string | undefined, rows: n
   ...(orgId ? [["orgId", orgId] as const] : []),
   ...(f.from ? [["from", f.from] as const] : []),
   ...(f.to ? [["to", f.to] as const] : []),
-  ...(f.action ? [["action", f.action] as const] : []),
+  ["actionSet", !!f.action],
   ["actorSet", !!f.actor],
   ["qSet", !!f.q],
   ["rows", rows],

@@ -17,7 +17,7 @@ import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect,
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { engine, stepUp, stepUpEmailCode } from "./engine.ts"
-import { auditCsv, auditFilters, auditReceipt, presentAudit, selectAuditExport, selectAuditPage } from "./audit-log.ts"
+import { auditActorError, auditCsv, auditFilters, auditReceipt, presentAudit, selectAuditExport, selectAuditPage } from "./audit-log.ts"
 import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
 import { createHash } from "node:crypto"
@@ -517,6 +517,9 @@ const auditExport = async (web: Request, orgId?: string) => {
     const body = await smallJson(web)
     if (Object.keys(body).some((k) => !["method", "code"].includes(k))) throw new ManifestError(400, "invalid_request")
     const filters = auditFilters(new URL(web.url).searchParams)
+    const piiPreview = await readSnapshot((c) => platformCapability(active.user.id, "auth:audit.pii:read", c))
+    const actorError = auditActorError(filters, piiPreview)
+    if (actorError) throw actorError
     return await asActor({ actor: `user:${active.user.id}`, userId: active.user.id, op: `audit.export${orgId ? ".org" : ""}` }, async () => {
       const verify = await stepUp(active.user.id, active.session.id, "auth:audit:export", body.method, body.code)
       const c = await pool.connect()

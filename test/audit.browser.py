@@ -38,6 +38,7 @@ ROWS = [
     {"at": "2026-11-24T08:40:00Z", "actor": "user:raisal", "what": "invitation.create", "detail": {"orgId": "nusantara", "email": "s***@nusantara.example", "role": "member"}},
     {"at": "2026-11-23T16:05:00Z", "actor": "user:devi", "what": "app.registered", "detail": {"orgId": "nusantara", "app": "nexus", "client": "nexus-web"}},
 ]
+BOUNDARY_ROW = {"at": "2026-11-24T16:59:59.9995Z", "actor": "user:devi", "what": "member.boundary", "detail": {"orgId": "nusantara", "note": "last-microsecond fixture"}}
 CODE = "481207"
 
 with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
@@ -46,7 +47,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
     with sync_playwright() as pw, pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH")) as browser:
         for width, theme in [(1440, "light"), (1440, "dark"), (390, "light"), (390, "dark")]:
             phone = width < 800
-            context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone, accept_downloads=True)
+            context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone, accept_downloads=True, timezone_id="Asia/Jakarta")
             page = context.new_page()
             page.set_default_timeout(5000)
             page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
@@ -74,6 +75,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(status=503, content_type="application/problem+json", body=json.dumps({"code": "unavailable"}))
                 query = {k: v[0] for k, v in parse_qs(urlsplit(r.request.url).query).items()}
                 rows = ROWS
+                if query.get("to", "").endswith(".999999Z"):
+                    rows = [BOUNDARY_ROW] + rows
                 if query.get("action"):
                     rows = [row for row in rows if row["what"].startswith(query["action"])]
                 if query.get("actor"):
@@ -153,7 +156,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Apply", exact=True).click()
             converted = {k: v[0] for k, v in parse_qs(urlsplit(requests[-1]).query).items()}
             assert "T" in converted["from"] and converted["from"].endswith("Z"), converted
-            assert "T" in converted["to"] and converted["to"].endswith("Z"), converted
+            assert "T" in converted["to"] and converted["to"].endswith(".999999Z"), converted
+            expect(event_row("member.boundary")).to_be_visible()
             page.get_by_label("Search", exact=True).fill("nothing-matches-this")
             page.get_by_role("button", name="Apply", exact=True).click()
             expect(page.get_by_text("No matching audit events", exact=True)).to_be_visible()
