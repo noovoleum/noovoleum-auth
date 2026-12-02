@@ -255,6 +255,9 @@ async function revokeSession(actor: string, operatorSid: string, userId: string 
     if (!row) return err(404, "not_found")
     if (actor === row.user_id || hasStaffRole((await pinnedRole(c, row.user_id))?.role ?? "")) return err(403, "protected_user")
     const apps = (await sessionApps(c, [sid])).get(sid) ?? []
+    // CONSOLE §2 row 8 is stricter than the provider default: offline_access belongs to the browser session here.
+    // Mark the refresh rows before deletion nulls their sessionId; the provider delete hook handles access rows.
+    await c.query(`update "oauthRefreshToken" set revoked=clock_timestamp() where "sessionId"=$1 and revoked is null`, [sid])
     // The provider delete must stay outside the ACL lock (its hooks may perform network I/O). This row records the
     // authorized revocation in the transaction that spends the step-up proof and binds the target row.
     await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.ended",

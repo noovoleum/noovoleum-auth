@@ -6420,6 +6420,8 @@ describe("F3C sessions", () => {
       expect(hidden).not.toHaveProperty("ip_address")
       expect(hidden).not.toHaveProperty("user_agent")
       expect(hidden.apps).toEqual(expect.arrayContaining([expect.objectContaining({ id: "nexus" })]))
+      const grantIds = (await q<{ id: string }>(`select id from "oauthRefreshToken" where "sessionId"=$1`, [sid])).map((row) => row.id)
+      expect(grantIds.length).toBeGreaterThan(0)
 
       await role("platform_security")
       const shownPage = await sessionList(operatorJar)
@@ -6445,6 +6447,7 @@ describe("F3C sessions", () => {
       expect((await req(host, "/v1/me", { jar: targetJar })).status).toBe(401)
       expect(await q(`select id from session where id=$1`, [sid])).toEqual([])
       expect((await token(nexus, { grant_type: "refresh_token", refresh_token: issued.refresh_token, resource: AUD })).body.error).toBe("invalid_grant")
+      expect(await q(`select id from "oauthRefreshToken" where id=any($1::text[]) and revoked is not null`, [grantIds])).toHaveLength(grantIds.length)
       const rows = await auditRows()
       expect(rows).toHaveLength(1)
       expect(rows[0].actor).toBe(`user:${operatorId}`)
