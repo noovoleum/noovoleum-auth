@@ -8,7 +8,6 @@ import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { PageHeader, useMe } from "../shell"
 import { metaAtom } from "../data"
@@ -90,18 +89,18 @@ export function SystemPage() {
             <p className="text-sm text-muted-foreground">Public metadata from the signing_key and signing_key_rsa tables. Private key material never leaves the server. A newly scheduled key is published now but cannot sign until its not-before time, 24 hours later.</p>
           </div>
           <Card className="py-0">
-            <Table>
-              <TableHeader><TableRow><TableHead className="pl-4">Algorithm</TableHead><TableHead>Key ID</TableHead><TableHead>Not before</TableHead><TableHead>Age</TableHead><TableHead className="pr-4">Eligibility</TableHead></TableRow></TableHeader>
-              <TableBody>
-                {query.data.keys.length ? query.data.keys.map((key) => <TableRow key={key.kid}>
-                  <TableCell className="pl-4 font-medium">{key.alg}</TableCell>
-                  <TableCell className="max-w-[18rem] truncate font-mono text-xs">{key.kid}</TableCell>
-                  <TableCell className="text-xs text-muted-foreground">{new Date(key.not_before).toLocaleString()}</TableCell>
-                  <TableCell className="text-xs text-muted-foreground">{age(key.age_seconds)}</TableCell>
-                  <TableCell className="pr-4"><Badge variant={key.eligible ? "secondary" : "outline"}>{key.eligible ? "Eligible now" : "Published · not eligible yet"}</Badge></TableCell>
-                </TableRow>) : <TableRow><TableCell colSpan={5} className="px-4 text-muted-foreground">No signing keys are stored.</TableCell></TableRow>}
-              </TableBody>
-            </Table>
+            <div className="hidden grid-cols-[5rem_minmax(14rem,1fr)_10rem_5rem_11rem] gap-3 border-b px-4 py-2 text-xs font-medium text-muted-foreground lg:grid">
+              <span>Algorithm</span><span>Key ID</span><span>Not before</span><span>Age</span><span>Eligibility</span>
+            </div>
+            <ul aria-label="Signing keys" className="divide-y">
+              {query.data.keys.length ? query.data.keys.map((key) => <li key={key.kid} className="grid gap-3 px-4 py-3 lg:grid-cols-[5rem_minmax(14rem,1fr)_10rem_5rem_11rem] lg:items-center">
+                <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground lg:hidden">Algorithm</span><span className="font-medium">{key.alg}</span></div>
+                <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground lg:hidden">Key ID</span><span className="block font-mono text-xs [overflow-wrap:anywhere] lg:truncate">{key.kid}</span></div>
+                <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground lg:hidden">Not before</span><span className="text-xs text-muted-foreground">{new Date(key.not_before).toLocaleString()}</span></div>
+                <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground lg:hidden">Age</span><span className="text-xs text-muted-foreground">{age(key.age_seconds)}</span></div>
+                <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground lg:hidden">Eligibility</span><Badge variant={key.eligible ? "secondary" : "outline"}>{key.eligible ? "Eligible now" : "Published · not eligible yet"}</Badge></div>
+              </li>) : <li className="px-4 py-3 text-sm text-muted-foreground">No signing keys are stored.</li>}
+            </ul>
           </Card>
         </section>
       </>}

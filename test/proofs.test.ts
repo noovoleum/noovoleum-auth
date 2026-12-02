@@ -5765,14 +5765,16 @@ describe("F3E system keys", () => {
     })
   })
 
-  test("the runtime-mediated database function still refuses an immediate runtime key", async () => {
+  test("the runtime-mediated database function refuses immediate runtime keys and private material", async () => {
     const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
     const kid = randomUUID()
-    const jwk = { kty: "RSA", kid, alg: "RS256", use: "sig", n: "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc", e: "AQAB" }
+    const jwk = { kty: "RSA", kid, alg: "RS256", use: "sig", n: "A".repeat(342), e: "AQAB" }
     try {
       const before = await keyCount()
       await expect(app.query(`select noov_write_signing_key($1,$2,$3,$4,$5)`, ["RS256", kid, JSON.stringify(jwk), "x".repeat(64), 0]))
         .rejects.toThrow(/24 hour delay/)
+      await expect(app.query(`select noov_write_signing_key($1,$2,$3,$4,$5)`, ["RS256", kid, JSON.stringify({ ...jwk, d: "private" }), "x".repeat(64), 86400]))
+        .rejects.toThrow(/private material/)
       expect(await keyCount()).toBe(before)
     } finally { await app.end() }
   })

@@ -155,7 +155,10 @@ export async function migrate() {
         then raise exception 'public_jwk contains private material'; end if;
       if alg = 'ES256' then
         if public_jwk->>'kty' is distinct from 'EC' or public_jwk->>'crv' is distinct from 'P-256'
-           or jsonb_typeof(public_jwk->'x') is distinct from 'string' or jsonb_typeof(public_jwk->'y') is distinct from 'string'
+           or (select count(*) from pg_catalog.jsonb_object_keys(public_jwk)) <> 7
+           or not (public_jwk ?& array['kty','kid','alg','use','crv','x','y'])
+           or length(public_jwk->>'x') <> 43 or public_jwk->>'x' !~ '^[A-Za-z0-9_-]+$'
+           or length(public_jwk->>'y') <> 43 or public_jwk->>'y' !~ '^[A-Za-z0-9_-]+$'
           then raise exception 'invalid ES256 public_jwk'; end if;
         select c.relowner into owner from pg_catalog.pg_class c where c.oid = 'public.signing_key'::pg_catalog.regclass;
         if delay_seconds < 86400 and pg_catalog.pg_has_role(session_user, owner, 'MEMBER') is not true
@@ -163,7 +166,10 @@ export async function migrate() {
         insert into public.signing_key (kid, public_jwk, private_jwk, not_before)
           values (kid, public_jwk, private_jwk, now() + pg_catalog.make_interval(secs => delay_seconds));
       else
-        if public_jwk->>'kty' is distinct from 'RSA' or jsonb_typeof(public_jwk->'n') is distinct from 'string' or jsonb_typeof(public_jwk->'e') is distinct from 'string'
+        if public_jwk->>'kty' is distinct from 'RSA'
+           or (select count(*) from pg_catalog.jsonb_object_keys(public_jwk)) <> 6
+           or not (public_jwk ?& array['kty','kid','alg','use','n','e'])
+           or length(public_jwk->>'n') <> 342 or public_jwk->>'n' !~ '^[A-Za-z0-9_-]+$' or public_jwk->>'e' is distinct from 'AQAB'
           then raise exception 'invalid RS256 public_jwk'; end if;
         select c.relowner into owner from pg_catalog.pg_class c where c.oid = 'public.signing_key_rsa'::pg_catalog.regclass;
         if delay_seconds < 86400 and pg_catalog.pg_has_role(session_user, owner, 'MEMBER') is not true
