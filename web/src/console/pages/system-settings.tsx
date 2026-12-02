@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react"
+import {useState, type ReactNode, useId} from "react"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { AsyncResult } from "effect/reactivity"
@@ -116,10 +116,9 @@ function ProviderSettings() {
   </>
 }
 
-function EditControl({ setting, onEdit }: { setting: SecuritySetting; onEdit?: () => void }) {
+function EditControl({ setting, noteId, onEdit }: { setting: SecuritySetting; noteId: string; onEdit?: () => void }) {
   const me = useMe()
   const canManage = me.settingsManage === true
-  const noteId = `setting-note-${setting.key}`
   if (!setting.editable || !onEdit) return null
   return canManage
     ? <Button size="sm" variant="outline" className="mt-3 pointer-coarse:h-11" aria-describedby={setting.note ? noteId : undefined} onClick={onEdit}>Edit domains</Button>
@@ -129,8 +128,7 @@ function EditControl({ setting, onEdit }: { setting: SecuritySetting; onEdit?: (
       </>
 }
 
-function SettingHeading({ setting }: { setting: SecuritySetting }) {
-  const noteId = `setting-note-${setting.key}`
+function SettingHeading({ setting, noteId }: { setting: SecuritySetting; noteId: string }) {
   return <>
     <div className="font-medium">{setting.label}</div>
     <div className="mt-0.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{setting.key}</div>
@@ -140,6 +138,7 @@ function SettingHeading({ setting }: { setting: SecuritySetting }) {
 
 /** Phone layout: each setting stacks its four labelled values instead of hiding columns behind a sideways scroll. */
 function SettingCard({ setting, onEdit }: { setting: SecuritySetting; onEdit?: () => void }) {
+  const noteId = useId()
   const rows: [string, ReactNode][] = [
     ["Configured", valueText(setting.configured, setting.type)],
     ["Effective", <>
@@ -150,21 +149,22 @@ function SettingCard({ setting, onEdit }: { setting: SecuritySetting; onEdit?: (
     ["When it applies", appliesText[setting.applies]],
   ]
   return <li className="px-4 py-3">
-    <SettingHeading setting={setting} />
+    <SettingHeading setting={setting} noteId={noteId} />
     <dl className="mt-3 grid grid-cols-[7rem_minmax(0,1fr)] gap-y-1.5 text-sm">
       {rows.map(([name, value]) => <div key={name} className="contents">
         <dt className="text-muted-foreground">{name}</dt><dd className="[overflow-wrap:anywhere]">{value}</dd>
       </div>)}
     </dl>
-    <EditControl setting={setting} onEdit={onEdit} />
+    <EditControl setting={setting} noteId={noteId} onEdit={onEdit} />
   </li>
 }
 
 function SettingRow({ setting, onEdit }: { setting: SecuritySetting; onEdit?: () => void }) {
+  const noteId = useId()
   return <TableRow>
     <TableCell className="whitespace-normal align-top pl-4">
-      <SettingHeading setting={setting} />
-      <EditControl setting={setting} onEdit={onEdit} />
+      <SettingHeading setting={setting} noteId={noteId} />
+      <EditControl setting={setting} noteId={noteId} onEdit={onEdit} />
     </TableCell>
     <TableCell className="whitespace-normal align-top">
       <div className="[overflow-wrap:anywhere]">{valueText(setting.configured, setting.type)}</div>

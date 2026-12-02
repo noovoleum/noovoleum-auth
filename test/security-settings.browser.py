@@ -169,13 +169,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(table.get_by_text("Source: server default", exact=True).first).to_be_visible()
                 expect(table.get_by_text("Source: this build", exact=True).first).to_be_visible()
                 expect(table.get_by_text("compiled into this authentication stack", exact=False).first).to_be_visible()
+            layout = page.get_by_role("list", name="Security settings") if phone else table
             shot("table")
 
             edit = page.get_by_role("button", name="Edit domains")
             if not manage:
                 # 2. Reader without the manage permission: disabled control with a visible explanation (lesson 8).
                 expect(edit).to_be_disabled()
-                expect(page.get_by_text("Requires the security settings management permission.")).to_be_visible()
+                expect(layout.get_by_text("Requires the security settings management permission.").first).to_be_visible()
                 described = edit.get_attribute("aria-describedby")
                 assert described and page.locator(f'[id="{described}"]').inner_text().startswith("Requires"), described
                 assert not errors, errors
@@ -211,7 +212,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(dialog.get_by_text("We emailed a 6-digit code to", exact=False)).to_be_visible()
             assert sends == ["POST"]
             dialog.get_by_label("Email code", exact=True).press_sequentially("424242")
-            expect(dialog.get_by_role("alert")).to_have_text("Enter up to 100 valid domain names, separated by commas. Leave the list empty to show SSO for every address.")
+            expect(dialog.get_by_role("alert")).to_have_text("Enter up to 100 valid domain names, separated by commas — ASCII only; use the punycode (xn--) form for internationalized names. Leave the list empty to show SSO for every address.")
             expect(box).to_have_value("rejected.example")  # back in the edit phase, draft intact
             assert patches[-1]["value"] == ["rejected.example"], patches
 
@@ -226,9 +227,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 6. The right code writes, refetches the table (database source) and closes with a toast.
             dialog.get_by_label("Email code", exact=True).press_sequentially("424242")
             expect(dialog).to_have_count(0)
-            expect(page.get_by_text("SSO email domains updated. Applies live.")).to_be_visible()
-            expect(table.get_by_text("noovoleum.example, nusantara.example", exact=True).first).to_be_visible()  # the server normalizes the set to sorted order
-            expect(table.get_by_text("Source: database", exact=True)).to_be_visible()
+            expect(page.get_by_text("SSO email domains updated. Applies live.").first).to_be_visible()
+            expect(layout.get_by_text("noovoleum.example, nusantara.example", exact=True).first).to_be_visible()  # the server normalizes the set to sorted order
+            expect(layout.get_by_text("database" if phone else "Source: database", exact=True).first).to_be_visible()
             assert patches[-1] == {"key": "signin.sso_email_domains", "value": ["nusantara.example", "noovoleum.example"], "expected": ["noovoleum.example", "staff.example"], "method": "email", "code": "424242"}, patches
             shot("written")
 
@@ -251,9 +252,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
             dialog.get_by_label("Email code", exact=True).press_sequentially("424242")
             expect(dialog).to_have_count(0)
-            expect(page.get_by_text("SSO email domains updated. Applies live.")).to_be_visible()
+            expect(page.get_by_text("SSO email domains updated. Applies live.").first).to_be_visible()
             assert patches[-1]["expected"] == ["other.example"], patches  # reseeded onto the fresh value
-            expect(page.get_by_text("gamma.example", exact=True).first).to_be_visible()
+            expect(layout.get_by_text("gamma.example", exact=True).first).to_be_visible()
 
             assert not errors, errors
             context.close()
