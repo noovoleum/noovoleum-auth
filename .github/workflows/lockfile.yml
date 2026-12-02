@@ -18,7 +18,7 @@ jobs:
       - name: Install pinned Bun
         run: bash contract/build/ci-tools.sh bun
       - name: Regenerate lockfile
-        run: ${RUNNER_TEMP}/auth-tools/bin/bun install --lockfile-only --ignore-scripts
+        run: '"${RUNNER_TEMP}/auth-tools/bin/bun" install --lockfile-only --ignore-scripts'
       - uses: actions/upload-artifact@v7
         with:
           name: bun.lock
