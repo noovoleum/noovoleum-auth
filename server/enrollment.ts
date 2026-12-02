@@ -5,13 +5,13 @@
 // unspent; a counted refusal can commit just the attempt increment.
 import { createHash, timingSafeEqual } from "node:crypto"
 import type { AuthContext, DBTransactionAdapter } from "better-auth"
-import { APIError, createAuthEndpoint } from "better-auth/api"
+import { APIError, createAuthEndpoint, markSessionOutsideStore } from "better-auth/api"
 import { setSessionCookie } from "better-auth/cookies"
 import { symmetricDecrypt } from "better-auth/crypto"
 import { parseUserOutput } from "better-auth/db"
 import { getAdapter } from "better-auth/db/adapter"
 import { twoFactor } from "better-auth/plugins"
-import { runWithTransaction } from "@better-auth/core/context"
+import { hasRequestState, runWithRequestState, runWithTransaction } from "@better-auth/core/context"
 import { CompiledQuery, Kysely, PostgresDialect } from "kysely"
 import type { PoolClient } from "pg"
 import { actorCtx, pool, type Reader } from "./db.ts"
@@ -79,25 +79,29 @@ async function locked<A>(key: string, work: (trx: Kysely<any>) => Promise<A>): P
  *  account's lock from admission to release. Its session-delete hooks still prepare logout inside it; the queued part runs
  *  once `transaction` has returned the connection. Do not run the provider's HTTP dispatcher inside it. A request is
  *  admitted before its transaction, without waiting; every wait inside the transaction is bounded. */
-function transact<A>(context: AuthContext, f: (tx: Reader, adapter: DBTransactionAdapter) => Promise<A>) {
+async function transact<A>(context: AuthContext, f: (tx: Reader, adapter: DBTransactionAdapter) => Promise<A>) {
   const active = live(), key = `enroll:${active.user.id}`
-  let reader: Reader | undefined, adapter: DBTransactionAdapter | undefined
-  return runWithTransaction({ ...context.adapter, transaction: (fn) => locked(key, async (trx) => {
-    reader = { query: async <R>(text: string, values: unknown[] = []) => {
-      const result = await trx.executeQuery<R>(CompiledQuery.raw(text, values))
-      return { rows: result.rows, rowCount: Number(result.numAffectedRows ?? result.rows.length) }
-    } }
-    adapter = await getAdapter({ ...context.options, database: { db: trx, type: "postgres" } })
-    return fn(adapter)
-  }) }, async () => {
-    if (!reader || !adapter) throw new Error("enrolment requires a database transaction")
-    await reader.query(`set local lock_timeout = '5s'`)
-    await reader.query(`set local statement_timeout = '10s'`)
-    // ponytail: the existing ACL fence serializes session/user writes and issuance. Take it before their rows, after at
-    // most five seconds; revisit the fence granularity if enrolment lock waits show up in production.
-    await reader.query(`select revision from acl_revision where one for update`)
-    return f(reader, adapter)
-  }, { onAfterCommitHookError: () => context.logger.error("Post-commit authenticator enrolment hook failed") })
+  const run = async () => {
+    await markSessionOutsideStore(active.session.token)
+    let reader: Reader | undefined, adapter: DBTransactionAdapter | undefined
+    return runWithTransaction({ ...context.adapter, transaction: (fn) => locked(key, async (trx) => {
+      reader = { query: async <R>(text: string, values: unknown[] = []) => {
+        const result = await trx.executeQuery<R>(CompiledQuery.raw(text, values))
+        return { rows: result.rows, rowCount: Number(result.numAffectedRows ?? result.rows.length) }
+      } }
+      adapter = await getAdapter({ ...context.options, database: { db: trx, type: "postgres" } })
+      return fn(adapter)
+    }) }, async () => {
+      if (!reader || !adapter) throw new Error("enrolment requires a database transaction")
+      await reader.query(`set local lock_timeout = '5s'`)
+      await reader.query(`set local statement_timeout = '10s'`)
+      // ponytail: the existing ACL fence serializes session/user writes and issuance. Take it before their rows, after at
+      // most five seconds; revisit the fence granularity if enrolment lock waits show up in production.
+      await reader.query(`select revision from acl_revision where one for update`)
+      return f(reader, adapter)
+    }, { onAfterCommitHookError: () => context.logger.error("Post-commit authenticator enrolment hook failed") })
+  }
+  return await hasRequestState() ? run() : runWithRequestState(new WeakMap(), run)
 }
 
 /** Fence the exact token, session and subject from the Origin-checked lookup, without renewing or deleting it. */
