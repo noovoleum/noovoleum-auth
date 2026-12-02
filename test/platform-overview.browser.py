@@ -136,7 +136,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert [s.strip() for s in system_items] == ["Applications", "Users", "Organizations", "Audit log", "Settings"], system_items
             close_sidebar()
             page.goto(origin + "/system/overview")
-            expect(page.get_by_role("alert")).to_contain_text("You don't have permission to view the platform overview")
+            expect(page.locator("p[role=alert]")).to_contain_text("You don't have permission to view the platform overview")
             page.unroute("**/v1/me", read_only)
 
             assert not errors, errors
