@@ -373,12 +373,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # 8. Org audit and System audit.
             page.goto(origin + "/orgs/nusantara/audit")
-            for label in ("Member role changed", "Invitation sent", "Member added", "Role created", "Allowed permissions changed"):
-                expect(page.get_by_text(label, exact=True)).to_be_visible()
+            for what in ("member.role", "invitation.create", "member.add", "role.create", "ceiling"):
+                expect(page.locator(f'[data-audit-row="{what}"]:visible').first).to_be_visible()
             shot("org-audit")
             page.goto(origin + "/audit")
-            expect(page.get_by_text("App permissions registered", exact=True)).to_be_visible()
-            expect(page.get_by_text("Organization status changed", exact=True)).to_be_visible()
+            expect(page.locator('[data-audit-row="register"]:visible').first).to_be_visible()
+            expect(page.locator('[data-audit-row="organization.status"]:visible').first).to_be_visible()
             shot("system-audit")
 
             # 9. ⌘K follows the new nav; /registered-apps is gone.

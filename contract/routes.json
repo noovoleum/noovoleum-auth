@@ -761,6 +761,16 @@
   },
   {
     "method": "GET",
+    "path": "/v1/audit/export",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/audit/export",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
     "path": "/v1/consent-context",
     "class": "public-v1"
   },
@@ -972,6 +982,16 @@
   {
     "method": "GET",
     "path": "/v1/orgs/:orgId/audit",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/orgs/:orgId/audit/export",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/orgs/:orgId/audit/export",
     "class": "public-v1"
   },
   {

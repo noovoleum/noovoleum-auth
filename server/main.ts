@@ -563,13 +563,17 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("POST", "/v1/decisions", decisions)
   yield* router.add("GET", "/v1/consent-context", consentContext)
   yield* router.add("GET", "/v1/sign-in/cancel", signInCancel)
-  yield* router.add("*", "/v1/audit/export", (req) => db(async () =>
-    HttpServerResponse.fromWeb(await auditExport(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
-  yield* router.add("*", "/v1/orgs/:orgId/audit/export", (req) => db(async () => {
+  const systemAuditExport = (req: HttpServerRequest.HttpServerRequest) => db(async () =>
+    HttpServerResponse.fromWeb(await auditExport(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req))))))
+  const orgAuditExport = (req: HttpServerRequest.HttpServerRequest) => db(async () => {
     const web = new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))
     const parts = new URL(web.url).pathname.split("/")
     return HttpServerResponse.fromWeb(await auditExport(web, decodeURIComponent(parts[3] ?? "")))
-  }))
+  })
+  yield* router.add("GET", "/v1/audit/export", systemAuditExport)
+  yield* router.add("POST", "/v1/audit/export", systemAuditExport)
+  yield* router.add("GET", "/v1/orgs/:orgId/audit/export", orgAuditExport)
+  yield* router.add("POST", "/v1/orgs/:orgId/audit/export", orgAuditExport)
   yield* router.add("*", "/v1/engine/*", (req) => db(async () => {
     const controller = new AbortController(), response = NodeHttpServerRequest.toServerResponse(req)
     const disconnect = () => controller.abort()

@@ -98,6 +98,8 @@ const OURS: Record<string, Class> = {
   "GET /v1/me": "public-v1", "GET /v1/me/apps/overview": "public-v1", "GET /v1/me/apps": "public-v1", "GET /v1/apps": "public-v1",
   "GET /v1/orgs/:orgId/ceiling": "public-v1", "PUT /v1/orgs/:orgId/ceiling": "public-v1",
   "GET /v1/audit": "public-v1", "GET /v1/orgs/:orgId/audit": "public-v1",
+  "GET /v1/audit/export": "public-v1", "POST /v1/audit/export": "public-v1",
+  "GET /v1/orgs/:orgId/audit/export": "public-v1", "POST /v1/orgs/:orgId/audit/export": "public-v1",
   "GET /v1/me/orgs": "public-v1", "GET /v1/orgs/:id": "public-v1", // bearer user access token
   "POST /v1/step-up/email-code": "public-v1",
   "GET /v1/developer/docs": "public-v1", "GET /v1/developer/design/*": "public-v1", // session + developer capability (server/developer.ts)
