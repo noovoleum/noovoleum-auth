@@ -10,7 +10,8 @@ import { PageHeader, useMe } from "../shell"
 import { overviewAtom } from "../data"
 import type { PlatformOverview } from "../../../../shared/api.ts"
 
-type Fact = PlatformOverview["users"]
+type Overview = typeof PlatformOverview.Type
+type Fact = Overview["users"]
 const clock = (at: string) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
 
 function Tile({ icon: Icon, label, value, foot, fact }: { icon: LucideIcon; label: string; value: React.ReactNode; foot?: React.ReactNode; fact: Fact }) {
