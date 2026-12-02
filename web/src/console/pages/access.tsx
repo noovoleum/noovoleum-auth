@@ -79,8 +79,8 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
     queryFn: ({signal}) => json<{items: Row[]; next: string | null}>(`${path(kind)}?${new URLSearchParams({q,after})}`,{signal}) })
   return <><PageHeader title={title} description={org ? "Search and manage organizations across the system." : "Find users, memberships, apps and active sessions."}
     actions={org && me.orgManage && !creating ? <Button onClick={() => setCreating(true)}>Create organization</Button> :
-      !org && me.userManage && !adding ? <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
-        {emailSignInOff && <p id="add-user-off" className="text-sm text-muted-foreground">Email sign-in is off here, so new users couldn’t sign in.</p>}
+      !org && me.userManage && !adding ? <div className="flex flex-col items-end gap-1">
+        {emailSignInOff && <p id="add-user-off" className="order-last text-right text-sm text-muted-foreground">Adding users needs email sign-in, which is off here.</p>}
         <Button className="pointer-coarse:h-11" disabled={!emailSignIn} aria-describedby={emailSignInOff ? "add-user-off" : undefined} onClick={() => setAdding({})}>Add user</Button>
       </div> : null} />
     {creating && org && me.orgManage && <OrgEdit onDone={() => setCreating(false)} />}

@@ -154,7 +154,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                        "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
                 page.goto(origin + "/system/users")
                 expect(page.get_by_role("button", name="Add user", exact=True)).to_be_disabled()
-                expect(page.get_by_text("Email sign-in is off here, so new users couldn’t sign in.", exact=True)).to_be_visible()
+                expect(page.get_by_text("Adding users needs email sign-in, which is off here.", exact=True)).to_be_visible()
                 shot("users-add-off")
                 state["manage"] = False
                 page.goto(origin + "/system/users")
