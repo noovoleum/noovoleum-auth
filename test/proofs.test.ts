@@ -6368,10 +6368,10 @@ describe("F3C sessions", () => {
     }
     try {
       await cli("ceiling", orgSlug, JSON.stringify({ "nexus:box": ["read"] }))
-      // Enough independent rows to prove the keyset boundary; they are fixture rows, not browser cookies.
+      // Future-dated exact ties keep the keyset boundary inside fixture rows even when earlier proofs left live sessions.
       await qa(`insert into session(id,token,"userId","expiresAt","createdAt","updatedAt")
         select 'f3c-'||$1||'-'||g, 'f3c-token-'||$1||'-'||g, $2, now()+interval '7 days',
-          now()-interval '1 hour', now()-interval '1 hour'
+          now()+interval '1 hour', now()+interval '1 hour'
         from generate_series(1,52) g`, [hex, targetId])
       expect((await q<{ n: number }>(`select count(distinct "createdAt")::int n from session where id like 'f3c-'||$1||'-%'`, [hex]))[0].n).toBe(1)
       const targetJar = await signIn(host, targetEmail)
@@ -6426,8 +6426,13 @@ describe("F3C sessions", () => {
       expect(grantIds.length).toBeGreaterThan(0)
 
       await role("platform_security")
-      const shownPage = await sessionList(operatorJar)
-      const shown = shownPage.items.find((row) => row.id === sid)
+      let shown: any
+      for (let after = "", pages = 0; !shown && pages < 4; pages++) {
+        const page = await sessionList(operatorJar, after)
+        shown = page.items.find((row) => row.id === sid)
+        if (!page.next) break
+        after = page.next
+      }
       expect(shown).toMatchObject({ ip_address: "203.0.113.8", user_agent: "F3C proof browser" })
 
       const end = (body: unknown) => write(`/v1/engine/sessions/${sid}/end`, body, operatorJar)
