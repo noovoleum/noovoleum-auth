@@ -5,7 +5,7 @@ import { ChevronDown, Download, Eraser, FileClock, Search, ShieldCheck } from "l
 import { Fragment, useMemo, useState, type ChangeEvent } from "react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -79,11 +79,11 @@ function ExportDialog({ path, close }: { path: string; close: () => void }) {
     } catch (e) { setError(e instanceof Error ? e.message : "The export could not be prepared.") }
     finally { setBusy(false) }
   }
-  return <Card className="fixed inset-x-4 top-1/2 z-50 mx-auto max-w-sm -translate-y-1/2 p-5 shadow-xl">
-    <div className="space-y-1.5">
-      <h2 className="flex items-center gap-2 text-lg font-semibold"><ShieldCheck className="size-5" />Confirm export</h2>
-      <p className="text-sm text-muted-foreground">The CSV keeps the filters on this page. Its download is recorded in the audit log.</p>
-    </div>
+  return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
+    <DialogHeader>
+      <DialogTitle className="flex items-center gap-2"><ShieldCheck className="size-5" />Confirm export</DialogTitle>
+      <DialogDescription>The CSV keeps the filters on this page. Its download is recorded in the audit log.</DialogDescription>
+    </DialogHeader>
     {!method ? <p className="mt-4 text-sm">This action needs an authenticator code or an emailed code, and neither is available for your account.</p> : <>
       {methods.length > 1 && <div className="mt-4 grid grid-cols-2 gap-2">
         {methods.map((m) => <Button key={m} type="button" variant={method === m ? "default" : "secondary"} onClick={() => void choose(m)}>{m === "totp" ? "Authenticator" : "Email code"}</Button>)}
@@ -96,7 +96,7 @@ function ExportDialog({ path, close }: { path: string; close: () => void }) {
     </>}
     {error && <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
     <div className="mt-5 flex justify-end gap-2"><Button variant="ghost" onClick={close}>Cancel</Button>{busy && <span className="self-center text-sm text-muted-foreground">Preparing…</span>}</div>
-  </Card>
+  </DialogContent></Dialog>
 }
 
 function AuditLog({ orgId, title, description }: { orgId?: string; title: string; description: string }) {
