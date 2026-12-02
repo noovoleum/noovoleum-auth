@@ -5643,3 +5643,103 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     } finally { reqBase = BASE; sso.kill(); up.stop(true) }
   })
 })
+
+describe("F5 account: self-service sign-in methods, sessions and name", () => {
+  const hex = randomBytes(4).toString("hex")
+  const auth = (path: string, body: unknown, who: Jar) =>
+    req(A_HOST, `/api/auth${path}`, { method: "POST", jar: who, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body) })
+  const outcome = async (r: Response) => { const b = await r.json().catch(() => ({})); return [r.status, b.code ?? b.status ?? null] as const }
+  /** A signed-in account that lost its password: the SSO / linked / passkey shape, with a live (fresh) session. */
+  const passwordless = async (n: string) => {
+    const email = `f5-${hex}-${n}@noov.test`, id = await cli("user", email, `F5 ${n}`)
+    const who = await signIn(A_HOST, email)
+    await qa(`delete from account where "userId"=$1 and "providerId"='credential'`, [id])
+    return { id, email, who }
+  }
+  const link = async (id: string) => {
+    const account = randomUUID()
+    await qa(`insert into account(id,"userId","providerId","accountId","createdAt","updatedAt") values($1,$2,'google',$3,now(),now())`, [account, id, `f5-google-${account}`])
+    return account
+  }
+  const passkey = async (id: string) => {
+    const key = randomUUID()
+    await qa(`insert into passkey(id,name,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'Fixture key','pk',$2,$3,0,'singleDevice',false,now())`, [key, id, key])
+    return key
+  }
+  const left = async (id: string) => ({
+    accounts: (await q(`select 1 from account where "userId"=$1`, [id])).length, passkeys: (await q(`select 1 from passkey where "userId"=$1`, [id])).length,
+  })
+
+  test("without an email code, the last way to sign in cannot be removed (accounts and passkeys together)", async () => {
+    const { id, who } = await passwordless("last")
+    const google = await link(id), key = await passkey(id)
+    // The passkey still signs in, so the linked account may go.
+    expect(await outcome(await auth("/unlink-account", { accountId: google }, who))).toEqual([200, true])
+    // The passkey is now the only way in.
+    expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([403, "last_sign_in_method"])
+    expect(await left(id)).toEqual({ accounts: 0, passkeys: 1 })
+    // A linked account on its own is the same.
+    const again = await link(id)
+    expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([200, true]) // the account remains
+    expect(await outcome(await auth("/unlink-account", { accountId: again }, who))).toEqual([403, "last_sign_in_method"])
+    expect(await left(id)).toEqual({ accounts: 1, passkeys: 0 })
+    // The password still cannot be unlinked with a session alone, and counts as a way in while it exists.
+    const withPassword = await cli("user", `f5-${hex}-pw@noov.test`, "F5 pw")
+    const jar = await signIn(A_HOST, `f5-${hex}-pw@noov.test`), onlyKey = await passkey(withPassword)
+    expect(await outcome(await auth("/passkey/delete-passkey", { id: onlyKey }, jar))).toEqual([200, true]) // the password remains
+  })
+
+  test("with an email code, removing the last account or passkey leaves the code to sign in", async () => {
+    const port = PORT + 7000, base = `http://127.0.0.1:${port}`
+    const { id, who } = await passwordless("code")
+    const google = await link(id), key = await passkey(id)
+    const srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+      AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+    try {
+      for (let n = 0; ; n++) {
+        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+        if (n > 120 || srv.exitCode !== null) throw new Error("email-code server did not start")
+        await Bun.sleep(100)
+      }
+      reqBase = base
+      expect(await outcome(await auth("/unlink-account", { accountId: google }, who))).toEqual([200, true])
+      expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([200, true])
+      expect(await left(id)).toEqual({ accounts: 0, passkeys: 0 })
+    } finally { reqBase = BASE; srv.kill() }
+  })
+
+  test("a display name is 1 to 120 characters; the email address cannot change", async () => {
+    const email = `f5-${hex}-name@noov.test`, id = await cli("user", email, "F5 name"), who = await signIn(A_HOST, email)
+    const name = () => q<{ name: string; email: string }>(`select name,email from "user" where id=$1`, [id]).then((r) => r[0]!)
+    for (const bad of ["", "   ", " padded ", "x".repeat(121), 7, null]) expect(await outcome(await auth("/update-user", { name: bad }, who))).toEqual([400, expect.anything()])
+    expect(await name()).toEqual({ name: "F5 name", email })
+    expect((await auth("/update-user", { name: "Raisal Wardana" }, who)).status).toBe(200)
+    expect((await auth("/update-user", { name: "x".repeat(120) }, who)).status).toBe(200)
+    expect((await auth("/update-user", { name: "Devi", email: "devi@noov.test" }, who)).status).toBe(400)
+    expect(await name()).toEqual({ name: "x".repeat(120), email })
+  })
+
+  test("my sessions: list, sign out one device, sign out the others; never another user's", async () => {
+    const email = `f5-${hex}-sess@noov.test`, id = await cli("user", email, "F5 sess")
+    const here = await signIn(A_HOST, email), second = await signIn(A_HOST, email), third = await signIn(A_HOST, email)
+    const stranger = await signIn(A_HOST, `f5-${hex}-name@noov.test`)
+    const list = async (who: Jar) => (await (await req(A_HOST, "/api/auth/list-sessions", { jar: who })).json()) as { id: string; token: string }[]
+    const mine = await list(here)
+    expect(mine).toHaveLength(3)
+    // Another user's token revokes nothing.
+    expect((await auth("/revoke-session", { token: mine[0]!.token }, stranger)).status).toBe(200)
+    expect(await list(here)).toHaveLength(3)
+    // One device: the one `second` holds.
+    const secondId = ((await (await req(A_HOST, "/api/auth/get-session", { jar: second })).json()).session as { id: string }).id
+    const other = mine.find((s) => s.id === secondId)!
+    // One device.
+    expect((await auth("/revoke-session", { token: other.token }, here)).status).toBe(200)
+    expect(await q(`select 1 from session where "userId"=$1`, [id])).toHaveLength(2)
+    // The others.
+    expect((await auth("/revoke-other-sessions", {}, here)).status).toBe(200)
+    const remaining = await q<{ id: string }>(`select id from session where "userId"=$1`, [id])
+    expect(remaining).toHaveLength(1)
+    expect((await req(A_HOST, "/v1/me", { jar: here })).status).toBe(200)
+    void third
+  })
+})

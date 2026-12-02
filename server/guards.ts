@@ -581,13 +581,31 @@ export async function evaluate(userId: string, audience: string, org: string, pe
 }
 
 // ---- protect the credential sign-in method -------------------------------------------------------------------------
-/** /unlink-account: the password is what an account gives to enrol its authenticator, so a session alone cannot remove
- *  it. Other linked accounts unlink as before. */
-async function keepCredential(c: Ctx) {
+/** /unlink-account and /passkey/delete-passkey. The password sign-in cannot be removed with a session alone (it is what an
+ *  account gives to enrol its authenticator), and no removal may leave the account with no way to sign in: an email code
+ *  (only where a sender is configured, as /v1/meta `emailCode`), a passkey, a password, or another linked account. Better
+ *  Auth's own rule only counts accounts, so auth.ts turns it off (allowUnlinkingAll) and this is the one guard. */
+async function keepSignIn(c: Ctx) {
   const uid = actorCtx.getStore()?.userId // the session the bridge already validated, read-only
-  if (uid && typeof c.body?.accountId === "string" && await one(`select 1 from account where id=$1 and "userId"=$2 and "providerId"='credential'`, [c.body.accountId, uid])) {
+  const unlink = c.path === "/unlink-account"
+  const id = unlink ? c.body?.accountId : c.body?.id
+  if (!uid || typeof id !== "string") return // no session / bad body: the provider answers
+  if (unlink && await one(`select 1 from account where id=$1 and "userId"=$2 and "providerId"='credential'`, [id, uid])) {
     throw new APIError("FORBIDDEN", { code: "credential_unlink_refused", message: "The password sign-in of this account cannot be removed." })
   }
+  if (process.env.AUTH_EMAIL_FROM) return
+  const left = await one<{ ok: boolean }>(
+    `select exists(select 1 from account where "userId"=$1 and id<>$2 and ("providerId"<>'credential' or password is not null))
+         or exists(select 1 from passkey where "userId"=$1 and id<>$3) ok`, [uid, unlink ? id : "", unlink ? "" : id])
+  if (!left?.ok) throw new APIError("FORBIDDEN", { code: "last_sign_in_method", message: "This is your only way to sign in. Add another sign-in method first." })
+}
+
+const NAME_MAX = 120
+/** /update-user: the console's display name is 1 to 120 characters once trimmed. */
+function validName(c: Ctx) {
+  if (!("name" in (c.body ?? {}))) return
+  const name = c.body.name
+  if (typeof name !== "string" || !name.trim() || name !== name.trim() || name.length > NAME_MAX) throw new APIError("BAD_REQUEST", { code: "invalid_name", message: `Use 1 to ${NAME_MAX} characters for the name.` })
 }
 
 // ---- the one hooks.before -----------------------------------------------------------------------------------------
@@ -679,8 +697,8 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
   if (ctx.path === "/oauth2/token") return tokenGuard(c)
   // Codes are only for sign-in; the other code types' routes are disabled, so never mail one.
   if (ctx.path === "/email-otp/send-verification-otp" && c.body?.type !== "sign-in") throw new APIError("BAD_REQUEST", { message: "Invalid OTP type" })
-  // The password is what an account gives to enrol its authenticator, so a session alone cannot remove it.
-  if (ctx.path === "/unlink-account") await keepCredential(c)
+  if (ctx.path === "/unlink-account" || ctx.path === "/passkey/delete-passkey") await keepSignIn(c)
+  if (ctx.path === "/update-user") validName(c)
   if (ctx.path?.startsWith("/organization/")) {
     await roleNameGuard(c)
     return roleGuard(ctx as never)

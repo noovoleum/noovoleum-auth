@@ -2,61 +2,107 @@ import { useState, type FormEvent } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
-import { Fingerprint } from "lucide-react"
+import { Fingerprint, Monitor, Smartphone } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { ConfirmButton } from "../confirm"
 import { PageHeader, useMe } from "../shell"
-import { metaAtom } from "../data"
+import { meAtom, metaAtom } from "../data"
 import { Code, SOCIAL, passkeyCredential, passkeySupported } from "../sign-in"
 import { MailedCodePrompt, useMailedCode } from "./access"
 
 const call = async <A,>(path: string, body?: unknown): Promise<A> => {
   const r = await fetch(`/api/auth${path}`, { method: body === undefined ? "GET" : "POST", cache: "no-store", headers: { "content-type": "application/json" }, ...(body !== undefined && { body: JSON.stringify(body) }) })
   const j = await r.json().catch(() => ({})) as A & { message?: string; code?: string }
-  if (r.status === 403 && j.code === "SESSION_NOT_FRESH") throw new Error("Sign in again first. Adding a sign-in method needs a sign-in from the last 24 hours.")
+  if (r.status === 403 && j.code === "SESSION_NOT_FRESH") throw new Error("Sign in again first. This needs a sign-in from the last 24 hours.")
   if (!r.ok) throw new Error(j.message ?? "Could not complete that.")
   return j
 }
 
 /** Linked identities and the local password: which of them can sign in, and whether enrolment still needs the password. */
-const linkedAccounts = { queryKey: ["linked-accounts"], queryFn: () => call<{ providerId: string }[]>("/list-accounts").then((a) => (Array.isArray(a) ? a : [])) }
+const linkedAccounts = { queryKey: ["linked-accounts"], queryFn: () => call<{ id: string; providerId: string }[]>("/list-accounts").then((a) => (Array.isArray(a) ? a : [])) }
 /** The console's proof that the verify step confirmed the backup codes the page received. */
 const bind = async (codes: string[]) => {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(codes)))
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")
 }
 
-/** Sign-in methods: link Google / Microsoft (same email, signed in) and add passkeys. Linked methods are the only
- *  way those providers can sign in; they never create an account. */
+/** One page action at a time: busy while it runs, its message or error afterwards. */
+const useAction = (initialError = "") => {
+  const [busy, setBusy] = useState(false), [done, setDone] = useState(""), [error, setError] = useState(initialError)
+  const run = async (f: () => Promise<string | void>) => {
+    setBusy(true); setError(""); setDone("")
+    try { setDone((await f()) || "") } catch (e) { setError(e instanceof Error ? e.message : "Could not complete that.") } finally { setBusy(false) }
+  }
+  return { busy, done, error, run }
+}
+const Notes = ({ done, error }: { done: string; error: string }) => <>
+  {done && <p role="status" className="text-sm">{done}</p>}
+  {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+</>
+const touch = "pointer-coarse:h-11"
+
+/** Your name. The email address is the sign-in identity and stays read-only. */
+function Profile() {
+  const me = useMe()
+  const refreshMe = useAtomRefresh(meAtom)
+  const { busy, done, error, run } = useAction()
+  return <form className="max-w-lg space-y-3 rounded-lg border p-4" onSubmit={(event) => {
+    event.preventDefault()
+    const name = String(new FormData(event.currentTarget).get("name") ?? "").trim()
+    void run(async () => {
+      if (!name || name.length > 120) throw new Error("Use 1 to 120 characters for the name.")
+      await call("/update-user", { name })
+      refreshMe()
+      return "Name saved."
+    })
+  }}>
+    <h2 className="font-semibold">Profile</h2>
+    <fieldset disabled={busy} className="space-y-3">
+      <label className="block text-sm">Display name<Input key={me.user.name} name="name" defaultValue={me.user.name} maxLength={120} autoComplete="name" required /></label>
+      <p className="text-sm text-muted-foreground">Your email address, <span className="text-foreground">{me.user.email}</span>, can't be changed here.</p>
+      <Button className={touch}>{busy ? "Saving…" : "Save name"}</Button>
+    </fieldset>
+    <Notes done={done} error={error} />
+  </form>
+}
+
+/** Sign-in methods: link or unlink Google / Microsoft (same email, signed in), add or remove passkeys. Linked methods are
+ *  the only way those providers can sign in; they never create an account. The last way to sign in cannot be removed (the
+ *  server refuses it too: guards.ts keepSignIn). */
 function SignInMethods() {
   const meta = useAtomValue(metaAtom)
   const social = AsyncResult.isSuccess(meta) ? meta.value.social ?? [] : []
   const accounts = useQuery(linkedAccounts)
-  const passkeys = useQuery({ queryKey: ["passkeys"], queryFn: () => call<{ id: string }[]>("/passkey/list-user-passkeys").then((a) => (Array.isArray(a) ? a : [])) })
+  const passkeys = useQuery({ queryKey: ["passkeys"], queryFn: () => call<{ id: string; name?: string | null; createdAt?: string }[]>("/passkey/list-user-passkeys").then((a) => (Array.isArray(a) ? a : [])) })
   // A failed Google/Microsoft link returns here with ?error=… (Better Auth's errorCallbackURL); say so once.
-  const [busy, setBusy] = useState(false), [done, setDone] = useState("")
-  const [error, setError] = useState(() => {
+  const { busy, done, error, run } = useAction((() => {
     const code = new URLSearchParams(location.search).get("error")
     if (!code) return ""
     return code === "account_already_linked_to_different_user"
       ? "That account is already linked to another Noovoleum user. Link a different account here, or sign in as that user instead."
       : "Linking didn't finish. Use an account with the same email address, then try again."
-  })
-  const run = async (f: () => Promise<void>) => {
-    setBusy(true); setError(""); setDone("")
-    try { await f() } catch (e) { setError(e instanceof Error ? e.message : "Could not complete that.") } finally { setBusy(false) }
-  }
-  const linked = new Set(accounts.data?.map((a) => a.providerId))
+  })())
+  const linked = new Map(accounts.data?.map((a) => [a.providerId, a.id]))
+  // Every way in: the password and linked accounts, passkeys, and the email code where this installation sends one.
+  const ways = (accounts.data?.length ?? 0) + (passkeys.data?.length ?? 0) + (AsyncResult.isSuccess(meta) && meta.value.emailCode ? 1 : 0)
+  const loading = accounts.isPending || passkeys.isPending
+  const last = loading || ways <= 1
   return <section className="max-w-lg space-y-3 rounded-lg border p-4">
     <h2 className="font-semibold">Sign-in methods</h2>
     <p className="text-sm text-muted-foreground">Your email code always works. Linked accounts must use the same email address as this account.</p>
     <ul className="divide-y rounded-md border">
       {social.filter((id) => SOCIAL[id]).map((id) => {
         const { label, Mark } = SOCIAL[id]!
-        return <li key={id} className="flex items-center gap-3 p-3 text-sm [&_svg]:size-4">
+        const accountId = linked.get(id)
+        return <li key={id} className="flex flex-wrap items-center gap-3 p-3 text-sm [&_svg]:size-4">
           <Mark /><span className="flex-1">{label}</span>
-          {linked.has(id) ? <span className="text-muted-foreground">Linked</span>
-            : <Button size="sm" variant="outline" disabled={busy || accounts.isPending} onClick={() => run(async () => {
+          {accountId ? <>
+            <span className="text-muted-foreground">Linked</span>
+            <ConfirmButton size="sm" variant="outline" mode="double" label="Unlink" aria-label={`Unlink ${label}`} className={touch} disabled={busy || last}
+              description={`${label} will no longer sign in to this account.`}
+              onConfirm={() => run(async () => { await call("/unlink-account", { accountId }); await accounts.refetch(); return `${label} unlinked.` })} />
+          </> : <Button size="sm" variant="outline" className={touch} disabled={busy || accounts.isPending} onClick={() => run(async () => {
               const r = await call<{ url?: string }>("/link-social", { provider: id, callbackURL: "/account/security", errorCallbackURL: "/account/security" })
               if (r.url) location.href = r.url
             })}>Link</Button>}
@@ -64,16 +110,67 @@ function SignInMethods() {
       })}
       <li className="flex items-center gap-3 p-3 text-sm">
         <Fingerprint className="size-4" /><span className="flex-1">Passkeys{passkeys.data?.length ? ` · ${passkeys.data.length} added` : ""}</span>
-        {passkeySupported() && <Button size="sm" variant="outline" disabled={busy} onClick={() => run(async () => {
+        {passkeySupported() && <Button size="sm" variant="outline" className={touch} disabled={busy} onClick={() => run(async () => {
           const options = await call("/passkey/generate-register-options")
           await call("/passkey/verify-registration", { response: await passkeyCredential("create", options) })
           await passkeys.refetch()
-          setDone("Passkey added.")
+          return "Passkey added."
         })}>Add passkey</Button>}
       </li>
+      {passkeys.data?.map((p) => <li key={p.id} className="flex flex-wrap items-center gap-3 p-3 pl-10 text-sm">
+        <span className="min-w-0 flex-1">{p.name || "Passkey"}{p.createdAt && <span className="block text-xs text-muted-foreground">Added {new Date(p.createdAt).toLocaleDateString()}</span>}</span>
+        <ConfirmButton size="sm" variant="outline" mode="double" label="Remove" aria-label={`Remove ${p.name || "Passkey"}`} className={touch} disabled={busy || last}
+          description="This passkey will no longer sign in to this account."
+          onConfirm={() => run(async () => { await call("/passkey/delete-passkey", { id: p.id }); await passkeys.refetch(); return "Passkey removed." })} />
+      </li>)}
     </ul>
-    {done && <p role="status" className="text-sm">{done}</p>}
-    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+    {!loading && ways <= 1 && <p role="status" className="text-sm text-muted-foreground">This is your only way to sign in, so it can't be removed. Add another method first.</p>}
+    <Notes done={done} error={error} />
+  </section>
+}
+
+/** Browser and system from the user agent: enough to recognise a device, never the address it came from. */
+const device = (ua?: string | null) => {
+  const browser = !ua ? "Browser" : /Edg\//.test(ua) ? "Edge" : /OPR\//.test(ua) ? "Opera" : /Firefox\/|FxiOS/.test(ua) ? "Firefox" : /Chrome\/|CriOS/.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "Browser"
+  const system = !ua ? "" : /iPhone|iPad/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android" : /Windows/.test(ua) ? "Windows" : /Mac OS X/.test(ua) ? "macOS" : /CrOS/.test(ua) ? "ChromeOS" : /Linux/.test(ua) ? "Linux" : ""
+  return { label: system ? `${browser} on ${system}` : browser, phone: /iPhone|Android.*Mobile/.test(ua ?? "") }
+}
+
+/** Where you're signed in, with sign-out for one device or for all the others. The page never shows an IP address. */
+function Sessions() {
+  const sessions = useQuery({
+    queryKey: ["my-sessions"],
+    queryFn: async () => {
+      const [list, current] = await Promise.all([
+        call<{ id: string; token: string; createdAt: string; expiresAt: string; userAgent?: string | null }[]>("/list-sessions"),
+        call<{ session?: { id: string } } | null>("/get-session"),
+      ])
+      return { list: Array.isArray(list) ? list : [], current: current?.session?.id }
+    },
+  })
+  const { busy, done, error, run } = useAction()
+  const list = sessions.data?.list ?? []
+  return <section className="max-w-lg space-y-3 rounded-lg border p-4">
+    <h2 className="font-semibold">Where you're signed in</h2>
+    {sessions.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading sessions…</p>
+      : sessions.isError ? <p role="alert" className="text-sm text-destructive">{sessions.error instanceof Error ? sessions.error.message : "Could not load your sessions."}</p>
+      : <ul className="divide-y rounded-md border">
+        {list.map((s) => {
+          const { label, phone } = device(s.userAgent), here = s.id === sessions.data?.current, Icon = phone ? Smartphone : Monitor
+          return <li key={s.id} className="flex flex-wrap items-center gap-3 p-3 text-sm">
+            <Icon aria-hidden className="size-4" />
+            <span className="min-w-0 flex-1">{label}{here && <span className="ml-2 rounded-full border px-2 py-0.5 text-xs">This device</span>}
+              <span className="block text-xs text-muted-foreground">Signed in {new Date(s.createdAt).toLocaleString()} · expires {new Date(s.expiresAt).toLocaleString()}</span></span>
+            {!here && <ConfirmButton size="sm" variant="outline" mode="double" label="Sign out" aria-label={`Sign out ${label}`} className={touch} disabled={busy}
+              description="That device will have to sign in again."
+              onConfirm={() => run(async () => { await call("/revoke-session", { token: s.token }); await sessions.refetch(); return "Device signed out." })} />}
+          </li>
+        })}
+      </ul>}
+    {list.length > 1 && <ConfirmButton variant="outline" mode="double" label="Sign out other devices" className={touch} disabled={busy}
+      description="Every session except this one ends."
+      onConfirm={() => run(async () => { await call("/revoke-other-sessions", {}); await sessions.refetch(); return "Other devices signed out." })} />}
+    <Notes done={done} error={error} />
   </section>
 }
 
@@ -183,7 +280,9 @@ export function AccountSecurity() {
     finally { setBusy(false) }
   }
   return <><PageHeader title="Account security" description="How you sign in, and the authenticator app for sensitive changes." />
+    <Profile />
     <SignInMethods />
+    <Sessions />
     {confirmed ? <section className="space-y-3 rounded-lg border p-4">
       <p role="status">Authenticator enabled. Keep these single-use backup codes somewhere safe. They cannot authorize System changes.</p>
       {setup && <ul className="grid gap-1 font-mono text-sm sm:grid-cols-2">{setup.backupCodes.map((code) => <li key={code}>{code}</li>)}</ul>}
