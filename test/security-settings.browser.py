@@ -87,7 +87,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
             errors = []
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
-            me = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example"},
+            me = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": False},
                   "orgs": [{"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": []}],
                   "platformOwner": False, "settingsRead": True, "auditRead": True,
                   **({"settingsManage": True} if manage else {})}
@@ -123,7 +123,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/engine/settings", settings_route)
 
             def shot(name):
-                page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running')")
+                page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)")  # the code field's caret blinks forever
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
                 if screenshots:
                     page.screenshot(path=f"{screenshots}/synthetic-{name}-{width}-{theme}.png", animations="disabled")
@@ -142,8 +142,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert [h.strip() for h in table.locator("th").all_inner_texts()] == ["Setting", "Configured", "Effective", "When it applies"]
             expect(table.get_by_text("signin.sso_email_domains", exact=True)).to_be_visible()
             expect(table.get_by_text("noovoleum.example, staff.example", exact=True).first).to_be_visible()
-            expect(table.get_by_text("5 minutes", exact=True)).to_be_visible()
-            expect(table.get_by_text("30 days", exact=True)).to_be_visible()
+            expect(table.get_by_text("5 minutes", exact=True).first).to_be_visible()
+            expect(table.get_by_text("30 days", exact=True).first).to_be_visible()
             expect(table.get_by_text("Applies live", exact=True)).to_be_visible()
             assert table.get_by_text("Applies after restart", exact=True).count() == 10
             expect(table.get_by_text("Source: environment", exact=True).first).to_be_visible()
@@ -158,7 +158,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(edit).to_be_disabled()
                 expect(page.get_by_text("Requires the security settings management permission.")).to_be_visible()
                 described = edit.get_attribute("aria-describedby")
-                assert described and page.locator(f"#{described}").inner_text().startswith("Requires"), described
+                assert described and page.locator(f'[id="{described}"]').inner_text().startswith("Requires"), described
                 assert not errors, errors
                 context.close()
                 continue
@@ -204,7 +204,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             dialog.get_by_label("Email code", exact=True).press_sequentially("424242")
             expect(dialog).to_have_count(0)
             expect(page.get_by_text("SSO email domains updated. Applies live.")).to_be_visible()
-            expect(table.get_by_text("nusantara.example, noovoleum.example", exact=True).first).to_be_visible()
+            expect(table.get_by_text("noovoleum.example, nusantara.example", exact=True).first).to_be_visible()  # the server normalizes the set to sorted order
             expect(table.get_by_text("Source: database", exact=True)).to_be_visible()
             assert patches[-1] == {"key": "signin.sso_email_domains", "value": ["nusantara.example", "noovoleum.example"], "method": "email", "code": "424242"}, patches
             shot("written")
