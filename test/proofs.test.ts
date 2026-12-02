@@ -1422,6 +1422,8 @@ describe("P6 reserved platform_* roles (§3.6, CONSOLE §0)", () => {
     expect((await q(`select slug from organization where id = $1`, [noov]))[0].slug).toBe("noovoleum")
     expect((await q(`select count(*)::int n from member where role like '%platform_%'`))[0].n).toBe(0)
     // The platform-admin path (CLI = system actor, later the /v1/admin adapter) can, in the platform org only.
+    // A passkey makes this first owner usable without changing password sign-in; F2A refuses later owner writes below one usable owner.
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), ids["admin@noov.test"], randomUUID()])
     await cli("member", "noovoleum", "admin@noov.test", "platform_owner")
     expect((await q(`select role from member where "userId" = $1 and "organizationId" = $2`, [ids["admin@noov.test"], noov]))[0].role).toBe("platform_owner")
   })
@@ -5648,6 +5650,7 @@ describe("F2A owner invariant", () => {
   const hex = randomBytes(4).toString("hex"), host = new URL(ORIGIN).host
   let pin = "", operatorId = "", operatorJar: Jar, ceiling: { resource: string; action: string }[] = []
   let otp: (period?: number) => string
+  let savedOwners: { id: string; userId: string; role: string; createdAt: Date }[] = []
   const createdUsers = new Set<string>()
   const memberOf = (userId: string) => q<{ id: string; role: string }>(`select id,role from member where "organizationId"=$1 and "userId"=$2`, [pin, userId])
   const ownerRows = () => q<{ id: string; userId: string }>(`select m.id,m."userId" from member m
@@ -5657,16 +5660,20 @@ describe("F2A owner invariant", () => {
     createdUsers.add(id)
     return { email, id }
   }
-  const usableOwner = async (label: string) => {
+  const usableOwner = async (label: string, factor: "totp" | "passkey" = "totp") => {
     const u = await user(label)
-    await qa(`insert into "twoFactor"(id,secret,"backupCodes","userId",verified) values($1,'fixture','fixture',$2,true)`, [randomUUID(), u.id])
-    await qa(`update "user" set "twoFactorEnabled"=true where id=$1`, [u.id])
+    if (factor === "passkey") await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), u.id, randomUUID()])
+    else {
+      await qa(`insert into "twoFactor"(id,secret,"backupCodes","userId",verified) values($1,'fixture','fixture',$2,true)`, [randomUUID(), u.id])
+      await qa(`update "user" set "twoFactorEnabled"=true where id=$1`, [u.id])
+    }
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, u.id])
     return u
   }
   const cleanupUser = async (id: string) => {
     await qa(`delete from member where "userId"=$1`, [id])
     await qa(`delete from "twoFactor" where "userId"=$1`, [id])
+    await qa(`delete from passkey where "userId"=$1`, [id])
     await qa(`delete from account where "userId"=$1`, [id])
     await qa(`delete from session where "userId"=$1`, [id])
     await qa(`delete from "user" where id=$1`, [id])
@@ -5674,6 +5681,9 @@ describe("F2A owner invariant", () => {
   beforeAll(async () => {
     pin = await ORG("noovoleum")
     ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    savedOwners = await q<{ id: string; userId: string; role: string; createdAt: Date }>(`select id,"userId",role,"createdAt" from member
+      where "organizationId"=$1 and exists (select 1 from unnest(string_to_array(role,',')) r where btrim(r)='platform_owner')`, [pin])
+    if (savedOwners.length) await qa(`delete from member where id=any($1)`, [savedOwners.map((r) => r.id)])
     const operator = await user("operator")
     operatorId = operator.id
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, operatorId])
@@ -5699,6 +5709,7 @@ describe("F2A owner invariant", () => {
   afterAll(async () => {
     for (const id of createdUsers) await cleanupUser(id).catch(() => {})
     if (pin) await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)])))).catch(() => {})
+    for (const row of savedOwners) await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`, [row.id, pin, row.userId, row.role, row.createdAt]).catch(() => {})
   })
   const used = new Set<string>()
   const fresh = async () => {
@@ -5721,12 +5732,12 @@ describe("F2A owner invariant", () => {
       const boundary = await suspend(first.id)
       expect([boundary.status, (await boundary.json()).code]).toEqual([409, "owner_invariant"])
       expect(await banned(first.id)).toBe(false)
-      await usableOwner("owner-b")
+      await usableOwner("owner-b", "passkey")
       const allowed = await suspend(first.id)
       expect(allowed.status).toBe(200)
       expect(await banned(first.id)).toBe(true)
     } finally {
-      await qa(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [...createdUsers]])
+      await qa(`delete from member where "organizationId"=$1 and "userId"=any($2) and "userId"<>$3`, [pin, [...createdUsers], operatorId])
     }
   }, 150_000)
 
@@ -5743,7 +5754,7 @@ describe("F2A owner invariant", () => {
       expect((await ownerRows()).length).toBe(3)
       expect(await memberOf(fourth.id)).toEqual([])
     } finally {
-      await qa(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [...createdUsers]])
+      await qa(`delete from member where "organizationId"=$1 and "userId"=any($2) and "userId"<>$3`, [pin, [...createdUsers], operatorId])
     }
   }, 120_000)
 })
