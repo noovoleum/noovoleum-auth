@@ -5643,3 +5643,107 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     } finally { reqBase = BASE; sso.kill(); up.stop(true) }
   })
 })
+
+describe("F2A owner invariant", () => {
+  const hex = randomBytes(4).toString("hex"), host = new URL(ORIGIN).host
+  let pin = "", operatorId = "", operatorJar: Jar, ceiling: { resource: string; action: string }[] = []
+  let otp: (period?: number) => string
+  const createdUsers = new Set<string>()
+  const memberOf = (userId: string) => q<{ id: string; role: string }>(`select id,role from member where "organizationId"=$1 and "userId"=$2`, [pin, userId])
+  const ownerRows = () => q<{ id: string; userId: string }>(`select m.id,m."userId" from member m
+    where m."organizationId"=$1 and exists (select 1 from unnest(string_to_array(m.role,',')) role where btrim(role)='platform_owner')`, [pin])
+  const user = async (label: string) => {
+    const email = `f2a-${hex}-${label}@noov.test`, id = await cli("user", email, `F2A ${label}`)
+    createdUsers.add(id)
+    return { email, id }
+  }
+  const usableOwner = async (label: string) => {
+    const u = await user(label)
+    await qa(`insert into "twoFactor"(id,secret,"backupCodes","userId",verified) values($1,'fixture','fixture',$2,true)`, [randomUUID(), u.id])
+    await qa(`update "user" set "twoFactorEnabled"=true where id=$1`, [u.id])
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, u.id])
+    return u
+  }
+  const cleanupUser = async (id: string) => {
+    await qa(`delete from member where "userId"=$1`, [id])
+    await qa(`delete from "twoFactor" where "userId"=$1`, [id])
+    await qa(`delete from account where "userId"=$1`, [id])
+    await qa(`delete from session where "userId"=$1`, [id])
+    await qa(`delete from "user" where id=$1`, [id])
+  }
+  beforeAll(async () => {
+    pin = await ORG("noovoleum")
+    ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    const operator = await user("operator")
+    operatorId = operator.id
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, operatorId])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["manage"], "auth:session": ["revoke"] }))
+    operatorJar = await signIn(host, operator.email)
+    const write = (path: string, body: unknown) => req(host, path, { jar: operatorJar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify(body) })
+    const enrolled = await write("/api/auth/two-factor/enable", { password: PW })
+    expect(enrolled.status).toBe(200)
+    const enrollment = await enrolled.json()
+    const encoded = new URL(enrollment.totpURI).searchParams.get("secret")!
+    const key = Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
+    otp = (period = Math.floor(Date.now() / 30_000)) => {
+      const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+      const digest = createHmac("sha1", key).update(counter).digest()
+      return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+    }
+    const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+    const verified = await req(host, "/api/auth/two-factor/verify-totp", {
+      jar: operatorJar, method: "POST", headers: { ...json(0), origin: `http://${host}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code: otp() }),
+    })
+    expect(verified.status).toBe(200)
+  }, 120_000)
+  afterAll(async () => {
+    for (const id of createdUsers) await cleanupUser(id).catch(() => {})
+    if (pin) await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)])))).catch(() => {})
+  })
+  const used = new Set<string>()
+  const fresh = async () => {
+    const deadline = performance.now() + 65_000
+    while (performance.now() < deadline) {
+      const period = Math.floor(Date.now() / 30_000), code = otp(period)
+      if (!used.has(code)) { used.add(code); return code }
+      await Bun.sleep(Math.max(1, (period + 1) * 30_000 - Date.now()))
+    }
+    throw new Error("No fresh fixture TOTP within 65 seconds")
+  }
+
+  test("suspend refuses one usable owner going to zero and allows two going to one", async () => {
+    const first = await usableOwner("owner-a")
+    const suspend = async (id: string) => req(host, `/v1/engine/users/${id}`, {
+      jar: operatorJar, method: "PATCH", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ suspended: true, method: "totp", code: await fresh() }),
+    })
+    const banned = async (id: string) => (await q<{ banned: boolean }>(`select coalesce(banned,false) banned from "user" where id=$1`, [id]))[0]!.banned
+    try {
+      const boundary = await suspend(first.id)
+      expect([boundary.status, (await boundary.json()).code]).toEqual([409, "owner_invariant"])
+      expect(await banned(first.id)).toBe(false)
+      await usableOwner("owner-b")
+      const allowed = await suspend(first.id)
+      expect(allowed.status).toBe(200)
+      expect(await banned(first.id)).toBe(true)
+    } finally {
+      await qa(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [...createdUsers]])
+    }
+  }, 150_000)
+
+  test("platform owner addition allows two going to three and refuses three going to four", async () => {
+    await usableOwner("owner-c")
+    await usableOwner("owner-d")
+    const third = await user("owner-candidate-3"), fourth = await user("owner-candidate-4")
+    try {
+      expect((await ownerRows()).length).toBe(2)
+      const added = await cli("member", "noovoleum", third.email, "platform_owner")
+      expect(added).not.toBe("")
+      expect((await ownerRows()).length).toBe(3)
+      await expect(cli("member", "noovoleum", fourth.email, "platform_owner")).rejects.toThrow("owner_invariant")
+      expect((await ownerRows()).length).toBe(3)
+      expect(await memberOf(fourth.id)).toEqual([])
+    } finally {
+      await qa(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [...createdUsers]])
+    }
+  }, 120_000)
+})

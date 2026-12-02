@@ -7,12 +7,13 @@
 //   cli ceiling <org-slug> <json> | cli role-scope <org-slug> <role> org|subtree
 //   cli key rotate [--alg ES256|RS256] [delaySeconds>=86400 | --force <n>]
 import { once } from "node:events"
+import { randomUUID } from "node:crypto"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { getMigrations } from "better-auth/db/migration"
 import { generateRandomString } from "better-auth/crypto"
 import { auth, seedResources } from "./auth.ts"
 import { asActor, pool } from "./db.ts"
-import { migrate, loadCatalog, setCeiling, setPlatformOrg, grantRuntime, requireRestrictedRole, ORG_KINDS } from "./acl.ts"
+import { migrate, loadCatalog, setCeiling, setPlatformOrg, grantRuntime, requireRestrictedRole, ORG_KINDS, assertPlatformOwners, platformOrgId } from "./acl.ts"
 import { addKey, migrateKeys, origin } from "./keys.ts"
 import { hashSecret } from "./guards.ts"
 import { provisionAppFromCLI } from "./engine.ts"
@@ -156,7 +157,25 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     if (!rowCount) throw new Error(`not found: role ${a[1]}`)
     console.log("ok")
   } else if (cmd === "member") {
-    console.log((await auth.api.addMember({ body: { organizationId: await orgId(a[0]!), userId: await userId(a[1]!), role: a[2]! as "member" } }))?.id)
+    const org = await orgId(a[0]!), user = await userId(a[1]!), role = a[2]!
+    const ownerRole = role.split(",").some((r) => r.trim() === "platform_owner")
+    if (!ownerRole || org !== await platformOrgId()) {
+      console.log((await auth.api.addMember({ body: { organizationId: org, userId: user, role: role as "member" } }))?.id)
+    } else {
+      // Platform-owner additions are one serialized transaction with the invariant and their audit row; the native
+      // endpoint would validate first and write afterwards, outside this transaction boundary.
+      const c = await pool.connect(), id = randomUUID()
+      try {
+        await c.query("begin")
+        await c.query(`select revision from acl_revision where one for update`)
+        if ((await c.query(`select 1 from member where "organizationId"=$1 and "userId"=$2`, [org, user])).rowCount) throw new Error("user is already a member of this organization")
+        await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [id, org, user, role])
+        await assertPlatformOwners(c)
+        await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`cli:${env.USER ?? "unknown"}`, "member.add", JSON.stringify({ orgId: org, userId: user, role })])
+        await c.query("commit")
+        console.log(id)
+      } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
+    }
   } else if (cmd === "ceiling") {
     await setCeiling(await orgId(a[0]!), JSON.parse(a[1]!), "cli")
     console.log("ok")

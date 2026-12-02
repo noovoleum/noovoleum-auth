@@ -36,6 +36,25 @@ export const PLATFORM_ROLES: Record<string, string[]> = {
   platform_support: ["auth:user:read", "auth:org:read", "auth:invitation:resend", "auth:session:revoke"],
 }
 PLATFORM_ROLES.platform_owner = [...new Set(["auth:platform.staff:manage", ...Object.values(PLATFORM_ROLES).flat()])].sort()
+/** CONSOLE §1: call after an owner-affecting write in its own transaction. The platform-org row serializes writers;
+ *  the owner member/user rows are then locked as a set before the post-write count is judged. Usable MFA is local
+ *  (a verified TOTP enrollment or a user-verified passkey); main persists no IdP amr state to count. */
+export async function assertPlatformOwners(c: Reader) {
+  const pin = await platformOrgId(c)
+  if (!pin) throw new ManifestError(409, "owner_invariant")
+  await c.query(`select id from organization where id=$1 for update`, [pin])
+  const { rows } = await c.query<{ userId: string; active: boolean; mfa: boolean }>(`
+    select m."userId",
+      (not coalesce(u.banned,false) or u."banExpires"<=clock_timestamp()) active,
+      ((u."twoFactorEnabled" is true and exists(select 1 from "twoFactor" t where t."userId"=u.id and t.verified is true))
+        or exists(select 1 from passkey p where p."userId"=u.id)) mfa
+    from member m join "user" u on u.id=m."userId"
+    where m."organizationId"=$1 and exists(select 1 from unnest(string_to_array(m.role,',')) role where btrim(role)='platform_owner')
+    order by m.id for update of m,u`, [pin])
+  const owners = new Set(rows.map((r) => r.userId)).size
+  const usable = new Set(rows.filter((r) => r.active && r.mfa).map((r) => r.userId)).size
+  if (usable < 1 || owners > 3) throw new ManifestError(409, "owner_invariant")
+}
 /** The platform org is pinned by immutable id (one-row config written at bootstrap), never by slug. */
 // The pin is write-once (runtime role has no write grant), so a found id is cached; absence never is (N1).
 let platformId: string | undefined

@@ -2,7 +2,7 @@
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
 import { auth, emailFrom, sendCode } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
-import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES } from "./acl.ts"
+import { approvalOwnedWrite, assertPlatformOwners, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES } from "./acl.ts"
 import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, origin, signNotification } from "./keys.ts"
 import { fetchRegistry, registryTarget } from "./registry.ts"
@@ -69,6 +69,7 @@ const transaction = async <T>(f: (c: Reader) => Promise<T>) => {
 }
 const platform = (user: string,c: Reader,read=false) => platformCapability(user,read?"auth:app:read":"auth:app:manage",c)
 const hasStaffRole = (role: string) => role.split(",").some((r) => r.trim().toLowerCase().startsWith("platform_"))
+const hasOwnerRole = (role: string) => role.split(",").some((r) => r.trim() === "platform_owner")
 const pinnedRole = async (c: Reader, user: string) => {
   const {rows} = await c.query<{id: string; role: string}>(`select m.id,m.role from member m join noov_platform p on p.org_id=m."organizationId" where m."userId"=$1 limit 2`,[user])
   if (rows.length > 1) return err(409,"ambiguous_platform_membership")
@@ -497,7 +498,7 @@ export async function engine(r: Request) {
             const staffRole = (await pinnedRole(c,id))?.role ?? ""
             const protected_user = id===actor || hasStaffRole(staffRole)
             return reply({ ...item, protected_user, developer: staffRole.split(",").some((role)=>role.trim()==="platform_developer"),
-              developer_editable: id!==actor && !item.suspended && !staffRole.split(",").some((role)=>role.trim()==="platform_owner"), memberships: memberships.slice(0,100), more_memberships: memberships.length>100, apps: await appOverview(id,c), sessions })
+              developer_editable: id!==actor && !item.suspended && !hasOwnerRole(staffRole), memberships: memberships.slice(0,100), more_memberships: memberships.length>100, apps: await appOverview(id,c), sessions })
           }
           const members = (await c.query(`select u.id,u.name,u.email,m.id member_id,m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 order by u.name,u.id limit 101`,[id])).rows
           const roles = (await c.query(`select role from "organizationRole" where "organizationId"=$1 order by role limit 101`,[id])).rows
@@ -509,7 +510,8 @@ export async function engine(r: Request) {
           const verify = await stepUp(actor,s.id,b.suspended ? ["auth:user:manage", "auth:session:revoke"] : "auth:user:manage",b.method,b.code)
           const tokens = await transaction(async (c) => {
             await verify(c)
-            if (actor===id || hasStaffRole((await pinnedRole(c,id))?.role ?? "")) return err(403,"protected_user")
+            const staffRole = (await pinnedRole(c,id))?.role ?? ""
+            if (actor===id || (hasStaffRole(staffRole) && !hasOwnerRole(staffRole))) return err(403,"protected_user")
             const target = (await c.query(`select banned,"banExpires" from "user" where id=$1`,[id])).rows[0]
             if (!target) return err(404,"not_found")
             const tokens = (await c.query<{token: string}>(`select token from session where "userId"=$1`,[id])).rows.map((row) => row.token)
@@ -517,6 +519,7 @@ export async function engine(r: Request) {
             if (!b.suspended && target.banned && tokens.length) return err(409,"sessions_remain")
             await c.query(`update "user" set banned=$2,"banExpires"=null,"banReason"=null,"updatedAt"=now()
               where id=$1 and (banned is distinct from $2 or "banExpires" is not null)`,[id,b.suspended])
+            if (hasOwnerRole(staffRole)) await assertPlatformOwners(c)
             return b.suspended ? tokens : []
           })
           return reply(await endSessions(tokens))
