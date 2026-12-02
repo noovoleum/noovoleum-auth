@@ -43,7 +43,8 @@ export function MyApps() {
     {query.isPending ? <p role="status">Loading apps…</p> : query.isError ? <p role="alert">{query.error.message}</p> : <AppAccessList apps={query.data.filter((a) => `${a.title} ${a.id}`.toLowerCase().includes(search.trim().toLowerCase()))} />}
   </>
 }
-function AddUserDialog({ close, review }: { close: () => void; review: (draft: { email: string; name: string }) => void }) {
+type Draft = { email: string; name: string }
+function AddUserDialog({ close, review, draft, error }: { close: () => void; review: (draft: Draft) => void; draft?: Draft; error?: string }) {
   return <Dialog open onOpenChange={(open) => { if (!open) close() }}><DialogContent>
     <DialogHeader><DialogTitle>Add user</DialogTitle><DialogDescription>Create a passwordless account. The person signs in with a code emailed to this address.</DialogDescription></DialogHeader>
     <form className="space-y-3" onSubmit={(event) => {
@@ -55,8 +56,9 @@ function AddUserDialog({ close, review }: { close: () => void; review: (draft: {
       if (!form.reportValidity()) return
       review(draft)
     }}>
-      <label className="block text-sm font-medium">Email<Input name="email" type="email" required maxLength={254} autoComplete="off" autoFocus className="pointer-coarse:h-11" /></label>
-      <label className="block text-sm font-medium">Name<Input name="name" required maxLength={120} autoComplete="off" className="pointer-coarse:h-11" onInput={(e) => e.currentTarget.setCustomValidity("")} /></label>
+      <label className="block text-sm font-medium">Email<Input name="email" type="email" required maxLength={254} autoComplete="off" autoFocus defaultValue={draft?.email} className="pointer-coarse:h-11" /></label>
+      <label className="block text-sm font-medium">Name<Input name="name" required maxLength={120} autoComplete="off" defaultValue={draft?.name} className="pointer-coarse:h-11" onInput={(e) => e.currentTarget.setCustomValidity("")} /></label>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11">Continue</Button></div>
     </form>
   </DialogContent></Dialog>
@@ -67,20 +69,26 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
   const navigate = useNavigate(), cache = useQueryClient()
   const org = kind==="orgs", title = org ? "Organizations" : "Users"
   const [q,setQ] = useState(""), [after,setAfter] = useState("")
-  const [creating,setCreating] = useState(false), [adding,setAdding] = useState(false)
+  const [creating,setCreating] = useState(false), [adding,setAdding] = useState<false | { draft?: Draft; error?: string }>(false)
   const [action,setAction] = useState<UserAction>()
   const canRead = org ? me.orgRead : me.userRead
+  // Known on, known off, or not known yet (loading/failed): only a confirmed off gets the explanation.
   const meta = useAtomValue(metaAtom), emailSignIn = AsyncResult.isSuccess(meta) && !!meta.value.emailCode
+  const emailSignInOff = AsyncResult.isSuccess(meta) && !meta.value.emailCode
   const query = useQuery({ queryKey: ["directory",kind,me.user.id,q,after], enabled: !!canRead, retry: false,
     queryFn: ({signal}) => json<{items: Row[]; next: string | null}>(`${path(kind)}?${new URLSearchParams({q,after})}`,{signal}) })
   return <><PageHeader title={title} description={org ? "Search and manage organizations across the system." : "Find users, memberships, apps and active sessions."}
     actions={org && me.orgManage && !creating ? <Button onClick={() => setCreating(true)}>Create organization</Button> :
-      !org && me.userManage && !adding ? <Button className="pointer-coarse:h-11" disabled={!emailSignIn}
-        title={emailSignIn ? undefined : "New users sign in with an email code, and email sign-in is off here."} onClick={() => setAdding(true)}>Add user</Button> : null} />
+      !org && me.userManage && !adding ? <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
+        {emailSignInOff && <p id="add-user-off" className="text-sm text-muted-foreground">Email sign-in is off here, so new users couldn’t sign in.</p>}
+        <Button className="pointer-coarse:h-11" disabled={!emailSignIn} aria-describedby={emailSignInOff ? "add-user-off" : undefined} onClick={() => setAdding({})}>Add user</Button>
+      </div> : null} />
     {creating && org && me.orgManage && <OrgEdit onDone={() => setCreating(false)} />}
-    {!org && adding && <AddUserDialog close={() => setAdding(false)} review={(draft) => {
+    {!org && adding && <AddUserDialog draft={adding.draft} error={adding.error} close={() => setAdding(false)} review={(draft) => {
       setAdding(false)
       setAction({ title: "Add user", url: path(kind), method: "POST", fields: draft,
+        // R-pr66 N1: a refusal about the draft itself goes back to the editable form, draft intact.
+        back: (e) => FIELD_ERRORS.includes(e.code ?? "") ? (setAdding({ draft, error: e.message }), true) : false,
         description: `Create a passwordless account for ${draft.email}. They can sign in with an email code as soon as it is created.`,
         onSuccess: ({ id }) => {
           if (!id) return
@@ -162,7 +170,10 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </form>
 }
-type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: string; onSuccess?: (result: { id?: string }) => void }
+type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: string; onSuccess?: (result: { id?: string }) => void
+  /** Takes over a refusal (returns true): the confirmation closes without showing it. */
+  back?: (error: Error & { code?: string }) => boolean }
+const FIELD_ERRORS = ["invalid_email", "invalid_name", "email_taken"]
 type Method = "totp" | "email"
 /** The code that POST /v1/step-up/email-code mails to the signed-in user: to confirm one critical action, or (`enroll`)
  *  to add an authenticator on an account with no password. Send, then a 30 s countdown before Resend. */
@@ -210,6 +221,8 @@ function ConfirmUserAction({ action, close, refresh }: { action: UserAction; clo
   const send = () => run("Could not send the code.", mail.send)
   const confirm = (code: string) => run("Could not complete the action.", async () => {
     const result = await json<{ok: boolean; failed?: number; id?: string}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, method, code })})
+      .catch((e: Error & { code?: string }) => { if (action.back?.(e)) { close(); return null } throw e })
+    if (!result) return
     await refresh()
     if (!result.ok) setError("Some sessions could not be ended. Check the current state before retrying.")
     else { close(); action.onSuccess?.(result) }

@@ -49,7 +49,8 @@ const env: Record<string, string> = {
   BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https",
-  SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0",
+  // The main server has no mail sender, whatever the shell exports; lanes that need one set it.
+  SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", AUTH_EMAIL_FROM: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0",
 }
 const appUrl = () => env.DATABASE_URL.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
 const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
@@ -5771,6 +5772,7 @@ describe("F1A add users", () => {
     // The main proof server runs with no mail sender: the same operator is refused before any step-up proof is asked for.
     reqBase = BASE
     try {
+      expect((await (await req(A_HOST, "/v1/meta")).json() as { emailCode: boolean }).emailCode).toBe(false)
       const jar = await signIn(A_HOST, operator)
       const mailless = `sari+f1a-nomail-${hex}@noov.test`
       const r = await req(A_HOST, "/v1/engine/users", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ email: mailless, name: "Sari" }) })

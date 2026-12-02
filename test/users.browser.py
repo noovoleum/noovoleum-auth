@@ -49,7 +49,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
-                state = {"manage": True, "sent": False}
+                state = {"manage": True, "sent": False, "taken": False}
                 posts, sends = [], []
 
                 def fixture(pattern, body, status=200):
@@ -68,6 +68,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 def create(r):
                     posts.append(r.request.post_data_json)
+                    if state["taken"]:
+                        return r.fulfill(status=409, json={"code": "email_taken"})
                     return r.fulfill(json={"ok": True, "id": "user-new"})
 
                 def send_code(r):
@@ -127,6 +129,33 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text(f"{NEW_EMAIL} can now sign in with an email code.", exact=True)).to_be_visible()
                 shot("users-add-success")
 
+                # A refusal about the draft returns to the editable form with the draft intact (R-pr66 N1).
+                state["taken"] = True
+                page.goto(origin + "/system/users")
+                page.get_by_role("button", name="Add user", exact=True).click()
+                form = page.get_by_role("dialog", name="Add user")
+                form.get_by_label("Email", exact=True).fill(NEW_EMAIL)
+                form.get_by_label("Name", exact=True).fill(NEW_NAME)
+                form.get_by_role("button", name="Continue", exact=True).click()
+                confirm = page.get_by_role("dialog", name="Add user")
+                confirm.get_by_role("button", name="Send code", exact=True).click()
+                # The code field is read-only while the send is in flight; type once it has landed.
+                expect(confirm.get_by_text(f"We emailed a 6-digit code to {OPERATOR}.", exact=False)).to_be_visible()
+                confirm.get_by_label("Email code", exact=True).press_sequentially(CODE)
+                form = page.get_by_role("dialog", name="Add user")
+                expect(form.get_by_role("alert")).to_have_text("A user with this email already exists.")
+                expect(form.get_by_label("Email", exact=True)).to_have_value(NEW_EMAIL)
+                expect(form.get_by_label("Name", exact=True)).to_have_value(NEW_NAME)
+                shot("users-add-taken")
+                form.get_by_role("button", name="Cancel", exact=True).click()
+                state["taken"] = False
+                # Email sign-in confirmed off: the button stays disabled and the reason is on screen, not in a tooltip.
+                fixture("**/v1/meta", {"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "ssoProvider": "authentik", "emailCode": False,
+                                       "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
+                page.goto(origin + "/system/users")
+                expect(page.get_by_role("button", name="Add user", exact=True)).to_be_disabled()
+                expect(page.get_by_text("Email sign-in is off here, so new users couldn’t sign in.", exact=True)).to_be_visible()
+                shot("users-add-off")
                 state["manage"] = False
                 page.goto(origin + "/system/users")
                 expect(page.get_by_role("button", name="Add user", exact=True)).to_have_count(0)
