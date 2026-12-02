@@ -11,6 +11,16 @@ import { appOverview } from "./my-apps.ts"
 import { PNG } from "pngjs"
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/
+const INSTANT_US = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.\d{6}Z$/
+const validInstantUs = (value: string) => {
+  const m = INSTANT_US.exec(value)
+  if (!m) return false
+  const [year, month, day, hour, minute, second] = m.slice(1).map(Number)
+  if (year! < 1000) return false
+  const t = new Date(Date.UTC(year!, month! - 1, day, hour, minute, second))
+  return t.getUTCFullYear() === year && t.getUTCMonth() === month! - 1 && t.getUTCDate() === day
+    && t.getUTCHours() === hour && t.getUTCMinutes() === minute && t.getUTCSeconds() === second
+}
 const APP = /^[a-z][a-z0-9_-]{1,31}$/
 const PERM = /^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$/
 const err = (s: number, code: string): never => { throw new ManifestError(s, code) }
@@ -492,19 +502,21 @@ export async function engine(r: Request) {
           let created: string | null = null, afterId: string | null = null
           if (after !== null) {
             try {
-              if (after.length > 200) throw new Error()
-              const parsed = JSON.parse(Buffer.from(after,"base64url").toString())
+              if (after.length > 200 || !/^[A-Za-z0-9_-]+$/.test(after)) throw new Error()
+              const text = Buffer.from(after,"base64url").toString("utf8")
+              if (Buffer.from(text,"utf8").toString("base64url") !== after) throw new Error()
+              const parsed = JSON.parse(text)
               if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || typeof parsed[1] !== "string"
-                || !/^\d{1,10}(\.\d{1,6})?$/.test(parsed[0]) || !ID.test(parsed[1])) throw new Error()
+                || !validInstantUs(parsed[0]) || !ID.test(parsed[1])) throw new Error()
               ;[created,afterId] = parsed
             } catch { return err(400,"invalid_cursor") }
           }
           const pii = await platformCapability(s.userId,"auth:audit.pii:read",c)
           const params = created ? [created,afterId] : []
-          const where = created ? ` and (s."createdAt",s.id) < (to_timestamp($1::double precision),$2)` : ""
+          const where = created ? ` and (s."createdAt" < $1::timestamptz or (s."createdAt" = $1::timestamptz and s.id < $2))` : ""
           const { rows } = await c.query<any>(`
             select s.id, s."userId" user_id, u.name user_name,
-              extract(epoch from s."createdAt")::text created_key, s."createdAt" created_at, s."expiresAt" expires_at
+              to_char((s."createdAt" at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') created_key, s."createdAt" created_at, s."expiresAt" expires_at
               ${pii ? `,s."ipAddress" ip_address, s."userAgent" user_agent` : ""}
             from session s join "user" u on u.id = s."userId"
             where s."expiresAt" > now()${where}

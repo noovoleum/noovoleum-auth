@@ -6371,8 +6371,9 @@ describe("F3C sessions", () => {
       // Enough independent rows to prove the keyset boundary; they are fixture rows, not browser cookies.
       await qa(`insert into session(id,token,"userId","expiresAt","createdAt","updatedAt")
         select 'f3c-'||$1||'-'||g, 'f3c-token-'||$1||'-'||g, $2, now()+interval '7 days',
-          now()-interval '1 hour'-(g*interval '1 minute'), now()-interval '1 hour'-(g*interval '1 minute')
+          now()-interval '1 hour', now()-interval '1 hour'
         from generate_series(1,52) g`, [hex, targetId])
+      expect((await q<{ n: number }>(`select count(distinct "createdAt")::int n from session where id like 'f3c-'||$1||'-%'`, [hex]))[0].n).toBe(1)
       const targetJar = await signIn(host, targetEmail)
       const issued = await login(targetJar, nexus, host)
       const sid = decodeJwt(issued.id_token).sid as string
@@ -6413,6 +6414,7 @@ describe("F3C sessions", () => {
       const newer = (a: any, b: any) => new Date(a.created_at) > new Date(b.created_at) ||
         (new Date(a.created_at).getTime() === new Date(b.created_at).getTime() && a.id > b.id)
       expect(newer(first.items.at(-1), second.items[0]) || first.items.at(-1).id === second.items[0].id).toBe(true)
+      expect(first.items.at(-1).created_at).toBe(second.items[0].created_at) // the fixture boundary is an exact timestamp tie
       const hidden = first.items.find((row) => row.id === sid) ?? second.items.find((row) => row.id === sid)
       expect(hidden).toBeTruthy()
       expect(hidden.user).toMatchObject({ id: targetId, name: "Budi Santoso" })
