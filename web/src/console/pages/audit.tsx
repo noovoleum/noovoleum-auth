@@ -87,7 +87,7 @@ function ExportDialog({ path, close }: { path: string; close: () => void }) {
     </DialogHeader>
     {!method ? <p className="mt-4 text-sm">This action needs an authenticator code or an emailed code, and neither is available for your account.</p> : <>
       {methods.length > 1 && <div className="mt-4 grid grid-cols-2 gap-2">
-        {methods.map((m) => <Button key={m} type="button" variant={method === m ? "default" : "secondary"} onClick={() => void choose(m)}>{m === "totp" ? "Authenticator" : "Email code"}</Button>)}
+        {methods.map((m) => <Button key={m} type="button" className="pointer-coarse:h-11" variant={method === m ? "default" : "secondary"} onClick={() => void choose(m)}>{m === "totp" ? "Authenticator" : "Email code"}</Button>)}
       </div>}
       <div className="mt-5 space-y-3">
         {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p>
@@ -96,7 +96,7 @@ function ExportDialog({ path, close }: { path: string; close: () => void }) {
       </div>
     </>}
     {error && <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
-    <div className="mt-5 flex justify-end gap-2"><Button variant="ghost" onClick={close}>Cancel</Button>{busy && <span className="self-center text-sm text-muted-foreground">Preparing…</span>}</div>
+    <div className="mt-5 flex justify-end gap-2"><Button variant="ghost" className="pointer-coarse:h-11" onClick={close}>Cancel</Button>{busy && <span className="self-center text-sm text-muted-foreground">Preparing…</span>}</div>
   </DialogContent></Dialog>
 }
 
@@ -123,24 +123,24 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
   const toggle = (key: string) => setExpanded((old) => { const next = new Set(old); next.has(key) ? next.delete(key) : next.add(key); return next })
 
   return <>
-    <PageHeader title={title} description={description} actions={canExport && <Button variant="secondary" onClick={() => setExporting(true)}><Download />Export CSV</Button>} />
+    <PageHeader title={title} description={description} actions={canExport && <Button variant="secondary" className="pointer-coarse:h-11" onClick={() => setExporting(true)}><Download />Export CSV</Button>} />
     <form className="grid grid-cols-1 gap-3 rounded-xl border bg-card p-3 sm:grid-cols-2 lg:grid-cols-3" onSubmit={(e) => { e.preventDefault(); setFilters(draft) }}>
-      <div className="space-y-1"><Label htmlFor="audit-from">From</Label><Input id="audit-from" type="date" value={draft.from} onChange={set("from")} /></div>
-      <div className="space-y-1"><Label htmlFor="audit-to">To</Label><Input id="audit-to" type="date" value={draft.to} onChange={set("to")} /></div>
-      <div className="space-y-1"><Label htmlFor="audit-actor">Actor</Label><Input id="audit-actor" maxLength={200} value={draft.actor} onChange={set("actor")} placeholder="user:… or email" /></div>
-      <div className="space-y-1"><Label htmlFor="audit-action">Action prefix</Label><Input id="audit-action" maxLength={128} value={draft.action} onChange={set("action")} placeholder="member." /></div>
-      <div className="space-y-1"><Label htmlFor="audit-q">Search</Label><Input id="audit-q" maxLength={100} value={draft.q} onChange={set("q")} placeholder="Text in action or detail" /></div>
-      <div className="flex items-end gap-2"><Button type="submit"><Search />Apply</Button><Button type="button" variant="ghost" aria-label="Clear filters" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}><Eraser /></Button></div>
+      <div className="space-y-1"><Label htmlFor="audit-from">From</Label><Input id="audit-from" className="pointer-coarse:h-11" type="date" value={draft.from} onChange={set("from")} /></div>
+      <div className="space-y-1"><Label htmlFor="audit-to">To</Label><Input id="audit-to" className="pointer-coarse:h-11" type="date" value={draft.to} onChange={set("to")} /></div>
+      <div className="space-y-1"><Label htmlFor="audit-actor">Actor</Label><Input id="audit-actor" className="pointer-coarse:h-11" maxLength={200} value={draft.actor} onChange={set("actor")} placeholder="user:… or email" /></div>
+      <div className="space-y-1"><Label htmlFor="audit-action">Action prefix</Label><Input id="audit-action" className="pointer-coarse:h-11" maxLength={128} value={draft.action} onChange={set("action")} placeholder="member." /></div>
+      <div className="space-y-1"><Label htmlFor="audit-q">Search</Label><Input id="audit-q" className="pointer-coarse:h-11" maxLength={100} value={draft.q} onChange={set("q")} placeholder="Text in action or detail" /></div>
+      <div className="flex items-end gap-2"><Button type="submit" className="pointer-coarse:h-11"><Search />Apply</Button><Button type="button" variant="ghost" className="pointer-coarse:h-11 pointer-coarse:px-3" aria-label="Clear filters" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}><Eraser /></Button></div>
     </form>
 
     {query.isError && rows.length === 0 && <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm">
-      <span>Couldn’t load audit activity. {query.error.message}</span><Button variant="outline" size="sm" onClick={() => void query.refetch()}>Retry</Button></div>}
+      <span>Couldn’t load audit activity. {query.error.message}</span><Button variant="outline" size="sm" className="pointer-coarse:h-11" onClick={() => void query.refetch()}>Retry</Button></div>}
     {query.isPending && <div className="space-y-2 rounded-lg border p-4" aria-label="Loading audit activity">{Array.from({ length: 8 }, (_, i) => <Skeleton key={i} className="h-8 w-full" />)}</div>}
     {query.isSuccess && rows.length === 0 && <div className="rounded-lg border px-4 py-8 text-center">
       <FileClock className="mx-auto size-6 text-muted-foreground" />
       <h2 className="mt-2 font-medium">{shownFilters.length ? "No matching audit events" : "No audit events yet"}</h2>
       <p className="mt-1 text-sm text-muted-foreground">{shownFilters.length ? "Try widening the dates or clearing part of the filter." : orgId ? "Access-control changes for this organization will appear here." : "Access-control changes will appear here."}</p>
-      {shownFilters.length > 0 && <Button className="mt-4" variant="secondary" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}>Clear filters</Button>}
+      {shownFilters.length > 0 && <Button className="mt-4 pointer-coarse:h-11" variant="secondary" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}>Clear filters</Button>}
     </div>}
     {query.isSuccess && rows.length > 0 && <>
       <div className="overflow-x-auto rounded-lg border bg-card">
@@ -157,7 +157,7 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
                   <TableCell className="max-w-56 truncate font-medium" title={row.actor}>{row.actor}</TableCell>
                   <TableCell><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge></TableCell>
                   <TableCell>
-                    <button type="button" aria-expanded={open} onClick={() => toggle(key)} className="inline-flex max-w-full items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
+                    <button type="button" aria-expanded={open} onClick={() => toggle(key)} className="inline-flex max-w-full items-center gap-1 text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:py-2">
                       <ChevronDown className={cn("size-4 transition-transform", open && "rotate-180")} /><span className="max-w-72 truncate font-mono text-xs">{detail.replace(/\s+/g, " ")}</span>
                     </button>
                   </TableCell>
@@ -170,10 +170,10 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
       </div>
       <div className="flex items-center justify-between gap-3">
         <p className="text-sm text-muted-foreground">{rows.length} event{rows.length === 1 ? "" : "s"}{shownFilters.length ? " matching the filters" : ""}</p>
-        {query.hasNextPage && <Button variant="secondary" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{query.isFetchingNextPage ? "Loading…" : "Load more"}</Button>}
+        {query.hasNextPage && <Button variant="secondary" className="pointer-coarse:h-11" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{query.isFetchingNextPage ? "Loading…" : "Load more"}</Button>}
       </div>
     </>}
-      {nextPageError && <div role="alert" className="flex items-center gap-3 text-sm"><span>Couldn’t load more audit activity.</span><Button variant="outline" size="sm" onClick={() => void query.fetchNextPage()}>Retry</Button></div>}
+      {nextPageError && <div role="alert" className="flex items-center gap-3 text-sm"><span>Couldn’t load more audit activity.</span><Button variant="outline" size="sm" className="pointer-coarse:h-11" onClick={() => void query.fetchNextPage()}>Retry</Button></div>}
     {exporting && <ExportDialog path={exportPath} close={() => setExporting(false)} />}
   </>
 }
