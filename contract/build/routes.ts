@@ -165,7 +165,9 @@ for (const e of provider) for (const method of methodsOf(e)) {
 // API the shell calls is a row above), so it sits with the canonical public pages. The mount itself is not host-scoped:
 // the ingress decides which hosts reach it.
 const staticLayer = /const (\w+) = HttpStaticServer\.layer\(\{[^}]*spa: true/.exec(mainSource)?.[1]
-if (!staticLayer || !new RegExp(`const Main = HttpRouter\\.serve\\(Layer\\.mergeAll\\([^)]*\\b${staticLayer}\\b`).test(mainSource))
+// R-pr68-r3: an argument must BE the binding (a comment or string naming it does not count).
+const mainLayers = /const Main = HttpRouter\.serve\(Layer\.mergeAll\(([^)]*)\)/.exec(mainSource)?.[1]?.split(",").map((arg) => arg.trim())
+if (!staticLayer || !mainLayers?.includes(staticLayer))
   throw new Error("server/main.ts: the static SPA layer is not served by Main")
 put("GET /*", "public-canonical")
 const dead = Object.keys(OURS).filter((key) => !used.has(key))
