@@ -13,7 +13,7 @@ fetch() {
 for tool in "$@"; do
   case "$tool" in
     bun)
-      fetch https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64.zip bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c bun.zip
+      fetch https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip 94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb bun.zip
       unzip -qo "$root/bun.zip" -d "$root"
       cp "$root/bun-linux-x64/bun" "$root/bin/bun"
       ;;
