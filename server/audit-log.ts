@@ -185,66 +185,33 @@ export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: stri
   return { kind: "rows", rows: rows.slice(0, 10_000) }
 }
 
-const QUOTED_EMAIL = /("[^"\r\n]+"|'[^'\r\n]+')@[^\s,;<>()"']+/g
-const EMAIL_TOKEN = /[^\s,;<>()"']+@[^\s,;<>()"']+/g
-const IPV4 = /(?<![\w.])((?:\d{1,3}\.){3}\d{1,3})([.,;:!?])?(?![\d.])/g
-const IPV6_TOKEN = /\[?[0-9A-Fa-f:.]+(?:%[A-Za-z0-9._-]+)?\]?/g
-// Only the masker's own output (`***`, `x***`, `"***`) counts as already masked: `*` is valid in a real local part.
-const MASKED_LOCAL = /^[^@\s]?\*\*\*$/
-const maskEmailMatch = (token: string, quoted = false) => {
-  const at = token.indexOf("@")
-  const domain = token.slice(at + 1)
-  if (at < 0 || !domain.includes(".")) return token
-  if (MASKED_LOCAL.test(token.slice(0, at))) return token
-  if (quoted) return `${token[0]!}***@${domain}`
-  if (at === 0) return `***@${domain}`
-  return `${token[0]!}***@${domain}`
+// Every `@` before a dotted (or bracketed) domain is an address: its local part is everything back to whitespace, `@`
+// or a list/angle delimiter, so apostrophes, stars and quotes inside it are masked with the rest. A quote left open in
+// a local part means a quoted local part runs back across text we cannot bound: the whole value is redacted.
+const EMAIL = /([^\s<>()[\],;@]*)@(\[[^\]\s]+\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g
+const odd = (s: string, q: string) => (s.split(q).length - 1) % 2 === 1
+const maskEmails = (s: string) => {
+  let open = false
+  const out = s.replace(EMAIL, (_m, local: string, domain: string) => {
+    if (odd(local, '"') || odd(local, "'")) open = true
+    return local ? `${local[0]}***@${domain}` : `@${domain}`
+  })
+  return open ? "[redacted]" : out
 }
-const maskIpToken = (raw: string, offset: number, whole: string) => {
-  let token = raw, leading = "", trailing = ""
-  if (token.startsWith("[") && token.endsWith("]")) token = token.slice(1, -1)
-  while (/^[.,;!?]/.test(token)) { leading += token[0]!; token = token.slice(1) }
-  while (/[.,;!?]$/.test(token)) { trailing = token.at(-1)! + trailing; token = token.slice(0, -1) }
-  // A colon after a word character is a delimiter, not part of the address. This keeps `ip:fe80::1`
-  // and the compressed form in `addr:::1` without eating the leading colons of a standalone `::1`.
-  if (token.startsWith(":") && /[A-Za-z0-9]/.test(whole[offset - 1] ?? "")) {
-    leading += ":"
-    token = token.slice(1)
-  }
-  if (token.endsWith(":") && !token.endsWith("::")) {
-    trailing = `:${trailing}`
-    token = token.slice(0, -1)
-  }
-  const address = token.split("%", 1)[0]!
-  const version = isIP(address)
-  if (!version) return raw
-  const mask = version === 4 ? `${address.split(".").slice(0, 3).join(".")}.x` : `${address.split(":", 1)[0]}::x`
-  return `${leading}${mask}${trailing}`
+// ponytail: each hex/colon/dot run is searched exhaustively: the longest substring (up to 45 chars, the longest textual
+// IP) that isIP accepts is masked, then both sides are searched again. No label, port, bracket or punctuation can hide an
+// address, and longest-first keeps `addr:::1` whole instead of splitting off a bare `::`. The price is false positives
+// in the safe direction (`std::fmt` -> `std::xmt`); a real tokenizer is only worth it if that bites.
+const IP_RUN = /[0-9A-Fa-f:.]+/g
+const maskIp = (ip: string) => isIP(ip) === 4 ? `${ip.slice(0, ip.lastIndexOf("."))}.x` : `${ip.split(":", 1)[0]}::x`
+const maskRun = (run: string): string => {
+  for (let len = Math.min(run.length, 45); len > 1; len--)
+    for (let i = 0; i + len <= run.length; i++)
+      if (isIP(run.slice(i, i + len))) return maskRun(run.slice(0, i)) + maskIp(run.slice(i, i + len)) + maskRun(run.slice(i + len))
+  return run
 }
-const trimIpCandidate = (value: string) => value.replace(/^[.,;!?)\]}>"'([{<]+/, "").replace(/[.,;:!?)\]}>"'([{<]+$/, "")
-const hasUnmaskedIp = (s: string) => s.split(/[\s,;<>()"']+/).some((piece) => {
-  const variants = new Set<string>()
-  const add = (candidate: string) => {
-    const trimmed = trimIpCandidate(candidate).split("%", 1)[0]!
-    if (trimmed) variants.add(trimmed)
-  }
-  add(piece)
-  for (let i = 0; i < piece.length; i++) if (piece[i] === ":") add(piece.slice(i + 1))
-  return [...variants].some((candidate) => isIP(candidate) !== 0)
-})
-const hasUnmaskedEmail = (s: string) => s.split(/[\s,;<>()"']+/).some((piece) => {
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(piece)) return false
-  return !MASKED_LOCAL.test(piece.slice(0, piece.indexOf("@")))
-})
-const maskString = (s: string) => {
-  const masked = s
-    .replace(QUOTED_EMAIL, (token) => maskEmailMatch(token, true))
-    .replace(EMAIL_TOKEN, (token) => maskEmailMatch(token))
-    .replace(IPV6_TOKEN, maskIpToken)
-    .replace(IPV4, (match, ip: string, punctuation = "") => isIP(ip) === 4 ? `${ip.split(".").slice(0, 3).join(".")}.x${punctuation}` : match)
-  // ponytail: tokenization is necessarily heuristic, so the non-PII path fails closed if any punctuation-trimmed IP or unmasked email survives.
-  return hasUnmaskedIp(masked) || hasUnmaskedEmail(masked) ? "[redacted]" : masked
-}
+const maskIps = (s: string) => s.replace(IP_RUN, maskRun)
+const maskString = (s: string) => maskIps(maskEmails(s))
 export function maskPii(value: unknown): unknown {
   if (typeof value === "string") return maskString(value)
   if (Array.isArray(value)) return value.map(maskPii)

@@ -5922,6 +5922,9 @@ describe("F4 audit", () => {
     const attempts = async () => (await q<{ value: string }>(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${exporterId}`]))[0]?.value ?? "0"
     try {
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
+      // One code serves every refused request and the final control, so start early in a period: the code from the
+      // previous period then stays inside the verifier's ±1 window for the whole test (R-pr70-r3 TOTP rollover).
+      if (Date.now() % 30_000 > 15_000) await Bun.sleep(30_000 - (Date.now() % 30_000) + 50)
       const period = Math.floor(Date.now() / 30_000)
       const before = await attempts()
       const yearCursor = Buffer.from(JSON.stringify(["0000-01-01T00:00:00.000000Z", "1"])).toString("base64url")

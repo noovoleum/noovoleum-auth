@@ -2,23 +2,31 @@ import { expect, test } from "bun:test"
 import { auditCsv, maskPii } from "../server/audit-log.ts"
 
 const forms: Array<[string, string]> = [
-  ["zone fe80::1%eth0", "zone fe80::x"],
+  ["zone fe80::1%eth0", "zone fe80::x%eth0"],
   ["mapped ::ffff:1.2.3.4", "mapped ::x"],
   ["compact ip:2001:db8::1", "compact ip:2001::x"],
-  ["bracket [2001:db8::abcd]", "bracket 2001::x"],
+  ["bracket [2001:db8::abcd]:443", "bracket [2001::x]:443"],
   ["sentence from fe80::1.", "sentence from fe80::x."],
   ["addr:::1", "addr:::x"],
   ["prefixed ip:fe80::1", "prefixed ip:fe80::x"],
+  ["trailing peer:2001:db8:::", "trailing peer:2001::x:"],
   ["v4 (10.0.0.1)", "v4 (10.0.0.x)"],
+  ["port peer_203.0.113.45:443", "port peer_203.0.113.x:443"],
+  ["glued ip1.2.3.4", "glued ip1.2.3.x"],
   ["many a@x.io,b@y.io", "many a***@x.io,b***@y.io"],
   ["angle Name <a@x.io>", "angle Name <a***@x.io>"],
+  ["literal john@[192.0.2.7]", "literal j***@[192.0.2.x]"],
   ['quoted "devi+test"@nusantara.example', 'quoted "***@nusantara.example'],
-  ['quoted-space "john doe"@x.io', "quoted-space \"***@x.io"],
-  ["single-quoted-space 'john doe'@x.io", "single-quoted-space '***@x.io"],
   ["star alice*smith@example.com", "star a***@example.com"],
   ["star-only *@example.com", "star-only ****@example.com"],
+  ["stars ***@example.com", "stars ****@example.com"],
+  ["lookalike b***@example.com", "lookalike b***@example.com"],
+  // A quote left open in a local part: the address cannot be bounded, so nothing of the value is shown.
+  ['quoted-space "john doe"@x.io', "[redacted]"],
+  ["single-quoted-space 'john doe'@x.io", "[redacted]"],
+  ['quoted-at "john doe@support"@example.com', "[redacted]"],
+  ["apostrophe alice.family'lastname@example.com", "[redacted]"],
 ]
-
 test("audit PII masker covers IP and email forms in values, arrays and keys", () => {
   for (const [raw, masked] of forms) {
     expect(maskPii(raw)).toBe(masked)
