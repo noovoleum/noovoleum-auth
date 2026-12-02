@@ -217,22 +217,20 @@ async function mailStepUpCode(r: Request) {
   })
 }
 
-async function endSessions(tokens: string[], withReason = false) {
+async function endSessions(tokens: string[]) {
   // Provider hooks run outside the ACL lock; they can perform network I/O. A hook can also fail after the row is gone,
-  // so a caught failure is a failure only when the browser session is still there.
-  let failed=0, reason=""
+  // so a caught failure is a failure only when the browser session is still there. Provider error text is never
+  // returned or persisted: it can carry query or credential fragments.
+  let failed=0
   for (const token of tokens) {
     try { await auth.api.noovEndSession({body:{token}}) }
-    catch (e) {
+    catch {
       let remains = true
       try { remains = !!(await pool.query(`select 1 from session where token=$1`, [token])).rowCount } catch { remains = true }
-      if (remains) {
-        failed++
-        reason = (e instanceof Error ? e.message : String(e)).slice(0, 500)
-      }
+      if (remains) failed++
     }
   }
-  return {ok: failed===0, failed, ...(withReason && reason ? { reason } : {})}
+  return {ok: failed===0, failed}
 }
 
 type SessionApp = { id: string; title: string; client_id: string; expires_at: Date | null; grant_ids: string[] }
@@ -267,6 +265,8 @@ async function revokeSession(actor: string, operatorSid: string, userId: string 
   if (expectedInput !== undefined && (!Array.isArray(expectedInput) || expectedInput.length > 200
     || expectedInput.some((id) => typeof id !== "string" || id.length < 1 || id.length > 128))) return err(400, "invalid_request")
   const expected = expectedInput === undefined ? null : [...expectedInput as string[]].sort()
+  // Capability first: without it every target answers the same 403, so session ids cannot be probed (r2 N1).
+  if (!await readSnapshot(async (c) => (await platformPermissions(actor, c)).includes("auth:session:revoke"))) return err(403, "forbidden")
   const inspect = async (c: Reader) => {
     const params = userId ? [sid, userId] : [sid]
     const { rows: [row] } = await c.query<{ token: string; user_id: string }>(
@@ -289,13 +289,16 @@ async function revokeSession(actor: string, operatorSid: string, userId: string 
     // CONSOLE §2 row 8 is stricter than the provider default: offline_access belongs to the browser session here.
     // Mark the refresh rows before deletion nulls their sessionId; the provider delete hook handles access rows.
     await c.query(`update "oauthRefreshToken" set revoked=clock_timestamp() where "sessionId"=$1 and revoked is null`, [sid])
+    // The intent commits with the proof spend, so a provider delete whose outcome row is lost still leaves a durable
+    // trace: an end_requested with no ended/end_failed after it reads as "outcome unknown".
+    await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.end_requested",
+      JSON.stringify({ sessionId: sid, userId: current.row.user_id, apps: current.apps.map((app) => app.id) })])
     return current
   })
   const detail = { sessionId: sid, userId: target.row.user_id, apps: target.apps.map((app) => app.id) }
-  const ended = await endSessions([target.row.token], true)
+  const ended = await endSessions([target.row.token])
   if (!ended.ok) {
-    await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.end_failed",
-      JSON.stringify({ ...detail, reason: ended.reason || "provider delete failed" })])
+    await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.end_failed", JSON.stringify(detail)])
     return err(502, "end_failed")
   }
   // The provider delete performs network I/O and cannot join the ACL transaction, so the truthful success row follows it.

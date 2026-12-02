@@ -6428,14 +6428,18 @@ describe("F3C sessions", () => {
         return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
       }
       const usedCodes = new Set<string>()
-      const freshCode = () => {
-        const period = Math.floor(Date.now() / 30_000)
-        for (const offset of [0, 1, -1]) {
-          const candidate = totp(period + offset)
-          if (!usedCodes.has(candidate)) {
-            usedCodes.add(candidate)
-            return candidate
+      // The accepted window holds three codes; a proof needing more waits for the next period instead of failing.
+      const freshCode = async (): Promise<string> => {
+        for (let tries = 0; tries < 3; tries++) {
+          const period = Math.floor(Date.now() / 30_000)
+          for (const offset of [0, 1, -1]) {
+            const candidate = totp(period + offset)
+            if (!usedCodes.has(candidate)) {
+              usedCodes.add(candidate)
+              return candidate
+            }
           }
+          await Bun.sleep(30_000 - (Date.now() % 30_000) + 250)
         }
         throw new Error("no unused TOTP code in the accepted window")
       }
@@ -6460,6 +6464,9 @@ describe("F3C sessions", () => {
       expect(second.items.length).toBeGreaterThan(0)
       const ids = new Set(first.items.map((row) => row.id))
       expect(second.items.some((row) => ids.has(row.id))).toBe(false)
+      // No omissions at the keyset boundary either: both pages together hold exactly the 52 tied fixture rows.
+      const fixtureIds = [...first.items, ...second.items].map((row) => row.id).filter((id) => id.startsWith(`f3c-${hex}-`)).sort()
+      expect(fixtureIds).toEqual(Array.from({ length: 52 }, (_, g) => `f3c-${hex}-${g + 1}`).sort())
       const newer = (a: any, b: any) => new Date(a.created_at) > new Date(b.created_at) ||
         (new Date(a.created_at).getTime() === new Date(b.created_at).getTime() && a.id > b.id)
       expect(newer(first.items.at(-1), second.items[0]) || first.items.at(-1).id === second.items[0].id).toBe(true)
@@ -6489,14 +6496,17 @@ describe("F3C sessions", () => {
 
       const end = (body: unknown, sessionId = sid) => write(`/v1/engine/sessions/${sessionId}/end`, body, operatorJar)
       await role("platform_auditor")
-      const incapable = await end({ method: "totp", code: "000000" })
-      expect([incapable.status, (await incapable.json()).code]).toEqual([403, "forbidden"])
+      // Without auth:session:revoke a live, missing or staff target all answer the same 403: ids cannot be probed.
+      for (const target of [sid, `f3c-missing-${hex}`, staffSid!]) {
+        const incapable = await end({ method: "totp", code: "000000", expected: [] }, target)
+        expect([incapable.status, (await incapable.json()).code]).toEqual([403, "forbidden"])
+      }
       await role("platform_admin")
       const noStepUp = await end({})
       expect([noStepUp.status, (await noStepUp.json()).code]).toEqual([403, "step_up_required"])
       expect(await auditRows("session.ended", sid)).toEqual([])
 
-      const code = freshCode()
+      const code = await freshCode()
       const untouched = await stepRows()
       const stale = await end({ method: "totp", code }, `f3c-missing-${hex}`)
       expect([stale.status, (await stale.json()).code]).toEqual([404, "not_found"])
@@ -6513,6 +6523,7 @@ describe("F3C sessions", () => {
       expect(await q(`select id from session where id=$1`, [sid])).toEqual([])
       expect((await token(nexus, { grant_type: "refresh_token", refresh_token: issued.refresh_token, resource: AUD })).body.error).toBe("invalid_grant")
       expect(await q(`select id from "oauthRefreshToken" where id=any($1::text[]) and revoked is not null`, [refreshGrantIds])).toHaveLength(refreshGrantIds.length)
+      expect(await auditRows("session.end_requested", sid)).toHaveLength(1)
       const rows = await auditRows("session.ended", sid)
       expect(rows).toHaveLength(1)
       expect(rows[0].actor).toBe(`user:${operatorId}`)
@@ -6537,7 +6548,7 @@ describe("F3C sessions", () => {
       await qa(`create trigger ${raceFn} after insert or update on verification for each row execute function ${raceFn}()`)
       try {
         const beforeReplays = await replayIds()
-        const raced = await end({ method: "totp", code: freshCode() }, raceSid!)
+        const raced = await end({ method: "totp", code: await freshCode() }, raceSid!)
         expect([raced.status, (await raced.json()).code]).toEqual([404, "not_found"])
         // The outer transaction rolled back after the locked recheck: the verified proof itself was not spent.
         expect(await replayIds()).toEqual(beforeReplays)
@@ -6556,7 +6567,7 @@ describe("F3C sessions", () => {
       $fail$`)
       await qa(`create trigger ${failFn} before delete on session for each row when (old.id='${failSid}') execute function ${failFn}()`)
       try {
-        const failed = await end({ method: "totp", code: freshCode() }, failSid!)
+        const failed = await end({ method: "totp", code: await freshCode() }, failSid!)
         expect([failed.status, (await failed.json()).code]).toEqual([502, "end_failed"])
         expect((await q<{ id: string }>(`select id from session where id=$1`, [failSid])).length).toBe(1)
         expect(await auditRows("session.ended", failSid!)).toEqual([])
@@ -6564,10 +6575,35 @@ describe("F3C sessions", () => {
         expect(failures).toHaveLength(1)
         expect(failures[0].actor).toBe(`user:${operatorId}`)
         expect(failures[0].detail).toMatchObject({ userId: targetId, sessionId: failSid })
-        expect(String(failures[0].detail.reason)).toContain("f3c-delete-blocked")
+        // Provider error text is never persisted (it can carry query or credential fragments).
+        expect(JSON.stringify(failures[0].detail)).not.toContain("f3c-delete-blocked")
+        expect(await auditRows("session.end_requested", failSid!)).toHaveLength(1)
       } finally {
         await qa(`drop trigger if exists ${failFn} on session`).catch(() => {})
         await qa(`drop function if exists ${failFn}()`).catch(() => {})
+      }
+
+      // The ended row is lost after the provider deleted the session: the intent row committed with the spend survives.
+      const lostSid = await signInNewSession(targetEmail, targetId)
+      const lostFn = `noov_f3c_lost_${hex}`
+      await qa(`create or replace function ${lostFn}() returns trigger language plpgsql as $lost$
+        begin
+          raise exception 'f3c-audit-lost';
+        end
+      $lost$`)
+      await qa(`create trigger ${lostFn} before insert on acl_audit for each row
+        when (new.what='session.ended' and new.detail->>'sessionId'='${lostSid}') execute function ${lostFn}()`)
+      try {
+        const lost = await end({ method: "totp", code: await freshCode() }, lostSid!)
+        expect(lost.status).toBeGreaterThanOrEqual(500)
+        expect(await q(`select id from session where id=$1`, [lostSid])).toEqual([])
+        expect(await auditRows("session.ended", lostSid!)).toEqual([])
+        const intent = await auditRows("session.end_requested", lostSid!)
+        expect(intent).toHaveLength(1)
+        expect(intent[0].actor).toBe(`user:${operatorId}`)
+      } finally {
+        await qa(`drop trigger if exists ${lostFn} on acl_audit`).catch(() => {})
+        await qa(`drop function if exists ${lostFn}()`).catch(() => {})
       }
     } finally {
       await q(`delete from verification where identifier=$1 or starts_with(identifier,$2)`, [`noov:step-up-attempt:${operatorId}`, `noov:step-up-used:${operatorId}:`])
