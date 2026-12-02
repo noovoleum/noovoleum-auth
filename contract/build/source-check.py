@@ -39,6 +39,16 @@ def check_workflows(ci, dev, prod):
     assert "${{ github.workflow }}-gate-${{ github.event.pull_request.number || github.sha }}" in ci
     assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in ci
     assert ci.index('generated.py snapshot') < ci.index('bun install')
+    # CONSOLE §5 route inventory gate: regenerate, then refuse any diff, in server-web after its install.
+    routes_gate = ('      - name: Route inventory is current\n        run: |\n          set -euo pipefail\n'
+                   '          bun contract/build/routes.ts\n          git ls-files --error-unmatch contract/routes.json\n          git diff --exit-code contract/routes.json\n'
+                   '      - name: Typecheck full server and web\n')
+    web = ci[ci.index('\n  server-web:\n'):ci.index('\n  server-proofs:\n')]
+    assert web.count(routes_gate) == 1 and web.index('Install full repository') < web.index(routes_gate), 'route gate must run in server-web after its install'
+    step = ci[ci.index('      - name: Route inventory is current\n'):]
+    step = step[:step.index('\n      - ', 1) + 1]
+    assert step + '      - name: Typecheck full server and web\n' == routes_gate, 'route inventory step must be exactly the pinned block'
+    assert ci.count(routes_gate) == 1 and ci.count('contract/build/routes.ts') == 1 and ci.index('Install full repository') < ci.index(routes_gate)
     for name in ('consumers', 'server-web', 'server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})', 'container (${{ matrix.arch }})', 'hygiene'):
         assert 'name: ' + name in ci
     assert re.search(r'(?m)^        include:\n          - arch: arm64\n            runner: ubuntu-24.04-arm\n', ci)
@@ -122,6 +132,11 @@ def main():
     reject(check_workflows, ci, dev, prod.replace('cancel-in-progress: false', 'cancel-in-progress: true'))
     reject(check_workflows, ci.replace('  hygiene:\n', "  hygiene:\n    env:\n      T: ${{ secrets['PAT_TOKEN'] }}\n", 1), dev, prod)
     reject(check_workflows, ci.replace('  hygiene:\n', '  hygiene:\n    permissions:\n      packages: write\n', 1), dev, prod)
+    reject(check_workflows, ci.replace('          bun contract/build/routes.ts\n          git ls-files --error-unmatch contract/routes.json\n          git diff --exit-code contract/routes.json\n', '', 1), dev, prod)
+    reject(check_workflows, ci.replace('          git diff --exit-code contract/routes.json\n', '', 1), dev, prod)
+    gate = ci[ci.index('      - name: Route inventory is current\n'):ci.index('      - name: Build full server and web\n')]
+    moved = ci.replace(gate, '', 1)
+    reject(check_workflows, moved.replace('\n  container:\n', '\n' + gate.rstrip('\n') + '\n  container:\n', 1), dev, prod)
     proofs = (root / 'test/proofs.test.ts').read_text()
     launch = next(l for l in proofs.splitlines() if 'await sh(["docker", "run"' in l)
     assert launch.count('PG_IMAGE') == 2 and 'postgres:16' not in launch
@@ -167,7 +182,7 @@ def main():
     assert "'pg_isready', '-h', '127.0.0.1'" in container_source
     assert 'const PROOF_TMP = resolve(process.env.TMPDIR ?? tmpdir())' in proofs
     assert '${PROOF_TMP}/noov-registry-' in proofs and '${PROOF_TMP}/noov-engine-live-' in proofs
-    print('SOURCE_CONTRACT_PASS: workflows/privacy/Python syntax; engine snapshot positive + 3 negatives')
+    print('SOURCE_CONTRACT_PASS: workflows/privacy/route-inventory gate/Python syntax; engine snapshot positive + 3 negatives')
 
 
 if __name__ == '__main__':
