@@ -5683,6 +5683,15 @@ describe("F4 audit", () => {
     const digest = createHmac("sha1", key(encoded)).update(counter).digest()
     return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
   }
+  // A spent code is refused as a replay for 3 minutes, so a proof that needs a code its earlier proofs did not spend asks
+  // for one here. The latest period comes first: its code stays inside the verifier's ±1 window for at least 60 s.
+  const spent = new Set<string>()
+  const unspentTotp = (encoded: string) => {
+    const now = Math.floor(Date.now() / 30_000)
+    const period = [now + 1, now, now - 1].find((p) => !spent.has(`${encoded}:${p}`))!
+    spent.add(`${encoded}:${period}`)
+    return totp(encoded, period)
+  }
   const enrolTotp = async (jar: Jar) => {
     const enable = await req(host(), "/api/auth/two-factor/enable", { method: "POST", jar, headers: { ...json(0), origin: `http://${host()}` }, body: JSON.stringify({ password: PW }) })
     expect(enable.status).toBe(200)
@@ -5827,7 +5836,7 @@ describe("F4 audit", () => {
     try {
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
       const exportPath = `/v1/audit/export?${new URLSearchParams({ q: detailEmail })}`
-      const blocked = await postExport(exporterJar, exportPath, { method: "totp", code: totp(exporterSecret, Math.floor(Date.now() / 30_000) + 1) })
+      const blocked = await postExport(exporterJar, exportPath, { method: "totp", code: unspentTotp(exporterSecret) })
       expect(blocked.status).toBe(200)
       expect(await blocked.text()).not.toContain(marker)
     } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
@@ -5922,10 +5931,9 @@ describe("F4 audit", () => {
     const attempts = async () => (await q<{ value: string }>(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${exporterId}`]))[0]?.value ?? "0"
     try {
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
-      // One code serves every refused request and the final control, so start early in a period: the code from the
-      // previous period then stays inside the verifier's ±1 window for the whole test (R-pr70-r3 TOTP rollover).
-      if (Date.now() % 30_000 > 15_000) await Bun.sleep(30_000 - (Date.now() % 30_000) + 50)
-      const period = Math.floor(Date.now() / 30_000)
+      // One unspent code serves every refused request and then the control, proving the refusals neither spent nor
+      // counted it. It stays valid for at least 60 s, the proof timeout (R-pr70-r4).
+      const code = unspentTotp(exporterSecret)
       const before = await attempts()
       const yearCursor = Buffer.from(JSON.stringify(["0000-01-01T00:00:00.000000Z", "1"])).toString("base64url")
       const invalid: Array<[Record<string, string>, string]> = [
@@ -5944,12 +5952,12 @@ describe("F4 audit", () => {
       for (const path of ["/v1/audit/export", `/v1/orgs/${nusantara}/audit/export`]) {
         for (const [params, code] of invalid) {
           const qs = new URLSearchParams(params).toString()
-          const r = await postExport(exporterJar, `${path}${qs ? `?${qs}` : ""}`, { method: "totp", code: totp(exporterSecret, period - 1) })
+          const r = await postExport(exporterJar, `${path}${qs ? `?${qs}` : ""}`, { method: "totp", code })
           expect([r.status, (await r.json()).code]).toEqual([400, code])
         }
       }
       expect(await attempts()).toBe(before)
-      const valid = await postExport(exporterJar, `/v1/audit/export?${new URLSearchParams({ action: marker })}`, { method: "totp", code: totp(exporterSecret, period - 1) })
+      const valid = await postExport(exporterJar, `/v1/audit/export?${new URLSearchParams({ action: marker })}`, { method: "totp", code })
       expect(valid.status).toBe(200)
     } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
   })

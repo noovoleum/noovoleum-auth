@@ -185,35 +185,52 @@ export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: stri
   return { kind: "rows", rows: rows.slice(0, 10_000) }
 }
 
-// Every `@` before a dotted (or bracketed) domain is an address. A domain label is any run of non-delimiters, so no Unicode
-// letter, combining mark or invisible character can take a domain out of the match: its local part is everything
-// back to whitespace, `@` or a list/angle delimiter, so apostrophes, stars and quotes inside it are masked with the rest.
-// A quote anywhere except as one balanced pair around the whole local part means a quoted local part may run back across
-// whitespace we cannot bound (`"john doe"@x`, `"a\"b"@x`, `o'brien@x`): the whole value is redacted.
-const EMAIL = /([^\s<>()[\],;@]*)@(\[[^\]\s]+\]|[^\s<>()[\],;@"'.]+(?:\.[^\s<>()[\],;@"'.]+)+)/gu
+// Every `@` with text after it is an address: its local part is everything back to whitespace, `@` or a list/angle
+// delimiter (apostrophes, stars and quotes included) and is masked to its first character. The domain is shown and
+// needs no dot, so no Unicode, invisible character or IDN separator can take an address out of the match.
+// The whole value is redacted when an address cannot be bounded: a quote anywhere except as one balanced pair around
+// the whole local part (`"john doe"@x`, `"a\"b"@x`, `o'brien@x`), or a domain run straight into the next `@`
+// (`a@x.io:owner=bob@y.io`), where the next local part was swallowed by this domain.
+const EMAIL = /([^\s<>()[\],;@]*)@(\[[^\]\s]+\]|[^\s<>()[\],;@"']+)/gu
 const WRAPPED = /^(["'])[^"']*\1$/
 const maskEmails = (s: string) => {
+  if (!s.includes("@")) return s
   let open = false
-  const out = s.replace(EMAIL, (_m, local: string, domain: string) => {
-    if (/["']/.test(local) && !WRAPPED.test(local)) open = true
+  const out = s.replace(EMAIL, (m: string, local: string, domain: string, at: number) => {
+    if ((/["']/.test(local) && !WRAPPED.test(local)) || s[at + m.length] === "@") open = true
     return local ? `${local[0]}***@${domain}` : `@${domain}`
   })
   return open ? "[redacted]" : out
 }
-// ponytail: each hex/colon/dot run is searched exhaustively: the longest substring (up to 45 chars, the longest textual
-// IP) that isIP accepts is masked, then both sides are searched again. No label, port, bracket or punctuation can hide an
-// address, and longest-first keeps `addr:::1` whole instead of splitting off a bare `::`. The price is false positives
-// in the safe direction (`std::fmt` -> `std::xmt`); a real tokenizer is only worth it if that bites.
+// In each hex/colon/dot run, every start position is tested for the longest substring (up to 45 chars, the longest
+// textual IP) that isIP accepts. Overlapping addresses merge into one span, which is replaced by the masked form of the
+// address it starts with, so no address survives whole or in part, however runs overlap (`1.2.3.4.25` -> `1.2.3.x`,
+// `addr:::1` -> `addr::x`). Linear: at most 44 isIP calls per character. False positives go the safe way
+// (`std::fmt` -> `std::xmt`).
 const IP_RUN = /[0-9A-Fa-f:.]+/g
 const maskIp = (ip: string) => isIP(ip) === 4 ? `${ip.slice(0, ip.lastIndexOf("."))}.x` : `${ip.split(":", 1)[0]}::x`
-const maskRun = (run: string): string => {
-  for (let len = Math.min(run.length, 45); len > 1; len--)
-    for (let i = 0; i + len <= run.length; i++)
-      if (isIP(run.slice(i, i + len))) return maskRun(run.slice(0, i)) + maskIp(run.slice(i, i + len)) + maskRun(run.slice(i + len))
-  return run
+const longestIp = (run: string, i: number) => {
+  for (let len = Math.min(run.length - i, 45); len > 1; len--) if (isIP(run.slice(i, i + len))) return len
+  return 0
+}
+const maskRun = (run: string) => {
+  let out = "", i = 0
+  while (i < run.length) {
+    const len = longestIp(run, i)
+    if (!len) { out += run[i++]; continue }
+    let end = i + len
+    for (let j = i + 1; j < end; j++) end = Math.max(end, j + longestIp(run, j))
+    out += maskIp(run.slice(i, i + len))
+    i = end
+  }
+  return out
 }
 const maskIps = (s: string) => s.replace(IP_RUN, maskRun)
-const maskString = (s: string) => maskIps(maskEmails(s))
+// ponytail: work is bounded per value, not per response: a value longer than MASK_LIMIT is redacted unread, so one value
+// costs at most ~90k isIP calls and a quadratic regex miss over 2 KB. A response budget is only worth it if audit rows
+// ever carry many long attacker-shaped values.
+const MASK_LIMIT = 2048
+const maskString = (s: string) => s.length > MASK_LIMIT ? "[redacted]" : maskIps(maskEmails(s))
 export function maskPii(value: unknown): unknown {
   if (typeof value === "string") return maskString(value)
   if (Array.isArray(value)) return value.map(maskPii)

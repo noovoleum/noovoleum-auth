@@ -7,9 +7,9 @@ const forms: Array<[string, string]> = [
   ["compact ip:2001:db8::1", "compact ip:2001::x"],
   ["bracket [2001:db8::abcd]:443", "bracket [2001::x]:443"],
   ["sentence from fe80::1.", "sentence from fe80::x."],
-  ["addr:::1", "addr:::x"],
+  ["addr:::1", "addr::x"],
   ["prefixed ip:fe80::1", "prefixed ip:fe80::x"],
-  ["trailing peer:2001:db8:::", "trailing peer:2001::x:"],
+  ["trailing peer:2001:db8:::", "trailing peer:2001::x"],
   ["v4 (10.0.0.1)", "v4 (10.0.0.x)"],
   ["port peer_203.0.113.45:443", "port peer_203.0.113.x:443"],
   ["glued ip1.2.3.4", "glued ip1.2.3.x"],
@@ -32,6 +32,13 @@ const forms: Array<[string, string]> = [
   ["zero-width user@ex\u200bample.com", "zero-width u***@ex\u200bample.com"],
   ["sentence mail devi@x.io.", "sentence mail d***@x.io."],
   ["unicode-local ä.b@x.io", "unicode-local ä***@x.io"],
+  ["overlap 1.2.3.4.25", "overlap 1.2.3.x"],
+  ["chain 1.2.3.4.5.6.7.8", "chain 1.2.3.x"],
+  ["glued-mail alice@x.io:owner=bob@y.io", "[redacted]"],
+  ["bom user@ex\ufeffample.com", "bom u***@ex\ufeffample.com"],
+  ["ideographic user@example\u3002com", "ideographic u***@example\u3002com"],
+  ["dotless ops@localhost", "dotless o***@localhost"],
+  ["long " + "a".repeat(2048), "[redacted]"],
 ]
 
 test("audit PII masker covers IP and email forms in values, arrays and keys", () => {
