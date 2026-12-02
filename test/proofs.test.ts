@@ -6339,3 +6339,122 @@ describe("F2A owner invariant", () => {
     expect(await probe([u.id])).toEqual(before)
   }, 90_000)
 })
+
+describe("F3C sessions", () => {
+  test("platform sessions list hides PII without audit PII authority, keyset-pages, and ending a session is step-up gated and audited", async () => {
+    const hex = randomBytes(4).toString("hex")
+    const host = A_HOST, pin = await ORG("noovoleum")
+    const operatorEmail = `raisal.f3c.${hex}@noovoleum.test`
+    const targetEmail = `budi.f3c.${hex}@nusantara.test`
+    const operatorId = await cli("user", operatorEmail, "Raisal Wardana")
+    const targetId = await cli("user", targetEmail, "Budi Santoso")
+    const orgSlug = `f3c-nusantara-${hex}`
+    const orgId = await cli("org", orgSlug, "Nusantara Sessions", targetEmail)
+    const operatorMember = await cli("member", "noovoleum", operatorEmail, "member")
+    const ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    const ceilingObject = (extra: Record<string, string[]> = {}) => {
+      const grouped = Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([resource, rows]) => [resource, rows!.map((r) => r.action)]))
+      for (const [resource, actions] of Object.entries(extra)) grouped[resource] = [...new Set([...(grouped[resource] ?? []), ...actions])].sort()
+      return JSON.stringify(grouped)
+    }
+    const role = async (name: string) => qa(`update member set role=$2 where id=$1`, [operatorMember, name])
+    const write = (path: string, body: unknown, jar: Jar, method = "POST") => req(host, path, {
+      jar, method, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body),
+    })
+    const sessionList = async (jar: Jar, after = "") => {
+      const r = await req(host, `/v1/engine/sessions${after ? `?after=${encodeURIComponent(after)}` : ""}`, { jar })
+      expect(r.status).toBe(200)
+      return await r.json() as { items: any[]; next: string | null }
+    }
+    try {
+      await cli("ceiling", orgSlug, JSON.stringify({ "nexus:box": ["read"] }))
+      // Enough independent rows to prove the keyset boundary; they are fixture rows, not browser cookies.
+      await qa(`insert into session(id,token,"userId","expiresAt","createdAt","updatedAt")
+        select 'f3c-'||$1||'-'||g, 'f3c-token-'||$1||'-'||g, $2, now()+interval '7 days',
+          now()-interval '1 hour'-(g*interval '1 minute'), now()-interval '1 hour'-(g*interval '1 minute')
+        from generate_series(1,52) g`, [hex, targetId])
+      const targetJar = await signIn(host, targetEmail)
+      const issued = await login(targetJar, nexus, host)
+      const sid = decodeJwt(issued.id_token).sid as string
+      expect(sid).toBeTruthy()
+      await qa(`update session set "ipAddress"=$2,"userAgent"=$3 where id=$1`, [sid, "203.0.113.8", "F3C proof browser"])
+      const auditRows = () => q<any>(`select actor,detail from acl_audit where what='session.ended' and detail->>'sessionId'=$1 order by at`, [sid])
+
+      const operatorJar = await signIn(host, operatorEmail)
+      const beforeRole = await req(host, "/v1/engine/sessions", { jar: operatorJar })
+      expect([beforeRole.status, (await beforeRole.json()).code]).toEqual([403, "forbidden"])
+      const enroll = await write("/api/auth/two-factor/enable", { password: PW }, operatorJar)
+      expect(enroll.status).toBe(200)
+      const enrollment = await enroll.json()
+      const encoded = new URL(enrollment.totpURI).searchParams.get("secret")!
+      const key = Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
+      const totp = (period = Math.floor(Date.now() / 30_000)) => {
+        const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+        const digest = createHmac("sha1", key).update(counter).digest()
+        return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+      }
+      const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+      const verified = await req(host, "/api/auth/two-factor/verify-totp", {
+        jar: operatorJar, method: "POST", headers: { ...json(0), origin: `http://${host}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code: totp() }),
+      })
+      expect(verified.status).toBe(200)
+      await cli("ceiling", "noovoleum", ceilingObject({ "auth:session": ["read", "revoke"], "auth:audit.pii": ["read"] }))
+      await role("platform_admin")
+
+      const badCursor = await req(host, "/v1/engine/sessions?after=not-a-cursor", { jar: operatorJar })
+      expect([badCursor.status, (await badCursor.json()).code]).toEqual([400, "invalid_cursor"])
+      const first = await sessionList(operatorJar)
+      expect(first.items).toHaveLength(50)
+      expect(first.next).toBeTruthy()
+      const second = await sessionList(operatorJar, first.next!)
+      expect(second.items.length).toBeGreaterThan(0)
+      const ids = new Set(first.items.map((row) => row.id))
+      expect(second.items.some((row) => ids.has(row.id))).toBe(false)
+      const newer = (a: any, b: any) => new Date(a.created_at) > new Date(b.created_at) ||
+        (new Date(a.created_at).getTime() === new Date(b.created_at).getTime() && a.id > b.id)
+      expect(newer(first.items.at(-1), second.items[0]) || first.items.at(-1).id === second.items[0].id).toBe(true)
+      const hidden = first.items.find((row) => row.id === sid) ?? second.items.find((row) => row.id === sid)
+      expect(hidden).toBeTruthy()
+      expect(hidden.user).toMatchObject({ id: targetId, name: "Budi Santoso" })
+      expect(hidden.user).not.toHaveProperty("email")
+      expect(hidden).not.toHaveProperty("ip_address")
+      expect(hidden).not.toHaveProperty("user_agent")
+      expect(hidden.apps).toEqual(expect.arrayContaining([expect.objectContaining({ id: "nexus" })]))
+
+      await role("platform_security")
+      const shownPage = await sessionList(operatorJar)
+      const shown = shownPage.items.find((row) => row.id === sid)
+      expect(shown).toMatchObject({ ip_address: "203.0.113.8", user_agent: "F3C proof browser" })
+
+      const end = (body: unknown) => write(`/v1/engine/sessions/${sid}/end`, body, operatorJar)
+      await role("platform_auditor")
+      const incapable = await end({ method: "totp", code: "000000" })
+      expect([incapable.status, (await incapable.json()).code]).toEqual([403, "forbidden"])
+      await role("platform_admin")
+      const noStepUp = await end({})
+      expect([noStepUp.status, (await noStepUp.json()).code]).toEqual([403, "step_up_required"])
+      expect(await auditRows()).toEqual([])
+
+      const code = totp()
+      const invalid = await end({ method: "totp", code, extra: true })
+      expect([invalid.status, (await invalid.json()).code]).toEqual([400, "invalid_request"])
+      // The 400 was evaluated before step-up: the same proof still authorizes the correctly formed request.
+      const done = await end({ method: "totp", code })
+      expect(done.status).toBe(200)
+      expect(await done.json()).toEqual({ ok: true, failed: 0 })
+      expect((await req(host, "/v1/me", { jar: targetJar })).status).toBe(401)
+      expect(await q(`select id from session where id=$1`, [sid])).toEqual([])
+      expect((await token(nexus, { grant_type: "refresh_token", refresh_token: issued.refresh_token, resource: AUD })).body.error).toBe("invalid_grant")
+      const rows = await auditRows()
+      expect(rows).toHaveLength(1)
+      expect(rows[0].actor).toBe(`user:${operatorId}`)
+      expect(rows[0].detail).toMatchObject({ userId: targetId, sessionId: sid })
+      expect(rows[0].detail.apps).toContain("nexus")
+    } finally {
+      await q(`delete from verification where identifier=$1 or starts_with(identifier,$2)`, [`noov:step-up-attempt:${operatorId}`, `noov:step-up-used:${operatorId}:`])
+      await qa(`delete from member where id=$1`, [operatorMember]).catch(() => {})
+      await qa(`delete from member where "organizationId"=$1`, [orgId]).catch(() => {})
+      await qa(`delete from organization where id=$1`, [orgId]).catch(() => {})
+      await cli("ceiling", "noovoleum", ceilingObject())
+    }
+  }, 180_000)})

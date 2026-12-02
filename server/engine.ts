@@ -216,6 +216,53 @@ async function endSessions(tokens: string[]) {
   }
   return {ok: failed===0, failed}
 }
+
+type SessionApp = { id: string; title: string; client_id: string; expires_at: Date | null }
+/** Live OAuth grants hanging off browser sessions, keyed by session id. Generic clients keep their client id as the label. */
+async function sessionApps(c: Reader, sids: string[]) {
+  const map = new Map<string, SessionApp[]>()
+  if (!sids.length) return map
+  const { rows } = await c.query<SessionApp & { session_id: string }>(`
+    select x.session_id, coalesce(a.app,x.client_id) id,
+      coalesce(a.display_name_override,a.manifest->>'display_name',a.app,x.client_id) title,
+      x.client_id, max(x.expires_at) expires_at
+    from (
+      select "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at from "oauthRefreshToken"
+      where "sessionId" = any($1::text[]) and revoked is null and ("expiresAt" is null or "expiresAt" > now())
+      union all
+      select "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at from "oauthAccessToken"
+      where "sessionId" = any($1::text[]) and revoked is null and ("expiresAt" is null or "expiresAt" > now())
+    ) x
+    left join acl_app a on a.client_id = x.client_id
+    group by x.session_id, x.client_id, a.app, a.display_name_override, a.manifest
+    order by x.session_id, title`, [sids])
+  for (const row of rows) {
+    const { session_id, ...app } = row
+    map.set(session_id, [...(map.get(session_id) ?? []), app])
+  }
+  return map
+}
+
+/** The one console path that ends a browser session by row id. `userId` is present only on the older per-user URL;
+ *  the platform sessions page reaches the same checks with the session id alone. */
+async function revokeSession(actor: string, operatorSid: string, userId: string | null, sid: string, method: unknown, code: unknown) {
+  const verify = await stepUp(actor, operatorSid, "auth:session:revoke", method, code)
+  const target = await transaction(async (c) => {
+    await verify(c)
+    const params = userId ? [sid, userId] : [sid]
+    const { rows: [row] } = await c.query<{ token: string; user_id: string }>(
+      `select token,"userId" user_id from session where id=$1${userId ? ` and "userId"=$2` : ""}`, params)
+    if (!row) return err(404, "not_found")
+    if (actor === row.user_id || hasStaffRole((await pinnedRole(c, row.user_id))?.role ?? "")) return err(403, "protected_user")
+    const apps = (await sessionApps(c, [sid])).get(sid) ?? []
+    // The provider delete must stay outside the ACL lock (its hooks may perform network I/O). This row records the
+    // authorized revocation in the transaction that spends the step-up proof and binds the target row.
+    await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.ended",
+      JSON.stringify({ sessionId: sid, userId: row.user_id, apps: apps.map((app) => app.id) })])
+    return row
+  })
+  return reply(await endSessions([target.token]))
+}
 async function policyAdmin(user: string, org: string, c: Reader) {
   if (!await activeUser(user,c)) return err(403,"forbidden")
   if (org === await platformOrgId(c) || !(await chains([org], c)).get(org)?.eligible) return err(403, "forbidden")
@@ -322,8 +369,9 @@ async function consumer(r: Request, parts: string[], u: URL) {
 }
 
 /** The engine actions that carry a step-up code: ending a session, the developer toggle, suspend and reactivate. */
-const stepUpRoute = (method: string, p: string[]) => p[0] === "users" && ((method === "POST" && p.length === 4 && p[2] === "sessions")
-  || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer"))))
+const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((method === "POST" && p.length === 4 && p[2] === "sessions")
+  || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer")))))
+  || (p[0] === "sessions" && method === "POST" && p.length === 3 && p[2] === "end")
 
 export async function engine(r: Request) {
   const cookies: string[] = []
@@ -434,19 +482,55 @@ export async function engine(r: Request) {
           return err(404,"not_found")
         })
       }
+      if (p[0] === "sessions" && p.length === 1 && r.method === "GET") {
+        return readSnapshot(async (c) => {
+          if (!await platformCapability(s.userId,"auth:session:read",c)) return err(403,"forbidden")
+          const after = u.searchParams.get("after")
+          let created: string | null = null, afterId: string | null = null
+          if (after !== null) {
+            try {
+              if (after.length > 200) throw new Error()
+              const parsed = JSON.parse(Buffer.from(after,"base64url").toString())
+              if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || typeof parsed[1] !== "string"
+                || !/^\d{1,10}(\.\d{1,6})?$/.test(parsed[0]) || !ID.test(parsed[1])) throw new Error()
+              ;[created,afterId] = parsed
+            } catch { return err(400,"invalid_cursor") }
+          }
+          const pii = await platformCapability(s.userId,"auth:audit.pii:read",c)
+          const params = created ? [created,afterId] : []
+          const where = created ? ` and (s."createdAt",s.id) < (to_timestamp($1::double precision),$2)` : ""
+          const { rows } = await c.query<any>(`
+            select s.id, s."userId" user_id, u.name user_name,
+              extract(epoch from s."createdAt")::text created_key, s."createdAt" created_at, s."expiresAt" expires_at
+              ${pii ? `,s."ipAddress" ip_address, s."userAgent" user_agent` : ""}
+            from session s join "user" u on u.id = s."userId"
+            where s."expiresAt" > now()${where}
+            order by s."createdAt" desc, s.id desc limit 51`, params)
+          const page = rows.slice(0,50)
+          const next = rows.length > 50 ? Buffer.from(JSON.stringify([page[49]!.created_key,page[49]!.id])).toString("base64url") : null
+          const apps = await sessionApps(c,page.map((row) => row.id))
+          const pin = await platformOrgId(c)
+          const staff = pin && page.length ? (await c.query<{ userId: string; role: string }>(
+            `select "userId",role from member where "organizationId"=$1 and "userId" = any($2::text[])`,
+            [pin,page.map((row) => row.user_id)])).rows : []
+          const protectedUsers = new Set([s.userId,...staff.filter((row) => hasStaffRole(row.role)).map((row) => row.userId)])
+          return reply({ items: page.map((row) => {
+            const item: any = { id: row.id, user: { id: row.user_id, name: row.user_name }, created_at: row.created_at,
+              expires_at: row.expires_at, apps: apps.get(row.id) ?? [], protected_user: protectedUsers.has(row.user_id), current: row.id === s.id }
+            if (pii) { item.ip_address = row.ip_address ?? null; item.user_agent = row.user_agent ?? null }
+            return item
+          }), next })
+        })
+      }
+      if (p[0] === "sessions" && p.length === 3 && p[2] === "end" && r.method === "POST") {
+        const [,sid] = p
+        if (!sid || !ID.test(sid) || Object.keys(b).some((k) => !["method","code"].includes(k))) return err(400,"invalid_request")
+        return revokeSession(s.userId, s.id, null, sid, b.method, b.code)
+      }
       if (p[0] === "users" && p.length === 4 && p[2] === "sessions" && r.method === "POST") {
         const [,id,,sid] = p
         if (!id || !sid || !ID.test(id) || !ID.test(sid) || Object.keys(b).some((k) => !["method","code"].includes(k))) return err(400,"invalid_request")
-        const actor = s.userId
-        const verify = await stepUp(actor,s.id,"auth:session:revoke",b.method,b.code)
-        const token = await transaction(async (c) => {
-          await verify(c)
-          if (actor===id || hasStaffRole((await pinnedRole(c,id))?.role ?? "")) return err(403,"protected_user")
-          const {rows:[target]} = await c.query<{token: string}>(`select token from session where id=$1 and "userId"=$2`,[sid,id])
-          if (!target) return err(404,"not_found")
-          return target.token
-        })
-        return reply(await endSessions([token]))
+        return revokeSession(s.userId, s.id, id, sid, b.method, b.code)
       }
       if (p[0] === "users" && p.length === 3 && p[2] === "developer" && r.method === "PATCH") {
         const id = p[1], actor = s.userId
@@ -494,7 +578,7 @@ export async function engine(r: Request) {
           if (!item) return err(404,"not_found")
           if (isUser) {
             const memberships = (await c.query(`select o.id,o.name,m.role from member m join organization o on o.id=m."organizationId" where m."userId"=$1 order by o.name,o.id limit 101`,[id])).rows
-            const sessions = await platformCapability(actor,"auth:session:read",c) ? (await c.query(`select id,"createdAt" created_at,"expiresAt" expires_at from session where "userId"=$1 and "expiresAt">now() order by "expiresAt" desc limit 50`,[id])).rows : null
+            const sessions = await platformCapability(s.userId,"auth:session:read",c) ? (await c.query(`select id,"createdAt" created_at,"expiresAt" expires_at from session where "userId"=$1 and "expiresAt">now() order by "expiresAt" desc limit 50`,[id])).rows : null
             const staffRole = (await pinnedRole(c,id))?.role ?? ""
             const protected_user = id===actor || hasStaffRole(staffRole)
             return reply({ ...item, protected_user, developer: roleTokens(staffRole).some((role)=>role==="platform_developer"),
