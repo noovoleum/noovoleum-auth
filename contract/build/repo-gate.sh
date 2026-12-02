@@ -2,13 +2,13 @@
 set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/go/bin:$PATH"
 cd "$HOME/ws/noov-auth-clients"
-# Isolated newer Bun: root lockfile v2 is not readable by the host's Bun 1.3.5.
-mkdir -p "$HOME/.cache/noov-clients-bun"
-if [ ! -x "$HOME/.cache/noov-clients-bun/package/bin/bun" ]; then
- timeout 120 curl -fLsS https://registry.npmjs.org/@oven/bun-linux-x64/-/bun-linux-x64-1.4.4.tgz -o "$HOME/.cache/noov-clients-bun/bun.tgz"
- tar -xzf "$HOME/.cache/noov-clients-bun/bun.tgz" -C "$HOME/.cache/noov-clients-bun"
-fi
-export PATH="$HOME/.cache/noov-clients-bun/package/bin:$PATH"
+# Reuse the CI bootstrap so the builder and container use the same Bun release.
+export RUNNER_TEMP="$HOME/.cache/noov-auth-repo-gate"
+export GITHUB_PATH="$RUNNER_TEMP/tool-paths"
+mkdir -p "$RUNNER_TEMP"
+: > "$GITHUB_PATH"
+bash contract/build/ci-tools.sh bun
+export PATH="$RUNNER_TEMP/auth-tools/bin:$PATH"
 timeout 180 bun install --frozen-lockfile
 timeout 180 bun run typecheck
 timeout 180 bun run build

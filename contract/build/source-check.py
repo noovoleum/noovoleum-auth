@@ -132,7 +132,7 @@ def main():
     assert launch.count('PG_IMAGE') == 2 and 'postgres:16' not in launch
     assert 'DB_POOL_MAX: "2"' in proofs and 'listener replacement missing' in proofs
     docker = (root / 'Dockerfile').read_text()
-    assert 'FROM --platform=$BUILDPLATFORM oven/bun:1.4.4@sha256:' in docker
+    assert 'FROM --platform=$BUILDPLATFORM oven/bun:1.4.5@sha256:' in docker
     runtime = docker.split('FROM node:24-alpine@sha256:')[1]
     assert not re.search(r'^RUN ', runtime, re.M) and 'USER node' in runtime
     assert '/app/dist ./dist' in runtime and "find dist -name '*.node'" in docker
