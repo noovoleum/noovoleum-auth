@@ -4,7 +4,7 @@ import { auth, emailFrom, sendCode } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES } from "./acl.ts"
 import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
-import { issuer, origin, signNotification } from "./keys.ts"
+import { addKey, issuer, listKeys, origin, signNotification } from "./keys.ts"
 import { fetchRegistry, registryTarget } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
@@ -78,7 +78,7 @@ const pinnedRole = async (c: Reader, user: string) => {
 // One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
 // POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
 // step-up token or a trusted-device cookie.
-const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage"]
+const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:system:manage"]
 async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown) {
   const permissions = Array.isArray(required) ? required : [required]
   const authorized = async (c: Reader) => {
@@ -320,9 +320,11 @@ async function consumer(r: Request, parts: string[], u: URL) {
   })
 }
 
-/** The engine actions that carry a step-up code: ending a session, the developer toggle, suspend and reactivate. */
-const stepUpRoute = (method: string, p: string[]) => p[0] === "users" && ((method === "POST" && p.length === 4 && p[2] === "sessions")
-  || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer"))))
+/** The engine actions that carry a step-up code: ending a session, the developer toggle, suspend/reactivate and key rotation. */
+const stepUpRoute = (method: string, p: string[]) =>
+  (p[0] === "users" && ((method === "POST" && p.length === 4 && p[2] === "sessions")
+    || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer")))))
+  || (p[0] === "system" && p.length === 2 && p[1] === "keys" && method === "POST")
 
 export async function engine(r: Request) {
   const cookies: string[] = []
@@ -364,6 +366,33 @@ export async function engine(r: Request) {
         })
       }
       const b = r.method === "GET" || r.method === "DELETE" ? {} : await data(r)
+      if (p[0] === "system") {
+        if (p.length === 1 && r.method === "GET") return readSnapshot(async (c) => {
+          if (!await platformCapability(s.userId, "auth:system:read", c)) return err(403, "forbidden")
+          const [version] = (await c.query<{ version: number | null; checked_at: Date }>(`select case when to_regclass('public.noov_schema_version') is null then null
+            else (select version from noov_schema_version where one) end version, now() checked_at`)).rows
+          const keys = (await listKeys(c)).map(({ public_jwk: _publicJwk, ...key }) => key)
+          return reply({
+            image_sha: [process.env.IMAGE_SHA, process.env.GIT_SHA, process.env.SOURCE_SHA].find((v) => v?.trim())?.trim() ?? null,
+            migration_version: version?.version ?? null,
+            checked_at: version!.checked_at,
+            keys,
+          })
+        })
+        if (!(p.length === 2 && p[1] === "keys" && r.method === "POST")) return err(404, "not_found")
+        // Validate before step-up: malformed input and any client-supplied delay never consume a code or an attempt.
+        if (Object.keys(b).some((k) => !["alg", "method", "code"].includes(k)) || (b.alg !== "ES256" && b.alg !== "RS256")) return err(400, "invalid_request")
+        const verify = await stepUp(s.userId, s.id, "auth:system:manage", b.method, b.code)
+        return transaction(async (c) => {
+          await verify(c)
+          const kid = await addKey(86400, b.alg, c)
+          const key = (await c.query<{ not_before: Date }>(`select not_before from ${b.alg === "RS256" ? "signing_key_rsa" : "signing_key"} where kid=$1`, [kid])).rows[0]!
+          const notBefore = key.not_before instanceof Date ? key.not_before.toISOString() : new Date(key.not_before).toISOString()
+          await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`,
+            [`user:${s.userId}`, "system.key.rotation_scheduled", JSON.stringify({ alg: b.alg, kid, not_before: notBefore, delay_seconds: 86400 })])
+          return reply({ kid, alg: b.alg, not_before: notBefore }, 201)
+        })
+      }
       if (p[0] === "apps") {
         if (!await platform(s.userId, pool,r.method==="GET")) return err(403, "forbidden")
         const app = p[1]

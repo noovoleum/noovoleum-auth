@@ -6,7 +6,7 @@
 import { exportJWK, generateKeyPair, importJWK, SignJWT, type JWK, type JWTPayload } from "jose"
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto"
 import { randomUUID } from "node:crypto"
-import { actorCtx, asActor, pool } from "./db.ts"
+import { actorCtx, asActor, pool, type Reader } from "./db.ts"
 
 export const issuer = process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`
 export const origin = new URL(issuer).origin
@@ -34,16 +34,30 @@ export async function migrateKeys() {
   if (!(await pool.query(`select 1 from signing_key_rsa limit 1`)).rowCount) await addKey(86400, "RS256")
 }
 
-/** Publish a new key of `alg`, eligible for signing `delaySeconds` from now ("rotate key" = 24 h). Returns its kid. */
-export async function addKey(delaySeconds: number, alg: Alg = "ES256") {
+/** Publish a new key of `alg`, eligible for signing `delaySeconds` from now ("rotate key" = 24 h). Returns its kid.
+ *  Writes go through the owner-only database function: the runtime role may schedule a delayed key, never an immediate one. */
+export async function addKey(delaySeconds: number, alg: Alg = "ES256", c?: Reader) {
   if (!Number.isFinite(delaySeconds) || delaySeconds < 0) throw new Error("delay must be >= 0 seconds")
   if (!(alg in TABLE)) throw new Error(`unsupported alg ${alg}`)
   const { publicKey, privateKey } = await generateKeyPair(alg, { extractable: true, ...(alg === "RS256" && { modulusLength: 2048 }) })
   const kid = randomUUID()
   const pub = { ...(await exportJWK(publicKey)), kid, alg, use: "sig" }
   const priv = await symmetricEncrypt({ key: secret(), data: JSON.stringify(await exportJWK(privateKey)) })
-  const insert = () => pool.query(`insert into ${TABLE[alg]} (kid, public_jwk, private_jwk, not_before) values ($1, $2, $3, now() + make_interval(secs => $4))`,
-    [kid, pub, priv, delaySeconds])
+  const write = async (w: Reader) => { await w.query(`select noov_write_signing_key($1,$2,$3,$4,$5)`, [alg, kid, pub, priv, delaySeconds]) }
+  const writeFresh = async () => {
+    const client = await pool.connect()
+    try {
+      await client.query("begin")
+      await write(client)
+      await client.query("commit")
+    } catch (e) {
+      await client.query("rollback").catch(() => undefined)
+      throw e
+    } finally {
+      client.release()
+    }
+  }
+  const insert = async () => { if (c) await write(c); else await writeFresh() }
   // C10 event map: the RSA insert carries its own event name; the caller's actor stays (none -> trigger refuses).
   await (alg === "RS256" ? asActor({ actor: "", ...actorCtx.getStore(), op: "keys.rsa.created" }, insert) : insert())
   return kid
@@ -56,11 +70,34 @@ export async function requireIdTokenKey() {
   throw new Error(`ID_TOKEN_ALG=${ID_TOKEN_ALG} but no eligible ${ID_TOKEN_ALG} signing key: publish one with \`cli key rotate --alg ${ID_TOKEN_ALG}\` >= 24 h before switching`)
 }
 
+export type ListedSigningKey = {
+  alg: Alg
+  kid: string
+  public_jwk: JWK
+  not_before: Date
+  created_at: Date
+  age_seconds: number
+  eligible: boolean
+}
+
+/** Public inventory of both signing-key tables, newest first. Private key material is never selected. */
+export async function listKeys(c: Reader = pool): Promise<ListedSigningKey[]> {
+  const { rows } = await c.query<ListedSigningKey>(`
+    select public_jwk->>'alg' alg, kid, public_jwk, not_before, created_at,
+           floor(greatest(0, extract(epoch from now() - created_at)))::int age_seconds,
+           (not_before <= now()) eligible
+    from (
+      select kid, public_jwk, not_before, created_at from signing_key
+      union all
+      select kid, public_jwk, not_before, created_at from signing_key_rsa
+    ) keys
+    order by created_at desc, kid`)
+  return rows
+}
+
 /** `{issuer}/jwks`: every retained public key of both tables. ponytail: keys are never pruned; add retirement when rotation is automated. */
-export async function jwks() {
-  const { rows } = await pool.query<{ public_jwk: JWK }>(`select public_jwk, created_at from signing_key
-    union all select public_jwk, created_at from signing_key_rsa order by created_at desc`)
-  return { keys: rows.map((r) => r.public_jwk) }
+export async function jwks(c: Reader = pool) {
+  return { keys: (await listKeys(c)).map((r) => r.public_jwk) }
 }
 
 /** §4.5: a compact access token is at most 6144 bytes. Over budget, `orgs` becomes [] + `orgs_overflow: true`; still over

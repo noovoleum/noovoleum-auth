@@ -13,6 +13,8 @@ RUN bun run build && test -s dist/web/index.html && test -s dist/web/scalar.js \
 FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
 ARG SOURCE_SHA
 ARG CREATED
+# The process cannot read its own image labels; carry the same build revision in its environment.
+ENV IMAGE_SHA=$SOURCE_SHA
 LABEL org.opencontainers.image.title="noovoleum-auth" \
       org.opencontainers.image.description="Noovoleum identity and authorization service" \
       org.opencontainers.image.source="https://github.com/noovoleum/noovoleum-auth" \

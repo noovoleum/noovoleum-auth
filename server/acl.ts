@@ -9,6 +9,8 @@ import { migrateEngine } from "./engine-store.ts"
 import { ManifestError } from "./manifest-error.ts"
 
 type Perms = Record<string, string[]>
+/** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
+export const MIGRATION_VERSION = 1
 /** Deferred application approval workflows: no tenant role/template implicitly enables these writes. */
 export const approvalOwnedWrite = (p: string) => /:(?:[^:]*\.)?(?:stations?|pric(?:e|es|ing))(?:\.[^:]*)?:/.test(p) && !/:(read|list|view)$/.test(p)
 
@@ -96,6 +98,10 @@ export async function migrate() {
     alter table acl_app add column if not exists custom_permissions jsonb;
     create table if not exists acl_tombstone (app text not null references acl_app, permission text not null, primary key (app, permission));
     create table if not exists noov_platform (one boolean primary key default true check (one), org_id text not null unique);
+    create table if not exists noov_schema_version (one boolean primary key default true check (one), version integer not null, updated_at timestamptz not null default now());
+    insert into noov_schema_version (one, version) values (true, ${MIGRATION_VERSION})
+      on conflict (one) do update set version = greatest(noov_schema_version.version, excluded.version), updated_at = now()
+      where noov_schema_version.version < excluded.version;
     create table if not exists signing_key (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
       not_before timestamptz not null, created_at timestamptz not null default now());
     create table if not exists signing_key_rsa (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
@@ -128,7 +134,45 @@ export async function migrate() {
     drop trigger if exists noov_key_truncate on signing_key;
     create trigger noov_key_truncate before truncate on signing_key for each statement execute function noov_key_identity();
     drop trigger if exists noov_key_truncate on signing_key_rsa;
-    create trigger noov_key_truncate before truncate on signing_key_rsa for each statement execute function noov_key_identity();`)
+    create trigger noov_key_truncate before truncate on signing_key_rsa for each statement execute function noov_key_identity();
+    -- Runtime-mediated rotation: the only INSERT path executable by the runtime role. Direct table writes stay owner-only
+    -- through noov_key_identity; this SECURITY DEFINER function validates the key shape and refuses a sub-24h delay unless
+    -- the session user is the table owner (the migration/CLI role). private_jwk is the already-encrypted text envelope.
+    create or replace function public.noov_write_signing_key(alg text, kid text, public_jwk jsonb, private_jwk text, delay_seconds integer)
+      returns void language plpgsql security definer
+      set search_path = pg_catalog, pg_temp as $$
+    declare
+      owner oid;
+    begin
+      if alg not in ('ES256', 'RS256') then raise exception 'unsupported signing key algorithm'; end if;
+      if delay_seconds is null or delay_seconds < 0 or delay_seconds > 31536000 then raise exception 'signing key delay out of range'; end if;
+      if kid is null or length(kid) < 8 or length(kid) > 128 then raise exception 'invalid signing key kid'; end if;
+      if private_jwk is null or length(private_jwk) < 16 or length(private_jwk) > 20000 then raise exception 'invalid encrypted private key envelope'; end if;
+      if jsonb_typeof(public_jwk) is distinct from 'object' then raise exception 'public_jwk must be an object'; end if;
+      if public_jwk->>'kid' is distinct from kid or public_jwk->>'alg' is distinct from alg or public_jwk->>'use' is distinct from 'sig'
+        then raise exception 'public_jwk header mismatch'; end if;
+      if public_jwk ? 'd' or public_jwk ? 'p' or public_jwk ? 'q' or public_jwk ? 'dp' or public_jwk ? 'dq' or public_jwk ? 'qi' or public_jwk ? 'oth' or public_jwk ? 'k'
+        then raise exception 'public_jwk contains private material'; end if;
+      if alg = 'ES256' then
+        if public_jwk->>'kty' is distinct from 'EC' or public_jwk->>'crv' is distinct from 'P-256'
+           or jsonb_typeof(public_jwk->'x') is distinct from 'string' or jsonb_typeof(public_jwk->'y') is distinct from 'string'
+          then raise exception 'invalid ES256 public_jwk'; end if;
+        select c.relowner into owner from pg_catalog.pg_class c where c.oid = 'public.signing_key'::pg_catalog.regclass;
+        if delay_seconds < 86400 and pg_catalog.pg_has_role(session_user, owner, 'MEMBER') is not true
+          then raise exception 'runtime key rotation requires a 24 hour delay'; end if;
+        insert into public.signing_key (kid, public_jwk, private_jwk, not_before)
+          values (kid, public_jwk, private_jwk, now() + pg_catalog.make_interval(secs => delay_seconds));
+      else
+        if public_jwk->>'kty' is distinct from 'RSA' or jsonb_typeof(public_jwk->'n') is distinct from 'string' or jsonb_typeof(public_jwk->'e') is distinct from 'string'
+          then raise exception 'invalid RS256 public_jwk'; end if;
+        select c.relowner into owner from pg_catalog.pg_class c where c.oid = 'public.signing_key_rsa'::pg_catalog.regclass;
+        if delay_seconds < 86400 and pg_catalog.pg_has_role(session_user, owner, 'MEMBER') is not true
+          then raise exception 'runtime key rotation requires a 24 hour delay'; end if;
+        insert into public.signing_key_rsa (kid, public_jwk, private_jwk, not_before)
+          values (kid, public_jwk, private_jwk, now() + pg_catalog.make_interval(secs => delay_seconds));
+      end if;
+    end $$;
+    revoke all on function public.noov_write_signing_key(text,text,jsonb,text,integer) from public;`)
   await migrateEngine()
   await pool.query(AUDIT_TRIGGERS)
   // System-owned capabilities are code-defined, never an application-supplied manifest.
@@ -163,7 +207,7 @@ const AUDIT_TRIGGERS = `
   declare a text := coalesce(current_setting('noov.actor', true), '');
   begin
     if a = '' and TG_ARGV[0] = 'privileged' then raise exception 'unattributed write to %', TG_TABLE_NAME; end if;
-    insert into audit_event (tbl, op, actor, operation, row_id) values (TG_TABLE_NAME, TG_OP, nullif(a, ''),
+    insert into public.audit_event (tbl, op, actor, operation, row_id) values (TG_TABLE_NAME, TG_OP, nullif(a, ''),
       nullif(current_setting('noov.op', true), ''), (select coalesce(j->>'id', j->>'org_id', j->>'app', j->>'kid') from (select case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end j) x));
     return null;
   end $$;
@@ -200,8 +244,9 @@ export async function grantRuntime() {
     grant usage on schema public to ${role};
     grant select, insert, update, delete on all tables in schema public to ${role};
     grant usage, select on all sequences in schema public to ${role};
+    grant execute on function public.noov_write_signing_key(text,text,jsonb,text,integer) to ${role};
     revoke update, delete, truncate on audit_event, acl_audit, acl_change from ${role};
-    revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa from ${role};`)
+    revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa, noov_schema_version from ${role};`)
 }
 
 export async function audit(actor: string, what: string, detail: unknown) {

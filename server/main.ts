@@ -87,6 +87,7 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
             platformDeveloper: platform?.role.split(",").some((role) => role.trim() === "platform_developer") ?? false,
             appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
             settingsRead: permissions.has("auth:settings:read"), auditRead: permissions.has("auth:audit:read"),
+            systemRead: permissions.has("auth:system:read"), systemManage: permissions.has("auth:system:manage"),
             orgRead: permissions.has("auth:org:read"), orgManage: permissions.has("auth:org:manage"),
             userRead: permissions.has("auth:user:read"), userManage: permissions.has("auth:user:manage"),
             staffManage: permissions.has("auth:platform.staff:manage"),
