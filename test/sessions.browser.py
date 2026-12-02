@@ -46,8 +46,8 @@ def rows(include_pii, ended=False):
     budi = {"id": "session-budi", "user": {"id": "budi", "name": "Budi Santoso"},
             "created_at": iso(timedelta(hours=-3)), "expires_at": iso(timedelta(days=4)),
             "apps": [
-                {"id": "nexus", "title": "Nexus", "client_id": "nexus-client", "expires_at": iso(timedelta(days=29))},
-                {"id": "partner-portal", "title": "Partner Portal", "client_id": "partner-client", "expires_at": iso(timedelta(minutes=4))},
+                {"id": "nexus", "title": "Nexus", "client_id": "nexus-client", "expires_at": iso(timedelta(days=29)), "grant_ids": ["grant-nexus"]},
+                {"id": "partner-portal", "title": "Partner Portal", "client_id": "partner-client", "expires_at": iso(timedelta(minutes=4)), "grant_ids": ["grant-partner"]},
             ],
             "protected_user": False, "current": False}
     raisal = {"id": "session-raisal", "user": {"id": "raisal", "name": "Raisal Wardana"},
@@ -55,7 +55,7 @@ def rows(include_pii, ended=False):
               "apps": [], "protected_user": True, "current": True}
     devi = {"id": "session-devi", "user": {"id": "devi", "name": "Devi Lestari"},
             "created_at": iso(timedelta(hours=-5)), "expires_at": iso(timedelta(days=2)),
-            "apps": [{"id": "warden", "title": "Warden", "client_id": "warden-client", "expires_at": None}],
+            "apps": [{"id": "warden", "title": "Warden", "client_id": "warden-client", "expires_at": None, "grant_ids": ["grant-warden"]}],
             "protected_user": True, "current": False}
     if include_pii:
         budi.update(ip_address="203.0.113.8", user_agent="Mozilla/5.0 fixture browser")
@@ -95,7 +95,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if method == "GET" and parsed.path == "/v1/engine/sessions":
                     first, second = rows(state["pii"], state["ended"])
                     after = parse_qs(parsed.query).get("after", [""])[0]
-                    return r.fulfill(json={"items": second if after == "cursor-2" else first, "next": None if after == "cursor-2" else "cursor-2"})
+                    return r.fulfill(json={"items": second if after == "cursor-2" else first, "next": None if after == "cursor-2" else "cursor-2", "pii": state["pii"]})
+                if method == "GET" and parsed.path == "/v1/engine/sessions/session-budi":
+                    first, _ = rows(state["pii"], state["ended"])
+                    if state["ended"]:
+                        return r.fulfill(status=404, json={"code": "not_found"})
+                    return r.fulfill(json=first[0])
                 if method == "POST" and parsed.path == "/v1/engine/sessions/session-budi/end":
                     posts.append(r.request.post_data_json)
                     state["ended"] = True
@@ -180,7 +185,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(dialog).to_have_count(0)
             expect(page.get_by_text("Budi Santoso", exact=True)).to_have_count(0)
             expect(page.get_by_text("Raisal Wardana", exact=True)).to_be_visible()
-            assert posts == [{"method": "totp", "code": "123456"}], posts
+            assert posts == [{"expected": ["grant-nexus", "grant-partner"], "method": "totp", "code": "123456"}], posts
             shot("sessions-ended")
 
             ME.pop("sessionRead")

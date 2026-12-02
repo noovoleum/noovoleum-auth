@@ -1,16 +1,18 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Link } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { toast } from "@/components/ui/toast"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { PageHeader, useMe } from "../shell"
 import { ConfirmUserAction } from "./access"
-import { json } from "../directory-data"
+import { ApiError, json } from "../directory-data"
 
-type SessionApp = { id: string; title: string; client_id: string; expires_at: string | null }
+type SessionApp = { id: string; title: string; client_id: string; expires_at: string | null; grant_ids: string[] }
 type SessionRow = {
   id: string
   user: { id: string; name: string }
@@ -22,7 +24,7 @@ type SessionRow = {
   ip_address?: string | null
   user_agent?: string | null
 }
-type Page = { items: SessionRow[]; next: string | null }
+type Page = { items: SessionRow[]; next: string | null; pii: boolean }
 
 const date = (value: string) => new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
 const left = (value: string) => {
@@ -34,6 +36,7 @@ const left = (value: string) => {
   return `in ${Math.max(1, minutes)}m`
 }
 const appLine = (app: SessionApp) => `${app.title}${app.title === app.id ? "" : ` (${app.id})`}`
+const grantIds = (row: SessionRow) => row.apps.flatMap((app) => app.grant_ids).sort()
 
 function Apps({ apps }: { apps: SessionApp[] }) {
   if (!apps.length) return <span className="text-muted-foreground">No app grants</span>
@@ -88,9 +91,53 @@ function SessionCard({ row, pii, canRevoke, userLink, onEnd }: { row: SessionRow
   </section>
 }
 
+function EndSessionDialog({ initial, close }: { initial: SessionRow; close: () => void }) {
+  const cache = useQueryClient()
+  const query = useQuery({
+    queryKey: ["system-session", initial.id],
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+    queryFn: ({ signal }) => json<SessionRow>(`/v1/engine/sessions/${encodeURIComponent(initial.id)}`, { signal }),
+  })
+  const row = query.data
+  const terminal = query.error instanceof ApiError && query.error.status === 404 ? "This session already ended"
+    : row?.current ? "You can’t end the session you’re using here."
+    : row?.protected_user ? "This session belongs to a protected user."
+    : ""
+  const told = useRef(false)
+  useEffect(() => {
+    if (!terminal || told.current) return
+    told.current = true
+    toast.info(terminal)
+    close()
+    void cache.invalidateQueries({ queryKey: ["system-sessions"] })
+  }, [terminal, close, cache])
+  if (terminal) return null
+  if (query.isPending) return <Dialog open onOpenChange={(open) => { if (!open) close() }}><DialogContent>
+    <DialogHeader><DialogTitle>End session for {initial.user.name}</DialogTitle><DialogDescription>Refreshing affected apps…</DialogDescription></DialogHeader>
+  </DialogContent></Dialog>
+  if (query.isError || !row) return <Dialog open onOpenChange={(open) => { if (!open) close() }}><DialogContent>
+    <DialogHeader><DialogTitle>End session for {initial.user.name}</DialogTitle><DialogDescription>Could not refresh the affected apps.</DialogDescription></DialogHeader>
+    <p role="alert" className="text-sm text-destructive">{query.error instanceof Error ? query.error.message : "Could not refresh the affected apps."}</p>
+    <div className="flex justify-end"><Button variant="outline" onClick={close}>Close</Button></div>
+  </DialogContent></Dialog>
+  return <ConfirmUserAction
+    action={{
+      title: `End session for ${row.user.name}`,
+      url: `/v1/engine/sessions/${encodeURIComponent(row.id)}/end`,
+      method: "POST",
+      fields: { expected: grantIds(row) },
+      description: <AffectedApps row={row} />,
+      session: true,
+    }}
+    close={close}
+    refresh={() => cache.invalidateQueries({ queryKey: ["system-sessions"] })}
+    refreshConflict={async () => { await query.refetch() }} />
+}
+
 export function SessionsPage() {
   const me = useMe()
-  const cache = useQueryClient()
   const mobile = useIsMobile()
   const [after, setAfter] = useState("")
   const [ending, setEnding] = useState<SessionRow>()
@@ -102,21 +149,12 @@ export function SessionsPage() {
   })
   if (!me.sessionRead) return <p role="alert">You don’t have permission to view sessions.</p>
   const rows = query.data?.items ?? []
-  const pii = rows.some((row) => "ip_address" in row || "user_agent" in row)
-  const columns = 4 + (pii ? 2 : 0) + (me.sessionRevoke ? 1 : 0)
+  const pii = query.data?.pii === true
   return <>
     <PageHeader title="Sessions" description={pii
       ? "Every live browser session and the OAuth app grants hanging off it, newest first. IP address and user agent are visible because your platform role includes audit PII access."
       : "Every live browser session and the OAuth app grants hanging off it, newest first. IP address and user agent are withheld unless your platform role includes audit PII access."} />
-    {ending && <ConfirmUserAction
-      action={{
-        title: `End session for ${ending.user.name}`,
-        url: `/v1/engine/sessions/${encodeURIComponent(ending.id)}/end`,
-        method: "POST",
-        description: <AffectedApps row={ending} />,
-      }}
-      close={() => setEnding(undefined)}
-      refresh={() => cache.invalidateQueries({ queryKey: ["system-sessions"] })} />}
+    {ending && <EndSessionDialog initial={ending} close={() => setEnding(undefined)} />}
     {query.isPending ? <Card className="p-4 text-sm text-muted-foreground">Loading sessions…</Card>
       : query.isError ? <Card className="p-4 text-sm text-destructive">{query.error.message}</Card>
       : !rows.length ? <Card className="p-4 text-sm text-muted-foreground">No live sessions.</Card>
@@ -143,7 +181,6 @@ export function SessionsPage() {
               {pii && <TableCell className="whitespace-normal font-mono text-xs [overflow-wrap:anywhere]">{row.user_agent ?? <span className="text-muted-foreground">not recorded</span>}</TableCell>}
               {me.sessionRevoke && <TableCell className="pr-4 text-right"><EndControl row={row} canRevoke onEnd={() => setEnding(row)} /></TableCell>}
             </TableRow>)}
-            {!rows.length && <TableRow><TableCell colSpan={columns} className="px-4 text-muted-foreground">No live sessions.</TableCell></TableRow>}
           </TableBody>
         </Table>
       </Card>}

@@ -217,17 +217,25 @@ async function mailStepUpCode(r: Request) {
   })
 }
 
-async function endSessions(tokens: string[]) {
-  // Provider hooks run outside the ACL lock; they can perform network I/O.
-  let failed=0
+async function endSessions(tokens: string[], withReason = false) {
+  // Provider hooks run outside the ACL lock; they can perform network I/O. A hook can also fail after the row is gone,
+  // so a caught failure is a failure only when the browser session is still there.
+  let failed=0, reason=""
   for (const token of tokens) {
     try { await auth.api.noovEndSession({body:{token}}) }
-    catch { failed++ }
+    catch (e) {
+      let remains = true
+      try { remains = !!(await pool.query(`select 1 from session where token=$1`, [token])).rowCount } catch { remains = true }
+      if (remains) {
+        failed++
+        reason = (e instanceof Error ? e.message : String(e)).slice(0, 500)
+      }
+    }
   }
-  return {ok: failed===0, failed}
+  return {ok: failed===0, failed, ...(withReason && reason ? { reason } : {})}
 }
 
-type SessionApp = { id: string; title: string; client_id: string; expires_at: Date | null }
+type SessionApp = { id: string; title: string; client_id: string; expires_at: Date | null; grant_ids: string[] }
 /** Live OAuth grants hanging off browser sessions, keyed by session id. Generic clients keep their client id as the label. */
 async function sessionApps(c: Reader, sids: string[]) {
   const map = new Map<string, SessionApp[]>()
@@ -235,12 +243,12 @@ async function sessionApps(c: Reader, sids: string[]) {
   const { rows } = await c.query<SessionApp & { session_id: string }>(`
     select x.session_id, coalesce(a.app,x.client_id) id,
       coalesce(a.display_name_override,a.manifest->>'display_name',a.app,x.client_id) title,
-      x.client_id, max(x.expires_at) expires_at
+      x.client_id, max(x.expires_at) expires_at, array_agg(x.grant_id order by x.grant_id) grant_ids
     from (
-      select "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at from "oauthRefreshToken"
+      select id grant_id, "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at from "oauthRefreshToken"
       where "sessionId" = any($1::text[]) and revoked is null and ("expiresAt" is null or "expiresAt" > now())
       union all
-      select "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at from "oauthAccessToken"
+      select id grant_id, "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at from "oauthAccessToken"
       where "sessionId" = any($1::text[]) and revoked is null and ("expiresAt" is null or "expiresAt" > now())
     ) x
     left join acl_app a on a.client_id = x.client_id
@@ -255,26 +263,44 @@ async function sessionApps(c: Reader, sids: string[]) {
 
 /** The one console path that ends a browser session by row id. `userId` is present only on the older per-user URL;
  *  the platform sessions page reaches the same checks with the session id alone. */
-async function revokeSession(actor: string, operatorSid: string, userId: string | null, sid: string, method: unknown, code: unknown) {
+async function revokeSession(actor: string, operatorSid: string, userId: string | null, sid: string, method: unknown, code: unknown, expectedInput: unknown) {
+  if (expectedInput !== undefined && (!Array.isArray(expectedInput) || expectedInput.length > 200
+    || expectedInput.some((id) => typeof id !== "string" || id.length < 1 || id.length > 128))) return err(400, "invalid_request")
+  const expected = expectedInput === undefined ? null : [...expectedInput as string[]].sort()
+  const inspect = async (c: Reader) => {
+    const params = userId ? [sid, userId] : [sid]
+    const { rows: [row] } = await c.query<{ token: string; user_id: string }>(
+      `select token,"userId" user_id from session where id=$1${userId ? ` and "userId"=$2` : ""} and "expiresAt">clock_timestamp()`, params)
+    if (!row) return err(404, "not_found")
+    if (actor === row.user_id) return err(409, "current")
+    if (hasStaffRole((await pinnedRole(c, row.user_id))?.role ?? "")) return err(403, "protected_user")
+    const apps = (await sessionApps(c, [sid])).get(sid) ?? []
+    const grants = apps.flatMap((app) => app.grant_ids).sort()
+    if (expected && (expected.length !== grants.length || expected.some((id, index) => id !== grants[index]))) return err(409, "session_changed")
+    return { row, apps }
+  }
+  // Existence, freshness, ownership, staff protection and the shown grant set are all refusals of the target, so they
+  // are decided before a code or one of the operator's five attempts is spent. The locked recheck below catches a race.
+  await readSnapshot(inspect)
   const verify = await stepUp(actor, operatorSid, "auth:session:revoke", method, code)
   const target = await transaction(async (c) => {
     await verify(c)
-    const params = userId ? [sid, userId] : [sid]
-    const { rows: [row] } = await c.query<{ token: string; user_id: string }>(
-      `select token,"userId" user_id from session where id=$1${userId ? ` and "userId"=$2` : ""}`, params)
-    if (!row) return err(404, "not_found")
-    if (actor === row.user_id || hasStaffRole((await pinnedRole(c, row.user_id))?.role ?? "")) return err(403, "protected_user")
-    const apps = (await sessionApps(c, [sid])).get(sid) ?? []
+    const current = await inspect(c)
     // CONSOLE §2 row 8 is stricter than the provider default: offline_access belongs to the browser session here.
     // Mark the refresh rows before deletion nulls their sessionId; the provider delete hook handles access rows.
     await c.query(`update "oauthRefreshToken" set revoked=clock_timestamp() where "sessionId"=$1 and revoked is null`, [sid])
-    // The provider delete must stay outside the ACL lock (its hooks may perform network I/O). This row records the
-    // authorized revocation in the transaction that spends the step-up proof and binds the target row.
-    await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.ended",
-      JSON.stringify({ sessionId: sid, userId: row.user_id, apps: apps.map((app) => app.id) })])
-    return row
+    return current
   })
-  return reply(await endSessions([target.token]))
+  const detail = { sessionId: sid, userId: target.row.user_id, apps: target.apps.map((app) => app.id) }
+  const ended = await endSessions([target.row.token], true)
+  if (!ended.ok) {
+    await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.end_failed",
+      JSON.stringify({ ...detail, reason: ended.reason || "provider delete failed" })])
+    return err(502, "end_failed")
+  }
+  // The provider delete performs network I/O and cannot join the ACL transaction, so the truthful success row follows it.
+  await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.ended", JSON.stringify(detail)])
+  return reply({ ok: true, failed: 0 })
 }
 async function policyAdmin(user: string, org: string, c: Reader) {
   if (!await activeUser(user,c)) return err(403,"forbidden")
@@ -534,18 +560,38 @@ export async function engine(r: Request) {
               expires_at: row.expires_at, apps: apps.get(row.id) ?? [], protected_user: protectedUsers.has(row.user_id), current: row.id === s.id }
             if (pii) { item.ip_address = row.ip_address ?? null; item.user_agent = row.user_agent ?? null }
             return item
-          }), next })
+          }), next, pii })
+        })
+      }
+      if (p[0] === "sessions" && p.length === 2 && r.method === "GET") {
+        const [,sid] = p
+        if (!sid || !ID.test(sid)) return err(400,"invalid_request")
+        return readSnapshot(async (c) => {
+          if (!await platformCapability(s.userId,"auth:session:read",c)) return err(403,"forbidden")
+          const pii = await platformCapability(s.userId,"auth:audit.pii:read",c)
+          const row = (await c.query<any>(`select s.id,s."userId" user_id,u.name user_name,s."createdAt" created_at,s."expiresAt" expires_at
+            ${pii ? `,s."ipAddress" ip_address, s."userAgent" user_agent` : ""}
+            from session s join "user" u on u.id=s."userId" where s.id=$1 and s."expiresAt">now()`, [sid])).rows[0]
+          if (!row) return err(404,"not_found")
+          const apps = (await sessionApps(c,[sid])).get(sid) ?? []
+          const pin = await platformOrgId(c)
+          const staffRole = pin ? (await c.query<{role: string}>(`select role from member where "organizationId"=$1 and "userId"=$2 limit 2`,[pin,row.user_id])).rows : []
+          if (staffRole.length > 1) return err(409,"ambiguous_platform_membership")
+          const item: any = { id: row.id, user: { id: row.user_id, name: row.user_name }, created_at: row.created_at, expires_at: row.expires_at,
+            apps, protected_user: row.user_id===s.userId || hasStaffRole(staffRole[0]?.role ?? ""), current: row.id === s.id }
+          if (pii) { item.ip_address = row.ip_address ?? null; item.user_agent = row.user_agent ?? null }
+          return reply(item)
         })
       }
       if (p[0] === "sessions" && p.length === 3 && p[2] === "end" && r.method === "POST") {
         const [,sid] = p
-        if (!sid || !ID.test(sid) || Object.keys(b).some((k) => !["method","code"].includes(k))) return err(400,"invalid_request")
-        return revokeSession(s.userId, s.id, null, sid, b.method, b.code)
+        if (!sid || !ID.test(sid) || Object.keys(b).some((k) => !["method","code","expected"].includes(k))) return err(400,"invalid_request")
+        return revokeSession(s.userId, s.id, null, sid, b.method, b.code, b.expected)
       }
       if (p[0] === "users" && p.length === 4 && p[2] === "sessions" && r.method === "POST") {
         const [,id,,sid] = p
         if (!id || !sid || !ID.test(id) || !ID.test(sid) || Object.keys(b).some((k) => !["method","code"].includes(k))) return err(400,"invalid_request")
-        return revokeSession(s.userId, s.id, id, sid, b.method, b.code)
+        return revokeSession(s.userId, s.id, id, sid, b.method, b.code, undefined)
       }
       if (p[0] === "users" && p.length === 3 && p[2] === "developer" && r.method === "PATCH") {
         const id = p[1], actor = s.userId
