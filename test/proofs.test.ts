@@ -3158,7 +3158,7 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
   afterAll(() => { reqBase = BASE; srv?.kill(); ses?.stop(true) })
 
   test("meta advertises email codes and SSO domains only when configured; without a sender the routes do not exist", async () => {
-    expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: true, emailMagicLink: true, ssoDomains: ["noovoleum.com", "noov.test"], social: ["google"] })
+    expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: true, emailMagicLink: true, ssoDomains: ["noov.test", "noovoleum.com"], social: ["google"] }) // canonical form: lowercased, sorted
     reqBase = BASE
     try {
       expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: false, emailMagicLink: false, ssoDomains: [], social: [] })
