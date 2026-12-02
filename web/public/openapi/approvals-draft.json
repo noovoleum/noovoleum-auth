@@ -1,0 +1,155 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Approvals API (draft)",
+    "version": "0.0.0-draft.r7.3",
+    "description": "**Design preview only. These endpoints are not live. Do not generate a production client from this draft.** The API is for authorized app backends on the internal network, not browsers or the public Auth origin. The example server is intentionally non-routable.\n\n### Integrate an app\n1. Have a platform administrator activate the action, enable approvals for the organisation, and link the app's machine client. Use OAuth `client_credentials` for a machine bearer token with resource/audience `{issuer origin}/v1/approvals` and scope `approvals`. This audience is not the internal request URL. Submit, cancel and consume also require the requesting user's current access token as `user_token`, issued to the same client for the app audience. Keep both credentials server-side.\n2. Freeze the exact change in the app. Compute `SHA-256(UTF-8(JCS(envelope)))` using RFC 8785 and the intent envelope below. Submit an app-derived, redacted preview. Keep the same request key and digest when retrying submission from the original session.\n3. Check status from the app backend. Humans approve or deny in Auth: one approval for ordinary changes, two distinct approvals for destructive changes, and one denial closes a pending request. `approved` alone does not authorize the change.\n4. In one app database transaction, reserve `(issuer, approval_id)` uniquely, check the target version and deployed handler revision, recompute the digest and stage the change without external calls. Consume with a current token for the original user session. Commit only after a successful response with the expected approval ID and digest. On any consume failure, including a lost response, roll back.\n5. Report the outcome after resolving the app transaction. If the outcome cannot be established, report `unknown`; never automatically resubmit or re-execute an uncertain outcome.\n\nReauthorize the app user before proxying status, cancellation or retry. Approval responses use `Cache-Control: no-store`. Console passkey decisions, policy administration and MCP are outside this API. Response shapes and codes not fixed in the design are left unspecified.\n\n### Frozen intent envelope\nThe envelope stays in the app; send only its digest with the request. Reject duplicate keys and non-I-JSON values before canonicalizing. `input` contains fully resolved values with defaults applied.\n\n```json\n{\n  \"v\": \"noov-approval-1\",\n  \"app\": \"appadmin\",\n  \"client_id\": \"client_example\",\n  \"request_key\": \"price-change-42\",\n  \"user\": \"user_example\",\n  \"org\": \"org_example\",\n  \"permission\": \"appadmin:pricing:update\",\n  \"target\": { \"type\": \"station\", \"id\": \"NS-JK-01042\" },\n  \"expected_version\": \"17\",\n  \"operation\": \"updatePrice@1\",\n  \"input\": { \"price_rupiah_per_litre\": 4500 }\n}\n```"
+  },
+  "servers": [{ "url": "https://auth-internal.example.invalid", "description": "Placeholder; use the internal Auth endpoint provided during onboarding" }],
+  "security": [{ "approvalsMachine": [] }],
+  "tags": [{ "name": "App approvals", "description": "Server-to-server approval requests and outcome reporting" }],
+  "paths": {
+    "/v1/approvals": {
+      "post": {
+        "tags": ["App approvals"],
+        "operationId": "submitApproval",
+        "summary": "Submit a frozen change for approval",
+        "description": "The action must be active, the org opted in, and the requester currently eligible for that permission. Maximum JSON body: 16 KiB before parsing. Idempotency is scoped to client, requester, organisation and request key; replay also requires the same digest and original user session.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SubmitApproval" },
+              "example": {
+                "org": "org_example",
+                "permission": "appadmin:pricing:update",
+                "user_token": "<current-user-access-token>",
+                "request_key": "price-change-42",
+                "digest": "60cf01e44c889a8b9fbedc349d8eedf7b683eef8f535d18b541ee4e3589090a6",
+                "title": "Update the collection price at NS-JK-01042",
+                "preview": "Station NS-JK-01042: Rp 4.200 to Rp 4.500 per litre for new collections.",
+                "expires_in": 60
+              }
+            }
+          }
+        },
+        "responses": {
+          "2XX": { "description": "Request recorded or the original request returned for an idempotent replay." },
+          "403": { "description": "Client or requester not authorized, or `approvals_not_enabled` for this app and org." },
+          "409": { "description": "Same request key with a different digest, or `different_session`. Do not silently replace the request key to work around a conflict." },
+          "429": { "description": "Approval admission limit or storage shedding. Back off; do not execute the change directly." }
+        }
+      },
+      "get": {
+        "tags": ["App approvals"],
+        "operationId": "listConsumedApprovals",
+        "summary": "List consumed approvals for app restore reconciliation",
+        "description": "The app's current client reads a stable paginated cut across all historical client bindings for that app, including consumed requests that already have an outcome. Use the restore point minus 15 minutes. Reconcile this cut before reopening gated actions; uncertain transactions must not be retried automatically.",
+        "parameters": [{ "name": "consumed_since", "in": "query", "required": true, "schema": { "type": "string", "format": "date-time" }, "description": "Inclusive lower bound for consumed_at." }],
+        "responses": {
+          "200": { "description": "Page from the stable cut, with each row's id, digest, consumed_at and outcome. Cursor wire format is not yet specified in the design." },
+          "409": { "description": "`cut_incomplete`: the requested start is outside retained history. Keep gated actions off and reconcile manually." }
+        }
+      }
+    },
+    "/v1/approvals/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/ApprovalId" }],
+      "get": {
+        "tags": ["App approvals"],
+        "operationId": "getApproval",
+        "summary": "Read the status of a submitted request",
+        "description": "Submitting client only. Returns status, recorded approval count and expires_at, not named approvers or reasons. States include pending, approved, consumed, applied, not_applied, outcome_unknown, denied, expired, cancelled and invalidated.",
+        "responses": { "200": { "description": "Current request status. Only a successful live consume can authorize application of the change." } }
+      }
+    },
+    "/v1/approvals/{id}/cancel": {
+      "parameters": [{ "$ref": "#/components/parameters/ApprovalId" }],
+      "post": {
+        "tags": ["App approvals"],
+        "operationId": "cancelApproval",
+        "summary": "Cancel a pending request",
+        "description": "Submitting client only, with a current user access token for the requester's original session and app audience. A closed request cannot be cancelled.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["user_token"], "properties": { "user_token": { "$ref": "#/components/schemas/UserToken" } } } } } },
+        "responses": { "2XX": { "description": "Pending request cancelled." } }
+      }
+    },
+    "/v1/approvals/{id}/consume": {
+      "parameters": [{ "$ref": "#/components/parameters/ApprovalId" }],
+      "post": {
+        "tags": ["App approvals"],
+        "operationId": "consumeApproval",
+        "summary": "Consume an approval once before applying the change",
+        "description": "Submitting client only. Auth rechecks the original live user session, current client binding, opt-in, policy and recorded approvals. Use the stored digest and request key. Check the returned approval ID and digest before committing the staged change. A timeout or conflict is not authorization to commit.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object", "required": ["digest", "request_key", "user_token"],
+            "properties": {
+              "digest": { "$ref": "#/components/schemas/Digest" },
+              "request_key": { "$ref": "#/components/schemas/RequestKey" },
+              "user_token": { "$ref": "#/components/schemas/UserToken" }
+            }
+          } } }
+        },
+        "responses": {
+          "200": { "description": "Consumed atomically; returned only once.", "content": { "application/json": { "schema": {
+            "type": "object", "required": ["approval_id", "digest", "org", "permission", "consumed_at"],
+            "properties": {
+              "approval_id": { "type": "string" }, "digest": { "$ref": "#/components/schemas/Digest" },
+              "org": { "type": "string" }, "permission": { "type": "string" }, "consumed_at": { "type": "string", "format": "date-time" }
+            }
+          } } } },
+          "409": { "description": "`already_consumed`: roll back any uncommitted work. Read status to reconcile; do not apply the change on the strength of this response." },
+          "503": { "description": "Auth cannot complete the approval transaction or admit the write. Roll back; never fall back to direct execution." }
+        }
+      }
+    },
+    "/v1/approvals/{id}/outcome": {
+      "parameters": [{ "$ref": "#/components/parameters/ApprovalId" }],
+      "post": {
+        "tags": ["App approvals"],
+        "operationId": "reportApprovalOutcome",
+        "summary": "Report the app's outcome or annotate restore uncertainty",
+        "description": "The submitting client reports only after consume. A known result never changes; repeating it is idempotent. `unknown` may resolve to `applied` or `not_applied`. The current client may separately annotate restore uncertainty on any consumed row of its app, without overwriting the result.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": {
+            "schema": { "oneOf": [
+              { "type": "object", "required": ["result"], "additionalProperties": false, "properties": { "result": { "enum": ["applied", "not_applied", "unknown"] }, "code": { "type": "string" } } },
+              { "type": "object", "required": ["restore_uncertain"], "additionalProperties": false, "properties": { "restore_uncertain": { "const": true } } }
+            ] },
+            "examples": { "applied": { "value": { "result": "applied" } }, "restore": { "value": { "restore_uncertain": true } } }
+          } }
+        },
+        "responses": { "2XX": { "description": "Outcome or restore annotation recorded." } }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "approvalsMachine": { "type": "http", "scheme": "bearer", "description": "App machine token from client_credentials. Audience: {issuer origin}/v1/approvals. Scope: approvals. Not a user token." }
+    },
+    "parameters": {
+      "ApprovalId": { "name": "id", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Opaque approval ID returned on submit." }
+    },
+    "schemas": {
+      "UserToken": { "type": "string", "writeOnly": true, "description": "Current user access token issued to the submitting client, for the app audience and a live session. Never log it." },
+      "Digest": { "type": "string", "description": "SHA-256 of the frozen versioned JCS intent envelope. Example uses illustrative hexadecimal; encoding is not fixed by the draft." },
+      "RequestKey": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[ -~]+$", "description": "Stable printable ASCII key chosen by the submitting app for this intent." },
+      "SubmitApproval": {
+        "type": "object",
+        "required": ["org", "permission", "user_token", "request_key", "digest", "title", "preview"],
+        "properties": {
+          "org": { "type": "string", "description": "Target organisation ID." },
+          "permission": { "type": "string", "description": "Gated permission in app:resource:action form." },
+          "user_token": { "$ref": "#/components/schemas/UserToken" },
+          "request_key": { "$ref": "#/components/schemas/RequestKey" },
+          "digest": { "$ref": "#/components/schemas/Digest" },
+          "title": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Plain text derived by the app from the frozen intent; shown as app-provided and purged with the preview." },
+          "preview": { "description": "App-derived, redacted preview of the target, before/after values and effect. Maximum 4 KiB. Wire representation is not fixed by the draft." },
+          "expires_in": { "type": "integer", "minimum": 5, "maximum": 1440, "default": 60, "description": "Minutes until expiry." }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,275 @@
+import { betterAuth } from "better-auth"
+import { createAuthEndpoint, getOAuthState } from "better-auth/api"
+import { google } from "@better-auth/core/social-providers"
+import { verifyProviderIdToken } from "@better-auth/core/oauth2"
+import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context"
+import { z } from "zod"
+import { admin, emailOTP, genericOAuth, jwt, openAPI, organization } from "better-auth/plugins"
+import { oauthProvider } from "@better-auth/oauth-provider"
+import { passkey } from "@better-auth/passkey"
+import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
+import { pool } from "./db.ts"
+import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
+import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
+import { afterHook, beforeHook, codeIssuance, hashSecret, organizationHooks, sessionAuthMethod, verifySecret } from "./guards.ts"
+import { authenticator } from "./enrollment.ts"
+import { microsoftSignIn } from "./microsoft.ts"
+import { codeEmail, magicLinkEmail } from "./code-email.ts"
+import { emailMagicLinks } from "./magic-link.ts"
+
+const env = process.env
+const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
+/** App audiences + the two machine audiences (§8.1, §7.4). */
+export const configuredResources = [...list(env.RESOURCES), `${origin}/v1/apps`, `${origin}/v1/decisions`]
+/** oauthResource is a privileged (audited) table. The provider seeds it from plugin init, outside any actor, which the
+ *  trigger refuses; so migration seeds it attributed and the provider's insertOnly seed finds the rows and writes nothing. */
+export async function seedResources() {
+  for (const id of configuredResources) await pool.query(
+    `insert into "oauthResource" (id, identifier, name, "dpopBoundAccessTokensRequired", disabled, "policyVersion", "createdAt", "updatedAt")
+     values (gen_random_uuid()::text, $1, $1, false, false, 1, now(), now()) on conflict (identifier) do nothing`, [id])
+}
+
+export const accessTokenTtl = Number(env.ACCESS_TOKEN_TTL ?? 300)
+export const refreshTokenTtl = Number(env.REFRESH_TOKEN_TTL ?? 30 * 24 * 3600)
+export const ssoProvider = env.ZITADEL_ISSUER ? "zitadel" : "authentik"
+export const ssoEnabled = !!(env.ZITADEL_ISSUER || env.AUTHENTIK_ISSUER)
+/** OIDC claims_supported. The provider also bounds signed `claims.userinfo` names by it; the consent page maps them. */
+export const supportedClaims = ["sub", "email", "email_verified", "name", "picture", "sid", "auth_time"]
+const ssoIssuer = env.ZITADEL_ISSUER || env.AUTHENTIK_ISSUER
+const ssoClientId = env.ZITADEL_ISSUER ? env.ZITADEL_CLIENT_ID : env.AUTHENTIK_CLIENT_ID
+const ssoClientSecret = env.ZITADEL_ISSUER ? env.ZITADEL_CLIENT_SECRET : env.AUTHENTIK_CLIENT_SECRET
+if (ssoEnabled && (!ssoClientId || !ssoClientSecret)) throw new Error("Federated login requires its provider client ID and secret")
+
+// §4.3 / §4.3a access-token claims. Machine tokens (no user) get only `nv`. Org entries are for the token's application
+// audience; the §4.5 size budget is enforced in the signer (keys.ts), which sees the final compact JWT.
+const claims = async ({ user, resources }: { user?: { id: string; email: string; name: string; emailVerified?: boolean } | null; resources?: string[] }) =>
+  user ? { nv: "1", email: user.email, email_verified: !!user.emailVerified, name: user.name, orgs: await orgAccess(user.id, resources ?? []) } : { nv: "1" }
+
+/** M3: server-only endpoint (no HTTP route, better-call router.mjs:22) so session deletion runs inside an endpoint
+ *  context and the oauth-provider's session.delete hooks fire (token revocation + back-channel logout, OP:7144-7170). */
+const sessionPlugin = {
+  id: "noov-session",
+  endpoints: {
+    // Read-only: Better Auth's /get-session can renew a due session and delete an expired one, even with disableRefresh.
+    // Setup landing and every step-up path (engine.ts) resolve the session through this instead.
+    noovLiveSession: createAuthEndpoint("/noov/live-session", {
+      method: "GET", requireHeaders: true, metadata: { SERVER_ONLY: true },
+    }, async (ctx) => {
+      const name = ctx.context.authCookies.sessionToken.name
+      const token = await ctx.getSignedCookie(name, ctx.context.secret)
+      const found = token ? await ctx.context.internalAdapter.findSession(token) : null
+      const active = found && found.session.expiresAt.getTime() > Date.now() ? found : null
+      // `carried` distinguishes an expired/stale signed-in cookie from a pre-session MFA challenge.
+      return ctx.json({ active, carried: !!ctx.getCookie(name) })
+    }),
+    noovEndSession: createAuthEndpoint("/noov/end-session", {
+      method: "POST", body: z.object({ token: z.string().min(1) }), metadata: { SERVER_ONLY: true },
+    }, async (ctx) => {
+      await ctx.context.internalAdapter.deleteSession(ctx.body.token)
+      return ctx.json({ ok: true })
+    }),
+  },
+} as const
+
+/** Sign-in codes by email (SIGNIN-V2): on only when a sender is configured. Invite-only: unknown addresses get no email. */
+export const emailFrom = env.AUTH_EMAIL_FROM
+/** Email domains that get the Noovoleum SSO button. Empty = always shown when SSO is configured. */
+export const ssoDomains = list(env.SSO_EMAIL_DOMAINS).map((d) => d.toLowerCase())
+let ses: SESv2Client | undefined
+/** One-time codes by email: `sign-in` and the step-up `confirmation` code (engine.ts). True when SES took the message. */
+export const sendCode = (email: string, otp: string, kind: "sign-in" | "confirmation" = "sign-in") =>
+  sendMail(email, () => codeEmail(otp, kind))
+
+async function sendMail(email: string, render: () => ReturnType<typeof codeEmail>) {
+  try {
+    ses ??= new SESv2Client({ maxAttempts: 2 })
+    await ses.send(new SendEmailCommand({
+      FromEmailAddress: emailFrom,
+      Destination: { ToAddresses: [email] },
+      Content: { Simple: render() },
+    }), { abortSignal: AbortSignal.timeout(5000) })
+    return true
+  } catch (e) {
+    // SDK errors can carry addresses or credentials; log only the error type.
+    console.error(`Auth email failed (${e instanceof Error ? e.name : "unknown"})`)
+    return false
+  }
+}
+/** The link email also carries a stock sign-in code, so a different device or browser can still finish. */
+const sendSignInLink = async (email: string, link: string): Promise<boolean> => {
+  const otp = await auth.api.createVerificationOTP({ body: { email, type: "sign-in" } }).catch(() => undefined)
+  return otp ? sendMail(email, () => magicLinkEmail(link, otp)) : false
+}
+const emailCodes = emailFrom
+  ? [emailOTP({
+      disableSignUp: true, storeOTP: "hashed", expiresIn: 300, allowedAttempts: 3,
+      // Not awaited: a known address must not answer slower than an unknown one.
+      // ponytail: fire-and-forget, a pod stopping mid-send drops that email; the user presses Resend.
+      sendVerificationOTP: async ({ email, otp }) => { void sendCode(email, otp) },
+    })]
+  : []
+
+// Social sign-in can link an existing verified account, but never creates one.
+const microsoft = microsoftSignIn(env.MICROSOFT_CLIENT_ID, env.MICROSOFT_CLIENT_SECRET, env.MICROSOFT_TENANT_ID)
+const googleOptions = env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
+  ? { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET, disableSignUp: true, prompt: "select_account" as const }
+  : undefined
+const stockGoogle = googleOptions && google(googleOptions)
+const socialProviders = {
+  ...(googleOptions && stockGoogle && { google: {
+    ...googleOptions,
+    // Like Microsoft, verify the ID token before the stock mapper reads its claims.
+    async getUserInfo(tokens: Parameters<typeof stockGoogle.getUserInfo>[0]) {
+      return tokens.idToken && await verifyProviderIdToken(stockGoogle, tokens.idToken, tokens.expectedIdTokenNonce)
+        ? stockGoogle.getUserInfo(tokens) : null
+    },
+  } }),
+  ...(microsoft && { microsoft }),
+}
+export const socialSignIn = Object.keys(socialProviders)
+
+// Passkeys work on the canonical Auth host only (WebAuthn binds to one RP ID); service aliases fall back to email.
+const canonical = new URL(env.BETTER_AUTH_URL ?? "http://localhost")
+const passkeys = passkey({
+  rpID: canonical.hostname, rpName: "Noovoleum", origin: canonical.origin,
+  authenticatorSelection: { residentKey: "required", userVerification: "required" },
+})
+
+const m2mTtl = Number(env.M2M_TOKEN_TTL ?? 300)
+if (!Number.isInteger(m2mTtl) || m2mTtl < 60 || m2mTtl > 600) throw new Error("M2M_TOKEN_TTL must be an integer in [60, 600] seconds (§5)")
+
+const federation = ssoEnabled
+  ? [genericOAuth({ config: [{
+      providerId: ssoProvider,
+      clientId: ssoClientId!,
+      clientSecret: ssoClientSecret!,
+      discoveryUrl: `${ssoIssuer!.replace(/\/$/, "")}/.well-known/openid-configuration`,
+      scopes: ["openid", "email", "profile"],
+      pkce: true,
+      requireEmailVerification: true,
+      overrideUserInfo: true,
+    }] })]
+  : []
+
+// Option B (§6.1a): the same Better Auth serves every allow-listed service host under /auth/*; the issuer stays pinned.
+const allowedHosts = list(env.ALLOWED_HOSTS)
+const baseURL = allowedHosts.length
+  ? { allowedHosts, fallback: env.BETTER_AUTH_URL, protocol: (env.BASE_PROTOCOL ?? "https") as "https" | "http" }
+  : env.BETTER_AUTH_URL
+
+export const auth = betterAuth({
+  baseURL,
+  secret: env.BETTER_AUTH_SECRET,
+  database: pool,
+  // Better Auth requires verified matching emails on both sides. Do not trust a provider by name.
+  account: { accountLinking: { requireLocalEmailVerified: true } },
+  user: { async validateUserInfo({ user, source }) {
+    if (source.action !== "link-account") return
+    // Explicit links already require authentication and Better Auth's same-email check.
+    if ((await getOAuthState())?.link) return
+    const provider = source.oauth?.providerId
+    if (!provider || !socialSignIn.includes(provider) || user.emailVerified !== true) return { error: "account_not_linked" }
+    // Google is authoritative for Gmail and Workspace, not third-party addresses on consumer Google accounts.
+    if (provider === "google") {
+      const domain = user.email?.match(/^[^@]+@([^@]+)$/)?.[1]?.toLowerCase()
+      const hosted = source.oauth?.profile?.hd
+      if (!domain || (domain !== "gmail.com" && (typeof hosted !== "string" || domain !== hosted.toLowerCase()))) return { error: "account_not_linked" }
+    }
+  } },
+  trustedOrigins: list(env.TRUSTED_ORIGINS),
+  // CONSOLE §0/§5: native routes outside the allow-list are off (exact paths; BA does not glob, api/index.mjs:169).
+  // Console/admin actions go through /v1 adapters or the CLI. /token = the jwt plugin's session->JWT endpoint.
+  disabledPaths: [
+    "/token",
+    "/oauth2/client/rotate-secret", "/oauth2/client/rotate-keys", // M4: would collapse the two-secret pair
+    "/oauth2/create-client", "/oauth2/update-client", "/oauth2/delete-client", "/oauth2/register",
+    "/oauth2/update-consent", "/oauth2/delete-consent", // OIDC-PARITY C4/§7: no native consent mutators
+    "/admin/oauth2/create-client", "/admin/oauth2/update-client",
+    "/admin/set-user-password", "/admin/remove-user", "/admin/impersonate-user", "/admin/stop-impersonating",
+    "/admin/ban-user", "/admin/unban-user", "/admin/update-user", "/admin/set-role",
+    "/admin/revoke-user-session", "/admin/revoke-user-sessions", "/admin/create-user",
+    "/admin/get-user", "/admin/list-users", "/admin/list-user-sessions",
+    // An existing password and session must not reveal or replace an enrolled second factor.
+    "/two-factor/get-totp-uri", "/two-factor/disable", "/two-factor/generate-backup-codes",
+    "/organization/delete",
+    // Email codes are for sign-in only: no email verification, password reset or email change by code.
+    "/email-otp/check-verification-otp", "/email-otp/verify-email", "/email-otp/request-password-reset",
+    "/forget-password/email-otp", "/email-otp/reset-password", "/email-otp/request-email-change", "/email-otp/change-email",
+  ],
+  // Fail closed: no self sign-up. Accounts come from admins (cli) or Authentik.
+  emailAndPassword: { enabled: true, disableSignUp: true, minPasswordLength: 12 },
+  socialProviders,
+  // Browser session at noovoleum-auth: 7 days, extended once a day while used.
+  // OIDC-PARITY §2.2: authMethod records how the session was made; input: false, so no route writes it from a body.
+  session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600,
+    additionalFields: { authMethod: { type: "string", required: false, input: false } } },
+  databaseHooks: {
+    session: { create: { before: async (session, ctx) => ({ data: { ...session, authMethod: await sessionAuthMethod(ctx, session.userId) } }) } },
+  },
+  advanced: {
+    ...(env.COOKIE_DOMAIN && { crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN } }),
+    // Rate limits key on the client IP. Only the edge in front of this deployment may set the header it names
+    // (cf-connecting-ip behind Cloudflare Tunnel); unset = Better Auth's x-forwarded-for default.
+    ...(env.CLIENT_IP_HEADER && { ipAddress: { ipAddressHeaders: [env.CLIENT_IP_HEADER.toLowerCase()] } }),
+  },
+  hooks: { before: beforeHook, after: afterHook },
+  plugins: [
+    // §4.2: our key table + our JWKS route (remoteUrl disables the built-in one) + our signer (not_before aware).
+    // disableSettingJwtHeader (M2): no session JWT on /get-session; the only tokens are OAuth tokens and logout tokens.
+    // OIDC-PARITY §2.1: keyPairConfig.alg = the ID-token mode (at_hash + discovery follow it); no keyPairConfigs extras.
+    jwt({ disableSettingJwtHeader: true, jwks: { remoteUrl: `${issuer}/jwks`, keyPairConfig: { alg: ID_TOKEN_ALG } }, jwt: { issuer, sign: signWithKeyTable } }),
+    admin(),
+    // allowPasswordless: sign-in is passwordless now, so an account with no local password (SSO, linked, passkey) can
+    // still enrol an authenticator for step-up. An account that has a password still gives it to enrol.
+    authenticator,
+    openAPI({ disableDefaultReference: true }),
+    organization({
+      allowUserToCreateOrganization: (u) => providerCapability(u.id,"auth:org:manage"), ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true },
+      disableOrganizationDeletion: true, // soft delete via the platform path only (CONSOLE §3)
+      organizationHooks: organizationHooks as never,
+      // §3.2 / §4.4: tree + scope columns, written only by the platform path (input: false; guards also refuse them).
+      schema: {
+        organization: { additionalFields: {
+          parentId: { type: "string", required: false, input: false, references: { model: "organization", field: "id" } },
+          kind: { type: "string", required: false, input: false, defaultValue: "partner" },
+          status: { type: "string", required: false, input: false, defaultValue: "active" },
+        } },
+        organizationRole: { additionalFields: { appliesToDescendants: { type: "boolean", required: false, input: false, defaultValue: false } } },
+      },
+    }),
+    oauthProvider({
+      loginPage: "/sign-in",
+      consentPage: "/consent",
+      scopes: ["openid", "profile", "email", "offline_access", "apps:register", "decisions"],
+      // App audiences + the two machine audiences (§8.1, §7.4).
+      resources: configuredResources,
+      accessTokenExpiresIn: accessTokenTtl,
+      m2mAccessTokenExpiresIn: m2mTtl, // §5: machine tokens <= 600 s (M5a)
+      refreshTokenExpiresIn: refreshTokenTtl,
+      refreshTokenReuseInterval: 10, // multi-tab / multi-pod refresh races get the same response replayed
+      // Only platform admins manage clients (also required before machine scopes can be granted).
+      clientPrivileges: ({ user,action }) => !!user && providerCapability(user.id,["read","list"].includes(action)?"auth:app:read":"auth:app:manage"),
+      resourcePrivileges: ({ user,action }) => !!user && providerCapability(user.id,["read","list"].includes(action)?"auth:app:read":"auth:app:manage"),
+      // Two concurrently valid secrets for rotation (§8.0.3): the column holds "new [old]" hashes.
+      storeClientSecret: { hash: hashSecret, verify: verifySecret },
+      // §4.3.5: the ID token and userinfo use the provider's standard builders unchanged (no orgs, roles, permissions).
+      customAccessTokenClaims: claims,
+      advertisedMetadata: { claims_supported: supportedClaims },
+    }),
+    sessionPlugin,
+    passkeys,
+    ...emailCodes,
+    ...(emailFrom ? [emailMagicLinks(sendSignInLink)] : []),
+    ...federation,
+  ],
+})
+
+const authContext = await auth.$context
+const adapter = (authContext as { adapter?: any } | undefined)?.adapter
+if (adapter?.create) {
+  const create = adapter.create.bind(adapter)
+  adapter.create = async (input: { model: string; data: Record<string, unknown> }) => {
+    if (input.model === "verification" && await codeIssuance(input.data, tryGetCurrentAuthEndpointContext())) return { ...input.data }
+    return create(input)
+  }
+}

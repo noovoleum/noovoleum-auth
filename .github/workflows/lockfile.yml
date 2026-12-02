@@ -1,0 +1,26 @@
+name: lockfile
+on:
+  pull_request:
+    paths: ["package.json"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regen:
+    # package.json changed without a matching bun.lock (this host cannot run bun).
+    # This job regenerates the lockfile with the Dockerfile-pinned bun and uploads
+    # it as an artifact; the operator commits it to the PR branch.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned Bun
+        run: bash contract/build/ci-tools.sh bun
+      - name: Regenerate lockfile
+        run: '"${RUNNER_TEMP}/auth-tools/bin/bun" install --lockfile-only --ignore-scripts'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bun.lock
+          path: bun.lock
+          if-no-files-found: error

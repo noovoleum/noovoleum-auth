@@ -1,0 +1,54 @@
+name: Publish UI
+# Tag ui/vX.Y.Z -> @noovoleum/ui on npmjs (public). Independent of contract and clients tags.
+# Gates: ui/v* tags are admin-only (tag ruleset ui-release-tags) and the npm job runs in the `npm-publish`
+# environment, which accepts only ui/v* tag refs.
+# Auth: npm trusted publishing (OIDC, no stored token). The package name is claimed once by a hand-published
+# 0.0.0 placeholder so the trusted publisher can be configured — see packages/ui/README.md. NPM_TOKEN is optional
+# (unset = OIDC only).
+on:
+  push:
+    tags: ["ui/v*"]
+permissions:
+  contents: read
+concurrency:
+  group: publish-ui-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+  npm:
+    needs: verify
+    runs-on: ubuntu-24.04
+    environment: npm-publish
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: bash contract/build/ci-tools.sh bun node npm
+      - name: Version must match the tag
+        run: test "ui/v$(node -p 'require("./packages/ui/package.json").version')" = "$GITHUB_REF_NAME"
+      - name: Build against the repo's locked toolchain
+        run: |
+          set -euo pipefail
+          timeout 180 bun install --frozen-lockfile
+          cd packages/ui
+          rm -rf dist
+          ../../node_modules/.bin/tsc -p tsconfig.json
+          cp src/styles.css dist/styles.css
+          test -s dist/index.js && test -s dist/index.d.ts && test -s dist/styles.css
+      - name: Publish (trusted publishing via OIDC)
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd packages/ui
+          printf 'registry=https://registry.npmjs.org/\n' > "$RUNNER_TEMP/.npmrc"
+          if [ -n "$NPM_TOKEN" ]; then
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" >> "$RUNNER_TEMP/.npmrc"
+          fi
+          NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/.npmrc" npm publish --access public --ignore-scripts

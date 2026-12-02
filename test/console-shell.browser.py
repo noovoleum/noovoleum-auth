@@ -1,0 +1,414 @@
+"""Console shell R5 against the built SPA with synthetic HTTP fixtures (no live accounts or secrets).
+
+Covers the top-bar org switcher, remembered org, account menu, sidebar order, OAuth and Permissions tabs,
+the org audit page and the /registered-apps redirect. Screenshots are synthetic-fixture renders.
+"""
+import json
+import os
+import re
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+
+class Site(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if not Path(urlsplit(self.path).path).suffix:
+            self.path = "/index.html"
+        return super().do_GET()
+
+    def log_message(self, *_):
+        pass
+
+
+web = Path(os.environ.get("AUTH_WEB", "dist/web")).resolve()
+assert (web / "index.html").is_file(), "Build the Auth web bundle first"
+screenshots = os.environ.get("AUTH_SCREENSHOTS")
+if screenshots:
+    Path(screenshots).mkdir(parents=True, exist_ok=True)
+
+ISSUER = "https://auth.noovoleum.example/api/auth"
+ORGS = [
+    {"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": ["nexus:box:read"]},
+    {"id": "bangchak", "slug": "bangchak", "name": "Bangchak Partners", "role": "member", "permissions": []},
+]
+ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": True}, "orgs": ORGS,
+      "platformOwner": True, "appRead": True, "appManage": True, "settingsRead": True, "auditRead": True, "orgRead": True,
+      "orgManage": True, "userRead": True, "sessionRead": True}
+MEMBERS = [{"id": f"m{i}", "role": role, "createdAt": "2026-10-01T03:00:00Z", "user": {"id": u, "name": n, "email": f"{u}@nusantara.example"}}
+           for i, (u, n, role) in enumerate([("raisal", "Raisal Wardana", "owner"), ("devi", "Devi Lestari", "admin"), ("budi", "Budi Santoso", "dispatcher"), ("sari", "Sari Wulandari", "member")])]
+
+
+def audit_rows(org):
+    return [
+        {"at": "2026-11-24T09:12:00Z", "actor": "user:raisal", "what": "member.role", "detail": {"orgId": org, "email": "budi@nusantara.example", "previousRole": "member", "role": "dispatcher"}},
+        {"at": "2026-11-24T08:40:00Z", "actor": "user:raisal", "what": "invitation.create", "detail": {"orgId": org, "email": "sari@nusantara.example", "role": "member"}},
+        {"at": "2026-11-23T16:05:00Z", "actor": "user:devi", "what": "member.add", "detail": {"orgId": org, "userId": "sari", "email": "sari@nusantara.example", "role": "member"}},
+        {"at": "2026-11-22T11:30:00Z", "actor": "raisal@noovoleum.example", "what": "role.create", "detail": {"orgId": org, "role": "dispatcher", "permission": {"nexus:box": ["read"]}}},
+        {"at": "2026-11-21T02:00:00Z", "actor": "user:raisal", "what": "ceiling", "detail": {"orgId": org, "permissions": {"nexus:box": ["read", "command"]}}},
+    ]
+
+
+SYSTEM_AUDIT = audit_rows("nusantara")[:2] + [
+    {"at": "2026-11-24T07:00:00Z", "actor": "client:partner-portal", "what": "register", "detail": {"app": "partner-portal", "removed": [], "restored": []}},
+    {"at": "2026-11-20T00:00:00Z", "actor": "user:raisal", "what": "organization.status", "detail": {"orgId": "bangchak", "previousStatus": "active", "status": "active"}},
+    {"at": "2026-11-19T00:00:00Z", "actor": "system", "what": "boot", "detail": {"version": "0.2.0"}},
+]
+
+with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
+    Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    with sync_playwright() as pw, pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH")) as browser:
+        for width, theme in [(1440, "light"), (1440, "dark"), (390, "light"), (390, "dark")]:
+            phone = width < 800
+            context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
+            page = context.new_page()
+            page.set_default_timeout(5000)
+            page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
+            errors = []
+            page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
+            catalog = [{"app": "partner-portal", "audience": "https://api.partner.example", "updatedAt": "2026-11-20T00:00:00Z", "launchUrl": None,
+                        "permissions": ["partner-portal:exports:run", "partner-portal:orders:delete", "partner-portal:orders:read", "partner-portal:orders:write", "partner-portal:reports:read"]},
+                       {"app": "nexus", "audience": "https://api.nexus.example", "updatedAt": "2026-11-20T00:00:00Z", "permissions": ["nexus:box:command", "nexus:box:read"]}]
+            client = {"app": "partner-portal", "client_id": "54f636a2-a98d-4255-93e6-b46fe36cb892", "audience": "https://api.partner.example", "disabled": False,
+                      "display_name": "Partner Portal", "scopes": ["openid", "offline_access", "profile", "email"], "machine_scopes": ["apps:register", "decisions"],
+                      "grant_types": ["authorization_code", "refresh_token", "client_credentials"], "token_auth_method": "client_secret_basic",
+                      "require_pkce": True, "skip_consent": True, "redirects": ["https://partner.example/auth/callback"], "has_manifest": True,
+                      "registry_url": "https://partner.example/.well-known/permissions.json", "registry_hash": "9f2c1e7a4b3d" + "0" * 52,
+                      "registry_fetched_at": "2026-11-20T00:00:00Z",
+                      "manifest_permissions": {"orders": {"actions": ["delete", "read", "write"]}, "reports": {"actions": ["read"]}},
+                      "custom_permissions": {"exports": {"actions": ["run"], "description": "Run CSV exports"}, "orders": {"actions": ["read"]}}}
+            pulls, patches, sign_outs, customs = [], [], [], []
+
+            def fixture(pattern, body, status=200):
+                page.route(pattern, lambda r: r.fulfill(status=status, json=body))
+
+            fixture("**/api/auth/**", None)
+            page.route("**/api/auth/sign-out", lambda r: (sign_outs.append(r.request.method), r.fulfill(json={"success": True})))
+            fixture("**/v1/me", ME)
+            fixture("**/v1/me/apps", [{"id": "nexus", "title": "Nexus", "href": "https://nexus.example"}, {"id": "warden", "title": "Warden", "href": "https://warden.example"}])
+            fixture("**/v1/me/apps/overview", [{"id": "nexus", "title": "Nexus", "href": "https://nexus.example", "icon": None, "organizations": [{"id": "nusantara", "name": "Nusantara Energi"}]}])
+            fixture("**/v1/meta", {"issuer": ISSUER, "sso": True, "ssoProvider": "authentik", "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
+            fixture("**/v1/setup", {"code": "not_found"}, 404)
+            page.route("**/v1/apps", lambda r: r.fulfill(json=catalog))
+            fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": ["nexus:box:read"]})
+            page.route("**/v1/orgs/*/audit", lambda r: r.fulfill(json=audit_rows(urlsplit(r.request.url).path.split("/")[3])))
+            fixture("**/v1/audit", SYSTEM_AUDIT)
+            page.route("**/api/auth/organization/get-full-organization?*", lambda r: r.fulfill(json={**ORGS[0], "members": MEMBERS}))
+            fixture("**/api/auth/organization/list-roles?*", [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}])
+
+            def engine(r):
+                method, path = r.request.method, urlsplit(r.request.url).path.split("/apps", 1)[1].strip("/")
+                if (method, path) == ("GET", ""):
+                    return r.fulfill(json={"items": [client]})
+                if (method, path) == ("GET", "partner-portal"):
+                    return r.fulfill(json=client)
+                body = r.request.post_data_json
+                if (method, path) == ("POST", "partner-portal/pull"):
+                    pulls.append((r.request.headers.get("if-match"), body))
+                    if "partner-portal:orders:delete" not in body.get("confirm_removals", []):
+                        return r.fulfill(status=409, content_type="application/problem+json",
+                                         body=json.dumps({"code": "removal_unconfirmed", "permissions": ["partner-portal:orders:delete"]}))
+                    catalog[0]["permissions"] = [p for p in catalog[0]["permissions"] if p != "partner-portal:orders:delete"] + ["partner-portal:invoices:read"]
+                    client.update(registry_hash="4be1d07c55aa" + "1" * 52, registry_fetched_at="2026-11-25T02:30:00Z",
+                                  manifest_permissions={"invoices": {"actions": ["read"]}, "orders": {"actions": ["read", "write"]}, "reports": {"actions": ["read"]}})
+                    return r.fulfill(json={"etag": "\"fixture\""})
+                if (method, path) == ("PUT", "partner-portal/custom-permissions"):
+                    customs.append(body)
+                    have = {f"partner-portal:{res}:{a}" for res, p in client["custom_permissions"].items() for a in p["actions"]}
+                    want = {f"partner-portal:{res}:{a}" for res, p in body["permissions"].items() for a in p["actions"]}
+                    app = {f"partner-portal:{res}:{a}" for res, p in client["manifest_permissions"].items() for a in p["actions"]}
+                    # exports:run is still granted by a role in this fixture, so its removal needs confirmation.
+                    if "partner-portal:exports:run" in have - want - app and "partner-portal:exports:run" not in body.get("confirm_removals", []):
+                        return r.fulfill(status=409, content_type="application/problem+json",
+                                         body=json.dumps({"code": "removal_unconfirmed", "permissions": ["partner-portal:exports:run"]}))
+                    client["custom_permissions"] = body["permissions"]
+                    catalog[0]["permissions"] = sorted(app | want)
+                    return r.fulfill(json={"app": "partner-portal", "permissions": sorted(app | want), "manifest_permissions": sorted(app), "custom_permissions": sorted(want)})
+                if (method, path) == ("PATCH", "partner-portal"):
+                    patches.append(body)
+                    return r.fulfill(status=400, content_type="application/problem+json", body=json.dumps({"code": "unsafe_registry"}))
+                raise AssertionError(f"unexpected engine call {method} {path}")
+
+            page.route("**/v1/engine/apps**", engine)
+
+            def hold(button, ms=1600):
+                # ConfirmButton fires after a 1.2 s press-and-hold; releasing early cancels.
+                button.scroll_into_view_if_needed()
+                box = button.bounding_box()
+                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                page.mouse.down()
+                page.wait_for_timeout(ms)
+                page.mouse.up()
+
+            def shot(name):
+                page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running')")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
+                if screenshots:
+                    page.screenshot(path=f"{screenshots}/synthetic-{name}-{width}-{theme}.png", animations="disabled")
+
+            def dismiss_toasts():
+                # Stacked toasts intercept pointer clicks (and cover controls on phones); close them programmatically.
+                page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
+                expect(page.locator("[data-slot=toast]")).to_have_count(0)
+
+            def badge(perm):
+                return page.get_by_role("list", name="Registered permissions").get_by_role("listitem").filter(has=page.get_by_text(perm, exact=True))
+
+            switcher = page.locator("header [aria-label^='Switch organization']")
+            if phone:
+                assert page.evaluate("matchMedia('(pointer: coarse)').matches"), "phone run must emulate a coarse pointer"
+
+            def open_sidebar():
+                if phone:
+                    page.get_by_role("button", name="Toggle Sidebar").first.click()
+                    expect(page.get_by_role("dialog", name="Sidebar")).to_be_visible()
+                return page.get_by_role("dialog", name="Sidebar") if phone else page.locator("[data-slot=sidebar-container]")
+
+            def close_sidebar():
+                if phone:
+                    page.keyboard.press("Escape")
+                    expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
+
+            # 1. My apps with no remembered org: first membership; nav order with System last and Settings at the bottom.
+            page.goto(origin + "/")
+            expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
+            expect(switcher).to_have_attribute("title", "Organization · Nusantara Energi")
+            nav = open_sidebar()
+            labels = nav.locator("[data-sidebar=group-label]").all_inner_texts()
+            assert [l.split("·")[0].strip() for l in labels] == ["Organization", "Developer", "System"], labels
+            system_items = nav.locator("[data-sidebar=group]").last.locator("[data-sidebar=menu-button]").all_inner_texts()
+            assert [s.strip() for s in system_items] == ["Applications", "Users", "Organizations", "Audit log", "Settings"], system_items
+            expect(nav.get_by_role("link", name="Overview", exact=True)).to_have_attribute("href", "/orgs/nusantara/overview")
+            expect(nav.get_by_role("link", name="Audit log", exact=True).first).to_have_attribute("href", "/orgs/nusantara/audit")
+            for gone in ("App permissions", "Sign out"):
+                expect(nav.get_by_text(gone, exact=True)).to_have_count(0)
+            close_sidebar()
+            box = switcher.bounding_box()
+            if phone:
+                assert box["height"] >= 44, box
+                for name in ("Account menu", "Switch app", "Toggle Sidebar"):
+                    assert page.get_by_role("button", name=name).first.bounding_box()["height"] >= 44, name
+
+            # 2. Switcher: search + select from a non-org page lands on that org's overview and is remembered.
+            switcher.click()
+            finder = page.get_by_role("combobox", name="Find organization")
+            expect(finder).to_be_focused()
+            expect(page.get_by_role("option", name="System · all organizations", exact=True)).to_be_visible()
+            expect(page.get_by_role("option", name="Browse all organizations…", exact=True)).to_be_visible()
+            finder.fill("bang")
+            expect(page.get_by_role("option", name="Nusantara Energi owner", exact=True)).to_have_count(0)
+            page.get_by_role("option", name="Bangchak Partners member", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/bangchak/overview")
+            expect(switcher).to_have_attribute("title", "Organization · Bangchak Partners")
+            assert page.evaluate("localStorage.getItem('noov.auth.lastOrg.raisal')") == "bangchak"
+
+            # 3. Last org survives reload and drives My apps' Organization nav.
+            page.goto(origin + "/")
+            page.reload()
+            expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
+            expect(switcher).to_have_attribute("title", "Organization · Bangchak Partners")
+            nav = open_sidebar()
+            expect(nav.get_by_role("link", name="Overview", exact=True)).to_have_attribute("href", "/orgs/bangchak/overview")
+            close_sidebar()
+            shot("my-apps")
+            # A stale or foreign remembered id falls back to the first membership.
+            page.evaluate("localStorage.setItem('noov.auth.lastOrg.raisal', 'not-a-member')")
+            page.reload()
+            expect(switcher).to_have_attribute("title", "Organization · Nusantara Energi")
+
+            # 4. Switching keeps the current page; org overview with the switcher open.
+            page.goto(origin + "/orgs/bangchak/audit")
+            expect(page.get_by_role("heading", name="Audit log", exact=True)).to_be_visible()
+            switcher.click()
+            page.get_by_role("option", name="Nusantara Energi owner", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/nusantara/audit")
+            page.goto(origin + "/orgs/nusantara/overview")
+            expect(page.get_by_role("heading", name="Nusantara Energi", exact=True)).to_be_visible()
+            switcher.click()
+            expect(page.get_by_role("option", name=re.compile(r"^Nusantara Energi owner"))).to_be_visible()
+            shot("org-switcher-open")
+            page.keyboard.press("Escape")
+
+            # 5. Account menu.
+            page.get_by_role("button", name="Account menu", exact=True).click()
+            menu = page.get_by_role("menu")
+            for text in ("Raisal Wardana", "raisal@noovoleum.example", "Platform owner"):
+                expect(menu.get_by_text(text, exact=True)).to_be_visible()
+            expect(menu.get_by_role("menuitem", name="Account security")).to_be_visible()
+            expect(menu.get_by_role("menuitem", name="Sign out")).to_be_visible()
+            shot("account-menu")
+            menu.get_by_role("menuitem", name="Account security").click()
+            expect(page).to_have_url(origin + "/account/security")
+
+            # 6. Applications → OAuth tab (issuer and discovery from meta, scopes, credentials).
+            page.goto(origin + "/applications/clients/partner-portal?q=part")
+            tabs = page.get_by_role("navigation", name="Application sections")
+            expect(tabs.get_by_role("link")).to_have_text(["Overview", "OAuth", "Redirect URIs", "Permissions"])
+            expect(page.get_by_role("heading", name="Branding", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="OAuth / OIDC", exact=True)).to_have_count(0)
+            tabs.get_by_role("link", name="OAuth", exact=True).click()
+            expect(page).to_have_url(origin + "/applications/clients/partner-portal/oauth?q=part")
+            expect(page.get_by_text(ISSUER, exact=True)).to_be_visible()
+            expect(page.get_by_text(ISSUER + "/.well-known/openid-configuration", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Save scopes", exact=True)).to_be_visible()
+            expect(page.get_by_role("region", name="Credentials").get_by_role("button", name="Rotate secret", exact=True)).to_be_visible()
+            shot("oauth-tab")
+
+            # 7. Permissions tab: confirm-removal flow, then a successful refetch, then unsafe_registry.
+            tabs.get_by_role("link", name="Permissions", exact=True).click()
+            expect(page).to_have_url(origin + "/applications/clients/partner-portal/permissions?q=part")
+            perms = page.get_by_role("list", name="Registered permissions")
+            expect(perms.get_by_text("orders:delete", exact=True)).to_be_visible()
+            expect(page.get_by_text("sha256:9f2c1e7a4b3d", exact=True)).to_be_visible()
+            expect(page.get_by_text("Optional. If the app serves")).to_be_visible()
+            # Source badges: manifest only, admin custom only, both.
+            for perm, source in (("orders:delete", "App"), ("exports:run", "Custom"), ("orders:read", "App + Custom"), ("reports:read", "App")):
+                expect(badge(perm)).to_have_text(perm + source)
+            page.get_by_role("button", name="Refetch permissions", exact=True).click()
+            confirm = page.get_by_role("group", name="Confirm permission changes")
+            expect(confirm.get_by_text("orders:delete", exact=True)).to_be_visible()
+            confirm.get_by_role("button", name="Remove and refetch", exact=True).click()  # a click is not a hold
+            page.wait_for_timeout(1400)
+            assert pulls == [("*", {})], pulls
+            hold(confirm.get_by_role("button", name="Remove and refetch", exact=True))
+            expect(confirm).to_have_count(0)
+            expect(perms.get_by_text("invoices:read", exact=True)).to_be_visible()
+            expect(perms.get_by_text("orders:delete", exact=True)).to_have_count(0)
+            expect(page.get_by_text("sha256:4be1d07c55aa", exact=True)).to_be_visible()
+            assert pulls == [("*", {}), ("*", {"confirm_removals": ["partner-portal:orders:delete"]})], pulls
+            # The refetch kept the admin's custom permissions.
+            expect(badge("exports:run")).to_have_text("exports:runCustom")
+            expect(badge("invoices:read")).to_have_text("invoices:readApp")
+            shot("permissions-refetched")
+
+            # 7b. Custom permissions: validation, add, remove with the confirm step, badges.
+            dismiss_toasts()
+            customs_region = page.get_by_role("region", name="Custom permissions")
+            custom_list = customs_region.get_by_role("list", name="Custom permissions")
+            expect(custom_list.get_by_text("exports:run", exact=True)).to_be_visible()
+            expect(custom_list.get_by_text("Run CSV exports", exact=True)).to_be_visible()
+            customs_region.get_by_label("Resource", exact=True).fill("Orders")
+            customs_region.get_by_label("Action", exact=True).fill("read")
+            customs_region.get_by_role("button", name="Add", exact=True).click()
+            expect(customs_region.get_by_role("alert").filter(has_text="Resource: start with a lowercase letter")).to_be_visible()
+            customs_region.get_by_label("Resource", exact=True).fill("audit.logs")
+            customs_region.get_by_label("Action", exact=True).fill("Export!")
+            customs_region.get_by_role("button", name="Add", exact=True).click()
+            expect(customs_region.get_by_role("alert").filter(has_text="Action: start with a lowercase letter")).to_be_visible()
+            customs_region.get_by_label("Action", exact=True).fill("export")
+            customs_region.get_by_label("Description (optional)", exact=True).fill("Download audit logs")
+            customs_region.get_by_role("button", name="Add", exact=True).click()
+            expect(custom_list.get_by_text("audit.logs:export", exact=True)).to_be_visible()
+            expect(customs_region.get_by_text("Unsaved changes.", exact=True)).to_be_visible()
+            assert customs == []
+            customs_region.get_by_role("button", name="Save custom permissions", exact=True).click()
+            expect(badge("audit.logs:export")).to_have_text("audit.logs:exportCustom")
+            expect(customs_region.get_by_text("Unsaved changes.", exact=True)).to_have_count(0)
+            assert customs[-1] == {"permissions": {"audit.logs": {"actions": ["export"], "description": "Download audit logs"},
+                                                   "exports": {"actions": ["run"], "description": "Run CSV exports"}, "orders": {"actions": ["read"]}}}, customs
+            dismiss_toasts()
+            page.evaluate("scrollTo(0, document.documentElement.scrollHeight)")  # custom list + badges under the sticky top bar
+            shot("permissions-custom")
+            # Removing a custom permission a role still grants asks first, like Refetch.
+            customs_region.get_by_role("button", name="Remove exports:run", exact=True).click()  # first click only arms
+            expect(custom_list.get_by_text("exports:run", exact=True)).to_have_count(1)
+            customs_region.get_by_role("button", name="Remove exports:run", exact=True).click()
+            expect(custom_list.get_by_text("exports:run", exact=True)).to_have_count(0)
+            customs_region.get_by_role("button", name="Save custom permissions", exact=True).click()
+            confirm = customs_region.get_by_role("group", name="Confirm permission changes")
+            expect(confirm.get_by_text("exports:run", exact=True)).to_be_visible()
+            expect(page.get_by_role("group", name="Confirm permission changes")).to_have_count(1)
+            expect(badge("exports:run")).to_have_text("exports:runCustom")  # nothing applied yet
+            expect(customs_region.get_by_role("button", name="Save custom permissions", exact=True)).to_have_count(0)  # one way forward
+            confirm.evaluate("e => e.scrollIntoView({ block: 'center' })")
+            shot("permissions-confirm-removal")
+            n = len(customs)
+            hold(confirm.get_by_role("button", name="Remove and save", exact=True), ms=400)  # a short press is not a hold
+            page.wait_for_timeout(1200)
+            assert len(customs) == n, customs[n:]
+            hold(confirm.get_by_role("button", name="Remove and save", exact=True))
+            expect(confirm).to_have_count(0)
+            expect(badge("exports:run")).to_have_count(0)
+            assert customs[-2:] == [{"permissions": {"audit.logs": {"actions": ["export"], "description": "Download audit logs"}, "orders": {"actions": ["read"]}}},
+                                    {"permissions": {"audit.logs": {"actions": ["export"], "description": "Download audit logs"}, "orders": {"actions": ["read"]}},
+                                     "confirm_removals": ["partner-portal:exports:run"]}], customs
+            # Dropping the custom copy of an app permission keeps it, now from the app only.
+            dismiss_toasts()
+            customs_region.get_by_role("button", name="Remove orders:read", exact=True).dblclick()
+            customs_region.get_by_role("button", name="Save custom permissions", exact=True).click()
+            expect(badge("orders:read")).to_have_text("orders:readApp")
+            expect(customs_region.get_by_role("group", name="Confirm permission changes")).to_have_count(0)
+            dismiss_toasts()
+            page.get_by_role("button", name="Edit registry URL", exact=True).click()
+            url = page.get_by_label("Registry URL", exact=True)
+            url.fill("https://partner.example/other.json")
+            page.get_by_role("button", name="Save registry URL", exact=True).click()
+            expect(page.get_by_role("alert").filter(has_text="Use exactly https://<host>/.well-known/permissions.json")).to_be_visible()
+            assert patches == []
+            url.fill("https://unpinned.example/.well-known/permissions.json")
+            page.get_by_role("button", name="Save registry URL", exact=True).click()
+            expect(page.get_by_role("alert").filter(has_text="an operator must add the host’s egress pin")).to_be_visible()
+            assert patches == [{"registry_url": "https://unpinned.example/.well-known/permissions.json"}]
+            page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Applications", exact=True).click()
+            expect(page.get_by_role("searchbox", name="Search by app ID or client ID")).to_have_value("part")
+
+            # 7c. Read-only (appRead without appManage): both sources and badges, no controls.
+            def read_only(r):
+                return r.fulfill(json={**ME, "appManage": False})
+            page.route("**/v1/me", read_only)
+            page.goto(origin + "/applications/clients/partner-portal/permissions")
+            customs_region = page.get_by_role("region", name="Custom permissions")
+            expect(customs_region.get_by_role("list", name="Custom permissions").get_by_text("audit.logs:export", exact=True)).to_be_visible()
+            expect(badge("audit.logs:export")).to_have_text("audit.logs:exportCustom")
+            expect(badge("orders:write")).to_have_text("orders:writeApp")
+            expect(page.get_by_text("https://partner.example/.well-known/permissions.json", exact=True)).to_be_visible()
+            for name in ("Add", "Remove audit.logs:export", "Save custom permissions", "Refetch permissions", "Edit registry URL"):
+                expect(page.get_by_role("button", name=name, exact=True)).to_have_count(0)
+            expect(page.get_by_label("Resource", exact=True)).to_have_count(0)
+            page.unroute("**/v1/me", read_only)
+
+            # 8. Org audit and System audit.
+            page.goto(origin + "/orgs/nusantara/audit")
+            for label in ("Member role changed", "Invitation sent", "Member added", "Role created", "Allowed permissions changed"):
+                expect(page.get_by_text(label, exact=True)).to_be_visible()
+            shot("org-audit")
+            page.goto(origin + "/audit")
+            expect(page.get_by_text("App permissions registered", exact=True)).to_be_visible()
+            expect(page.get_by_text("Organization status changed", exact=True)).to_be_visible()
+            shot("system-audit")
+
+            # 9. ⌘K follows the new nav; /registered-apps is gone.
+            page.keyboard.press("Control+k")
+            palette = page.get_by_role("dialog")
+            expect(palette.get_by_role("option", name="System audit log", exact=True)).to_be_visible()
+            expect(palette.get_by_role("option", name="App permissions", exact=True)).to_have_count(0)
+            page.get_by_placeholder("Jump to an organisation or page…").fill("Bangchak Partners audit")
+            palette.get_by_role("option", name="Audit log", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/bangchak/audit")
+            assert page.evaluate("localStorage.getItem('noov.auth.lastOrg.raisal')") == "bangchak"
+            page.goto(origin + "/registered-apps")
+            expect(page.get_by_role("heading", name="Applications", exact=True)).to_be_visible()
+            assert urlsplit(page.url).path == "/applications", page.url
+            assert page.locator("a[href*='registered-apps']").count() == 0
+
+            # 9b. Developer links close the phone sidebar on navigation.
+            if phone:
+                for name, path in (("Developer tools", "/dev"), ("API docs", "/dev/api")):
+                    page.goto(origin + "/")
+                    open_sidebar().get_by_role("link", name=name, exact=True).click()
+                    expect(page).to_have_url(origin + path)
+                    expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
+                page.goto(origin + "/")
+
+            # 10. Sign out from the account menu.
+            page.get_by_role("button", name="Account menu", exact=True).click()
+            page.get_by_role("menuitem", name="Sign out").click()
+            expect(page).to_have_url(re.compile(r"/sign-in$"))
+            assert sign_outs == ["POST"], sign_outs
+            assert not errors, errors
+            context.close()
+            print(f"PASS console-shell {width}px {theme}: switcher, remembered org, account menu, nav order, OAuth/Permissions tabs, audits, redirect")

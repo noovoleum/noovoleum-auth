@@ -1,0 +1,37 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "lib": [
+      "ES2023",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [
+      "node"
+    ],
+        "paths": {
+      "@/*": [
+        "./web/src/*"
+      ],
+      "@noovoleum/ui": [
+        "./packages/ui/src/index.tsx"
+      ]
+    },
+    "verbatimModuleSyntax": true
+  },
+  "include": [
+    "server",
+    "shared",
+    "web/src",
+    "packages/ui/src",
+    "vite.config.ts"
+  ]
+}

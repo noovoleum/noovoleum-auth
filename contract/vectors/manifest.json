@@ -1,0 +1,452 @@
+{
+  "contract": "R1.8",
+  "seed": "noovoleum-auth-v1-fixtures-test-only-seed",
+  "versions": {
+    "better-auth": "1.7.29",
+    "@better-auth/oauth-provider": "1.7.29"
+  },
+  "rules": {
+    "C4.1-typ": [
+      "C4.1-typ-accept",
+      "C4.1-typ-reject"
+    ],
+    "C4.1-alg": [
+      "C4.1-alg-accept",
+      "C4.1-alg-reject",
+      "C4.1-alg-hs256",
+      "C4.1-alg-eddsa-not-opted",
+      "C4.1-alg-jwk-alg-mismatch"
+    ],
+    "C4.1-kid": [
+      "C4.1-kid-accept",
+      "C4.1-kid-reject",
+      "C4.1-kid-missing"
+    ],
+    "C4.1-signature": [
+      "C4.1-signature-accept",
+      "C4.1-signature-reject"
+    ],
+    "C4.1-iss": [
+      "C4.1-iss-accept",
+      "C4.1-iss-reject"
+    ],
+    "C4.1-aud": [
+      "C4.1-aud-accept",
+      "C4.1-aud-reject",
+      "C4.1-aud-array",
+      "C4.1-aud-userinfo",
+      "C4.1-aud-extra"
+    ],
+    "C4.1-exp": [
+      "C4.1-exp-accept",
+      "C4.1-exp-reject"
+    ],
+    "C4.1-nbf": [
+      "C4.1-nbf-accept",
+      "C4.1-nbf-reject"
+    ],
+    "C1-nv": [
+      "C1-nv-accept",
+      "C1-nv-reject"
+    ],
+    "C1-critical": [
+      "C1-critical-accept",
+      "C1-critical-reject",
+      "C1-critical-act",
+      "C1-critical-act-unlisted",
+      "C1-critical-cnf",
+      "C1-critical-cnf-unlisted"
+    ],
+    "C1-duplicate-json": [
+      "C1-duplicate-json-accept",
+      "C1-duplicate-json-reject",
+      "C1-duplicate-json-escaped"
+    ],
+    "C4.3-required-iss": [
+      "C4.3-required-iss-accept",
+      "C4.3-required-iss-reject",
+      "C4.3-required-iss-null",
+      "C4.3-required-iss-wrong-type"
+    ],
+    "C4.3-required-sub": [
+      "C4.3-required-sub-accept",
+      "C4.3-required-sub-reject",
+      "C4.3-required-sub-null",
+      "C4.3-required-sub-wrong-type"
+    ],
+    "C4.3-required-jti": [
+      "C4.3-required-jti-accept",
+      "C4.3-required-jti-reject",
+      "C4.3-required-jti-null",
+      "C4.3-required-jti-wrong-type"
+    ],
+    "C4.3-required-nv": [
+      "C4.3-required-nv-accept",
+      "C4.3-required-nv-reject",
+      "C4.3-required-nv-null",
+      "C4.3-required-nv-wrong-type"
+    ],
+    "C4.3-required-client_id": [
+      "C4.3-required-client_id-accept",
+      "C4.3-required-client_id-reject",
+      "C4.3-required-client_id-null",
+      "C4.3-required-client_id-wrong-type"
+    ],
+    "C4.3-required-azp": [
+      "C4.3-required-azp-accept",
+      "C4.3-required-azp-reject",
+      "C4.3-required-azp-null",
+      "C4.3-required-azp-wrong-type"
+    ],
+    "C4.3-required-iat": [
+      "C4.3-required-iat-accept",
+      "C4.3-required-iat-reject",
+      "C4.3-required-iat-null",
+      "C4.3-required-iat-wrong-type"
+    ],
+    "C4.3-required-exp": [
+      "C4.3-required-exp-accept",
+      "C4.3-required-exp-reject",
+      "C4.3-required-exp-null",
+      "C4.3-required-exp-wrong-type"
+    ],
+    "C4.3-required-aud": [
+      "C4.3-required-aud-accept",
+      "C4.3-required-aud-reject",
+      "C4.3-required-aud-null",
+      "C4.3-required-aud-wrong-type"
+    ],
+    "C4.3-required-orgs": [
+      "C4.3-required-orgs-accept",
+      "C4.3-required-orgs-reject",
+      "C4.3-required-orgs-null",
+      "C4.3-required-orgs-wrong-type"
+    ],
+    "C4.3-optional-nbf": [
+      "C4.3-optional-nbf-accept",
+      "C4.3-optional-nbf-reject",
+      "C4.3-optional-nbf-wrong-type"
+    ],
+    "C4.3-optional-auth_time": [
+      "C4.3-optional-auth_time-accept",
+      "C4.3-optional-auth_time-reject",
+      "C4.3-optional-auth_time-wrong-type"
+    ],
+    "C4.3-optional-sid": [
+      "C4.3-optional-sid-accept",
+      "C4.3-optional-sid-reject",
+      "C4.3-optional-sid-wrong-type"
+    ],
+    "C4.3-optional-email": [
+      "C4.3-optional-email-accept",
+      "C4.3-optional-email-reject",
+      "C4.3-optional-email-wrong-type"
+    ],
+    "C4.3-optional-name": [
+      "C4.3-optional-name-accept",
+      "C4.3-optional-name-reject",
+      "C4.3-optional-name-wrong-type"
+    ],
+    "C4.3-optional-email_verified": [
+      "C4.3-optional-email_verified-accept",
+      "C4.3-optional-email_verified-reject",
+      "C4.3-optional-email_verified-wrong-type"
+    ],
+    "C4.3-optional-scope": [
+      "C4.3-optional-scope-accept",
+      "C4.3-optional-scope-reject",
+      "C4.3-optional-scope-wrong-type"
+    ],
+    "C4.3-optional-orgs_overflow": [
+      "C4.3-optional-orgs_overflow-accept",
+      "C4.3-optional-orgs_overflow-reject",
+      "C4.3-optional-orgs_overflow-wrong-type"
+    ],
+    "C4.3-optional-nv_crit": [
+      "C4.3-optional-nv_crit-accept",
+      "C4.3-optional-nv_crit-reject",
+      "C4.3-optional-nv_crit-wrong-type"
+    ],
+    "C4.4-scope": [
+      "C4.4-scope-accept",
+      "C4.4-scope-reject"
+    ],
+    "C4.4-unique": [
+      "C4.4-unique-accept",
+      "C4.4-unique-reject"
+    ],
+    "C4.4-sort": [
+      "C4.4-sort-accept",
+      "C4.4-sort-reject"
+    ],
+    "C4.3-permissions-sort": [
+      "C4.3-permissions-sort-accept",
+      "C4.3-permissions-sort-reject"
+    ],
+    "C4.4-subtree-eligible": [
+      "C4.4-subtree-eligible-accept",
+      "C4.4-subtree-eligible-reject"
+    ],
+    "C4.4-subtree-status": [
+      "C4.4-subtree-status-accept",
+      "C4.4-subtree-status-reject"
+    ],
+    "C4.4-subtree-ceiling": [
+      "C4.4-subtree-ceiling-accept",
+      "C4.4-subtree-ceiling-reject"
+    ],
+    "C4.4-subtree-expiry": [
+      "C4.4-subtree-expiry-accept",
+      "C4.4-subtree-expiry-reject"
+    ],
+    "C4.4-subtree-audience": [
+      "C4.4-subtree-audience-accept",
+      "C4.4-subtree-audience-reject"
+    ],
+    "C4.4-subtree-ancestry": [
+      "C4.4-subtree-ancestry-accept",
+      "C4.4-subtree-ancestry-reject"
+    ],
+    "C4.4-exact": [
+      "C4.4-exact-accept",
+      "C4.4-exact-reject"
+    ],
+    "C2-permission": [
+      "C2-permission-dotted",
+      "C2-permission-case",
+      "C2-permission-too-long",
+      "C2-permission-wildcard"
+    ],
+    "C4.5-pages": [
+      "C4.5-pages-multi-page",
+      "C4.5-pages-accept",
+      "C4.5-pages-reject"
+    ],
+    "C4.5-revision": [
+      "C4.5-revision-accept",
+      "C4.5-revision-reject"
+    ],
+    "C4.5-expiry": [
+      "C4.5-expiry-accept",
+      "C4.5-expiry-reject"
+    ],
+    "C4.5-raw": [
+      "C4.5-raw-accept",
+      "C4.5-raw-reject"
+    ],
+    "C4.3-org-id": [
+      "C4.3-org-id-accept",
+      "C4.3-org-id-reject",
+      "C4.3-org-id-null",
+      "C4.3-org-id-wrong-type"
+    ],
+    "C4.3-org-slug": [
+      "C4.3-org-slug-accept",
+      "C4.3-org-slug-reject",
+      "C4.3-org-slug-null",
+      "C4.3-org-slug-wrong-type"
+    ],
+    "C4.3-org-name": [
+      "C4.3-org-name-accept",
+      "C4.3-org-name-reject",
+      "C4.3-org-name-null",
+      "C4.3-org-name-wrong-type"
+    ],
+    "C4.3-org-kind": [
+      "C4.3-org-kind-accept",
+      "C4.3-org-kind-reject",
+      "C4.3-org-kind-null",
+      "C4.3-org-kind-wrong-type"
+    ],
+    "C4.3-org-parent_id": [
+      "C4.3-org-parent_id-accept",
+      "C4.3-org-parent_id-reject",
+      "C4.3-org-parent_id-null",
+      "C4.3-org-parent_id-wrong-type"
+    ],
+    "C4.3-org-path": [
+      "C4.3-org-path-accept",
+      "C4.3-org-path-reject",
+      "C4.3-org-path-null",
+      "C4.3-org-path-wrong-type"
+    ],
+    "C4.3-org-scope": [
+      "C4.3-org-scope-accept",
+      "C4.3-org-scope-reject",
+      "C4.3-org-scope-null",
+      "C4.3-org-scope-wrong-type"
+    ],
+    "C4.3-org-roles": [
+      "C4.3-org-roles-accept",
+      "C4.3-org-roles-reject",
+      "C4.3-org-roles-null",
+      "C4.3-org-roles-wrong-type"
+    ],
+    "C4.3-org-permissions": [
+      "C4.3-org-permissions-accept",
+      "C4.3-org-permissions-reject",
+      "C4.3-org-permissions-null",
+      "C4.3-org-permissions-wrong-type"
+    ],
+    "C4.4-independent": [
+      "C4.4-independent-accept",
+      "C4.4-independent-reject"
+    ],
+    "C4.4-subtree-missing": [
+      "C4.4-subtree-missing-accept",
+      "C4.4-subtree-missing-reject"
+    ],
+    "C5-machine-orgs": [
+      "C5-machine-orgs-accept",
+      "C5-machine-orgs-reject"
+    ],
+    "C5-machine-sid": [
+      "C5-machine-sid-accept",
+      "C5-machine-sid-reject"
+    ],
+    "C5-machine-email": [
+      "C5-machine-email-accept",
+      "C5-machine-email-reject"
+    ],
+    "C5-machine-name": [
+      "C5-machine-name-accept",
+      "C5-machine-name-reject"
+    ],
+    "C5-machine-auth_time": [
+      "C5-machine-auth_time-accept",
+      "C5-machine-auth_time-reject"
+    ],
+    "C9-signature": [
+      "C9-signature-accept",
+      "C9-signature-reject"
+    ],
+    "C9-time": [
+      "C9-time-accept",
+      "C9-time-reject"
+    ],
+    "C9-rotation": [
+      "C9-rotation-accept",
+      "C9-rotation-reject"
+    ],
+    "R-facts-id": [
+      "R-facts-id-accept",
+      "R-facts-id-reject"
+    ],
+    "R-overflow-expiry": [
+      "R-overflow-expiry-accept",
+      "R-overflow-expiry-reject"
+    ],
+    "R-audience-exact": [
+      "R-audience-exact-accept",
+      "R-audience-exact-reject",
+      "R-audience-exact-case"
+    ],
+    "R-machine-scope-missing": [
+      "R-machine-scope-missing-accept",
+      "R-machine-scope-missing-reject"
+    ],
+    "R-machine-scope": [
+      "R-machine-scope-accept",
+      "R-machine-scope-reject"
+    ],
+    "R-machine-sub": [
+      "R-machine-sub-accept",
+      "R-machine-sub-reject"
+    ],
+    "R-machine-orgs_overflow": [
+      "R-machine-orgs_overflow-accept",
+      "R-machine-orgs_overflow-reject"
+    ],
+    "R-machine-email_verified": [
+      "R-machine-email_verified-accept",
+      "R-machine-email_verified-reject"
+    ],
+    "R-duplicate-kid": [
+      "R-duplicate-kid-accept",
+      "R-duplicate-kid-reject",
+      "R-duplicate-kid-different-alg"
+    ],
+    "R-numeric-integer": [
+      "R-numeric-integer-decimal",
+      "R-numeric-integer-exponent",
+      "R-numeric-integer-fractional",
+      "R-numeric-integer-accept"
+    ],
+    "R-optional-present": [
+      "R-optional-present-accept",
+      "R-optional-present-reject"
+    ],
+    "R-unknown-claims": [
+      "R-unknown-claims-accept",
+      "R-unknown-claims-reject"
+    ],
+    "R-cursor-missing": [
+      "R-cursor-missing-accept",
+      "R-cursor-missing-reject"
+    ],
+    "R-cursor-empty": [
+      "R-cursor-empty-accept",
+      "R-cursor-empty-reject"
+    ],
+    "R-cursor-loop": [
+      "R-cursor-loop-accept",
+      "R-cursor-loop-reject"
+    ],
+    "R-facts-path-ending": [
+      "R-facts-path-ending-accept",
+      "R-facts-path-ending-reject"
+    ],
+    "R-facts-path-duplicate": [
+      "R-facts-path-duplicate-accept",
+      "R-facts-path-duplicate-reject"
+    ],
+    "R-facts-path-depth": [
+      "R-facts-path-depth-accept",
+      "R-facts-path-depth-reject"
+    ],
+    "R-key-curve": [
+      "R-key-curve-accept",
+      "R-key-curve-reject"
+    ],
+    "R-eddsa-opt-in": [
+      "R-eddsa-opt-in-accept",
+      "R-eddsa-opt-in-reject"
+    ],
+    "R-webhook-id": [
+      "R-webhook-id-accept",
+      "R-webhook-id-reject"
+    ],
+    "R-webhook-boundary--1": [
+      "R-webhook-boundary--1-accept",
+      "R-webhook-boundary--1-reject"
+    ],
+    "R-webhook-boundary-1": [
+      "R-webhook-boundary-1-accept",
+      "R-webhook-boundary-1-reject"
+    ],
+    "R-webhook-order": [
+      "R-webhook-order-accept",
+      "R-webhook-order-reject"
+    ],
+    "R-webhook-decimal": [
+      "R-webhook-decimal-accept",
+      "R-webhook-decimal-reject"
+    ],
+    "R-webhook-secret-newline": [
+      "R-webhook-secret-newline-accept",
+      "R-webhook-secret-newline-reject"
+    ],
+    "R-webhook-secret-invalid": [
+      "R-webhook-secret-invalid-accept",
+      "R-webhook-secret-invalid-reject"
+    ],
+    "R-webhook-secret-unpadded": [
+      "R-webhook-secret-unpadded-accept",
+      "R-webhook-secret-unpadded-reject"
+    ],
+    "R-webhook-signature-base64": [
+      "R-webhook-signature-base64-accept",
+      "R-webhook-signature-base64-reject"
+    ]
+  }
+}

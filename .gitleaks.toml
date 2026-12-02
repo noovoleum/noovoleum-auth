@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+# Deterministic public interoperability tokens signed by a TEST-ONLY fixture key.
+[[rules]]
+id = "jwt"
+[[rules.allowlists]]
+paths = ['''^contract/vectors/vectors\.json$''']

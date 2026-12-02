@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""CI-only image acceptance. No source/dependencies are mounted into the container."""
+import json
+import re
+import secrets
+import struct
+import zlib
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
+import urllib.parse
+
+
+def run(*args, **kwargs):
+    try:
+        return subprocess.check_output(args, text=True, timeout=60, **kwargs).strip()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        # Docker arguments can contain fixture credentials; never put them in CI tracebacks.
+        raise RuntimeError(f'{args[0]} {args[1]} failed ({type(error).__name__})') from None
+
+
+def check_console(base, origin, app):
+    credentials = {'email': 'owner@image-fixture.test', 'password': secrets.token_urlsafe(24)}
+    status = run('docker', 'exec', '-i', app, 'node', '-e',
+                 'const body = require("node:fs").readFileSync(0);'
+                 'fetch("http://127.0.0.1/v1/setup", {method:"POST", body, '
+                 'headers:{origin:"http://127.0.0.1", "content-type":"application/json"}})'
+                 '.then(r => console.log(r.status))',
+                 input=json.dumps({**credentials, 'name': 'Image Fixture Owner'}))
+    assert status == '201', f'fixture setup returned {status}'
+
+    def request(path, status, method='GET', data=None, cookie='', mime='application/json'):
+        body = json.dumps(data).encode() if isinstance(data, dict) else data
+        headers = {'Host': urllib.parse.urlsplit(origin).netloc, 'Origin': origin, 'Content-Type': mime,
+                   **({'Cookie': cookie} if cookie else {})}
+        try:
+            response = urllib.request.urlopen(urllib.request.Request(base + path, body, headers, method=method), timeout=5)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            assert response.status == status, f'{method} {path}: expected {status}, got {response.status}'
+            return response.headers, response.read()
+
+    headers, _ = request('/api/auth/sign-in/email', 200, 'POST', credentials)
+    cookie = '; '.join(value.split(';', 1)[0] for value in headers.get_all('Set-Cookie', []))
+    assert cookie, 'fixture sign-in sent no cookie'
+    request('/v1/engine/apps/image-fixture', 201, 'POST', {'audience': 'https://image-fixture.test'}, cookie)
+
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+
+    def image(width, pixel):
+        return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, 1, 8, 6, 0, 0, 0))
+                + chunk(b'IDAT', zlib.compress(b'\x00' + pixel * width)) + chunk(b'IEND', b''))
+
+    icon = '/v1/engine/apps/image-fixture/icon'
+    pixel = bytes((10, 89, 20, 255))
+    request(icon, 400, 'PUT', b'not a PNG', cookie, 'image/png')
+    request(icon, 400, 'PUT', image(257, pixel), cookie, 'image/png')
+    request(icon, 400, 'PUT', b'\x00' * (256 * 1024 + 1), cookie, 'image/png')
+    request(icon, 200, 'PUT', image(1, pixel), cookie, 'image/png')
+    headers, encoded = request(icon, 200, cookie=cookie)
+    assert headers.get_content_type() == 'image/png'
+    assert headers['Cache-Control'] == 'private, no-store'
+    assert encoded.startswith(b'\x89PNG\r\n\x1a\n') and struct.unpack_from('>II', encoded, 16) == (1, 1)
+    idat = bytearray()
+    offset = 8
+    while offset + 12 <= len(encoded):
+        size, kind = struct.unpack_from('>I4s', encoded, offset)
+        if kind == b'IDAT':
+            idat.extend(encoded[offset + 8:offset + 8 + size])
+        offset += 12 + size
+    assert zlib.decompress(idat)[1:] == pixel, 'packaged encoder changed pixel data'
+    request(icon, 200, 'DELETE', cookie=cookie)
+    request(icon, 404, cookie=cookie)
+
+    design = '/v1/developer/design/'
+    _, page = request(design + 'index.html', 200, cookie=cookie)
+    asset = re.search(rb'\bsrc="\./(assets/[^" ]+\.js)"', page)
+    assert asset, 'packaged playground has no relative script'
+    asset_path = design + asset[1].decode('ascii')
+    request(asset_path, 401)
+    headers, script = request(asset_path, 200, cookie=cookie)
+    assert headers.get_content_type() == 'text/javascript' and headers['Cache-Control'] == 'private, no-store'
+    playground_marker = 'Find a section'
+    assert playground_marker.encode() in script
+    request('/v1/developer/docs', 401)
+    _, docs = request('/v1/developer/docs', 200, cookie=cookie)
+    protected = {entry['title']: entry['content'] for entry in json.loads(docs)}
+    assert 'Console contract' in protected
+    doc_markers = {'Authorization engine': '# Authorization engine implementation',
+                   'App control draft': '# App control and live authorization'}
+    for title, marker in doc_markers.items():
+        assert marker in protected[title], f'Protected document marker missing: {title}'
+    public_bundle = run('docker', 'exec', app, 'node', '-e', r'''
+        const fs = require("node:fs");
+        const paths = require("node:path");
+        const files = root => fs.readdirSync(root, { recursive: true, withFileTypes: true })
+            .filter(entry => entry.isFile()).map(entry => paths.relative(root, paths.join(entry.parentPath, entry.name)));
+        const read = (root, file) => fs.readFileSync(paths.join(root, file));
+        const pub = "dist/web", priv = "dist/developer/design";
+        // The same public Inter font files are intentionally emitted by both builds.
+        const restricted = files(priv).filter(f => !f.endsWith(".woff2") && !f.endsWith(".woff"));
+        const privateNames = new Set(restricted.map(f => paths.basename(f)));
+        const privateBytes = restricted.map(f => read(priv, f));
+        const markers = process.argv.slice(1).map(value => Buffer.from(value));
+        for (const file of files(pub)) {
+            if (file.endsWith(".map") || privateNames.has(paths.basename(file))) process.exit(1);
+            const bytes = read(pub, file);
+            if (markers.some(marker => bytes.includes(marker)) || privateBytes.some(asset => bytes.equals(asset))) process.exit(1);
+        }
+        console.log("public asset separation verified");
+        ''', playground_marker, *doc_markers.values())
+    assert public_bundle == 'public asset separation verified'
+
+
+def check(image, platform):
+    suffix = secrets.token_hex(6)
+    network, pg, app = [f'auth-ci-{kind}-{suffix}' for kind in ('net', 'pg', 'app')]
+    password, runtime_password = secrets.token_hex(24), secrets.token_hex(24)
+    origin = 'https://auth.noovoleum.dev'
+    env = {'DATABASE_URL': f'postgres://postgres:{password}@{pg}:5432/postgres',
+           'BETTER_AUTH_URL': origin, 'ISSUER': origin + '/api/auth',
+           'BETTER_AUTH_SECRET': secrets.token_hex(32), 'APP_DB_ROLE': 'auth_ci_runtime',
+           'ALLOW_DB_OWNER': '0', 'DB_POOL_MAX': '1'}
+
+    def docker_env(values):
+        return [part for k, v in values.items() for part in ('-e', k + '=' + v)]
+
+    def cli(*args):
+        return run('docker', 'run', '--rm', '--platform', platform, '--network', network,
+                   *docker_env(env), image, 'node', 'dist/server/server/cli.js', *args)
+
+    try:
+        run('docker', 'network', 'create', network)
+        run('docker', 'run', '-d', '--rm', '--name', pg, '--network', network,
+            '-e', 'POSTGRES_PASSWORD=' + password, 'postgres:18')
+        for _ in range(120):
+            p = subprocess.run(['docker', 'exec', pg, 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres'],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            if p.returncode == 0:
+                break
+            time.sleep(.25)
+        else:
+            raise AssertionError('disposable PG18 not ready')
+        sql = f"create role auth_ci_runtime login password '{runtime_password}';"
+        run('docker', 'exec', '-i', pg, 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', input=sql)
+        cli('migrate')
+        env['RUN_MIGRATIONS'] = '0'
+        # Migrate pins the default organization. Leave it ownerless for browser setup.
+        # Upgrade-path command must run from the image, too; existing pin is idempotent.
+        cli('platform', 'noovoleum')
+        runtime = {**env, 'DATABASE_URL': f'postgres://auth_ci_runtime:{runtime_password}@{pg}:5432/postgres',
+                   'DB_POOL_MAX': '2', 'PORT': '3998', 'SETUP_PORT': '80'}
+        run('docker', 'run', '-d', '--rm', '--platform', platform, '--name', app,
+            '--network', network, '-p', '127.0.0.1::3998', *docker_env(runtime), image)
+        port = run('docker', 'port', app, '3998/tcp').rsplit(':', 1)[1]
+        base = 'http://127.0.0.1:' + port
+        # Never follow redirects: every probed path must answer 200 itself (a redirect raises HTTPError).
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+        direct = urllib.request.build_opener(NoRedirect)
+
+        def get(path, accept='application/json'):
+            with direct.open(urllib.request.Request(base + path, headers={'Accept': accept}), timeout=3) as r:
+                assert r.status == 200
+                return r.read()
+
+        for _ in range(120):
+            try:
+                assert get('/healthz') == b'ok'
+                break
+            except (OSError, AssertionError):
+                time.sleep(.25)
+        else:
+            raise AssertionError('restricted image runtime not healthy')
+        public_setup = urllib.request.Request(base + '/v1/setup', headers={'Host': urllib.parse.urlsplit(origin).netloc})
+        with urllib.request.urlopen(public_setup, timeout=3) as r:
+            assert r.headers['Cache-Control'] == 'no-store'
+            assert json.load(r) == {'platform': 'Noovoleum', 'installer': 'http://127.0.0.1'}
+        setup = run('docker', 'exec', app, 'node', '-e',
+                    'const url = "http://127.0.0.1/v1/setup"; (async () => {'
+                    'const r = await fetch(url); console.log(r.status, await r.text());'
+                    'const post = await fetch(url, {method: "POST", headers: {origin: new URL(url).origin}});'
+                    'console.log(post.status)})()')
+        status_and_body, post_status = setup.splitlines()
+        status, body = status_and_body.split(' ', 1)
+        assert status == '200', f'private setup GET returned {status}'
+        assert json.loads(body) == {'platform': 'Noovoleum'}
+        assert post_status == '400', f'empty private setup POST returned {post_status}'
+        assert b'<html' in get('/', 'text/html').lower()
+        assert len(get('/scalar.js', '*/*')) > 1000
+        for path in ('/.well-known/openid-configuration', '/api/auth/.well-known/openid-configuration',
+                     '/api/auth/.well-known/oauth-authorization-server', '/.well-known/oauth-authorization-server/api/auth'):
+            with direct.open(urllib.request.Request(base + path, headers={'Accept': 'application/json'}), timeout=3) as r:
+                assert r.status == 200 and r.headers.get_content_type() == 'application/json', path
+                assert json.loads(r.read())['issuer'] == env['ISSUER'], path
+        actual = run('docker', 'exec', app, 'node', '-e',
+                     'if(process.getuid()===0||process.versions.node.split(".")[0]!=="24")process.exit(1);process.stdout.write(process.platform+"/"+({x64:"amd64",arm64:"arm64"}[process.arch]))')
+        assert actual == platform, (actual, platform)
+        check_console(base, origin, app)
+        print('IMAGE_ACCEPTANCE_PASS', platform, 'PG18 migrate/platform, restricted pool2, health, web, exact issuer, Node24/nonroot, PNG, protected Developer content')
+    finally:
+        subprocess.run(['docker', 'rm', '-f', app, pg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        subprocess.run(['docker', 'network', 'rm', network], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+
+
+if __name__ == '__main__':
+    check(*sys.argv[1:])

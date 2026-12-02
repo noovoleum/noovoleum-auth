@@ -1,0 +1,190 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://auth.noovoleum.com/contract/v1/user-access-token.json",
+  "title": "user-access-token",
+  "$comment": "Ignore unknown noncritical fields. Missing/null/wrong-type required fields and duplicate JSON object keys invalidate. Cross-field relationships, sorting, audience membership and JWT cryptographic checks are enforced by SDKs, not expressible here. Integer fields also require integer JSON lexemes: decimal and exponent forms (e.g. 1.0, 1e3) are rejected by SDKs even when JSON Schema considers their values integers; leading-zero forms (e.g. 01) are invalid JSON.",
+  "type": "object",
+  "properties": {
+    "iss": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sub": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "jti": {
+      "type": "string",
+      "minLength": 1
+    },
+    "nv": {
+      "const": "1",
+      "description": "Unknown major rejects token."
+    },
+    "aud": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^https://"
+          },
+          "minItems": 1
+        }
+      ]
+    },
+    "client_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "azp": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "iat": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "exp": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "nbf": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "nv_crit": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Unsupported critical claims reject. act/cnf always critical; unsupported by these SDKs."
+    },
+    "act": {
+      "type": "object"
+    },
+    "cnf": {
+      "type": "object"
+    },
+    "auth_time": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "orgs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "slug": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "Known values: platform, partner, pool, self_serve, unit. Unknown: no kind-based privilege."
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            "minItems": 1,
+            "maxItems": 9,
+            "uniqueItems": true
+          },
+          "scope": {
+            "type": "string",
+            "description": "Known values: org, subtree. Unknown: entry grants nothing; never treat as org."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+            }
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 128,
+              "pattern": "^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$"
+            },
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "name",
+          "kind",
+          "parent_id",
+          "path",
+          "scope",
+          "roles",
+          "permissions"
+        ],
+        "additionalProperties": true
+      }
+    },
+    "orgs_overflow": {
+      "type": "boolean"
+    },
+    "sid": {
+      "type": "string",
+      "minLength": 1
+    },
+    "email": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "email_verified": {
+      "type": "boolean"
+    },
+    "scope": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "iss",
+    "sub",
+    "jti",
+    "nv",
+    "aud",
+    "client_id",
+    "azp",
+    "iat",
+    "exp",
+    "orgs"
+  ],
+  "additionalProperties": true
+}

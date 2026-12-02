@@ -1,0 +1,74 @@
+import { createRootRoute, createRoute, createRouter, Navigate, Outlet } from "@tanstack/react-router"
+import { SignIn } from "./sign-in"
+import { Consent } from "./consent"
+import { Setup, getSetup } from "./setup"
+import { Shell } from "./shell"
+import { Directory, DirectoryDetail, MyApps } from "./pages/access"
+import { AccountSecurity } from "./pages/account-security"
+import { Overview } from "./pages/overview"
+import { Members } from "./pages/members"
+import { Roles } from "./pages/roles"
+import { CeilingPage } from "./pages/ceiling"
+import { ApplicationsPage, ClientPage, RegisterApplication } from "./pages/applications"
+import { SystemSettings } from "./pages/system-settings"
+import { AuditPage, OrgAuditPage } from "./pages/audit"
+import { DevLayout } from "./dev/dev-layout"
+import { DevIndex } from "./dev"
+import { ApiReferencePage } from "./dev/api-reference"
+import { DocsPage } from "./dev/docs"
+import { DesignPlayground } from "./dev/playground"
+
+const root = createRootRoute({ component: Outlet })
+const signIn = createRoute({ getParentRoute: () => root, path: "/sign-in", component: SignIn })
+const consent = createRoute({ getParentRoute: () => root, path: "/consent", component: Consent })
+const setup = createRoute({ getParentRoute: () => root, path: "/setup", loader: ({ abortController }) => getSetup(abortController.signal, true),
+  component: () => <Setup status={setup.useLoaderData()} /> })
+const shell = createRoute({ getParentRoute: () => root, id: "shell", component: Shell })
+const index = createRoute({ getParentRoute: () => shell, path: "/", component: MyApps })
+const account = createRoute({ getParentRoute: () => shell, path: "/account/security", component: AccountSecurity })
+const org = createRoute({ getParentRoute: () => shell, path: "/orgs/$orgId" })
+const orgIndex = createRoute({ getParentRoute: () => org, path: "/", component: () => <Navigate from={org.fullPath} to="overview" /> })
+const overview = createRoute({ getParentRoute: () => org, path: "/overview", component: () => <Overview orgId={org.useParams().orgId} /> })
+const members = createRoute({ getParentRoute: () => org, path: "/members", component: () => <Members orgId={org.useParams().orgId} /> })
+const roles = createRoute({ getParentRoute: () => org, path: "/roles", component: () => <Roles orgId={org.useParams().orgId} /> })
+const ceiling = createRoute({ getParentRoute: () => org, path: "/ceiling", component: () => <CeilingPage orgId={org.useParams().orgId} /> })
+const orgAudit = createRoute({ getParentRoute: () => org, path: "/audit", component: () => <OrgAuditPage orgId={org.useParams().orgId} /> })
+const appSearch = (search: Record<string, unknown>) => ({ q: typeof search.q === "string" ? search.q.slice(0, 100) : "" })
+const applications = createRoute({ getParentRoute: () => shell, path: "/applications", validateSearch: appSearch,
+  component: () => <ApplicationsPage q={applications.useSearch().q} /> })
+const register = createRoute({ getParentRoute: () => shell, path: "/applications/register", validateSearch: appSearch,
+  component: () => <RegisterApplication q={register.useSearch().q} /> })
+const client = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app", validateSearch: appSearch,
+  component: () => <ClientPage app={client.useParams().app} q={client.useSearch().q} tab="overview" /> })
+const oauth = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/oauth", validateSearch: appSearch,
+  component: () => <ClientPage app={oauth.useParams().app} q={oauth.useSearch().q} tab="oauth" /> })
+const redirects = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/redirects", validateSearch: appSearch,
+  component: () => <ClientPage app={redirects.useParams().app} q={redirects.useSearch().q} tab="redirects" /> })
+const permissions = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/permissions", validateSearch: appSearch,
+  component: () => <ClientPage app={permissions.useParams().app} q={permissions.useSearch().q} tab="permissions" /> })
+const agents = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/agents", validateSearch: appSearch,
+  component: () => <ClientPage app={agents.useParams().app} q={agents.useSearch().q} tab="agents" /> })
+const users = createRoute({ getParentRoute: () => shell, path: "/system/users", component: () => <Directory key="users" kind="users" /> })
+const user = createRoute({ getParentRoute: () => shell, path: "/system/users/$id", component: () => <DirectoryDetail key={user.useParams().id} kind="users" id={user.useParams().id} /> })
+const organizations = createRoute({ getParentRoute: () => shell, path: "/system/organizations", component: () => <Directory key="orgs" kind="orgs" /> })
+const organization = createRoute({ getParentRoute: () => shell, path: "/system/organizations/$id", component: () => <DirectoryDetail key={organization.useParams().id} kind="orgs" id={organization.useParams().id} /> })
+const systemSettings = createRoute({ getParentRoute: () => shell, path: "/system/settings", component: SystemSettings })
+// The App permissions catalog moved into each application's Permissions tab.
+const apps = createRoute({ getParentRoute: () => shell, path: "/registered-apps", component: () => <Navigate to="/applications" search={{ q: "" }} replace /> })
+const audit = createRoute({ getParentRoute: () => shell, path: "/audit", component: AuditPage })
+// Public references and ACL-protected Developer content share navigation, not asset delivery.
+const devLayout = createRoute({ getParentRoute: () => root, path: "/dev", component: DevLayout })
+const devIndex = createRoute({ getParentRoute: () => devLayout, path: "/", component: DevIndex })
+const devDesign = createRoute({ getParentRoute: () => devLayout, path: "/design-system", component: DesignPlayground })
+const devDocs = createRoute({ getParentRoute: () => devLayout, path: "/docs", component: () => <DocsPage internal /> })
+const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integration", component: DocsPage })
+const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
+
+export const router = createRouter({
+  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, org.addChildren([orgIndex, overview, members, roles, ceiling, orgAudit]), applications, register, client, oauth, redirects, permissions, agents, users, user, organizations, organization, systemSettings, apps, audit])]),
+  defaultPreload: "intent",
+})
+
+declare module "@tanstack/react-router" {
+  interface Register { router: typeof router }
+}

@@ -1,0 +1,37 @@
+name: Publish clients
+# Tag clients/ts/vX.Y.Z -> @noovoleum/auth on GitHub Packages, independent of contract tags. Go uses
+# clients/go/vX.Y.Z (Go proxy reads git tags; nothing to upload).
+on:
+  push:
+    tags: ["clients/ts/v*"]
+permissions:
+  contents: read
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+  npm:
+    needs: verify
+    permissions:
+      contents: read
+      packages: write # Publish only after this revision passes every contract job.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://npm.pkg.github.com
+          scope: "@noovoleum"
+      - name: Version must match the tag
+        run: test "clients/ts/v$(node -p 'require("./clients/ts/package.json").version')" = "$GITHUB_REF_NAME"
+      - run: cd clients/ts && bun install --frozen-lockfile && timeout 180 bun test && bun run build
+      - run: cd clients/ts && npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

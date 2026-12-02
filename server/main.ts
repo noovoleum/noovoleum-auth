@@ -1,0 +1,604 @@
+// noovoleum-auth server: Better Auth (OIDC provider, orgs, dynamic roles) + Effect HttpApi (/v1) + console SPA + docs.
+import { NodeHttpServerRequest } from "@effect/platform-node"
+import { NodeHttpServer, NodeRuntime } from "@effect/platform-node"
+import { ByteSize, Effect, Layer, Redacted } from "effect"
+import { HttpIncomingMessage, HttpRouter, HttpServerRequest, HttpServerResponse, HttpStaticServer } from "effect/http"
+import { HttpApiBuilder } from "effect/http-api"
+import { createServer } from "node:http"
+import { fileURLToPath } from "node:url"
+import { getMigrations } from "better-auth/db/migration"
+import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, verifyOAuthQueryParams } from "@better-auth/oauth-provider"
+import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
+import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoDomains, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
+import { ManifestError, getManifest, audit, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens } from "./acl.ts"
+import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
+import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
+import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { ENROLMENT_ROUTES } from "./enrollment.ts"
+import { chains, pathCeiling } from "./acl.ts"
+import { engine, stepUpEmailCode } from "./engine.ts"
+import { appOverview } from "./my-apps.ts"
+import { developer } from "./developer.ts"
+import { createHash } from "node:crypto"
+import { bootstrapEmail, checkOwnerInvite, createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
+
+const env = process.env
+const webRoot = fileURLToPath(new URL(env.WEB_ROOT ?? "../../web", import.meta.url))
+
+const db = <A>(f: () => Promise<A>) => Effect.promise(f)
+
+// ---- middleware implementations -------------------------------------------------------------
+
+const SessionAuthLive = Layer.succeed(SessionAuth)({
+  // The cookie credential only documents the scheme; Better Auth reads the full header set itself.
+  session: (httpEffect) =>
+    Effect.gen(function*() {
+      const req = yield* HttpServerRequest.HttpServerRequest
+      const s = yield* db(() => auth.api.getSession({ headers: new Headers(req.headers as Record<string, string>) }))
+      if (!s || !(yield* db(() => activeUser(s.user.id)))) return yield* new Unauthorized({ message: "Sign in first" })
+      const u = s.user as { id: string; email: string; name: string; role?: string | null }
+      return yield* Effect.provideService(httpEffect, CurrentUser, { id: u.id, email: u.email, name: u.name, platformAdmin: yield* db(() => platformCapability(u.id,"auth:platform:read")) })
+    }),
+})
+
+// §8.1: the app's own machine token (client_credentials, scope apps:register, aud {origin}/v1/apps). No shared token.
+const RegistrationAuthLive = Layer.succeed(RegistrationAuth)({
+  bearer: (httpEffect, { credential }) =>
+    Effect.gen(function*() {
+      const clientId = yield* db(() => verifyMachineToken(Redacted.value(credential), `${origin}/v1/apps`, "apps:register"))
+      if (!clientId) return yield* new Unauthorized({ message: "Missing or invalid machine token" })
+      return yield* Effect.provideService(httpEffect, CurrentClient, { clientId })
+    }),
+})
+
+// ---- handlers ---------------------------------------------------------------------------------
+
+const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
+  h.handle("meta", () => Effect.succeed({ issuer, sso: ssoEnabled, ssoProvider, emailCode: !!emailFrom, emailMagicLink: !!emailFrom, ssoDomains, social: socialSignIn, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl })))
+
+const requireCapability = (permission: string) => Effect.gen(function*() {
+  const me = yield* CurrentUser
+  if (! (yield* db(() => platformCapability(me.id,permission)))) return yield* new Forbidden({ message: "Platform admin only" })
+  return me
+})
+const flat = (rows: ReadonlyArray<{ resource: string; action: string }>) => rows.map((r) => `${r.resource}:${r.action}`).sort()
+
+const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
+  h.handleAll({
+    me: () =>
+      Effect.gen(function*() {
+        const user = yield* CurrentUser
+        // Console view: every membership (even with no app permission), role string as stored, permissions across all
+        // apps (union of the token's org/subtree entries).
+        return yield* db(() => readSnapshot(async (c) => {
+          const entries = await orgAccess(user.id, null, c)
+          const { rows } = await c.query<{ id: string; slug: string; name: string; role: string }>(
+            `select o.id, o.slug, o.name, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [user.id])
+          const orgs = rows.map((o) => ({ ...o, permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() }))
+          const pin = await platformOrgId(c)
+          const platform = orgs.find((o) => o.id === pin)
+          const permissions = new Set(await platformPermissions(user.id, c, entries))
+          // Membership is a label, not an override for a restricted ceiling.
+          // `mfaEnabled` is the account's flag. `authenticator` is what an authenticator step-up needs besides it (engine.ts:
+          // exactly one verified factor). The flag without one is a state the console cannot repair itself, so it says so.
+          const mfaEnabled = !!(await c.query(`select 1 from "user" where id=$1 and "twoFactorEnabled" is true`,[user.id])).rowCount
+          const authenticator = (await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true limit 2`,[user.id])).rows.length === 1
+          return { user, orgs, mfaEnabled, authenticator, platformOwner: platform ? roleTokens(platform.role).some((role) => role === "platform_owner") : false,
+            platformDeveloper: platform ? roleTokens(platform.role).some((role) => role === "platform_developer") : false,
+            appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
+            settingsRead: permissions.has("auth:settings:read"), auditRead: permissions.has("auth:audit:read"),
+            orgRead: permissions.has("auth:org:read"), orgManage: permissions.has("auth:org:manage"),
+            userRead: permissions.has("auth:user:read"), userManage: permissions.has("auth:user:manage"),
+            staffManage: permissions.has("auth:platform.staff:manage"),
+            sessionRead: permissions.has("auth:session:read"), sessionRevoke: permissions.has("auth:session:revoke"),
+            devDocsRead: permissions.has("auth:developer.docs:read"), devDesignRead: permissions.has("auth:developer.design:read") }
+        }))
+      }),
+    apps: () => Effect.gen(function*() {
+      const { id } = yield* CurrentUser
+      return yield* db(() => readSnapshot(async (c) => {
+        const canEdit = await platformCapability(id, "auth:app:manage", c)
+        const { rows } = await c.query<{ app: string; audience: string; updated_at: Date; perms: string[] | null; client_id: string | null; launch_url: string | null }>(
+          `select a.app, a.audience, a.updated_at, a.client_id, a.launch_url,
+             array_remove(array_agg(p.resource || ':' || p.action order by p.resource, p.action), null) perms
+           from acl_app a left join acl_permission p using (app) group by a.app order by a.app`)
+        return rows.map((r) => ({ app: r.app, audience: r.audience, permissions: r.perms ?? [], updatedAt: r.updated_at.toISOString(),
+          ...(canEdit && r.client_id && { launchUrl: r.launch_url }) }))
+      }))
+    }),
+    ceiling: ({ params }) => db(() => ceiling(params.orgId)).pipe(Effect.map((c) => ({ everything: c.everything, permissions: flat(c.rows) }))),
+    setCeiling: ({ params, payload }) =>
+      Effect.gen(function*() {
+        const me = yield* requireCapability("auth:org.ceiling:manage")
+        const changed = yield* db(() => asActor({ actor: `user:${me.id}`, op: "orgs.ceiling.set", userId: me.id },
+          () => setCeiling(params.orgId, payload.permissions as Record<string, string[]>, me.email,me.id)))
+        if (!changed) return yield* new Forbidden({ message:"Current ceiling capability required" })
+        const c = yield* db(() => ceiling(params.orgId))
+        return { everything: c.everything, permissions: flat(c.rows) }
+      }),
+    audit: () =>
+      Effect.gen(function*() {
+        yield* requireCapability("auth:audit:read")
+        const { rows } = yield* db(() => pool.query(`select at, actor, what, detail from acl_audit order by at desc limit 200`))
+        return rows.map((r: { at: Date; actor: string; what: string; detail: unknown }) => ({ at: r.at.toISOString(), actor: r.actor, what: r.what, detail: r.detail }))
+      }),
+    orgAudit: ({ params }) =>
+      Effect.gen(function*() {
+        const me = yield* CurrentUser
+        const rows = yield* db(() => readSnapshot(async (c) => {
+          // Same authority as the org's member/role management (tenant owner/admin), or platform audit readers.
+          if (!await tenantAdmin(me.id, params.orgId, c) && !await platformCapability(me.id, "auth:audit:read", c)) return null
+          // ponytail: unindexed jsonb filter scans acl_audit; add an expression index on (detail->>'orgId', at) when the table grows.
+          return (await c.query<{ at: Date; actor: string; what: string; detail: unknown }>(
+            `select at, actor, what, detail from acl_audit where detail->>'orgId' = $1 order by at desc limit 200`, [params.orgId])).rows
+        }))
+        if (!rows) return yield* new Forbidden({ message: "Organization owner, admin or platform audit reader only" })
+        return rows.map((r) => ({ at: r.at.toISOString(), actor: r.actor, what: r.what, detail: r.detail }))
+      }),
+  }).handleRaw("appOverview", () => Effect.gen(function*() {
+    const { id } = yield* CurrentUser
+    const items = yield* db(() => readSnapshot((c) => appOverview(id, c)))
+    return HttpServerResponse.jsonUnsafe(items, { headers: { "cache-control": "no-store" } })
+  })).handleRaw("myApps", () => Effect.gen(function*() {
+    const { id } = yield* CurrentUser
+    const apps = yield* db(() => readSnapshot(async (c) => {
+      const { rows } = await c.query<{ id: string; title: string; href: string; audience: string }>(
+        `select a.app id, a.manifest->>'display_name' title, a.launch_url href, a.audience
+         from acl_app a join "oauthClient" cl on cl."clientId"=a.client_id and not coalesce(cl.disabled,false)
+         join "oauthClientResource" l on l."clientId"=a.client_id and l."resourceId"=a.audience
+         join "oauthResource" r on r.identifier=l."resourceId" and not coalesce(r.disabled,false)
+         where a.launch_url is not null and a.manifest is not null
+           and exists (select 1 from "user" where id=$1 and (not coalesce(banned,false) or "banExpires"<=now()))
+         order by title, a.app`, [id])
+      if (!rows.length) return []
+      // Same effective grants as the OAuth app-access guard, evaluated once for the whole launcher.
+      const grants = await orgAccess(id, rows.map((a) => a.audience), c)
+      const allowed = new Set(grants.flatMap((org) => org.permissions.map((permission) => permission.split(":", 1)[0])))
+      return rows.filter((app) => allowed.has(app.id)).map(({ id, title, href }) => ({ id, title, href }))
+    }))
+    return HttpServerResponse.jsonUnsafe(apps, { headers: { "cache-control": "no-store" } })
+  })))
+
+const manifestResponse = (result: { body: unknown; etag: string }) => HttpServerResponse.jsonUnsafe(result.body, { headers: { etag: result.etag, "cache-control": "no-store" } })
+const manifestError = (e: unknown) => {
+  if (e instanceof ManifestError) return problem(e.status, e.code, e.message, e.extra)
+  throw e // database failures are not mislabeled as bad client input
+}
+const RegistryLive = HttpApiBuilder.group(Api, "registry", (h) =>
+  h.handleRaw("register", ({ params }) => Effect.gen(function*() {
+    const { clientId } = yield* CurrentClient
+    const req = yield* HttpServerRequest.HttpServerRequest
+    const body = yield* Effect.orElseSucceed(req.json, () => null)
+    return yield* db(() => asActor({ actor: `client:${clientId}`, op: "apps.register" },
+      () => registerApp(params.app, clientId, body, req.headers).then(manifestResponse).catch(manifestError)))
+  })).handle("manifest", ({ params }) => Effect.gen(function*() {
+    const { clientId } = yield* CurrentClient
+    return yield* db(() => getManifest(params.app, clientId).then(manifestResponse).catch(manifestError))
+  })))
+
+// ---- routes outside the typed API -----------------------------------------------------------
+
+// OIDC-PARITY §2.3 / C8: the provider's own document, always built on the canonical issuer URL (never the caller's Host or
+// forwarding headers), with one policy applied. No stale-if-error: a cached copy must not outlive a policy change.
+const openIdConfig = oauthProviderOpenIdConfigMetadata(auth), authServerConfig = oauthProviderAuthServerMetadata(auth)
+const UNADVERTISED = ["dpop_signing_alg_values_supported", "registration_endpoint", "device_authorization_endpoint"]
+/** The four public metadata URLs. The bridge also checks this map against the URL-normalized pathname (B1): dot-segment
+ *  spellings and HEAD can reach the /api/auth/* catch-all, and the provider's onRequest would answer them unpoliced. */
+const METADATA = new Map<`/${string}`, typeof openIdConfig>([
+  ["/api/auth/.well-known/openid-configuration", openIdConfig], ["/.well-known/openid-configuration", openIdConfig],
+  ["/api/auth/.well-known/oauth-authorization-server", authServerConfig], ["/.well-known/oauth-authorization-server/api/auth", authServerConfig],
+])
+const metadataResponse = async (handler: (request: Request) => Promise<Response>, method: string) => {
+  if (method !== "GET" && method !== "HEAD") return new Response(null, { status: 405, headers: { allow: "GET, HEAD" } })
+  const doc = await (await handler(new Request(issuer))).json() as Record<string, unknown>
+  for (const key of UNADVERTISED) delete doc[key]
+  const without = (key: string, drop: (v: string) => boolean) => {
+    if (Array.isArray(doc[key])) doc[key] = (doc[key] as string[]).filter((v) => !drop(v))
+  }
+  without("prompt_values_supported", (p) => p === "select_account") // no account chooser until multi-session
+  without("grant_types_supported", (g) => g.endsWith(":device_code"))
+  // OIDC-PARITY P2: public native agent clients authenticate at token with `none`; no other endpoint inherits that method.
+  doc.token_endpoint_auth_methods_supported = [...new Set([...(Array.isArray(doc.token_endpoint_auth_methods_supported) ? doc.token_endpoint_auth_methods_supported as string[] : []), "none"])]
+  return new Response(method === "HEAD" ? null : JSON.stringify(doc),
+    { headers: { "content-type": "application/json", "cache-control": "public, max-age=300" } })
+}
+const metadata = (handler: (request: Request) => Promise<Response>) => (req: HttpServerRequest.HttpServerRequest) =>
+  db(() => metadataResponse(handler, req.method)).pipe(Effect.map(HttpServerResponse.fromWeb))
+
+// Better Auth owns /api/auth/* (OIDC, sign-in, orgs, roles). Bridge Effect request -> Web Request -> Response.
+// Every request runs with its own audit context (CONSOLE §4.2): the session user, or anonymous for sign-in/sign-up.
+// The service alias `{service}/auth/*` is the same handler, rewritten to /api/auth/* (§6.1a; the ingress does this in prod).
+const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
+  Effect.gen(function*() {
+    let web = yield* HttpServerRequest.toWeb(req)
+    const url = new URL(web.url)
+    if (url.pathname.startsWith("/auth/")) {
+      // §5/§6.1a: the alias exists only on allow-listed service hosts, and only for public-alias paths (CONSOLE §5, m7).
+      if (!aliasHosts.has((req.headers["host"] ?? "").toLowerCase())) return HttpServerResponse.empty({ status: 404 })
+      if (!isPublicAlias(url.pathname.slice("/auth".length), web.method)) return HttpServerResponse.empty({ status: 404 })
+      url.pathname = `/api${url.pathname}`
+      web = new Request(url, web)
+    }
+    // B1: the URL-normalized path is authoritative; never hand a metadata path to the provider's unpoliced onRequest.
+    const meta = METADATA.get(url.pathname.replace(/\/+$/, "") as `/${string}`)
+    if (meta) return HttpServerResponse.fromWeb(yield* db(() => metadataResponse(meta, web.method)))
+    // OIDC-PARITY §2.2: repeated bound keys and response_mode are refused on the wire, before Better Auth parses anything.
+    if (url.pathname === "/api/auth/oauth2/authorize") {
+      const refused = yield* db(() => authorizeWireCheck(web))
+      if (refused) return HttpServerResponse.fromWeb(refused)
+    }
+    const res = yield* db(async () => {
+      const enrollment = web.method === "POST" && ENROLMENT_ROUTES.has(url.pathname.replace(/^\/api\/auth/, ""))
+      let enrollmentSession: Awaited<ReturnType<typeof auth.api.noovLiveSession>>["active"] | undefined
+      let uid: string | undefined
+      if (enrollment) {
+        // Origin before the single read-only session decision. An expired cookie is not a pre-session MFA challenge.
+        const context = await auth.$context
+        if (web.headers.has("cookie") && !context.isTrustedOrigin(web.headers.get("origin") || web.headers.get("referer") || ""))
+          return Response.json({ message: "Invalid origin", code: "INVALID_ORIGIN" }, { status: 403, headers: { "cache-control": "no-store" } })
+        const { active, carried } = await auth.api.noovLiveSession({ headers: web.headers })
+        if (!active && (carried || !url.pathname.endsWith("/two-factor/verify-totp")))
+          return Response.json({ message: "Unauthorized", code: "UNAUTHORIZED" }, { status: 401, headers: { "cache-control": "no-store" } })
+        enrollmentSession = active
+        uid = active?.user.id
+      } else {
+        uid = (await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } }))?.user.id
+      }
+      if (uid && !enrollment && url.pathname !== "/api/auth/sign-out" && !await activeUser(uid)) {
+        const headers = { "cache-control": "no-store" }
+        return url.pathname === "/api/auth/get-session"
+          ? Response.json(null, { headers })
+          : Response.json({ error: "forbidden" }, { status: 403, headers })
+      }
+      // OIDC-PARITY §6 event map: an accepted consent's oauthConsent row carries the event name, not the raw route.
+      const op = web.method === "POST" && url.pathname === "/api/auth/oauth2/consent" ? "oauth.consent" : `${web.method} ${url.pathname}`
+      try {
+        return await asActor({ actor: uid ? `user:${uid}` : "", op, userId: uid, enrollmentSession }, () => auth.handler(web))
+      } catch (e) {
+        if ((e as { code?: string })?.code === "NO001") return Response.json({ message: "owner_invariant", code: "owner_invariant" }, { status: 409, headers: { "cache-control": "no-store" } })
+        throw e
+      }
+    })
+    return HttpServerResponse.fromWeb(res)
+  }).pipe(Effect.orDie)
+
+const aliasHosts = new Set((env.ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean))
+if ([...aliasHosts].some((h) => h.includes("*"))) throw new Error("ALLOWED_HOSTS: wildcards are not allowed (exact hosts only)")
+/** CONSOLE §5 public-alias class: sign-in UI flows + OAuth front-channel. Token/userinfo/discovery/JWKS/admin stay canonical (m7). */
+const PUBLIC_ALIAS = [/^\/sign-in\//, /^\/sign-out$/, /^\/get-session$/, /^\/forget-password$/, /^\/reset-password(\/|$)/, /^\/verify-email$/,
+  /^\/oauth2\/(authorize|consent|continue)$/, /^\/oauth2\/public-client(-prelogin)?$/, /^\/oauth2\/callback\//, /^\/callback\//]
+const isPublicAlias = (p: string, method: string) => PUBLIC_ALIAS.some((r) => r.test(p)) ||
+  (method === "POST" && (p === "/two-factor/verify-totp" || p === "/two-factor/verify-backup-code" || p === "/email-otp/send-verification-otp"))
+const json = (status: number, body: unknown) => HttpServerResponse.jsonUnsafe(body, { status })
+
+// §7.5.3: client-authenticated; only a client holding a grant bound to that sid may end it.
+const endSession = (req: HttpServerRequest.HttpServerRequest) =>
+  Effect.gen(function*() {
+    const sid = decodeURIComponent(new URL(req.url, origin).pathname.split("/")[3] ?? "")
+    return yield* db(async () => {
+      const clientId = await verifyClientBasic(req.headers["authorization"])
+      if (!clientId) return json(401, { error: "invalid_client" })
+      const grant = await pool.query(`select 1 from "oauthRefreshToken" where "clientId" = $1 and "sessionId" = $2 limit 1`, [clientId, sid])
+      if (!grant.rowCount) return json(403, { error: "forbidden" })
+      const s = await pool.query<{ token: string }>(`select token from session where id = $1`, [sid])
+      // M3: delete inside a Better Auth endpoint context, so the provider's session.delete hooks run: access/refresh
+      // token revocation + back-channel logout to every client holding this sid (§7.5).
+      if (s.rows[0]) await asActor({ actor: `client:${clientId}`, op: "sessions.end" }, () =>
+        auth.api.noovEndSession({ body: { token: s.rows[0]!.token } }))
+      return HttpServerResponse.empty({ status: 204 })
+    })
+  })
+
+// ---- §4.4 / §4.5 / §7.4 consumer endpoints (bearer tokens) -----------------------------------------------------------
+const rev = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("base64url").slice(0, 22)
+const now = () => Math.floor(Date.now() / 1000)
+const bearer = (req: HttpServerRequest.HttpServerRequest) => /^Bearer\s+(\S+)$/i.exec(req.headers["authorization"] ?? "")?.[1]
+const url = (req: HttpServerRequest.HttpServerRequest) => new URL(req.url, origin)
+const ID = /^[A-Za-z0-9_-]{1,64}$/
+const PERMISSION = /^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$/
+
+/** GET /v1/me/orgs: the token's §4.3 org entries, paged. The revision is a digest of the whole snapshot, so a cursor
+ *  (revision + offset) from a changed snapshot is refused with 409 snapshot_expired and the client restarts the walk. */
+const meOrgs = (req: HttpServerRequest.HttpServerRequest) => db(async () => {
+  const t = await verifyUserToken(bearer(req) ?? "")
+  if (!t) return problem(401, "unauthorized", "missing or invalid user access token")
+  const items = await orgAccess(t.payload.sub, [t.audience])
+  const revision = rev([t.payload.sub, t.audience, items])
+  const q = url(req).searchParams
+  const limit = Math.min(200, Math.max(1, Number(q.get("limit") ?? 200) || 200))
+  let offset = 0
+  const cursor = q.get("cursor")
+  if (cursor) {
+    const [r, o] = cursor.split(".")
+    if (!/^\d+$/.test(o ?? "") || !r) return problem(400, "invalid_request", "bad cursor")
+    if (r !== revision) return problem(409, "snapshot_expired", "the org list changed; restart the walk")
+    offset = Number(o)
+  }
+  const next = offset + limit < items.length ? `${revision}.${offset + limit}` : null
+  return json(200, { items: items.slice(offset, offset + limit), next_cursor: next, revision, expires_at: Math.min(Number(t.payload.exp), now() + 300) })
+})
+
+/** §4.4/Q1: current membership on the current path gives visibility, independently of effective access.
+ *  Path, membership, eligibility and ceiling share one read-only repeatable-read snapshot. */
+const orgFacts = (req: HttpServerRequest.HttpServerRequest) => db(async () => {
+  const t = await verifyUserToken(bearer(req) ?? "")
+  if (!t) return problem(401, "unauthorized", "missing or invalid user access token")
+  return readSnapshot(async (tx) => {
+    const id = decodeURIComponent(url(req).pathname.split("/")[3] ?? "")
+    const c = ID.test(id) ? (await chains([id], tx)).get(id) : undefined
+    const mine = c ? (await tx.query(`select 1 from member where "userId" = $1 and "organizationId" = any($2) limit 1`, [t.payload.sub, c.path])).rowCount : 0
+    if (!c || !mine) return problem(404, "not_found", "unknown org")
+    const app = (await tx.query<{ app: string }>(`select app from acl_app where audience = $1`, [t.audience])).rows[0]?.app
+    const ceiling = app && c.eligible ? await pathCeiling(c.path, app, tx) : []
+    const facts = { id, audience: t.audience, path: c.path, status: c.status, eligible: c.eligible, ceiling }
+    return json(200, { ...facts, revision: rev(facts), expires_at: Math.min(Number(t.payload.exp), now() + 300) })
+  })
+})
+
+/** POST /v1/decisions (§7.4): the app's machine token (aud exactly {origin}/v1/decisions, scope decisions) + the user's
+ *  current token issued to that same client. Anything not provably allowed is {allow: false}. */
+const decisions = (req: HttpServerRequest.HttpServerRequest) => Effect.gen(function*() {
+  const body = (yield* Effect.orElseSucceed(req.json, () => null)) as { token?: unknown; org?: unknown; permission?: unknown } | null
+  return yield* db(async () => {
+    const clientId = await verifyMachineToken(bearer(req) ?? "", `${origin}/v1/decisions`, "decisions")
+    if (!clientId) return problem(401, "unauthorized", "missing or invalid machine token")
+    if (!body || typeof body.token !== "string" || !body.token || typeof body.org !== "string" || !ID.test(body.org)
+      || typeof body.permission !== "string" || body.permission.length > 128 || !PERMISSION.test(body.permission)) return problem(400, "invalid_request", "body must be {token, org, permission}")
+    const { org, permission } = body
+    const deny = (why: string) => json(200, { allow: false, revision: rev([why, now()]) })
+    const t = await verifyUserToken(body.token)
+    if (!t || t.payload.azp !== clientId || Number(t.payload.exp)<=now()) return deny("token")
+    if (!t.payload.sid) return deny("sid")
+    return readSnapshot(async (tx) => {
+      const currentClient = await tx.query(`select 1 from "oauthClient" cl join "oauthClientResource" l on l."clientId"=cl."clientId" and l."resourceId"=$2 join "oauthResource" r on r.identifier=l."resourceId" and not coalesce(r.disabled,false) where cl."clientId"=$1 and not coalesce(cl.disabled,false)`,[clientId,t.audience])
+      if (!currentClient.rowCount) return deny("client")
+      const s = await tx.query(`select 1 from session where id = $1 and "userId" = $2 and "expiresAt" > now()`, [t.payload.sid, t.payload.sub])
+      if (!s.rowCount) return deny("session")
+      if (!await activeUser(t.payload.sub, tx)) return deny("user")
+      // §11.2 guard (membership with >= 1 effective permission for this app) is implied by any allow below.
+      const allow = await evaluate(t.payload.sub, t.audience, org, permission, tx)
+      return json(200, { allow, revision: rev([t.payload.sub, t.audience, body.org, body.permission, allow, now()]) })
+    })
+  })
+})
+
+const setupUnavailable = () => problem(404, "not_found", "First-time setup is not available.")
+const setupPort = Number(env.SETUP_PORT ?? 3997)
+if (!Number.isInteger(setupPort) || setupPort < 0 || setupPort > 65535) throw new Error("Invalid SETUP_PORT")
+const setupUrl = new URL(`http://127.0.0.1:${setupPort}`)
+const setupHost = new URL(origin).host
+const setupInfo = (isPublic = false) => db(async () => {
+  try {
+    const platform = await (isPublic ? publicSetupStatus() : setupStatus())
+    const mode = !isPublic ? {} : bootstrapEmail ? { emailInvite: true } : { installer: setupUrl.origin }
+    return platform ? HttpServerResponse.jsonUnsafe({ platform: platform.name, ...mode }, { headers: { "cache-control": "no-store" } }) : setupUnavailable()
+  } catch {
+    console.error("First-time setup status check failed")
+    return problem(503, "unavailable", "Could not check first-time setup. Try again.")
+  }
+})
+const setupRequest = (req: HttpServerRequest.HttpServerRequest, mode: "private" | "check" | "invite") => Effect.gen(function*() {
+  const expected = mode === "private" ? setupUrl : new URL(origin)
+  if (req.headers.host !== expected.host || (mode === "private" ? !!bootstrapEmail : !bootstrapEmail)) return setupUnavailable()
+  if (req.method === "GET") return yield* setupInfo()
+  if (req.headers.origin !== expected.origin) return problem(403, "invalid_origin")
+  const body = req.headers["content-type"]?.split(";", 1)[0] === "application/json"
+    ? yield* req.json.pipe(Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.kibibytes(4)), Effect.orElseSucceed(() => null))
+    : null
+  return yield* db(async () => {
+    try {
+      if (mode === "check") {
+        const invite = await checkOwnerInvite(body)
+        return invite ? HttpServerResponse.jsonUnsafe(invite, { headers: { "cache-control": "no-store" } }) : setupUnavailable()
+      }
+      await createFirstOwner(body, mode === "invite")
+      return HttpServerResponse.empty({ status: 201, headers: { "cache-control": "no-store" } })
+    } catch (error) {
+      // Do not expose database errors or request bodies (the form carries credentials).
+      if (error instanceof SetupError) return problem(error.status, undefined, error.message)
+      console.error("First-time setup database operation failed")
+      return problem(503, "unavailable", "Could not complete setup. Try again.")
+    }
+  })
+})
+
+/** OIDC-PARITY §2.5 / C7: the consent page's facts, for the signed-in user, on the canonical host only (P1; the alias-host
+ *  page waits for the §6.1a template). Every value comes from the verified offer or from our own rows; no remote logos or
+ *  URLs. The session lookup does not renew (disableRefresh), as on the /api/auth bridge. `openid` is the "who" row itself. */
+const SCOPE_WORDS: Record<string, { title: string; detail: string } | null> = {
+  openid: null,
+  profile: { title: "See your name and profile", detail: "profile" },
+  email: { title: "See your email address", detail: "email" },
+  offline_access: { title: "Stay signed in while this browser session lasts", detail: "Sign out here to stop it" },
+}
+/** Supported UserInfo claims -> the scope row that already words them (sub/sid/auth_time are the "who" row itself). */
+const CLAIM_ROWS: Record<string, string> = { email: "email", email_verified: "email", name: "profile", picture: "profile" }
+const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async () => {
+  if (req.headers.host !== setupHost) return problem(404, "not_found", "Consent is served on the Auth host only.")
+  const s = await auth.api.getSession({ headers: new Headers(req.headers as Record<string, string>), query: { disableRefresh: true } })
+  if (!s || !await activeUser(s.user.id)) return problem(401, "unauthorized", "Sign in first")
+  const signed = url(req).search.slice(1)
+  const expired = () => problem(400, "invalid_request", "This request expired or is not valid.")
+  if (!await verifyOAuthQueryParams(signed, (await auth.$context).secret)) return expired()
+  const offer = new URLSearchParams(signed)
+  const client = (await pool.query<{ name: string | null }>(`select name from "oauthClient" where "clientId"=$1 and not coalesce(disabled,false)`,
+    [offer.get("client_id")])).rows[0]
+  if (!client) return expired()
+  // r1 M1: the same read-only eligibility the authorize re-entry applies (current redirect, linked resource, app access).
+  // r3 M1: a disabled resource gets no facts here; authorize leaves it to the provider (invalid_target to the callback).
+  const eligible = await assertOffer({ client_id: offer.get("client_id"), redirect_uri: offer.get("redirect_uri"), resource: offer.getAll("resource") })
+    .then(async ({ requested }) => {
+      const live = await pool.query(`select 1 from "oauthResource" where identifier = any($1) and not coalesce(disabled, false)`, [requested])
+      return live.rowCount === requested.length && await hasAppAccess(s.user.id, requested) ? requested : null
+    }, () => null)
+  if (!eligible) return expired()
+  const redirect = offer.get("redirect_uri")!
+  const app = (await pool.query<{ name: string }>(
+    `select coalesce(manifest->>'display_name', app) name from acl_app where audience = any($1) order by app limit 1`, [eligible])).rows[0]?.name
+    ?? (URL.canParse(eligible[0]!) ? new URL(eligible[0]!).host : eligible[0])
+  // r1 M4: signed claims.userinfo names (bounded by claims_supported, as the provider does) disclose the same rows.
+  let claimed: string[] = []
+  try {
+    const u = (JSON.parse(offer.get("claims") ?? "null") as { userinfo?: unknown } | null)?.userinfo
+    if (u && typeof u === "object") claimed = Object.keys(u).filter((c) => supportedClaims.includes(c))
+  } catch { /* the provider ignores an unparsable claims value too */ }
+  const scopes = [...new Set([...(offer.get("scope") ?? "").split(" ").filter(Boolean),
+    ...claimed.flatMap((c) => CLAIM_ROWS[c] ? [CLAIM_ROWS[c]] : [])])]
+  const line = (s: string) => !Object.hasOwn(SCOPE_WORDS, s) ? [{ scope: s, title: s, detail: "scope" }]
+    : SCOPE_WORDS[s] ? [{ scope: s, ...SCOPE_WORDS[s] }] : []
+  const permissions = [...scopes.filter((s) => s !== "offline_access").flatMap(line),
+    ...(app ? [{ scope: "resource", title: `Act as you in ${app}`, detail: "Only what your organisation roles already allow there" }] : []),
+    ...scopes.filter((s) => s === "offline_access").flatMap(line)]
+  // r1 M3: `binding` is sent back as x-noov-consent-user on the decision, so a session switched in between is refused.
+  return HttpServerResponse.jsonUnsafe({ client: client.name || offer.get("client_id"), redirectHost: new URL(redirect).host,
+    user: { name: s.user.name, email: s.user.email }, binding: s.user.id, permissions }, { headers: { "cache-control": "no-store" } })
+})
+
+/** OIDC-PARITY §2.2 sign-in page "Back to the app" (review r1 N1): only a verified, unexpired signed offer whose client and
+ *  registered redirect still hold gets a redirect, with login_required, state and iss; anything else is a 400 at Auth.
+ *  The user cancelled (no server refusal), so no audit row, and an anonymous caller cannot write one. */
+const signInCancel = (req: HttpServerRequest.HttpServerRequest) => db(async () => {
+  const signed = url(req).search.slice(1)
+  const offer = new URLSearchParams(signed)
+  const redirect = await verifyOAuthQueryParams(signed, (await auth.$context).secret)
+    ? await offerRedirect({ client_id: offer.get("client_id"), redirect_uri: offer.get("redirect_uri") }).catch(() => null) : null
+  if (!redirect) return problem(400, "invalid_request", "This request expired or is not valid.")
+  const to = new URL(redirect)
+  to.searchParams.set("error", "login_required")
+  to.searchParams.set("error_description", "sign-in cancelled")
+  if (offer.get("state") !== null) to.searchParams.set("state", offer.get("state")!)
+  to.searchParams.set("iss", issuer)
+  return HttpServerResponse.redirect(to.toString(), { status: 303, headers: { "cache-control": "no-store" } })
+})
+
+const Extra = HttpRouter.use(Effect.fn(function*(router) {
+  yield* router.add("GET", "/api/auth/jwks", db(jwks).pipe(Effect.map((k) => json(200, k))))
+  // OIDC-PARITY §2.3: the bridge owns every public metadata URL (before the /api/auth/* catch-all, which re-checks it).
+  for (const [path, handler] of METADATA) yield* router.add("GET", path, metadata(handler))
+  yield* router.add("*", "/api/auth/*", betterAuth)
+  yield* router.add("*", "/auth/*", betterAuth)
+  yield* router.add("GET", "/v1/developer/*", (req) => db(async () => HttpServerResponse.fromWeb(
+    await developer(new URL(req.url, origin).pathname, new Headers(req.headers as Record<string, string>)))))
+  yield* router.add("GET", "/v1/me/orgs", meOrgs)
+  yield* router.add("GET", "/v1/orgs/:id", orgFacts)
+  yield* router.add("POST", "/v1/decisions", decisions)
+  yield* router.add("GET", "/v1/consent-context", consentContext)
+  yield* router.add("GET", "/v1/sign-in/cancel", signInCancel)
+  yield* router.add("*", "/v1/engine/*", (req) => db(async () => {
+    const controller = new AbortController(), response = NodeHttpServerRequest.toServerResponse(req)
+    const disconnect = () => controller.abort()
+    response.once("close", disconnect)
+    try {
+      const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
+      return HttpServerResponse.fromWeb(await engine(new Request(web, { signal: controller.signal })))
+    } finally { response.off("close", disconnect) }
+  }))
+  // Same session and Origin rules as /v1/engine/* (engine.ts checks both itself).
+  yield* router.add("POST", "/v1/step-up/email-code", (req) => db(async () =>
+    HttpServerResponse.fromWeb(await stepUpEmailCode(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
+  yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
+  yield* router.add("GET", "/v1/setup", (req) => (bootstrapEmail || setupPort) && req.headers.host === setupHost
+    ? setupInfo(true) : Effect.sync(setupUnavailable))
+  yield* router.add("POST", "/v1/setup", (req) => setupRequest(req, "invite"))
+  yield* router.add("POST", "/v1/setup/check", (req) => setupRequest(req, "check"))
+  yield* router.add("GET", "/healthz", HttpServerResponse.text("ok"))
+  yield* router.add("GET", "/docs", HttpServerResponse.redirect("/dev/api", { status: 302 }))
+}))
+
+const Security = HttpRouter.middleware(
+  (app) => Effect.gen(function*() {
+    const req = yield* HttpServerRequest.HttpServerRequest
+    const path = new URL(req.url, origin).pathname
+    const setupLanding = !!(bootstrapEmail || setupPort) && req.method === "GET" && path === "/" && req.headers.host === setupHost
+    const openSetup = setupLanding && (yield* db(async () => {
+      try {
+        if (!await publicSetupStatus()) return false
+        if (!req.headers.cookie) return true
+        const live = await auth.api.noovLiveSession({ headers: new Headers(req.headers as Record<string, string>) })
+        return !live.active
+      } catch {
+        console.error("First-time setup landing check failed")
+        return false // Setup is optional; keep serving the console shell.
+      }
+    }))
+    // Retired demo URLs must not fall through to the SPA or an OAuth callback.
+    const res = openSetup ? HttpServerResponse.redirect("/setup", { status: 302 })
+      : /^\/apps(?:\/|$)/.test(path) ? HttpServerResponse.empty({ status: 404 }) : yield* app
+    const sensitivePage = /^\/(setup|sign-in)\/?$/.test(path)
+    return HttpServerResponse.setHeaders(res, {
+      ...((setupLanding || sensitivePage || /\/(?:send-)?magic-link\/?$/.test(path)) && { "cache-control": "no-store" }),
+      "x-content-type-options": "nosniff",
+      "referrer-policy": sensitivePage ? "no-referrer" : "strict-origin-when-cross-origin",
+      "x-frame-options": path === "/v1/developer/design/index.html" ? "SAMEORIGIN" : "DENY",
+    })
+  }),
+  { global: true },
+)
+
+// §10: every /v1 error is RFC 9457 problem+json {type, title, status, code, detail}; 401 carries WWW-Authenticate.
+// Handlers that know a specific code (stale_manifest, snapshot_expired, ...) write problem bodies themselves; anything else
+// (typed-API errors, schema failures, raw routes) is rewritten here. `_tag`/`message` stay as unknown extension members so
+// the console's typed client keeps decoding them.
+const CODES: Record<number, string> = { 400: "invalid_request", 401: "unauthorized", 403: "forbidden", 404: "not_found", 409: "conflict",
+  412: "precondition_failed", 428: "precondition_required", 429: "rate_limited", 503: "unavailable" }
+const TITLES: Record<number, string> = { 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 409: "Conflict",
+  412: "Precondition Failed", 428: "Precondition Required", 429: "Too Many Requests", 503: "Service Unavailable" }
+export const problem = (status: number, code = CODES[status] ?? (status >= 500 ? "unavailable" : "invalid_request"), detail = code, extra: Record<string, unknown> = {}) =>
+  HttpServerResponse.text(JSON.stringify({ type: "about:blank", title: TITLES[status] ?? "Error", status, code, detail, ...extra }), {
+    status, contentType: "application/problem+json",
+    headers: { "cache-control": "no-store", ...(status === 401 && { "www-authenticate": `Bearer realm="noovoleum-auth", error="invalid_token"` }) },
+  })
+const Problems = HttpRouter.middleware(
+  (app) => Effect.gen(function*() {
+    const req = yield* HttpServerRequest.HttpServerRequest
+    const res = yield* app
+    if (res.status < 400 || !new URL(req.url, origin).pathname.startsWith("/v1/")) return res
+    if (res.headers["content-type"]?.startsWith("application/problem+json")) return res
+    const text = yield* Effect.promise(() => HttpServerResponse.toWeb(res).text().catch(() => ""))
+    let body: Record<string, unknown> = {}
+    try { body = JSON.parse(text) ?? {} } catch { /* not JSON */ }
+    const detail = String(body.message ?? body.error_description ?? body.error ?? TITLES[res.status] ?? "error")
+    return problem(res.status, undefined, detail, { ...(body._tag !== undefined && { _tag: body._tag }), ...(body.message !== undefined && { message: body.message }) })
+  }),
+  { global: true },
+)
+
+const ApiRoutes = HttpApiBuilder.layer(Api, { openapiPath: "/v1/openapi.json" }).pipe(
+  Layer.provide([MetaLive, ConsoleLive, RegistryLive]),
+  Layer.provide([SessionAuthLive, RegistrationAuthLive]),
+)
+
+const Static = HttpStaticServer.layer({ root: webRoot, spa: true, index: "index.html", cacheControl: "no-cache" })
+
+const Main = HttpRouter.serve(Layer.mergeAll(ApiRoutes, Extra, Static, Security, Problems)).pipe(
+  Layer.provide(NodeHttpServer.layer(createServer, { port: Number(env.PORT ?? 3998) })),
+)
+
+// Only the loopback listener mounts the installer. Never put it behind the public proxy.
+const Installer = HttpRouter.use(Effect.fn(function*(router) {
+  yield* router.add("GET", "/", HttpServerResponse.redirect("/setup", { status: 302 }))
+  yield* router.add("GET", "/sign-in", HttpServerResponse.redirect(`${origin}/sign-in`, { status: 302 }))
+  yield* router.add("GET", "/v1/setup", (req) => setupRequest(req, "private"))
+  yield* router.add("POST", "/v1/setup", (req) => setupRequest(req, "private"))
+}))
+const PrivateSetup = HttpRouter.serve(Layer.mergeAll(Installer, Static, Security, Problems)).pipe(
+  Layer.provide(NodeHttpServer.layer(createServer, { host: "127.0.0.1", port: setupPort })),
+  Layer.fresh,
+)
+
+// M6: in production the server runs as the runtime role with RUN_MIGRATIONS=0; `cli migrate` (owner role) did the DDL.
+const boot = Effect.promise(async () => {
+  const ddl = env.RUN_MIGRATIONS !== "0"
+  if (ddl) await (await getMigrations(auth.options)).runMigrations()
+  await asActor({ actor: "system", op: "boot", system: true }, async () => {
+    if (ddl) { await migrate(); await prepareInstallation(); await migrateKeys(); await seedResources() }
+    await requireRestrictedRole()
+    await requirePlatformOrg()
+    await requireIdTokenKey()
+    await warnPlatformCeiling()
+    await loadCatalog()
+    await audit("system", "boot", { version: "0.2.0" })
+  })
+})
+
+boot.pipe(Effect.andThen(Layer.launch(bootstrapEmail || setupPort === 0 ? Main : Layer.merge(Main, PrivateSetup))), NodeRuntime.runMain)

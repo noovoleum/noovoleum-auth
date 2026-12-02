@@ -1,0 +1,1032 @@
+[
+  {
+    "method": "GET",
+    "path": "/.well-known/oauth-authorization-server/api/auth",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/.well-known/openid-configuration",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/*",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/.well-known/oauth-authorization-server",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/.well-known/openid-configuration",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/account-info",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/ban-user",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/create-user",
+    "class": "disabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/admin/get-user",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/has-permission",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/impersonate-user",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/list-user-sessions",
+    "class": "disabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/admin/list-users",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/oauth2/create-client",
+    "class": "disabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/admin/oauth2/resources",
+    "class": "server-only"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/oauth2/resources",
+    "class": "server-only"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/auth/admin/oauth2/resources/:identifier",
+    "class": "server-only"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/admin/oauth2/resources/:identifier",
+    "class": "server-only"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/auth/admin/oauth2/resources/:identifier",
+    "class": "server-only"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/auth/admin/oauth2/resources/:identifier/clients/:client_id",
+    "class": "server-only"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/oauth2/resources/:identifier/clients/:client_id",
+    "class": "server-only"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/auth/admin/oauth2/update-client",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/remove-user",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/revoke-user-session",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/revoke-user-sessions",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/set-role",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/set-user-password",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/stop-impersonating",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/unban-user",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/admin/update-user",
+    "class": "disabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/callback/:id",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/callback/:id",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/change-email",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/change-password",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/delete-user",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/delete-user/callback",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/email-otp/change-email",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/email-otp/check-verification-otp",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/email-otp/request-email-change",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/email-otp/request-password-reset",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/email-otp/reset-password",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/email-otp/send-verification-otp",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/email-otp/verify-email",
+    "class": "disabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/error",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/forget-password/email-otp",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/get-access-token",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/get-session",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/get-session",
+    "class": "public-alias"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/jwks",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/link-social",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/list-accounts",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/list-sessions",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/noov/end-session",
+    "class": "server-only"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/noov/live-session",
+    "class": "server-only"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/oauth2/authorize",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/authorize",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/client/rotate-keys",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/client/rotate-secret",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/consent",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/continue",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/create-client",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/delete-client",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/delete-consent",
+    "class": "disabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/oauth2/end-session",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/end-session",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/end-session/confirm",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/oauth2/get-client",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/oauth2/get-clients",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/oauth2/get-consent",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/oauth2/get-consents",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/introspect",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/oauth2/public-client",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/public-client-prelogin",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/register",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/revoke",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/token",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/update-client",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/update-consent",
+    "class": "disabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/oauth2/userinfo",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/oauth2/userinfo",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/ok",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/open-api/generate-schema",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/accept-invitation",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/cancel-invitation",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/check-slug",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/create",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/create-role",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/delete",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/delete-role",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/organization/get-active-member",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/organization/get-active-member-role",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/organization/get-full-organization",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/organization/get-invitation",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/organization/get-organization",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/organization/get-role",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/has-permission",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/invite-member",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/leave",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/organization/list",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/organization/list-invitations",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/organization/list-members",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/organization/list-roles",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/organization/list-user-invitations",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/reject-invitation",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/remove-member",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/set-active",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/update",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/update-member-role",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/organization/update-role",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/passkey/delete-passkey",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/passkey/generate-authenticate-options",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/passkey/generate-register-options",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/passkey/list-user-passkeys",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/passkey/update-passkey",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/passkey/verify-authentication",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/passkey/verify-registration",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/reference",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/refresh-token",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/request-password-reset",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/reset-password",
+    "class": "public-alias"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/reset-password/:token",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/revoke-other-sessions",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/revoke-session",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/revoke-sessions",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/send-verification-email",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sign-in/email",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sign-in/email-otp",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sign-in/magic-link",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sign-in/send-magic-link",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sign-in/social",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sign-out",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sign-up/email",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/token",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/two-factor/disable",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/two-factor/enable",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/two-factor/generate-backup-codes",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/two-factor/get-totp-uri",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/two-factor/send-otp",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/two-factor/verify-backup-code",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/two-factor/verify-otp",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/two-factor/verify-totp",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/unlink-account",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/update-session",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/update-user",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/verify-email",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/verify-password",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/docs",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/healthz",
+    "class": "server-only"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/apps",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/apps/:app",
+    "class": "server-only"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/apps/:app",
+    "class": "server-only"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/audit",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/consent-context",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/decisions",
+    "class": "server-only"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/developer/design/*",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/developer/docs",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/apps",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/apps",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/apps/:app",
+    "class": "public-v1"
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/engine/apps/:app",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/apps/:app/agent-clients",
+    "class": "public-v1"
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/engine/apps/:app/agent-clients/:clientId",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/apps/:app/agent-clients/:clientId/disable",
+    "class": "public-v1"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/engine/apps/:app/custom-permissions",
+    "class": "public-v1"
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/engine/apps/:app/icon",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/apps/:app/icon",
+    "class": "public-v1"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/engine/apps/:app/icon",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/apps/:app/pull",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/apps/:app/revoke-old",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/apps/:app/rotate-secret",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/authorization",
+    "class": "server-only"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/changes",
+    "class": "server-only"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/orgs",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/orgs",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/orgs/:id",
+    "class": "public-v1"
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/engine/orgs/:id",
+    "class": "public-v1"
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/engine/orgs/:org/members/:member",
+    "class": "public-v1"
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/engine/orgs/:org/members/:member",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/orgs/:org/templates",
+    "class": "public-v1"
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/engine/orgs/:org/templates/:id",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/orgs/:org/templates/:id",
+    "class": "public-v1"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/engine/orgs/:org/templates/:id",
+    "class": "public-v1"
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/engine/orgs/:org/templates/:id/members/:member",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/orgs/:org/templates/:id/members/:member",
+    "class": "public-v1"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/engine/orgs/:org/templates/:id/members/:member",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/users",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/users/:id",
+    "class": "public-v1"
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/engine/users/:id",
+    "class": "public-v1"
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/engine/users/:id/developer",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/users/:id/sessions/:sid",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/me",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/me/apps",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/me/apps/overview",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/me/orgs",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/meta",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/openapi.json",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/orgs/:id",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/orgs/:orgId/audit",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/orgs/:orgId/ceiling",
+    "class": "public-v1"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/orgs/:orgId/ceiling",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/sessions/:sid/end",
+    "class": "server-only"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/setup",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/setup",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/setup/check",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/sign-in/cancel",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/step-up/email-code",
+    "class": "public-v1"
+  }
+]

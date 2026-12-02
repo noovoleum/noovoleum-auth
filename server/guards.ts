@@ -1,0 +1,747 @@
+// Server-side gates that Better Auth 1.7.15 does not provide, wired only through hooks/options (no fork).
+//   §11.2  app-access guard before any code exists, before code exchange, before every refresh
+//   §7.1/§7.3 refresh refused after ban, after the session ended, and when authTime is older than 90 days
+//   §3.6 / CONSOLE §0  reserved platform_* roles only in the platform org, only by staff managers
+//   §8.0.3 two concurrently valid client secrets (storeClientSecret.verify)
+//   CONSOLE §3 an authenticator needs the password or a mailed enrolment code, never a session alone (enrollment.ts); that
+//   password stays
+import { createHash, createHmac, hkdfSync, randomUUID, timingSafeEqual } from "node:crypto"
+import { createLocalJWKSet, jwtVerify } from "jose"
+import { symmetricDecrypt, type SecretConfig } from "better-auth/crypto"
+import { createOTP } from "@better-auth/utils/otp"
+import { base32 } from "@better-auth/utils/base32"
+import { APIError, addOAuthServerContext, createAuthMiddleware, getOAuthState, getSessionFromCtx, setShouldSkipSessionRefresh } from "better-auth/api"
+import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
+import { restoreMagicOffer } from "./magic-link.ts"
+// The exact parser better-call builds every endpoint context with (pinned 1.4.4 via better-auth): our cookie decision
+// must agree with the one getSignedCookie/getSession make (review r1 B3).
+import { parseCookies } from "better-call"
+import { activeUser, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
+import { chains, orgAccess, pathCeiling, roleGuard, platformOrgId, roleTokens } from "./acl.ts"
+import { issuer, jwks, origin } from "./keys.ts"
+
+const sha = (v: string) => createHash("sha256").update(v).digest("base64url") // = provider defaultHasher (utils:451)
+const one = async <T>(sql: string, args: unknown[]) => (await pool.query(sql, args)).rows[0] as T | undefined
+/** DB json/text-array columns (trusted shape). */
+const col = (v: unknown): string[] => (v == null ? [] : Array.isArray(v) ? v.map(String) : typeof v === "string" ? (v.startsWith("[") ? JSON.parse(v) : [v]) : [])
+/** Request input: string or repeated param; never JSON-parsed (m2). */
+const input = (v: unknown): string[] => (v == null || v === "" ? [] : Array.isArray(v) ? v.map(String) : [String(v)])
+/** All `resource` values of a request. better-call collapses repeated form keys (last wins); the provider re-reads the
+ *  raw form body (OP extractRepeatedResourceFromForm), so the guard must too, or it would check fewer than get issued. */
+async function resources(ctx: { request?: Request; headers?: Headers }, parsed: unknown) {
+  const out = input(parsed)
+  const r = ctx.request
+  if (r && !r.bodyUsed && (r.headers.get("content-type") ?? "").toLowerCase().includes("application/x-www-form-urlencoded")) {
+    const text = await r.clone().text().catch(() => "")
+    out.push(...new URLSearchParams(text).getAll("resource").filter(Boolean))
+  }
+  return [...new Set(out)]
+}
+/** §4.3.1: one application resource per request; the OIDC userinfo audience does not count. */
+const USERINFO = `${issuer}/oauth2/userinfo`
+const singleResource = (rs: string[]) => {
+  if (rs.filter((r) => r !== USERINFO).length > 1) throw invalidTarget("more than one application resource")
+}
+/** User flows may never target the two machine audiences (M1, §5). */
+const MACHINE_AUDIENCES = [`${origin}/v1/apps`, `${origin}/v1/decisions`]
+const MAX_AUTH_AGE_MS = 90 * 24 * 3600 * 1000
+
+// ---- the session and the mailed codes behind step-up and authenticator enrolment ----------------------------------------
+/** True when the account signs in with a local password. The provider asks for it to enrol a factor (its
+ *  shouldRequirePassword); an account without one needs a mailed enrolment code instead. */
+export const hasPassword = async (userId: string, c: Reader = pool) =>
+  !!(await c.query(`select 1 from account where "userId"=$1 and "providerId"='credential' and password is not null`, [userId])).rowCount
+/** A mailed one-time code against the typed code. The caller's transaction holds the row's lock, or one that covers it
+ *  (the engine's ACL lock), until the verdict and the counted try are committed, so guesses sent at once take turns
+ *  instead of all reading the same count. The row keeps a keyed hash of the code plus ":" + its wrong tries so far, so a
+ *  database reader cannot recover a live code by trying a million of them.
+ *  "ok", "miss" (one wrong try recorded, the third locks it), "locked", or "gone" (no live row: replaced, spent, expired). */
+export const mailedCode = async (c: Reader, secret: string, id: string, code: string) => {
+  const { rows: [row] } = await c.query<{ value: string; live: boolean }>(`select value,"expiresAt">clock_timestamp() live from verification where id=$1`, [id])
+  if (!row?.live) return "gone" as const
+  const [stored, tries] = row.value.split(":") as [string, string]
+  if (Number(tries) >= 3) return "locked" as const
+  const digest = createHmac("sha256", secret).update(code).digest("base64url")
+  if (stored.length === digest.length && timingSafeEqual(Buffer.from(stored), Buffer.from(digest))) return "ok" as const
+  // Counted from the locked row in SQL, and never past three.
+  await c.query(`update verification set value=split_part(value,':',1)||':'||(split_part(value,':',2)::int+1) where id=$1 and split_part(value,':',2)::int<3`, [id])
+  return "miss" as const
+}
+/** +1 on a window counter kept in `verification` (the codes' own table and expiry sweep); false once `max` is reached.
+ *  A read-modify-write: call it only under a lock that every other caller for that identifier takes too. */
+export const tick = async (c: Reader, identifier: string, max: number, window: string) => {
+  const { rows: [row] } = await c.query<{ id: string; value: string }>(`select id,value from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [identifier])
+  if (!row) {
+    await c.query(`delete from verification where identifier=$1`, [identifier])
+    await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'1',clock_timestamp()+$3::interval,now(),now())`, [randomUUID(), identifier, window])
+    return true
+  }
+  if (Number(row.value) >= max) return false
+  await c.query(`update verification set value=$2 where id=$1`, [row.id, String(Number(row.value) + 1)])
+  return true
+}
+/** An authenticator code against one stored factor secret, with the plugin's own encryption and verifier settings
+ *  (totp/index.mjs: 6 digits, a 30 s period, ±1 period; a `base32:` secret imported from another provider is decoded). */
+export const totpVerified = (key: string | SecretConfig, secret: string, code: string) =>
+  symmetricDecrypt({ key, data: secret }).then((plain) =>
+    createOTP(plain.startsWith("base32:") ? base32.decode(plain.slice(7).toUpperCase()) : plain, { period: 30, digits: 6 }).verify(code))
+
+// ---- client secrets: "<newest hash> [<previous hash>]" ------------------------------------------------------------
+export const hashSecret = (secret: string) => sha(secret)
+export const verifySecret = (secret: string, stored: string) => {
+  const got = Buffer.from(sha(secret))
+  return stored.split(" ").some((h) => h.length === got.length && timingSafeEqual(Buffer.from(h), got))
+}
+
+// ---- §11.2 app access -----------------------------------------------------------------------------------------------
+/** True when the user has >= 1 effective permission for the app behind one of these audiences. */
+export const hasAppAccess = async (userId: string, audiences: string[]) =>
+  audiences.length > 0 && (await orgAccess(userId, audiences)).some((o) => o.permissions.length > 0)
+
+const invalidGrant = (why: string) => new APIError("BAD_REQUEST", { error: "invalid_grant", error_description: why })
+const invalidTarget = (why: string) => new APIError("BAD_REQUEST", { error: "invalid_target", error_description: why })
+const badRequest = (why: string) => new APIError("BAD_REQUEST", { error: "invalid_request", error_description: why })
+
+/** OIDC-PARITY §2.4 / C9: v1 is bearer-only for every client (the provider would bind and emit `cnf`, which both v1 SDKs
+ *  reject). One standalone attempt row per refusal; actor = the session the guard validated, else anonymous. */
+async function denyDpop(clientId: unknown, session: { user: { id: string } } | null) {
+  // R2: a claimed id is recorded only when it fits the client-id grammar (CONTRACT §2): a target hint, not an authenticated
+  // identity. Anything else (NUL, oversize, arrays) is dropped, so the refusal still lands as one row and a 400.
+  const id = typeof clientId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(clientId) ? clientId : null
+  await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.dpop', $1, 'oauth.denied.dpop', $2)`,
+    [session ? `user:${session.user.id}` : "anonymous", id])
+  return badRequest("dpop_not_supported")
+}
+
+// ---- OIDC-PARITY §2.2 / C11: forced re-authentication ---------------------------------------------------------------
+/** The fields `noov_mark` binds, in MAC order. Each is a scalar wire string on the direct request. */
+const BOUND = ["client_id", "redirect_uri", "state", "code_challenge", "noov_fresh_after", "noov_local", "noov_max_age"] as const
+const LOCAL_SIGN_IN = new Set(["/sign-in/email-otp", "/sign-in/magic-link", "/passkey/verify-authentication"])
+const LOCAL_VERIFY = new Set(["/two-factor/verify-totp", "/two-factor/verify-otp", "/two-factor/verify-backup-code"])
+const noStore = { "cache-control": "no-store" }
+/** HMAC under a key label no earlier release used, so neither a caller nor a pre-release signer can mint a valid mark. */
+const markOf = (secret: string, q: Record<string, unknown>) =>
+  createHmac("sha256", Buffer.from(hkdfSync("sha256", secret, "", "noov-authz-v1", 32)))
+    .update(JSON.stringify(BOUND.map((k) => [k, q[k] ?? null]))).digest("base64url")
+const markValid = (secret: string, q: Record<string, unknown>) => {
+  const got = Buffer.from(typeof q.noov_mark === "string" ? q.noov_mark : ""), want = Buffer.from(markOf(secret, q))
+  return got.length === want.length && timingSafeEqual(got, want)
+}
+
+/** session.create.before: `local` for email code, passkey authentication, password without enrolled MFA, or a
+ *  second-factor verify in the sign-in challenge branch (signed two-factor cookie, no session-token cookie).
+ *  Every other creator, including federation and passkey registration, is null. No session lookup. */
+export async function sessionAuthMethod(ctx: any, userId: string): Promise<"local" | null> {
+  // These handlers reach session creation only after a valid email OTP or successful WebAuthn; auth.ts requires passkey UV.
+  if (LOCAL_SIGN_IN.has(ctx?.path)) return "local"
+  if (ctx?.path === "/sign-in/email") {
+    // CodeRabbit CR1: for an enrolled user the two-factor plugin keeps a password-only session when a valid trust_device
+    // cookie is sent (two-factor/index.mjs:247-276). That is not a second factor, so an enrolled user is local only
+    // through the verify-* sign-in branch below. ponytail: if a "trust this device" option ever ships in our UI, suppress
+    // the plugin's skip for noov_local requests instead.
+    const u = await one<{ on: boolean | null }>(`select "twoFactorEnabled" "on" from "user" where id = $1`, [userId])
+    return u && !u.on ? "local" : null // r2: a missing row is unknown, never local
+  }
+  if (!LOCAL_VERIFY.has(ctx?.path) || typeof ctx.getSignedCookie !== "function") return null
+  // r1 B3: presence by better-call's own parser (trimmed name, any value, even empty), the one the endpoint context uses.
+  const header = ctx.headers?.get?.("cookie") ?? ctx.request?.headers?.get?.("cookie") ?? ""
+  if (parseCookies(header).has(ctx.context.authCookies.sessionToken.name)) return null
+  return (await ctx.getSignedCookie(ctx.context.createAuthCookie("two_factor").name, ctx.context.secret)) ? "local" : null
+}
+
+/** HTTP bridge, before Better Auth parses /oauth2/authorize. The form parser keeps only the last value of a repeated key
+ *  (better-call utils.mjs:33) and the guard sees parsed fields, so a repeated bound key is refused here, on the raw query or
+ *  a clone of the form body. response_mode other than exactly one `query` (the only mode advertised) is a 400 at Auth. */
+export async function authorizeWireCheck(web: Request): Promise<Response | null> {
+  const bad = (why: string) => Response.json({ error: "invalid_request", error_description: why }, { status: 400, headers: noStore })
+  let p: URLSearchParams
+  if (web.method === "POST") {
+    // r1 B4: exactly the form media type (parameters ignored). better-call accepts any type whose base merely contains it
+    // and tries JSON first (better-call utils.mjs:3-39), so any other body could reach authorize unchecked here.
+    if ((web.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase() !== "application/x-www-form-urlencoded")
+      return bad("unsupported media type")
+    try { p = new URLSearchParams(await web.clone().text()) } catch { return bad("unreadable body") }
+  } else p = new URL(web.url).searchParams
+  const modes = p.getAll("response_mode")
+  if (modes.length && (modes.length !== 1 || modes[0] !== "query")) return bad("unsupported response_mode")
+  const dup = BOUND.find((k) => p.getAll(k).length > 1)
+  if (!dup) return null
+  const once = (k: string) => (p.getAll(k).length === 1 ? p.get(k)! : undefined)
+  const [id, redirect] = [once("client_id"), once("redirect_uri")]
+  const client = id && redirect ? await one<{ redirectUris: unknown; disabled: boolean | null }>(
+    `select "redirectUris", disabled from "oauthClient" where "clientId" = $1`, [id]) : undefined
+  const trusted = !!client && !client.disabled && redirectMatches(col(client.redirectUris), redirect!)
+  const url = new URL(trusted ? redirect! : `${issuer}/error`)
+  url.searchParams.set("error", "invalid_request")
+  url.searchParams.set("error_description", `duplicate ${dup}`)
+  if (trusted) {
+    if (once("state") !== undefined) url.searchParams.set("state", once("state")!)
+    url.searchParams.set("iss", issuer)
+  }
+  return web.headers.get("sec-fetch-mode") === "cors" || web.headers.get("accept")?.includes("application/json")
+    ? Response.json({ redirect: true, url: url.toString() }, { headers: noStore })
+    : new Response(null, { status: 302, headers: { location: url.toString(), ...noStore } })
+}
+
+/** Direct authorize request (signed in or not): drop caller noov_* keys, write the freshness requirement and the mark.
+ *  Mutates the parsed object in place: it is the one the provider validates and signs (better-call passes it by reference).
+ *  r1 B2 / CR2: this is the only max_age decision. The provider never sees a parsed max_age: an unmet requirement becomes
+ *  its prompt=login (so every login offer carries noov_local), a met one is enforced through noov_max_age at every
+ *  re-entry. auth_time does not depend on it (the ID token takes it from the code's authTime, authorize-*.mjs:1584,8431).
+ *  Returns whether the request needs a new local sign-in. */
+function requireFreshness(q: Record<string, unknown>, secret: string, session: { session: { createdAt: Date | string } } | null) {
+  if (BOUND.some((k) => q[k] !== undefined && typeof q[k] !== "string")) throw badRequest("invalid bound parameter")
+  // The provider stores the z.url() form; a value that changes under parsing would not be the value signed (§2.2).
+  if (typeof q.redirect_uri === "string" && q.redirect_uri.trim().replace(/[\t\n\r]/g, "") !== q.redirect_uri) throw badRequest("invalid redirect_uri")
+  for (const k of Object.keys(q)) if (k.startsWith("noov_")) delete q[k]
+  const now = Date.now()
+  const prompts = promptsOf(q)
+  // Same reading as the provider's maxAgeSchema (a number, or Number of the trimmed string; non-negative integer). Anything
+  // else stays for the provider to refuse. Form and query values are strings; a number can only come from a caller of ours.
+  const raw = typeof q.max_age === "number" ? String(q.max_age) : q.max_age
+  const n = typeof raw === "string" && raw.trim() ? Number(raw.trim()) : NaN
+  const maxAge = Number.isInteger(n) && n >= 0 ? n : undefined
+  // No session, or an age that is not finite, never satisfies (a huge max_age overflows the bound to Infinity, never the
+  // age). Inclusive, no margin: the same comparison the provider would make, made once.
+  const age = session ? now - new Date(session.session.createdAt).getTime() : NaN
+  const unmet = prompts.includes("login") || (maxAge !== undefined && (maxAge === 0 || !(Number.isFinite(age) && age <= maxAge * 1000)))
+  if (unmet) {
+    q.noov_fresh_after = String(now) // max_age=0 is only a forced local sign-in, never a zero-length age limit (R8-01)
+    q.noov_local = "1"
+  }
+  if (maxAge) q.noov_max_age = String(maxAge)
+  q.noov_mark = markOf(secret, q)
+  if (maxAge !== undefined) delete q.max_age
+  // An invalid prompt (non-string, or present with no tokens: r2 N1) is left for the provider's schema to refuse, never repaired here.
+  if (unmet && !prompts.includes("none") && (q.prompt === undefined || prompts.length)) q.prompt = [...new Set([...prompts, "login"])].join(" ")
+  return unmet
+}
+const promptsOf = (q: Record<string, unknown>) => (typeof q.prompt === "string" ? q.prompt.split(" ").map((p) => p.trim()).filter(Boolean) : [])
+/** The provider reads prompt as a token set (utils-*.mjs parsePrompt): `none none` is a silent request too (r2 B2). */
+const silent = (q: Record<string, unknown>) => { const s = new Set(promptsOf(q)); return s.size === 1 && s.has("none") }
+
+/** Every re-entry (post-login, consent, continue): a valid mark, then the signed requirement at this decision, against
+ *  facts this server wrote (session createdAt + authMethod, read from the row, not from a renewing lookup). */
+async function freshEnough(q: Record<string, unknown>, secret: string, sessionId: string) {
+  if (!markValid(secret, q)) return false
+  const s = await one<{ createdAt: Date; authMethod: string | null }>(`select "createdAt", "authMethod" from session where id = $1`, [sessionId])
+  if (!s) return false
+  const created = new Date(s.createdAt).getTime(), age = Date.now() - created
+  if (q.noov_fresh_after !== undefined && !(created >= Number(q.noov_fresh_after))) return false
+  if (q.noov_local !== undefined && (q.noov_local !== "1" || s.authMethod !== "local")) return false
+  return !(q.noov_max_age !== undefined && !(Number.isFinite(age) && age <= Number(q.noov_max_age) * 1000))
+}
+
+/** C11 "satisfied max_age bound kept to code issuance". The provider builds the code row from the admitted session
+ *  (authTime = its createdAt) and the signed query, then the internal adapter calls this seam; a row carrying
+ *  noov_max_age is written HERE and the internal-adapter seam reports that row as created. The insert is conditional
+ *  on the deadline, evaluated by the database inside the statement, i.e. after any pool or table-lock wait (r3); it
+ *  reads the policy fields with JS JSON.parse, so unrelated query text (state, nonce) can never affect it (r4 N3). No row
+ *  written becomes login_required plus one attempt row, no code. ponytail: DB clock vs the app-written authTime (NTP skew). */
+export async function codeIssuance(data: Record<string, unknown>, ctx: any): Promise<true | void> {
+  let v: any
+  try { v = JSON.parse(String(data.value)) } catch { return }
+  if (v?.type !== "authorization_code" || v.query?.noov_max_age === undefined) return
+  // r3 N2: a serialized non-finite authTime is null, never 0; only finite numbers reach the comparison. The limit is the
+  // signed String(n) of a finite integer (requireFreshness), possibly in exponent form; numeric reads both exactly.
+  if (typeof v.authTime === "number" && Number.isFinite(v.authTime) && Number.isFinite(Number(v.query.noov_max_age))) {
+    // r5 (R2-B1): the predicate filters the insert (after pool and table-lock waits) and is evaluated again in RETURNING,
+    // i.e. after the heap/index write (buffer or extension-lock waits); a late row is rolled back before anyone can see
+    // it. ponytail: commit latency after that last check is the remaining gap (WAL flush; no synchronous replicas here).
+    const ok = `extract(epoch from clock_timestamp()) * 1000 <= $7::numeric + $8::numeric * 1000`
+    // r6 M1/M2: a checked-out client needs its own `error` listener (pg-pool only guards idle and pool.query clients), and a
+    // client whose transaction failed is discarded, never returned: its server-side state is unknown (e.g. query_timeout).
+    const c = await pool.connect()
+    let failed: unknown
+    const onError = (e: unknown) => { failed ??= e }
+    c.on("error", onError)
+    try {
+      await c.query("begin")
+      const r = await c.query(`insert into verification (id, identifier, value, "expiresAt", "createdAt", "updatedAt")
+        select $1, $2, $3, $4, $5, $6 where ${ok} returning ${ok} as ok`,
+        [randomUUID(), data.identifier, data.value, data.expiresAt, data.createdAt, data.updatedAt, String(v.authTime), String(v.query.noov_max_age)])
+      if (r.rows[0]?.ok === true) { await c.query("commit"); return true }
+      await c.query("rollback")
+    } catch (e) {
+      failed ??= e
+      throw e
+    } finally {
+      if (failed === undefined) c.off("error", onError) // a discarded client keeps the no-op listener for late socket errors
+      c.release(failed instanceof Error ? failed : failed === undefined ? undefined : new Error(String(failed)))
+    }
+  }
+  return refuseCode(v, ctx)
+}
+async function refuseCode(v: any, ctx: any): Promise<never> {
+  if (!ctx) throw badRequest("login_required")
+  await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.login_required', $1, 'oauth.denied.login_required', $2)`,
+    [v.userId ? `user:${v.userId}` : "anonymous", String(v.query.client_id)])
+  // The redirect_uri is the one the provider validated and signed for this code. Same answer shape as handleRedirect.
+  const url = new URL(String(v.query.redirect_uri))
+  url.searchParams.set("error", "login_required")
+  url.searchParams.set("error_description", "authentication required")
+  if (v.query.state) url.searchParams.set("state", String(v.query.state))
+  url.searchParams.set("iss", issuer)
+  if (ctx.request?.headers?.get("sec-fetch-mode") === "cors" || ctx.headers?.get?.("accept")?.includes("application/json"))
+    throw new APIError("OK", { redirect: true, url: url.toString() } as never)
+  throw new APIError("FOUND", undefined, { location: url.toString() })
+}
+
+/** OIDC-PARITY §6 oauth.denied.login_required: one standalone attempt row, then login_required to the validated redirect.
+ *  r1 M3: the actor is the decision session (the one whose freshness was judged: on a sign-in or SSO re-entry that is the
+ *  new session, not the bridge's pre-request identity), or anonymous on a direct request with none. Callers validated the
+ *  client and redirect first, and on resumed state the provider's signature. */
+async function loginRequired(ctx: Ctx, redirect: string, q: Record<string, unknown>, userId: string | null, json = false) {
+  await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.login_required', $1, 'oauth.denied.login_required', $2)`,
+    [userId ? `user:${userId}` : "anonymous", String(q.client_id)])
+  return redirectError(ctx, redirect, q, "login_required", "authentication required", json)
+}
+
+/** Error back to a validated redirect, in the provider's handleRedirect shape (authorize-*.mjs:8075). */
+function redirectError(ctx: Ctx, redirect: string, q: Record<string, unknown>, error: string, description: string, forceJson = false) {
+  const url = new URL(redirect)
+  url.searchParams.set("error", error)
+  url.searchParams.set("error_description", description)
+  if (q.state) url.searchParams.set("state", String(q.state))
+  url.searchParams.set("iss", issuer)
+  const json = forceJson || ctx.request?.headers.get("sec-fetch-mode") === "cors" || ctx.headers?.get("accept")?.includes("application/json")
+  if (json) return ctx.json({ redirect: true, url: url.toString() })
+  throw ctx.redirect(url.toString())
+}
+
+// The parts of Better Auth's endpoint context these guards read (its full generic type is not worth spelling out).
+type Ctx = {
+  path?: string; body?: any; query?: any; method?: string; headers?: Headers; request?: Request
+  authorizeSettings?: unknown; json: (b: unknown) => unknown; redirect: (url: string) => Error
+  getSignedCookie: (name: string, secret: string) => Promise<string | false | null>
+  context: { authCookies: { sessionToken: { name: string } }; secret: string; secretConfig: string | SecretConfig; internalAdapter: { findSession(token: string): Promise<any> } }
+}
+
+// ---- OIDC-PARITY §3.2/C5: native loopback redirects -------------------------------------------------------
+/** The authority's raw host[:port], without normalizing decimal/hex IPv4 or case. */
+const authority = (uri: string) => {
+  if (!uri.startsWith("http://")) return undefined
+  const rest = uri.slice("http://".length), end = rest.search(/[/?#]/)
+  return rest.slice(0, end < 0 ? undefined : end)
+}
+/** Strip only the port from a literal loopback http redirect; undefined for anything else (including localhost). */
+export const stripLoopbackRedirectPort = (uri: string) => {
+  const auth = authority(uri)
+  if (!auth) return undefined
+  const bracket = auth.startsWith("[")
+  const host = bracket ? auth.slice(0, auth.indexOf("]") + 1) : auth.split(":", 1)[0]
+  if (!host || (bracket ? host !== "[::1]" : host !== "127.0.0.1") || /[@\\\s]/.test(auth)) return undefined
+  const after = auth.slice(host.length)
+  if (!after) return uri
+  if (!/^:\d+$/.test(after) || Number(after.slice(1)) > 65535) return undefined
+  const start = "http://".length, end = start + auth.length
+  return `${uri.slice(0, start + host.length)}${uri.slice(end)}`
+}
+const localhost = (u: URL) => u.hostname.replace(/\.+$/, "").toLowerCase() === "localhost"
+/** Registration and authorize both refuse userinfo, fragments, localhost and whitespace/backslash spellings. */
+export const cleanRedirect = (uri: unknown) => {
+  if (typeof uri !== "string" || !uri || uri.length > 2048 || uri.includes("#") || /[\s\\]/.test(uri)) return undefined
+  let u: URL
+  try { u = new URL(uri) } catch { return undefined }
+  if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password || localhost(u)) return undefined
+  return uri
+}
+/** True when a request URI is registered. Exact everywhere; only a literal loopback http port may vary. */
+export const redirectMatches = (registered: readonly string[], requested: string) => {
+  const clean = cleanRedirect(requested)
+  if (!clean) return false
+  const stripped = stripLoopbackRedirectPort(clean)
+  if (new URL(clean).protocol === "http:" && !stripped) return false
+  const want = stripped ?? clean
+  return registered.some((uri) => {
+    const candidate = cleanRedirect(uri)
+    if (!candidate) return false
+    return candidate === clean || (stripped !== undefined && stripLoopbackRedirectPort(candidate) === want)
+  })
+}
+
+/** Client + registered redirect_uri, with RFC 8252 loopback port matching (read-only). Throws the authorize refusal. */
+export async function offerRedirect(q: Record<string, unknown>) {
+  const client = await one<{ redirectUris: unknown; disabled: boolean | null }>(
+    `select "redirectUris", disabled from "oauthClient" where "clientId" = $1`, [q.client_id])
+  if (!client || client.disabled) throw badRequest("invalid client")
+  const redirect = String(q.redirect_uri ?? "")
+  if (!redirectMatches(col(client.redirectUris), redirect)) throw badRequest("invalid redirect_uri")
+  return redirect
+}
+/** One linked, non-machine resource (read-only). Throws the authorize refusal. */
+async function offerResources(q: Record<string, unknown>) {
+  const requested = input(q.resource) // authorize has no cloneRequest: the provider sees exactly the parsed values
+  // §6.2: resource is required; user flows never target a machine audience (M1); one application resource (§4.3.1).
+  if (!requested.length) throw invalidTarget("resource is required")
+  singleResource(requested)
+  if (requested.some((r) => MACHINE_AUDIENCES.includes(r))) throw invalidTarget("machine audience")
+  for (const r of requested) {
+    if (!(await one(`select 1 from "oauthClientResource" where "clientId" = $1 and "resourceId" = $2`, [q.client_id, r]))) throw badRequest("invalid resource")
+  }
+  return requested
+}
+/** Read-only offer eligibility, shared by authorize and the consent page (OIDC-PARITY §2.5, review r1 M1): an enabled
+ *  client, a currently registered redirect_uri, and one linked, non-machine resource. Throws the authorize refusal. */
+export async function assertOffer(q: Record<string, unknown>) {
+  return { redirect: await offerRedirect(q), requested: await offerResources(q) }
+}
+
+/**
+ * /oauth2/authorize. Consent, continue and post-sign-in all re-enter this route through dispatchAuthEndpoint
+ * (oauth-provider authorize-*.mjs:7114, :7219, :7285, :7319), so this one hook sees every code-producing path.
+ * It re-validates client + redirect_uri + resource itself first (the provider's routine is not exported), so a denial
+ * never redirects anywhere unregistered; anything it cannot validate fails closed with a 400 instead of passing through.
+ * Seam order: session/active user -> client/exact redirect -> re-entry freshness -> resource -> app access.
+ */
+async function authorizeGuard(ctx: Ctx) {
+  const direct = ctx.authorizeSettings === undefined // HTTP call; re-entries carry authorizeSettings
+  const q = (direct && ctx.method === "POST" ? ctx.body : ctx.query) as Record<string, unknown> | undefined
+  const session = await getSessionFromCtx(ctx as never).catch(() => null)
+  if (q?.dpop_jkt !== undefined) throw await denyDpop(q.client_id, session) // before sign-in, so it never enters signed state
+  // §2.2: the direct request (signed in or not) carries its freshness requirement and mark into every signed redirect.
+  const unmet = direct && !!q?.client_id && requireFreshness(q, ctx.context.secret, session)
+  // r1 M3: prompt=none cannot sign in again, so an unmet requirement is refused here, after client/redirect validation.
+  if (unmet && silent(q!)) return loginRequired(ctx, await offerRedirect(q!), q!, session?.user.id ?? null)
+  if (!session || !q?.client_id) return // not signed in: the provider sends the user to sign-in, no code yet
+  if (!await activeUser(session.user.id)) throw badRequest("user_banned")
+  const redirect = await offerRedirect(q)
+  // Re-entries only take verified state (the provider's signed oauth_query or its own server context), so the refusal
+  // row is written after the signature check, never for unverified input. The decision session is the dispatch's own
+  // (post-login: the session the provider's after-hook just loaded; consent/continue: the request's, not renewed, M1).
+  // A positive max_age is held again at the code insert (codeIssuance), after everything the provider still awaits.
+  if (!direct && !await freshEnough(q, ctx.context.secret, session.session.id)) return loginRequired(ctx, redirect, q, session.user.id)
+  const requested = await offerResources(q)
+  if (await hasAppAccess(session.user.id, requested)) return
+  // CONSOLE §4.1 oauth.denied.no_app_access (unsampled).
+  await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.no_app_access', $1, 'authorize', $2)`,
+    [`user:${session.user.id}`, String(q.client_id)])
+  return redirectError(ctx, redirect, q, "access_denied", "no_app_access")
+}
+
+/** /oauth2/token: every grant. Code exchange and refresh (including the rotation-replay path, which runs after this
+ *  hook) re-check app access against the resource THIS request asks for (M1); client_credentials needs a resource (M5b).
+ *  m1 (reviewed, kept): a lookup MISS falls through on purpose. A replayed code has no verification row and the provider
+ *  must still see it to revoke the tokens that code issued (OP:2072-2077); a reused refresh token likewise reaches the
+ *  provider's family invalidation (OP:2348). Our hash matches the provider's default (no storeTokens/prefix configured);
+ *  the P2 code-exchange test asserts hash parity for a fresh code, so a miss can only be an unknown/replayed token. */
+async function tokenGuard(ctx: Ctx) {
+  const b = (ctx.body ?? {}) as Record<string, unknown>
+  if (ctx.headers?.has("dpop")) {
+    // No session is validated here, so the attempt is anonymous; the client id is as claimed (not authenticated).
+    const basic = /^Basic\s+(\S+)$/i.exec(ctx.headers.get("authorization") ?? "")?.[1]
+    throw await denyDpop(b.client_id ?? (basic ? Buffer.from(basic, "base64").toString().split(":", 1)[0] : undefined), null)
+  }
+  const requested = await resources(ctx, b.resource)
+  singleResource(requested)
+  const target = (stored: string[]) => {
+    const t = requested.length ? requested : stored // equal for single-audience grants (§4.3 rule 1)
+    if (!t.length) throw invalidTarget("resource is required")
+    if (requested.some((r) => stored.length > 0 && !stored.includes(r))) throw invalidTarget("resource not granted")
+    return t
+  }
+  if (b.grant_type === "client_credentials") {
+    if (!requested.length) throw invalidTarget("resource is required")
+    return
+  }
+  if (b.grant_type === "authorization_code") {
+    const v = await one<{ value: string }>(`select value from verification where identifier = $1`, [sha(String(b.code ?? ""))])
+    if (!v) return // unknown or replayed: the provider refuses it and revokes what a replayed code issued
+    const val = JSON.parse(v.value) as { userId: string; sessionId?: string; resource?: unknown; query: { client_id: string; resource?: unknown } }
+    // Machine audiences can't get here: authorize refuses them and target() refuses swapping to them.
+    const aud = target(col(val.resource).length ? col(val.resource) : input(val.query.resource))
+    if (!await activeUser(val.userId)) throw invalidGrant("user_banned")
+    if (!val.sessionId || !await one(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">now()`,[val.sessionId,val.userId])) throw invalidGrant("session_ended")
+    if (!(await hasAppAccess(val.userId, aud))) throw invalidGrant("no_app_access")
+  }
+  if (b.grant_type === "refresh_token") {
+    const rt = await one<{ userId: string; clientId: string; sessionId: string | null; authTime: Date | null; resources: unknown; rotatedAt: Date | null; agent: boolean }>(
+      `select rt."userId", rt."clientId", rt."sessionId", rt."authTime", rt.resources, rt."rotatedAt", c.metadata->>'noovAgentClient' is not null agent
+       from "oauthRefreshToken" rt join "oauthClient" c on c."clientId"=rt."clientId" where rt.token = $1`, [sha(String(b.refresh_token ?? ""))])
+    if (!rt) return // unknown: the provider refuses it
+    if (rt.agent && rt.rotatedAt) {
+      // Agent clients choose detection over the provider's 10 s duplicate-response grace: one reuse kills the family.
+      const access = `delete from "oauthAccessToken" where "clientId"=$1 and "userId"=$2 and "refreshId" is not null`
+      await pool.query(access, [rt.clientId, rt.userId])
+      await pool.query(`delete from "oauthRefreshToken" where "clientId"=$1 and "userId"=$2`, [rt.clientId, rt.userId])
+      await pool.query(access, [rt.clientId, rt.userId])
+      throw invalidGrant("refresh_token_reused")
+    }
+    if (!await activeUser(rt.userId)) throw invalidGrant("user_banned")
+    // The provider nulls sessionId when the session row is deleted (oauthRefreshToken.sessionId onDelete "set null").
+    const s = rt.sessionId ? await one<{ expiresAt: Date }>(`select "expiresAt" from session where id = $1`, [rt.sessionId]) : undefined
+    if (!s || s.expiresAt <= new Date()) throw invalidGrant("session_ended")
+    if (!rt.authTime || Date.now() - new Date(rt.authTime).getTime() > MAX_AUTH_AGE_MS) throw invalidGrant("max_auth_age")
+    const aud = target(col(rt.resources))
+    if (!(await hasAppAccess(rt.userId, aud))) throw invalidGrant("no_app_access")
+  }
+}
+
+// ---- §3.6 reserved platform_* roles, platform org pinned by id (M7) -----------------------------------------------
+const ROLE_NAME = /^[a-z][a-z0-9_-]{0,63}$/
+const roleList = (r: unknown) => (Array.isArray(r) ? r : [r]).flatMap((x) => roleTokens(String(x ?? "")))
+const reserved = (roles: string[]) => roles.some((r) => r.toLowerCase().startsWith("platform_"))
+const forbidden = (message: string) => new APIError("FORBIDDEN", { message })
+
+const isPlatformOrg = async (orgId: string | undefined | null) => !!orgId && orgId === (await platformOrgId())
+
+/** Stored member roles are a byte-exact comma-separated canonical-token grammar (server/engine-store.ts member_role_canonical);
+ *  readers split on commas without trimming, so this guard intentionally treats whitespace as part of a token rather than repairing it.
+ *  Shared write boundary for every role a member/invitation can receive. platform_* roles exist only in the platform org,
+ *  and only the platform admin path (system actor: CLI now, /v1/admin later with auth:platform.staff:manage + step-up)
+ *  assigns them; native session routes on the platform org are locked anyway (N2: no role-name shortcut). */
+export async function assertAssignable(orgId: string | undefined, roles: string[]) {
+  if (!reserved(roles)) return
+  if (!(await isPlatformOrg(orgId))) throw forbidden("reserved_role: platform_* roles exist only in the platform org")
+  if (!actorCtx.getStore()?.system) throw forbidden("reserved_role: assigned through the platform admin path only")
+}
+
+/** The org(s) a native /organization/* call may act on. Better Auth picks by endpoint (invitationId for accept/reject/
+ *  cancel/get-invitation, else organizationId ?? organizationSlug ?? active org) and ignores the rest; hooks see the raw
+ *  body before validation strips it. So every selector present is resolved and ALL count (B1): a platform invitation,
+ *  slug or active org anywhere in the body marks the call as touching the platform org. Unresolvable ids resolve to
+ *  undefined and the provider 404s them. */
+async function targetOrgs(body: Record<string, any>, activeOrg: string | null | undefined) {
+  const orgs = new Set<string | undefined>()
+  const explicit = body.organizationId != null || body.organizationSlug != null
+  if (body.organizationId != null) orgs.add(String(body.organizationId))
+  if (body.organizationSlug != null) orgs.add((await one<{ id: string }>(`select id from organization where slug = $1`, [String(body.organizationSlug)]))?.id)
+  if (body.invitationId != null) orgs.add((await one<{ o: string }>(`select "organizationId" o from invitation where id = $1`, [String(body.invitationId)]))?.o)
+  if (body.memberId != null) orgs.add((await one<{ o: string }>(`select "organizationId" o from member where id = $1`, [String(body.memberId)]))?.o)
+  if (!explicit) orgs.add(activeOrg ?? undefined) // BA's fallback whenever no org selector is given
+  return [...orgs].filter((o) => o !== undefined)
+}
+/** Native org POSTs a session actor may still make on the platform org (B1): everything else goes through the CLI/
+ *  /v1/admin adapter, so tenant owner/admin of the platform org can neither rename/delete it nor edit its roles/members. */
+const PLATFORM_ORG_SESSION_OK = new Set(["/organization/set-active", "/organization/has-permission", "/organization/check-slug"])
+
+async function roleNameGuard(ctx: Ctx) {
+  const body = (ctx.body ?? {}) as Record<string, any>
+  const session = await getSessionFromCtx(ctx as never).catch(() => null)
+  const orgs = await targetOrgs(body, session?.session.activeOrganizationId)
+  const touchesPlatform = (await Promise.all(orgs.map(isPlatformOrg))).some(Boolean)
+  if (ctx.method !== "GET" && !PLATFORM_ORG_SESSION_OK.has(ctx.path ?? "") && !actorCtx.getStore()?.system && touchesPlatform) {
+    throw forbidden("platform_org: managed through the platform admin path only")
+  }
+  // Role assignment: the explicit selector wins in Better Auth, else the active org.
+  const orgId = body.organizationId != null ? String(body.organizationId) : orgs[0]
+  if (["/organization/create-role", "/organization/update-role", "/organization/delete-role"].includes(ctx.path ?? "")) {
+    // Platform roles are code constants (CONSOLE §0), never organizationRole rows, in ANY org.
+    const names = [body.role, body.roleName, body.data?.roleName].filter((n) => n !== undefined).map(String)
+    for (const n of names) if (!ROLE_NAME.test(n)) throw new APIError("BAD_REQUEST", { message: "role name outside grammar ^[a-z][a-z0-9_-]{0,63}$" })
+    if (reserved(names)) throw forbidden("reserved_role: platform_* roles are defined in code")
+  }
+  if (ctx.path === "/organization/update-member-role" || ctx.path === "/organization/invite-member") {
+    // Raw admission splits without dropping empty segments: "a,", ",a", "a,,b" and ["a",""] are refused here, not at the CHECK.
+    const roles = (Array.isArray(body.role) ? body.role : [body.role]).flatMap((x) => String(x ?? "").split(","))
+    if (!roles.length || roles.some((role) => !ROLE_NAME.test(role))) throw new APIError("BAD_REQUEST", { message: "role outside canonical comma-token grammar" })
+    await assertAssignable(orgId, roles)
+  }
+}
+
+/** organizationHooks: Better Auth hands these the RESOLVED organization, so they re-check the platform-org lock (B1) after
+ *  selector resolution, independent of what the raw body said. */
+const lockPlatform = async ({ organization }: { organization?: { id: string } | null }) => {
+  if (!actorCtx.getStore()?.system && (await isPlatformOrg(organization?.id))) throw forbidden("platform_org: managed through the platform admin path only")
+}
+/** Org audit trail for native membership/invitation writes. Never records invitation ids (they grant access). */
+const orgAudit = async (what: string, orgId: string, detail: Record<string, unknown>) => {
+  await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [actorCtx.getStore()?.actor || "unknown", what, JSON.stringify({ orgId, ...detail })])
+}
+type Who = { id: string; email: string }
+export const organizationHooks = {
+  beforeUpdateOrganization: async ({ member }: { member?: { organizationId: string } }) => lockPlatform({ organization: member ? { id: member.organizationId } : null }),
+  beforeRemoveMember: lockPlatform,
+  beforeUpdateMemberRole: lockPlatform,
+  beforeCreateInvitation: lockPlatform,
+  beforeRejectInvitation: lockPlatform,
+  beforeCancelInvitation: lockPlatform,
+  beforeAddMember: async ({ member, organization }: { member: { role: string }; organization: { id: string } }) => {
+    await assertAssignable(organization.id, roleList(member.role))
+  },
+  beforeAcceptInvitation: async ({ invitation, organization }: { invitation: { role: string; inviterId: string }; organization: { id: string } }) => {
+    await lockPlatform({ organization })
+    await assertAssignable(organization.id, roleList(invitation.role))
+  },
+  afterAddMember: ({ member, user, organization }: { member: { role: string }; user: Who; organization: { id: string } }) =>
+    orgAudit("member.add", organization.id, { userId: user.id, email: user.email, role: member.role }),
+  afterAcceptInvitation: ({ member, user, organization }: { member: { role: string }; user: Who; organization: { id: string } }) =>
+    orgAudit("member.add", organization.id, { userId: user.id, email: user.email, role: member.role, via: "invitation" }),
+  afterRemoveMember: ({ member, user, organization }: { member: { role: string }; user: Who; organization: { id: string } }) =>
+    orgAudit("member.remove", organization.id, { userId: user.id, email: user.email, role: member.role }),
+  afterUpdateMemberRole: ({ member, previousRole, user, organization }: { member: { role: string }; previousRole: string; user: Who; organization: { id: string } }) =>
+    orgAudit("member.role", organization.id, { userId: user.id, email: user.email, previousRole, role: member.role }),
+  afterCreateInvitation: ({ invitation, organization }: { invitation: { email: string; role: string }; organization: { id: string } }) =>
+    orgAudit("invitation.create", organization.id, { email: invitation.email, role: invitation.role }),
+  afterCancelInvitation: ({ invitation, organization }: { invitation: { email: string; role: string }; organization: { id: string } }) =>
+    orgAudit("invitation.cancel", organization.id, { email: invitation.email, role: invitation.role }),
+}
+
+// v1 implements neither delegation nor proof-of-possession: presence is critical even without nv_crit (§1.3).
+const unsupportedCritical = (p: Record<string, unknown>) => "act" in p || "cnf" in p ||
+  (p.nv_crit !== undefined && !(Array.isArray(p.nv_crit) && p.nv_crit.length === 0))
+
+// ---- machine tokens (§5, §8.1) ---------------------------------------------------------------------------------------
+/** Verify a machine access token for one of our own /v1 audiences. Returns its client id, or null. */
+export async function verifyMachineToken(token: string, audience: string, scope: string) {
+  try {
+    const { payload } = await jwtVerify(token, createLocalJWKSet(await jwks()), { issuer, audience, algorithms: ["ES256"], typ: "at+jwt" })
+    const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud]
+    const scopes = String(payload.scope ?? "").split(" ")
+    if (unsupportedCritical(payload) || aud.length !== 1 || aud[0] !== audience) return null // R1.7: exactly this audience (m6)
+    if (!scopes.includes(scope) || "orgs" in payload || "sid" in payload || !payload.azp || payload.sub !== payload.azp) return null
+    const c = await one<{ disabled: boolean | null }>(`select disabled from "oauthClient" where "clientId" = $1`, [payload.azp])
+    if (!c || c.disabled) return null
+    return String(payload.azp)
+  } catch {
+    return null
+  }
+}
+
+/** Client authentication for server-to-server routes (client_secret_basic). Returns the client id, or null. */
+export async function verifyClientBasic(authorization: string | undefined) {
+  const m = /^Basic\s+(.+)$/i.exec(authorization ?? "")
+  if (!m) return null
+  const raw = Buffer.from(m[1]!, "base64").toString()
+  const i = raw.indexOf(":")
+  if (i < 0) return null
+  let id: string, secret: string
+  try { [id, secret] = [decodeURIComponent(raw.slice(0, i)), decodeURIComponent(raw.slice(i + 1))] } catch { return null } // m11
+  const c = await one<{ clientSecret: string | null; disabled: boolean | null }>(`select "clientSecret", disabled from "oauthClient" where "clientId" = $1`, [id])
+  return c?.clientSecret && !c.disabled && verifySecret(secret, c.clientSecret) ? id : null
+}
+
+/** A user access token we issued (§4.1, §4.3a): signature, issuer, typ, nv, org claim present, exactly one application
+ *  audience, no critical claim we do not implement. Returns its payload + application audience, or null. */
+export async function verifyUserToken(token: string) {
+  try {
+    const { payload } = await jwtVerify(token, createLocalJWKSet(await jwks()), { issuer, algorithms: ["ES256"], typ: "at+jwt", clockTolerance: 30 })
+    const auds = (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).filter((a): a is string => typeof a === "string" && a !== USERINFO)
+    if (payload.nv !== "1" || !Array.isArray(payload.orgs) || auds.length !== 1 || !payload.sub || !payload.azp || unsupportedCritical(payload)) return null
+    return { payload: payload as typeof payload & { sub: string; azp: string; sid?: string }, audience: auds[0]! }
+  } catch {
+    return null
+  }
+}
+
+/** §4.4 / §7.4 server-side evaluation of "permission P on org X" for a user and one application audience, on current data:
+ *  an entry for X holding P, or a subtree entry on X's path holding P with X eligible and P within X's effective ceiling. */
+export async function evaluate(userId: string, audience: string, org: string, permission: string, tx?: Reader): Promise<boolean> {
+  if (!tx) return readSnapshot((c) => evaluate(userId, audience, org, permission, c))
+  const entries = await orgAccess(userId, [audience], tx)
+  if (entries.some((e) => e.id === org && e.permissions.includes(permission))) return true
+  const c = (await chains([org], tx)).get(org)
+  if (!c?.eligible) return false
+  if (!entries.some((e) => e.scope === "subtree" && c.path.includes(e.id) && e.permissions.includes(permission))) return false
+  const app = (await tx.query<{ app: string }>(`select app from acl_app where audience = $1`, [audience])).rows[0]?.app
+  return !!app && (await pathCeiling(c.path, app, tx)).includes(permission)
+}
+
+// ---- protect the credential sign-in method -------------------------------------------------------------------------
+/** /unlink-account: the password is what an account gives to enrol its authenticator, so a session alone cannot remove
+ *  it. Other linked accounts unlink as before. */
+async function keepCredential(c: Ctx) {
+  const uid = actorCtx.getStore()?.userId // the session the bridge already validated, read-only
+  if (uid && await one(`select 1 from member m join noov_platform p on p.org_id=m."organizationId" where m."userId"=$1 and exists(select 1 from unnest(string_to_array(m.role,',')) r where r='platform_owner')`, [uid]))
+    throw new APIError("CONFLICT", { code: "owner_invariant", message: "owner_invariant" })
+  if (uid && typeof c.body?.accountId === "string" && await one(`select 1 from account where id=$1 and "userId"=$2 and "providerId"='credential'`, [c.body.accountId, uid])) {
+    throw new APIError("FORBIDDEN", { code: "credential_unlink_refused", message: "The password sign-in of this account cannot be removed." })
+  }
+}
+
+// ---- the one hooks.before -----------------------------------------------------------------------------------------
+// Better Auth's /organization/leave deletes the membership without calling afterRemoveMember; record it here.
+// OIDC-PARITY §6 oauth.consent.denied: a deny writes nothing, so it is one standalone attempt row. Recorded only when the
+// provider's endpoint returned normally for an accept:false body: after its signature check, body checks and session
+// middleware every refusal throws, so its denial branch is the only normal return (authorize-*.mjs consentEndpoint).
+// r1 B1: the returned callback URL is never read; its query text is RP-owned and can carry its own `error`. The actor is
+// the session the bridge already validated (actorCtx, read-only lookup), never a second getSession.
+const rememberableSocial = (id: unknown): id is "google" | "microsoft" => id === "google" || id === "microsoft"
+
+export const afterHook = createAuthMiddleware(async (ctx) => {
+  const method = ctx.params?.id ?? ctx.path?.slice("/callback/".length)
+  const user = ctx.context.newSession?.user
+  if (ctx.path?.startsWith("/callback/") && rememberableSocial(method) && user?.email &&
+      (await getOAuthState())?.serverContext?.rememberSignIn === method) {
+    const secure = ctx.context.baseURL.startsWith("https:")
+    ctx.setCookie(`${secure ? "__Host-" : ""}noov.signin.completed`, JSON.stringify({ email: user.email, method }), {
+      path: "/", secure, sameSite: "lax", maxAge: 30 * 24 * 3600,
+    })
+  }
+  const returned = ctx.context.returned
+  const uid = actorCtx.getStore()?.userId
+  if (ctx.path === "/oauth2/consent" && ctx.body?.accept === false && uid && returned !== undefined && !(returned instanceof Error)) {
+    await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.consent', $1, 'oauth.consent.denied', $2)`,
+      [`user:${uid}`, new URLSearchParams(String(ctx.body.oauth_query)).get("client_id")])
+    return
+  }
+  const member = ctx.context.returned as { organizationId?: string; userId?: string; role?: string } | undefined
+  if (ctx.path !== "/organization/leave" || !member?.organizationId || member instanceof Error) return
+  const email = (await pool.query<{ email: string }>(`select email from "user" where id=$1`, [member.userId])).rows[0]?.email
+  await orgAudit("member.remove", member.organizationId, { userId: member.userId, email, role: member.role, via: "leave" })
+})
+
+export const beforeHook = createAuthMiddleware(async (ctx) => {
+  if (ctx.path === "/sign-in/magic-link") await restoreMagicOffer(ctx)
+  const c = ctx as unknown as Ctx
+  // R1: a signed oauth_query minted before this release can still carry dpop_jkt; consent would store it before the
+  // authorize re-entry refuses. Refuse it on every resume path (consent, continue, sign-in) before any provider write.
+  // r2 N1: only state that passes the provider's own verifier is refused and logged; anything else falls through to
+  // the provider's invalid_signature (no audit row for unverified input). r2 N2: the actor is the session the bridge
+  // already validated (actorCtx, read-only lookup), never a second getSession that could renew it.
+  const resumed = typeof c.body?.oauth_query === "string" ? new URLSearchParams(c.body.oauth_query) : null
+  if (ctx.path === "/sign-in/social" && ctx.headers?.get("x-noov-remember-sign-in") === "1" &&
+      rememberableSocial(ctx.body?.provider) && !resumed?.has("noov_local")) {
+    await addOAuthServerContext({ rememberSignIn: ctx.body.provider })
+  }
+  if (resumed?.has("dpop_jkt") && await verifyOAuthQueryParams(c.body.oauth_query, ctx.context.secret)) {
+    const uid = actorCtx.getStore()?.userId
+    throw await denyDpop(resumed.get("client_id"), uid ? { user: { id: uid } } : null)
+  }
+  // r1 B2 (consent) / r1 M1 (authorize, continue): no rolling refresh inside an authorization decision. A refreshed session
+  // cookie is not an authentication, yet it makes the provider's generic post-login after-hook re-enter authorize with the
+  // pending query in the same request (authorize-*.mjs:7197-7219): a Deny can become a code, a login offer can become
+  // login_required, and a refused offer is dispatched (and logged) twice. Request state: other routes keep rolling sessions.
+  if (ctx.path === "/oauth2/authorize" || ctx.path === "/oauth2/continue" || ctx.path === "/oauth2/consent") await setShouldSkipSessionRefresh(true)
+  if (ctx.path === "/oauth2/consent") {
+    // r1 M3: the decision applies to the account the page showed (consent-context `binding`). A session switched in
+    // another tab is refused before any provider write, with no audit row; the page reloads its facts.
+    // r2 M1: enforced only when the header is sent, so native callers that never saw the page keep the provider's
+    // body contract (the header is a stale-page check, not an authorization; session + signature still apply).
+    const uid = actorCtx.getStore()?.userId
+    const shown = c.headers?.get("x-noov-consent-user")
+    if (uid && shown != null && shown !== uid)
+      throw new APIError("CONFLICT", { error: "account_changed", error_description: "The signed-in account changed. Reload the consent page." })
+    // r1 B1: the provider upserts oauthConsent before its authorize re-entry refuses (authorize-*.mjs:233-291), so an Accept
+    // is judged here first: verified offer, live session, client/redirect, then the same mark and freshness check, before
+    // any write. Unverified input falls through to the provider's invalid_signature. The re-entry and issuance checks stay.
+    // Residual: this check and the provider's write are not atomic, so a positive max_age that runs out in the
+    // milliseconds between them still stores the consent; the code insert then refuses the code.
+    const offer = typeof c.body?.oauth_query === "string" ? c.body.oauth_query : null
+    if (c.body?.accept === true && offer && await verifyOAuthQueryParams(offer, ctx.context.secret)) {
+      // r2 B3: getSessionFromCtx turns a read error into null and the provider's middleware retries; a verified Accept
+      // reaches the handler only after a resolved session passed this check (no session: the provider's own 401 shape).
+      const session = await getSessionFromCtx(ctx as never).catch(() => null)
+      // r3 N1: the provider's own sessionMiddleware body (session.mjs:292-299), so native callers see no difference.
+      // r5: plus the headers the session lookup accumulated (an expired cookie is cleared), which the native path merges
+      // in dispatch but a before-hook throw does not carry by itself.
+      if (!session) throw new APIError("UNAUTHORIZED", { message: "Unauthorized", code: "UNAUTHORIZED" }, ctx.responseHeaders)
+      // Repeated keys stay arrays, as the provider's re-entry reads them (utils-*.mjs searchParamsToQuery), so this check
+      // is never weaker than the re-entry's mark check.
+      const p = new URLSearchParams(offer), q: Record<string, unknown> = {}
+      for (const k of new Set(p.keys())) q[k] = p.getAll(k).length === 1 ? p.get(k) : p.getAll(k)
+      const redirect = await offerRedirect(q)
+      if (!await freshEnough(q, ctx.context.secret, session.session.id)) return loginRequired(c, redirect, q, session.user.id, true)
+    }
+  }
+  if (ctx.path === "/oauth2/authorize") return authorizeGuard(c)
+  if (ctx.path === "/oauth2/token") return tokenGuard(c)
+  // Codes are only for sign-in; the other code types' routes are disabled, so never mail one.
+  if (ctx.path === "/email-otp/send-verification-otp" && c.body?.type !== "sign-in") throw new APIError("BAD_REQUEST", { message: "Invalid OTP type" })
+  // The password is what an account gives to enrol its authenticator, so a session alone cannot remove it.
+  if (ctx.path === "/unlink-account") await keepCredential(c)
+  if (ctx.path?.startsWith("/organization/")) {
+    await roleNameGuard(c)
+    return roleGuard(ctx as never)
+  }
+})

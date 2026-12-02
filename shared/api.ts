@@ -1,0 +1,137 @@
+// The noovoleum-auth HTTP contract. Shared by the server (handlers), the console (typed client) and the docs.
+import { Context, Schema } from "effect"
+import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiMiddleware, HttpApiSecurity, OpenApi } from "effect/http-api"
+import { guide } from "./guide.ts"
+
+export class Unauthorized extends Schema.TaggedError<Unauthorized>()("Unauthorized", { message: Schema.String }, { httpApiStatus: 401 }) {}
+export class Forbidden extends Schema.TaggedError<Forbidden>()("Forbidden", { message: Schema.String }, { httpApiStatus: 403 }) {}
+export class InvalidRequest extends Schema.TaggedError<InvalidRequest>()("InvalidRequest", { message: Schema.String }, { httpApiStatus: 400 }) {}
+
+/** `{ "<resource>": ["<action>", ...] }`, e.g. `{ "box": ["read", "command"] }`. */
+export const PermissionMap = Schema.Record(Schema.String, Schema.Array(Schema.String))
+
+export const Meta = Schema.Struct({
+  issuer: Schema.String,
+  sso: Schema.Boolean,
+  ssoProvider: Schema.String,
+  /** Sign-in by emailed code is available. */
+  emailCode: Schema.optional(Schema.Boolean),
+  emailMagicLink: Schema.optional(Schema.Boolean),
+  /** Email domains that see the Noovoleum SSO button; empty = every address. */
+  ssoDomains: Schema.optional(Schema.Array(Schema.String)),
+  /** Configured social sign-in providers (`google`, `microsoft`); linked accounts only. */
+  social: Schema.optional(Schema.Array(Schema.String)),
+  accessTokenTtlSeconds: Schema.Number,
+  refreshTokenTtlSeconds: Schema.Number,
+})
+export const OrgAccess = Schema.Struct({
+  id: Schema.String,
+  slug: Schema.String,
+  name: Schema.String,
+  role: Schema.String,
+  /** Effective permissions in this org across every registered app (`app:resource:action`). */
+  permissions: Schema.Array(Schema.String),
+})
+export const Me = Schema.Struct({
+  user: Schema.Struct({ id: Schema.String, email: Schema.String, name: Schema.String, platformAdmin: Schema.Boolean }),
+  orgs: Schema.Array(OrgAccess),
+  platformOwner: Schema.optional(Schema.Boolean),
+  platformDeveloper: Schema.optional(Schema.Boolean),
+  appRead: Schema.optional(Schema.Boolean),
+  appManage: Schema.optional(Schema.Boolean),
+  settingsRead: Schema.optional(Schema.Boolean),
+  auditRead: Schema.optional(Schema.Boolean),
+  orgRead: Schema.optional(Schema.Boolean), orgManage: Schema.optional(Schema.Boolean),
+  userRead: Schema.optional(Schema.Boolean), userManage: Schema.optional(Schema.Boolean),
+  staffManage: Schema.optional(Schema.Boolean),
+  mfaEnabled: Schema.optional(Schema.Boolean),
+  /** Exactly one verified authenticator, what an authenticator step-up needs. Off while `mfaEnabled` is on: an account the console cannot repair. */
+  authenticator: Schema.optional(Schema.Boolean),
+  sessionRead: Schema.optional(Schema.Boolean), sessionRevoke: Schema.optional(Schema.Boolean),
+  devDocsRead: Schema.optional(Schema.Boolean), devDesignRead: Schema.optional(Schema.Boolean),
+})
+export const RegisteredApp = Schema.Struct({
+  app: Schema.String,
+  audience: Schema.String,
+  permissions: Schema.Array(Schema.String),
+  updatedAt: Schema.String,
+  /** Present only for platform app managers on configurable registrations. */
+  launchUrl: Schema.optional(Schema.NullOr(Schema.String)),
+})
+const LauncherApp = Schema.Struct({ id: Schema.String, title: Schema.String, href: Schema.String })
+export const PersonalApp = Schema.Struct({ id: Schema.String, title: Schema.String, href: Schema.NullOr(Schema.String),
+  icon: Schema.NullOr(Schema.String), organizations: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String })) })
+export const RegisterApp = Schema.Struct({
+  manifest_version: Schema.Number, display_name: Schema.String,
+  permissions: Schema.Record(Schema.String, Schema.Struct({ actions: Schema.Array(Schema.String), description: Schema.optional(Schema.String) })),
+  confirm_removals: Schema.optional(Schema.Array(Schema.String)), confirm_restores: Schema.optional(Schema.Array(Schema.String)),
+})
+export const Ceiling = Schema.Struct({ everything: Schema.Boolean, permissions: Schema.Array(Schema.String) })
+export const SetCeiling = Schema.Struct({ permissions: PermissionMap })
+export const AuditEntry = Schema.Struct({ at: Schema.String, actor: Schema.String, what: Schema.String, detail: Schema.Unknown })
+
+export class CurrentUser extends Context.Service<CurrentUser, {
+  readonly id: string
+  readonly email: string
+  readonly name: string
+  readonly platformAdmin: boolean
+}>()("noovoleum-auth/CurrentUser") {}
+
+/** Console calls: the Better Auth session cookie set by `/api/auth/sign-in/*`. */
+export class SessionAuth extends HttpApiMiddleware.Service<SessionAuth, { provides: CurrentUser }>()("noovoleum-auth/SessionAuth", {
+  security: { session: HttpApiSecurity.apiKey({ key: "__Secure-better-auth.session_token", in: "cookie" }) },
+  error: Unauthorized,
+}) {}
+
+/** The OAuth client behind a verified machine token. */
+export class CurrentClient extends Context.Service<CurrentClient, { readonly clientId: string }>()("noovoleum-auth/CurrentClient") {}
+
+/** App deploy (§8.1): the app's own machine token, scope `apps:register`, audience `{issuer origin}/v1/apps`. */
+export class RegistrationAuth extends HttpApiMiddleware.Service<RegistrationAuth, { provides: CurrentClient }>()("noovoleum-auth/RegistrationAuth", {
+  security: { bearer: HttpApiSecurity.bearer },
+  error: Unauthorized,
+}) {}
+
+const OrgId = { orgId: Schema.String }
+
+export class MetaGroup extends HttpApiGroup.make("meta")
+  .add(HttpApiEndpoint.get("meta", "/v1/meta", { success: Meta }).annotate(OpenApi.Summary, "Issuer and token lifetimes"))
+  .annotateMerge(OpenApi.annotations({ title: "Meta", description: "Public, no auth." })) {}
+
+export class ConsoleGroup extends HttpApiGroup.make("console")
+  .add(
+    HttpApiEndpoint.get("me", "/v1/me", { success: Me }).annotate(OpenApi.Summary, "Signed-in user, orgs, roles and effective permissions"),
+    HttpApiEndpoint.get("appOverview", "/v1/me/apps/overview", { success: Schema.Array(PersonalApp) }),
+    HttpApiEndpoint.get("myApps", "/v1/me/apps", { success: Schema.Array(LauncherApp) })
+      .annotate(OpenApi.Summary, "Launch links for apps the signed-in user can access"),
+    HttpApiEndpoint.get("apps", "/v1/apps", { success: Schema.Array(RegisteredApp) }).annotate(OpenApi.Summary, "Permission catalog registered by every app"),
+    HttpApiEndpoint.get("ceiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, success: Ceiling })
+      .annotate(OpenApi.Summary, "What an org may ever grant"),
+    HttpApiEndpoint.put("setCeiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, payload: SetCeiling, success: Ceiling, error: Forbidden })
+      .annotate(OpenApi.Summary, "Replace an org ceiling (platform admin)"),
+    HttpApiEndpoint.get("audit", "/v1/audit", { success: Schema.Array(AuditEntry), error: Forbidden })
+      .annotate(OpenApi.Summary, "Last 200 access-control changes (platform admin)"),
+    HttpApiEndpoint.get("orgAudit", "/v1/orgs/:orgId/audit", { params: OrgId, success: Schema.Array(AuditEntry), error: Forbidden })
+      .annotate(OpenApi.Summary, "Last 200 changes in one organization (its owners and admins, or platform audit readers)"),
+  )
+  .middleware(SessionAuth)
+  .annotateMerge(OpenApi.annotations({
+    title: "Console",
+    description: "Used by the noovoleum-auth console. Find Better Auth's member and role endpoints under Organizations & roles.",
+  })) {}
+
+export class RegistryGroup extends HttpApiGroup.make("registry")
+  .add(
+    HttpApiEndpoint.put("register", "/v1/apps/:app", { params: { app: Schema.String }, payload: RegisterApp, success: RegisterApp, error: [InvalidRequest, Forbidden] })
+      .annotate(OpenApi.Summary, "Register (replace) an app's permission list")
+      .annotate(OpenApi.Description, "Desired state: the body replaces everything previously registered for `app`. Call it from the app's deploy pipeline with the app's own machine token; an app can only register itself (403 otherwise). A permission the app drops disappears from tokens on the next refresh; roles that still reference it show it as stale."),
+  )
+  .add(HttpApiEndpoint.get("manifest", "/v1/apps/:app", { params: { app: Schema.String }, success: RegisterApp, error: Forbidden }))
+  .middleware(RegistrationAuth)
+  .annotateMerge(OpenApi.annotations({ title: "App registry", description: "Called by each app at deploy." })) {}
+
+export class Api extends HttpApi.make("noovoleum-auth")
+  .add(MetaGroup)
+  .add(ConsoleGroup)
+  .add(RegistryGroup)
+  .annotateMerge(OpenApi.annotations({ title: "noovoleum-auth", version: "0.2.0", description: guide })) {}
