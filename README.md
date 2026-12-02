@@ -1,6 +1,6 @@
 # Sessions page screenshot gallery
 
-Synthetic-fixture renders for the new System → Sessions page at head `89e52b0` (rebased on `c5295c1`). The page and its navigation entry are new, so each before cell is `n/a (new)` rather than a doctored baseline. All pairs use the same fixture, viewport and theme.
+Synthetic-fixture renders for the new System → Sessions page at head `af169b2` (rebased on `c5295c1`). The page and its navigation entry are new, so each before cell is `n/a (new)` rather than a doctored baseline. All pairs use the same fixture, viewport and theme.
 
 ## Desktop 1440px · light
 
