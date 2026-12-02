@@ -232,13 +232,13 @@ async function freshEnough(q: Record<string, unknown>, secret: string, sessionId
   return !(q.noov_max_age !== undefined && !(Number.isFinite(age) && age <= Number(q.noov_max_age) * 1000))
 }
 
-/** databaseHooks.verification.create.before: C11 "satisfied max_age bound kept to code issuance". The provider builds the
- *  code row from the admitted session (authTime = its createdAt) and the signed query, then calls this hook; a row carrying
- *  noov_max_age is written HERE and the adapter create is skipped (`false`, with-hooks.mjs:17). The insert is conditional
- *  on the deadline, evaluated by the database inside the statement, i.e. after any pool or table-lock wait (r3); the hook
+/** C11 "satisfied max_age bound kept to code issuance". The provider builds the code row from the admitted session
+ *  (authTime = its createdAt) and the signed query, then the internal adapter calls this seam; a row carrying
+ *  noov_max_age is written HERE and the internal-adapter seam reports that row as created. The insert is conditional
+ *  on the deadline, evaluated by the database inside the statement, i.e. after any pool or table-lock wait (r3); it
  *  reads the policy fields with JS JSON.parse, so unrelated query text (state, nonce) can never affect it (r4 N3). No row
  *  written becomes login_required plus one attempt row, no code. ponytail: DB clock vs the app-written authTime (NTP skew). */
-export async function codeIssuance(data: Record<string, unknown>, ctx: any): Promise<false | void> {
+export async function codeIssuance(data: Record<string, unknown>, ctx: any): Promise<true | void> {
   let v: any
   try { v = JSON.parse(String(data.value)) } catch { return }
   if (v?.type !== "authorization_code" || v.query?.noov_max_age === undefined) return
@@ -260,7 +260,7 @@ export async function codeIssuance(data: Record<string, unknown>, ctx: any): Pro
       const r = await c.query(`insert into verification (id, identifier, value, "expiresAt", "createdAt", "updatedAt")
         select $1, $2, $3, $4, $5, $6 where ${ok} returning ${ok} as ok`,
         [randomUUID(), data.identifier, data.value, data.expiresAt, data.createdAt, data.updatedAt, String(v.authTime), String(v.query.noov_max_age)])
-      if (r.rows[0]?.ok === true) { await c.query("commit"); return false } // stored; the provider's own create is skipped
+      if (r.rows[0]?.ok === true) { await c.query("commit"); return true }
       await c.query("rollback")
     } catch (e) {
       failed ??= e
