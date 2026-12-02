@@ -33,6 +33,7 @@ Object.assign(process.env, {
   MICROSOFT_CLIENT_ID: "routes-microsoft", MICROSOFT_CLIENT_SECRET: "routes-microsoft-secret", MICROSOFT_TENANT_ID: "routes-tenant",
   // No federation issuer: genericOAuth adds no route of its own (it shares /sign-in/social and /callback/:id) and would
   // fetch its discovery document at import.
+  ZITADEL_ISSUER: "", AUTHENTIK_ISSUER: "", // blank = off, whatever the shell or a .env file says
   RESOURCES: "https://app.localhost",
 })
 const { auth } = await import("../../server/auth.ts")
@@ -124,7 +125,11 @@ const OURS: Record<string, Class> = {
 // Engine rows are listed by hand (its dispatch is not statically routable), so each of their literal segments must
 // still be compared against a path part in server/engine.ts (`p[...] === "x"` / `.includes(p[...])` on the same line);
 // a renamed branch fails here instead of leaving a dead classification behind. A comment mention does not count.
-const engineSource = readFileSync(join(root, "server/engine.ts"), "utf8").split("\n").filter((l) => /\bp\[/.test(l)).join("\n")
+// Trailing `// …` comments are cut first, so a renamed branch cannot survive in a comment on the same line.
+// ponytail: segments only, not methods: engine dispatch picks the method inside each branch; per-method coverage is
+// the proofs' job (each engine route has one), and a method-aware check needs a parser.
+const engineSource = readFileSync(join(root, "server/engine.ts"), "utf8").split("\n").filter((l) => /\bp\[/.test(l))
+  .map((l) => l.replace(/\s\/\/.*$/, "")).join("\n")
 const engineSegment = (path: string) => path.split("/").filter((s) => s && !s.startsWith(":")).slice(2) // drop "", "v1", "engine"
 const rows = new Map<string, Row>() // key: `METHOD path`; our routes in front of the provider's same-path ones
 const used = new Set<string>()
@@ -152,6 +157,8 @@ for (const [key, klass] of Object.entries(OURS)) {
   for (const segment of engineSegment(path)) if (key.includes("/engine/") && !engineSource.includes(`"${segment}"`)) throw new Error(`server/engine.ts has no branch "${segment}" for ${key}`)
   put(key, klass)
 }
+const openapiPath = /openapiPath: "([^"]+)"/.exec(mainSource)?.[1]
+if (!openapiPath || !used.has(`GET ${openapiPath}`)) throw new Error(`server/main.ts: openapiPath ${openapiPath} has no classified row`)
 // Typed /v1 API: the contract object itself lists the routes; the class comes from the table.
 for (const e of typed) put(`${e.method} ${e.path}`, classify(`${e.method} ${e.path}`))
 // Provider: one row per method (some endpoints answer GET and POST).
@@ -167,7 +174,7 @@ for (const e of provider) for (const method of methodsOf(e)) {
 // Both declarations must start a line (a `//` comment or an indented string cannot), and an argument must BE the
 // binding. ponytail: a source-shape check, not a parser; that the shell is actually served is proven at runtime
 // (proofs GET / → 200 text/html; every browser suite deep-links SPA routes such as /system/users).
-const staticLayer = /^const (\w+) = HttpStaticServer\.layer\(\{[^}]*spa: true/m.exec(mainSource)?.[1]
+const staticLayer = /^const (\w+) = HttpStaticServer\.layer\(\{(?:[^}]*,)?\s*spa: true\s*[,}]/m.exec(mainSource)?.[1]
 const mainLayers = /^const Main = HttpRouter\.serve\(Layer\.mergeAll\(([^)]*)\)/m.exec(mainSource)?.[1]?.split(",").map((arg) => arg.trim())
 if (!staticLayer || !mainLayers?.includes(staticLayer))
   throw new Error("server/main.ts: the static SPA layer is not served by Main")

@@ -73,6 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           bun contract/build/routes.ts
+          git ls-files --error-unmatch contract/routes.json
           git diff --exit-code contract/routes.json
       - name: Typecheck full server and web
         run: timeout 180 bun run typecheck

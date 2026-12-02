@@ -41,8 +41,10 @@ def check_workflows(ci, dev, prod):
     assert ci.index('generated.py snapshot') < ci.index('bun install')
     # CONSOLE §5 route inventory gate: regenerate, then refuse any diff, in server-web after its install.
     routes_gate = ('      - name: Route inventory is current\n        run: |\n          set -euo pipefail\n'
-                   '          bun contract/build/routes.ts\n          git diff --exit-code contract/routes.json\n'
+                   '          bun contract/build/routes.ts\n          git ls-files --error-unmatch contract/routes.json\n          git diff --exit-code contract/routes.json\n'
                    '      - name: Typecheck full server and web\n')
+    web = ci[ci.index('\n  server-web:\n'):ci.index('\n  server-proofs:\n')]
+    assert web.count(routes_gate) == 1 and web.index('Install full repository') < web.index(routes_gate), 'route gate must run in server-web after its install'
     step = ci[ci.index('      - name: Route inventory is current\n'):]
     step = step[:step.index('\n      - ', 1) + 1]
     assert step + '      - name: Typecheck full server and web\n' == routes_gate, 'route inventory step must be exactly the pinned block'
@@ -130,7 +132,7 @@ def main():
     reject(check_workflows, ci, dev, prod.replace('cancel-in-progress: false', 'cancel-in-progress: true'))
     reject(check_workflows, ci.replace('  hygiene:\n', "  hygiene:\n    env:\n      T: ${{ secrets['PAT_TOKEN'] }}\n", 1), dev, prod)
     reject(check_workflows, ci.replace('  hygiene:\n', '  hygiene:\n    permissions:\n      packages: write\n', 1), dev, prod)
-    reject(check_workflows, ci.replace('          bun contract/build/routes.ts\n          git diff --exit-code contract/routes.json\n', '', 1), dev, prod)
+    reject(check_workflows, ci.replace('          bun contract/build/routes.ts\n          git ls-files --error-unmatch contract/routes.json\n          git diff --exit-code contract/routes.json\n', '', 1), dev, prod)
     reject(check_workflows, ci.replace('          git diff --exit-code contract/routes.json\n', '', 1), dev, prod)
     proofs = (root / 'test/proofs.test.ts').read_text()
     launch = next(l for l in proofs.splitlines() if 'await sh(["docker", "run"' in l)
