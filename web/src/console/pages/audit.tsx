@@ -182,7 +182,7 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
               const open = expanded.has(key)
               const detailId = `audit-detail-table-${i}`
               return <TableRow key={key} data-audit-row={row.what}>
-                <TableCell className="whitespace-nowrap tabular-nums">{formatTime(row.at)}</TableCell>
+                <TableCell className="whitespace-normal leading-tight tabular-nums">{formatTime(row.at)}</TableCell>
                 <TableCell className="max-w-0 truncate font-medium" title={row.actor}>{row.actor}</TableCell>
                 <TableCell><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge><div className="mt-1 truncate font-mono text-xs text-muted-foreground">{row.what}</div></TableCell>
                 <TableCell className="max-w-0 w-full">
