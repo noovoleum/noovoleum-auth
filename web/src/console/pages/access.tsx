@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react"
-import { Link } from "@tanstack/react-router"
+import { Link, useNavigate } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { toast } from "@/components/ui/toast"
 import { PageHeader, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { metaAtom } from "../data"
@@ -42,17 +43,46 @@ export function MyApps() {
     {query.isPending ? <p role="status">Loading apps…</p> : query.isError ? <p role="alert">{query.error.message}</p> : <AppAccessList apps={query.data.filter((a) => `${a.title} ${a.id}`.toLowerCase().includes(search.trim().toLowerCase()))} />}
   </>
 }
+function AddUserDialog({ close, review }: { close: () => void; review: (draft: { email: string; name: string }) => void }) {
+  return <Dialog open onOpenChange={(open) => { if (!open) close() }}><DialogContent>
+    <DialogHeader><DialogTitle>Add user</DialogTitle><DialogDescription>Create a passwordless account. The person signs in with a code emailed to this address.</DialogDescription></DialogHeader>
+    <form className="space-y-3" onSubmit={(event) => {
+      event.preventDefault()
+      const fields = new FormData(event.currentTarget)
+      review({ email: String(fields.get("email") ?? "").trim().toLowerCase(), name: String(fields.get("name") ?? "").trim() })
+    }}>
+      <label className="block text-sm font-medium">Email<Input name="email" type="email" required maxLength={255} autoComplete="off" autoFocus className="pointer-coarse:h-11" /></label>
+      <label className="block text-sm font-medium">Name<Input name="name" required maxLength={120} autoComplete="off" className="pointer-coarse:h-11" /></label>
+      <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11">Continue</Button></div>
+    </form>
+  </DialogContent></Dialog>
+}
+
 export function Directory({ kind }: { kind: "orgs" | "users" }) {
   const me = useMe()
+  const navigate = useNavigate(), cache = useQueryClient()
   const org = kind==="orgs", title = org ? "Organizations" : "Users"
   const [q,setQ] = useState(""), [after,setAfter] = useState("")
-  const [creating,setCreating] = useState(false)
+  const [creating,setCreating] = useState(false), [adding,setAdding] = useState(false)
+  const [action,setAction] = useState<UserAction>()
   const canRead = org ? me.orgRead : me.userRead
   const query = useQuery({ queryKey: ["directory",kind,me.user.id,q,after], enabled: !!canRead, retry: false,
     queryFn: ({signal}) => json<{items: Row[]; next: string | null}>(`${path(kind)}?${new URLSearchParams({q,after})}`,{signal}) })
   return <><PageHeader title={title} description={org ? "Search and manage organizations across the system." : "Find users, memberships, apps and active sessions."}
-    actions={org && me.orgManage && !creating ? <Button onClick={() => setCreating(true)}>Create organization</Button> : null} />
+    actions={org && me.orgManage && !creating ? <Button onClick={() => setCreating(true)}>Create organization</Button> :
+      !org && me.userManage && !adding ? <Button className="pointer-coarse:h-11" onClick={() => setAdding(true)}>Add user</Button> : null} />
     {creating && org && me.orgManage && <OrgEdit onDone={() => setCreating(false)} />}
+    {!org && adding && <AddUserDialog close={() => setAdding(false)} review={(draft) => {
+      setAdding(false)
+      setAction({ title: "Add user", url: path(kind), method: "POST", fields: draft,
+        description: `Create a passwordless account for ${draft.email}. They can sign in with an email code as soon as it is created.`,
+        onSuccess: ({ id }) => {
+          if (!id) return
+          toast.success(`${draft.email} can now sign in with an email code.`)
+          void navigate({ to: "/system/users/$id", params: { id } })
+        } })
+    }} />}
+    {action && <ConfirmUserAction action={action} close={() => setAction(undefined)} refresh={() => cache.invalidateQueries({queryKey:["directory"]})} />}
     {!canRead ? <p role="alert">You don’t have access to this directory.</p> : <>
       <Input type="search" aria-label={`Search ${title.toLowerCase()}`} placeholder={org ? "Search name or slug" : "Search name or email"} value={q} maxLength={100} onChange={(e) => { setQ(e.target.value); setAfter("") }} className="max-w-xs" />
       {query.isPending ? <p role="status">Loading…</p> : query.isError ? <p role="alert">{query.error.message}</p> : query.data.items.length ? <ul className="divide-y rounded-lg border">
@@ -126,7 +156,7 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </form>
 }
-type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, boolean>; description: string }
+type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: string; onSuccess?: (result: { id?: string }) => void }
 type Method = "totp" | "email"
 /** The code that POST /v1/step-up/email-code mails to the signed-in user: to confirm one critical action, or (`enroll`)
  *  to add an authenticator on an account with no password. Send, then a 30 s countdown before Resend. */
@@ -173,10 +203,10 @@ function ConfirmUserAction({ action, close, refresh }: { action: UserAction; clo
   }
   const send = () => run("Could not send the code.", mail.send)
   const confirm = (code: string) => run("Could not complete the action.", async () => {
-    const result = await json<{ok: boolean; failed?: number}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, method, code })})
+    const result = await json<{ok: boolean; failed?: number; id?: string}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, method, code })})
     await refresh()
     if (!result.ok) setError("Some sessions could not be ended. Check the current state before retrying.")
-    else close()
+    else { close(); action.onSuccess?.(result) }
   })
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
     <DialogHeader><DialogTitle>{action.title}</DialogTitle><DialogDescription>{action.description}</DialogDescription></DialogHeader>
