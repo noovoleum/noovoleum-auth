@@ -136,6 +136,8 @@ const device = (ua?: string | null) => {
   return { label: system ? `${browser} on ${system}` : browser, phone: /iPhone|Android.*Mobile/.test(ua ?? "") }
 }
 
+const when = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
+
 /** Where you're signed in, with sign-out for one device or for all the others. The page never shows an IP address. */
 function Sessions() {
   const sessions = useQuery({
@@ -160,7 +162,7 @@ function Sessions() {
           return <li key={s.id} className="flex flex-wrap items-center gap-3 p-3 text-sm">
             <Icon aria-hidden className="size-4" />
             <span className="min-w-0 flex-1">{label}{here && <span className="ml-2 rounded-full border px-2 py-0.5 text-xs">This device</span>}
-              <span className="block text-xs text-muted-foreground">Signed in {new Date(s.createdAt).toLocaleString()} · expires {new Date(s.expiresAt).toLocaleString()}</span></span>
+              <span className="block text-xs text-muted-foreground">Signed in {when(s.createdAt)} · expires {when(s.expiresAt)}</span></span>
             {!here && <ConfirmButton size="sm" variant="outline" mode="double" label="Sign out" aria-label={`Sign out ${label}`} className={touch} disabled={busy}
               description="That device will have to sign in again."
               onConfirm={() => run(async () => { await call("/revoke-session", { token: s.token }); await sessions.refetch(); return "Device signed out." })} />}
