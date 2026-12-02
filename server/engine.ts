@@ -1,6 +1,6 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
-import { auth, emailFrom, sendCode } from "./auth.ts"
+import { auth, emailFrom, sendCode, ssoEnabled } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
@@ -373,22 +373,31 @@ export async function engine(r: Request) {
           return reply({ items: await securitySettings(c), readAt: new Date().toISOString() })
         })
         if (r.method !== "PATCH") return err(404,"not_found")
-        // Validate the setting and value before step-up: a bad request must never spend a code or an attempt.
-        if (Object.keys(b).some((k) => !["key","value","method","code"].includes(k))) return err(400,"invalid_request")
+        // Validate the setting, the value and the expected list before step-up: a bad request must never spend a code or an attempt.
+        if (Object.keys(b).some((k) => !["key","value","expected","method","code"].includes(k))) return err(400,"invalid_request")
         if (b.key !== SSO_DOMAINS_KEY) return err(400,"invalid_setting")
         const value = normalizeSsoDomains(b.value)
         if (!value) return err(400,"invalid_setting_value")
+        const expected = normalizeSsoDomains(b.expected)
+        if (!expected) return err(400,"invalid_setting_value")
+        if (!await platformCapability(s.userId,"auth:settings:manage")) return err(403,"forbidden")
+        // A no-op needs no proof and writes nothing; the read happens outside the lock because a race here is
+        // harmless — a real write still checks the expected list under the lock.
+        const configured = async (c: Reader) => (await securitySettings(c)).find((item) => item.key === SSO_DOMAINS_KEY)?.configured as string[] | undefined
+        const outside = await readSnapshot(configured)
+        if (outside !== undefined && JSON.stringify(outside) === JSON.stringify(value)) return reply({ unchanged: true })
+        if (!ssoEnabled) return err(409,"sso_disabled")
         const verify = await stepUp(s.userId,s.id,"auth:settings:manage",b.method,b.code)
         return transaction(async (c) => {
+          const before = await configured(c)
+          if (before === undefined) return err(404,"not_found")
+          // Optimistic concurrency: the editor proves it saw this list. The conflict is returned before the proof
+          // is spent, so a stale draft never consumes a code.
+          if (JSON.stringify(before) !== JSON.stringify(expected)) throw new ManifestError(409, "setting_changed", "setting_changed", { current: before })
           await verify(c)
-          const current = (await securitySettings(c)).find((item) => item.key === SSO_DOMAINS_KEY)
-          if (!current) return err(404,"not_found")
-          const before = current.configured as string[]
-          if (JSON.stringify(before) !== JSON.stringify(value)) {
-            await writeSsoDomains(c,`user:${s.userId}`,value)
-            await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`,
-              [`user:${s.userId}`,"settings.sso_email_domains",JSON.stringify({ key: SSO_DOMAINS_KEY, before, after: value })])
-          }
+          await writeSsoDomains(c,`user:${s.userId}`,value)
+          await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`,
+            [`user:${s.userId}`,"settings.updated",JSON.stringify({ key: SSO_DOMAINS_KEY, before, after: value })])
           return reply({ ok:true })
         })
       }

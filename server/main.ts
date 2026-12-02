@@ -55,8 +55,15 @@ const RegistrationAuthLive = Layer.succeed(RegistrationAuth)({
 // ---- handlers ---------------------------------------------------------------------------------
 
 const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
-  h.handle("meta", () => db(async () => ({ issuer, sso: ssoEnabled, ssoProvider, emailCode: !!emailFrom, emailMagicLink: !!emailFrom,
-    ssoDomains: await effectiveSsoDomains(pool), social: socialSignIn, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl }))))
+  h.handle("meta", () => db(async () => {
+    // A fault in the SSO-domain row or its read hides only the SSO button (fail closed: an empty list would mean
+    // everyone); email, social and passkey discovery never depend on that row.
+    let sso = ssoEnabled, domains: string[] = []
+    try { domains = await effectiveSsoDomains(pool) }
+    catch (e) { sso = false; console.error("sso email domains unreadable; hiding SSO for this response:", e instanceof Error ? e.message : "unknown") }
+    return { issuer, sso, ssoProvider, emailCode: !!emailFrom, emailMagicLink: !!emailFrom,
+      ssoDomains: domains, social: socialSignIn, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl }
+  })))
 
 const requireCapability = (permission: string) => Effect.gen(function*() {
   const me = yield* CurrentUser

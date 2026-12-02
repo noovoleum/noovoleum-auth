@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useState, type ReactNode } from "react"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { AsyncResult } from "effect/reactivity"
@@ -33,11 +33,11 @@ type SettingsResponse = { items: SecuritySetting[]; readAt: string }
 type Method = "totp" | "email"
 
 class HttpError extends Error {
-  constructor(readonly status: number, readonly code: string | undefined, message: string) { super(message) }
+  constructor(readonly status: number, readonly code: string | undefined, message: string, readonly body: Record<string, unknown> = {}) { super(message) }
 }
 
 const problemMessage = (status: number, code?: string) => {
-  if (code === "invalid_setting_value") return "Enter up to 100 valid domain names, separated by commas. Leave the list empty to show SSO for every address."
+  if (code === "invalid_setting_value") return "Enter up to 100 valid domain names, separated by commas — ASCII only; use the punycode (xn--) form for internationalized names. Leave the list empty to show SSO for every address."
   if (code === "invalid_setting") return "That setting cannot be edited here."
   if (code === "step_up_required") return "This needs a fresh code. Enter one from your authenticator app, or ask for an email code."
   if (code === "step_up_failed") return "That code isn’t right. Check it and try again."
@@ -55,7 +55,7 @@ const problemMessage = (status: number, code?: string) => {
 async function request<A>(url: string, options?: RequestInit): Promise<A> {
   const res = await fetch(url, { ...options, cache: "no-store", redirect: "error", headers: { accept: "application/json", ...(options?.body ? { "content-type": "application/json" } : {}) } })
   const body = await res.json().catch(() => ({})) as { code?: string; detail?: string }
-  if (!res.ok) throw new HttpError(res.status, body.code, problemMessage(res.status, body.code))
+  if (!res.ok) throw new HttpError(res.status, body.code, problemMessage(res.status, body.code), body as Record<string, unknown>)
   return body as A
 }
 
@@ -76,7 +76,7 @@ function valueText(value: SettingValue, type: SecuritySetting["type"]) {
 
 const appliesText = { live: "Applies live", "next-sign-in": "Applies at next sign-in", restart: "Applies after restart" } as const
 const sourceText = { database: "database", environment: "environment", default: "server default", code: "this build" } as const
-const DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
+const DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 
 export function SystemSettings() {
   const { settingsRead } = useMe()
@@ -97,7 +97,10 @@ function ProviderSettings() {
   if (query.isError) return <div role="alert" className="flex items-center gap-3 text-sm">Could not load security settings. <Button variant="outline" className="pointer-coarse:h-11" onClick={() => void query.refetch()}>Retry</Button></div>
   const { items, readAt } = query.data
   return <>
-    <div className="rounded-lg border">
+    <ul aria-label="Security settings" className="divide-y rounded-lg border sm:hidden">
+      {items.map((setting) => <SettingCard key={setting.key} setting={setting} onEdit={setting.key === "signin.sso_email_domains" ? () => setEditing(setting) : undefined} />)}
+    </ul>
+    <div className="hidden rounded-lg border sm:block">
       <Table className="table-fixed min-w-[40rem]">
         <TableHeader><TableRow>
           <TableHead className="w-[31%] whitespace-normal pl-4">Setting</TableHead>
@@ -113,21 +116,55 @@ function ProviderSettings() {
   </>
 }
 
-function SettingRow({ setting, onEdit }: { setting: SecuritySetting; onEdit?: () => void }) {
+function EditControl({ setting, onEdit }: { setting: SecuritySetting; onEdit?: () => void }) {
   const me = useMe()
   const canManage = me.settingsManage === true
   const noteId = `setting-note-${setting.key}`
+  if (!setting.editable || !onEdit) return null
+  return canManage
+    ? <Button size="sm" variant="outline" className="mt-3 pointer-coarse:h-11" aria-describedby={setting.note ? noteId : undefined} onClick={onEdit}>Edit domains</Button>
+    : <>
+        <Button size="sm" variant="outline" className="mt-3" disabled aria-describedby={`${noteId}-manage`}>Edit domains</Button>
+        <p id={`${noteId}-manage`} className="mt-1 text-xs text-muted-foreground">Requires the security settings management permission.</p>
+      </>
+}
+
+function SettingHeading({ setting }: { setting: SecuritySetting }) {
+  const noteId = `setting-note-${setting.key}`
+  return <>
+    <div className="font-medium">{setting.label}</div>
+    <div className="mt-0.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{setting.key}</div>
+    {setting.note && <p id={noteId} className="mt-2 max-w-[34rem] text-xs leading-5 text-muted-foreground">{setting.note}</p>}
+  </>
+}
+
+/** Phone layout: each setting stacks its four labelled values instead of hiding columns behind a sideways scroll. */
+function SettingCard({ setting, onEdit }: { setting: SecuritySetting; onEdit?: () => void }) {
+  const rows: [string, ReactNode][] = [
+    ["Configured", valueText(setting.configured, setting.type)],
+    ["Effective", <>
+      {valueText(setting.effective, setting.type)}
+      {setting.pending && <Badge variant="secondary" className="ml-2">Pending</Badge>}
+    </>],
+    ["Source", sourceText[setting.source]],
+    ["When it applies", appliesText[setting.applies]],
+  ]
+  return <li className="px-4 py-3">
+    <SettingHeading setting={setting} />
+    <dl className="mt-3 grid grid-cols-[7rem_minmax(0,1fr)] gap-y-1.5 text-sm">
+      {rows.map(([name, value]) => <div key={name} className="contents">
+        <dt className="text-muted-foreground">{name}</dt><dd className="[overflow-wrap:anywhere]">{value}</dd>
+      </div>)}
+    </dl>
+    <EditControl setting={setting} onEdit={onEdit} />
+  </li>
+}
+
+function SettingRow({ setting, onEdit }: { setting: SecuritySetting; onEdit?: () => void }) {
   return <TableRow>
     <TableCell className="whitespace-normal align-top pl-4">
-      <div className="font-medium">{setting.label}</div>
-      <div className="mt-0.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{setting.key}</div>
-      {setting.note && <p id={noteId} className="mt-2 max-w-[34rem] text-xs leading-5 text-muted-foreground">{setting.note}</p>}
-      {setting.editable && onEdit && (canManage
-        ? <Button size="sm" variant="outline" className="mt-3 pointer-coarse:h-11" aria-describedby={setting.note ? noteId : undefined} onClick={onEdit}>Edit domains</Button>
-        : <>
-            <Button size="sm" variant="outline" className="mt-3" disabled aria-describedby={`${noteId}-manage`}>Edit domains</Button>
-            <p id={`${noteId}-manage`} className="mt-1 text-xs text-muted-foreground">Requires the security settings management permission.</p>
-          </>)}
+      <SettingHeading setting={setting} />
+      <EditControl setting={setting} onEdit={onEdit} />
     </TableCell>
     <TableCell className="whitespace-normal align-top">
       <div className="[overflow-wrap:anywhere]">{valueText(setting.configured, setting.type)}</div>
@@ -147,6 +184,7 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
   const refreshMeta = useAtomRefresh(metaAtom)
   const cache = useQueryClient()
   const [draft, setDraft] = useState(Array.isArray(setting.configured) ? setting.configured.join(", ") : "")
+  const [expected, setExpected] = useState(setting.configured)
   const [phase, setPhase] = useState<"edit" | "confirm">("edit")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
@@ -163,17 +201,33 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
     if (busy) return
     setBusy(true); setError("")
     try { await f() } catch (e) {
-      setError(e instanceof Error ? e.message : fallback)
+      if (e instanceof HttpError && e.code === "setting_changed") {
+        // The list changed under the editor: say so with the fresh value, keep the draft, and re-seed the
+        // expectation so a deliberate retry can apply on top of it.
+        const current = Array.isArray(e.body.current) ? (e.body.current as string[]).join(", ") : ""
+        setExpected(Array.isArray(e.body.current) ? e.body.current as string[] : expected)
+        setError(`Someone else changed this setting. It is now: ${current || "all domains"}. Your draft is unchanged — reapply it only if it is still wanted.`)
+        setPhase("edit")
+      } else if (e instanceof HttpError && e.status === 400 && e.code === "invalid_setting_value") {
+        // Draft-correctable refusals return to the editable form with the draft intact (CONSOLE §3 lessons).
+        setError(e.message)
+        setPhase("edit")
+      } else if (e instanceof HttpError && e.status === 400) {
+        // Any other 400 is not a draft verdict: say so generically and close rather than blame the input.
+        toast.error("Could not complete the request.")
+        close()
+        setBusy(false)
+        return
+      } else setError(e instanceof Error ? e.message : fallback)
       setAttempt((n) => n + 1)
-      if (e instanceof HttpError && e.status === 400) setPhase("edit")
     } finally { setBusy(false) }
   }
   const send = () => run("Could not send the code.", mail.send)
   const confirm = (code: string) => run("Could not save the setting.", async () => {
-    await request("/v1/engine/settings", { method: "PATCH", body: JSON.stringify({ key: setting.key, value: domains(), method, code }) })
+    const result = await request<{ unchanged?: boolean }>("/v1/engine/settings", { method: "PATCH", body: JSON.stringify({ key: setting.key, value: domains(), expected, method, code }) })
     await cache.invalidateQueries({ queryKey: ["security-settings"] })
     refreshMeta()
-    toast.success("SSO email domains updated. Applies live.")
+    toast.success(result.unchanged ? "Already up to date — nothing changed." : "SSO email domains updated. Applies live.")
     close()
   })
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>

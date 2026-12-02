@@ -6341,9 +6341,11 @@ describe("F2A owner invariant", () => {
 
 describe("F3D security settings", () => {
   const port = PORT + 7300, base = `http://127.0.0.1:${port}`
+  const offPort = PORT + 7301, offBase = `http://127.0.0.1:${offPort}`
   const key = "signin.sso_email_domains"
   const mail: { to: string; subject: string; text: string }[] = []
-  let ses: ReturnType<typeof Bun.serve> | undefined, srv: ReturnType<typeof Bun.spawn> | undefined
+  let ses: ReturnType<typeof Bun.serve> | undefined, up: ReturnType<typeof Bun.serve> | undefined
+  let srv: ReturnType<typeof Bun.spawn> | undefined, offSrv: ReturnType<typeof Bun.spawn> | undefined
   let operator = "", auditor = "", readerless = "", operatorId = "", auditorId = "", readerlessId = "", pin = ""
   let jar: Jar, auditorJar: Jar, readerlessJar: Jar, ceilingRows: { resource: string; action: string }[] = []
   const hex = randomBytes(4).toString("hex")
@@ -6351,12 +6353,25 @@ describe("F3D security settings", () => {
   const getSettings = (who?: Jar) => req(A_HOST, "/v1/engine/settings", who ? { jar: who } : {})
   const patchSettings = (body: unknown, who: Jar = jar) => req(A_HOST, "/v1/engine/settings", {
     method: "PATCH", jar: who, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
-  const mailedCode = () => {
-    const code = /code is (\d{6})\./.exec(mail.findLast((m) => m.to === operator)?.text ?? "")?.[1]
+  const offReq = (path: string, init: RequestInit & { jar?: Jar } = {}) => {
+    const h = new Headers(init.headers)
+    if (init.jar) h.set("cookie", cookie(init.jar))
+    return fetch(`${offBase}${path}`, { ...init, headers: h, redirect: "manual" })
+  }
+  const offPatch = (body: unknown, who: Jar = jar) => offReq("/v1/engine/settings", {
+    method: "PATCH", jar: who, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const mailedCode = (who = operator) => {
+    const code = /code is (\d{6})\./.exec(mail.findLast((m) => m.to === who)?.text ?? "")?.[1]
     if (!code) throw new Error("no confirmation code mailed")
     return code
   }
   const liveCode = () => q<{ value: string }>(`select value from verification where starts_with(identifier,$1)`, [`noov:step-up-email:${operatorId}:`])
+  const attempts = () => q(`select 1 from verification where identifier=$1`, [`noov:step-up-attempt:${operatorId}`])
+  const stored = () => q<{ value: string[] }>(`select value from auth_settings where key=$1`, [key])
+  const seed = async (domains: string[]) => {
+    await qa(`insert into auth_settings(key,value,updated_by) values($1,$2,'f3d-seed') on conflict(key) do update set value=excluded.value`, [key, JSON.stringify(domains)])
+  }
+  const env2 = ["noovoleum.example", "staff.example"]
   beforeAll(async () => {
     ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
       if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
@@ -6364,6 +6379,10 @@ describe("F3D security settings", () => {
       mail.push({ to: b.Destination.ToAddresses[0]!, subject: b.Content.Simple.Subject.Data, text: b.Content.Simple.Body.Text.Data })
       return Response.json({ MessageId: "fixture" })
     } })
+    up = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (r) =>
+      new URL(r.url).pathname === "/.well-known/openid-configuration"
+        ? Response.json({ issuer: `http://127.0.0.1:${up!.port}`, authorization_endpoint: "http://127.0.0.1/authorize", token_endpoint: "http://127.0.0.1/token", userinfo_endpoint: "http://127.0.0.1/userinfo" })
+        : new Response("not found", { status: 404 }) })
     operator = `f3d-ops-${hex}@noovoleum.example`, auditor = `f3d-audit-${hex}@noovoleum.example`, readerless = `f3d-none-${hex}@noovoleum.example`
     operatorId = await cli("user", operator, "F3D Operator")
     auditorId = await cli("user", auditor, "F3D Auditor")
@@ -6373,14 +6392,24 @@ describe("F3D security settings", () => {
     await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
     for (const [id, role] of [[operatorId, "platform_security"], [auditorId, "platform_auditor"]] as const)
       await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), pin, id, role])
-    srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
-      AUTH_EMAIL_FROM: "noreply@auth.test", SSO_EMAIL_DOMAINS: "noovoleum.example,staff.example", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
-      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" },
-      stdout: "ignore", stderr: "inherit" })
-    for (let n = 0; ; n++) {
-      if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
-      if (n > 120 || srv.exitCode !== null) throw new Error("security settings server did not start")
-      await Bun.sleep(100)
+    const spawn = (portN: number, ssoEnv: Record<string, string>) => {
+      const pinned: Record<string, string | undefined> = { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(portN),
+        AUTH_EMAIL_FROM: "noreply@auth.test", SSO_EMAIL_DOMAINS: env2.join(","), AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses!.port}`,
+        AWS_ENDPOINT_URL: `http://127.0.0.1:${ses!.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }
+      // SSO provider variables are pinned by absence: a set-but-empty variable counts as environment configuration.
+      for (const k of ["ZITADEL_ISSUER", "ZITADEL_CLIENT_ID", "ZITADEL_CLIENT_SECRET", "AUTHENTIK_ISSUER", "AUTHENTIK_CLIENT_ID", "AUTHENTIK_CLIENT_SECRET"]) delete pinned[k]
+      return Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...pinned, ...ssoEnv } as Record<string, string>, stdout: "ignore", stderr: "inherit" })
+    }
+    const ssoOn = { AUTHENTIK_ISSUER: `http://127.0.0.1:${up.port}`, AUTHENTIK_CLIENT_ID: "f3d-upstream", AUTHENTIK_CLIENT_SECRET: "f3d-upstream-secret" }
+    const ssoOff = {}
+    srv = spawn(port, ssoOn)
+    offSrv = spawn(offPort, ssoOff)
+    for (const b of [base, offBase]) {
+      for (let n = 0; ; n++) {
+        if (await fetch(`${b}/healthz`).then((r) => r.ok).catch(() => false)) break
+        if (n > 120 || srv.exitCode !== null) throw new Error("security settings server did not start")
+        await Bun.sleep(100)
+      }
     }
     reqBase = base
     jar = await signIn(A_HOST, operator)
@@ -6389,20 +6418,37 @@ describe("F3D security settings", () => {
   }, 120_000)
   afterAll(async () => {
     reqBase = BASE
-    srv?.kill(); ses?.stop(true)
+    srv?.kill(); offSrv?.kill(); ses?.stop(true); up?.stop(true)
     const ceiling = Object.fromEntries([...new Set(ceilingRows.map((r) => r.resource))].map((resource) => [resource, ceilingRows.filter((r) => r.resource === resource).map((r) => r.action)]))
     await cli("ceiling", "noovoleum", JSON.stringify(ceiling))
     await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [pin, [operatorId, auditorId]])
+    await qa(`drop trigger if exists f3d_fail_audit on acl_audit; drop function if exists f3d_fail_audit()`).catch(() => {})
   })
   beforeEach(async () => {
     mail.length = 0
     await q(`delete from verification where starts_with(identifier,$1)`, ["noov:step-up-"])
-    await qa(`delete from auth_settings where key=$1`, [key]).catch(() => {})
+    await qa(`delete from auth_settings`).catch(() => {})
   })
+  /** One fresh mailed proof per use, so no test depends on another's leftover state. */
+  const freshProof = async () => {
+    // The send burst limiter (30 s per session) and budget count rows in the same verification table; clearing
+    // them here keeps every test independent of timing, as the beforeEach cleanup does across tests.
+    await q(`delete from verification where identifier=$1`, [`noov:step-up-send:${operatorId}`])
+    expect((await send()).status).toBe(200)
+    return mailedCode()
+  }
+  const rowOf = async (who: Jar, rowKey = key) => {
+    const r = await getSettings(who)
+    expect(r.status).toBe(200)
+    const items = (await r.json()).items as Record<string, any>[]
+    return Object.fromEntries(items.map((item) => [item.key, item]))[rowKey]
+  }
 
   test("one table reports configured, effective, source, pending and when each setting applies", async () => {
     expect((await getSettings()).status).toBe(401)
     expect((await getSettings(readerlessJar)).status).toBe(403)
+    // The proof pins its environment: SSO on the main server, off on the second one.
+    expect((await (await req(A_HOST, "/v1/meta")).json()).sso).toBe(true)
     for (const who of [jar, auditorJar]) {
       const r = await getSettings(who)
       expect(r.status).toBe(200)
@@ -6410,42 +6456,155 @@ describe("F3D security settings", () => {
       expect(Date.parse(body.readAt)).toBeGreaterThan(0)
       const rows = Object.fromEntries(body.items.map((item) => [item.key, item]))
       expect(Object.keys(rows).sort()).toEqual(expect.arrayContaining(["issuer", "signin.password", "signin.passkeys", "signin.email_code", "signin.email_magic_link", "signin.sso", "signin.sso_provider", "signin.sso_email_domains", "signin.social_providers", "tokens.access_ttl_seconds", "tokens.refresh_ttl_seconds"]))
-      expect(rows[key]).toMatchObject({ type: "domains", configured: ["noovoleum.example", "staff.example"], effective: ["noovoleum.example", "staff.example"], applies: "live", editable: true, pending: false, source: "environment" })
-      expect(rows["tokens.access_ttl_seconds"]).toMatchObject({ type: "duration", configured: 300, effective: 300, applies: "restart", editable: false, pending: false })
-      expect(rows["tokens.refresh_ttl_seconds"]).toMatchObject({ configured: 30 * 24 * 3600, effective: 30 * 24 * 3600, applies: "restart", editable: false })
-      expect(rows["signin.email_code"]).toMatchObject({ configured: true, effective: true, applies: "restart", editable: false })
+      expect(rows[key]).toMatchObject({ type: "domains", configured: env2, effective: env2, applies: "live", editable: true, pending: false, source: "environment" })
+      expect(rows["signin.sso"]).toMatchObject({ configured: true, effective: true, source: "environment" })
+      expect(rows["signin.sso_provider"]).toMatchObject({ configured: "authentik", effective: "authentik" })
+      expect(rows["signin.email_code"]).toMatchObject({ configured: true, effective: true, applies: "restart", editable: false, source: "environment" })
+      expect(rows["tokens.access_ttl_seconds"]).toMatchObject({ type: "duration", configured: 300, effective: 300, applies: "restart", editable: false, pending: false, source: "default" })
+      expect(rows["tokens.refresh_ttl_seconds"]).toMatchObject({ configured: 30 * 24 * 3600, effective: 30 * 24 * 3600, applies: "restart", editable: false, source: "default" })
       expect(rows.issuer).toMatchObject({ configured: ISSUER, effective: ISSUER, applies: "restart", editable: false })
     }
+    // N4: with SSO off the domains row is inactive, not editable, and its effective list is empty.
+    const off = await offReq("/v1/engine/settings", { jar })
+    expect(off.status).toBe(200)
+    const offRows = Object.fromEntries(((await off.json()).items as Record<string, any>[]).map((item) => [item.key, item]))
+    expect(offRows[key]).toMatchObject({ configured: env2, effective: [], editable: false, applies: "live" })
+    expect(offRows[key].note).toBe("Inactive until SSO is enabled")
+    expect(offRows["signin.sso"]).toMatchObject({ configured: false, effective: false, source: "default" })
+    expect(offRows["signin.email_code"]).toMatchObject({ configured: true, source: "environment" })
+    // Editing is refused where the stack cannot honour it.
+    const inactive = await offPatch({ key, value: ["a.example"], expected: env2, method: "email", code: "000000" })
+    expect([inactive.status, (await inactive.json()).code]).toEqual([409, "sso_disabled"])
   })
 
   test("editing SSO email domains is validated before step-up, applies live, and writes before/after audit", async () => {
-    const me = await req(A_HOST, "/v1/me", { jar })
-    expect((await me.json()).settingsManage).toBe(true)
-    expect((await send()).status).toBe(200)
-    const code = mailedCode()
-    const before = (await (await req(A_HOST, "/v1/meta")).json()).ssoDomains
-    expect(before).toEqual(["noovoleum.example", "staff.example"])
+    expect((await (await req(A_HOST, "/v1/meta")).json()).ssoDomains).toEqual(env2)
+    const code = await freshProof()
+    const before = env2
 
-    const invalid = await patchSettings({ key, value: ["not a domain"], method: "email", code })
+    const invalid = await patchSettings({ key, value: ["not a domain"], expected: before, method: "email", code })
     expect([invalid.status, (await invalid.json()).code]).toEqual([400, "invalid_setting_value"])
     // Validation happened before step-up: neither the issuance nor the shared attempt budget was spent.
     expect((await liveCode()).some((row) => row.value.endsWith(":0"))).toBe(true)
-    expect(await q(`select 1 from verification where identifier=$1`, [`noov:step-up-attempt:${operatorId}`])).toEqual([])
+    expect(await attempts()).toEqual([])
+
+    // A read-only actor gets exactly 403 forbidden: no mutation, no proof spent.
+    const refused = await patchSettings({ key, value: ["nusantara.example"], expected: before, method: "email", code: "000000" }, auditorJar)
+    expect([refused.status, (await refused.json()).code]).toEqual([403, "forbidden"])
+    expect(await stored()).toEqual([])
 
     const after = ["noovoleum.example", "nusantara.example"]
-    const refusedBody = { key, value: after, method: "email", code: "000000" }
-    expect((await patchSettings(refusedBody, auditorJar)).status).toBe(403)
-    const written = await patchSettings({ key, value: [" Nusantara.EXAMPLE ", "noovoleum.example", "nusantara.example"], method: "email", code })
+    const written = await patchSettings({ key, value: [" Nusantara.EXAMPLE ", "noovoleum.example", "nusantara.example"], expected: before, method: "email", code })
     expect(written.status).toBe(200)
     expect(await liveCode()).toEqual([]) // the commit consumed the emailed proof
     expect((await (await req(A_HOST, "/v1/meta")).json()).ssoDomains).toEqual(after)
-    expect((await q<{ value: string[] }>(`select value from auth_settings where key=$1`, [key]))[0]?.value).toEqual(after)
+    expect((await stored())[0]?.value).toEqual(after)
 
-    const reread = await getSettings(jar)
-    const row = Object.fromEntries(((await reread.json()).items as Record<string, any>[]).map((item) => [item.key, item]))[key]
+    const row = await rowOf(jar)
     expect(row).toMatchObject({ configured: after, effective: after, applies: "live", editable: true, pending: false, source: "database" })
-    const audit = await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='settings.sso_email_domains' order by at desc limit 1`)
+    const audit = await q<{ actor: string; what: string; detail: any }>(`select actor,what,detail from acl_audit where what='settings.updated' order by at desc limit 1`)
     expect(audit[0]?.actor).toBe(`user:${operatorId}`)
     expect(audit[0]?.detail).toMatchObject({ key, before, after })
+  })
+
+  test("proof discipline: missing, bad and replayed proofs are refused; a read-only key never spends a proof", async () => {
+    const target = ["delta.example"]
+    const code = await freshProof()
+    // No proof at all.
+    const missing = await patchSettings({ key, value: target, expected: env2 })
+    expect([missing.status, (await missing.json()).code]).toEqual([403, "step_up_required"])
+    // A wrong proof.
+    const bad = await patchSettings({ key, value: target, expected: env2, method: "email", code: "000000" })
+    expect([bad.status, (await bad.json()).code]).toEqual([403, "step_up_failed"])
+    expect(await stored()).toEqual([])
+    // A read-only key with a valid, unspent proof: 400 invalid_setting, and the proof still works afterwards.
+    const readonlyKey = await patchSettings({ key: "tokens.access_ttl_seconds", value: target, expected: env2, method: "email", code })
+    expect([readonlyKey.status, (await readonlyKey.json()).code]).toEqual([400, "invalid_setting"])
+    expect((await liveCode()).length).toBeGreaterThan(0)
+    const written = await patchSettings({ key, value: target, expected: env2, method: "email", code })
+    expect(written.status).toBe(200)
+    // Replaying the consumed proof is refused and changes nothing.
+    const replay = await patchSettings({ key, value: ["other.example"], expected: target, method: "email", code })
+    expect([replay.status, (await replay.json()).code]).toEqual([403, "step_up_required"])
+    expect((await stored())[0]?.value).toEqual(target)
+  })
+
+  test("a no-op write returns unchanged before step-up and needs no proof", async () => {
+    const audits = () => q<{ n: number }>(`select count(*)::int n from acl_audit where what='settings.updated' and detail->>'key'=$1`, [key])
+    const beforeCount = (await audits())[0]!.n
+    const r = await patchSettings({ key, value: ["staff.example", "noovoleum.example"], expected: env2 })
+    expect([r.status, (await r.json()).unchanged]).toEqual([200, true])
+    expect(await stored()).toEqual([]) // no row written for the environment value already in effect
+    expect((await audits())[0]!.n).toBe(beforeCount)
+    expect(await attempts()).toEqual([])
+  })
+
+  test("optimistic concurrency: a stale expected list conflicts and spends no proof", async () => {
+    await seed(["noovoleum.example", "staff.example"])
+    const first = await patchSettings({ key, value: ["alpha.example", "staff.example"], expected: ["noovoleum.example", "staff.example"], method: "email", code: await freshProof() })
+    expect(first.status).toBe(200)
+    const stale = await patchSettings({ key, value: ["beta.example"], expected: ["noovoleum.example", "staff.example"], method: "email", code: await freshProof() })
+    expect(stale.status).toBe(409)
+    const conflict = await stale.json()
+    expect(conflict.code).toBe("setting_changed")
+    expect(conflict.current).toEqual(["alpha.example", "staff.example"])
+    // The conflict happened before the proof was spent: the same mailed code still works.
+    const live = await liveCode()
+    expect(live.length).toBeGreaterThan(0)
+    const written = await patchSettings({ key, value: ["beta.example"], expected: ["alpha.example", "staff.example"], method: "email", code: mailedCode() })
+    expect(written.status).toBe(200)
+    expect((await stored())[0]?.value).toEqual(["beta.example"])
+  })
+
+  test("a forced audit failure rolls back the setting write and the proof spend", async () => {
+    await qa(`create or replace function f3d_fail_audit() returns trigger language plpgsql as $$ begin raise exception 'f3d forced audit failure'; end $$`)
+    await qa(`drop trigger if exists f3d_fail_audit on acl_audit`)
+    await qa(`create trigger f3d_fail_audit before insert on acl_audit for each row execute function f3d_fail_audit()`)
+    try {
+      const code = await freshProof()
+      const r = await patchSettings({ key, value: ["gamma.example"], expected: env2, method: "email", code })
+      expect(r.status).toBeGreaterThanOrEqual(500)
+      expect(await stored()).toEqual([]) // the write rolled back
+      expect((await liveCode()).length).toBeGreaterThan(0) // the spend rolled back with it
+    } finally {
+      await qa(`drop trigger if exists f3d_fail_audit on acl_audit`)
+      await qa(`drop function if exists f3d_fail_audit()`)
+    }
+    const control = await patchSettings({ key, value: ["gamma.example"], expected: env2, method: "email", code: await freshProof() })
+    expect(control.status).toBe(200)
+  })
+
+  test("stored state fails closed: unknown keys and malformed values, while /v1/meta degrades only SSO", async () => {
+    // Unknown key: the table refuses to project unknown state.
+    await qa(`insert into auth_settings(key,value,updated_by) values('signin.unknown','["a.example"]','f3d-seed')`)
+    expect((await getSettings(jar)).status).toBe(503)
+    // /v1/meta reads only its own key, so the unknown row does not degrade it.
+    const fine = await (await req(A_HOST, "/v1/meta")).json()
+    expect(fine.sso).toBe(true)
+    await qa(`delete from auth_settings where key='signin.unknown'`)
+
+    // A malformed value at the SSO key: GET 503, and meta hides only SSO while email and social are unchanged.
+    const healthy = await (await req(A_HOST, "/v1/meta")).json()
+    await seed(["zz.example", "aa.example"]) // valid domains, but not the canonical sorted form
+    expect((await getSettings(jar)).status).toBe(503)
+    const degraded = await (await req(A_HOST, "/v1/meta")).json()
+    expect(degraded.sso).toBe(false)
+    expect(degraded.emailCode).toBe(healthy.emailCode)
+    expect(degraded.social).toEqual(healthy.social)
+    expect(degraded.accessTokenTtlSeconds).toBe(healthy.accessTokenTtlSeconds)
+    await qa(`delete from auth_settings`)
+    expect((await (await req(A_HOST, "/v1/meta")).json()).sso).toBe(true)
+  })
+
+  test("domain policy: ASCII-only, punycode A-labels canonical, wildcards and trailing dots rejected", async () => {
+    const code = await freshProof()
+    for (const value of [["bücher.example"], ["xn--"], ["a.example."]]) {
+      const r = await patchSettings({ key, value, expected: env2, method: "email", code })
+      expect([r.status, (await r.json()).code]).toEqual([400, "invalid_setting_value"])
+    }
+    expect(await attempts()).toEqual([]) // every refusal happened before step-up
+    const written = await patchSettings({ key, value: ["xn--bcher-kva.example", "example.xn--p1ai"], expected: env2, method: "email", code })
+    expect(written.status).toBe(200)
+    expect((await stored())[0]?.value).toEqual(["example.xn--p1ai", "xn--bcher-kva.example"])
   })
 })

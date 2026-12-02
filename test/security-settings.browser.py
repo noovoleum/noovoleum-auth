@@ -115,6 +115,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(status=400, content_type="application/problem+json", body=json.dumps({"code": "invalid_setting"}))
                 if any(not isinstance(d, str) or "." not in d or d == "rejected.example" for d in body["value"]):
                     return r.fulfill(status=400, content_type="application/problem+json", body=json.dumps({"code": "invalid_setting_value"}))
+                if sorted(body.get("value", [])) == sorted(state["domains"]):
+                    return r.fulfill(json={"unchanged": True})
+                if body.get("expected") != state["domains"]:
+                    return r.fulfill(status=409, content_type="application/problem+json",
+                                     body=json.dumps({"code": "setting_changed", "current": state["domains"]}))
                 if body.get("method") != "email" or body.get("code") != "424242":
                     return r.fulfill(status=403, content_type="application/problem+json", body=json.dumps({"code": "step_up_failed"}))
                 state["domains"], state["source"] = sorted(body["value"]), "database"
@@ -134,22 +139,36 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(page.get_by_role("dialog", name="Sidebar")).to_be_visible()
                 return page.get_by_role("dialog", name="Sidebar") if phone else page.locator("[data-slot=sidebar-container]")
 
-            # 1. The table: one row per setting with configured, effective, when-it-applies and the source note.
+            # 1. One row per setting with configured, effective, when-it-applies and the source note: a dense table
+            # on desktop, stacked rows showing all four labelled values on the phone.
             page.goto(origin + "/system/settings")
             expect(page.get_by_role("heading", name="Security settings", exact=True)).to_be_visible()
             table = page.get_by_role("table")
-            expect(table).to_be_visible()
-            assert [h.strip() for h in table.locator("th").all_inner_texts()] == ["Setting", "Configured", "Effective", "When it applies"]
-            expect(table.get_by_text("signin.sso_email_domains", exact=True)).to_be_visible()
-            expect(table.get_by_text("noovoleum.example, staff.example", exact=True).first).to_be_visible()
-            expect(table.get_by_text("5 minutes", exact=True).first).to_be_visible()
-            expect(table.get_by_text("30 days", exact=True).first).to_be_visible()
-            expect(table.get_by_text("Applies live", exact=True)).to_be_visible()
-            assert table.get_by_text("Applies after restart", exact=True).count() == 10
-            expect(table.get_by_text("Source: environment", exact=True).first).to_be_visible()
-            expect(table.get_by_text("Source: server default", exact=True).first).to_be_visible()
-            expect(table.get_by_text("Source: this build", exact=True).first).to_be_visible()
-            expect(table.get_by_text("compiled into this authentication stack", exact=False).first).to_be_visible()
+            if phone:
+                expect(table).to_have_count(0)
+                cards = page.get_by_role("list", name="Security settings")
+                expect(cards).to_be_visible()
+                sso_card = cards.get_by_role("listitem").filter(has=page.get_by_text("signin.sso_email_domains", exact=True))
+                expect(sso_card.get_by_text("Configured", exact=True)).to_be_visible()
+                expect(sso_card.get_by_text("Effective", exact=True)).to_be_visible()
+                expect(sso_card.get_by_text("Source", exact=True)).to_be_visible()
+                expect(sso_card.get_by_text("When it applies", exact=True)).to_be_visible()
+                expect(sso_card.get_by_text("Applies live", exact=True)).to_be_visible()  # the when-it-applies value is reachable at 390px
+                expect(sso_card.get_by_text("noovoleum.example, staff.example", exact=True).first).to_be_visible()
+                expect(cards.get_by_text("Applies after restart", exact=True).first).to_be_visible()
+            else:
+                expect(table).to_be_visible()
+                assert [h.strip() for h in table.locator("th").all_inner_texts()] == ["Setting", "Configured", "Effective", "When it applies"]
+                expect(table.get_by_text("signin.sso_email_domains", exact=True)).to_be_visible()
+                expect(table.get_by_text("noovoleum.example, staff.example", exact=True).first).to_be_visible()
+                expect(table.get_by_text("5 minutes", exact=True).first).to_be_visible()
+                expect(table.get_by_text("30 days", exact=True).first).to_be_visible()
+                expect(table.get_by_text("Applies live", exact=True)).to_be_visible()
+                assert table.get_by_text("Applies after restart", exact=True).count() == 10
+                expect(table.get_by_text("Source: environment", exact=True).first).to_be_visible()
+                expect(table.get_by_text("Source: server default", exact=True).first).to_be_visible()
+                expect(table.get_by_text("Source: this build", exact=True).first).to_be_visible()
+                expect(table.get_by_text("compiled into this authentication stack", exact=False).first).to_be_visible()
             shot("table")
 
             edit = page.get_by_role("button", name="Edit domains")
@@ -176,6 +195,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             box.fill("not a domain")
             dialog.get_by_role("button", name="Continue").click()
             expect(dialog.get_by_role("alert")).to_have_text("Enter valid domain names such as noovoleum.example, separated by commas.")
+            box.fill("bücher.example")  # non-ASCII is rejected client-side before any server write
+            dialog.get_by_role("button", name="Continue").click()
+            expect(dialog.get_by_role("alert")).to_be_visible()
+            assert patches == [], "non-ASCII input must never reach the server"
             assert patches == [], "invalid input must never reach the server"
 
             # 4. A server-side value refusal returns to the editable form with the draft intact (lesson 7).
@@ -206,8 +229,31 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("SSO email domains updated. Applies live.")).to_be_visible()
             expect(table.get_by_text("noovoleum.example, nusantara.example", exact=True).first).to_be_visible()  # the server normalizes the set to sorted order
             expect(table.get_by_text("Source: database", exact=True)).to_be_visible()
-            assert patches[-1] == {"key": "signin.sso_email_domains", "value": ["nusantara.example", "noovoleum.example"], "method": "email", "code": "424242"}, patches
+            assert patches[-1] == {"key": "signin.sso_email_domains", "value": ["nusantara.example", "noovoleum.example"], "expected": ["noovoleum.example", "staff.example"], "method": "email", "code": "424242"}, patches
             shot("written")
+
+            # 7. Optimistic concurrency: another operator writes behind this editor's back; the conflict names the
+            # fresh value, keeps the draft, and the reseeded retry applies on top.
+            page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
+            page.get_by_role("button", name="Edit domains").click()
+            dialog = page.get_by_role("dialog")
+            box = dialog.get_by_label("Email domains")
+            expect(box).to_have_value("noovoleum.example, nusantara.example")
+            box.fill("gamma.example")
+            dialog.get_by_role("button", name="Continue").click()
+            expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
+            state["domains"] = ["other.example"]  # a second operator's write lands first
+            dialog.get_by_label("Email code", exact=True).press_sequentially("424242")
+            expect(dialog.get_by_role("alert")).to_contain_text("Someone else changed this setting. It is now: other.example")
+            expect(box).to_have_value("gamma.example")  # back in the edit phase, draft intact
+            shot("conflict")
+            dialog.get_by_role("button", name="Continue").click()
+            expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
+            dialog.get_by_label("Email code", exact=True).press_sequentially("424242")
+            expect(dialog).to_have_count(0)
+            expect(page.get_by_text("SSO email domains updated. Applies live.")).to_be_visible()
+            assert patches[-1]["expected"] == ["other.example"], patches  # reseeded onto the fresh value
+            expect(page.get_by_text("gamma.example", exact=True).first).to_be_visible()
 
             assert not errors, errors
             context.close()
