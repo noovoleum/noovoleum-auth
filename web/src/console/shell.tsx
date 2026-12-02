@@ -52,7 +52,7 @@ function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolea
   const fromUrl = me.orgs.find((o) => o.id === orgId)
   return { org: fromUrl ?? { id: orgId, slug: orgId, name: "Organization", role: "", permissions: [] }, inUrl: true, member: !!fromUrl }
 }
-export const isOrgAdmin = (role: string) => role.split(",").some((r) => r.trim() === "owner" || r.trim() === "admin")
+export const isOrgAdmin = (role: string) => role.split(",").some((r) => r === "owner" || r === "admin")
 const canReadOrgAudit = (me: Me, org: Org) => isOrgAdmin(org.role) || !!me.auditRead
 const hasSystem = (me: Me) => !!(me.appRead || me.appManage || me.userRead || me.orgRead || me.orgManage || me.settingsRead || me.auditRead)
 const staffLabel = (me: Me) => me.platformOwner ? "Platform owner" : me.platformDeveloper ? "Platform developer" : null

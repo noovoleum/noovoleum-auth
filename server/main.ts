@@ -10,7 +10,7 @@ import { getMigrations } from "better-auth/db/migration"
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoDomains, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
-import { ManifestError, getManifest, audit, ceiling, grantRuntime, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling } from "./acl.ts"
+import { ManifestError, getManifest, audit, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens } from "./acl.ts"
 import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
@@ -83,8 +83,8 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           // exactly one verified factor). The flag without one is a state the console cannot repair itself, so it says so.
           const mfaEnabled = !!(await c.query(`select 1 from "user" where id=$1 and "twoFactorEnabled" is true`,[user.id])).rowCount
           const authenticator = (await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true limit 2`,[user.id])).rows.length === 1
-          return { user, orgs, mfaEnabled, authenticator, platformOwner: platform?.role.split(",").some((role) => role.trim() === "platform_owner") ?? false,
-            platformDeveloper: platform?.role.split(",").some((role) => role.trim() === "platform_developer") ?? false,
+          return { user, orgs, mfaEnabled, authenticator, platformOwner: platform ? roleTokens(platform.role).some((role) => role === "platform_owner") : false,
+            platformDeveloper: platform ? roleTokens(platform.role).some((role) => role === "platform_developer") : false,
             appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
             settingsRead: permissions.has("auth:settings:read"), auditRead: permissions.has("auth:audit:read"),
             orgRead: permissions.has("auth:org:read"), orgManage: permissions.has("auth:org:manage"),
@@ -250,7 +250,12 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
       }
       // OIDC-PARITY §6 event map: an accepted consent's oauthConsent row carries the event name, not the raw route.
       const op = web.method === "POST" && url.pathname === "/api/auth/oauth2/consent" ? "oauth.consent" : `${web.method} ${url.pathname}`
-      return asActor({ actor: uid ? `user:${uid}` : "", op, userId: uid, enrollmentSession }, () => auth.handler(web))
+      try {
+        return await asActor({ actor: uid ? `user:${uid}` : "", op, userId: uid, enrollmentSession }, () => auth.handler(web))
+      } catch (e) {
+        if ((e as { code?: string })?.code === "NO001") return Response.json({ message: "owner_invariant", code: "owner_invariant" }, { status: 409, headers: { "cache-control": "no-store" } })
+        throw e
+      }
     })
     return HttpServerResponse.fromWeb(res)
   }).pipe(Effect.orDie)
@@ -584,7 +589,7 @@ const boot = Effect.promise(async () => {
   const ddl = env.RUN_MIGRATIONS !== "0"
   if (ddl) await (await getMigrations(auth.options)).runMigrations()
   await asActor({ actor: "system", op: "boot", system: true }, async () => {
-    if (ddl) { await migrate(); await prepareInstallation(); await migrateKeys(); await seedResources(); await grantRuntime() }
+    if (ddl) { await migrate(); await prepareInstallation(); await migrateKeys(); await seedResources() }
     await requireRestrictedRole()
     await requirePlatformOrg()
     await requireIdTokenKey()
