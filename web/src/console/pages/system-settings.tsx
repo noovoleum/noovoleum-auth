@@ -98,7 +98,7 @@ function ProviderSettings() {
   const { items, readAt } = query.data
   return <>
     <div className="rounded-lg border">
-      <Table className="table-fixed">
+      <Table className="table-fixed min-w-[40rem]">
         <TableHeader><TableRow>
           <TableHead className="w-[31%] whitespace-normal pl-4">Setting</TableHead>
           <TableHead className="w-[24%] whitespace-normal">Configured</TableHead>
