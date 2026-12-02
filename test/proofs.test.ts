@@ -5666,6 +5666,16 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
     await qa(`insert into passkey(id,name,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'Fixture key','pk',$2,$3,0,'singleDevice',false,now())`, [key, id, key])
     return key
   }
+  /** A server of its own on the same database (the email sender and providers are the caller's to configure). */
+  const spawn = async (port: number, extra: Record<string, string>) => {
+    const srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+      AWS_REGION: "ap-southeast-1", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "", ...extra }, stdout: "ignore", stderr: "inherit" })
+    for (let n = 0; ; n++) {
+      if (await fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok).catch(() => false)) return srv
+      if (n > 120 || srv.exitCode !== null) { srv.kill(); throw new Error("server did not start") }
+      await Bun.sleep(100)
+    }
+  }
   const left = async (id: string) => ({
     accounts: (await q(`select 1 from account where "userId"=$1`, [id])).length, passkeys: (await q(`select 1 from passkey where "userId"=$1`, [id])).length,
   })
@@ -5678,40 +5688,73 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
     // The passkey is now the only way in.
     expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([403, "last_sign_in_method"])
     expect(await left(id)).toEqual({ accounts: 0, passkeys: 1 })
-    // A linked account on its own is the same.
-    const again = await link(id)
-    expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([200, true]) // the account remains
-    expect(await outcome(await auth("/unlink-account", { accountId: again }, who))).toEqual([403, "last_sign_in_method"])
-    expect(await left(id)).toEqual({ accounts: 1, passkeys: 0 })
+    // A link whose provider is not configured here is no way in: with only a dead link the passkey stays.
+    const dead = await link(id)
+    expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([403, "last_sign_in_method"])
+    expect(await outcome(await auth("/unlink-account", { accountId: dead }, who))).toEqual([200, true])
+    expect(await left(id)).toEqual({ accounts: 0, passkeys: 1 })
     // The password still cannot be unlinked with a session alone, and counts as a way in while it exists.
     const withPassword = await cli("user", `f5-${hex}-pw@noov.test`, "F5 pw")
     const jar = await signIn(A_HOST, `f5-${hex}-pw@noov.test`), onlyKey = await passkey(withPassword)
     expect(await outcome(await auth("/passkey/delete-passkey", { id: onlyKey }, jar))).toEqual([200, true]) // the password remains
+    // A link whose provider is not configured is no way in: it must not let the only passkey go.
+    const ghost = await passwordless("ghost"), ghostKey = await passkey(ghost.id)
+    await qa(`insert into account(id,"userId","providerId","accountId","createdAt","updatedAt") values($1,$2,'ghost','f5-ghost',now(),now())`, [randomUUID(), ghost.id])
+    expect(await outcome(await auth("/passkey/delete-passkey", { id: ghostKey }, ghost.who))).toEqual([403, "last_sign_in_method"])
+    expect(await left(ghost.id)).toEqual({ accounts: 1, passkeys: 1 })
   })
 
-  test("with an email code, removing the last account or passkey leaves the code to sign in", async () => {
-    const port = PORT + 7000, base = `http://127.0.0.1:${port}`
-    const { id, who } = await passwordless("code")
-    const google = await link(id), key = await passkey(id)
-    const srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
-      AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+  test("a link whose provider is configured is a way in, next to a passkey and on its own", async () => {
+    const srv = await spawn(PORT + 7100, { GOOGLE_CLIENT_ID: "f5-google", GOOGLE_CLIENT_SECRET: "f5-secret" })
     try {
-      for (let n = 0; ; n++) {
-        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
-        if (n > 120 || srv.exitCode !== null) throw new Error("email-code server did not start")
-        await Bun.sleep(100)
-      }
-      reqBase = base
+      reqBase = `http://127.0.0.1:${PORT + 7100}`
+      const { id, who } = await passwordless("live")
+      const google = await link(id), key = await passkey(id)
+      expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([200, true]) // the Google link remains
+      expect(await outcome(await auth("/unlink-account", { accountId: google }, who))).toEqual([403, "last_sign_in_method"]) // and is now the only one
+      expect(await left(id)).toEqual({ accounts: 1, passkeys: 0 })
+    } finally { reqBase = BASE; srv.kill() }
+  })
+
+  test("with an email code, a user left with no account and no passkey signs in with the code", async () => {
+    const port = PORT + 7000
+    const { id, email, who } = await passwordless("code")
+    const google = await link(id), key = await passkey(id)
+    const mail: { to: string; text: string }[] = []
+    const ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
+      if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Body: { Text: { Data: string } } } } }
+      mail.push({ to: b.Destination.ToAddresses[0]!, text: b.Content.Simple.Body.Text.Data })
+      return Response.json({ MessageId: "fixture" })
+    } })
+    const srv = await spawn(port, { AUTH_EMAIL_FROM: "noreply@auth.test", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false" }).catch((e) => { ses.stop(true); throw e })
+    try {
+      reqBase = `http://127.0.0.1:${port}`
       expect(await outcome(await auth("/unlink-account", { accountId: google }, who))).toEqual([200, true])
       expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([200, true])
       expect(await left(id)).toEqual({ accounts: 0, passkeys: 0 })
-    } finally { reqBase = BASE; srv.kill() }
+      // Nothing but the code is left, and it signs in: a sender is configured, so the guard let the last method go.
+      const sent = await req(A_HOST, "/api/auth/email-otp/send-verification-otp", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, type: "sign-in" }) })
+      expect(sent.status).toBe(200)
+      for (let i = 0; i < 40 && !mail.some((m) => m.to === email); i++) await Bun.sleep(50) // the send is not awaited
+      const code = /code is (\d{6})\./.exec(mail.find((m) => m.to === email)?.text ?? "")?.[1]
+      expect(code).toMatch(/^\d{6}$/)
+      const jar: Jar = {}
+      const signed = await req(A_HOST, "/api/auth/sign-in/email-otp", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, otp: code }) })
+      expect(signed.status).toBe(200)
+      expect((await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).user.email).toBe(email)
+    } finally { reqBase = BASE; srv.kill(); ses.stop(true) }
   })
 
   test("a display name is 1 to 120 characters; the email address cannot change", async () => {
     const email = `f5-${hex}-name@noov.test`, id = await cli("user", email, "F5 name"), who = await signIn(A_HOST, email)
     const name = () => q<{ name: string; email: string }>(`select name,email from "user" where id=$1`, [id]).then((r) => r[0]!)
     for (const bad of ["", "   ", " padded ", "x".repeat(121), 7, null]) expect(await outcome(await auth("/update-user", { name: bad }, who))).toEqual([400, expect.anything()])
+    // Control and bidi characters inside the name, and `image`, which this page never sets.
+    for (const bad of ["Devi\u0000", "Bu\ndi", "Sari\u202eevil", "Ra\u200bisal"]) expect(await outcome(await auth("/update-user", { name: bad }, who))).toEqual([400, "invalid_name"])
+    for (const body of [{ image: "https://evil.test/x.png" }, { name: "Devi", image: "x".repeat(5000) }, { image: null }]) expect(await outcome(await auth("/update-user", body, who))).toEqual([400, "invalid_field"])
+    expect(await q(`select image from "user" where id=$1`, [id])).toEqual([{ image: null }])
     expect(await name()).toEqual({ name: "F5 name", email })
     expect((await auth("/update-user", { name: "Raisal Wardana" }, who)).status).toBe(200)
     expect((await auth("/update-user", { name: "x".repeat(120) }, who)).status).toBe(200)

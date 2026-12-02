@@ -314,7 +314,7 @@ type Ctx = {
   path?: string; body?: any; query?: any; method?: string; headers?: Headers; request?: Request
   authorizeSettings?: unknown; json: (b: unknown) => unknown; redirect: (url: string) => Error
   getSignedCookie: (name: string, secret: string) => Promise<string | false | null>
-  context: { authCookies: { sessionToken: { name: string } }; secret: string; secretConfig: string | SecretConfig; internalAdapter: { findSession(token: string): Promise<any> } }
+  context: { socialProviders?: { id: string }[]; authCookies: { sessionToken: { name: string } }; secret: string; secretConfig: string | SecretConfig; internalAdapter: { findSession(token: string): Promise<any> } }
 }
 
 /** Client + exact registered redirect_uri (read-only). Throws the authorize refusal. */
@@ -594,18 +594,27 @@ async function keepSignIn(c: Ctx) {
     throw new APIError("FORBIDDEN", { code: "credential_unlink_refused", message: "The password sign-in of this account cannot be removed." })
   }
   if (process.env.AUTH_EMAIL_FROM) return
+  // A link is a way in only while its provider is configured (Google/Microsoft by env, the SSO provider); the password only if set.
+  const live = (c.context.socialProviders ?? []).map((p) => p.id)
+  // ponytail: check-then-act. Reachable only with no mail sender, by two concurrent removals from the holder (each sees the other
+  // method). Upgrade: override both provider endpoints and take pg_advisory_xact_lock per user around this query and the delete
+  // (the server/enrollment.ts pattern).
   const left = await one<{ ok: boolean }>(
-    `select exists(select 1 from account where "userId"=$1 and id<>$2 and ("providerId"<>'credential' or password is not null))
-         or exists(select 1 from passkey where "userId"=$1 and id<>$3) ok`, [uid, unlink ? id : "", unlink ? "" : id])
+    `select exists(select 1 from account where "userId"=$1 and id<>$2 and ("providerId"=any($4) or ("providerId"='credential' and password is not null)))
+         or exists(select 1 from passkey where "userId"=$1 and id<>$3) ok`, [uid, unlink ? id : "", unlink ? "" : id, live])
   if (!left?.ok) throw new APIError("FORBIDDEN", { code: "last_sign_in_method", message: "This is your only way to sign in. Add another sign-in method first." })
 }
 
 const NAME_MAX = 120
-/** /update-user: the console's display name is 1 to 120 characters once trimmed. */
+/** /update-user: the display name is 1 to 120 characters, trimmed, with no control or bidi characters; `image` is not ours to set. */
+const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e]/
 function validName(c: Ctx) {
-  if (!("name" in (c.body ?? {}))) return
-  const name = c.body.name
-  if (typeof name !== "string" || !name.trim() || name !== name.trim() || name.length > NAME_MAX) throw new APIError("BAD_REQUEST", { code: "invalid_name", message: `Use 1 to ${NAME_MAX} characters for the name.` })
+  const body = c.body ?? {}
+  if ("image" in body) throw new APIError("BAD_REQUEST", { code: "invalid_field", message: "That field can't be changed here." })
+  if (!("name" in body)) return
+  const name = body.name
+  if (typeof name !== "string" || !name.trim() || name !== name.trim() || name.length > NAME_MAX || HIDDEN.test(name))
+    throw new APIError("BAD_REQUEST", { code: "invalid_name", message: `Use 1 to ${NAME_MAX} characters for the name.` })
 }
 
 // ---- the one hooks.before -----------------------------------------------------------------------------------------

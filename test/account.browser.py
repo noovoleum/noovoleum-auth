@@ -56,6 +56,7 @@ def fresh_state():
         ],
         "refuse": None,
         "stale": False,
+        "sso": False,
     }
 
 
@@ -77,7 +78,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "raisal", "name": state["name"], "email": EMAIL, "platformAdmin": False}, "orgs": [ORG],
                                                                   "mfaEnabled": True, "authenticator": True}))
-                page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": ISSUER, "sso": False, "ssoProvider": "authentik", "emailCode": state["email"],
+                page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": ISSUER, "sso": state["sso"], "ssoProvider": "authentik", "emailCode": state["email"],
                                                                    "social": ["google", "microsoft"], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
                 page.route("**/v1/setup", lambda r: r.fulfill(status=404, json={"code": "not_found"}))
                 page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
@@ -88,10 +89,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if r.request.method == "POST":
                         body = r.request.post_data_json
                         posts.append((path, body))
-                        if state["stale"] and path in ("/update-user", "/revoke-session", "/revoke-other-sessions"):
+                        # The pinned server answers SESSION_NOT_FRESH on these two routes only.
+                        if state["stale"] and path == "/unlink-account":
                             return r.fulfill(**problem("SESSION_NOT_FRESH", "Session is not fresh", 403))
                         if state["refuse"] and path in ("/unlink-account", "/passkey/delete-passkey"):
                             return r.fulfill(**state["refuse"])
+                    if state["stale"] and path == "/list-sessions":
+                        return r.fulfill(**problem("SESSION_NOT_FRESH", "Session is not fresh", 403))
                     if path == "/list-accounts":
                         return r.fulfill(json=state["accounts"])
                     if path == "/passkey/list-user-passkeys":
@@ -151,6 +155,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_label("Display name", exact=True)).to_have_value("Raisal Wardana")
                 expect(page.get_by_text(EMAIL, exact=True)).to_be_visible()
                 expect(page.get_by_text("can't be changed here", exact=False)).to_be_visible()
+                expect(page.get_by_text("Your email code always works.", exact=False)).to_be_visible()
                 assert page.get_by_role("textbox").evaluate_all("els => els.filter(e => e.value === " + json.dumps(EMAIL) + ").length") == 0, "the email must not be editable"
                 expect(page.get_by_text("MacBook Touch ID")).to_be_visible()
                 expect(page.get_by_role("button", name="Remove Passkey", exact=True)).to_be_visible()  # the unnamed one
@@ -191,17 +196,29 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 before = len(posts)
                 load()
                 expect(page.get_by_role("button", name="Remove YubiKey")).to_be_disabled()
-                expect(page.get_by_text("This is your only way to sign in, so it can't be removed.", exact=False)).to_be_visible()
+                expect(page.get_by_text("Your passkey is your only way to sign in, so it can't be removed.", exact=False)).to_be_visible()
+                expect(page.get_by_text("Your email code always works.", exact=False)).to_have_count(0)  # no sender: the page must not promise it
                 shot("account-last-method")
+                # A link whose provider is not configured is no way in: it does not free the passkey, and is not named.
+                state["accounts"] = [{"id": "acc-ghost", "providerId": "ghost"}]
+                load()
+                expect(page.get_by_role("button", name="Remove YubiKey")).to_be_disabled()
+                # An SSO-only account is told so by name (SSO links are not listed as rows).
+                state.update(sso=True, accounts=[{"id": "acc-sso", "providerId": "authentik"}], passkeys=[])
+                load()
+                expect(page.get_by_text("Noovoleum SSO is your only way to sign in, so it can't be removed.", exact=False)).to_be_visible()
+                state.update(accounts=[], passkeys=[{"id": "pk-only", "name": "YubiKey", "createdAt": "2026-10-04T08:00:00Z"}])
+                state.update(sso=False)
+                load()
                 # ... and a linked account on its own is the same. A passkey added next to it frees it again.
                 state.update(accounts=[{"id": "acc-google", "providerId": "google"}], passkeys=[])
                 load()
                 expect(page.get_by_role("button", name="Unlink Google")).to_be_disabled()
-                expect(page.get_by_text("This is your only way to sign in", exact=False)).to_be_visible()
+                expect(page.get_by_text("Google is your only way to sign in", exact=False)).to_be_visible()
                 state["passkeys"] = [{"id": "pk-new", "name": "New key", "createdAt": "2026-12-02T08:00:00Z"}]
                 load()
                 expect(page.get_by_role("button", name="Unlink Google")).to_be_enabled()
-                expect(page.get_by_text("This is your only way to sign in", exact=False)).to_have_count(0)
+                expect(page.get_by_text("is your only way to sign in", exact=False)).to_have_count(0)
                 assert len(posts) == before, "a refused removal must send nothing"
 
                 # 5. The server refuses too (a page left behind): its words are shown and nothing changes.
@@ -230,7 +247,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("button", name="Sign out other devices", exact=True)).to_have_count(0)  # nothing else to sign out
                 shot("account-others-signed-out")
 
-                # 7. Name: trimmed and saved; empty is stopped on the page; a stale sign-in says to sign in again.
+                # 7. Name: trimmed and saved; empty is stopped on the page.
                 state.update(sessions=fresh_state()["sessions"])
                 load()
                 field = page.get_by_label("Display name", exact=True)
@@ -239,12 +256,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.get_by_role("button", name="Save name", exact=True).click()
                 expect(page.get_by_role("alert").filter(has_text="Use 1 to 120 characters for the name.")).to_be_visible()
                 assert len(posts) == before, "an empty name must send nothing"
-                state["stale"] = True
-                field.fill("Raisal W.")
-                page.get_by_role("button", name="Save name", exact=True).click()
-                expect(page.get_by_role("alert").filter(has_text="Sign in again first. This needs a sign-in from the last 24 hours.")).to_be_visible()
-                shot("account-name-stale")
-                state["stale"] = False
                 field.fill("  Raisal Wardana-Putri  ")
                 page.get_by_role("button", name="Save name", exact=True).click()
                 expect(page.get_by_role("status").filter(has_text="Name saved.")).to_be_visible()
@@ -252,14 +263,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(field).to_have_value("Raisal Wardana-Putri")
                 shot("account-name-saved")
 
-                # 8. A stale sign-in on a session action reads the same way.
-                state["stale"] = True
-                twice(page.get_by_role("button", name="Sign out other devices", exact=True))
-                expect(page.get_by_role("alert").filter(has_text="Sign in again first. This needs a sign-in from the last 24 hours.")).to_have_count(1)
+                # 8. A sign-in older than 24 hours: the two routes that need a fresh one (unlink, list sessions) say so.
+                state.update(stale=True, email=True, accounts=[{"id": "acc-google", "providerId": "google"}], passkeys=[])
+                load()
+                stale = "Sign in again first. This needs a sign-in from the last 24 hours."
+                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(1)  # the sessions list
+                shot("account-stale-sessions")
+                twice(page.get_by_role("button", name="Unlink Google"))
+                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(2)  # and the unlink
+                expect(page.get_by_role("button", name="Unlink Google")).to_be_visible()
                 state["stale"] = False
 
                 assert not errors, errors
                 context.close()
-                print(f"PASS account {width}px {theme}: name, passkeys, unlink, last-method refusal (page and server), sessions, stale sign-in", flush=True)
+                print(f"PASS account {width}px {theme}: name, passkeys, unlink, last-method refusal (page and server), dead links, SSO, sessions, stale sign-in", flush=True)
     finally:
         server.shutdown()

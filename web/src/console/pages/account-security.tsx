@@ -84,13 +84,20 @@ function SignInMethods() {
       : "Linking didn't finish. Use an account with the same email address, then try again."
   })())
   const linked = new Map(accounts.data?.map((a) => [a.providerId, a.id]))
-  // Every way in: the password and linked accounts, passkeys, and the email code where this installation sends one.
-  const ways = (accounts.data?.length ?? 0) + (passkeys.data?.length ?? 0) + (AsyncResult.isSuccess(meta) && meta.value.emailCode ? 1 : 0)
+  // Every way in, as the server counts them (guards.ts keepSignIn): the password, linked accounts whose provider is configured
+  // here (Google / Microsoft from /v1/meta, the SSO provider), passkeys, and the email code where this installation sends one.
+  const info = AsyncResult.isSuccess(meta) ? meta.value : undefined
+  const emailCode = !!info?.emailCode
+  const configured = (providerId: string) => providerId === "credential" || social.includes(providerId) || (!!info?.sso && providerId === info.ssoProvider)
+  const live = (accounts.data ?? []).filter((a) => configured(a.providerId))
+  const ways = live.length + (passkeys.data?.length ?? 0) + (emailCode ? 1 : 0)
   const loading = accounts.isPending || passkeys.isPending
   const last = loading || ways <= 1
+  // Name the one way left, so "only way to sign in" always points at something on the page or in the account.
+  const only = live[0] ? (live[0].providerId === "credential" ? "Your password" : SOCIAL[live[0].providerId]?.label ?? "Noovoleum SSO") : "Your passkey"
   return <section className="max-w-lg space-y-3 rounded-lg border p-4">
     <h2 className="font-semibold">Sign-in methods</h2>
-    <p className="text-sm text-muted-foreground">Your email code always works. Linked accounts must use the same email address as this account.</p>
+    <p className="text-sm text-muted-foreground">{emailCode && "Your email code always works. "}Linked accounts must use the same email address as this account.</p>
     <ul className="divide-y rounded-md border">
       {social.filter((id) => SOCIAL[id]).map((id) => {
         const { label, Mark } = SOCIAL[id]!
@@ -124,7 +131,7 @@ function SignInMethods() {
           onConfirm={() => run(async () => { await call("/passkey/delete-passkey", { id: p.id }); await passkeys.refetch(); return "Passkey removed." })} />
       </li>)}
     </ul>
-    {!loading && ways <= 1 && <p role="status" className="text-sm text-muted-foreground">This is your only way to sign in, so it can't be removed. Add another method first.</p>}
+    {!loading && ways <= 1 && <p role="status" className="text-sm text-muted-foreground">{only} is your only way to sign in, so it can't be removed. Add another method first.</p>}
     <Notes done={done} error={error} />
   </section>
 }
