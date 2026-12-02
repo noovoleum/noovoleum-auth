@@ -162,8 +162,11 @@ for (const e of provider) for (const method of methodsOf(e)) {
   put(key, klass)
 }
 // Static assets and the SPA shell: every other GET on any host the ingress routes here. It carries no authority (each
-// API the shell calls is a row above), so it sits with the canonical public pages.
-if (!/HttpStaticServer\.layer\(\{[^}]*spa: true/.test(mainSource)) throw new Error("server/main.ts: static SPA mount missing or changed")
+// API the shell calls is a row above), so it sits with the canonical public pages. The mount itself is not host-scoped:
+// the ingress decides which hosts reach it.
+const staticLayer = /const (\w+) = HttpStaticServer\.layer\(\{[^}]*spa: true/.exec(mainSource)?.[1]
+if (!staticLayer || !new RegExp(`const Main = HttpRouter\\.serve\\(Layer\\.mergeAll\\([^)]*\\b${staticLayer}\\b`).test(mainSource))
+  throw new Error("server/main.ts: the static SPA layer is not served by Main")
 put("GET /*", "public-canonical")
 const dead = Object.keys(OURS).filter((key) => !used.has(key))
 if (dead.length) throw new Error(`classification matches no route: ${dead.join(", ")}`)

@@ -250,8 +250,9 @@ exactly one of:
   `/auth/ui/*`, sign-in, sign-up, password reset, email verification, OAuth authorize/consent/continue
   and their callbacks, sign-out, get-session). Enrolled password sign-in may complete MFA with
   `POST /auth/two-factor/verify-totp` or `POST /auth/two-factor/verify-backup-code`. Email-code sign-in
-  may request its code with `POST /auth/email-otp/send-verification-otp` (sign-in codes only: sign-up is off,
-  and the email verification, password reset and email change OTP routes are disabled). No other factor
+  may request its code with `POST /auth/email-otp/send-verification-otp`, sign-in codes only: the shared
+  before-hook refuses any other `type` before the plugin runs, sign-up is off, and the email verification,
+  password reset and email change OTP routes are disabled. No other factor
   routes are exposed under the alias; factor enrollment stays on the Auth console.
 - `server-only`: reachable only from the cluster network (`/v1/decisions`, `/v1/sessions/{sid}/end`,
   `PUT /v1/apps/*`);

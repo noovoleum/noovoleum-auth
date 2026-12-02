@@ -43,6 +43,9 @@ def check_workflows(ci, dev, prod):
     routes_gate = ('      - name: Route inventory is current\n        run: |\n          set -euo pipefail\n'
                    '          bun contract/build/routes.ts\n          git diff --exit-code contract/routes.json\n'
                    '      - name: Typecheck full server and web\n')
+    step = ci[ci.index('      - name: Route inventory is current\n'):]
+    step = step[:step.index('\n      - ', 1) + 1]
+    assert step + '      - name: Typecheck full server and web\n' == routes_gate, 'route inventory step must be exactly the pinned block'
     assert ci.count(routes_gate) == 1 and ci.count('contract/build/routes.ts') == 1 and ci.index('Install full repository') < ci.index(routes_gate)
     for name in ('consumers', 'server-web', 'server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})', 'container (${{ matrix.arch }})', 'hygiene'):
         assert 'name: ' + name in ci
