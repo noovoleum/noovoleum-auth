@@ -5770,13 +5770,13 @@ describe("F4 audit", () => {
   test("email addresses and IPs are masked unless the reader has auth:audit.pii:read", async () => {
     const marker = `f4-pii-${hex}`
     await addRows([{ at: "2026-10-13T10:00:00.000Z", actor: "raisal.f4@noovoleum.example", what: marker,
-      detail: { orgId: nusantara, email: "devi.f4@nusantara.example", ip: "203.0.113.45", note: "contact sari.f4@bangchak.example from 198.51.100.23", nested: ["budi.f4@bangchak.example"] } }])
+      detail: { orgId: nusantara, email: "devi.f4@nusantara.example", ip: "203.0.113.45", note: "contact sari.f4@bangchak.example from 198.51.100.23 and ::1", nested: ["budi.f4@bangchak.example"], keyed: { "devi.key@nusantara.example": "198.51.100.24" } } }])
     const unmasked = (await page(await list(securityJar, "/v1/audit", { action: marker }))).items[0]!
     expect(unmasked.actor).toBe("raisal.f4@noovoleum.example")
-    expect(unmasked.detail).toMatchObject({ email: "devi.f4@nusantara.example", ip: "203.0.113.45", note: "contact sari.f4@bangchak.example from 198.51.100.23", nested: ["budi.f4@bangchak.example"] })
+    expect(unmasked.detail).toMatchObject({ email: "devi.f4@nusantara.example", ip: "203.0.113.45", note: "contact sari.f4@bangchak.example from 198.51.100.23 and ::1", nested: ["budi.f4@bangchak.example"], keyed: { "devi.key@nusantara.example": "198.51.100.24" } })
     const masked = (await page(await list(readerJar, "/v1/audit", { action: marker }))).items[0]!
     expect(masked.actor).toBe("r***@noovoleum.example")
-    expect(masked.detail).toMatchObject({ email: "d***@nusantara.example", ip: "203.0.113.x", note: "contact s***@bangchak.example from 198.51.100.x", nested: ["b***@bangchak.example"] })
+    expect(masked.detail).toMatchObject({ email: "d***@nusantara.example", ip: "203.0.113.x", note: "contact s***@bangchak.example from 198.51.100.x and ::x", nested: ["b***@bangchak.example"], keyed: { "d***@nusantara.example": "198.51.100.x" } })
   })
 
   test("org audit keeps tenant authority, filters rows and never shows another org or user-level events", async () => {

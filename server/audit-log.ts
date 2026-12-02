@@ -1,4 +1,5 @@
 // Audit log reads: validated filters, (at,id) keyset pages, server-side PII masking and CSV export encoding.
+import { isIP } from "node:net"
 import { ManifestError } from "./manifest-error.ts"
 import type { Reader } from "./db.ts"
 
@@ -112,15 +113,15 @@ export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: stri
 
 const EMAIL = /[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g
 const IPV4 = /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g
-const IPV6 = /(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{1,4}(?![0-9A-Fa-f:])/g
+const IPV6 = /(?<![0-9A-Fa-f:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![0-9A-Fa-f:])/g
 const maskString = (s: string) => s
   .replace(EMAIL, (email) => `${email[0]!}***@${email.slice(email.indexOf("@") + 1)}`)
-  .replace(IPV4, (ip) => `${ip.split(".").slice(0, 3).join(".")}.x`)
-  .replace(IPV6, (ip) => `${ip.split(":", 1)[0]}::x`)
+  .replace(IPV4, (ip) => isIP(ip) === 4 ? `${ip.split(".").slice(0, 3).join(".")}.x` : ip)
+  .replace(IPV6, (ip) => isIP(ip) === 6 ? `${ip.split(":", 1)[0]}::x` : ip)
 export function maskPii(value: unknown): unknown {
   if (typeof value === "string") return maskString(value)
   if (Array.isArray(value)) return value.map(maskPii)
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, maskPii(v)]))
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [maskString(k), maskPii(v)]))
   return value
 }
 export const presentAudit = (row: AuditRow, pii: boolean) => ({
