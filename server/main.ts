@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
-import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoDomains, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
+import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
+import { effectiveSsoDomains } from "./settings.ts"
 import { ManifestError, getManifest, audit, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens } from "./acl.ts"
 import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
@@ -54,7 +55,8 @@ const RegistrationAuthLive = Layer.succeed(RegistrationAuth)({
 // ---- handlers ---------------------------------------------------------------------------------
 
 const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
-  h.handle("meta", () => Effect.succeed({ issuer, sso: ssoEnabled, ssoProvider, emailCode: !!emailFrom, emailMagicLink: !!emailFrom, ssoDomains, social: socialSignIn, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl })))
+  h.handle("meta", () => db(async () => ({ issuer, sso: ssoEnabled, ssoProvider, emailCode: !!emailFrom, emailMagicLink: !!emailFrom,
+    ssoDomains: await effectiveSsoDomains(pool), social: socialSignIn, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl }))))
 
 const requireCapability = (permission: string) => Effect.gen(function*() {
   const me = yield* CurrentUser
@@ -86,7 +88,7 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           return { user, orgs, mfaEnabled, authenticator, platformOwner: platform ? roleTokens(platform.role).some((role) => role === "platform_owner") : false,
             platformDeveloper: platform ? roleTokens(platform.role).some((role) => role === "platform_developer") : false,
             appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
-            settingsRead: permissions.has("auth:settings:read"), auditRead: permissions.has("auth:audit:read"),
+            settingsRead: permissions.has("auth:settings:read"), settingsManage: permissions.has("auth:settings:manage"), auditRead: permissions.has("auth:audit:read"),
             orgRead: permissions.has("auth:org:read"), orgManage: permissions.has("auth:org:manage"),
             userRead: permissions.has("auth:user:read"), userManage: permissions.has("auth:user:manage"),
             staffManage: permissions.has("auth:platform.staff:manage"),

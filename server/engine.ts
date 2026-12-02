@@ -8,6 +8,7 @@ import { issuer, origin, signNotification } from "./keys.ts"
 import { fetchRegistry, registryTarget } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
+import { SSO_DOMAINS_KEY, normalizeSsoDomains, securitySettings, writeSsoDomains } from "./settings.ts"
 import { PNG } from "pngjs"
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/
@@ -79,7 +80,7 @@ const pinnedRole = async (c: Reader, user: string) => {
 // One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
 // POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
 // step-up token or a trusted-device cookie.
-const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage"]
+const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:settings:manage"]
 async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown) {
   const permissions = Array.isArray(required) ? required : [required]
   const authorized = async (c: Reader) => {
@@ -321,9 +322,10 @@ async function consumer(r: Request, parts: string[], u: URL) {
   })
 }
 
-/** The engine actions that carry a step-up code: ending a session, the developer toggle, suspend and reactivate. */
-const stepUpRoute = (method: string, p: string[]) => p[0] === "users" && ((method === "POST" && p.length === 4 && p[2] === "sessions")
-  || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer"))))
+/** The engine actions that carry a step-up code: ending a session, the developer toggle, suspend/reactivate and security settings. */
+const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((method === "POST" && p.length === 4 && p[2] === "sessions")
+  || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer")))))
+  || (p[0] === "settings" && method === "PATCH" && p.length === 1)
 
 export async function engine(r: Request) {
   const cookies: string[] = []
@@ -365,6 +367,31 @@ export async function engine(r: Request) {
         })
       }
       const b = r.method === "GET" || r.method === "DELETE" ? {} : await data(r)
+      if (p[0] === "settings" && p.length === 1) {
+        if (r.method === "GET") return readSnapshot(async (c) => {
+          if (!await platformCapability(s.userId,"auth:settings:read",c)) return err(403,"forbidden")
+          return reply({ items: await securitySettings(c), readAt: new Date().toISOString() })
+        })
+        if (r.method !== "PATCH") return err(404,"not_found")
+        // Validate the setting and value before step-up: a bad request must never spend a code or an attempt.
+        if (Object.keys(b).some((k) => !["key","value","method","code"].includes(k))) return err(400,"invalid_request")
+        if (b.key !== SSO_DOMAINS_KEY) return err(400,"invalid_setting")
+        const value = normalizeSsoDomains(b.value)
+        if (!value) return err(400,"invalid_setting_value")
+        const verify = await stepUp(s.userId,s.id,"auth:settings:manage",b.method,b.code)
+        return transaction(async (c) => {
+          await verify(c)
+          const current = (await securitySettings(c)).find((item) => item.key === SSO_DOMAINS_KEY)
+          if (!current) return err(404,"not_found")
+          const before = current.configured as string[]
+          if (JSON.stringify(before) !== JSON.stringify(value)) {
+            await writeSsoDomains(c,`user:${s.userId}`,value)
+            await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`,
+              [`user:${s.userId}`,"settings.sso_email_domains",JSON.stringify({ key: SSO_DOMAINS_KEY, before, after: value })])
+          }
+          return reply({ ok:true })
+        })
+      }
       if (p[0] === "apps") {
         if (!await platform(s.userId, pool,r.method==="GET")) return err(403, "forbidden")
         const app = p[1]

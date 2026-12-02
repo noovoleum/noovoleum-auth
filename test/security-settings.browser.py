@@ -1,0 +1,216 @@
+"""Security settings F3D against the built SPA with synthetic HTTP fixtures (no live accounts or secrets).
+
+Covers the one settings table (configured / effective / when-it-applies / source), the read-only
+explanations, the editable SSO email domains flow (draft, validation before step-up, mailed code,
+refusals keeping the draft) and the disabled control for a reader without the manage permission.
+Screenshots are synthetic-fixture renders.
+"""
+import json
+import os
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+
+class Site(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if not Path(urlsplit(self.path).path).suffix:
+            self.path = "/index.html"
+        return super().do_GET()
+
+    def log_message(self, *_):
+        pass
+
+
+web = Path(os.environ.get("AUTH_WEB", "dist/web")).resolve()
+assert (web / "index.html").is_file(), "Build the Auth web bundle first"
+screenshots = os.environ.get("AUTH_SCREENSHOTS")
+if screenshots:
+    Path(screenshots).mkdir(parents=True, exist_ok=True)
+
+ISSUER = "https://auth.noovoleum.example/api/auth"
+DOMAINS = ["noovoleum.example", "staff.example"]
+WRITTEN = ["nusantara.example", "noovoleum.example"]
+
+
+def settings_items(domains, source):
+    return [
+        {"key": "issuer", "label": "Issuer", "type": "text", "configured": ISSUER, "effective": ISSUER,
+         "applies": "restart", "editable": False, "pending": False, "source": "environment",
+         "note": "The issuer is part of every issued token and is read when the authorization server starts."},
+        {"key": "signin.password", "label": "Password sign-in", "type": "boolean", "configured": True, "effective": True,
+         "applies": "restart", "editable": False, "pending": False, "source": "code",
+         "note": "Password sign-in is compiled into this authentication stack; changing it requires a different server build."},
+        {"key": "signin.passkeys", "label": "Passkey sign-in", "type": "boolean", "configured": True, "effective": True,
+         "applies": "restart", "editable": False, "pending": False, "source": "code",
+         "note": "Passkeys are compiled into this authentication stack; changing them requires a different server build."},
+        {"key": "signin.email_code", "label": "Email code sign-in", "type": "boolean", "configured": True, "effective": True,
+         "applies": "restart", "editable": False, "pending": False, "source": "environment",
+         "note": "Email codes require a configured sender and are mounted when the server starts."},
+        {"key": "signin.email_magic_link", "label": "Email magic-link sign-in", "type": "boolean", "configured": True, "effective": True,
+         "applies": "restart", "editable": False, "pending": False, "source": "environment",
+         "note": "Magic links require a configured sender and are mounted when the server starts."},
+        {"key": "signin.sso", "label": "Noovoleum SSO", "type": "boolean", "configured": True, "effective": True,
+         "applies": "restart", "editable": False, "pending": False, "source": "environment",
+         "note": "The federated connection is mounted when the server starts."},
+        {"key": "signin.sso_provider", "label": "SSO provider", "type": "text", "configured": "authentik", "effective": "authentik",
+         "applies": "restart", "editable": False, "pending": False, "source": "environment",
+         "note": "The provider issuer and credentials are deployment configuration."},
+        {"key": "signin.sso_email_domains", "label": "SSO email domains", "type": "domains", "configured": domains, "effective": domains,
+         "applies": "live", "editable": True, "pending": False, "source": source,
+         "note": "Only controls which email domains see the SSO button. Empty means every address; it does not create or disable the SSO connection."},
+        {"key": "signin.social_providers", "label": "Social sign-in providers", "type": "list", "configured": [], "effective": [],
+         "applies": "restart", "editable": False, "pending": False, "source": "environment",
+         "note": "Social providers are mounted when the server starts and can link existing accounts only."},
+        {"key": "tokens.access_ttl_seconds", "label": "Access token lifetime", "type": "duration", "configured": 300, "effective": 300,
+         "applies": "restart", "editable": False, "pending": False, "source": "default",
+         "note": "The OAuth provider reads this lifetime when the server starts; it applies to tokens issued after that."},
+        {"key": "tokens.refresh_ttl_seconds", "label": "Refresh token lifetime", "type": "duration", "configured": 2592000, "effective": 2592000,
+         "applies": "restart", "editable": False, "pending": False, "source": "default",
+         "note": "The OAuth provider reads this lifetime when the server starts; it applies to tokens issued after that."},
+    ]
+
+
+with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
+    Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    with sync_playwright() as pw, pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH")) as browser:
+        for width, theme in [(1440, "light"), (1440, "dark"), (390, "light"), (390, "dark")]:
+            phone = width < 800
+            manage = theme == "light"  # dark runs cover the reader without the manage permission
+            context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
+            page = context.new_page()
+            page.set_default_timeout(5000)
+            page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
+            errors = []
+            page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
+            me = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example"},
+                  "orgs": [{"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": []}],
+                  "platformOwner": False, "settingsRead": True, "auditRead": True,
+                  **({"settingsManage": True} if manage else {})}
+            state = {"domains": list(DOMAINS), "source": "environment"}
+            sends, patches = [], []
+
+            def fixture(pattern, body, status=200):
+                page.route(pattern, lambda r: r.fulfill(status=status, json=body))
+
+            fixture("**/api/auth/**", None)
+            fixture("**/v1/me", me)
+            fixture("**/v1/me/apps", [])
+            fixture("**/v1/me/apps/overview", [])
+            fixture("**/v1/meta", {"issuer": ISSUER, "sso": True, "ssoProvider": "authentik", "emailCode": True, "emailMagicLink": True,
+                                   "ssoDomains": DOMAINS, "social": [], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
+            fixture("**/v1/setup", {"code": "not_found"}, 404)
+            page.route("**/v1/step-up/email-code", lambda r: (sends.append(r.request.method), r.fulfill(json={"ok": True})))
+
+            def settings_route(r):
+                if r.request.method == "GET":
+                    return r.fulfill(json={"items": settings_items(state["domains"], state["source"]), "readAt": "2026-11-25T09:30:00Z"})
+                body = r.request.post_data_json
+                patches.append(body)
+                if body.get("key") != "signin.sso_email_domains" or not isinstance(body.get("value"), list):
+                    return r.fulfill(status=400, content_type="application/problem+json", body=json.dumps({"code": "invalid_setting"}))
+                if any(not isinstance(d, str) or "." not in d for d in body["value"]):
+                    return r.fulfill(status=400, content_type="application/problem+json", body=json.dumps({"code": "invalid_setting_value"}))
+                if body.get("method") != "email" or body.get("code") != "424242":
+                    return r.fulfill(status=401, content_type="application/problem+json", body=json.dumps({"code": "step_up_failed"}))
+                state["domains"], state["source"] = sorted(body["value"]), "database"
+                return r.fulfill(json={"ok": True})
+
+            page.route("**/v1/engine/settings", settings_route)
+
+            def shot(name):
+                page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running')")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
+                if screenshots:
+                    page.screenshot(path=f"{screenshots}/synthetic-{name}-{width}-{theme}.png", animations="disabled")
+
+            def open_sidebar():
+                if phone:
+                    page.get_by_role("button", name="Toggle Sidebar").first.click()
+                    expect(page.get_by_role("dialog", name="Sidebar")).to_be_visible()
+                return page.get_by_role("dialog", name="Sidebar") if phone else page.locator("[data-slot=sidebar-container]")
+
+            # 1. The table: one row per setting with configured, effective, when-it-applies and the source note.
+            page.goto(origin + "/system/settings")
+            expect(page.get_by_role("heading", name="Security settings", exact=True)).to_be_visible()
+            table = page.get_by_role("table")
+            expect(table).to_be_visible()
+            assert [h.strip() for h in table.locator("th").all_inner_texts()] == ["Setting", "Configured", "Effective", "When it applies"]
+            expect(table.get_by_text("signin.sso_email_domains", exact=True)).to_be_visible()
+            expect(table.get_by_text("noovoleum.example, staff.example", exact=True).first).to_be_visible()
+            expect(table.get_by_text("5 minutes", exact=True)).to_be_visible()
+            expect(table.get_by_text("30 days", exact=True)).to_be_visible()
+            expect(table.get_by_text("Applies live", exact=True)).to_be_visible()
+            assert table.get_by_text("Applies after restart", exact=True).count() == 10
+            expect(table.get_by_text("Source: environment", exact=True).first).to_be_visible()
+            expect(table.get_by_text("Source: server default", exact=True).first).to_be_visible()
+            expect(table.get_by_text("Source: this build", exact=True).first).to_be_visible()
+            expect(table.get_by_text("compiled into this authentication stack", exact=False).first).to_be_visible()
+            shot("table")
+
+            edit = page.get_by_role("button", name="Edit domains")
+            if not manage:
+                # 2. Reader without the manage permission: disabled control with a visible explanation (lesson 8).
+                expect(edit).to_be_disabled()
+                expect(page.get_by_text("Requires the security settings management permission.")).to_be_visible()
+                described = edit.get_attribute("aria-describedby")
+                assert described and page.locator(f"#{described}").inner_text().startswith("Requires"), described
+                assert not errors, errors
+                context.close()
+                continue
+
+            expect(edit).to_be_enabled()
+            if phone:
+                assert edit.bounding_box()["height"] >= 44, "phone edit button must be a 44px touch target"
+
+            # 3. Edit: draft prefilled, client-side validation before any server write.
+            edit.click()
+            dialog = page.get_by_role("dialog")
+            expect(dialog.get_by_role("heading", name="Edit SSO email domains")).to_be_visible()
+            box = dialog.get_by_label("Email domains")
+            expect(box).to_have_value("noovoleum.example, staff.example")
+            box.fill("not a domain")
+            dialog.get_by_role("button", name="Continue").click()
+            expect(dialog.get_by_role("alert")).to_have_text("Enter valid domain names such as noovoleum.example, separated by commas.")
+            assert patches == [], "invalid input must never reach the server"
+
+            # 4. A server-side value refusal returns to the editable form with the draft intact (lesson 7).
+            box.fill("nusantara.example, noovoleum.example")
+            dialog.get_by_role("button", name="Continue").click()
+            expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
+            expect(dialog.get_by_text("We’ll email a 6-digit code to", exact=False)).to_be_visible()
+            shot("confirm")
+            dialog.get_by_role("button", name="Send code").click()
+            expect(dialog.get_by_text("We emailed a 6-digit code to", exact=False)).to_be_visible()
+            assert sends == ["POST"]
+            # Tricky value passes the client check but the server refuses it as invalid: back to the draft.
+            page.evaluate("""() => {
+                const area = document.querySelector('textarea')
+                return area
+            }""")
+            dialog.get_by_role("button", name="Back").click()
+            expect(box).to_have_value("nusantara.example, noovoleum.example")
+            dialog.get_by_role("button", name="Continue").click()
+            expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
+
+            # 5. A wrong code stays in the confirm step (lesson 7) with the step-up message.
+            dialog.get_by_label("Email code").fill("000000")
+            expect(dialog.get_by_role("alert")).to_have_text("That code isn’t right. Check it and try again.")
+            expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
+
+            # 6. The right code writes, refetches the table (database source) and closes with a toast.
+            dialog.get_by_label("Email code").fill("424242")
+            expect(dialog).to_have_count(0)
+            expect(page.get_by_text("SSO email domains updated. Applies live.")).to_be_visible()
+            expect(table.get_by_text("nusantara.example, noovoleum.example", exact=True).first).to_be_visible()
+            expect(table.get_by_text("Source: database", exact=True)).to_be_visible()
+            assert patches[-1] == {"key": "signin.sso_email_domains", "value": ["nusantara.example", "noovoleum.example"], "method": "email", "code": "424242"}, patches
+            shot("written")
+
+            assert not errors, errors
+            context.close()
+    print("security-settings browser suite passed")

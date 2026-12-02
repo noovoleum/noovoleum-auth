@@ -6338,4 +6338,114 @@ describe("F2A owner invariant", () => {
     expect(await memberOf(u.id)).toEqual([])
     expect(await probe([u.id])).toEqual(before)
   }, 90_000)
+
+describe("F3D security settings", () => {
+  const port = PORT + 7300, base = `http://127.0.0.1:${port}`
+  const key = "signin.sso_email_domains"
+  const mail: { to: string; subject: string; text: string }[] = []
+  let ses: ReturnType<typeof Bun.serve> | undefined, srv: ReturnType<typeof Bun.spawn> | undefined
+  let operator = "", auditor = "", readerless = "", operatorId = "", auditorId = "", readerlessId = "", pin = ""
+  let jar: Jar, auditorJar: Jar, readerlessJar: Jar, ceilingRows: { resource: string; action: string }[] = []
+  const hex = randomBytes(4).toString("hex")
+  const send = (who: Jar = jar) => req(A_HOST, "/v1/step-up/email-code", { method: "POST", jar: who, headers: { origin: ORIGIN } })
+  const getSettings = (who?: Jar) => req(A_HOST, "/v1/engine/settings", who ? { jar: who } : {})
+  const patchSettings = (body: unknown, who: Jar = jar) => req(A_HOST, "/v1/engine/settings", {
+    method: "PATCH", jar: who, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const mailedCode = () => {
+    const code = /code is (\d{6})\./.exec(mail.findLast((m) => m.to === operator)?.text ?? "")?.[1]
+    if (!code) throw new Error("no confirmation code mailed")
+    return code
+  }
+  const liveCode = () => q<{ value: string }>(`select value from verification where starts_with(identifier,$1)`, [`noov:step-up-email:${operatorId}:`])
+  beforeAll(async () => {
+    ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
+      if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Subject: { Data: string }; Body: { Text: { Data: string } } } } }
+      mail.push({ to: b.Destination.ToAddresses[0]!, subject: b.Content.Simple.Subject.Data, text: b.Content.Simple.Body.Text.Data })
+      return Response.json({ MessageId: "fixture" })
+    } })
+    operator = `f3d-ops-${hex}@noovoleum.example`, auditor = `f3d-audit-${hex}@noovoleum.example`, readerless = `f3d-none-${hex}@noovoleum.example`
+    operatorId = await cli("user", operator, "F3D Operator")
+    auditorId = await cli("user", auditor, "F3D Auditor")
+    readerlessId = await cli("user", readerless, "F3D Readerless")
+    pin = await ORG("noovoleum")
+    ceilingRows = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+    for (const [id, role] of [[operatorId, "platform_security"], [auditorId, "platform_auditor"]] as const)
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), pin, id, role])
+    srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+      AUTH_EMAIL_FROM: "noreply@auth.test", SSO_EMAIL_DOMAINS: "noovoleum.example,staff.example", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" },
+      stdout: "ignore", stderr: "inherit" })
+    for (let n = 0; ; n++) {
+      if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+      if (n > 120 || srv.exitCode !== null) throw new Error("security settings server did not start")
+      await Bun.sleep(100)
+    }
+    reqBase = base
+    jar = await signIn(A_HOST, operator)
+    auditorJar = await signIn(A_HOST, auditor)
+    readerlessJar = await signIn(A_HOST, readerless)
+  }, 120_000)
+  afterAll(async () => {
+    reqBase = BASE
+    srv?.kill(); ses?.stop(true)
+    const ceiling = Object.fromEntries([...new Set(ceilingRows.map((r) => r.resource))].map((resource) => [resource, ceilingRows.filter((r) => r.resource === resource).map((r) => r.action)]))
+    await cli("ceiling", "noovoleum", JSON.stringify(ceiling))
+    await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [pin, [operatorId, auditorId]])
+  })
+  beforeEach(async () => {
+    mail.length = 0
+    await q(`delete from verification where starts_with(identifier,$1)`, ["noov:step-up-"])
+    await qa(`delete from auth_settings where key=$1`, [key]).catch(() => {})
+  })
+
+  test("one table reports configured, effective, source, pending and when each setting applies", async () => {
+    expect((await getSettings()).status).toBe(401)
+    expect((await getSettings(readerlessJar)).status).toBe(403)
+    for (const who of [jar, auditorJar]) {
+      const r = await getSettings(who)
+      expect(r.status).toBe(200)
+      const body = await r.json() as { items: Record<string, any>[]; readAt: string }
+      expect(Date.parse(body.readAt)).toBeGreaterThan(0)
+      const rows = Object.fromEntries(body.items.map((item) => [item.key, item]))
+      expect(Object.keys(rows).sort()).toEqual(expect.arrayContaining(["issuer", "signin.password", "signin.passkeys", "signin.email_code", "signin.email_magic_link", "signin.sso", "signin.sso_provider", "signin.sso_email_domains", "signin.social_providers", "tokens.access_ttl_seconds", "tokens.refresh_ttl_seconds"]))
+      expect(rows[key]).toMatchObject({ type: "domains", configured: ["noovoleum.example", "staff.example"], effective: ["noovoleum.example", "staff.example"], applies: "live", editable: true, pending: false, source: "environment" })
+      expect(rows["tokens.access_ttl_seconds"]).toMatchObject({ type: "duration", configured: 300, effective: 300, applies: "restart", editable: false, pending: false })
+      expect(rows["tokens.refresh_ttl_seconds"]).toMatchObject({ configured: 30 * 24 * 3600, effective: 30 * 24 * 3600, applies: "restart", editable: false })
+      expect(rows["signin.email_code"]).toMatchObject({ configured: true, effective: true, applies: "restart", editable: false })
+      expect(rows.issuer).toMatchObject({ configured: ISSUER, effective: ISSUER, applies: "restart", editable: false })
+    }
+  })
+
+  test("editing SSO email domains is validated before step-up, applies live, and writes before/after audit", async () => {
+    const me = await req(A_HOST, "/v1/me", { jar })
+    expect((await me.json()).settingsManage).toBe(true)
+    expect((await send()).status).toBe(200)
+    const code = mailedCode()
+    const before = (await (await req(A_HOST, "/v1/meta")).json()).ssoDomains
+    expect(before).toEqual(["noovoleum.example", "staff.example"])
+
+    const invalid = await patchSettings({ key, value: ["not a domain"], method: "email", code })
+    expect([invalid.status, (await invalid.json()).code]).toEqual([400, "invalid_setting_value"])
+    // Validation happened before step-up: neither the issuance nor the shared attempt budget was spent.
+    expect((await liveCode()).some((row) => row.value.endsWith(":0"))).toBe(true)
+    expect(await q(`select 1 from verification where identifier=$1`, [`noov:step-up-attempt:${operatorId}`])).toEqual([])
+
+    const after = ["noovoleum.example", "nusantara.example"]
+    const refusedBody = { key, value: after, method: "email", code: "000000" }
+    expect((await patchSettings(refusedBody, auditorJar)).status).toBe(403)
+    const written = await patchSettings({ key, value: [" Nusantara.EXAMPLE ", "noovoleum.example", "nusantara.example"], method: "email", code })
+    expect(written.status).toBe(200)
+    expect(await liveCode()).toEqual([]) // the commit consumed the emailed proof
+    expect((await (await req(A_HOST, "/v1/meta")).json()).ssoDomains).toEqual(after)
+    expect((await q<{ value: string[] }>(`select value from auth_settings where key=$1`, [key]))[0]?.value).toEqual(after)
+
+    const reread = await getSettings(jar)
+    const row = Object.fromEntries(((await reread.json()).items as Record<string, any>[]).map((item) => [item.key, item]))[key]
+    expect(row).toMatchObject({ configured: after, effective: after, applies: "live", editable: true, pending: false, source: "database" })
+    const audit = await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='settings.sso_email_domains' order by at desc limit 1`)
+    expect(audit[0]?.actor).toBe(`user:${operatorId}`)
+    expect(audit[0]?.detail).toMatchObject({ key, before, after })
+  })
 })
