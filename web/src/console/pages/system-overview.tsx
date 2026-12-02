@@ -1,0 +1,67 @@
+// Platform overview (CONSOLE §2 page 1): dense fact tiles from /v1/admin/overview. A tile whose source
+// failed shows "unknown" (C15), never green, with the error and when each value was last checked.
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
+import { AsyncResult } from "effect/reactivity"
+import { Activity, Building2, KeyRound, LayoutGrid, Users, type LucideIcon } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { Card, CardContent } from "@/components/ui/card"
+import { Skeleton } from "@/components/ui/skeleton"
+import { PageHeader, useMe } from "../shell"
+import { overviewAtom } from "../data"
+import type { PlatformOverview } from "../../../../shared/api.ts"
+
+type Fact = PlatformOverview["users"]
+const clock = (at: string) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+
+function Tile({ icon: Icon, label, value, foot, fact }: { icon: LucideIcon; label: string; value: React.ReactNode; foot?: React.ReactNode; fact: Fact }) {
+  return (
+    <Card className="h-full gap-0 py-5">
+      <CardContent className="px-5">
+        <div className="flex items-center justify-between text-sm text-muted-foreground">{label}<Icon className="size-4" /></div>
+        {fact.value === null
+          ? <>
+              <div className="mt-2 text-3xl font-semibold tracking-tight text-muted-foreground">Unknown</div>
+              <p className="mt-1 text-xs text-destructive [overflow-wrap:anywhere]">{fact.error}</p>
+            </>
+          : <div className="mt-2 text-3xl font-semibold tracking-tight tabular-nums">{value}</div>}
+        {foot}
+        <p className="mt-1 text-xs text-muted-foreground">{fact.source} · checked {clock(fact.checkedAt)}</p>
+      </CardContent>
+    </Card>
+  )
+}
+
+function Facts() {
+  const overview = useAtomValue(overviewAtom)
+  const refresh = useAtomRefresh(overviewAtom)
+  return AsyncResult.builder(overview)
+    .onInitial(() => <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} className="h-32" aria-label="Loading overview" />)}</div>)
+    .onError((e) => (
+      <div role="alert" className="flex items-center gap-3 text-sm">
+        Could not load the platform overview. <Button variant="outline" onClick={refresh}>Retry</Button>
+        <span className="text-muted-foreground">{e.message}</span>
+      </div>
+    ))
+    .onSuccess((o) => (
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <Tile icon={Users} label="Users" fact={o.users} value={o.users.value!.active}
+          foot={<p className="mt-1 text-xs text-muted-foreground tabular-nums">{o.users.value!.suspended} suspended</p>} />
+        <Tile icon={Building2} label="Organizations" fact={o.organizations} value={o.organizations.value!} />
+        <Tile icon={LayoutGrid} label="Registered apps" fact={o.apps} value={o.apps.value!} />
+        <Tile icon={Activity} label="Active sessions" fact={o.sessions} value={o.sessions.value!} />
+        <Tile icon={KeyRound} label="Signing keys" fact={o.keys} value={o.keys.value!.alg ? `${o.keys.value!.alg} · ${o.keys.value!.ageDays} d` : "none"}
+          foot={o.keys.value!.notBefore && <p className="mt-1 text-xs text-muted-foreground">newest not_before {new Date(o.keys.value!.notBefore).toLocaleString()}</p>} />
+      </div>
+    ))
+    .render()
+}
+
+export function SystemOverview() {
+  const { platformRead } = useMe()
+  const refresh = useAtomRefresh(overviewAtom)
+  return <>
+    <PageHeader title="Platform overview" description="Counts, sessions and signing keys across the system, with each value's source and last check."
+      actions={<Button variant="outline" onClick={refresh}>Refresh</Button>} />
+    {platformRead ? <Facts /> : <p role="alert" className="text-sm">You don't have permission to view the platform overview.</p>}
+  </>
+}

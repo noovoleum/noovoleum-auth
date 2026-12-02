@@ -91,7 +91,8 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
             userRead: permissions.has("auth:user:read"), userManage: permissions.has("auth:user:manage"),
             staffManage: permissions.has("auth:platform.staff:manage"),
             sessionRead: permissions.has("auth:session:read"), sessionRevoke: permissions.has("auth:session:revoke"),
-            devDocsRead: permissions.has("auth:developer.docs:read"), devDesignRead: permissions.has("auth:developer.design:read") }
+            devDocsRead: permissions.has("auth:developer.docs:read"), devDesignRead: permissions.has("auth:developer.design:read"),
+            platformRead: permissions.has("auth:platform:read") }
         }))
       }),
     apps: () => Effect.gen(function*() {
@@ -134,6 +135,49 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         }))
         if (!rows) return yield* new Forbidden({ message: "Organization owner, admin or platform audit reader only" })
         return rows.map((r) => ({ at: r.at.toISOString(), actor: r.actor, what: r.what, detail: r.detail }))
+      }),
+    // CONSOLE §2 page 1: platform facts from one read-only snapshot; a tile whose query fails says "unknown" (C15),
+    // never green, and never takes the whole response down — each query runs under its own savepoint.
+    overview: () =>
+      Effect.gen(function*() {
+        yield* requireCapability("auth:platform:read")
+        return yield* db(() => readSnapshot(async (c) => {
+          const checkedAt = new Date().toISOString()
+          let n = 0
+          const tile = async <A>(f: () => Promise<A>): Promise<{ value: A | null; source: string; checkedAt: string; error?: string }> => {
+            const sp = `overview_tile_${++n}`
+            try {
+              await c.query(`savepoint ${sp}`)
+              const value = await f()
+              await c.query(`release savepoint ${sp}`)
+              return { value, source: "database", checkedAt }
+            } catch (e) {
+              await c.query(`rollback to savepoint ${sp}`).catch(() => {})
+              await c.query(`release savepoint ${sp}`).catch(() => {})
+              return { value: null, source: "database", checkedAt, error: String(e instanceof Error ? e.message : e).slice(0, 200) }
+            }
+          }
+          const count = async (sql: string) => (await c.query<{ n: number }>(sql)).rows[0]!.n
+          return {
+            users: await tile(async () => (await c.query<{ active: number; suspended: number }>(`select
+                (count(*) filter (where not coalesce(banned, false) or "banExpires" <= now()))::int active,
+                (count(*) filter (where coalesce(banned, false) and ("banExpires" is null or "banExpires" > now())))::int suspended
+              from "user"`)).rows[0]!),
+            organizations: await tile(() => count(`select count(*)::int n from organization`)),
+            apps: await tile(() => count(`select count(*)::int n from acl_app`)),
+            sessions: await tile(() => count(`select count(*)::int n from session where "expiresAt" > now()`)),
+            keys: await tile(async () => {
+              // Newest published key across both alg tables; age is its own age, not_before may still be in the future (24 h rotation lead).
+              const k = (await c.query<{ alg: string | null; created_at: Date; not_before: Date }>(
+                `select public_jwk->>'alg' alg, created_at, not_before from (
+                   select public_jwk, created_at, not_before from signing_key
+                   union all select public_jwk, created_at, not_before from signing_key_rsa) k
+                 order by not_before desc limit 1`)).rows[0]
+              return k ? { alg: k.alg, ageDays: Math.floor((Date.now() - k.created_at.getTime()) / 86_400_000), notBefore: k.not_before.toISOString() }
+                : { alg: null, ageDays: null, notBefore: null }
+            }),
+          }
+        }))
       }),
   }).handleRaw("appOverview", () => Effect.gen(function*() {
     const { id } = yield* CurrentUser

@@ -10,6 +10,7 @@ import { Members } from "./pages/members"
 import { Roles } from "./pages/roles"
 import { CeilingPage } from "./pages/ceiling"
 import { ApplicationsPage, ClientPage, RegisterApplication } from "./pages/applications"
+import { SystemOverview } from "./pages/system-overview"
 import { SystemSettings } from "./pages/system-settings"
 import { AuditPage, OrgAuditPage } from "./pages/audit"
 import { DevLayout } from "./dev/dev-layout"
@@ -50,6 +51,7 @@ const users = createRoute({ getParentRoute: () => shell, path: "/system/users", 
 const user = createRoute({ getParentRoute: () => shell, path: "/system/users/$id", component: () => <DirectoryDetail key={user.useParams().id} kind="users" id={user.useParams().id} /> })
 const organizations = createRoute({ getParentRoute: () => shell, path: "/system/organizations", component: () => <Directory key="orgs" kind="orgs" /> })
 const organization = createRoute({ getParentRoute: () => shell, path: "/system/organizations/$id", component: () => <DirectoryDetail key={organization.useParams().id} kind="orgs" id={organization.useParams().id} /> })
+const systemOverview = createRoute({ getParentRoute: () => shell, path: "/system/overview", component: SystemOverview })
 const systemSettings = createRoute({ getParentRoute: () => shell, path: "/system/settings", component: SystemSettings })
 // The App permissions catalog moved into each application's Permissions tab.
 const apps = createRoute({ getParentRoute: () => shell, path: "/registered-apps", component: () => <Navigate to="/applications" search={{ q: "" }} replace /> })
@@ -63,7 +65,7 @@ const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integr
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, org.addChildren([orgIndex, overview, members, roles, ceiling, orgAudit]), applications, register, client, oauth, redirects, permissions, users, user, organizations, organization, systemSettings, apps, audit])]),
+  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, org.addChildren([orgIndex, overview, members, roles, ceiling, orgAudit]), applications, register, client, oauth, redirects, permissions, users, user, organizations, organization, systemOverview, systemSettings, apps, audit])]),
   defaultPreload: "intent",
 })
 
