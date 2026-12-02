@@ -26,7 +26,11 @@ const forms: Array<[string, string]> = [
   ["single-quoted-space 'john doe'@x.io", "[redacted]"],
   ['quoted-at "john doe@support"@example.com', "[redacted]"],
   ["apostrophe alice.family'lastname@example.com", "[redacted]"],
+  ['escaped-quote "john doe\\"x"@example.com', "[redacted]"],
+  ["unicode user@münchen.de", "unicode u***@münchen.de"],
+  ["unicode-local ä.b@x.io", "unicode-local ä***@x.io"],
 ]
+
 test("audit PII masker covers IP and email forms in values, arrays and keys", () => {
   for (const [raw, masked] of forms) {
     expect(maskPii(raw)).toBe(masked)

@@ -185,15 +185,16 @@ export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: stri
   return { kind: "rows", rows: rows.slice(0, 10_000) }
 }
 
-// Every `@` before a dotted (or bracketed) domain is an address: its local part is everything back to whitespace, `@`
-// or a list/angle delimiter, so apostrophes, stars and quotes inside it are masked with the rest. A quote left open in
-// a local part means a quoted local part runs back across text we cannot bound: the whole value is redacted.
-const EMAIL = /([^\s<>()[\],;@]*)@(\[[^\]\s]+\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g
-const odd = (s: string, q: string) => (s.split(q).length - 1) % 2 === 1
+// Every `@` before a dotted (or bracketed) domain is an address, Unicode domains included: its local part is everything
+// back to whitespace, `@` or a list/angle delimiter, so apostrophes, stars and quotes inside it are masked with the rest.
+// A quote anywhere except as one balanced pair around the whole local part means a quoted local part may run back across
+// whitespace we cannot bound (`"john doe"@x`, `"a\"b"@x`, `o'brien@x`): the whole value is redacted.
+const EMAIL = /([^\s<>()[\],;@]*)@(\[[^\]\s]+\]|[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+)/gu
+const WRAPPED = /^(["'])[^"']*\1$/
 const maskEmails = (s: string) => {
   let open = false
   const out = s.replace(EMAIL, (_m, local: string, domain: string) => {
-    if (odd(local, '"') || odd(local, "'")) open = true
+    if (/["']/.test(local) && !WRAPPED.test(local)) open = true
     return local ? `${local[0]}***@${domain}` : `@${domain}`
   })
   return open ? "[redacted]" : out
