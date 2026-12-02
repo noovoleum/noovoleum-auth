@@ -2,14 +2,14 @@ import { expect, test } from "bun:test"
 import { auditCsv, maskPii } from "../server/audit-log.ts"
 
 const forms: Array<[string, string]> = [
-  ["zone fe80::1%eth0", "zone fe80::x%eth0"],
-  ["mapped ::ffff:1.2.3.4", "mapped ::x"],
-  ["compact ip:2001:db8::1", "compact ip:2001::x"],
-  ["bracket [2001:db8::abcd]:443", "bracket [2001::x]:443"],
-  ["sentence from fe80::1.", "sentence from fe80::x."],
-  ["addr:::1", "addr::x"],
-  ["prefixed ip:fe80::1", "prefixed ip:fe80::x"],
-  ["trailing peer:2001:db8:::", "trailing peer:2001::x"],
+  ["zone fe80::1%eth0", "zone fe80:x%eth0"],
+  ["mapped ::ffff:1.2.3.4", "mapped :x"],
+  ["compact ip:2001:db8::1", "compact ip:2001:x"],
+  ["bracket [2001:db8::abcd]:443", "bracket [2001:x]:443"],
+  ["sentence from fe80::1.", "sentence from fe80:x."],
+  ["addr:::1", "addr:x"],
+  ["prefixed ip:fe80::1", "prefixed ip:fe80:x"],
+  ["trailing peer:2001:db8:::", "trailing peer:2001:x"],
   ["v4 (10.0.0.1)", "v4 (10.0.0.x)"],
   ["port peer_203.0.113.45:443", "port peer_203.0.113.x:443"],
   ["glued ip1.2.3.4", "glued ip1.2.3.x"],
@@ -38,7 +38,15 @@ const forms: Array<[string, string]> = [
   ["bom user@ex\ufeffample.com", "bom u***@ex\ufeffample.com"],
   ["ideographic user@example\u3002com", "ideographic u***@example\u3002com"],
   ["dotless ops@localhost", "dotless o***@localhost"],
-  ["long " + "a".repeat(2048), "[redacted]"],
+  ["long " + "a".repeat(16_384), "[redacted]"],
+  // No masked form is itself an address: a kept group plus "::" would be one (R-pr70-r5).
+  ["compressed 2001::", "compressed 2001:x"],
+  ["bare ::", "bare :x"],
+  ["loopback ::1", "loopback :x"],
+  ["hash 3f2a9c0d1e", "hash 3f2a9c0d1e"],
+  // Every @ must be consumed by a masked address, or nothing of the value is shown.
+  ["dangling alice@", "[redacted]"],
+  ["bracketed-at x a@[b@c.d]", "[redacted]"],
 ]
 
 test("audit PII masker covers IP and email forms in values, arrays and keys", () => {
@@ -69,6 +77,15 @@ test("audit PII masker does not overwrite colliding masked object keys", () => {
 
 test("CSV export uses the same masker", () => {
   const csv = auditCsv([{ id: "1", at: "2026-10-15T10:00:00.000000Z", actor: "user:raisal", what: "member.role", detail: { note: "ip:2001:db8::1" } }], false)
-  expect(csv).toContain("ip:2001::x")
+  expect(csv).toContain("ip:2001:x")
   expect(csv).not.toContain("2001:db8")
+})
+
+test("one response shares one masking budget: once spent, later values are redacted unread", () => {
+  const row = (id: number) => ({ id: String(id), at: "2026-10-15T10:00:00.000000Z", actor: "user:x", what: "member.role", detail: { n: "1:".repeat(1000) } })
+  const lines = auditCsv(Array.from({ length: 400 }, (_, i) => row(i)), false).trim().split("\n").slice(1)
+  expect(lines[0]).not.toContain("[redacted]")
+  expect(lines.at(-1)).toContain("[redacted]")
+  // A fresh response starts with a fresh budget.
+  expect(auditCsv([row(0)], false)).not.toContain("[redacted]")
 })

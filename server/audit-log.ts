@@ -187,33 +187,42 @@ export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: stri
 
 // Every `@` with text after it is an address: its local part is everything back to whitespace, `@` or a list/angle
 // delimiter (apostrophes, stars and quotes included) and is masked to its first character. The domain is shown and
-// needs no dot, so no Unicode, invisible character or IDN separator can take an address out of the match.
+// needs no dot, so no Unicode, invisible character or IDN separator can take an address out of the match. A local part
+// starts only after a delimiter (lookbehind), so a long miss costs one pass, not one pass per start position.
 // The whole value is redacted when an address cannot be bounded: a quote anywhere except as one balanced pair around
-// the whole local part (`"john doe"@x`, `"a\"b"@x`, `o'brien@x`), or a domain run straight into the next `@`
-// (`a@x.io:owner=bob@y.io`), where the next local part was swallowed by this domain.
-const EMAIL = /([^\s<>()[\],;@]*)@(\[[^\]\s]+\]|[^\s<>()[\],;@"']+)/gu
+// the whole local part (`"john doe"@x`, `"a\"b"@x`, `o'brien@x`), or any `@` no match consumed (`a@x.io:owner=bob@y.io`,
+// `alice@`, `a@[x@y.z]`): each match consumes exactly one `@`, so a count mismatch means some local part went unmasked.
+const EMAIL = /(?<![^\s<>()[\],;@])([^\s<>()[\],;@]*)@(\[[^\]\s@]+\]|[^\s<>()[\],;@"']+)/gu
 const WRAPPED = /^(["'])[^"']*\1$/
 const maskEmails = (s: string) => {
-  if (!s.includes("@")) return s
-  let open = false
-  const out = s.replace(EMAIL, (m: string, local: string, domain: string, at: number) => {
-    if ((/["']/.test(local) && !WRAPPED.test(local)) || s[at + m.length] === "@") open = true
+  const ats = s.split("@").length - 1
+  if (!ats) return s
+  let open = false, seen = 0
+  const out = s.replace(EMAIL, (_m: string, local: string, domain: string) => {
+    seen++
+    if (/["']/.test(local) && !WRAPPED.test(local)) open = true
     return local ? `${local[0]}***@${domain}` : `@${domain}`
   })
-  return open ? "[redacted]" : out
+  return open || seen !== ats ? "[redacted]" : out
 }
 // In each hex/colon/dot run, every start position is tested for the longest substring (up to 45 chars, the longest
-// textual IP) that isIP accepts. Overlapping addresses merge into one span, which is replaced by the masked form of the
-// address it starts with, so no address survives whole or in part, however runs overlap (`1.2.3.4.25` -> `1.2.3.x`,
-// `addr:::1` -> `addr::x`). Linear: at most 44 isIP calls per character. False positives go the safe way
-// (`std::fmt` -> `std::xmt`).
+// textual IP) that isIP accepts. Overlapping addresses merge into one span, replaced by the masked form of the address
+// it starts with: v4 keeps three octets (`1.2.3.x`), v6 its first group (`2001:x`), and neither form is an address.
+// The masked run is checked once more: if any address is still in it (a kept `:` next to `:x` makes `::`), the whole
+// run becomes `x`. A run with no `:` or `.` cannot hold an address and is skipped (hashes, hex ids).
+// False positives go the safe way (`std::fmt` -> `std:xmt`).
 const IP_RUN = /[0-9A-Fa-f:.]+/g
-const maskIp = (ip: string) => isIP(ip) === 4 ? `${ip.slice(0, ip.lastIndexOf("."))}.x` : `${ip.split(":", 1)[0]}::x`
+const maskIp = (ip: string) => isIP(ip) === 4 ? `${ip.slice(0, ip.lastIndexOf("."))}.x` : `${ip.split(":", 1)[0]}:x`
 const longestIp = (run: string, i: number) => {
-  for (let len = Math.min(run.length - i, 45); len > 1; len--) if (isIP(run.slice(i, i + len))) return len
+  for (let len = Math.min(run.length - i, 45); len > 1; len--) {
+    budget--
+    if (isIP(run.slice(i, i + len))) return len
+  }
   return 0
 }
+const hasIp = (run: string) => { for (let i = 0; i < run.length; i++) if (longestIp(run, i)) return true; return false }
 const maskRun = (run: string) => {
+  if (!/[:.]/.test(run)) return run
   let out = "", i = 0
   while (i < run.length) {
     const len = longestIp(run, i)
@@ -223,30 +232,34 @@ const maskRun = (run: string) => {
     out += maskIp(run.slice(i, i + len))
     i = end
   }
-  return out
+  return hasIp(out) ? "x" : out
 }
 const maskIps = (s: string) => s.replace(IP_RUN, maskRun)
-// ponytail: work is bounded per value, not per response: a value longer than MASK_LIMIT is redacted unread, so one value
-// costs at most ~90k isIP calls and a quadratic regex miss over 2 KB. A response budget is only worth it if audit rows
-// ever carry many long attacker-shaped values.
-const MASK_LIMIT = 2048
-const maskString = (s: string) => s.length > MASK_LIMIT ? "[redacted]" : maskIps(maskEmails(s))
+// ponytail: one work budget per response, counted in isIP calls (the dominant cost; the regexes are linear). A string
+// met after the budget is spent, or longer than MASK_LIMIT, is redacted unread. 5M calls is about 1 s of CPU; one
+// string under the limit costs at most ~1.5M. Ordinary rows (timestamps, ids, short notes) cost tens of calls, so the
+// budget only bites on attacker-shaped detail. Raise it only if real exports hit it.
+const MASK_LIMIT = 16_384
+const RESPONSE_BUDGET = 5_000_000
+let budget = RESPONSE_BUDGET
+const maskString = (s: string) => s.length > MASK_LIMIT || budget <= 0 ? "[redacted]" : maskIps(maskEmails(s))
 export function maskPii(value: unknown): unknown {
   if (typeof value === "string") return maskString(value)
   if (Array.isArray(value)) return value.map(maskPii)
   if (value && typeof value === "object") {
-    const used = new Set<string>()
+    const used = new Set<string>(), next = new Map<string, number>()
     return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, v]) => {
-      const base = maskString(key)
-      const root = base.replace(/#\d+$/, "")
-      let final = base, suffix = 2
-      while (used.has(final)) final = `${root}#${suffix++}`
+      let final = maskString(key)
+      const root = final.replace(/#\d+$/, "")
+      while (used.has(final)) { const n = next.get(root) ?? 2; next.set(root, n + 1); final = `${root}#${n}` }
       used.add(final)
       return [final, maskPii(v)]
     }))
   }
   return value
 }
+/** Runs one response's masking under a fresh work budget (synchronous, so the module-level counter is not shared). */
+const withBudget = <T>(work: () => T): T => { budget = RESPONSE_BUDGET; try { return work() } finally { budget = RESPONSE_BUDGET } }
 export const presentAudit = (row: AuditRow, pii: boolean) => ({
   at: row.at,
   actor: pii ? row.actor : maskString(row.actor),
@@ -259,11 +272,12 @@ const csvCell = (value: unknown) => {
   if (/^(?:[\t\r\n ]*[=+\-@]|[\u0000-\u001f\u007f])/.test(s)) s = `'${s}`
   return `"${s.replace(/"/g, '""')}"`
 }
+export const presentAudits = (rows: AuditRow[], pii: boolean) => withBudget(() => rows.map((row) => presentAudit(row, pii)))
 export function auditCsv(rows: AuditRow[], pii: boolean) {
-  const body = rows.map((row) => {
+  const body = withBudget(() => rows.map((row) => {
     const shown = presentAudit(row, pii)
     return [row.id, shown.at, shown.actor, shown.what, JSON.stringify(shown.detail ?? null)].map(csvCell).join(",")
-  })
+  }))
   return `${["id", "at", "actor", "what", "detail"].join(",")}\n${body.join("\n")}${body.length ? "\n" : ""}`
 }
 

@@ -5683,14 +5683,17 @@ describe("F4 audit", () => {
     const digest = createHmac("sha1", key(encoded)).update(counter).digest()
     return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
   }
-  // A spent code is refused as a replay for 3 minutes, so a proof that needs a code its earlier proofs did not spend asks
-  // for one here. The latest period comes first: its code stays inside the verifier's ±1 window for at least 60 s.
+  // The server refuses a spent code as a replay for 3 minutes, keyed by actor and code value (not period), so a proof
+  // that needs a fresh code asks here: the next period's code (valid for 60-90 s on this host's clock), else the current
+  // one (30-60 s), never a code value already handed out for this factor.
   const spent = new Set<string>()
   const unspentTotp = (encoded: string) => {
     const now = Math.floor(Date.now() / 30_000)
-    const period = [now + 1, now, now - 1].find((p) => !spent.has(`${encoded}:${p}`))!
-    spent.add(`${encoded}:${period}`)
-    return totp(encoded, period)
+    for (const period of [now + 1, now]) {
+      const code = totp(encoded, period)
+      if (!spent.has(`${encoded}:${code}`)) { spent.add(`${encoded}:${code}`); return code }
+    }
+    throw new Error("no unspent TOTP code inside the verifier window")
   }
   const enrolTotp = async (jar: Jar) => {
     const enable = await req(host(), "/api/auth/two-factor/enable", { method: "POST", jar, headers: { ...json(0), origin: `http://${host()}` }, body: JSON.stringify({ password: PW }) })
@@ -5851,7 +5854,7 @@ describe("F4 audit", () => {
     expect(unmasked.detail).toMatchObject({ email: "devi.f4@nusantara.example", ip: "203.0.113.45", note: "contact sari.f4@bangchak.example from 198.51.100.23 and ::1", nested: ["budi.f4@bangchak.example"], keyed: { "devi.key@nusantara.example": "198.51.100.24" } })
     const masked = (await page(await list(readerJar, "/v1/audit", { action: marker }))).items[0]!
     expect(masked.actor).toBe("r***@noovoleum.example")
-    expect(masked.detail).toMatchObject({ email: "d***@nusantara.example", ip: "203.0.113.x", note: "contact s***@bangchak.example from 198.51.100.x and ::x", nested: ["b***@bangchak.example"], keyed: { "d***@nusantara.example": "198.51.100.x" } })
+    expect(masked.detail).toMatchObject({ email: "d***@nusantara.example", ip: "203.0.113.x", note: "contact s***@bangchak.example from 198.51.100.x and :x", nested: ["b***@bangchak.example"], keyed: { "d***@nusantara.example": "198.51.100.x" } })
   })
 
   test("org audit keeps tenant authority, filters rows and never shows another org or user-level events", async () => {
@@ -5950,10 +5953,10 @@ describe("F4 audit", () => {
         [{ action: marker, before: "not-an-opaque-cursor" }, "invalid_cursor"],
       ]
       for (const path of ["/v1/audit/export", `/v1/orgs/${nusantara}/audit/export`]) {
-        for (const [params, code] of invalid) {
+        for (const [params, expectedError] of invalid) {
           const qs = new URLSearchParams(params).toString()
           const r = await postExport(exporterJar, `${path}${qs ? `?${qs}` : ""}`, { method: "totp", code })
-          expect([r.status, (await r.json()).code]).toEqual([400, code])
+          expect([r.status, (await r.json()).code]).toEqual([400, expectedError])
         }
       }
       expect(await attempts()).toBe(before)

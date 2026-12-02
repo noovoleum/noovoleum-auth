@@ -17,7 +17,7 @@ import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect,
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { engine, stepUp, stepUpEmailCode } from "./engine.ts"
-import { auditActorError, auditCsv, auditFilters, auditReceipt, presentAudit, selectAuditExport, selectAuditPage } from "./audit-log.ts"
+import { auditActorError, auditCsv, auditFilters, auditReceipt, presentAudits, selectAuditExport, selectAuditPage } from "./audit-log.ts"
 import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
 import { createHash } from "node:crypto"
@@ -131,7 +131,7 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           const selected = await selectAuditPage(c, filters, undefined, pii)
           if (selected.kind === "invalid") return selected
           if (selected.kind !== "page") throw new Error("unexpected audit selection")
-          return { kind: "ok" as const, items: selected.items.map((row) => presentAudit(row, pii)), next: selected.next }
+          return { kind: "ok" as const, items: presentAudits(selected.items, pii), next: selected.next }
         }))
         if (result.kind === "invalid") return yield* new InvalidRequest({ message: result.error.message, code: result.error.code })
         return result
@@ -147,7 +147,7 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           const selected = await selectAuditPage(c, filters, params.orgId, pii)
           if (selected.kind === "invalid") return selected
           if (selected.kind !== "page") throw new Error("unexpected audit selection")
-          return { kind: "ok" as const, items: selected.items.map((row) => presentAudit(row, pii)), next: selected.next }
+          return { kind: "ok" as const, items: presentAudits(selected.items, pii), next: selected.next }
         }))
         if (!page) return yield* new Forbidden({ message: "Organization owner, admin or platform audit reader only" })
         if (page.kind === "invalid") return yield* new InvalidRequest({ message: page.error.message, code: page.error.code })
