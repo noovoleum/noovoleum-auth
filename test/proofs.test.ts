@@ -5683,17 +5683,16 @@ describe("F4 audit", () => {
     const digest = createHmac("sha1", key(encoded)).update(counter).digest()
     return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
   }
-  // The server refuses a spent code as a replay for 3 minutes, keyed by actor and code value (not period), so a proof
-  // that needs a fresh code asks here: the next period's code (valid for 60-90 s on this host's clock), else the current
-  // one (30-60 s), never a code value already handed out for this factor.
+  // The server refuses a spent code as a replay for 3 minutes, keyed by actor and code value, and accepts the previous,
+  // current and next period. A proof that sends one request takes the current period's code; a proof that reuses one code
+  // across many requests takes the next period's, which stays valid for 60-90 s on this host's clock. A code value already
+  // handed out for this factor is never returned again.
   const spent = new Set<string>()
-  const unspentTotp = (encoded: string) => {
-    const now = Math.floor(Date.now() / 30_000)
-    for (const period of [now + 1, now]) {
-      const code = totp(encoded, period)
-      if (!spent.has(`${encoded}:${code}`)) { spent.add(`${encoded}:${code}`); return code }
-    }
-    throw new Error("no unspent TOTP code inside the verifier window")
+  const unspentTotp = (encoded: string, period: "current" | "next") => {
+    const code = totp(encoded, Math.floor(Date.now() / 30_000) + (period === "next" ? 1 : 0))
+    if (spent.has(`${encoded}:${code}`)) throw new Error("TOTP code already spent for this factor")
+    spent.add(`${encoded}:${code}`)
+    return code
   }
   const enrolTotp = async (jar: Jar) => {
     const enable = await req(host(), "/api/auth/two-factor/enable", { method: "POST", jar, headers: { ...json(0), origin: `http://${host()}` }, body: JSON.stringify({ password: PW }) })
@@ -5839,7 +5838,7 @@ describe("F4 audit", () => {
     try {
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
       const exportPath = `/v1/audit/export?${new URLSearchParams({ q: detailEmail })}`
-      const blocked = await postExport(exporterJar, exportPath, { method: "totp", code: unspentTotp(exporterSecret) })
+      const blocked = await postExport(exporterJar, exportPath, { method: "totp", code: unspentTotp(exporterSecret, "current") })
       expect(blocked.status).toBe(200)
       expect(await blocked.text()).not.toContain(marker)
     } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
@@ -5935,8 +5934,8 @@ describe("F4 audit", () => {
     try {
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
       // One unspent code serves every refused request and then the control, proving the refusals neither spent nor
-      // counted it. It stays valid for at least 60 s, the proof timeout (R-pr70-r4).
-      const code = unspentTotp(exporterSecret)
+      // counted it. It stays valid for at least 60 s, the proof timeout (R-pr70-r4, R-pr70-r6).
+      const code = unspentTotp(exporterSecret, "next")
       const before = await attempts()
       const yearCursor = Buffer.from(JSON.stringify(["0000-01-01T00:00:00.000000Z", "1"])).toString("base64url")
       const invalid: Array<[Record<string, string>, string]> = [

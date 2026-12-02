@@ -212,7 +212,7 @@ const maskEmails = (s: string) => {
 // run becomes `x`. A run with no `:` or `.` cannot hold an address and is skipped (hashes, hex ids).
 // False positives go the safe way (`std::fmt` -> `std:xmt`).
 const IP_RUN = /[0-9A-Fa-f:.]+/g
-const maskIp = (ip: string) => isIP(ip) === 4 ? `${ip.slice(0, ip.lastIndexOf("."))}.x` : `${ip.split(":", 1)[0]}:x`
+const maskIp = (ip: string) => (budget--, isIP(ip)) === 4 ? `${ip.slice(0, ip.lastIndexOf("."))}.x` : `${ip.split(":", 1)[0]}:x`
 const longestIp = (run: string, i: number) => {
   for (let len = Math.min(run.length - i, 45); len > 1; len--) {
     budget--
