@@ -14,6 +14,7 @@ const forms: Array<[string, string]> = [
   ["angle Name <a@x.io>", "angle Name <a***@x.io>"],
   ['quoted "devi+test"@nusantara.example', 'quoted "***@nusantara.example'],
   ['quoted-space "john doe"@x.io', "quoted-space \"***@x.io"],
+  ["single-quoted-space 'john doe'@x.io", "single-quoted-space '***@x.io"],
 ]
 
 test("audit PII masker covers IP and email forms in values, arrays and keys", () => {

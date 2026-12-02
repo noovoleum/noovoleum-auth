@@ -185,7 +185,7 @@ export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: stri
   return { kind: "rows", rows: rows.slice(0, 10_000) }
 }
 
-const QUOTED_EMAIL = /"[^"\r\n]+"@[^\s,;<>()"']+/g
+const QUOTED_EMAIL = /("[^"\r\n]+"|'[^'\r\n]+')@[^\s,;<>()"']+/g
 const EMAIL_TOKEN = /[^\s,;<>()"']+@[^\s,;<>()"']+/g
 const IPV4 = /(?<![\w.])((?:\d{1,3}\.){3}\d{1,3})([.,;:!?])?(?![\d.])/g
 const IPV6_TOKEN = /\[?[0-9A-Fa-f:.]+(?:%[A-Za-z0-9._-]+)?\]?/g
@@ -194,7 +194,7 @@ const maskEmailMatch = (token: string, quoted = false) => {
   const domain = token.slice(at + 1)
   if (at < 0 || !domain.includes(".")) return token
   if (token.slice(0, at).includes("*")) return token
-  if (quoted) return `"***@${domain}`
+  if (quoted) return `${token[0]!}***@${domain}`
   if (at === 0) return `***@${domain}`
   return `${token[0]!}***@${domain}`
 }
