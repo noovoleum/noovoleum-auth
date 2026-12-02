@@ -5748,7 +5748,9 @@ describe("F4 audit", () => {
     const width = `f4-width-${hex}`
     const sameAt = "2026-10-12T10:00:00.000003Z"
     const maxId = BigInt((await q<{ max: string | null }>(`select max(id)::text as max from acl_audit`))[0]!.max ?? "0")
-    const boundary = 10n ** BigInt(maxId.toString().length)
+    // The low id must be fresh: an all-nines max (9, 99, …) would collide, so step up one more power of ten.
+    let boundary = 10n ** BigInt(maxId.toString().length)
+    if (boundary - 1n <= maxId) boundary *= 10n
     for (const [id, part] of [[boundary - 1n, "low"], [boundary, "middle"], [boundary + 1n, "high"]] as const)
       await qa(`insert into acl_audit(id,at,actor,what,detail) overriding system value values($1,$2,$3,$4,$5)`, [id.toString(), sameAt, "user:f4-page", `${width}.${part}`, "{}"])
     const ids: string[] = []

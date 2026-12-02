@@ -189,11 +189,13 @@ const QUOTED_EMAIL = /("[^"\r\n]+"|'[^'\r\n]+')@[^\s,;<>()"']+/g
 const EMAIL_TOKEN = /[^\s,;<>()"']+@[^\s,;<>()"']+/g
 const IPV4 = /(?<![\w.])((?:\d{1,3}\.){3}\d{1,3})([.,;:!?])?(?![\d.])/g
 const IPV6_TOKEN = /\[?[0-9A-Fa-f:.]+(?:%[A-Za-z0-9._-]+)?\]?/g
+// Only the masker's own output (`***`, `x***`, `"***`) counts as already masked: `*` is valid in a real local part.
+const MASKED_LOCAL = /^[^@\s]?\*\*\*$/
 const maskEmailMatch = (token: string, quoted = false) => {
   const at = token.indexOf("@")
   const domain = token.slice(at + 1)
   if (at < 0 || !domain.includes(".")) return token
-  if (token.slice(0, at).includes("*")) return token
+  if (MASKED_LOCAL.test(token.slice(0, at))) return token
   if (quoted) return `${token[0]!}***@${domain}`
   if (at === 0) return `***@${domain}`
   return `${token[0]!}***@${domain}`
@@ -232,7 +234,7 @@ const hasUnmaskedIp = (s: string) => s.split(/[\s,;<>()"']+/).some((piece) => {
 })
 const hasUnmaskedEmail = (s: string) => s.split(/[\s,;<>()"']+/).some((piece) => {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(piece)) return false
-  return !piece.slice(0, piece.indexOf("@")).includes("*")
+  return !MASKED_LOCAL.test(piece.slice(0, piece.indexOf("@")))
 })
 const maskString = (s: string) => {
   const masked = s

@@ -80,7 +80,9 @@ function ExportDialog({ path, close }: { path: string; close: () => void }) {
         throw new Error(body.code === "step_up_failed" || body.code === "step_up_invalid" ? "That confirmation code was not accepted. Try again."
           : body.code === "step_up_required" ? "Confirm this action first."
           : body.code === "forbidden" ? "You are not allowed to export this audit log."
-          : body.code === "rate_limited" ? "Too many attempts. Wait before trying again."
+          : body.code === "step_up_rate_limit" ? "Too many attempts. Try again in five minutes."
+          : body.code === "step_up_locked" ? "Too many wrong tries. Send a new code."
+          : body.code === "step_up_replayed" ? "That authenticator code was already used. Wait for the next one."
           : "The export could not be prepared.")
       }
       const blob = await res.blob()
