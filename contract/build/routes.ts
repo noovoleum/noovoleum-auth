@@ -2,9 +2,9 @@
 //
 // Sources, in order: the pinned provider's endpoint table (server/auth.ts `auth.api`, every optional sign-in plugin
 // switched on so the table does not depend on the caller's env), its `disabledPaths`, the public listener's own routes
-// (`router.add` in server/main.ts; the loopback installer listener is not inventoried), the typed /v1 API
-// (shared/api.ts) and the engine's dispatch (server/engine.ts, listed by hand below: it is not statically routable).
-// The loopback-only installer and the SPA/static shell are not HTTP contract routes and are left out.
+// (`router.add` in server/main.ts), the typed /v1 API (shared/api.ts) and the engine's dispatch (server/engine.ts,
+// listed by hand below: it is not statically routable). Not inventoried: the loopback-only installer listener, the
+// SPA/static shell.
 //
 // Every row gets exactly one class from the table below. A route with no entry, a table entry that matches nothing,
 // a disabledPaths entry the provider no longer ships, or a public-alias row the bridge would not serve under /auth/*
@@ -38,7 +38,10 @@ const disabled = new Set((auth.options as { disabledPaths?: string[] }).disabled
 const methodsOf = (e: ProviderEndpoint) => (Array.isArray(e.options?.method) ? e.options.method : [e.options?.method ?? "GET"])
 
 // ---- 2. the bridge's own rules and routes (server/main.ts) -------------------------------------------
-const main = readFileSync(join(root, "server/main.ts"), "utf8").split("const Installer = HttpRouter.use")[0]!
+const INSTALLER = "const Installer = HttpRouter.use"
+const mainSource = readFileSync(join(root, "server/main.ts"), "utf8")
+if (!mainSource.includes(INSTALLER)) throw new Error(`server/main.ts: ${INSTALLER} marker missing (the loopback installer listener is cut off after it)`)
+const main = mainSource.split(INSTALLER)[0]!
 const between = (from: string, to: string) => {
   const a = main.indexOf(from), b = main.indexOf(to, a)
   if (a < 0 || b < 0) throw new Error(`server/main.ts: expected ${from} … ${to}`)
@@ -58,14 +61,17 @@ const typed = Object.values((Api as { groups: Record<string, { endpoints: Record
   .flatMap((g) => Object.values(g.endpoints)).map((e) => ({ method: e.method, path: e.path }))
 
 // ---- 4. classification table -------------------------------------------------------------------------
-// Provider routes (`/api/auth` + the provider path). The first matching rule wins.
+// Provider routes (`/api/auth` + the provider path). The first matching rule wins. A SERVER_ONLY endpoint is not
+// mounted on the provider's HTTP router at all (server-side API only); `server-only` is the nearest CONSOLE §5 class.
+// The last rule is the default for a provider route the alias rule does not allow: canonical host only. A provider
+// upgrade that adds routes therefore shows up as new `public-canonical` rows in the CI diff, to be reviewed there.
 const PROVIDER: [Class, (p: string, method: string) => boolean][] = [
   ["disabled", (p) => disabled.has(p)],
   ["server-only", (p) => provider.some((e) => e.path === p && e.options?.metadata?.SERVER_ONLY)],
   ["public-alias", (p, method) => isPublicAlias(p, method)],
   ["public-canonical", () => true],
 ]
-// Our routes: exact `METHOD path` keys. Patterns the bridge registers (`*`) expand to the concrete rows the handler serves.
+// Our routes: exact `METHOD path` keys (the concrete rows behind the bridge's `*` patterns included).
 const OURS: Record<string, Class> = {
   "GET /api/auth/jwks": "public-canonical", // our key table in front of the provider's /jwks
   // The four metadata URLs the bridge owns (server/main.ts METADATA; OIDC-PARITY §2.3), in front of the provider's.
@@ -108,8 +114,9 @@ const OURS: Record<string, Class> = {
 
 // ---- 5. assemble -------------------------------------------------------------------------------------
 // Engine rows are listed by hand (its dispatch is not statically routable), so each of their literal segments must
-// still occur in server/engine.ts: a renamed branch fails here instead of leaving a dead classification behind.
-const engineSource = readFileSync(join(root, "server/engine.ts"), "utf8")
+// still be compared against a path part in server/engine.ts (`p[...] === "x"` / `.includes(p[...])` on the same line);
+// a renamed branch fails here instead of leaving a dead classification behind. A comment mention does not count.
+const engineSource = readFileSync(join(root, "server/engine.ts"), "utf8").split("\n").filter((l) => /\bp\[/.test(l)).join("\n")
 const engineSegment = (path: string) => path.split("/").filter((s) => s && !s.startsWith(":")).slice(2) // drop "", "v1", "engine"
 const rows = new Map<string, Row>() // key: `METHOD path`; our routes in front of the provider's same-path ones
 const used = new Set<string>()
@@ -153,5 +160,5 @@ if (![...rows.values()].some((r) => r.class === "public-alias")) throw new Error
 
 const out = [...rows.values()].sort((a, b) => a.path.localeCompare(b.path) || a.method.localeCompare(b.method))
 writeFileSync(join(root, "contract/routes.json"), `${JSON.stringify(out, null, 2)}\n`)
-console.log(`routes: ${out.length} (${Object.fromEntries(CLASSES.map((c) => [c, out.filter((r) => r.class === c).length]))})`)
+console.log(`routes: ${out.length} (${CLASSES.map((c) => `${c}=${out.filter((r) => r.class === c).length}`).join(", ")})`)
 process.exit(0) // the provider's pg pool has no open connection; do not let anything keep the loop alive
