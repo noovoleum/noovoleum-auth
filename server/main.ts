@@ -17,7 +17,7 @@ import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect,
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { engine, stepUp, stepUpEmailCode } from "./engine.ts"
-import { auditCsv, auditFilterSummary, auditFilters, presentAudit, selectAuditExport, selectAuditPage } from "./audit-log.ts"
+import { auditCsv, auditFilters, auditReceipt, presentAudit, selectAuditExport, selectAuditPage } from "./audit-log.ts"
 import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
 import { createHash } from "node:crypto"
@@ -126,11 +126,15 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
       Effect.gen(function*() {
         const me = yield* requireCapability("auth:audit:read")
         const filters = yield* filterInput(query)
-        return yield* db(() => readSnapshot(async (c) => {
+        const result = yield* db(() => readSnapshot(async (c) => {
           const pii = await platformCapability(me.id, "auth:audit.pii:read", c)
-          const page = await selectAuditPage(c, filters)
-          return { items: page.items.map((row) => presentAudit(row, pii)), next: page.next }
+          const selected = await selectAuditPage(c, filters, undefined, pii)
+          if (selected.kind === "invalid") return selected
+          if (selected.kind !== "page") throw new Error("unexpected audit selection")
+          return { kind: "ok" as const, items: selected.items.map((row) => presentAudit(row, pii)), next: selected.next }
         }))
+        if (result.kind === "invalid") return yield* new InvalidRequest({ message: result.error.message, code: result.error.code })
+        return result
       }),
     orgAudit: ({ params, query }) =>
       Effect.gen(function*() {
@@ -140,10 +144,13 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           // Same authority as the org's member/role management (tenant owner/admin), or platform audit readers.
           if (!await tenantAdmin(me.id, params.orgId, c) && !await platformCapability(me.id, "auth:audit:read", c)) return null
           const pii = await platformCapability(me.id, "auth:audit.pii:read", c)
-          const page = await selectAuditPage(c, filters, params.orgId)
-          return { items: page.items.map((row) => presentAudit(row, pii)), next: page.next }
+          const selected = await selectAuditPage(c, filters, params.orgId, pii)
+          if (selected.kind === "invalid") return selected
+          if (selected.kind !== "page") throw new Error("unexpected audit selection")
+          return { kind: "ok" as const, items: selected.items.map((row) => presentAudit(row, pii)), next: selected.next }
         }))
         if (!page) return yield* new Forbidden({ message: "Organization owner, admin or platform audit reader only" })
+        if (page.kind === "invalid") return yield* new InvalidRequest({ message: page.error.message, code: page.error.code })
         return page
       }),
   }).handleRaw("appOverview", () => Effect.gen(function*() {
@@ -475,8 +482,8 @@ const signInCancel = (req: HttpServerRequest.HttpServerRequest) => db(async () =
   return HttpServerResponse.redirect(to.toString(), { status: 303, headers: { "cache-control": "no-store" } })
 })
 
-const webProblem = (status: number, code: string, detail = code) =>
-  Response.json({ type: "about:blank", title: detail, status, code, detail }, { status, headers: { "content-type": "application/problem+json", "cache-control": "no-store" } })
+const webProblem = (status: number, code: string, detail = code, headers: Record<string, string> = {}) =>
+  Response.json({ type: "about:blank", title: detail, status, code, detail }, { status, headers: { "content-type": "application/problem+json", "cache-control": "no-store", ...(status === 401 && { "www-authenticate": `Bearer realm="noovoleum-auth", error="invalid_token"` }), ...headers } })
 const smallJson = async (r: Request) => {
   const reader = r.body?.getReader()
   if (!reader) return {}
@@ -502,7 +509,7 @@ const smallJson = async (r: Request) => {
  *  not GET. The capability, live session and target scope are rechecked in the transaction that writes audit.exported. */
 const auditExport = async (web: Request, orgId?: string) => {
   try {
-    if (web.method === "GET") return new Response(null, { status: 405, headers: { allow: "POST", "cache-control": "no-store" } })
+    if (web.method === "GET") return webProblem(405, "method_not_allowed", "POST required", { allow: "POST" })
     if (web.method !== "POST") return webProblem(404, "not_found")
     if (web.headers.get("origin") !== origin) throw new ManifestError(403, "invalid_origin")
     const { active } = await auth.api.noovLiveSession({ headers: web.headers })
@@ -520,9 +527,12 @@ const auditExport = async (web: Request, orgId?: string) => {
           throw new ManifestError(403, "forbidden", "Organization owner, admin or platform audit reader only")
         await verify(c)
         const pii = await platformCapability(active.user.id, "auth:audit.pii:read", c)
-        const rows = await selectAuditExport(c, filters, orgId)
+        const selected = await selectAuditExport(c, filters, orgId, pii)
+        if (selected.kind === "invalid") throw selected.error
+        if (selected.kind !== "rows") throw new Error("unexpected audit selection")
+        const rows = selected.rows
         await c.query(`insert into acl_audit(actor,what,detail) values($1,'audit.exported',$2)`, [`user:${active.user.id}`,
-          JSON.stringify({ ...(orgId && { orgId }), filters: auditFilterSummary(filters), rowCount: rows.length })])
+          JSON.stringify(auditReceipt(filters, orgId, rows.length))])
         const csv = auditCsv(rows, pii)
         await c.query("commit")
         return new Response(csv, { headers: {

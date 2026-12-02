@@ -87,7 +87,7 @@ jobs:
       - name: Isolated server unit suites
         run: |
           set -euo pipefail
-          for file in test/db-config.test.ts test/federation.test.ts test/registry.test.ts test/wakeup.test.ts test/ui-app-icon.test.tsx; do
+          for file in test/db-config.test.ts test/federation.test.ts test/registry.test.ts test/wakeup.test.ts test/ui-app-icon.test.tsx test/audit-log.test.ts; do
             timeout 120 bun test "$file"
           done
       - name: Validate approvals draft documentation

@@ -2,7 +2,7 @@ import { useAtomValue } from "@effect/atom-react"
 import { useInfiniteQuery } from "@tanstack/react-query"
 import { AsyncResult } from "effect/reactivity"
 import { ChevronDown, Download, Eraser, FileClock, Search, ShieldCheck } from "lucide-react"
-import { Fragment, useMemo, useState, type ChangeEvent } from "react"
+import { useMemo, useState, type ChangeEvent } from "react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -32,14 +32,27 @@ const toWords = (what: string) => LABEL[what] ?? what.split(/[.:_-]+/).filter(Bo
 const tone = (what: string): "destructive" | "secondary" | "outline" => what.includes("denied") || what.includes("failed") || what.includes("locked") || what.includes("removed") || what.includes("revoked") ? "destructive"
   : what.includes("export") ? "secondary" : "outline"
 
+const localDateInstant = (date: string, end: boolean) => {
+  const [y, m, d] = date.split("-").map(Number)
+  if (!y || !m || !d) return date
+  const at = new Date(y, m - 1, d + (end ? 1 : 0))
+  if (end) at.setMilliseconds(at.getMilliseconds() - 1)
+  return at.toISOString()
+}
 const qs = (filters: Filters, before?: string) => {
   const p = new URLSearchParams()
-  for (const [k, v] of Object.entries(filters)) if (v.trim()) p.set(k, v.trim())
+  for (const [k, v] of Object.entries(filters)) {
+    const value = v.trim()
+    if (!value) continue
+    p.set(k, (k === "from" || k === "to") ? localDateInstant(value, k === "to") : value)
+  }
   p.set("limit", "50")
   if (before) p.set("before", before)
   const s = p.toString()
   return s ? `?${s}` : ""
 }
+const timeFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" })
+const formatTime = (at: string) => timeFormat.format(new Date(at))
 
 function ExportDialog({ path, close }: { path: string; close: () => void }) {
   const me = useMe()
@@ -127,10 +140,10 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
     <form className="grid grid-cols-1 gap-3 rounded-xl border bg-card p-3 sm:grid-cols-2 lg:grid-cols-3" onSubmit={(e) => { e.preventDefault(); setFilters(draft) }}>
       <div className="space-y-1"><Label htmlFor="audit-from">From</Label><Input id="audit-from" className="pointer-coarse:h-11" type="date" value={draft.from} onChange={set("from")} /></div>
       <div className="space-y-1"><Label htmlFor="audit-to">To</Label><Input id="audit-to" className="pointer-coarse:h-11" type="date" value={draft.to} onChange={set("to")} /></div>
-      <div className="space-y-1"><Label htmlFor="audit-actor">Actor</Label><Input id="audit-actor" className="pointer-coarse:h-11" maxLength={200} value={draft.actor} onChange={set("actor")} placeholder="user:… or email" /></div>
+      <div className="space-y-1"><Label htmlFor="audit-actor">Actor</Label><Input id="audit-actor" className="pointer-coarse:h-11" maxLength={200} value={draft.actor} onChange={set("actor")} placeholder="user:…" /></div>
       <div className="space-y-1"><Label htmlFor="audit-action">Action prefix</Label><Input id="audit-action" className="pointer-coarse:h-11" maxLength={128} value={draft.action} onChange={set("action")} placeholder="member." /></div>
-      <div className="space-y-1"><Label htmlFor="audit-q">Search</Label><Input id="audit-q" className="pointer-coarse:h-11" maxLength={100} value={draft.q} onChange={set("q")} placeholder="Text in action or detail" /></div>
-      <div className="flex items-end gap-2"><Button type="submit" className="pointer-coarse:h-11"><Search />Apply</Button><Button type="button" variant="ghost" className="pointer-coarse:h-11 pointer-coarse:px-3" aria-label="Clear filters" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}><Eraser /></Button></div>
+      <div className="space-y-1"><Label htmlFor="audit-q">Search</Label><Input id="audit-q" className="pointer-coarse:h-11" maxLength={100} value={draft.q} onChange={set("q")} placeholder="Text in action" /></div>
+      <div className="col-span-full flex justify-end gap-2 border-t pt-3"><Button type="button" variant="ghost" className="pointer-coarse:h-11" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}><Eraser />Clear</Button><Button type="submit" className="pointer-coarse:h-11"><Search />Apply</Button></div>
     </form>
 
     {query.isError && rows.length === 0 && <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm">
@@ -142,28 +155,43 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
       <p className="mt-1 text-sm text-muted-foreground">{shownFilters.length ? "Try widening the dates or clearing part of the filter." : orgId ? "Access-control changes for this organization will appear here." : "Access-control changes will appear here."}</p>
       {shownFilters.length > 0 && <Button className="mt-4 pointer-coarse:h-11" variant="secondary" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}>Clear filters</Button>}
     </div>}
-    {query.isSuccess && rows.length > 0 && <>
-      <div className="overflow-x-auto rounded-lg border bg-card">
-        <Table className="min-w-[680px]">
-          <TableHeader><TableRow><TableHead>Time</TableHead><TableHead>Actor</TableHead><TableHead>Action</TableHead><TableHead>Detail</TableHead></TableRow></TableHeader>
+    {(query.isSuccess || rows.length > 0) && rows.length > 0 && <>
+      <div className="space-y-3 sm:hidden">
+        {rows.map((row, i) => {
+          const key = `${row.at}:${row.actor}:${row.what}:${i}`
+          const detail = JSON.stringify(row.detail ?? null, null, 2)
+          const open = expanded.has(key)
+          const detailId = `audit-detail-card-${i}`
+          return <article key={key} data-audit-row={row.what} className="rounded-lg border bg-card p-3">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm"><time className="tabular-nums text-muted-foreground">{formatTime(row.at)}</time><span aria-hidden="true">·</span><span className="min-w-0 flex-1 truncate font-medium" title={row.actor}>{row.actor}</span></div>
+            <div className="mt-2"><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge><div className="mt-1 font-mono text-xs text-muted-foreground">{row.what}</div></div>
+            <button type="button" data-detail-toggle aria-expanded={open} aria-controls={detailId} aria-label={`Details for ${toWords(row.what)}`} onClick={() => toggle(key)} className="mt-2 inline-flex min-h-11 w-full items-center gap-1 py-2 text-sm text-muted-foreground hover:text-foreground">
+              <ChevronDown className={cn("size-4 shrink-0 transition-transform", open && "rotate-180")} /><span className="min-w-0 flex-1 truncate font-mono text-xs">{detail.replace(/\s+/g, " ")}</span>
+            </button>
+            {open && <pre id={detailId} className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-2 font-mono text-xs">{detail}</pre>}
+          </article>
+        })}
+      </div>
+      <div className="overflow-x-auto rounded-lg border bg-card max-sm:hidden">
+        <Table className="w-full table-fixed">
+          <TableHeader><TableRow><TableHead className="w-48">Time</TableHead><TableHead className="w-48">Actor</TableHead><TableHead className="w-44">Action</TableHead><TableHead>Detail</TableHead></TableRow></TableHeader>
           <TableBody>
             {rows.map((row, i) => {
               const key = `${row.at}:${row.actor}:${row.what}:${i}`
               const detail = JSON.stringify(row.detail ?? null, null, 2)
               const open = expanded.has(key)
-              return <Fragment key={key}>
-                <TableRow>
-                  <TableCell className="whitespace-nowrap tabular-nums">{new Date(row.at).toLocaleString()}</TableCell>
-                  <TableCell className="max-w-56 truncate font-medium" title={row.actor}>{row.actor}</TableCell>
-                  <TableCell><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge></TableCell>
-                  <TableCell>
-                    <button type="button" aria-expanded={open} onClick={() => toggle(key)} className="inline-flex max-w-full items-center gap-1 text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:py-2">
-                      <ChevronDown className={cn("size-4 transition-transform", open && "rotate-180")} /><span className="max-w-72 truncate font-mono text-xs">{detail.replace(/\s+/g, " ")}</span>
-                    </button>
-                  </TableCell>
-                </TableRow>
-                {open && <TableRow><TableCell colSpan={4} className="bg-muted/40"><pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words p-2 font-mono text-xs">{detail}</pre></TableCell></TableRow>}
-              </Fragment>
+              const detailId = `audit-detail-table-${i}`
+              return <TableRow key={key} data-audit-row={row.what}>
+                <TableCell className="whitespace-nowrap tabular-nums">{formatTime(row.at)}</TableCell>
+                <TableCell className="max-w-0 truncate font-medium" title={row.actor}>{row.actor}</TableCell>
+                <TableCell><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge><div className="mt-1 truncate font-mono text-xs text-muted-foreground">{row.what}</div></TableCell>
+                <TableCell className="max-w-0 w-full">
+                  <button type="button" data-detail-toggle aria-expanded={open} aria-controls={detailId} aria-label={`Details for ${toWords(row.what)}`} onClick={() => toggle(key)} className="inline-flex w-full max-w-full items-center gap-1 text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:py-2">
+                    <ChevronDown className={cn("size-4 shrink-0 transition-transform", open && "rotate-180")} /><span className="min-w-0 flex-1 truncate font-mono text-xs">{detail.replace(/\s+/g, " ")}</span>
+                  </button>
+                  {open && <pre id={detailId} className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-2 font-mono text-xs">{detail}</pre>}
+                </TableCell>
+              </TableRow>
             })}
           </TableBody>
         </Table>

@@ -34,7 +34,7 @@ ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovol
       "orgs": [ORG], "platformOwner": True, "auditRead": True, "auditExport": True, "auditPiiRead": False,
       "appRead": True, "orgRead": True, "userRead": True, "sessionRead": True, "mfaEnabled": False, "authenticator": False}
 ROWS = [
-    {"at": "2026-11-24T09:12:00Z", "actor": "r***@noovoleum.example", "what": "member.role", "detail": {"orgId": "nusantara", "email": "b***@nusantara.example", "role": "dispatcher", "note": "changed from 198.51.100.x"}},
+    {"at": "2026-11-24T09:12:00Z", "actor": "user:devi", "what": "member.role", "detail": {"orgId": "nusantara", "email": "b***@nusantara.example", "role": "dispatcher", "note": "changed from 198.51.100.x"}},
     {"at": "2026-11-24T08:40:00Z", "actor": "user:raisal", "what": "invitation.create", "detail": {"orgId": "nusantara", "email": "s***@nusantara.example", "role": "member"}},
     {"at": "2026-11-23T16:05:00Z", "actor": "user:devi", "what": "app.registered", "detail": {"orgId": "nusantara", "app": "nexus", "client": "nexus-web"}},
 ]
@@ -93,7 +93,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                  headers={"content-disposition": 'attachment; filename="system-audit.csv"'},
                                  body='id,at,actor,what,detail\n"3","2026-11-24T09:12:00Z","r***@noovoleum.example","member.role","{}"\n')
 
+            page.route("**/api/auth/organization/get-full-organization?*", lambda r: r.fulfill(json={**ORG, "members": []}))
+            page.route("**/api/auth/organization/list-roles?*", lambda r: r.fulfill(json=[]))
+            page.route("**/v1/orgs/*/audit**", audit)
             page.route("**/v1/audit**", lambda r: export_csv(r) if urlsplit(r.request.url).path.endswith("/audit/export") else audit(r))
+
+            def event_row(what):
+                return page.locator(f'[data-audit-row="{what}"]:visible').first
 
             def shot(name):
                 page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running')")
@@ -103,40 +109,57 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             page.goto(origin + "/audit")
             expect(page.get_by_role("heading", name="Audit log", exact=True)).to_be_visible()
-            expect(page.get_by_text("Member role changed", exact=True)).to_be_visible()
-            expect(page.get_by_text("Invitation sent", exact=True)).to_be_visible()
+            expect(event_row("member.role")).to_be_visible()
+            expect(event_row("invitation.create")).to_be_visible()
             expect(page.get_by_role("button", name="Export CSV", exact=True)).to_be_visible()
             assert "limit=50" in requests[-1]
 
-            # Keyset load-more appends the cursor page instead of replacing the table.
+            # A failed keyset page keeps already-loaded rows visible and offers inline retry.
+            state["fail"] = True
             page.get_by_role("button", name="Load more", exact=True).click()
-            expect(page.get_by_text("App registered", exact=True)).to_be_visible()
-            expect(page.get_by_text("Member role changed", exact=True)).to_be_visible()
+            expect(page.get_by_role("alert").filter(has_text="Couldn’t load more audit activity")).to_be_visible()
+            expect(event_row("member.role")).to_be_visible()
+            state["fail"] = False
+            page.get_by_role("alert").filter(has_text="Couldn’t load more audit activity").get_by_role("button", name="Retry", exact=True).click()
+
+            # Keyset load-more appends the cursor page instead of replacing the table.
+            expect(event_row("app.registered")).to_be_visible()
+            expect(event_row("member.role")).to_be_visible()
             assert "before=cursor-2" in requests[-1], requests[-1]
             shot("main")
 
-            # Expandable detail JSON.
-            detail_button = page.locator("button[aria-expanded]").first
+            # Expandable detail JSON on the row named by its visible action; the header scope popover stays closed.
+            row = page.locator('[data-audit-row="member.role"]:visible').first
+            detail_button = row.locator("[data-detail-toggle]")
             detail_button.click()
             expect(detail_button).to_have_attribute("aria-expanded", "true")
-            expect(page.get_by_text('"role": "dispatcher"')).to_be_visible()
-            expect(page.get_by_text("b***@nusantara.example")).to_be_visible()
+            expect(row.locator("pre")).to_be_visible()
+            expect(row.get_by_text('"role": "dispatcher"')).to_be_visible()
+            expect(row.get_by_text("b***@nusantara.example")).to_be_visible()
+            expect(row.get_by_text("member.role", exact=True)).to_be_visible()
+            expect(page.get_by_label("Switch organization", exact=False)).to_have_attribute("aria-expanded", "false")
             shot("detail")
 
             # Filters are applied as query parameters and can be cleared.
             page.get_by_label("Action prefix", exact=True).fill("member.")
-            page.get_by_label("Actor", exact=True).fill("r***@noovoleum.example")
+            page.get_by_label("Actor", exact=True).fill("user:devi")
             page.get_by_role("button", name="Apply", exact=True).click()
-            expect(page.get_by_text("Invitation sent", exact=True)).to_have_count(0)
-            expect(page.get_by_text("Member role changed", exact=True)).to_be_visible()
+            expect(event_row("invitation.create")).to_have_count(0)
+            expect(event_row("member.role")).to_be_visible()
             latest = urlsplit(requests[-1]).query
             assert "action=member." in latest and "actor=" in latest and "before=" not in latest, latest
+            page.get_by_label("From", exact=True).fill("2026-11-23")
+            page.get_by_label("To", exact=True).fill("2026-11-24")
+            page.get_by_role("button", name="Apply", exact=True).click()
+            converted = {k: v[0] for k, v in parse_qs(urlsplit(requests[-1]).query).items()}
+            assert "T" in converted["from"] and converted["from"].endswith("Z"), converted
+            assert "T" in converted["to"] and converted["to"].endswith("Z"), converted
             page.get_by_label("Search", exact=True).fill("nothing-matches-this")
             page.get_by_role("button", name="Apply", exact=True).click()
             expect(page.get_by_text("No matching audit events", exact=True)).to_be_visible()
             shot("empty")
-            page.get_by_role("button", name="Clear filters", exact=True).last.click()
-            expect(page.get_by_text("Member role changed", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Clear", exact=True).last.click()
+            expect(event_row("member.role")).to_be_visible()
 
             # Error state is explicit and retryable.
             state["fail"] = True
@@ -145,7 +168,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("alert").filter(has_text="Couldn’t load audit activity")).to_be_visible()
             state["fail"] = False
             page.get_by_role("button", name="Retry", exact=True).click()
-            expect(page.get_by_text("Member role changed", exact=True)).to_be_visible()
+            expect(event_row("member.role")).to_be_visible()
 
             # Export is a stepped-up POST carrying the frozen filters; the CSV is downloaded by the browser.
             page.get_by_label("Action prefix", exact=True).fill("member.")
@@ -155,12 +178,24 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("The CSV keeps the filters on this page.", exact=False)).to_be_visible()
             page.get_by_role("button", name="Send code", exact=True).click()
             assert mailed == ["POST"]
-            page.get_by_label("Email code", exact=True).press_sequentially(CODE)
+            with page.expect_download() as download_info:
+                page.get_by_label("Email code", exact=True).press_sequentially(CODE)
+            download = download_info.value
+            assert download.suggested_filename == "system-audit.csv"
+            with open(download.path(), "rb") as f:
+                assert f.readline().decode().strip() == "id,at,actor,what,detail"
             expect(page.get_by_role("heading", name="Confirm export", exact=True)).to_have_count(0)
             assert exports, "export was not requested"
             assert exports[-1]["method"] == "POST" and exports[-1]["body"] == {"method": "email", "code": CODE}, exports
             assert "action=member." in exports[-1]["url"] and "before=" not in exports[-1]["url"], exports[-1]["url"]
             shot("export-complete")
+
+            # The same component drives organization audit.
+            page.goto(origin + "/orgs/nusantara/audit")
+            expect(page.get_by_role("heading", name="Audit log", exact=True)).to_be_visible()
+            expect(event_row("member.role")).to_be_visible()
+            assert any("/v1/orgs/nusantara/audit" in url for url in requests), requests
+            shot("org-main")
 
             assert not errors, errors
             context.close()
