@@ -4,8 +4,8 @@
 // switched on so the table does not depend on the caller's env), its `disabledPaths` (plus the open-api plugin's
 // disableDefaultReference, which removes /reference the same way), the public listener's own routes
 // (`router.add` in server/main.ts), the typed /v1 API (shared/api.ts) and the engine's dispatch (server/engine.ts,
-// listed by hand below: it is not statically routable). Not inventoried: the loopback-only installer listener, the
-// SPA/static shell.
+// listed by hand below: it is not statically routable), and the static/SPA shell (`GET /*`, HttpStaticServer with
+// spa: true; asserted present). Not inventoried: the loopback-only installer listener.
 //
 // Every row gets exactly one class from the table below. A route with no entry, a table entry that matches nothing,
 // a disabledPaths entry the provider no longer ships, or a public-alias row the bridge would not serve under /auth/*
@@ -161,6 +161,10 @@ for (const e of provider) for (const method of methodsOf(e)) {
   const klass = PROVIDER.find(([, when]) => when(e.path, method))![0]
   put(key, klass)
 }
+// Static assets and the SPA shell: every other GET on any host the ingress routes here. It carries no authority (each
+// API the shell calls is a row above), so it sits with the canonical public pages.
+if (!/HttpStaticServer\.layer\(\{[^}]*spa: true/.test(mainSource)) throw new Error("server/main.ts: static SPA mount missing or changed")
+put("GET /*", "public-canonical")
 const dead = Object.keys(OURS).filter((key) => !used.has(key))
 if (dead.length) throw new Error(`classification matches no route: ${dead.join(", ")}`)
 for (const p of disabled) if (!provider.some((e) => e.path === p)) throw new Error(`disabledPaths names a route the provider does not ship: ${p}`)

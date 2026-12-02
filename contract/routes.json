@@ -11,6 +11,11 @@
   },
   {
     "method": "GET",
+    "path": "/*",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
     "path": "/api/auth/.well-known/oauth-authorization-server",
     "class": "public-canonical"
   },

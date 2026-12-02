@@ -40,8 +40,10 @@ def check_workflows(ci, dev, prod):
     assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in ci
     assert ci.index('generated.py snapshot') < ci.index('bun install')
     # CONSOLE §5 route inventory gate: regenerate, then refuse any diff, in server-web after its install.
-    routes_gate = 'bun contract/build/routes.ts\n          git diff --exit-code contract/routes.json\n'
-    assert ci.count(routes_gate) == 1 and ci.index('Install full repository') < ci.index(routes_gate) < ci.index('Typecheck full server and web')
+    routes_gate = ('      - name: Route inventory is current\n        run: |\n          set -euo pipefail\n'
+                   '          bun contract/build/routes.ts\n          git diff --exit-code contract/routes.json\n'
+                   '      - name: Typecheck full server and web\n')
+    assert ci.count(routes_gate) == 1 and ci.count('contract/build/routes.ts') == 1 and ci.index('Install full repository') < ci.index(routes_gate)
     for name in ('consumers', 'server-web', 'server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})', 'container (${{ matrix.arch }})', 'hygiene'):
         assert 'name: ' + name in ci
     assert re.search(r'(?m)^        include:\n          - arch: arm64\n            runner: ubuntu-24.04-arm\n', ci)
