@@ -6404,7 +6404,8 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
       { name: "Bad", redirects: ["http://127.0.0.1/cb"], resources: [`${ORIGIN}/v1/decisions`] },
       { name: "Bad", redirects: ["http://127.0.0.1/cb"], dpopBoundAccessTokens: true },
     ]) expect((await call("nexus", "/agent-clients", "POST", body)).status).toBe(400)
-    for (const redirects of [[], ["http://localhost:3000/cb"], ["http://user@127.0.0.1/cb"], ["http://127.0.0.1/cb#frag"], ["http://127.1/cb"], ["http://192.168.1.20/cb"], ["custom://cb"], ["https://localhost/cb"], ["https://user@agent.example/cb"], ["https://agent.example/cb#frag"]])
+    for (const redirects of [[], ["http://localhost:3000/cb"], ["http://user@127.0.0.1/cb"], ["http://127.0.0.1/cb#frag"], ["http://127.1/cb"], ["http://192.168.1.20/cb"], ["custom://cb"], ["https://localhost/cb"], ["https://user@agent.example/cb"], ["https://agent.example/cb#frag"],
+      ["http://127.0.0.2/cb"], ["http://0x7f.1/cb"], ["http://0177.0.0.1/cb"], ["http://2130706433/cb"], ["http://[::ffff:127.0.0.1]/cb"], ["http://127.0.0.1./cb"], ["http://127.0.0.1:/cb"], ["http://127.0.0.1:0/cb"], ["http://127.0.0.1:65536/cb"], ["HTTP://127.0.0.1/cb"], ["http://127.0.0.1/cb "]])
       expect((await call("nexus", "/agent-clients", "POST", { name: "Bad redirect", redirects })).status).toBe(400)
     const staff = await signIn(host, "staff@agrinas.test")
     expect((await call("nexus", "/agent-clients", "POST", { name: "Forbidden", redirects: ["http://127.0.0.1/cb"] }, staff)).status).toBe(403)
@@ -6466,6 +6467,14 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
         expect([redirect, r.status, r.url?.searchParams.get("code") ?? null]).toEqual([redirect, 400, null])
       }
     } finally { await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [made.client_id, JSON.stringify(original)]) }
+
+    // The guard now applies to legacy non-agent rows too: even an exact stored https localhost redirect is refused.
+    const nexusRedirects = (await q(`select "redirectUris" from "oauthClient" where "clientId"=$1`, [nexus.id]))[0].redirectUris
+    await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [nexus.id, JSON.stringify(["https://localhost:8443/cb"])])
+    try {
+      const r = await req(A_HOST, `/api/auth/oauth2/authorize?${authorizeQs({ ...nexus, redirect: "https://localhost:8443/cb" }, pkce().challenge)}`, { jar, headers: { accept: "application/json" } })
+      expect(r.status).toBe(400)
+    } finally { await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [nexus.id, JSON.stringify(nexusRedirects)]) }
   })
 
   test("C4: session end, terminal client disable, consent storage and refresh-family replay use existing revocation only", async () => {
@@ -6484,13 +6493,17 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     const ended = await refresh(c, issued.refresh_token)
     expect([ended.status, ended.body.error]).toEqual([400, "invalid_grant"])
 
-    // Refresh replay revokes the family: neither the replayed old token nor the rotated replacement works again.
+    // Refresh replay keeps the provider's duplicate-response grace: an immediate retry succeeds, while replay after
+    // the provider's reuse window is refused there (agent clients use the same semantics as every other client).
     const replayJar = await signIn(A_HOST, "staff@agrinas.test")
     const first = await agentLogin(replayJar, c)
     const rotated = await refresh(c, first.refresh_token)
     expect([rotated.status, typeof rotated.body.refresh_token]).toEqual([200, "string"])
-    expect((await refresh(c, first.refresh_token)).status).not.toBe(200)
-    expect((await refresh(c, rotated.body.refresh_token)).status).not.toBe(200)
+    const immediate = await refresh(c, first.refresh_token)
+    expect([immediate.status, immediate.body.error]).toEqual([200, undefined])
+    await qa(`update "oauthRefreshToken" set "rotatedAt"=now()-interval '11 seconds', "rotationReplayExpiresAt"=now()-interval '1 second' where token=$1`, [createHash("sha256").update(first.refresh_token).digest("base64url")])
+    const outside = await refresh(c, first.refresh_token)
+    expect([outside.status, outside.body.error]).toEqual([400, "invalid_grant"])
 
     // Disable is terminal. A code issued before disable cannot be redeemed afterwards; refresh is dead; PATCH cannot re-enable.
     const disabledJar = await signIn(A_HOST, "staff@agrinas.test")

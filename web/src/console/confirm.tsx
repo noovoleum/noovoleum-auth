@@ -21,11 +21,13 @@ type ConfirmButtonProps = Omit<ComponentProps<typeof Button>, "type" | "onClick"
   confirmText?: string
   /** Shown in the type dialog; announced with hold/double. */
   description?: string
+  /** Type mode: an action failure rendered inside the still-open dialog. */
+  error?: string
   onConfirm: () => Promise<void> | void
   destructive?: boolean
 }
 
-export function ConfirmButton({ label, mode, confirmText, description, onConfirm, destructive, disabled, variant, size, className, ...props }: ConfirmButtonProps) {
+export function ConfirmButton({ label, mode, confirmText, description, error, onConfirm, destructive, disabled, variant, size, className, ...props }: ConfirmButtonProps) {
   const [busy, setBusy] = useState(false)
   const [holding, setHolding] = useState(false)
   const [armed, setArmed] = useState(false)
@@ -140,6 +142,7 @@ export function ConfirmButton({ label, mode, confirmText, description, onConfirm
         <label className="block text-sm font-medium">Type <span className="font-mono">{target}</span> to confirm
           <Input value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} className="mt-1.5 font-mono" />
         </label>
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>
           <AlertDialogClose disabled={disabled || typed !== target} action={() => (disabled || typed !== target ? undefined : onConfirm())}

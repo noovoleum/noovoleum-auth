@@ -94,3 +94,26 @@ func TestVectors(t *testing.T) {
 		})
 	}
 }
+
+func TestProtectedResourceMetadataURL(t *testing.T) {
+	for _, tc := range []struct{ audience, metadata string }{
+		{"https://mcp.example/api", "https://mcp.example/.well-known/oauth-protected-resource/api"},
+		{"https://mcp.example/api?x=1", "https://mcp.example/.well-known/oauth-protected-resource/api?x=1"},
+		{"https://mcp.example:443/api", "https://mcp.example/.well-known/oauth-protected-resource/api"},
+		{"HTTPS://MCP.EXAMPLE/api", "https://mcp.example/.well-known/oauth-protected-resource/api"},
+	} {
+		got, err := ProtectedResourceMetadataURL(tc.audience)
+		if err != nil || got != tc.metadata {
+			t.Fatalf("ProtectedResourceMetadataURL(%q)=%q,%v want %q", tc.audience, got, err, tc.metadata)
+		}
+	}
+	for _, audience := range []string{"https://mcp.example/api#frag", "https://user@mcp.example/api", "https://@mcp.example/api"} {
+		if got, err := ProtectedResourceMetadataURL(audience); err == nil {
+			t.Fatalf("ProtectedResourceMetadataURL(%q)=%q,nil want rejection", audience, got)
+		}
+		recorder := httptest.NewRecorder()
+		if err := WriteUnauthorized(recorder, audience); err == nil {
+			t.Fatalf("WriteUnauthorized(%q) succeeded", audience)
+		}
+	}
+}
