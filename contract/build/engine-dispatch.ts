@@ -276,22 +276,20 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
     visit(node)
   }
 
+  // A response is success evidence only when its status is absent (200) or a numeric literal under 400. Any other
+  // explicit status (a ternary, a variable, 4xx/5xx) is refused as evidence rather than evaluated.
+  const literalStatus = (status: ts.Node | undefined) => !status ? 200 : ts.isNumericLiteral(status) ? Number(status.text) : undefined
   const statusOf = (expression: ts.Expression): number | undefined => {
-    const unwrapped = ts.isParenthesizedExpression(expression) || ts.isAwaitExpression(expression) ? expression.expression : expression
+    const unwrapped = unwrap(expression)
     if (ts.isNewExpression(unwrapped) && ts.isIdentifier(unwrapped.expression) && unwrapped.expression.text === "Response") {
-      const status = unwrapped.arguments?.[1]
-      if (!status) return 200
-      if (ts.isObjectLiteralExpression(status)) {
-        const property = status.properties.find((item) => ts.isPropertyAssignment(item) && item.name.getText(sourceFile) === "status")
-        if (property && ts.isPropertyAssignment(property) && ts.isNumericLiteral(property.initializer)) return Number(property.initializer.text)
-      }
-      return 200
+      const init = unwrapped.arguments?.[1]
+      if (!init) return 200
+      if (!ts.isObjectLiteralExpression(init)) return undefined
+      const property = init.properties.find((item) => item.name?.getText(sourceFile) === "status")
+      if (!property) return init.properties.some((item) => !ts.isPropertyAssignment(item)) ? undefined : 200
+      return ts.isPropertyAssignment(property) ? literalStatus(property.initializer) : undefined
     }
-    if (ts.isCallExpression(unwrapped) && ["reply", "respond"].includes(callName(unwrapped))) {
-      const status = unwrapped.arguments[1]
-      if (!status) return 200
-      if (ts.isNumericLiteral(status)) return Number(status.text)
-    }
+    if (ts.isCallExpression(unwrapped) && ["reply", "respond"].includes(callName(unwrapped))) return literalStatus(unwrapped.arguments[1])
     return undefined
   }
 
@@ -306,7 +304,7 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
     while (ts.isParenthesizedExpression(unwrapped) || ts.isAwaitExpression(unwrapped) || ts.isAsExpression(unwrapped)) unwrapped = unwrapped.expression
     if (ts.isCallExpression(unwrapped) && ["reply", "respond"].includes(callName(unwrapped)) && unwrapped.arguments.some((argument) => containsWrapperCall(argument))) return undefined
     const status = statusOf(unwrapped)
-    return status !== undefined && !FAILURE.test(String(status)) ? unwrapped.getText(sourceFile).slice(0, 120) : undefined
+    return status !== undefined && status < 400 ? unwrapped.getText(sourceFile).slice(0, 120) : undefined
   }
 
   // Path segments read by the parts of `node` that actually run: the skipped side of a short-circuit or ternary reads nothing.
@@ -384,36 +382,17 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
     }
   }
 
-  // The one supported forwarding: `return await consumer(r, p, u)` in engine itself, with engine's own request, path and
-  // URL bindings and consumer's matching parameters. Anything else would make the checker guess the callee's arguments.
+  // The one supported forwarding is engine's exact prologue: PROLOGUE as the first statement of the try directly in
+  // engine's body, FORWARD immediately after it, and no earlier statement touching r, p, u or consumer. Any other shape is
+  // refused rather than modelled (no mutation or alias analysis).
   const supportedForward = (node: ts.CallExpression) => {
-    if (scanningConsumer || pathVariable !== "p" || !consumer) return false
-    if (!ts.isAwaitExpression(node.parent) || !ts.isReturnStatement(node.parent.parent)) return false
-    let owner: ts.Node = node.parent
-    while (!ts.isFunctionLike(owner)) owner = owner.parent
-    if (owner !== fn) return false
-    const names = (params: ts.NodeArray<ts.ParameterDeclaration>) => params.map((param) => param.name.getText(sourceFile)).join(",")
-    if (node.arguments.map((argument) => argument.getText(sourceFile)).join(",") !== "r,p,u" || names(fn.parameters).split(",")[0] !== "r" || names(consumer.parameters) !== "r,parts,u") return false
-    const declarations = new Map<string, ts.VariableDeclaration[]>()
-    let rebound = false
-    const MUTATORS = new Set(["push", "pop", "shift", "unshift", "splice", "reverse", "sort", "fill", "copyWithin"])
-    const visit = (current: ts.Node) => {
-      if (current !== fn && ts.isFunctionLike(current)) return
-      if (ts.isVariableDeclaration(current) && ts.isIdentifier(current.name)) declarations.set(current.name.text, [...(declarations.get(current.name.text) ?? []), current])
-      // `r = …`, `p[0] = …`, `p.shift()`: the forwarded values would no longer be the request's.
-      if (ts.isBinaryExpression(current) && current.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && current.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-        const target = ts.isElementAccessExpression(current.left) || ts.isPropertyAccessExpression(current.left) ? current.left.expression : current.left
-        if (ts.isIdentifier(target) && ["r", "p", "u"].includes(target.text)) rebound = true
-      }
-      if (ts.isCallExpression(current) && ts.isPropertyAccessExpression(current.expression) && ts.isIdentifier(current.expression.expression) && current.expression.expression.text === "p" && MUTATORS.has(current.expression.name.text)) rebound = true
-      ts.forEachChild(current, visit)
-    }
-    visit(fn)
-    const single = (name: string) => {
-      const found = declarations.get(name) ?? []
-      return found.length === 1 && (found[0]!.parent.flags & ts.NodeFlags.Const) !== 0 ? found[0]!.initializer?.getText(sourceFile) ?? "" : undefined
-    }
-    return !rebound && !declarations.has("r") && single("u") === "new URL(r.url)" && single("p") === 'u.pathname.slice("/v1/engine/".length).split("/").map(decodeURIComponent)'
+    if (scanningConsumer || pathVariable !== "p" || !consumer || !fn.body || !ts.isBlock(fn.body)) return false
+    if (consumer.parameters.map((param) => param.name.getText(sourceFile)).join(",") !== "r,parts,u" || fn.parameters[0]?.name.getText(sourceFile) !== "r") return false
+    const forward = node.parent?.parent?.parent, block = forward?.parent, attempt = block?.parent
+    if (!forward || !ts.isIfStatement(forward) || forward.getText(sourceFile) !== FORWARD || !block || !ts.isBlock(block) || !attempt || !ts.isTryStatement(attempt) || attempt.tryBlock !== block || attempt.parent !== fn.body) return false
+    if (block.statements[0]?.getText(sourceFile) !== PROLOGUE || block.statements[1] !== forward) return false
+    const touches = (current: ts.Node): boolean => (ts.isIdentifier(current) && ["r", "p", "u", "consumer"].includes(current.text)) || ts.forEachChild(current, touches) === true
+    return !fn.body.statements.slice(0, fn.body.statements.indexOf(attempt)).some(touches)
   }
 
   // A ternary or short-circuit that selects on the route gets the same validation as an `if`; an arm it cannot resolve
@@ -497,6 +476,22 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
     return continuations
   }
 
+  // consumer's long-poll: `finally { waiting?.close() }` in the same block as the unmodified WAITING declaration (the
+  // only `waiting` binding in consumer), with authorizationWakeup imported from the real helper. Nothing else.
+  const longPollCleanup = (statement: ts.TryStatement) => {
+    if (!scanningConsumer || !consumer?.body || !sourceFile.statements.some((item) => item.getText(sourceFile) === WAKEUP_IMPORT)) return false
+    if (statement.finallyBlock!.statements.map((item) => item.getText(sourceFile)).join("\n") !== "waiting?.close()") return false
+    const site = statement.parent
+    if (!ts.isBlock(site) || !site.statements.some((item) => item.getText(sourceFile) === WAITING)) return false
+    let bindings = 0
+    const count = (current: ts.Node) => {
+      if (ts.isIdentifier(current) && current.text === "waiting" && !ts.isPropertyAccessExpression(current.parent)) bindings += ts.isVariableDeclaration(current.parent) || ts.isParameter(current.parent) || ts.isBindingElement(current.parent) || (ts.isBinaryExpression(current.parent) && current.parent.left === current && current.parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && current.parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ? 1 : 0
+      ts.forEachChild(current, count)
+    }
+    count(consumer.body)
+    return bindings === 1
+  }
+
   const directPathIndex = (expression: ts.Expression): number | undefined => {
     let current: ts.Expression = expression
     while (ts.isParenthesizedExpression(current) || ts.isNonNullExpression(current) || ts.isAsExpression(current)) current = current.expression
@@ -572,10 +567,9 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
         if (deps(statement.expression, env, routeVars, constantVars).route) problem(statement, "unsupported route-selecting switch statement")
       } else if (ts.isTryStatement(statement)) {
         // A `finally` runs after the try's return and can replace it (`finally { err(…) }` turns a success into a refusal).
-        // Only the named cleanup in SAFE_FINALLY is understood. A catch only runs after a throw, which is never success
+        // Only consumer's long-poll cleanup (longPollCleanup) is accepted. A catch only runs after a throw, which is never success
         // evidence, so paths that resume after a catch are dropped rather than followed.
-        const cleanup = statement.finallyBlock?.statements.map((item) => item.getText(sourceFile)).join("\n")
-        if (statement.finallyBlock && !SAFE_FINALLY.has(cleanup ?? "")) {
+        if (statement.finallyBlock && !longPollCleanup(statement)) {
           problem(statement, "unsupported try statement: its finally block can override the route's result")
           states = []
         } else states = scanStatements(statement.tryBlock.statements, new Map(env), states)
