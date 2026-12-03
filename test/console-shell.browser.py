@@ -112,13 +112,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     pulls.append(body)
                     client.update(registry_hash="4be1d07c55aa" + "1" * 52, registry_fetched_at="2026-11-25T02:30:00Z",
                                   registry_error=None, registry_stale=False,
-                                  registry_diff={"current_version": 8, "candidate_version": 9, "display_name_changed": False,
+                                  registry_diff={"current_version": 8, "candidate_version": 9, "base_etag": "base-8", "display_name_changed": False,
                                                  "added": ["partner-portal:invoices:read"], "changed": [],
                                                  "removed": ["partner-portal:orders:delete"], "restores": []})
                     return r.fulfill(json={"ok": True, "hash": client["registry_hash"]})
                 if (method, path) == ("POST", "partner-portal/pull/apply"):
                     applies.append(body)
-                    assert body == {"candidate_hash": "4be1d07c55aa" + "1" * 52, "confirm_removals": ["partner-portal:orders:delete"]}, body
+                    assert body == {"candidate_hash": "4be1d07c55aa" + "1" * 52, "confirm_removals": ["partner-portal:orders:delete"], "base_etag": "base-8"}, body
                     catalog[0]["permissions"] = sorted([p for p in catalog[0]["permissions"] if p != "partner-portal:orders:delete"] + ["partner-portal:invoices:read"])
                     client.update(registry_diff=None,
                                   manifest_permissions={"invoices": {"actions": ["read"]}, "orders": {"actions": ["read", "write"]}, "reports": {"actions": ["read"]}})
@@ -289,7 +289,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(perms.get_by_text("invoices:read", exact=True)).to_be_visible()
             expect(perms.get_by_text("orders:delete", exact=True)).to_have_count(0)
             expect(page.get_by_text("sha256:4be1d07c55aa", exact=True)).to_be_visible()
-            assert applies == [{"candidate_hash": "4be1d07c55aa" + "1" * 52, "confirm_removals": ["partner-portal:orders:delete"]}], applies
+            assert applies == [{"candidate_hash": "4be1d07c55aa" + "1" * 52, "confirm_removals": ["partner-portal:orders:delete"], "base_etag": "base-8"}], applies
             # The refetch kept the admin's custom permissions.
             expect(badge("exports:run")).to_have_text("exports:runCustom")
             expect(badge("invoices:read")).to_have_text("invoices:readApp")

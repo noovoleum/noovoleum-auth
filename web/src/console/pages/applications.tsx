@@ -21,7 +21,7 @@ const PermissionSpec = Schema.Struct({ actions: Schema.Array(Schema.String), des
 const PermissionMap = Schema.Record(Schema.String, PermissionSpec)
 type PermissionMap = typeof PermissionMap.Type
 const RegistryDiff = Schema.Struct({ current_version: Schema.NullOr(Schema.Number), candidate_version: Schema.Number,
-  display_name_changed: Schema.Boolean, added: Schema.Array(Schema.String), changed: Schema.Array(Schema.String),
+  base_etag: Schema.NullOr(Schema.String), display_name_changed: Schema.Boolean, added: Schema.Array(Schema.String), changed: Schema.Array(Schema.String),
   removed: Schema.Array(Schema.String), restores: Schema.Array(Schema.String) })
 const Client = Schema.Struct({ app: Schema.String, client_id: Schema.String, audience: Schema.String,
   disabled: Schema.NullOr(Schema.Boolean), redirects: Schema.NullOr(Schema.Array(Schema.String)),
@@ -115,8 +115,8 @@ export function ApplicationsPage({ q }: { q: string }) {
                 <span className="col-start-1 row-start-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
                   <span className="font-semibold [overflow-wrap:anywhere]">{a.display_name ?? a.app}</span>
                   {a.disabled && <Badge variant="outline" className="h-5 bg-muted text-[11px]">Disabled</Badge>}
-                  {a.registry_error && <Badge variant="destructive" className="h-5 text-[11px]">Registry error</Badge>}
-                  {a.registry_stale && <Badge variant="outline" className="h-5 border-tone-warning/50 text-[11px] text-tone-warning">Registry stale</Badge>}
+                  {a.registry_error != null && <Badge variant="destructive" className="h-5 text-[11px]">Registry error</Badge>}
+                  {a.registry_stale === true && <Badge variant="outline" className="h-5 border-tone-warning/50 text-[11px] text-tone-warning">Registry stale</Badge>}
                 </span>
                 <code className="col-start-1 row-start-2 truncate text-xs text-muted-foreground md:col-start-2 md:row-start-1" title={a.client_id}>
                   <span className="md:hidden">{a.client_id.length > 16 ? `${a.client_id.slice(0, 8)}…${a.client_id.slice(-4)}` : a.client_id}</span>
@@ -313,6 +313,8 @@ const PULL_ERRORS: Record<string, string> = {
   registry_timeout: "The app did not answer within 5 seconds. Try again later.",
   registry_changed: "The registry URL changed while fetching. Reload and try again.",
   registry_unconfigured: "Set a registry URL first.",
+  registry_unavailable: "The registry could not be reached. Try again later.",
+  unavailable: "The registry could not be reached. Try again later.",
   registry_pull_in_progress: "Another registry fetch is already running. Wait for it to finish.",
   staged_candidate_stale: "The staged permissions changed since this page loaded. Fetch again and review the new diff.",
   removal_unconfirmed: "The removal was not confirmed. Review the staged diff and confirm it deliberately.",
@@ -373,7 +375,7 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
     setBusy(true); setError("")
     try {
       await request(Applied, client.app, { method: "POST", body: JSON.stringify({ candidate_hash: client.registry_hash,
-        ...(diff.removed.length && { confirm_removals: diff.removed }), ...(diff.restores.length && { confirm_restores: diff.restores }) }) }, "/pull/apply")
+        ...(diff.removed.length && { confirm_removals: diff.removed }), ...(diff.restores.length && { confirm_restores: diff.restores }), base_etag: diff.base_etag }) }, "/pull/apply")
       await changed("Registry update applied")
     } catch (e) {
       setError(e instanceof AppRequestError ? PULL_ERRORS[e.code] ?? appError(e, "Could not apply the staged registry update. Try again.") : "Could not apply the staged registry update. Try again.")
@@ -441,6 +443,7 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
   </div>
   const fetched = client.registry_fetched_at ? new Date(client.registry_fetched_at) : null
   const diff = client.registry_diff ?? null
+  const emptyDiff = !!diff && !diff.display_name_changed && !diff.added.length && !diff.changed.length && !diff.removed.length && !diff.restores.length
   const customRows = Object.entries(custom).flatMap(([r, p]) => p.actions.map((a) => ({ resource: r, action: a, description: p.description })))
   return <div className="space-y-6">
     <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-source`}>
@@ -456,12 +459,12 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
         <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Last fetched</dt><dd className="text-muted-foreground tabular-nums">{fetched ? fetched.toLocaleString() : "Never"}</dd></div>
         <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Content hash</dt><dd className="text-muted-foreground">{client.registry_hash ? <code className="text-xs" title={client.registry_hash}>sha256:{client.registry_hash.slice(0, 12)}</code> : "—"}</dd></div>
         <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Fetch status</dt><dd className="flex flex-wrap items-center gap-2 text-muted-foreground">
-          {client.registry_error && <Badge variant="destructive" className="h-5 text-[11px]">Registry error</Badge>}
-          {client.registry_stale && <Badge variant="outline" className="h-5 border-tone-warning/50 text-[11px] text-tone-warning">Registry stale</Badge>}
-          <span>{client.registry_error ? PULL_ERRORS[client.registry_error] ?? `Last fetch failed: ${client.registry_error}.` : client.registry_stale ? "No successful fetch in the last 2 hours." : client.registry_url ? "Current" : "Not configured"}</span>
+          {client.registry_error != null && <Badge variant="destructive" className="h-5 text-[11px]">Registry error</Badge>}
+          {client.registry_stale === true && <Badge variant="outline" className="h-5 border-tone-warning/50 text-[11px] text-tone-warning">Registry stale</Badge>}
+          <span>{client.registry_error ? PULL_ERRORS[client.registry_error] ?? `Last fetch failed: ${client.registry_error}.` : client.registry_stale === true ? "No successful fetch in the last 2 hours." : client.registry_url ? (client.registry_stale === false ? "Current" : "Unknown") : "Not configured"}</span>
         </dd></div>
       </dl>
-      {diff && <div role="group" aria-label="Staged registry update" className="space-y-3 rounded-md border border-tone-info/50 bg-tone-info/5 p-3 text-sm">
+      {diff && !emptyDiff && <div role="group" aria-label="Staged registry update" className="space-y-3 rounded-md border border-tone-info/50 bg-tone-info/5 p-3 text-sm">
         <div>
           <h3 className="font-semibold">Staged registry update</h3>
           <p className="mt-1 font-medium">{`Version ${diff.current_version ?? "new"} → ${diff.candidate_version}`}</p>
@@ -478,7 +481,7 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
         {diff.removed.length > 0 && <p className="text-muted-foreground">Applying removes the listed permissions from the catalog. Roles or templates that still grant them lose that access.</p>}
         <div className="flex flex-wrap items-center gap-2">
           {diff.removed.length > 0
-            ? <ConfirmButton key={`${client.registry_hash}:remove`} mode="hold" destructive size="sm" className={touch} disabled={busy} label="Remove and apply"
+            ? <ConfirmButton key={`${client.registry_hash}:${diff.removed.join("\n")}`} mode="hold" destructive size="sm" className={touch} disabled={busy} label="Remove and apply"
                 description="The reviewed permissions are removed and the staged registry version is applied." onConfirm={() => apply(diff)} />
             : <Button size="sm" className={touch} disabled={busy} onClick={() => void apply(diff)}>{diff.restores.length > 0 ? "Restore and apply" : "Apply update"}</Button>}
           <span className="text-xs text-muted-foreground">Hash {client.registry_hash ? <code>sha256:{client.registry_hash.slice(0, 12)}</code> : "unknown"}</span>

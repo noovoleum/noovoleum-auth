@@ -171,7 +171,7 @@ const AUDITED: Record<string, "privileged" | "open"> = {
   organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthResource: "privileged",
   oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", noov_platform: "privileged",
   acl_template: "privileged", acl_attachment: "privileged",
-  acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged",
+  acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged", acl_registry: "privileged",
   passkey: "open",
 }
 const AUDIT_TRIGGERS = `
@@ -251,6 +251,7 @@ const etag = (m: Manifest) => `"${createHash("sha256").update(JSON.stringify(m))
 const manifestPerms = (app: string, p: Manifest["permissions"]) => Object.entries(p).flatMap(([r, x]) => x.actions.map((a) => `${app}:${r}:${a}`)).sort()
 const union = (...lists: string[][]) => [...new Set(lists.flat())].sort()
 const bad = (): never => { throw new ManifestError(400, "invalid_request", "invalid manifest") }
+const cleanText = (v: unknown) => typeof v === "string" && ![...v].some((ch) => (ch.codePointAt(0) ?? 0) < 32 || ch.codePointAt(0) === 127)
 const checkConfirmations = (body: Record<string, unknown>) => {
   for (const k of ["confirm_removals", "confirm_restores"]) if (k in body && (!Array.isArray(body[k]) || !(body[k] as unknown[]).every((p) => typeof p === "string"))) bad()
 }
@@ -260,25 +261,31 @@ function normalizePermissions(body: unknown, previous?: Manifest["permissions"])
   const permissions: Manifest["permissions"] = Object.create(null)
   for (const r of Object.keys(body).sort()) {
     const p = body[r]
-    if (!/^[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*$/.test(r) || !object(p) || !Array.isArray(p.actions) || !p.actions.every((a) => typeof a === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(a)) || Object.keys(p).some((k) => k !== "actions" && k !== "description") || ("description" in p && typeof p.description !== "string")) return bad()
+    if (!/^[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*$/.test(r) || !object(p) || !Array.isArray(p.actions) || !p.actions.every((a) => typeof a === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(a)) || Object.keys(p).some((k) => k !== "actions" && k !== "description") || ("description" in p && !cleanText(p.description))) return bad()
     const description = p.description ?? previous?.[r]?.description
     permissions[r] = { actions: [...new Set(p.actions as string[])].sort(), ...(description !== undefined && { description: String(description) }) }
   }
   return permissions
 }
 function normalizeManifest(body: unknown, previous?: Manifest | null): Manifest {
-  if (!object(body) || !Number.isSafeInteger(body.manifest_version) || Number(body.manifest_version) < 0 || typeof body.display_name !== "string" || !body.display_name.length || !object(body.permissions)) return bad()
+  if (!object(body) || !Number.isSafeInteger(body.manifest_version) || Number(body.manifest_version) < 0 || !cleanText(body.display_name) || !(body.display_name as string).length || !object(body.permissions)) return bad()
   if (Object.keys(body).some((k) => !["manifest_version", "display_name", "permissions", "confirm_removals", "confirm_restores"].includes(k))) return bad()
   checkConfirmations(body)
-  return { manifest_version: Number(body.manifest_version), display_name: body.display_name, permissions: normalizePermissions(body.permissions, previous?.permissions) }
+  return { manifest_version: Number(body.manifest_version), display_name: body.display_name as string, permissions: normalizePermissions(body.permissions, previous?.permissions) }
 }
 export const manifestEtag = (m: unknown) => etag(normalizeManifest(m))
+/** True when a fetched candidate would normalize to exactly the manifest already applied. */
+export function manifestEquivalent(currentBody: unknown, candidateBody: unknown) {
+  if (!currentBody) return false
+  const current = normalizeManifest(currentBody)
+  return etag(current) === etag(normalizeManifest(candidateBody, current))
+}
 /** Validate a remotely fetched manifest without accepting operator-only confirmation fields from it. */
 export function validateManifest(body: unknown) {
   if (!object(body) || "confirm_removals" in body || "confirm_restores" in body) return bad()
   normalizeManifest(body)
 }
-export type RegistryDiff = { current_version: number | null; candidate_version: number; display_name_changed: boolean; added: string[]; changed: string[]; removed: string[]; restores: string[] }
+export type RegistryDiff = { current_version: number | null; candidate_version: number; base_etag: string | null; display_name_changed: boolean; added: string[]; changed: string[]; removed: string[]; restores: string[] }
 /** Permission-level diff shown before a staged registry candidate is applied. */
 export function manifestDiff(app: string, currentBody: unknown, candidateBody: unknown, tombstones: string[] = []): RegistryDiff {
   const current = currentBody ? normalizeManifest(currentBody) : null
@@ -290,6 +297,7 @@ export function manifestDiff(app: string, currentBody: unknown, candidateBody: u
   const removed = [...before.keys()].filter((p) => !after.has(p)).sort()
   const changed = [...after.keys()].filter((p) => before.has(p) && before.get(p) !== after.get(p)).sort()
   return { current_version: current?.manifest_version ?? null, candidate_version: candidate.manifest_version,
+    base_etag: current ? etag(current) : null,
     display_name_changed: current?.display_name !== candidate.display_name,
     added, changed, removed, restores: added.filter((p) => tombstones.includes(p)) }
 }
@@ -335,7 +343,6 @@ export async function registerApp(app: string, clientId: string, body: unknown, 
     if (match && none) throw new ManifestError(400, "invalid_request", "conflicting preconditions")
     if (previous ? (none !== undefined || !match?.split(",").map((s) => s.trim()).some((s) => s === "*" || s === etag(previous))) : none !== "*") throw new ManifestError(412, "precondition_failed")
     const result = await storeManifest(c, app, row, body, body as Confirmations, `client:${clientId}`, "register", { app })
-    if (result.changed) await c.query(`update acl_registry set candidate=null,base_etag=null,updated_at=now() where app=$1`, [app])
     await c.query("commit")
     if (result.changed) await loadCatalog(c)
     return { body: result.body, etag: result.etag }
@@ -343,7 +350,7 @@ export async function registerApp(app: string, clientId: string, body: unknown, 
 }
 
 /** Apply the exact staged candidate the administrator reviewed. The base etag makes a direct manifest write meanwhile stale the review. */
-export async function applyRegistryCandidate(app: string, clientId: string, candidateHash: string, confirmations: Confirmations, expectedSource: string, authorize: (c: Reader) => Promise<boolean>, actor: string) {
+export async function applyRegistryCandidate(app: string, clientId: string, candidateHash: string, reviewedBase: string | null, confirmations: Confirmations, expectedSource: string, authorize: (c: Reader) => Promise<boolean>, actor: string) {
   if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
   const c = await pool.connect()
   try {
@@ -357,7 +364,7 @@ export async function applyRegistryCandidate(app: string, clientId: string, cand
     if (!staged?.candidate) throw new ManifestError(404, "not_found", "no staged registry candidate")
     const previous = row.manifest ? normalizeManifest(row.manifest) : null
     const base = previous ? etag(previous) : null
-    if (staged.hash !== candidateHash || (staged.base_etag ?? null) !== base) throw new ManifestError(409, "staged_candidate_stale")
+    if (staged.hash !== candidateHash || (staged.base_etag ?? null) !== base || reviewedBase !== base) throw new ManifestError(409, "staged_candidate_stale")
     const result = await storeManifest(c, app, row, staged.candidate, confirmations, actor, "registry.apply", { app, hash: candidateHash })
     await c.query(`update acl_registry set candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`, [app])
     if (!result.changed) await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.apply", JSON.stringify({ app, hash: candidateHash, unchanged: true })])

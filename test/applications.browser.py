@@ -56,6 +56,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             pending_registration = []
             flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0}
             rotation_refreshes = []
+            registry_pulls = []
             rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
             apps["partner-portal"].update(display_name="Partner Portal", has_icon=True,
                 registry_url="https://registry.partner.example/.well-known/permissions.json", registry_hash="a" * 64,
@@ -111,15 +112,37 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(json={"client_secret": rotated_placeholder})
                     if app == "partner-portal/pull":
                         assert method == "POST" and payload == {}
-                        apps["partner-portal"].update(registry_hash="b" * 64, registry_error=None, registry_stale=False, registry_diff={
-                            "current_version": 1, "candidate_version": 2, "display_name_changed": False,
-                            "added": ["partner-portal:box:export"], "changed": ["partner-portal:box:read"],
-                            "removed": ["partner-portal:box:write"], "restores": []})
+                        registry_pulls.append(payload)
+                        n = len(registry_pulls)
+                        if n == 1:
+                            diff = {"current_version": 1, "candidate_version": 2, "base_etag": "base-1", "display_name_changed": False,
+                                "added": ["partner-portal:box:export"], "changed": ["partner-portal:box:read"],
+                                "removed": ["partner-portal:box:write"], "restores": []}
+                            digest = "b" * 64
+                        elif n == 2:
+                            diff = {"current_version": 2, "candidate_version": 3, "base_etag": "base-2", "display_name_changed": False,
+                                "added": ["partner-portal:box:scan"], "changed": [], "removed": [], "restores": []}
+                            digest = "d" * 64
+                        else:
+                            diff = {"current_version": 3, "candidate_version": 4, "base_etag": "base-3", "display_name_changed": False,
+                                "added": ["partner-portal:box:write"], "changed": [], "removed": [], "restores": ["partner-portal:box:write"]}
+                            digest = "e" * 64
+                        apps["partner-portal"].update(registry_hash=digest, registry_error=None, registry_stale=False, registry_diff=diff)
                         return r.fulfill(json={"ok": True})
                     if app == "partner-portal/pull/apply":
-                        assert method == "POST" and payload == {"candidate_hash": "b" * 64, "confirm_removals": ["partner-portal:box:write"]}
-                        apps["partner-portal"].update(registry_diff=None,
-                            manifest_permissions={"box": {"actions": ["read", "export"], "description": "Read boxes differently"}})
+                        assert method == "POST"
+                        if payload["candidate_hash"] == "b" * 64:
+                            assert payload == {"candidate_hash": "b" * 64, "confirm_removals": ["partner-portal:box:write"], "base_etag": "base-1"}
+                            apps["partner-portal"].update(registry_diff=None,
+                                manifest_permissions={"box": {"actions": ["read", "export"], "description": "Read boxes differently"}})
+                        elif payload["candidate_hash"] == "d" * 64:
+                            assert payload == {"candidate_hash": "d" * 64, "base_etag": "base-2"}
+                            apps["partner-portal"].update(registry_diff=None,
+                                manifest_permissions={"box": {"actions": ["read", "export", "scan"], "description": "Read boxes differently"}})
+                        else:
+                            assert payload == {"candidate_hash": "e" * 64, "confirm_restores": ["partner-portal:box:write"], "base_etag": "base-3"}
+                            apps["partner-portal"].update(registry_diff=None,
+                                manifest_permissions={"box": {"actions": ["read", "export", "scan", "write"], "description": "Read boxes differently"}})
                         return r.fulfill(json={"etag": "fixture-etag"})
                     if flags["uncertain"]:
                         return r.fulfill(status=503, json={"error": "fixture_unavailable"})
@@ -440,9 +463,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             hold(apply_update)
             expect(staged).to_have_count(0)
             expect(page.get_by_role("list", name="Registered permissions").get_by_text("box:export", exact=True)).to_be_visible()
-            assert writes[-1] == ("POST", "partner-portal/pull/apply", {"candidate_hash": "b" * 64, "confirm_removals": ["partner-portal:box:write"]})
+            assert writes[-1] == ("POST", "partner-portal/pull/apply", {"candidate_hash": "b" * 64, "confirm_removals": ["partner-portal:box:write"], "base_etag": "base-1"})
             dismiss_toasts()
             shot("registry-applied", full=True)
+
+            # Add-only apply is a plain click and needs no removal/restore confirmation.
+            fetch_permissions.click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 2 → 3", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:scan", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Removed", exact=True)).to_have_count(0)
+            staged.get_by_role("button", name="Apply update", exact=True).click()
+            expect(staged).to_have_count(0)
+            expect(page.get_by_role("list", name="Registered permissions").get_by_text("box:scan", exact=True)).to_be_visible()
+            assert writes[-1] == ("POST", "partner-portal/pull/apply", {"candidate_hash": "d" * 64, "base_etag": "base-2"})
+            dismiss_toasts()
+
+            # Restore-only apply is explicit but not destructive; it sends the reviewed restore list.
+            fetch_permissions.click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 3 → 4", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Restores previously removed permissions")).to_be_visible()
+            staged.get_by_role("button", name="Restore and apply", exact=True).click()
+            expect(staged).to_have_count(0)
+            expect(page.get_by_role("list", name="Registered permissions").get_by_text("box:write", exact=True)).to_be_visible()
+            assert writes[-1] == ("POST", "partner-portal/pull/apply", {"candidate_hash": "e" * 64, "confirm_restores": ["partner-portal:box:write"], "base_etag": "base-3"})
+            dismiss_toasts()
             page.get_by_role("main").get_by_role("link", name="Applications", exact=True).click()
             expect(search).to_have_value("54f636a2")
             page.get_by_role("link", name="Register application", exact=True).click()
@@ -535,7 +581,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("design-playground")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (9 if theme == "light" else 8), writes  # +1: the add-only redirect save
+            assert len(writes) == (13 if theme == "light" else 12), writes  # +1: the add-only redirect save; +4: add-only/restore-only registry pull/apply pairs
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

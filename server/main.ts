@@ -597,8 +597,8 @@ const boot = Effect.promise(async () => {
     await warnPlatformCeiling()
     await loadCatalog()
     await audit("system", "boot", { version: "0.2.0" })
-    startRegistryRefresh()
   })
+  startRegistryRefresh()
 })
 
 boot.pipe(Effect.andThen(Layer.launch(bootstrapEmail || setupPort === 0 ? Main : Layer.merge(Main, PrivateSetup))), NodeRuntime.runMain)

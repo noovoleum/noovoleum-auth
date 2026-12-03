@@ -67,9 +67,9 @@ const appFields = `a.app,a.audience,a.client_id,a.registry_url,reg.hash registry
   position(' ' in coalesce(c."clientSecret",''))>0 rotation_pending`
 const appJoin = `acl_app a join "oauthClient" c on c."clientId"=a.client_id left join acl_registry reg on reg.app=a.app`
 /** Public engine shape: never expose the fetched candidate itself, only its reviewed permission diff. */
-const withRegistryDiff = async (row: Record<string, any>) => {
+const withRegistryDiff = async (c: Reader, row: Record<string, any>) => {
   const { registry_candidate: staged, ...out } = row
-  return { ...out, registry_diff: staged ? await registryDiff(row.app) : null }
+  return { ...out, registry_diff: staged ? await registryDiff(c, row.app) : null }
 }
 const transaction = async <T>(f: (c: Reader) => Promise<T>) => {
   const c = await pool.connect()
@@ -378,10 +378,12 @@ export async function engine(r: Request) {
       if (p[0] === "apps") {
         if (!await platform(s.userId, pool,r.method==="GET")) return err(403, "forbidden")
         const app = p[1]
-        if (!app && r.method === "GET") {
-          const rows = (await pool.query(`select ${appFields} from ${appJoin} order by a.app`)).rows
-          return reply({ items: await Promise.all(rows.map(withRegistryDiff)) })
-        }
+        if (!app && r.method === "GET") return readSnapshot(async (c) => {
+          const rows = (await c.query(`select ${appFields} from ${appJoin} order by a.app`)).rows
+          const items = []
+          for (const row of rows) items.push(await withRegistryDiff(c, row))
+          return reply({ items })
+        })
         if (!app || !APP.test(app) || ["auth","system","platform"].includes(app)) return err(400, "invalid_app")
         if (p[2] === "pull" && p.length === 3 && r.method === "POST") {
           if (Object.keys(b).length) return err(400,"invalid_request")
@@ -392,13 +394,14 @@ export async function engine(r: Request) {
           return reply({ ok: true, hash: status?.hash ?? null })
         }
         if (p[2] === "pull" && p[3] === "apply" && p.length === 4 && r.method === "POST") {
-          if (Object.keys(b).some((k) => !["candidate_hash","confirm_removals","confirm_restores"].includes(k))
+          if (Object.keys(b).some((k) => !["candidate_hash","base_etag","confirm_removals","confirm_restores"].includes(k))
             || typeof b.candidate_hash !== "string" || !/^[a-f0-9]{64}$/.test(b.candidate_hash)
+            || (b.base_etag !== null && typeof b.base_etag !== "string")
             || ["confirm_removals","confirm_restores"].some((k) => k in b && (!Array.isArray(b[k]) || !b[k].every((x: unknown) => typeof x === "string")))) return err(400,"invalid_request")
           if (!await platform(s.userId,pool)) return err(403,"forbidden")
           const a = (await pool.query(`select client_id,registry_url from acl_app where app=$1`, [app])).rows[0]
           if (!a?.registry_url) return err(404, "not_found")
-          const result = await applyRegistryCandidate(app,a.client_id,b.candidate_hash,b,a.registry_url,(c) => platform(s.userId,c),`user:${s.userId}`)
+          const result = await applyRegistryCandidate(app,a.client_id,b.candidate_hash,b.base_etag,b,a.registry_url,(c) => platform(s.userId,c),`user:${s.userId}`)
           return reply(result)
         }
         if (p[2] === "custom-permissions" && p.length === 3 && r.method === "PUT")
@@ -411,7 +414,7 @@ export async function engine(r: Request) {
             return reply(await provisionApp(c,s.userId,app,b),201)
           }
           if (!a) return err(404,"not_found")
-          if (r.method === "GET" && !p[2]) return reply(await withRegistryDiff((await c.query(`select ${appFields} from ${appJoin} where a.app=$1`,[app])).rows[0]))
+          if (r.method === "GET" && !p[2]) return reply(await withRegistryDiff(c,(await c.query(`select ${appFields} from ${appJoin} where a.app=$1`,[app])).rows[0]))
           if (r.method === "POST" && ["rotate-secret","revoke-old"].includes(p[2]!)) {
             const row = (await c.query(`select "clientSecret" secret from "oauthClient" where "clientId"=$1 for update`,[a.client_id])).rows[0]
             const current = row.secret.split(" ")[0]

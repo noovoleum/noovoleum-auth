@@ -17,6 +17,9 @@ export function registryTarget(source: string) {
   return { u, ip }
 }
 
+const controlChars = (v: unknown): boolean => typeof v === "string" ? [...v].some((ch) => (ch.codePointAt(0) ?? 0) < 32 || ch.codePointAt(0) === 127)
+  : Array.isArray(v) ? v.some(controlChars) : !!v && typeof v === "object" && Object.entries(v).some(([k, x]) => controlChars(k) || controlChars(x))
+
 export async function fetchRegistry(source: string) {
   const { u, ip } = registryTarget(source)
   const bytes = await new Promise<Buffer>((resolve, reject) => {
@@ -47,12 +50,12 @@ export async function fetchRegistry(source: string) {
   let body: unknown
   try { body = JSON.parse(bytes.toString("utf8")) } catch { throw new ManifestError(400, "registry_json") }
   // Confirmations must come from the administrator, not a remotely controlled catalog.
-  if (!body || typeof body !== "object" || Array.isArray(body) || "confirm_removals" in body || "confirm_restores" in body) throw new ManifestError(400, "registry_json")
+  if (!body || typeof body !== "object" || Array.isArray(body) || "confirm_removals" in body || "confirm_restores" in body || controlChars(body)) throw new ManifestError(400, "registry_json")
   return { body, hash: createHash("sha256").update(bytes).digest("hex") }
 }
 
-import { pool, type Reader } from "./db.ts"
-import { validateManifest, manifestDiff, manifestEtag, type RegistryDiff } from "./acl.ts"
+import { asActor, pool, type Reader } from "./db.ts"
+import { validateManifest, manifestDiff, manifestEtag, manifestEquivalent, type RegistryDiff } from "./acl.ts"
 
 export type RegistryStatus = {
   app: string; fetched_at: Date | null; hash: string | null; candidate: Record<string, unknown> | null;
@@ -65,9 +68,6 @@ export async function registryStatus(app: string) {
 async function ensureStatus(c: Reader, app: string) {
   await c.query(`insert into acl_registry(app) values($1) on conflict do nothing`, [app])
 }
-export async function noteRegistryApp(app: string) {
-  await pool.query(`insert into acl_registry(app) values($1) on conflict do nothing`, [app])
-}
 /** Diff the validated bytes against the catalog as it exists in this transaction. */
 async function stagedDiff(c: Reader, app: string, candidate: unknown): Promise<RegistryDiff> {
   const rows = (await c.query<{ manifest: unknown }>(`select manifest from acl_app where app=$1`, [app])).rows
@@ -75,6 +75,7 @@ async function stagedDiff(c: Reader, app: string, candidate: unknown): Promise<R
   return manifestDiff(app, rows[0]?.manifest, candidate, tombstones)
 }
 const errorCode = (e: unknown) => e instanceof ManifestError ? e.code : "registry_unavailable"
+const logCode = (e: unknown) => e instanceof ManifestError ? e.code : e instanceof Error ? e.name : "Error"
 /** Stage a successful fetch or record a failure while preserving the last successful hash/candidate. Never writes the catalog. */
 export async function stageRegistry(app: string, actor: string, force = false) {
   const c = await pool.connect()
@@ -90,7 +91,7 @@ export async function stageRegistry(app: string, actor: string, force = false) {
     // Network I/O happens before the ACL revision and app row locks: a slow registry never stalls authorization writes.
     try {
       fetched = await fetchRegistry(configured.source)
-      validateManifest(fetched.body)
+      try { validateManifest(fetched.body) } catch { throw new ManifestError(400, "registry_json") }
     } catch (e) { failure = e }
     await c.query("begin")
     inTx = true
@@ -98,20 +99,27 @@ export async function stageRegistry(app: string, actor: string, force = false) {
     const row = (await c.query<{ source: string | null; manifest: unknown }>(`select registry_url source,manifest from acl_app where app=$1 for update`, [app])).rows[0]
     if (!row || row.source !== configured.source) throw new ManifestError(412, "registry_changed")
     await ensureStatus(c, app)
+    const manual = actor !== "system:registry-refresh"
     if (fetched) {
       const prior = (await c.query<RegistryStatus>(`select * from acl_registry where app=$1 for update`, [app])).rows[0]
-      if (!force && prior?.candidate && prior.hash === fetched.hash) {
-        await c.query(`update acl_registry set fetched_at=clock_timestamp(),error=null,error_at=null,updated_at=now() where app=$1`, [app])
+      let candidateChanged = false
+      const base = row.manifest ? manifestEtag(row.manifest) : null
+      if (manifestEquivalent(row.manifest, fetched.body)) {
+        candidateChanged = !!prior?.candidate
+        await c.query(`update acl_registry set fetched_at=clock_timestamp(),hash=$2,candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`, [app, fetched.hash])
+      } else if (!force && prior?.candidate && prior.hash === fetched.hash) {
+        await c.query(`update acl_registry set fetched_at=clock_timestamp(),base_etag=$2,error=null,error_at=null,updated_at=now() where app=$1`, [app, base])
       } else {
-        const base = row.manifest ? manifestEtag(row.manifest) : null
+        candidateChanged = true
         await c.query(`update acl_registry set fetched_at=clock_timestamp(),hash=$2,candidate=$3,base_etag=$4,error=null,error_at=null,updated_at=now() where app=$1`,
           [app, fetched.hash, JSON.stringify(fetched.body), base])
       }
-      await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.pull", JSON.stringify({ app, hash: fetched.hash })])
+      if (manual || candidateChanged) await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.pull", JSON.stringify({ app, hash: fetched.hash })])
     } else {
       const code = errorCode(failure)
+      const prior = (await c.query<RegistryStatus>(`select * from acl_registry where app=$1 for update`, [app])).rows[0]
       await c.query(`update acl_registry set error=$2,error_at=clock_timestamp(),updated_at=now() where app=$1`, [app, code])
-      await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.pull_error", JSON.stringify({ app, error: code })])
+      if (manual || prior?.error !== code) await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.pull_error", JSON.stringify({ app, error: code })])
     }
     await c.query("commit")
     inTx = false
@@ -125,16 +133,10 @@ export async function stageRegistry(app: string, actor: string, force = false) {
   }
   return registryStatus(app)
 }
-export async function registryDiff(app: string) {
-  return pool.connect().then(async (c) => {
-    try {
-      await c.query("begin isolation level repeatable read read only")
-      const status = (await c.query<RegistryStatus>(`select * from acl_registry where app=$1`, [app])).rows[0]
-      const diff = status?.candidate ? await stagedDiff(c, app, status.candidate) : null
-      await c.query("commit")
-      return diff
-    } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
-  })
+/** Compute the reviewed diff on the caller's connection and snapshot. Never checks out a second pool client. */
+export async function registryDiff(c: Reader, app: string) {
+  const status = (await c.query<RegistryStatus>(`select * from acl_registry where app=$1`, [app])).rows[0]
+  return status?.candidate ? await stagedDiff(c, app, status.candidate) : null
 }
 /** Periodic pull service: jittered ticks, one pull at a time, and no live-catalog writes. */
 export function startRegistryRefresh() {
@@ -153,8 +155,8 @@ export function startRegistryRefresh() {
         `select r.app from acl_registry r join acl_app a on a.app=r.app
          where a.registry_url is not null and a.client_id is not null
            and (r.fetched_at is null or r.fetched_at < clock_timestamp() - ($1::int8 || ' milliseconds')::interval)`, [configured])).rows
-      for (const row of apps) await stageRegistry(row.app, "system:registry-refresh").catch((e) => console.warn(`registry refresh ${row.app}: ${e instanceof Error ? e.message : e}`))
-    } catch (e) { console.warn(`registry refresh: ${e instanceof Error ? e.message : e}`) } finally {
+      for (const row of apps) await asActor({ actor: "system:registry-refresh", op: "registry.refresh" }, () => stageRegistry(row.app, "system:registry-refresh")).catch((e) => console.warn(`registry refresh ${row.app}: ${logCode(e)}`))
+    } catch (e) { console.warn(`registry refresh: ${logCode(e)}`) } finally {
       running = false
       if (!stopped) timer = setTimeout(tickRefresh, Math.floor(configured * (0.8 + Math.random() * 0.4)))
     }
