@@ -39,7 +39,6 @@ const unwrap = (expression: ts.Expression) => {
 }
 // `err(…)` is typed `never` (it throws), so a bare `err(…)` statement ends the path like `throw`.
 const exits = (expression: ts.Expression): boolean => isErrCall(unwrap(expression))
-const containsErr = (node: ts.Node): boolean => !ts.isFunctionLike(node) && (isErrCall(node) || ts.forEachChild(node, containsErr) === true)
 const LOGICAL = [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken]
 const routeName = (env: Env, name: string) => env.has(`#route:${name}`)
 
@@ -104,6 +103,8 @@ function evaluate(node: ts.Node | undefined, env: Env): Value {
     if (ts.isPropertyAccessExpression(node.expression)) {
       const target = evaluate(node.expression.expression, env)
       const args = node.arguments.map((argument) => evaluate(argument, env))
+      // A `g`/`y` regex keeps lastIndex between calls, so its result depends on history: unresolved, never evidence.
+      if (node.expression.name.text === "test" && target.kind === "regexp" && /[gy]/.test(target.flags)) return UNKNOWN
       if (node.expression.name.text === "test" && target.kind === "regexp" && args[0]?.kind === "string") {
         try {
           return { kind: "boolean", value: new RegExp(target.source, target.flags).test(args[0].value) }
@@ -256,6 +257,13 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
   const validateRouteExpression = (node: ts.Node, env: Env) => {
     const visit = (current: ts.Node) => {
       if (ts.isArrowFunction(current) || ts.isFunctionExpression(current)) return
+      // The skipped operand of a decided `&&`/`||` never runs, so it is not validated.
+      if (ts.isBinaryExpression(current) && (current.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || current.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
+        visit(current.left)
+        const left = truth(evaluate(current.left, env))
+        if (left !== (current.operatorToken.kind === ts.SyntaxKind.BarBarToken)) visit(current.right)
+        return
+      }
       const dependency = deps(current, env, routeVars, constantVars)
       if (ts.isCallExpression(current)) {
         const routeMethod = ts.isPropertyAccessExpression(current.expression) && ["test", "includes", "startsWith", "endsWith"].includes(current.expression.name.text) && current.arguments.some((argument) => deps(argument, env, routeVars, constantVars).route)
@@ -426,25 +434,21 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
     if (ts.isConditionalExpression(node)) {
       scanExpressionCalls(node.condition, env, states)
       const arms = selectedArms(node.condition, env, [node.whenTrue, node.whenFalse])
-      if (arms === true || arms === "BOTH") scanExpressionCalls(node.whenTrue, env, states)
-      if (arms === false || arms === "BOTH") scanExpressionCalls(node.whenFalse, env, states)
+      if (arms === true || arms === "BOTH") scanExpressionCalls(node.whenTrue, env, assume(states, node.condition, true))
+      if (arms === false || arms === "BOTH") scanExpressionCalls(node.whenFalse, env, assume(states, node.condition, false))
       return
     }
     if (ts.isBinaryExpression(node) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken].includes(node.operatorToken.kind)) {
       scanExpressionCalls(node.left, env, states)
       const kind = node.operatorToken.kind
-      let runsRight: boolean
       if (kind === ts.SyntaxKind.QuestionQuestionToken) {
-        // A missing path segment evaluates to "" here, so "" stands for nullish.
-        const routed = canEvidence(node.right) && deps(node.left, env, routeVars, constantVars).route
-        if (routed) validateRouteExpression(node.left, env)
-        const left = evaluate(node.left, env)
-        runsRight = left.kind === "unknown" ? !routed : left.kind === "string" && left.value === ""
-      } else {
-        const arms = selectedArms(node.left, env, [node.right])
-        runsRight = arms === "BOTH" || arms === (kind === ts.SyntaxKind.AmpersandAmpersandToken)
+        // Refused, not modelled: nullish versus empty segment is not something the checker tracks.
+        if (canEvidence(node.right)) problem(node, "unsupported '??' before a response callback")
+        return
       }
-      if (runsRight) scanExpressionCalls(node.right, env, states)
+      const arms = selectedArms(node.left, env, [node.right])
+      const and = kind === ts.SyntaxKind.AmpersandAmpersandToken
+      if (arms === "BOTH" || arms === and) scanExpressionCalls(node.right, env, assume(states, node.left, and))
       return
     }
     if (ts.isCallExpression(node)) {
@@ -452,6 +456,10 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
       if (name === "consumer" && ts.isIdentifier(node.expression)) {
         if (supportedForward(node)) scanConsumer(env, states)
         else problem(node, `unsupported consumer forwarding '${node.getText(sourceFile)}'`)
+        return
+      }
+      if (!WRAPPERS.has(name) && name !== "respond" && node.arguments.some(canEvidence)) {
+        problem(node, `response callback is not the returned value in '${name}(…)'`)
         return
       }
       const callbacks: ts.ConciseBody[] = []
@@ -463,8 +471,9 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
       for (const callback of callbacks) scanBody(callback, env, states)
       return
     }
-    ts.forEachChild(node, (child) => scanExpressionCalls(child, env, states))
+    if (canEvidence(node)) problem(node, "response callback is not the returned value")
   }
+  const assume = (states: State[], expression: ts.Expression, truth: boolean): State[] => states.map((state) => ({ assumptions: [...state.assumptions, { expression, truth }] }))
 
   const scanIf = (statement: ts.IfStatement, env: Env, states: State[]): State[] => {
     if (deps(statement.expression, env, routeVars, constantVars).route) validateRouteExpression(statement.expression, env)
@@ -496,6 +505,9 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
     count(consumer.body)
     return bindings === 1
   }
+
+  const declaredNames = (name: ts.BindingName): string[] => ts.isIdentifier(name) ? [name.text]
+    : name.elements.flatMap((element) => ts.isOmittedExpression(element) ? [] : declaredNames(element.name))
 
   const directPathIndex = (expression: ts.Expression): number | undefined => {
     let current: ts.Expression = expression
@@ -545,6 +557,15 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
         for (const declaration of statement.declarationList.declarations) {
           if (!declaration.initializer) continue
           if (ts.isIdentifier(declaration.name) && declaration.name.text === pathVariable) continue
+          // Re-declaring a route-bound name in an inner scope is refused, not modelled; a later unrelated declaration of a
+          // name drops the route metadata the earlier binding left behind.
+          const shadowed = declaredNames(declaration.name).find((name) => routeName(env, name))
+          if (shadowed) {
+            problem(declaration, `redeclares route-bound name '${shadowed}'`)
+            states = []
+            break
+          }
+          for (const name of declaredNames(declaration.name)) { routeIndices.delete(name); routeVars.delete(name) }
           const dependency = deps(declaration.initializer, env, routeVars, constantVars)
           const names = bindPattern(declaration.name, evaluate(declaration.initializer, env), env)
           if (ts.isIdentifier(declaration.name)) {
@@ -556,6 +577,7 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
             })
           }
           if (dependency.route && !dependency.runtime) for (const name of names) routeVars.add(name)
+          for (const name of names) if (routeVars.has(name) || routeIndices.has(name)) env.set(`#route:${name}`, UNKNOWN)
         }
       } else if (ts.isIfStatement(statement)) {
         states = scanIf(statement, env, states)
