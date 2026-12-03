@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 var rejected = errors.New("noovauth: rejected")
@@ -858,18 +859,35 @@ func strictBase64(s string) ([]byte, error) {
 
 // ProtectedResourceMetadataURL is the RFC 9728 §3.1 metadata URL for an exact resource audience.
 func ProtectedResourceMetadataURL(audience string) (string, error) {
-	if strings.ContainsAny(audience, " \t\r\n\\\"") {
+	if audience == "" || len(audience) > 2048 || strings.Contains(audience, "#") {
 		return "", rejected
 	}
+	for _, r := range audience {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f || r == '\\' || r == '"' {
+			return "", rejected
+		}
+	}
 	u, e := url.Parse(audience)
-	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
+	if e != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil || u.Fragment != "" {
 		return "", rejected
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", rejected
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		host += ":" + port
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
 	}
 	path := u.EscapedPath()
 	if path == "/" {
 		path = ""
 	}
-	metadata := u.Scheme + "://" + u.Host + "/.well-known/oauth-protected-resource" + path
+	metadata := "https://" + host + "/.well-known/oauth-protected-resource" + path
 	if u.RawQuery != "" {
 		metadata += "?" + u.RawQuery
 	}

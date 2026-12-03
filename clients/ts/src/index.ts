@@ -171,9 +171,11 @@ export class NoovAuth {
   async decide(userToken:string,org:string,p:string){return decide(await this.#credentials('/v1/decisions'),userToken,org,p);}
   /** RFC 9728 §3.1 metadata URL for the exact configured audience, with the well-known path inserted before path and query. */
   protectedResourceMetadataUrl(audience:string){
-    if(!uri(audience)||/[\s\\"]/.test(audience))fail('audience');
-    const u=new URL(audience);if(u.username||u.password||u.hash)fail('audience');
-    return `${u.origin}/.well-known/oauth-protected-resource${u.pathname==='/'?'':u.pathname}${u.search}`;
+    if(typeof audience!=='string'||!audience||audience.length>2048||audience.includes('#')||/[\u0000-\u0020\u007f\s\\"]/.test(audience))fail('audience');
+    let u:URL;try{u=new URL(audience)}catch{fail('audience')}
+    const authority=audience.replace(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//,'').split(/[/?#]/,1)[0];
+    if(u!.protocol!=='https:'||u!.username||u!.password||authority.includes('@'))fail('audience');
+    return `${u!.origin}/.well-known/oauth-protected-resource${u!.pathname==='/'?'':u!.pathname}${u!.search}`;
   }
   /** Mount on the RESOURCE server's RFC 9728 well-known route; permissions manifest remains separate. */
   protectedResourceMetadata(audience:string){this.protectedResourceMetadataUrl(audience);return {resource:audience,authorization_servers:[this.#env.NOOV_AUTH_ISSUER!],bearer_methods_supported:['header']};}

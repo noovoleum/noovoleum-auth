@@ -333,7 +333,7 @@ export const stripLoopbackRedirectPort = (uri: string) => {
   if (!host || (bracket ? host !== "[::1]" : host !== "127.0.0.1") || /[@\\\s]/.test(auth)) return undefined
   const after = auth.slice(host.length)
   if (!after) return uri
-  if (!/^:\d+$/.test(after) || Number(after.slice(1)) > 65535) return undefined
+  if (!/^:\d+$/.test(after) || Number(after.slice(1)) < 1 || Number(after.slice(1)) > 65535) return undefined
   const start = "http://".length, end = start + auth.length
   return `${uri.slice(0, start + host.length)}${uri.slice(end)}`
 }
@@ -455,18 +455,9 @@ async function tokenGuard(ctx: Ctx) {
     if (!(await hasAppAccess(val.userId, aud))) throw invalidGrant("no_app_access")
   }
   if (b.grant_type === "refresh_token") {
-    const rt = await one<{ userId: string; clientId: string; sessionId: string | null; authTime: Date | null; resources: unknown; rotatedAt: Date | null; agent: boolean }>(
-      `select rt."userId", rt."clientId", rt."sessionId", rt."authTime", rt.resources, rt."rotatedAt", c.metadata->>'noovAgentClient' is not null agent
-       from "oauthRefreshToken" rt join "oauthClient" c on c."clientId"=rt."clientId" where rt.token = $1`, [sha(String(b.refresh_token ?? ""))])
-    if (!rt) return // unknown: the provider refuses it
-    if (rt.agent && rt.rotatedAt) {
-      // Agent clients choose detection over the provider's 10 s duplicate-response grace: one reuse kills the family.
-      const access = `delete from "oauthAccessToken" where "clientId"=$1 and "userId"=$2 and "refreshId" is not null`
-      await pool.query(access, [rt.clientId, rt.userId])
-      await pool.query(`delete from "oauthRefreshToken" where "clientId"=$1 and "userId"=$2`, [rt.clientId, rt.userId])
-      await pool.query(access, [rt.clientId, rt.userId])
-      throw invalidGrant("refresh_token_reused")
-    }
+    const rt = await one<{ userId: string; clientId: string; sessionId: string | null; authTime: Date | null; resources: unknown }>(
+      `select "userId", "clientId", "sessionId", "authTime", resources from "oauthRefreshToken" where token = $1`, [sha(String(b.refresh_token ?? ""))])
+    if (!rt) return // unknown or replayed: the provider refuses it (with its own reuse grace/window semantics)
     if (!await activeUser(rt.userId)) throw invalidGrant("user_banned")
     // The provider nulls sessionId when the session row is deleted (oauthRefreshToken.sessionId onDelete "set null").
     const s = rt.sessionId ? await one<{ expiresAt: Date }>(`select "expiresAt" from session where id = $1`, [rt.sessionId]) : undefined
