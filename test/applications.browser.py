@@ -449,8 +449,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             disable_dialog = page.locator('[role="alertdialog"], [role="dialog"]').filter(has_text="within 5 minutes")
             expect(disable_dialog.get_by_text("within 5 minutes", exact=False)).to_be_visible()
             expect(disable_dialog.get_by_text("can't be undone", exact=False)).to_be_visible()
-            painted = disable_dialog.evaluate("async el => { await Promise.all(el.getAnimations({subtree: true}).map(a => a.finished)); return getComputedStyle(el).opacity }")
-            assert float(painted) > 0.99
+            page.wait_for_function("el => parseFloat(getComputedStyle(el).opacity) > 0.99 && !el.getAnimations({subtree: true}).some(a => a.playState === 'running')", arg=disable_dialog.element_handle())
             box = disable_dialog.bounding_box()
             assert box and box["y"] >= 0 and box["y"] + box["height"] <= 900
             shot("agent-disable-dialog", allow_animations=True)
