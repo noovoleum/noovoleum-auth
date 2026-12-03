@@ -166,9 +166,9 @@ main{min-width:0;overflow-x:hidden}
 :root{--boundary:color-mix(in oklab,var(--muted-foreground) 70%,transparent)}
 .card,.btn,.input,.dialog,.section,.who,.table{border-color:var(--boundary)}
 .btn.primary,.btn.danger{border-color:transparent}
+@media (prefers-color-scheme:dark){.btn.danger{background:#dc2626}}
 @media (max-width:640px){.input{height:44px}}
 .grid2{align-items:start}
-.nowrap{white-space:nowrap}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .status{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .callout{display:grid;gap:3px}
@@ -184,7 +184,6 @@ main{min-width:0;overflow-x:hidden}
 .dialog-scrim.state-panel:target{display:grid;overflow:auto;align-items:safe center}
 .stack:has(.state-panel:target) .consent-request{display:none}
 body:has(.dialog-scrim:target){overflow:hidden}
-body:has(.dialog-scrim:target) .console{pointer-events:none}
 @media (max-width:760px){
  .grant-grid{grid-template-columns:1fr}
  .console .actions .btn{min-height:44px}
