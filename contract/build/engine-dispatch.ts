@@ -359,6 +359,11 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
     branchEnv.set("parts", partsValue)
     for (const assumption of state.assumptions) pinned(assumption.expression, branchEnv, assumption.truth, covered)
     for (let index = 0; index < parts.length; index++) if (!covered.has(index)) return
+    // An attachment-shaped path (orgs/:org/templates/:id/members/:member) is credited only under the exact ATTACHMENT_GUARD,
+    // so neither a template operation nor a rewritten attachment check can stand in for the attachment arm.
+    const at = (index: number) => parts[index]?.kind === "string" ? (parts[index] as { value: string }).value : undefined
+    if (parts.length === 6 && at(0) === "orgs" && at(2) === "templates" && at(4) === "members"
+      && !state.assumptions.some((assumption) => assumption.truth && assumption.expression.getText(sourceFile) === ATTACHMENT_GUARD)) return
     matches.push({ assumptions: state.assumptions.map((assumption) => `${assumption.truth ? "" : "!"}${assumption.expression.getText(sourceFile)}`), response })
   }
 
@@ -560,6 +565,10 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
           const response = directSuccess(statement.expression)
           if (response) record(states, env, response)
         }
+        states = []
+      } else if (ts.isExpressionStatement(statement) && (ts.isConditionalExpression(unwrap(statement.expression)) || (ts.isBinaryExpression(unwrap(statement.expression)) && LOGICAL.includes((unwrap(statement.expression) as ts.BinaryExpression).operatorToken.kind))) && deps(statement.expression, env, routeVars, constantVars).route) {
+        // `r.method === "DELETE" && err(…)` as a statement: refused rather than modelled.
+        problem(statement, "unsupported expression statement: a route-dependent short-circuit or ternary")
         states = []
       } else if (ts.isThrowStatement(statement) || (ts.isExpressionStatement(statement) && exits(statement.expression))) {
         states = []
