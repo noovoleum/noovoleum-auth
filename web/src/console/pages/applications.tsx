@@ -574,7 +574,9 @@ function Agents({ client, canEdit }: { client: Client; canEdit: boolean }) {
   const agents = client.agent_clients
   const draftRedirects = redirectLines(redirectDraft)
   const draftSet = new Set(draftRedirects)
-  const removing = editing ? editing.redirects.filter((uri) => !draftSet.has(uri)) : []
+  // Compare against the saved row, not the edit-time snapshot, so a redirect another admin added meanwhile also needs the hold.
+  const saved = editing ? agents?.find((x) => x.client_id === editing.client_id) ?? editing : null
+  const removing = saved ? saved.redirects.filter((uri) => !draftSet.has(uri)) : []
   const refresh = () => Promise.all([cache.invalidateQueries({ queryKey: registryKey }), cache.invalidateQueries({ queryKey: [...registryKey, client.app] })])
   async function save() {
     if (!canEdit || busy || !formRef.current) return
@@ -608,9 +610,10 @@ function Agents({ client, canEdit }: { client: Client; canEdit: boolean }) {
       toast.success("Agent client disabled"); void refresh()
     } catch (e) {
       const status = e instanceof AppRequestError ? e.status : 0
-      await refresh()
-      if (status === 404 || status === 409) return
+      if (status === 404 || status === 409) { await refresh(); return }
+      // Don't await the refetch here: offline it pauses until reconnect and would keep the dialog undismissable.
       setDisableError({ client_id: agent.client_id, message: appError(e, "Could not disable this agent client. Check the current agent clients before trying again.") })
+      void refresh()
       throw e
     } finally { setBusy(false) }
   }
@@ -667,7 +670,7 @@ function Agents({ client, canEdit }: { client: Client; canEdit: boolean }) {
             <code className="min-w-0 truncate text-xs text-muted-foreground" title={agent.client_id}>{agent.client_id}</code>
             <div className="min-w-0 text-xs text-muted-foreground">{agent.redirects.length} redirect{agent.redirects.length === 1 ? "" : "s"}<div className="truncate font-mono" title={agent.redirects[0]}>{agent.redirects[0]}</div></div>
             <div>{agent.disabled ? <Badge variant="outline" className="bg-muted">Disabled</Badge> : <Badge variant="outline">Enabled</Badge>}</div>
-            <div className="flex flex-wrap gap-2 md:justify-end">{canEdit && !agent.disabled && <><Button variant="outline" size="sm" className={touch} onClick={() => startEdit(agent)}>Edit</Button><ConfirmButton mode="type" destructive size="sm" className={touch} label="Disable…" confirmText={agent.name} disabled={busy} error={disableError?.client_id === agent.client_id ? disableError.message : undefined}
+            <div className="flex flex-wrap gap-2 md:justify-end">{canEdit && !agent.disabled && <><Button variant="outline" size="sm" className={touch} onClick={() => startEdit(agent)}>Edit</Button><ConfirmButton mode="type" destructive size="sm" className={touch} label="Disable…" title={`Disable ${agent.name} permanently?`} confirmText={agent.name} disabled={busy} error={disableError?.client_id === agent.client_id ? disableError.message : undefined}
               description="Everyone using it is cut off at their next refresh, within 5 minutes. This can't be undone; to bring it back, register a new agent client and people sign in again. A sign-in finishing at this moment may still receive one 5-minute token." onConfirm={() => disableAgent(agent)} /></>}</div>
           </li>)}
         </ul>

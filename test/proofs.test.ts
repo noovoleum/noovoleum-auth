@@ -6504,6 +6504,8 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     await qa(`update "oauthRefreshToken" set "rotatedAt"=now()-interval '11 seconds', "rotationReplayExpiresAt"=now()-interval '1 second' where token=$1`, [createHash("sha256").update(first.refresh_token).digest("base64url")])
     const outside = await refresh(c, first.refresh_token)
     expect([outside.status, outside.body.error]).toEqual([400, "invalid_grant"])
+    // ...and that late replay revoked the family: the rotated token is dead too.
+    expect((await refresh(c, rotated.body.refresh_token)).status).toBe(400)
 
     // Disable is terminal. A code issued before disable cannot be redeemed afterwards; refresh is dead; PATCH cannot re-enable.
     const disabledJar = await signIn(A_HOST, "staff@agrinas.test")

@@ -54,7 +54,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     for i, name in enumerate(("dispatch-console", "inventory-sync", "partner-portal", "reporting-export"))}
             writes = []
             pending_registration = []
-            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_conflict": True}
+            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409]}
             rotation_refreshes = []
             rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
             for item in apps.values():
@@ -117,9 +117,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(status=201, json={"client_id": created["client_id"], "name": created["name"], "redirects": created["redirects"]})
                     if app == "partner-portal/agent-clients/fixture-agent-created/disable":
                         assert method == "POST" and payload == {}
-                        if flags["disable_conflict"]:
-                            flags["disable_conflict"] = False
-                            return r.fulfill(status=409, json={"error": "already_disabled"})
+                        if flags["disable_replies"]:
+                            status = flags["disable_replies"].pop(0)
+                            return r.fulfill(status=status, json={"error": "already_disabled" if status == 409 else "unavailable"})
                         apps["partner-portal"]["agent_clients"][0]["disabled"] = True
                         return r.fulfill(json={"ok": True})
                     if app == "partner-portal/rotate-secret":
@@ -459,9 +459,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             confirm.evaluate("button => button.click()")
             page.wait_for_timeout(150)
             assert len(writes) == n, writes[n:]
+            expect(disable_dialog.get_by_role("heading", name="Disable Noovoleum test CLI permanently?", exact=True)).to_be_visible()
+            if width < 800:
+                for control in [disable_dialog.locator("input"), confirm, disable_dialog.get_by_role("button", name="Cancel", exact=True)]:
+                    assert control.bounding_box()["height"] >= 44, control
             disable_dialog.locator("input").fill("Noovoleum test CLI")
             confirm.click()
-            # The fixture's first 409 means the row is already disabled/gone server-side: the UI refetches and closes instead of sticking.
+            # A 503 keeps the dialog open with the error inside it, and Cancel stays usable.
+            expect(disable_dialog.get_by_role("alert")).to_contain_text("Could not disable this agent client")
+            expect(disable_dialog.get_by_role("button", name="Cancel", exact=True)).to_be_enabled()
+            shot("agent-disable-error")
+            confirm.click()
+            # The fixture's next 409 means the row is already disabled/gone server-side: the UI refetches and closes instead of sticking.
             expect(disable_dialog).to_have_count(0)
             expect(created_row.get_by_text("Enabled", exact=True)).to_be_visible()
             created_row.get_by_role("button", name="Disable…", exact=True).click()
@@ -469,7 +478,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             disable_dialog.locator("input").fill("Noovoleum test CLI")
             disable_dialog.get_by_role("button", name="Confirm", exact=True).click()
             expect(created_row.get_by_text("Disabled", exact=True)).to_be_visible()
-            assert writes[-4:] == [("POST", "partner-portal/agent-clients", {"name": "Noovoleum test CLI", "redirects": ["http://127.0.0.1/callback", "http://[::1]:4545/oauth/callback"]}), ("PATCH", "partner-portal/agent-clients/fixture-agent-created", {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"]}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {})]
+            assert writes[-5:] == [("POST", "partner-portal/agent-clients", {"name": "Noovoleum test CLI", "redirects": ["http://127.0.0.1/callback", "http://[::1]:4545/oauth/callback"]}), ("PATCH", "partner-portal/agent-clients/fixture-agent-created", {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"]}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {})]
             shot("agent-disabled")
             page.get_by_role("main").get_by_role("link", name="Applications", exact=True).click()
             expect(search).to_have_value("54f636a2")
@@ -563,7 +572,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("design-playground")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (11 if theme == "light" else 10), writes  # +1: the add-only redirect save; +4: agent register/edit/disable and its fixture-409 retry
+            assert len(writes) == (12 if theme == "light" else 11), writes  # +1: the add-only redirect save; +5: agent register/edit/disable with its fixture 503 and 409 retries
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

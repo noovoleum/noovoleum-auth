@@ -8,15 +8,19 @@ import { Input } from "@/components/ui/input"
 import { cn } from "@/lib/utils"
 
 // "Confirm"-level actions need a deliberate gesture: typed text (irreversible), press-and-hold
-// (removals that can be redone) or double-click (small reversible rows). Errors are shown by the
-// caller, as today; this component only gates the gesture.
+// (removals that can be redone) or double-click (small reversible rows). Hold and double leave errors
+// to the caller; type mode can show the caller's error inside its still-open dialog.
 const HOLD_MS = 1200
 const ARM_MS = 3000
 const NUDGE_MS = 2500
+// Phone and coarse-pointer controls are at least 44 px tall.
+const TOUCH = "max-md:h-11 pointer-coarse:h-11"
 
 type ConfirmButtonProps = Omit<ComponentProps<typeof Button>, "type" | "onClick" | "children" | "asChild"> & {
   label: string
   mode: "type" | "hold" | "double"
+  /** Type mode: the dialog heading (defaults to the label). */
+  title?: string
   /** Type mode: the exact text the user must retype (defaults to the label). */
   confirmText?: string
   /** Shown in the type dialog; announced with hold/double. */
@@ -27,7 +31,7 @@ type ConfirmButtonProps = Omit<ComponentProps<typeof Button>, "type" | "onClick"
   destructive?: boolean
 }
 
-export function ConfirmButton({ label, mode, confirmText, description, error, onConfirm, destructive, disabled, variant, size, className, ...props }: ConfirmButtonProps) {
+export function ConfirmButton({ label, mode, title, confirmText, description, error, onConfirm, destructive, disabled, variant, size, className, ...props }: ConfirmButtonProps) {
   const [busy, setBusy] = useState(false)
   const [holding, setHolding] = useState(false)
   const [armed, setArmed] = useState(false)
@@ -136,17 +140,17 @@ export function ConfirmButton({ label, mode, confirmText, description, error, on
       </AlertDialogTrigger>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>{label}</AlertDialogTitle>
+          <AlertDialogTitle>{title ?? label}</AlertDialogTitle>
           <AlertDialogDescription>{description ?? "This action cannot be undone."}</AlertDialogDescription>
         </AlertDialogHeader>
         <label className="block text-sm font-medium">Type <span className="font-mono">{target}</span> to confirm
-          <Input value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} className="mt-1.5 font-mono" />
+          <Input value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} className={cn("mt-1.5 font-mono", TOUCH)} />
         </label>
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogCancel className={TOUCH}>Cancel</AlertDialogCancel>
           <AlertDialogClose disabled={disabled || typed !== target} action={() => (disabled || typed !== target ? undefined : onConfirm())}
-            className={cn(resolvedVariant === "destructive"
+            className={cn(TOUCH, resolvedVariant === "destructive"
               ? "bg-destructive text-white hover:bg-destructive/90 focus-visible:ring-destructive/20"
               : "bg-primary text-primary-foreground hover:bg-primary/90")}>
             Confirm
