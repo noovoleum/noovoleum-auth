@@ -6791,4 +6791,39 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
       await registryMode("ok", {})
     }
   }, 30000)
+
+  test("r3 the due-apps query locks acl_app before acl_registry, so a tick cannot deadlock a concurrent migrate()", async () => {
+    const { DUE_APPS_SQL } = await import("../server/registry.ts")
+    let migration: pg.PoolClient | undefined, tick: pg.PoolClient | undefined
+    try {
+      migration = await db.connect()
+      try { tick = await db.connect() } catch (e) { migration.release(); migration = undefined; throw e }
+      // migrate() order: acl_app exclusive first (its ALTERs), acl_registry later (AUDIT_TRIGGERS).
+      await migration.query("begin")
+      await migration.query("set local lock_timeout = '5s'")
+      await migration.query("lock table acl_app in access exclusive mode")
+      const migrationPid = (await migration.query<{ pid: number }>("select pg_backend_pid() pid")).rows[0]!.pid
+      const tickPid = (await tick.query<{ pid: number }>("select pg_backend_pid() pid")).rows[0]!.pid
+      const due = tick.query(DUE_APPS_SQL, [100]).then((r) => r.rowCount).catch((e) => e as pg.DatabaseError)
+      const deadline = performance.now() + 5_000
+      for (;;) {
+        if ((await q(`select 1 from pg_stat_activity where pid=$1 and $2=any(pg_blocking_pids(pid))`, [tickPid, migrationPid])).length) break
+        if (performance.now() >= deadline) throw new Error("due-apps query did not queue behind the acl_app holder")
+        await Bun.sleep(10)
+      }
+      // With the reverse FROM order the tick already holds acl_registry here and this lock deadlocks (40P01).
+      const second = await migration.query("lock table acl_registry in access exclusive mode").then(() => null).catch((e) => e as pg.DatabaseError)
+      expect(second?.code).toBeUndefined()
+      await migration.query("commit")
+      const rows = await due
+      expect(typeof rows).toBe("number")
+    } finally {
+      for (const client of [migration, tick]) {
+        if (!client) continue
+        let discard = false
+        try { await client.query("rollback") } catch { discard = true }
+        client.release(discard)
+      }
+    }
+  }, 30000)
 })

@@ -139,6 +139,12 @@ export async function registryDiff(c: Reader, app: string) {
   // Apply binds to the base stored at staging; after a direct manifest write, say the review is stale instead of offering a refused Apply.
   return { ...diff, stale: (status.base_etag ?? null) !== diff.base_etag }
 }
+/** Due-apps query. FROM order is lock order: `acl_app` before `acl_registry`, matching every reader and `migrate()`
+ * (which holds `acl_app` exclusive first). The reverse order deadlocks a tick against a concurrent migration. */
+export const DUE_APPS_SQL = `select r.app from acl_app a join acl_registry r on r.app=a.app
+  where a.registry_url is not null and a.client_id is not null
+    and (r.fetched_at is null or r.fetched_at < clock_timestamp() - ($1::int8 || ' milliseconds')::interval)`
+
 /** Periodic pull service: jittered ticks, one pull at a time, and no live-catalog writes. */
 export function startRegistryRefresh() {
   const enabled = (process.env.REGISTRY_REFRESH ?? "on") === "on"
@@ -152,10 +158,7 @@ export function startRegistryRefresh() {
     running = true
     try {
       // The interval selects due apps; the per-app advisory transaction lock inside stageRegistry keeps pulls single-flight.
-      const apps = (await pool.query<{ app: string }>(
-        `select r.app from acl_registry r join acl_app a on a.app=r.app
-         where a.registry_url is not null and a.client_id is not null
-           and (r.fetched_at is null or r.fetched_at < clock_timestamp() - ($1::int8 || ' milliseconds')::interval)`, [configured])).rows
+      const apps = (await pool.query<{ app: string }>(DUE_APPS_SQL, [configured])).rows
       for (const row of apps) await asActor({ actor: "system:registry-refresh", op: "registry.refresh" }, () => stageRegistry(row.app, "system:registry-refresh")).catch((e) => console.warn(`registry refresh ${row.app}: ${logCode(e)}`))
     } catch (e) { console.warn(`registry refresh: ${logCode(e)}`) } finally {
       running = false

@@ -507,6 +507,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(staged.get_by_role("button", name=label, exact=True)).to_have_count(0)
             dismiss_toasts()
             shot("registry-stale-base", full=True)
+            # r3 R4: a version-only candidate (no permission or name change) is still a reviewable update with Apply.
+            apps["partner-portal"]["registry_diff"] = {"current_version": 4, "candidate_version": 5, "base_etag": "base-4", "display_name_changed": False, "stale": False,
+                "added": [], "changed": [], "removed": [], "restores": []}
+            page.reload()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 4 → 5", exact=True)).to_be_visible()
+            expect(staged.get_by_role("button", name="Apply update", exact=True)).to_be_visible()
             # Reset to a reviewable diff for the read-only checks below.
             apps["partner-portal"]["registry_diff"] = {"current_version": 4, "candidate_version": 5, "base_etag": "base-4", "display_name_changed": False, "stale": False,
                 "added": ["partner-portal:box:audit"], "changed": [], "removed": ["partner-portal:box:scan"], "restores": []}
