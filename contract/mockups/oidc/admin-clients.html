@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCP clients · Security settings · Noovoleum Auth</title>
+<link rel="stylesheet" href="oidc.css">
+</head>
+<body>
+<div class="console">
+  <nav class="side" aria-label="Platform navigation">
+    <div class="grp">Platform</div><a href="#">Applications</a><a href="#">Audit log</a><a class="on" href="#" aria-current="page">Security settings</a>
+  </nav>
+  <main>
+    <div class="topbar"><b>Noovoleum Auth</b><span class="muted">/ Security settings</span></div>
+    <div class="content">
+      <header class="ph"><div><h1>MCP clients</h1><p>Each person approves their own connections. These controls are optional.</p></div></header>
+      <div class="grid2">
+        <section class="section" aria-labelledby="defaults">
+          <h2 id="defaults">Self-registration</h2>
+          <div class="policy-row"><div><b>Allow self-registered MCP clients</b><p class="muted small">Applies to apps that inherit the platform setting. Off stops new connections and new tokens for these clients.</p></div><span class="badge"><span class="dot"></span> On</span></div>
+          <p class="alert info">Every self-registered client asks the person for consent before it connects. This can’t be turned off.</p>
+          <a class="btn" href="#confirm-settings">Review policy change</a>
+        </section>
+        <section class="section" aria-labelledby="app-rules">
+          <h2 id="app-rules">App overrides</h2>
+          <div class="policy-row"><div><b>ucollect Operations</b><p class="muted small">Inherits platform setting</p></div><span class="badge"><span class="dot"></span> On</span></div>
+          <div class="policy-row"><div><b>ucollect Finance</b><p class="muted small">App override</p></div><span class="badge off"><span class="dot"></span> Off</span></div>
+          <a class="btn" href="#confirm-app">Review app override</a>
+        </section>
+      </div>
+      <section class="section" aria-labelledby="clients-title">
+        <div><h2 id="clients-title">Connected clients</h2><p class="muted small">How many accounts use each client. Individual accounts aren’t listed.</p></div>
+        <div class="table">
+          <table aria-labelledby="clients-title">
+            <thead><tr><th scope="col">Client reference</th><th scope="col">Callback</th><th scope="col">App</th><th scope="col">Status</th><th scope="col">Accounts</th></tr></thead>
+            <tbody>
+              <tr><td data-label="Client reference"><b class="break">https://clients.example.test/<wbr>inspector.json</b><span class="muted xs">Metadata document · unverified</span></td><td data-label="Callback"><code>127.0.0.1</code></td><td data-label="App">ucollect Operations</td><td data-label="Status"><span class="badge"><span class="dot"></span> Connected</span></td><td data-label="Accounts">12</td></tr>
+              <tr><td data-label="Client reference"><b class="break">c_dcr_F2Rk7t</b><span class="muted xs">Self-registered · unverified</span></td><td data-label="Callback"><code>connector.example.test</code></td><td data-label="App">Nusantara Traceability</td><td data-label="Status"><span class="badge"><span class="dot"></span> Connected</span></td><td data-label="Accounts">3</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="muted small">Pre-approved clients are managed separately under Applications and are unaffected by these controls.</p>
+      </section>
+      <section class="section" aria-labelledby="blocks-title">
+        <div class="grant-head"><div><h2 id="blocks-title">Blocks</h2><p class="muted small">A block stops one exact client identity. The same software under a new registration or another document URL is a new client.</p></div><a class="btn" style="width:auto" href="#block">Add block</a></div>
+        <div class="table">
+          <table aria-labelledby="blocks-title">
+            <thead><tr><th scope="col">Blocked identity</th><th scope="col">Type</th><th scope="col">Added</th><th scope="col"><span class="sr">Actions</span></th></tr></thead>
+            <tbody>
+              <tr><td data-label="Blocked identity"><b class="break">blocked.example.test</b></td><td data-label="Type">Every metadata document on this host</td><td data-label="Added">1 Dec 2026</td><td class="actions"><a class="btn" href="#remove-block">Remove block</a></td></tr>
+              <tr><td data-label="Blocked identity"><b class="break">c_dcr_9xQm2a</b></td><td data-label="Type">Self-registered client ID</td><td data-label="Added">28 Nov 2026</td><td class="actions"><a class="btn" href="#remove-block-dcr">Remove block</a></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section id="applied" class="section state-panel" aria-labelledby="applied-title"><h2 id="applied-title">Security change applied</h2><p>Connections affected by the change cannot get new tokens. Existing access tokens may still work for about 5 minutes.</p><a class="btn" style="width:auto" href="#">Back to settings</a></section>
+    </div>
+  </main>
+</div>
+<section class="dialog-scrim state-panel" id="block"><div class="dialog" role="dialog" aria-labelledby="block-title">
+  <h2 id="block-title">Block a self-serve client</h2><p>Block one exact client identity, or every metadata document on one exact host.</p>
+  <div class="field"><label for="block-type">Block type</label><select id="block-type" class="input"><option>Metadata host</option><option>Metadata document URL</option><option>Self-registered client ID</option></select></div>
+  <div class="field"><label for="host">Target</label><input id="host" class="input" value="clients.example.test" aria-describedby="block-effect"></div>
+  <div id="block-effect" class="alert warn"><p>Blocks every metadata-document client on <code class="break" style="display:inline">clients.example.test</code> and stops their tokens. Self-registered clients whose callback is on this host are not affected.</p></div><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#verify">Verify identity</a></div>
+</div></section>
+<section class="dialog-scrim state-panel" id="remove-block"><div class="dialog" role="dialog" aria-labelledby="remove-block-title"><h2 id="remove-block-title">Remove the block on blocked.example.test?</h2><p>Clients from this host can ask people to connect again. Connections that existed before the block stay ended; each person has to approve again.</p><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#verify">Verify identity</a></div></div></section>
+<section class="dialog-scrim state-panel" id="remove-block-dcr"><div class="dialog" role="dialog" aria-labelledby="remove-block-dcr-title"><h2 id="remove-block-dcr-title">Remove the block on c_dcr_9xQm2a?</h2><p>This self-registered client can ask people to connect again. Other clients are not affected. Connections that existed before the block stay ended; each person has to approve again.</p><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#verify">Verify identity</a></div></div></section>
+<section class="dialog-scrim state-panel" id="confirm-settings"><div class="dialog" role="dialog" aria-labelledby="settings-title"><h2 id="settings-title">Stop allowing self-registered MCP clients?</h2><p>These clients won’t be able to connect or get new tokens. Turning it back on will require people to approve again.</p><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#verify">Verify identity</a></div></div></section>
+<section class="dialog-scrim state-panel" id="confirm-app"><div class="dialog" role="dialog" aria-labelledby="app-title"><h2 id="app-title">Stop self-registered clients for ucollect Operations?</h2><p>This affects this app only, including existing self-registered connections. It does not affect pre-approved clients.</p><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#verify">Verify identity</a></div></div></section>
+<section class="dialog-scrim state-panel" id="verify"><div class="dialog" role="dialog" aria-labelledby="verify-title"><h2 id="verify-title">Verify your identity</h2><p>Enter a code from your authenticator app to confirm this security change.</p><div class="field"><label for="otp">Authenticator code</label><input id="otp" class="input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code"></div><div class="row"><a class="btn" href="#">Cancel</a><a class="btn primary" href="#applied">Apply change</a></div></div></section>
+</body>
+</html>
