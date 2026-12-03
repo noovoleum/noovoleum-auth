@@ -1,6 +1,6 @@
 # F3D security settings — before/after gallery
 
-Fixture-backed captures (synthetic HTTP fixtures, no live accounts). Before = merge-base `c5295c1` build; after = PR head build. Same fixtures, same viewports, both themes. The edit and confirm dialogs are a new flow the base cannot reach: those cells are `n/a (new)`.
+Fixture-backed captures (synthetic HTTP fixtures, no live accounts). Before = merge-base `c5295c1` build; after = PR head build (retaken at `fbc33ab`). Same fixtures, same viewports, both themes. The edit and confirm dialogs are a new flow the base cannot reach: those cells are `n/a (new)`.
 
 ## Desktop 1440 · light
 
