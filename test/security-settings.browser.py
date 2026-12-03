@@ -286,6 +286,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert patches[-1]["expected"] == ["other.example"], patches  # reseeded onto the fresh value
             expect(layout.get_by_text("gamma.example", exact=True).first).to_be_visible()
 
+            # 7b. Another operator already saved exactly this draft: Continue's preflight says "Already up to date",
+            # and the table is refreshed to show that value rather than the stale one.
+            page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
+            page.get_by_role("button", name="Edit domains").click()
+            dialog = page.get_by_role("dialog")
+            dialog.get_by_label("Email domains").fill("delta.example")
+            state["domains"] = ["delta.example"]  # lands behind this editor's back
+            sent = len(patches)
+            dialog.get_by_role("button", name="Continue").click()
+            expect(dialog).to_have_count(0)
+            expect(page.get_by_text("Already up to date — nothing changed.").first).to_be_visible()
+            expect(layout.get_by_text("delta.example", exact=True).first).to_be_visible()
+            assert len(patches) == sent + 1 and "code" not in patches[-1], patches
+
             # 8. SSO off: the domains row is inactive. No effective domains, no pending badge, no edit control.
             state["inactive"] = True
             page.reload()

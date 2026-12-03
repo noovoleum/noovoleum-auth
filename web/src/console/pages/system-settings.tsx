@@ -239,7 +239,13 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
   const preflight = () => run("Could not check the setting.", async () => {
     try {
       const result = await request<{ unchanged?: boolean }>("/v1/engine/settings", { method: "PATCH", body: JSON.stringify({ key: setting.key, value: domains(), expected }) })
-      if (result.unchanged) { toast.success("Already up to date — nothing changed."); close() }
+      if (result.unchanged) {
+        // Someone may have saved this exact value meanwhile: refresh before saying so, so the table matches the toast.
+        await cache.invalidateQueries({ queryKey: ["security-settings"] })
+        refreshMeta()
+        toast.success("Already up to date — nothing changed.")
+        close()
+      }
     } catch (e) {
       if (e instanceof HttpError && e.code === "step_up_required") { setPhase("confirm"); return }
       throw e
