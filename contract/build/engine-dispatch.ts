@@ -23,6 +23,13 @@ type Problem = { key: string; text: string }
 
 const WRAPPERS = new Set(["asActor", "transaction", "readSnapshot"])
 const FAILURE = /^(400|401|403|404|405|409|422|429|5\d\d)$/
+// The finally blocks the checker accepts: consumer's long-poll cleanup (server/engine.ts `consumer`, GET changes).
+const SAFE_FINALLY = new Set(["waiting?.close()"])
+// `err(…)` is typed `never` (it throws), so a bare `err(…)` statement ends the path like `throw`.
+const exits = (expression: ts.Expression): boolean => {
+  while (ts.isAwaitExpression(expression) || ts.isParenthesizedExpression(expression)) expression = expression.expression
+  return ts.isCallExpression(expression) && ts.isIdentifier(expression.expression) && expression.expression.text === "err"
+}
 
 const truth = (v: Value): boolean | "UNKNOWN" => {
   if (v.kind === "boolean") return v.value
@@ -290,6 +297,7 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
     return status !== undefined && !FAILURE.test(String(status)) ? unwrapped.getText(sourceFile).slice(0, 120) : undefined
   }
 
+  // Path segments read by the parts of `node` that actually run: the skipped side of a short-circuit or ternary reads nothing.
   const collectPathIndices = (node: ts.Node, env: Env, out: Set<number>) => {
     if (ts.isElementAccessExpression(node) && ts.isIdentifier(node.expression) && ["p", "parts"].includes(node.expression.text) && ts.isNumericLiteral(node.argumentExpression)) out.add(Number(node.argumentExpression.text))
     else if (ts.isIdentifier(node)) {
@@ -298,14 +306,48 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
     }
     if (ts.isCallExpression(node) && !whitelistedRouteCall(node, env)) return
     if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return
+    if (ts.isBinaryExpression(node) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken].includes(node.operatorToken.kind)) {
+      collectPathIndices(node.left, env, out)
+      const left = evaluate(node.left, env)
+      const runsRight = node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ? left.kind === "string" && left.value === ""
+        : truth(left) === (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
+      if (runsRight) collectPathIndices(node.right, env, out)
+      return
+    }
+    if (ts.isConditionalExpression(node)) {
+      collectPathIndices(node.condition, env, out)
+      const condition = truth(evaluate(node.condition, env))
+      if (condition !== "UNKNOWN") collectPathIndices(condition ? node.whenTrue : node.whenFalse, env, out)
+      return
+    }
     ts.forEachChild(node, (child) => collectPathIndices(child, env, out))
+  }
+
+  // Segments a predicate pins when it evaluates to `want`: only operands that ran and decided the outcome count.
+  const pinned = (node: ts.Expression, env: Env, want: boolean, out: Set<number>) => {
+    if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAwaitExpression(node) || ts.isAsExpression(node)) return pinned(node.expression, env, want, out)
+    if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) return pinned(node.operand, env, !want, out)
+    if (ts.isBinaryExpression(node) && (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || node.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
+      const and = node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+      // `a && b` is true (`a || b` false) only when both ran with that value.
+      if (want === and) { pinned(node.left, env, want, out); pinned(node.right, env, want, out); return }
+      const left = truth(evaluate(node.left, env))
+      if (left === "UNKNOWN") return // which operand decided is unknown: pins nothing
+      if (left === want) return pinned(node.left, env, want, out) // decided by the left; the right never ran
+      pinned(node.left, env, left, out)
+      pinned(node.right, env, want, out)
+      return
+    }
+    if (truth(evaluate(node, env)) === want) collectPathIndices(node, env, out)
   }
 
   const record = (states: State[], env: Env, response: string) => {
     const state = states[states.length - 1]
     if (!consistent(state.assumptions, parts, method, env)) return
     const covered = new Set<number>()
-    for (const assumption of state.assumptions) collectPathIndices(assumption.expression, env, covered)
+    const branchEnv: Env = new Map(env)
+    branchEnv.set("parts", partsValue)
+    for (const assumption of state.assumptions) pinned(assumption.expression, branchEnv, assumption.truth, covered)
     for (let index = 0; index < parts.length; index++) if (!covered.has(index)) return
     matches.push({ assumptions: state.assumptions.map((assumption) => `${assumption.truth ? "" : "!"}${assumption.expression.getText(sourceFile)}`), response })
   }
@@ -330,6 +372,55 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
     }
   }
 
+  // The one supported forwarding: `return await consumer(r, p, u)` in engine itself, with engine's own request, path and
+  // URL bindings and consumer's matching parameters. Anything else would make the checker guess the callee's arguments.
+  const supportedForward = (node: ts.CallExpression) => {
+    if (scanningConsumer || pathVariable !== "p" || !consumer) return false
+    if (!ts.isAwaitExpression(node.parent) || !ts.isReturnStatement(node.parent.parent)) return false
+    let owner: ts.Node = node.parent
+    while (!ts.isFunctionLike(owner)) owner = owner.parent
+    if (owner !== fn) return false
+    const names = (params: ts.NodeArray<ts.ParameterDeclaration>) => params.map((param) => param.name.getText(sourceFile)).join(",")
+    if (node.arguments.map((argument) => argument.getText(sourceFile)).join(",") !== "r,p,u" || names(fn.parameters).split(",")[0] !== "r" || names(consumer.parameters) !== "r,parts,u") return false
+    const declarations = new Map<string, ts.VariableDeclaration[]>()
+    let rebound = false
+    const MUTATORS = new Set(["push", "pop", "shift", "unshift", "splice", "reverse", "sort", "fill", "copyWithin"])
+    const visit = (current: ts.Node) => {
+      if (current !== fn && ts.isFunctionLike(current)) return
+      if (ts.isVariableDeclaration(current) && ts.isIdentifier(current.name)) declarations.set(current.name.text, [...(declarations.get(current.name.text) ?? []), current])
+      // `r = …`, `p[0] = …`, `p.shift()`: the forwarded values would no longer be the request's.
+      if (ts.isBinaryExpression(current) && current.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && current.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+        const target = ts.isElementAccessExpression(current.left) || ts.isPropertyAccessExpression(current.left) ? current.left.expression : current.left
+        if (ts.isIdentifier(target) && ["r", "p", "u"].includes(target.text)) rebound = true
+      }
+      if (ts.isCallExpression(current) && ts.isPropertyAccessExpression(current.expression) && ts.isIdentifier(current.expression.expression) && current.expression.expression.text === "p" && MUTATORS.has(current.expression.name.text)) rebound = true
+      ts.forEachChild(current, visit)
+    }
+    visit(fn)
+    const single = (name: string) => {
+      const found = declarations.get(name) ?? []
+      return found.length === 1 && (found[0]!.parent.flags & ts.NodeFlags.Const) !== 0 ? found[0]!.initializer?.getText(sourceFile) ?? "" : undefined
+    }
+    return !rebound && !declarations.has("r") && single("u") === "new URL(r.url)" && single("p") === 'u.pathname.slice("/v1/engine/".length).split("/").map(decodeURIComponent)'
+  }
+
+  // A ternary or short-circuit that selects on the route gets the same validation as an `if`; an arm it cannot resolve
+  // is not evidence. A runtime-only condition (headers, body, database) may take either arm.
+  // Arms with no wrapper callback or consumer call can never become evidence, so a data ternary needs no validation.
+  const canEvidence = (node: ts.Node): boolean => {
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return false
+    if (ts.isCallExpression(node) && (WRAPPERS.has(callName(node)) || (ts.isIdentifier(node.expression) && node.expression.text === "consumer"))) return true
+    return ts.forEachChild(node, canEvidence) === true
+  }
+  const selectedArms = (condition: ts.Expression, env: Env, arms: ts.Node[]): boolean | "BOTH" | "NONE" => {
+    if (!arms.some(canEvidence)) return "BOTH"
+    const routed = deps(condition, env, routeVars, constantVars).route
+    if (routed) validateRouteExpression(condition, env)
+    const value = truth(evaluate(condition, env))
+    if (value !== "UNKNOWN") return value
+    return routed ? "NONE" : "BOTH"
+  }
+
   function scanExpressionCalls(node: ts.Node, env: Env, states: State[]) {
     if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return
     if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node) || ts.isAwaitExpression(node) || ts.isTypeAssertionExpression(node)) {
@@ -338,24 +429,33 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
     }
     if (ts.isConditionalExpression(node)) {
       scanExpressionCalls(node.condition, env, states)
-      const condition = truth(evaluate(node.condition, env))
-      if (condition !== false) scanExpressionCalls(node.whenTrue, env, states)
-      if (condition !== true) scanExpressionCalls(node.whenFalse, env, states)
+      const arms = selectedArms(node.condition, env, [node.whenTrue, node.whenFalse])
+      if (arms === true || arms === "BOTH") scanExpressionCalls(node.whenTrue, env, states)
+      if (arms === false || arms === "BOTH") scanExpressionCalls(node.whenFalse, env, states)
       return
     }
-    if (ts.isBinaryExpression(node) && (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || node.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
+    if (ts.isBinaryExpression(node) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken].includes(node.operatorToken.kind)) {
       scanExpressionCalls(node.left, env, states)
-      const left = truth(evaluate(node.left, env))
-      const scanRight = node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ? left !== false : left !== true
-      if (scanRight) {
-        scanExpressionCalls(node.right, env, states)
+      const kind = node.operatorToken.kind
+      let runsRight: boolean
+      if (kind === ts.SyntaxKind.QuestionQuestionToken) {
+        // A missing path segment evaluates to "" here, so "" stands for nullish.
+        const routed = canEvidence(node.right) && deps(node.left, env, routeVars, constantVars).route
+        if (routed) validateRouteExpression(node.left, env)
+        const left = evaluate(node.left, env)
+        runsRight = left.kind === "unknown" ? !routed : left.kind === "string" && left.value === ""
+      } else {
+        const arms = selectedArms(node.left, env, [node.right])
+        runsRight = arms === "BOTH" || arms === (kind === ts.SyntaxKind.AmpersandAmpersandToken)
       }
+      if (runsRight) scanExpressionCalls(node.right, env, states)
       return
     }
     if (ts.isCallExpression(node)) {
       const name = callName(node)
       if (name === "consumer" && ts.isIdentifier(node.expression)) {
-        scanConsumer(env, states)
+        if (supportedForward(node)) scanConsumer(env, states)
+        else problem(node, `unsupported consumer forwarding '${node.getText(sourceFile)}'`)
         return
       }
       const callbacks: ts.ConciseBody[] = []
@@ -370,13 +470,6 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
     ts.forEachChild(node, (child) => scanExpressionCalls(child, env, states))
   }
 
-  const definitelyReturns = (statement: ts.Statement): boolean => {
-    if (ts.isReturnStatement(statement) || ts.isThrowStatement(statement)) return true
-    if (ts.isBlock(statement)) return statement.statements.length > 0 && definitelyReturns(statement.statements[statement.statements.length - 1])
-    if (ts.isIfStatement(statement) && statement.elseStatement) return definitelyReturns(statement.thenStatement) && definitelyReturns(statement.elseStatement)
-    return false
-  }
-
   const scanIf = (statement: ts.IfStatement, env: Env, states: State[]): State[] => {
     if (deps(statement.expression, env, routeVars, constantVars).route) validateRouteExpression(statement.expression, env)
     const actual = truth(evaluate(statement.expression, env))
@@ -386,15 +479,9 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
       if (actual !== false) positive.push({ assumptions: [...state.assumptions, { expression: statement.expression, truth: true }] })
       if (actual !== true) negative.push({ assumptions: [...state.assumptions, { expression: statement.expression, truth: false }] })
     }
-    scanStatements(ts.isBlock(statement.thenStatement) ? statement.thenStatement.statements : [statement.thenStatement], new Map(env), positive)
-    const continuations: State[] = []
-    if (!definitelyReturns(statement.thenStatement)) continuations.push(...positive)
-    if (statement.elseStatement) {
-      let negativeContinuations = negative
-      if (ts.isIfStatement(statement.elseStatement)) negativeContinuations = scanIf(statement.elseStatement, env, negative)
-      else scanStatements(ts.isBlock(statement.elseStatement) ? statement.elseStatement.statements : [statement.elseStatement], new Map(env), negative)
-      if (!definitelyReturns(statement.elseStatement)) continuations.push(...negativeContinuations)
-    } else continuations.push(...negative)
+    // Each arm continues with exactly the states that fell through it, so an exit nested anywhere inside stays an exit.
+    const continuations = scanStatements([statement.thenStatement], new Map(env), positive)
+    continuations.push(...(statement.elseStatement ? scanStatements([statement.elseStatement], new Map(env), negative) : negative))
     return continuations
   }
 
@@ -435,12 +522,13 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
     return selected
   }
 
-  function scanStatements(statements: ts.NodeArray<ts.Statement> | readonly ts.Statement[], env: Env, initialStates: State[]) {
+  // Returns the states that fall through the statements (an empty list once every path has returned or thrown).
+  function scanStatements(statements: ts.NodeArray<ts.Statement> | readonly ts.Statement[], env: Env, initialStates: State[]): State[] {
     let states = initialStates
     for (const statement of statements) {
       if (!states.length) break
       if (ts.isBlock(statement)) {
-        scanStatements(statement.statements, new Map(env), states)
+        states = scanStatements(statement.statements, new Map(env), states)
       } else if (ts.isVariableStatement(statement)) {
         for (const declaration of statement.declarationList.declarations) {
           if (!declaration.initializer) continue
@@ -466,16 +554,24 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
           if (response) record(states, env, response)
         }
         states = []
-      } else if (ts.isThrowStatement(statement)) {
+      } else if (ts.isThrowStatement(statement) || (ts.isExpressionStatement(statement) && exits(statement.expression))) {
         states = []
       } else if (ts.isSwitchStatement(statement)) {
         if (deps(statement.expression, env, routeVars, constantVars).route) problem(statement, "unsupported route-selecting switch statement")
       } else if (ts.isTryStatement(statement)) {
-        scanStatements(statement.tryBlock.statements, new Map(env), states)
+        // A `finally` runs after the try's return and can replace it (`finally { err(…) }` turns a success into a refusal).
+        // Only the named cleanup in SAFE_FINALLY is understood. A catch only runs after a throw, which is never success
+        // evidence, so paths that resume after a catch are dropped rather than followed.
+        const cleanup = statement.finallyBlock?.statements.map((item) => item.getText(sourceFile)).join("\n")
+        if (statement.finallyBlock && !SAFE_FINALLY.has(cleanup ?? "")) {
+          problem(statement, "unsupported try statement: its finally block can override the route's result")
+          states = []
+        } else states = scanStatements(statement.tryBlock.statements, new Map(env), states)
       } else if ((ts.isForStatement(statement) || ts.isForInStatement(statement) || ts.isForOfStatement(statement) || ts.isWhileStatement(statement) || ts.isDoStatement(statement)) && statementHasRouteSelection(statement, env)) {
         problem(statement, "unsupported route-selecting loop")
       }
     }
+    return states
   }
 
   if (fn.body && ts.isBlock(fn.body)) scanStatements(fn.body.statements, base, [{ assumptions: [] }])

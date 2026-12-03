@@ -46,6 +46,19 @@ const deadGetCallback = (source: string, replacement: string, suffix = "") => {
 }
 const deadConditionalCallback = (source: string) => deadGetCallback(source, 'return false ? readSnapshot', ' : err(404,"not_found")')
 const deadShortCircuitCallback = (source: string) => deadGetCallback(source, 'return false && readSnapshot')
+// Round-2 review mutations, verbatim.
+const decoyAttachment = (source: string) => {
+  const start = source.indexOf('        if (p[4] === "members" && ID.test(p[5] ?? "")) {')
+  const end = source.indexOf('        if (r.method === "GET") return reply({items:(await c.query(`select member_id', start)
+  expect(start).toBeGreaterThan(-1)
+  expect(end).toBeGreaterThan(start)
+  return `${source.slice(0, start)}        if (false && p[4] === "members" && ID.test(p[5] ?? "")) return err(404,"not_found")\n${source.slice(end)}`
+}
+const emptyPathConsumer = (source: string) => replaceOnce(source, consumerCall, 'if (["authorization", "changes"].includes(p[0]!)) return await consumer(r, [], u)')
+const unresolvedTernary = (source: string) => deadGetCallback(source, 'return r.method.toLowerCase() === "post" ? readSnapshot', ' : err(404,"not_found")')
+const unresolvedShortCircuit = (source: string) => deadGetCallback(source, 'return r.method.toLowerCase() === "get" && readSnapshot')
+const blockExit = (source: string) => replaceOnce(source, guard, `        { if (r.method === "DELETE") return err(404,"not_found") }\n${guard}`)
+const finallyOverride = (source: string) => deadGetCallback(source, '{ try { return await readSnapshot', ' } finally { err(404,"not_found") } }')
 
 test("engine dispatch parser keeps methods and full path shapes distinct", () => {
   const source = engineSource()
@@ -91,6 +104,38 @@ test("removing the attachment block rejects attachment rows while plain template
   for (const method of ["GET", "PUT", "DELETE"]) expect(checkEngineRoute(mutated, method, template).matched).toBe(true)
 })
 
+test("only predicates that ran and pinned a segment count: a short-circuited decoy keeps no attachment row alive", () => {
+  const mutated = decoyAttachment(engineSource())
+  for (const method of ["PUT", "DELETE"]) expect(checkEngineRoute(mutated, method, attachment)).toMatchObject({ matched: false, problems: [] })
+  for (const method of ["GET", "PUT", "DELETE"]) expect(checkEngineRoute(mutated, method, template)).toMatchObject({ matched: true, problems: [] })
+})
+
+test("consumer forwarding is accepted only as `return await consumer(r, p, u)`", () => {
+  const source = engineSource()
+  for (const [method, path] of [["GET", "/v1/engine/changes"], ["POST", "/v1/engine/authorization"]] as const) {
+    expect(checkEngineRoute(source, method, path)).toMatchObject({ matched: true, problems: [] })
+    const altered = checkEngineRoute(emptyPathConsumer(source), method, path)
+    expect(altered.matched).toBe(false)
+    expect(altered.problems.join("\n")).toMatch(/server\/engine\.ts:\d+:\d+: unsupported consumer forwarding 'consumer\(r, \[\], u\)'/)
+  }
+  expect(checkEngineRoute(emptyPathConsumer(source), "GET", icon)).toMatchObject({ matched: true, problems: [] })
+})
+
+test("unresolved ternary/short-circuit arms, dropped block exits and overriding finally are not route evidence", () => {
+  const source = engineSource()
+  for (const mutate of [unresolvedTernary, unresolvedShortCircuit]) {
+    const get = checkEngineRoute(mutate(source), "GET", icon)
+    expect(get.problems.join("\n")).toMatch(/server\/engine\.ts:\d+:\d+: unresolved route-selecting/)
+    for (const method of ["PUT", "DELETE"]) expect(checkEngineRoute(mutate(source), method, icon)).toMatchObject({ matched: true, problems: [] })
+  }
+  expect(checkEngineRoute(blockExit(source), "DELETE", icon)).toMatchObject({ matched: false, problems: [] })
+  for (const method of ["GET", "PUT"]) expect(checkEngineRoute(blockExit(source), method, icon)).toMatchObject({ matched: true, problems: [] })
+  const overridden = checkEngineRoute(finallyOverride(source), "GET", icon)
+  expect(overridden.matched).toBe(false)
+  expect(overridden.problems.join("\n")).toMatch(/server\/engine\.ts:\d+:\d+: unsupported try statement/)
+  for (const method of ["PUT", "DELETE"]) expect(checkEngineRoute(finallyOverride(source), method, icon)).toMatchObject({ matched: true, problems: [] })
+})
+
 test("route generator is green unmodified and fails clearly for independent dispatch mutations", async () => {
   const work = mkdtempSync(join(tmpdir(), "noov-routes-method-"))
   try {
@@ -117,6 +162,11 @@ test("route generator is green unmodified and fails clearly for independent disp
       ["switch dispatch", switchDispatch, "server/engine.ts has unsupported dispatch for GET /v1/engine/apps"],
       ["dead conditional callback", deadConditionalCallback, "server/engine.ts has no executable branch for GET /v1/engine/apps/:app/icon"],
       ["never-matching APP regex", (source) => replaceOnce(source, 'const APP = /^[a-z][a-z0-9_-]{1,31}$/', 'const APP = /^(?!)$/'), "server/engine.ts has no executable branch for GET /v1/engine/apps/:app"],
+      ["short-circuited attachment decoy", decoyAttachment, "server/engine.ts has no executable branch for PUT /v1/engine/orgs/:org/templates/:id/members/:member"],
+      ["empty-path consumer forwarding", emptyPathConsumer, "server/engine.ts has unsupported dispatch for GET /v1/engine/changes"],
+      ["unresolved ternary selector", unresolvedTernary, "server/engine.ts has unsupported dispatch for GET /v1/engine/apps/:app/icon"],
+      ["nested block exit", blockExit, "server/engine.ts has no executable branch for DELETE /v1/engine/apps/:app/icon"],
+      ["overriding finally", finallyOverride, "server/engine.ts has unsupported dispatch for GET /v1/engine/apps/:app/icon"],
     ]
     for (const [name, mutate, message] of mutations) {
       writeFileSync(enginePath, mutate(original))
