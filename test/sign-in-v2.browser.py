@@ -343,6 +343,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(sso).to_be_enabled()
                 email.fill("staff@BÜCHER.EXAMPLE")  # case folding stays, since DNS ignores case
                 expect(sso).to_be_enabled()
+                email.fill("staff@bu\u0308cher.example")  # decomposed spelling of the same domain
+                expect(sso).to_be_enabled()
+                email.fill("staff@bücher\u3002example")  # ideographic full stop is a domain dot
+                expect(sso).to_be_enabled()
+                # Malformed mailboxes never match, even when their domain part would.
+                for bad in ["@xn--bcher-kva.example", "first last@xn--bcher-kva.example", "fi\u000brst@xn--bcher-kva.example",
+                            "staff@xn--bcher-kva.example\u00a0", "staff@xn--bcher-kva.example/", "a@b@xn--bcher-kva.example"]:
+                    email.fill(bad)
+                    expect(sso).to_have_count(0)
+                # Not asserted here: Chromium's type=email field converts the domain itself with transitional IDNA, which
+                # drops a ZWNJ (u@نامه‌ای.example arrives as xn--mgba3gch31f.example), so a ZWNJ list entry can only
+                # match in browsers that keep it. domainOf passes ZWNJ/ZWJ through for those.
                 meta["ssoDomains"] = ["noovoleum.com"]
                 page.reload()
                 email.fill("staff@noovoleum.com")

@@ -195,15 +195,18 @@ export function SignIn() {
   // Matching converts the typed domain to its punycode A-label form (the same IDNA rules the server enforces),
   // so an internationalized address matches the stored xn-- form; case folding stays because DNS ignores case.
   const domainOf = (address: string) => {
-    const parts = address.trim().toLowerCase().split("@")
+    // Only ordinary spaces around the address are forgiven; everything else must be one local@domain mailbox.
+    const parts = address.replace(/^ +| +$/g, "").toLowerCase().split("@")
     if (parts.length !== 2) return ""
-    const raw = parts[1]!
-    // URL delimiters, whitespace and controls never match, rather than letting the URL parser cut them down to a host;
-    // the converted result must itself be a plain ASCII domain.
-    if (!raw || /[\s\p{C}/?#:@\\[\]%]/u.test(raw)) return ""
+    const [local, raw] = parts as [string, string]
+    // Whitespace or controls anywhere, and URL delimiters in the domain, never match rather than letting the URL parser
+    // drop or cut them. ZWNJ/ZWJ are allowed through so URL can judge them in context.
+    const bad = /\s|(?![\u200c\u200d])\p{C}/u
+    if (!local || !raw || bad.test(local) || bad.test(raw) || /[/?#:@\\[\]%]/.test(raw)) return ""
     try {
       const host = new URL(`http://${raw}`).hostname
-      return /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host) ? host : ""
+      // A plain ASCII domain whose last label isn't numeric: IPv4 shorthand like 127.1 is not a mail domain.
+      return /^(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*$/.test(host) ? host : ""
     } catch { return "" }
   }
   const canSso = (address: string) => !forced && !!m?.sso &&

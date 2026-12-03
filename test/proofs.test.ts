@@ -6659,10 +6659,11 @@ describe("F3D security settings", () => {
       const discoveryWaiting = async () => (await q<{ n: number }>(`select count(*)::int n from pg_stat_activity
         where application_name='noov-discovery' and $1 = any(pg_blocking_pids(pid))`, [blockerPid0]))[0]!.n
       let stop = false
+      // Observed at once (no unhandled rejection while the barrier polls) and always joined before the lock is released.
       const metaLoop = (async () => { const out: boolean[] = []; while (!stop) {
         for (const x of await Promise.all([0, 1, 2].map(() => req(A_HOST, "/v1/meta", { signal: AbortSignal.timeout(5000) } as never).then((y) => y.json()))))
           out.push(x.sso)
-      } return out })()
+      } return out })().then((ok) => ({ ok }), (err: unknown) => ({ err }))
       try {
         let seen = 0
         for (let n = 0; n < 60 && !seen; n++) { seen = await discoveryWaiting(); if (!seen) await Bun.sleep(25) }
@@ -6670,8 +6671,10 @@ describe("F3D security settings", () => {
         const overlapStart = Date.now()
         expect((await req(A_HOST, "/v1/me", { jar, signal: AbortSignal.timeout(5000) } as never)).status).toBe(200)
         expect(Date.now() - overlapStart).toBeLessThan(400)
-      } finally { stop = true }
-      const burst = await metaLoop
+      } finally { stop = true; await metaLoop }
+      const settledLoop = await metaLoop
+      if ("err" in settledLoop) throw settledLoop.err
+      const burst = settledLoop.ok
       expect(burst.length).toBeGreaterThan(0)
       expect(burst.every((sso) => sso === false)).toBe(true)
       // … are cancelled by PostgreSQL, not abandoned: nothing from the server still waits on the held lock …
