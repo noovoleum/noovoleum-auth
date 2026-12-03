@@ -113,7 +113,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 patches.append(body)
                 if body.get("key") != "signin.sso_email_domains" or not isinstance(body.get("value"), list):
                     return r.fulfill(status=400, content_type="application/problem+json", body=json.dumps({"code": "invalid_setting"}))
-                if any(not isinstance(d, str) or "." not in d or d == "rejected.example" for d in body["value"]):
+                if any(not isinstance(d, str) or "." not in d or d == "xn--a.example" for d in body["value"]):
                     return r.fulfill(status=400, content_type="application/problem+json", body=json.dumps({"code": "invalid_setting_value"}))
                 if "null-body.example" in body["value"]:
                     return r.fulfill(status=400, content_type="application/problem+json", body="null")
@@ -122,6 +122,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if body.get("expected") != state["domains"]:
                     return r.fulfill(status=409, content_type="application/problem+json",
                                      body=json.dumps({"code": "setting_changed", "current": state["domains"]}))
+                if "code" not in body:  # the editor's proofless preflight: every check passed, a proof is required
+                    return r.fulfill(status=403, content_type="application/problem+json", body=json.dumps({"code": "step_up_required"}))
                 if body.get("method") != "email" or body.get("code") != "424242":
                     return r.fulfill(status=403, content_type="application/problem+json", body=json.dumps({"code": "step_up_failed"}))
                 state["domains"], state["source"] = sorted(body["value"]), "database"
@@ -209,8 +211,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert patches == [], "non-ASCII input must never reach the server"
             assert patches == [], "invalid input must never reach the server"
 
-            # 4. A server-side value refusal returns to the editable form with the draft intact (lesson 7).
-            box.fill("rejected.example")
+            # 4. A server-side value refusal (a non-canonical A-label) is caught by the proofless preflight on Continue:
+            # the draft stays editable and no code is ever offered or sent (lesson 7).
+            box.fill("xn--a.example")
+            dialog.get_by_role("button", name="Continue").click()
+            expect(dialog.get_by_role("alert")).to_have_text("Enter up to 100 valid domain names, separated by commas — ASCII only; use the punycode (xn--) form for internationalized names. Leave the list empty to show SSO for every address.")
+            expect(box).to_have_value("xn--a.example")
+            expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_have_count(0)
+            assert sends == [], sends
+            assert patches[-1] == {"key": "signin.sso_email_domains", "value": ["xn--a.example"], "expected": ["noovoleum.example", "staff.example"]}, patches
+
+            # 5. A valid draft (a canonical A-label included) reaches the code step; a wrong code stays there (lesson 7).
+            box.fill("xn--bcher-kva.example, noovoleum.example")
             dialog.get_by_role("button", name="Continue").click()
             expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
             expect(dialog.get_by_text("We’ll email a 6-digit code to", exact=False)).to_be_visible()
@@ -218,15 +230,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             dialog.get_by_role("button", name="Send code").click()
             expect(dialog.get_by_text("We emailed a 6-digit code to", exact=False)).to_be_visible()
             assert sends == ["POST"]
-            dialog.get_by_label("Email code", exact=True).press_sequentially("424242")
-            expect(dialog.get_by_role("alert")).to_have_text("Enter up to 100 valid domain names, separated by commas — ASCII only; use the punycode (xn--) form for internationalized names. Leave the list empty to show SSO for every address.")
-            expect(box).to_have_value("rejected.example")  # back in the edit phase, draft intact
-            assert patches[-1]["value"] == ["rejected.example"], patches
-
-            # 5. A wrong code is a step-up refusal: it stays in the confirm step (lesson 7).
-            box.fill("nusantara.example, noovoleum.example")
-            dialog.get_by_role("button", name="Continue").click()
-            expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
             dialog.get_by_label("Email code", exact=True).press_sequentially("000000")
             expect(dialog.get_by_role("alert").filter(has_text="That code isn’t right. Check it and try again.")).to_be_visible()
             expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
@@ -239,9 +242,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             dialog = page.get_by_role("dialog")
             box = dialog.get_by_label("Email domains")
             box.fill("null-body.example")
-            dialog.get_by_role("button", name="Continue").click()
-            expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
-            dialog.get_by_label("Email code", exact=True).press_sequentially("424242")
+            dialog.get_by_role("button", name="Continue").click()  # the preflight gets the null-body 400
             expect(dialog).to_have_count(0)
             expect(page.get_by_text("Could not complete the request.").first).to_be_visible()
             assert not errors, errors  # in particular: no TypeError from decoding the null body

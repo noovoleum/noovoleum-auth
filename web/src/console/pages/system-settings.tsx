@@ -234,6 +234,17 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
     } finally { setBusy(false) }
   }
   const send = () => run("Could not send the code.", mail.send)
+  // Continue asks the server first, with no proof: it runs every value, conflict and no-op check, then answers
+  // step_up_required without charging an attempt. So nothing the server would refuse ever reaches the code prompt.
+  const preflight = () => run("Could not check the setting.", async () => {
+    try {
+      const result = await request<{ unchanged?: boolean }>("/v1/engine/settings", { method: "PATCH", body: JSON.stringify({ key: setting.key, value: domains(), expected }) })
+      if (result.unchanged) { toast.success("Already up to date — nothing changed."); close() }
+    } catch (e) {
+      if (e instanceof HttpError && e.code === "step_up_required") { setPhase("confirm"); return }
+      throw e
+    }
+  })
   const confirm = (code: string) => run("Could not save the setting.", async () => {
     const result = await request<{ unchanged?: boolean }>("/v1/engine/settings", { method: "PATCH", body: JSON.stringify({ key: setting.key, value: domains(), expected, method, code }) })
     await cache.invalidateQueries({ queryKey: ["security-settings"] })
@@ -249,7 +260,7 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
     {phase === "edit" ? <form onSubmit={(event) => {
       event.preventDefault()
       if (invalid()) { setError("Enter valid domain names such as noovoleum.example, separated by commas. IP addresses aren’t supported."); return }
-      setError(""); setPhase("confirm")
+      void preflight()
     }}><fieldset disabled={busy} className="space-y-3">
       <div className="space-y-2">
         <Label htmlFor="sso-domains">Email domains</Label>

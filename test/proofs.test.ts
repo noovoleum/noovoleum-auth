@@ -6514,6 +6514,7 @@ describe("F3D security settings", () => {
     // No proof at all.
     const missing = await patchSettings({ key, value: target, expected: env2 })
     expect([missing.status, (await missing.json()).code]).toEqual([403, "step_up_required"])
+    expect(await attempts()).toEqual([]) // the editor's proofless preflight on Continue costs no attempt
     // A wrong proof, derived from the issued one so the random fixture can never issue it by chance.
     const wrong = String((Number(code[0]) + 1) % 10) + code.slice(1)
     const bad = await patchSettings({ key, value: target, expected: env2, method: "email", code: wrong })
