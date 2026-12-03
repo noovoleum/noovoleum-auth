@@ -84,6 +84,8 @@ const effectiveText = (setting: SecuritySetting) =>
 const appliesLabel = (setting: SecuritySetting) => inactive(setting) ? "Inactive until SSO is enabled" : appliesText[setting.applies]
 const sourceText = { database: "database", environment: "environment", default: "server default", code: "this build" } as const
 const DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+/** The server's rule: a last label URL reads as an IPv4 number (all digits, or 0x + hex) is an IP address, not a domain. */
+const IP_SHAPED = /\.(?:[0-9]+|0x[0-9a-f]*)$/
 
 export function SystemSettings() {
   const { settingsRead } = useMe()
@@ -205,7 +207,7 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
   const domains = () => draft.split(/[\n,]+/).map((domain) => domain.trim().toLowerCase()).filter(Boolean)
   // ASCII is checked on the raw token before any folding: a non-ASCII letter must not lowercase into an ASCII one.
   const invalid = () => /[^\x00-\x7f]/.test(draft)
-    || domains().some((domain) => !DOMAIN.test(domain)) || domains().length > 100
+    || domains().some((domain) => !DOMAIN.test(domain) || IP_SHAPED.test(domain)) || domains().length > 100
   const run = async (fallback: string, f: () => Promise<void>) => {
     if (busy) return
     setBusy(true); setError("")
@@ -246,7 +248,7 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
     </DialogHeader>
     {phase === "edit" ? <form onSubmit={(event) => {
       event.preventDefault()
-      if (invalid()) { setError("Enter valid domain names such as noovoleum.example, separated by commas."); return }
+      if (invalid()) { setError("Enter valid domain names such as noovoleum.example, separated by commas. IP addresses aren’t supported."); return }
       setError(""); setPhase("confirm")
     }}><fieldset disabled={busy} className="space-y-3">
       <div className="space-y-2">

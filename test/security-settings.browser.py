@@ -197,7 +197,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(box).to_have_value("noovoleum.example, staff.example")
             box.fill("not a domain")
             dialog.get_by_role("button", name="Continue").click()
-            expect(dialog.get_by_role("alert")).to_have_text("Enter valid domain names such as noovoleum.example, separated by commas.")
+            expect(dialog.get_by_role("alert")).to_have_text("Enter valid domain names such as noovoleum.example, separated by commas. IP addresses aren’t supported.")
+            for ip_shaped in ["127.0.0.1", "mail.10", "accounts.0x7f"]:  # the server refuses these too: never ask for a code first
+                box.fill(ip_shaped)
+                dialog.get_by_role("button", name="Continue").click()
+                expect(dialog.get_by_role("alert")).to_contain_text("IP addresses aren’t supported.")
+                expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_have_count(0)
             box.fill("bücher.example")  # non-ASCII is rejected client-side before any server write
             dialog.get_by_role("button", name="Continue").click()
             expect(dialog.get_by_role("alert")).to_be_visible()

@@ -6608,7 +6608,7 @@ describe("F3D security settings", () => {
   test("domain policy: ASCII-only, punycode A-labels canonical, wildcards and trailing dots rejected", async () => {
     const code = await freshProof()
     // Malformed A-labels must be refused on every Node line (Node 24's domainToASCII passes xn--a through unchanged).
-    for (const value of [["bücher.example"], ["\u212a.example"], ["xn--"], ["xn--a.example"], ["xn--a-ecp.example"], ["example.xn--zz"], ["a.example."], ["\u00a0a.example"], ["127.0.0.1"], ["mail.10"]]) {
+    for (const value of [["bücher.example"], ["\u212a.example"], ["xn--"], ["xn--a.example"], ["xn--a-ecp.example"], ["example.xn--zz"], ["a.example."], ["\u00a0a.example"], ["127.0.0.1"], ["mail.10"], ["accounts.0x7f"], ["accounts.0x"]]) {
       const r = await patchSettings({ key, value, expected: env2, method: "email", code })
       expect([value, r.status, (await r.json()).code]).toEqual([value, 400, "invalid_setting_value"])
     }
