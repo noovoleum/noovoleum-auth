@@ -6608,7 +6608,7 @@ describe("F3D security settings", () => {
   test("domain policy: ASCII-only, punycode A-labels canonical, wildcards and trailing dots rejected", async () => {
     const code = await freshProof()
     // Malformed A-labels must be refused on every Node line (Node 24's domainToASCII passes xn--a through unchanged).
-    for (const value of [["bücher.example"], ["\u212a.example"], ["xn--"], ["xn--a.example"], ["xn--a-ecp.example"], ["example.xn--zz"], ["a.example."], ["\u00a0a.example"]]) {
+    for (const value of [["bücher.example"], ["\u212a.example"], ["xn--"], ["xn--a.example"], ["xn--a-ecp.example"], ["example.xn--zz"], ["a.example."], ["\u00a0a.example"], ["127.0.0.1"], ["mail.10"]]) {
       const r = await patchSettings({ key, value, expected: env2, method: "email", code })
       expect([value, r.status, (await r.json()).code]).toEqual([value, 400, "invalid_setting_value"])
     }
@@ -6660,9 +6660,10 @@ describe("F3D security settings", () => {
         where application_name='noov-discovery' and $1 = any(pg_blocking_pids(pid))`, [blockerPid0]))[0]!.n
       let stop = false
       // Observed at once (no unhandled rejection while the barrier polls) and always joined before the lock is released.
+      // allSettled: a failed request is rethrown only after its siblings finish, so none outlives the lock.
       const metaLoop = (async () => { const out: boolean[] = []; while (!stop) {
-        for (const x of await Promise.all([0, 1, 2].map(() => req(A_HOST, "/v1/meta", { signal: AbortSignal.timeout(5000) } as never).then((y) => y.json()))))
-          out.push(x.sso)
+        const batch = await Promise.allSettled([0, 1, 2].map(() => req(A_HOST, "/v1/meta", { signal: AbortSignal.timeout(5000) } as never).then((y) => y.json())))
+        for (const x of batch) { if (x.status === "rejected") throw x.reason; out.push(x.value.sso) }
       } return out })().then((ok) => ({ ok }), (err: unknown) => ({ err }))
       try {
         let seen = 0

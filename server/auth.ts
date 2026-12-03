@@ -86,6 +86,7 @@ function normalizeDomain(raw: string): string | null {
   if (!ASCII_SHAPE.test(domain) || domain.includes("..") || domain.endsWith(".")) return null
   const labels = domain.split(".")
   if (labels.length < 2 || labels.some((label) => !LABEL.test(label))) return null
+  if (/^[0-9]+$/.test(labels.at(-1)!)) return null // an all-digit last label is an IP address, never a mail domain
   if (labels.some((label) => label.startsWith("xn--") && !validALabel(label))) return null
   return domain
 }

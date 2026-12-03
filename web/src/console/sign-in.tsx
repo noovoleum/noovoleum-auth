@@ -200,13 +200,13 @@ export function SignIn() {
     if (parts.length !== 2) return ""
     const [local, raw] = parts as [string, string]
     // Whitespace or controls anywhere, and URL delimiters in the domain, never match rather than letting the URL parser
-    // drop or cut them. ZWNJ/ZWJ are allowed through so URL can judge them in context.
-    const bad = /\s|(?![\u200c\u200d])\p{C}/u
-    if (!local || !raw || bad.test(local) || bad.test(raw) || /[/?#:@\\[\]%]/.test(raw)) return ""
+    // drop or cut them. ZWNJ/ZWJ pass only in the domain, where URL judges them in context; nothing judges the local part.
+    if (!local || !raw || /\s|\p{C}/u.test(local) || /\s|(?![\u200c\u200d])\p{C}/u.test(raw) || /[/?#:@\\[\]%]/.test(raw)) return ""
     try {
       const host = new URL(`http://${raw}`).hostname
-      // A plain ASCII domain whose last label isn't numeric: IPv4 shorthand like 127.1 is not a mail domain.
-      return /^(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*$/.test(host) ? host : ""
+      // A plain ASCII domain whose last label isn't all digits, the same rule the server applies: URL turns IPv4 forms
+      // like 127.1 into 127.0.0.1, which is never a mail domain; digit-leading names like accounts.3com still match.
+      return /^(?:[a-z0-9-]+\.)+(?![0-9]+$)[a-z0-9-]+$/.test(host) ? host : ""
     } catch { return "" }
   }
   const canSso = (address: string) => !forced && !!m?.sso &&
