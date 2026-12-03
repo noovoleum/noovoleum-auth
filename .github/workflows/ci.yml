@@ -1,6 +1,8 @@
 name: CI
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore: ['**.md', 'docs/**']
   workflow_call:
 permissions:
   contents: read
@@ -12,6 +14,7 @@ defaults:
     shell: bash
 jobs:
   consumers:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     name: consumers
@@ -56,6 +59,7 @@ jobs:
           python3 contract/build/generated.py verify "$RUNNER_TEMP/generated.json"
           git diff --exit-code -- contract/schema contract/vectors
   server-web:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: server-web
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -101,6 +105,8 @@ jobs:
       - name: Validate approvals draft documentation
         run: timeout 30 bun test test/approvals-docs.test.ts
   server-proofs:
+    # draft PRs skip CI; the sleeping step-up shard runs on main (deploy-dev) only
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     name: server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -110,7 +116,7 @@ jobs:
         postgres: ['18']
         # The step-up proof waits out real TOTP windows and the real step-up deadline (~220 s of
         # sleeps); it runs in its own job so the rest of the suite is not serialized behind it.
-        shard: [step-up, rest]
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["rest"]' || '["step-up","rest"]') }}
     env:
       PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}
       PROOFS_FILTER: ${{ matrix.shard == 'step-up' && '^v3 privileged user changes require fresh password' || '^(?!v3 privileged user changes require fresh password)' }}
@@ -128,6 +134,7 @@ jobs:
       - name: Full server and shipping SDK proofs
         run: timeout 600 bun run proofs --test-name-pattern "$PROOFS_FILTER"
   container:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: container (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
@@ -152,6 +159,7 @@ jobs:
             --load -t auth-ci .
           timeout 180 python3 contract/build/container-check.py auth-ci "linux/$ARCH"
   hygiene:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: hygiene
     runs-on: ubuntu-24.04
     timeout-minutes: 5
