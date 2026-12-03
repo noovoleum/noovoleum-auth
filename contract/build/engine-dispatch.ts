@@ -22,14 +22,26 @@ type State = { assumptions: Array<{ expression: ts.Expression; truth: boolean }>
 type Problem = { key: string; text: string }
 
 const WRAPPERS = new Set(["asActor", "transaction", "readSnapshot"])
-const FAILURE = /^(400|401|403|404|405|409|422|429|5\d\d)$/
-// The finally blocks the checker accepts: consumer's long-poll cleanup (server/engine.ts `consumer`, GET changes).
-const SAFE_FINALLY = new Set(["waiting?.close()"])
-// `err(…)` is typed `never` (it throws), so a bare `err(…)` statement ends the path like `throw`.
-const exits = (expression: ts.Expression): boolean => {
+// The checker accepts only the dispatch shapes server/engine.ts actually uses and refuses the rest with a source
+// location. Each exact text below is one of those shapes; editing it in the engine is a refusal, not a new model.
+// engine's forwarding prologue: the two declarations, then the immediate return.
+const PROLOGUE = 'const u = new URL(r.url), p = u.pathname.slice("/v1/engine/".length).split("/").map(decodeURIComponent)'
+const FORWARD = 'if (["authorization", "changes"].includes(p[0]!)) return await consumer(r, p, u)'
+// consumer's long-poll: the only try/finally accepted, with this exact waiter from the real wakeup helper.
+const WAITING = "const waiting = Number(wait) ? await authorizationWakeup(app.app,client,Number(wait),r.signal) : undefined"
+const WAKEUP_IMPORT = 'import { authorizationWakeup } from "./wakeup.ts"'
+// The guard that separates template attachments from template operations (ponytail: specific to that one overlap).
+const ATTACHMENT_GUARD = 'p[4] === "members" && ID.test(p[5] ?? "")'
+const isErrCall = (node: ts.Node) => ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "err"
+const unwrap = (expression: ts.Expression) => {
   while (ts.isAwaitExpression(expression) || ts.isParenthesizedExpression(expression)) expression = expression.expression
-  return ts.isCallExpression(expression) && ts.isIdentifier(expression.expression) && expression.expression.text === "err"
+  return expression
 }
+// `err(…)` is typed `never` (it throws), so a bare `err(…)` statement ends the path like `throw`.
+const exits = (expression: ts.Expression): boolean => isErrCall(unwrap(expression))
+const containsErr = (node: ts.Node): boolean => !ts.isFunctionLike(node) && (isErrCall(node) || ts.forEachChild(node, containsErr) === true)
+const LOGICAL = [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken]
+const routeName = (env: Env, name: string) => env.has(`#route:${name}`)
 
 const truth = (v: Value): boolean | "UNKNOWN" => {
   if (v.kind === "boolean") return v.value

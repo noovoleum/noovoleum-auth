@@ -59,6 +59,23 @@ const unresolvedTernary = (source: string) => deadGetCallback(source, 'return r.
 const unresolvedShortCircuit = (source: string) => deadGetCallback(source, 'return r.method.toLowerCase() === "get" && readSnapshot')
 const blockExit = (source: string) => replaceOnce(source, guard, `        { if (r.method === "DELETE") return err(404,"not_found") }\n${guard}`)
 const finallyOverride = (source: string) => deadGetCallback(source, '{ try { return await readSnapshot', ' } finally { err(404,"not_found") } }')
+// Round-3 review mutations (GPT F1–F3 + short-circuit statement, CodeRabbit CR1–CR8), verbatim.
+const validationOnlyAttachment = (source: string) => replaceOnce(decoyAttachment(source), 'if (false && p[4] === "members" && ID.test(p[5] ?? ""))', 'if (p[4] === "members" && !ID.test(p[5] ?? ""))')
+const forwardPrologue = (statement: string) => (source: string) => replaceOnce(source, consumerCall, `if (["authorization", "changes"].includes(p[0]!)) { ${statement}; return await consumer(r, p, u) }`)
+const iconInit = 'return new Response(new Uint8Array(icon), { headers:'
+const iconStatus = (status: string) => (source: string) => replaceOnce(source, iconInit, `return new Response(new Uint8Array(icon), { status: ${status}, headers:`)
+const waitingLine = "const waiting = Number(wait) ? await authorizationWakeup(app.app,client,Number(wait),r.signal) : undefined"
+const replacedWaiter = (source: string) => replaceOnce(source, waitingLine, 'const waiting = { changed: Promise.resolve(), close: () => err(404,"not_found") }')
+const otherWakeup = (source: string) => replaceOnce(source, 'import { authorizationWakeup } from "./wakeup.ts"', 'import { authorizationWakeup } from "./wakeup-stub.ts"')
+const shortCircuitStatement = (source: string) => replaceOnce(source, guard, `        r.method === "DELETE" && err(404,"not_found")\n${guard}`)
+const statefulRegex = (source: string) => replaceOnce(source, 'const APP = /^[a-z][a-z0-9_-]{1,31}$/', 'const APP = /^[a-z][a-z0-9_-]{1,31}$/g')
+const shadowedApp = (source: string) => replaceOnce(source, 'if (r.method === "GET") return readSnapshot(async (c) => {', 'if (r.method === "GET") return readSnapshot(async (c) => {\n          const app = "other"')
+const skippedHelper = (source: string) => replaceOnce(source, 'if (r.method === "GET") return readSnapshot', 'if (r.method === "GET" || iconHelper(p[0]!)) return readSnapshot')
+const ternaryPinsIcon = (source: string) => deadGetCallback(
+  replaceOnce(source, 'if (p[0] === "apps" && p[2] === "icon" && p.length === 3 && APP.test(p[1] ?? "")) {', 'if (p[0] === "apps" && p.length === 3 && APP.test(p[1] ?? "")) {'),
+  'return p[2] === "icon" ? readSnapshot', ' : err(404,"not_found")')
+const nullishCallback = (source: string) => deadGetCallback(source, 'return "" ?? readSnapshot')
+const nestedCallback = (source: string) => deadGetCallback(source, 'return reply(await readSnapshot', ', 404)')
 
 test("engine dispatch parser keeps methods and full path shapes distinct", () => {
   const source = engineSource()
@@ -126,6 +143,7 @@ test("unresolved ternary/short-circuit arms, dropped block exits and overriding 
   for (const mutate of [unresolvedTernary, unresolvedShortCircuit]) {
     const get = checkEngineRoute(mutate(source), "GET", icon)
     expect(get.problems.join("\n")).toMatch(/server\/engine\.ts:\d+:\d+: unresolved route-selecting/)
+    expect(get.matched).toBe(false)
     for (const method of ["PUT", "DELETE"]) expect(checkEngineRoute(mutate(source), method, icon)).toMatchObject({ matched: true, problems: [] })
   }
   expect(checkEngineRoute(blockExit(source), "DELETE", icon)).toMatchObject({ matched: false, problems: [] })
@@ -134,6 +152,69 @@ test("unresolved ternary/short-circuit arms, dropped block exits and overriding 
   expect(overridden.matched).toBe(false)
   expect(overridden.problems.join("\n")).toMatch(/server\/engine\.ts:\d+:\d+: unsupported try statement/)
   for (const method of ["PUT", "DELETE"]) expect(checkEngineRoute(finallyOverride(source), method, icon)).toMatchObject({ matched: true, problems: [] })
+})
+
+const refused = (result: ReturnType<typeof checkEngineRoute>, problem?: RegExp) => {
+  expect(result.matched).toBe(false)
+  if (problem) expect(result.problems.join("\n")).toMatch(problem)
+}
+const clean = (result: ReturnType<typeof checkEngineRoute>) => expect(result).toMatchObject({ matched: true, problems: [] })
+const changes = "/v1/engine/changes", authorization = "/v1/engine/authorization"
+
+test("r3 F1: a template operation is not credited for an attachment-shaped path without the exact attachment guard", () => {
+  const mutated = validationOnlyAttachment(engineSource())
+  for (const method of ["PUT", "DELETE"]) refused(checkEngineRoute(mutated, method, attachment))
+  for (const method of ["GET", "PUT", "DELETE"]) clean(checkEngineRoute(mutated, method, template))
+})
+
+test("r3 F2: forwarding is only the exact prologue followed by the immediate return", () => {
+  const source = engineSource()
+  for (const statement of ["p.splice(0)", "const alias = p; alias.splice(0)", "const copied = [...[p]]; copied[0]!.splice(0)", 'u.searchParams.set("after", "invalid")']) {
+    const mutated = forwardPrologue(statement)(source)
+    for (const path of [changes, authorization]) refused(checkEngineRoute(mutated, path === changes ? "GET" : "POST", path), /server\/engine\.ts:\d+:\d+: unsupported consumer forwarding/)
+    clean(checkEngineRoute(mutated, "GET", icon))
+  }
+})
+
+test("r3 F3/CR1: an explicit status is evidence only as a literal under 400", () => {
+  const source = engineSource()
+  for (const status of ['r.method.toLowerCase() === "post" ? 200 : 404', "418"]) {
+    const mutated = iconStatus(status)(source)
+    refused(checkEngineRoute(mutated, "GET", icon))
+    for (const method of ["PUT", "DELETE"]) clean(checkEngineRoute(mutated, method, icon))
+  }
+  clean(checkEngineRoute(iconStatus("200")(source), "GET", icon))
+})
+
+test("r3 F3: the finally exception holds only at the long-poll site with the real wakeup waiter", () => {
+  const source = engineSource()
+  for (const mutate of [replacedWaiter, otherWakeup]) {
+    refused(checkEngineRoute(mutate(source), "GET", changes), /server\/engine\.ts:\d+:\d+: unsupported try statement/)
+    clean(checkEngineRoute(mutate(source), "POST", authorization))
+  }
+})
+
+test("r3 short-circuit statement: a route-dependent expression statement is refused", () => {
+  const mutated = shortCircuitStatement(engineSource())
+  refused(checkEngineRoute(mutated, "DELETE", icon), /server\/engine\.ts:\d+:\d+: unsupported expression statement/)
+  clean(checkEngineRoute(mutated, "GET", icon))
+  for (const method of ["GET", "PUT", "DELETE"]) clean(checkEngineRoute(mutated, method, template))
+})
+
+test("r3 CR2/CR6/CR7/CR8: stateful regexes, `??` responses, nested callbacks and shadowed route names are refused", () => {
+  const source = engineSource()
+  refused(checkEngineRoute(statefulRegex(source), "GET", icon), /unresolved route-selecting call/)
+  refused(checkEngineRoute(nullishCallback(source), "GET", icon), /unsupported '\?\?'/)
+  refused(checkEngineRoute(nestedCallback(source), "GET", icon))
+  refused(checkEngineRoute(shadowedApp(source), "GET", icon), /redeclares route-bound name 'app'/)
+  for (const mutate of [nullishCallback, nestedCallback, shadowedApp]) for (const method of ["PUT", "DELETE"]) clean(checkEngineRoute(mutate(source), method, icon))
+})
+
+test("r3 CR4/CR5: skipped operands are not validated; a ternary's predicate pins the arm it selects", () => {
+  const source = engineSource()
+  clean(checkEngineRoute(skippedHelper(source), "GET", icon))
+  expect(checkEngineRoute(skippedHelper(source), "PUT", icon).problems.join("\n")).toContain("unsupported route-selecting call 'iconHelper'")
+  clean(checkEngineRoute(ternaryPinsIcon(source), "GET", icon))
 })
 
 test("route generator is green unmodified and fails clearly for independent dispatch mutations", async () => {
