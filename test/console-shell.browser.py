@@ -112,7 +112,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     pulls.append(body)
                     client.update(registry_hash="4be1d07c55aa" + "1" * 52, registry_fetched_at="2026-11-25T02:30:00Z",
                                   registry_error=None, registry_stale=False,
-                                  registry_diff={"current_version": 8, "candidate_version": 9, "base_etag": "base-8", "display_name_changed": False,
+                                  registry_diff={"current_version": 8, "candidate_version": 9, "base_etag": "base-8", "display_name_changed": False, "stale": False,
                                                  "added": ["partner-portal:invoices:read"], "changed": [],
                                                  "removed": ["partner-portal:orders:delete"], "restores": []})
                     return r.fulfill(json={"ok": True, "hash": client["registry_hash"]})

@@ -251,7 +251,10 @@ const etag = (m: Manifest) => `"${createHash("sha256").update(JSON.stringify(m))
 const manifestPerms = (app: string, p: Manifest["permissions"]) => Object.entries(p).flatMap(([r, x]) => x.actions.map((a) => `${app}:${r}:${a}`)).sort()
 const union = (...lists: string[][]) => [...new Set(lists.flat())].sort()
 const bad = (): never => { throw new ManifestError(400, "invalid_request", "invalid manifest") }
-const cleanText = (v: unknown) => typeof v === "string" && ![...v].some((ch) => (ch.codePointAt(0) ?? 0) < 32 || ch.codePointAt(0) === 127)
+/** Incoming-input boundary only (fetched documents, registrations, custom permissions): C0/DEL controls and lone surrogates
+ * (jsonb refuses them). Stored manifests are never re-validated with this, so rows the older validator accepted stay readable. */
+export const unsafeText = (v: unknown): boolean => typeof v === "string" ? [...v].some((ch) => { const n = ch.codePointAt(0)!; return n < 32 || n === 127 || (n >= 0xd800 && n <= 0xdfff) })
+  : Array.isArray(v) ? v.some(unsafeText) : object(v) && Object.entries(v).some(([k, x]) => unsafeText(k) || unsafeText(x))
 const checkConfirmations = (body: Record<string, unknown>) => {
   for (const k of ["confirm_removals", "confirm_restores"]) if (k in body && (!Array.isArray(body[k]) || !(body[k] as unknown[]).every((p) => typeof p === "string"))) bad()
 }
@@ -261,17 +264,17 @@ function normalizePermissions(body: unknown, previous?: Manifest["permissions"])
   const permissions: Manifest["permissions"] = Object.create(null)
   for (const r of Object.keys(body).sort()) {
     const p = body[r]
-    if (!/^[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*$/.test(r) || !object(p) || !Array.isArray(p.actions) || !p.actions.every((a) => typeof a === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(a)) || Object.keys(p).some((k) => k !== "actions" && k !== "description") || ("description" in p && !cleanText(p.description))) return bad()
+    if (!/^[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*$/.test(r) || !object(p) || !Array.isArray(p.actions) || !p.actions.every((a) => typeof a === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(a)) || Object.keys(p).some((k) => k !== "actions" && k !== "description") || ("description" in p && typeof p.description !== "string")) return bad()
     const description = p.description ?? previous?.[r]?.description
     permissions[r] = { actions: [...new Set(p.actions as string[])].sort(), ...(description !== undefined && { description: String(description) }) }
   }
   return permissions
 }
 function normalizeManifest(body: unknown, previous?: Manifest | null): Manifest {
-  if (!object(body) || !Number.isSafeInteger(body.manifest_version) || Number(body.manifest_version) < 0 || !cleanText(body.display_name) || !(body.display_name as string).length || !object(body.permissions)) return bad()
+  if (!object(body) || !Number.isSafeInteger(body.manifest_version) || Number(body.manifest_version) < 0 || typeof body.display_name !== "string" || !body.display_name.length || !object(body.permissions)) return bad()
   if (Object.keys(body).some((k) => !["manifest_version", "display_name", "permissions", "confirm_removals", "confirm_restores"].includes(k))) return bad()
   checkConfirmations(body)
-  return { manifest_version: Number(body.manifest_version), display_name: body.display_name as string, permissions: normalizePermissions(body.permissions, previous?.permissions) }
+  return { manifest_version: Number(body.manifest_version), display_name: body.display_name, permissions: normalizePermissions(body.permissions, previous?.permissions) }
 }
 export const manifestEtag = (m: unknown) => etag(normalizeManifest(m))
 /** True when a fetched candidate would normalize to exactly the manifest already applied. */
@@ -285,7 +288,8 @@ export function validateManifest(body: unknown) {
   if (!object(body) || "confirm_removals" in body || "confirm_restores" in body) return bad()
   normalizeManifest(body)
 }
-export type RegistryDiff = { current_version: number | null; candidate_version: number; base_etag: string | null; display_name_changed: boolean; added: string[]; changed: string[]; removed: string[]; restores: string[] }
+export type RegistryDiff = { current_version: number | null; candidate_version: number; base_etag: string | null; display_name_changed: boolean; candidate_display_name: string
+  added: string[]; changed: string[]; changed_descriptions: { permission: string; current: string; candidate: string }[]; removed: string[]; restores: string[] }
 /** Permission-level diff shown before a staged registry candidate is applied. */
 export function manifestDiff(app: string, currentBody: unknown, candidateBody: unknown, tombstones: string[] = []): RegistryDiff {
   const current = currentBody ? normalizeManifest(currentBody) : null
@@ -298,8 +302,9 @@ export function manifestDiff(app: string, currentBody: unknown, candidateBody: u
   const changed = [...after.keys()].filter((p) => before.has(p) && before.get(p) !== after.get(p)).sort()
   return { current_version: current?.manifest_version ?? null, candidate_version: candidate.manifest_version,
     base_etag: current ? etag(current) : null,
-    display_name_changed: current?.display_name !== candidate.display_name,
-    added, changed, removed, restores: added.filter((p) => tombstones.includes(p)) }
+    display_name_changed: current?.display_name !== candidate.display_name, candidate_display_name: candidate.display_name,
+    added, changed, changed_descriptions: changed.map((p) => ({ permission: p, current: before.get(p)!, candidate: after.get(p)! })),
+    removed, restores: added.filter((p) => tombstones.includes(p)) }
 }
 export async function getManifest(app: string, clientId: string) {
   if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
@@ -329,6 +334,7 @@ async function storeManifest(c: Reader, app: string, row: AppManifestRow, body: 
 
 export async function registerApp(app: string, clientId: string, body: unknown, headers: Record<string, string | undefined>, expectedSource?: string, authorize?: (c: Reader) => Promise<boolean>) {
   if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
+  if (unsafeText(body)) bad()
   const c = await pool.connect()
   try {
     await c.query("begin")
@@ -399,7 +405,7 @@ async function writeCatalog(c: Reader, app: string, want: string[], confirmation
 /** Admin-owned custom permissions: the effective catalog is the app manifest ∪ these. `authorize` runs under the locks. */
 export async function setCustomPermissions(app: string, userId: string, body: unknown, authorize: (c: Reader) => Promise<boolean>) {
   if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
-  if (!object(body) || Object.keys(body).some((k) => !["permissions", "confirm_removals", "confirm_restores"].includes(k))) return bad()
+  if (!object(body) || unsafeText(body) || Object.keys(body).some((k) => !["permissions", "confirm_removals", "confirm_restores"].includes(k))) return bad()
   checkConfirmations(body)
   const custom = Object.fromEntries(Object.entries(normalizePermissions(body.permissions)).filter(([, p]) => p.actions.length))
   const c = await pool.connect()

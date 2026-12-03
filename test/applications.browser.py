@@ -115,18 +115,24 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         registry_pulls.append(payload)
                         n = len(registry_pulls)
                         if n == 1:
-                            diff = {"current_version": 1, "candidate_version": 2, "base_etag": "base-1", "display_name_changed": False,
+                            diff = {"current_version": 1, "candidate_version": 2, "base_etag": "base-1", "display_name_changed": False, "stale": False,
                                 "added": ["partner-portal:box:export"], "changed": ["partner-portal:box:read"],
+                                "changed_descriptions": [{"permission": "partner-portal:box:read", "current": "Operate the box", "candidate": "Read boxes differently"}],
                                 "removed": ["partner-portal:box:write"], "restores": []}
                             digest = "b" * 64
                         elif n == 2:
-                            diff = {"current_version": 2, "candidate_version": 3, "base_etag": "base-2", "display_name_changed": False,
+                            diff = {"current_version": 2, "candidate_version": 3, "base_etag": "base-2", "display_name_changed": False, "stale": False,
                                 "added": ["partner-portal:box:scan"], "changed": [], "removed": [], "restores": []}
                             digest = "d" * 64
-                        else:
-                            diff = {"current_version": 3, "candidate_version": 4, "base_etag": "base-3", "display_name_changed": False,
+                        elif n == 3:
+                            diff = {"current_version": 3, "candidate_version": 4, "base_etag": "base-3", "display_name_changed": False, "stale": False,
                                 "added": ["partner-portal:box:write"], "changed": [], "removed": [], "restores": ["partner-portal:box:write"]}
                             digest = "e" * 64
+                        else:
+                            # A direct manifest write landed after staging: the server reports the review as stale.
+                            diff = {"current_version": 5, "candidate_version": 5, "base_etag": "base-5", "display_name_changed": True, "candidate_display_name": "Partner Portal Next", "stale": True,
+                                "added": [], "changed": [], "removed": ["partner-portal:box:scan"], "restores": []}
+                            digest = "f" * 64
                         apps["partner-portal"].update(registry_hash=digest, registry_error=None, registry_stale=False, registry_diff=diff)
                         return r.fulfill(json={"ok": True})
                     if app == "partner-portal/pull/apply":
@@ -453,6 +459,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(staged.get_by_text("box:export", exact=True)).to_be_visible()
             expect(staged.get_by_text("box:read", exact=True)).to_be_visible()
             expect(staged.get_by_text("box:write", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Operate the box →", exact=False)).to_be_visible()
+            expect(staged.get_by_text("Read boxes differently", exact=True)).to_be_visible()
             dismiss_toasts()
             shot("registry-staged-diff", full=True)
             apply_update = staged.get_by_role("button", name="Remove and apply", exact=True)
@@ -489,6 +497,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("list", name="Registered permissions").get_by_text("box:write", exact=True)).to_be_visible()
             assert writes[-1] == ("POST", "partner-portal/pull/apply", {"candidate_hash": "e" * 64, "confirm_restores": ["partner-portal:box:write"], "base_etag": "base-3"})
             dismiss_toasts()
+
+            # A stale staging base hides every apply control and says to pull again.
+            fetch_permissions.click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("The live permissions changed since this update was fetched. Pull again to review it.", exact=True)).to_be_visible()
+            expect(staged.get_by_text("The app display name changes to “Partner Portal Next” when applied.", exact=True)).to_be_visible()
+            for label in ("Apply update", "Remove and apply", "Restore and apply"):
+                expect(staged.get_by_role("button", name=label, exact=True)).to_have_count(0)
+            dismiss_toasts()
+            shot("registry-stale-base", full=True)
+            # Reset to a reviewable diff for the read-only checks below.
+            apps["partner-portal"]["registry_diff"] = {"current_version": 4, "candidate_version": 5, "base_etag": "base-4", "display_name_changed": False, "stale": False,
+                "added": ["partner-portal:box:audit"], "changed": [], "removed": ["partner-portal:box:scan"], "restores": []}
             page.get_by_role("main").get_by_role("link", name="Applications", exact=True).click()
             expect(search).to_have_value("54f636a2")
             page.get_by_role("link", name="Register application", exact=True).click()
@@ -563,6 +584,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("link", name="Redirect URIs", exact=True).click()
             expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
             expect(edit).to_have_count(0)
+            # A reader sees the staged diff but no fetch or apply controls.
+            page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 4 → 5", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:audit", exact=True)).to_be_visible()
+            for label in ("Apply update", "Remove and apply", "Restore and apply"):
+                expect(page.get_by_role("button", name=label, exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Fetch permissions", exact=True)).to_have_count(0)
+            shot("registry-reader", full=True)
             page.goto(origin + "/applications/register")
             expect(page.get_by_text("You don’t have permission to register applications.")).to_be_visible()
             authority.update(appRead=False, settingsRead=False, userRead=False, orgRead=False, orgManage=False, auditRead=False, devDesignRead=True)
@@ -581,7 +611,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("design-playground")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (13 if theme == "light" else 12), writes  # +1: the add-only redirect save; +4: add-only/restore-only registry pull/apply pairs
+            assert len(writes) == (14 if theme == "light" else 13), writes  # +1: the add-only redirect save; +4: add-only/restore-only registry pull/apply pairs; +1: stale-base pull
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

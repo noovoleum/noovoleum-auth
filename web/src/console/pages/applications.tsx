@@ -21,8 +21,10 @@ const PermissionSpec = Schema.Struct({ actions: Schema.Array(Schema.String), des
 const PermissionMap = Schema.Record(Schema.String, PermissionSpec)
 type PermissionMap = typeof PermissionMap.Type
 const RegistryDiff = Schema.Struct({ current_version: Schema.NullOr(Schema.Number), candidate_version: Schema.Number,
-  base_etag: Schema.NullOr(Schema.String), display_name_changed: Schema.Boolean, added: Schema.Array(Schema.String), changed: Schema.Array(Schema.String),
-  removed: Schema.Array(Schema.String), restores: Schema.Array(Schema.String) })
+  base_etag: Schema.NullOr(Schema.String), display_name_changed: Schema.Boolean, candidate_display_name: Schema.optional(Schema.String),
+  added: Schema.Array(Schema.String), changed: Schema.Array(Schema.String),
+  changed_descriptions: Schema.optional(Schema.Array(Schema.Struct({ permission: Schema.String, current: Schema.String, candidate: Schema.String }))),
+  removed: Schema.Array(Schema.String), restores: Schema.Array(Schema.String), stale: Schema.optional(Schema.Boolean) })
 const Client = Schema.Struct({ app: Schema.String, client_id: Schema.String, audience: Schema.String,
   disabled: Schema.NullOr(Schema.Boolean), redirects: Schema.NullOr(Schema.Array(Schema.String)),
   display_name: Schema.optional(Schema.String), display_name_override: Schema.optional(Schema.NullOr(Schema.String)),
@@ -365,7 +367,8 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
     try {
       await request(Pulled, client.app, { method: "POST", body: "{}" }, "/pull")
       await cache.invalidateQueries({ queryKey: registryKey })
-      toast.success("Registry update staged")
+      const fresh = cache.getQueryData<Client>([...registryKey, client.app])
+      toast.success(fresh?.registry_diff ? "Registry update staged" : "Permissions are up to date")
     } catch (e) {
       setError(e instanceof AppRequestError ? PULL_ERRORS[e.code] ?? appError(e, "Could not fetch permissions. Try again.") : "Could not fetch permissions. Try again.")
     } finally { setBusy(false) }
@@ -443,7 +446,10 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
   </div>
   const fetched = client.registry_fetched_at ? new Date(client.registry_fetched_at) : null
   const diff = client.registry_diff ?? null
-  const emptyDiff = !!diff && !diff.display_name_changed && !diff.added.length && !diff.changed.length && !diff.removed.length && !diff.restores.length
+  const emptyDiff = !!diff && diff.current_version === diff.candidate_version && !diff.display_name_changed && !diff.added.length && !diff.changed.length && !diff.removed.length && !diff.restores.length
+  // Unknown staleness (older server) is treated as stale: never offer an Apply the server may refuse.
+  const staleDiff = diff?.stale !== false
+  const descriptions = new Map((diff?.changed_descriptions ?? []).map((c) => [c.permission, c]))
   const customRows = Object.entries(custom).flatMap(([r, p]) => p.actions.map((a) => ({ resource: r, action: a, description: p.description })))
   return <div className="space-y-6">
     <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-source`}>
@@ -469,23 +475,26 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
           <h3 className="font-semibold">Staged registry update</h3>
           <p className="mt-1 font-medium">{`Version ${diff.current_version ?? "new"} → ${diff.candidate_version}`}</p>
           <p className="mt-1 text-muted-foreground">Staged only: registered permissions do not change until you apply this exact fetched version. Review every addition, description change and removal first.</p>
-          {diff.display_name_changed && <p className="mt-1 text-muted-foreground">The app display name changes when applied.</p>}
+          {diff.display_name_changed && <p className="mt-1 text-muted-foreground [overflow-wrap:anywhere]">{diff.candidate_display_name ? `The app display name changes to “${diff.candidate_display_name}” when applied.` : "The app display name changes when applied."}</p>}
         </div>
         <div className="grid gap-3 sm:grid-cols-3">
           {([["Added", diff.added], ["Changed", diff.changed], ["Removed", diff.removed]] as const).map(([label, list]) => list.length > 0 && <div key={label} className="min-w-0">
             <h4 className="text-[13px] font-semibold">{label}</h4>
-            <ul className="mt-1.5 flex flex-wrap gap-1">{list.map((perm) => <li key={`${label}:${perm}`}><Badge variant="outline" className="font-mono">{short(perm)}</Badge></li>)}</ul>
+            <ul className="mt-1.5 flex flex-wrap gap-1">{list.map((perm) => { const d = label === "Changed" ? descriptions.get(perm) : undefined
+              return <li key={`${label}:${perm}`} className={d ? "w-full" : undefined}><Badge variant="outline" className="font-mono">{short(perm)}</Badge>
+                {d && <span className="mt-1 block text-xs text-muted-foreground [overflow-wrap:anywhere]">{d.current || "No description"} → <span className="text-foreground">{d.candidate || "No description"}</span></span>}</li> })}</ul>
           </div>)}
         </div>
         {diff.restores.length > 0 && <p className="text-muted-foreground">Restores previously removed permissions: {diff.restores.map(short).join(", ")}. Roles that still reference them grant them again.</p>}
         {diff.removed.length > 0 && <p className="text-muted-foreground">Applying removes the listed permissions from the catalog. Roles or templates that still grant them lose that access.</p>}
-        <div className="flex flex-wrap items-center gap-2">
+        {staleDiff ? <p role="status" className="rounded-md border border-tone-warning/40 px-3 py-2 text-tone-warning">The live permissions changed since this update was fetched. Pull again to review it.</p>
+          : canEdit && <div className="flex flex-wrap items-center gap-2">
           {diff.removed.length > 0
             ? <ConfirmButton key={`${client.registry_hash}:${diff.removed.join("\n")}`} mode="hold" destructive size="sm" className={touch} disabled={busy} label="Remove and apply"
                 description="The reviewed permissions are removed and the staged registry version is applied." onConfirm={() => apply(diff)} />
             : <Button size="sm" className={touch} disabled={busy} onClick={() => void apply(diff)}>{diff.restores.length > 0 ? "Restore and apply" : "Apply update"}</Button>}
           <span className="text-xs text-muted-foreground">Hash {client.registry_hash ? <code>sha256:{client.registry_hash.slice(0, 12)}</code> : "unknown"}</span>
-        </div>
+        </div>}
       </div>}
       {canEdit && (editing ? <form onSubmit={saveUrl} className="space-y-2" onChange={() => setError("")}>
         <Label htmlFor={`${id}-url`}>Registry URL</Label>

@@ -17,9 +17,6 @@ export function registryTarget(source: string) {
   return { u, ip }
 }
 
-const controlChars = (v: unknown): boolean => typeof v === "string" ? [...v].some((ch) => (ch.codePointAt(0) ?? 0) < 32 || ch.codePointAt(0) === 127)
-  : Array.isArray(v) ? v.some(controlChars) : !!v && typeof v === "object" && Object.entries(v).some(([k, x]) => controlChars(k) || controlChars(x))
-
 export async function fetchRegistry(source: string) {
   const { u, ip } = registryTarget(source)
   const bytes = await new Promise<Buffer>((resolve, reject) => {
@@ -50,12 +47,12 @@ export async function fetchRegistry(source: string) {
   let body: unknown
   try { body = JSON.parse(bytes.toString("utf8")) } catch { throw new ManifestError(400, "registry_json") }
   // Confirmations must come from the administrator, not a remotely controlled catalog.
-  if (!body || typeof body !== "object" || Array.isArray(body) || "confirm_removals" in body || "confirm_restores" in body || controlChars(body)) throw new ManifestError(400, "registry_json")
+  if (!body || typeof body !== "object" || Array.isArray(body) || "confirm_removals" in body || "confirm_restores" in body || unsafeText(body)) throw new ManifestError(400, "registry_json")
   return { body, hash: createHash("sha256").update(bytes).digest("hex") }
 }
 
 import { asActor, pool, type Reader } from "./db.ts"
-import { validateManifest, manifestDiff, manifestEtag, manifestEquivalent, type RegistryDiff } from "./acl.ts"
+import { unsafeText, validateManifest, manifestDiff, manifestEtag, manifestEquivalent, type RegistryDiff } from "./acl.ts"
 
 export type RegistryStatus = {
   app: string; fetched_at: Date | null; hash: string | null; candidate: Record<string, unknown> | null;
@@ -92,7 +89,7 @@ export async function stageRegistry(app: string, actor: string, force = false) {
     try {
       fetched = await fetchRegistry(configured.source)
       try { validateManifest(fetched.body) } catch { throw new ManifestError(400, "registry_json") }
-    } catch (e) { failure = e }
+    } catch (e) { fetched = undefined; failure = e } // an invalid document is recorded as an error, never staged
     await c.query("begin")
     inTx = true
     await c.query(`select revision from acl_revision where one for update`)
@@ -114,7 +111,8 @@ export async function stageRegistry(app: string, actor: string, force = false) {
         await c.query(`update acl_registry set fetched_at=clock_timestamp(),hash=$2,candidate=$3,base_etag=$4,error=null,error_at=null,updated_at=now() where app=$1`,
           [app, fetched.hash, JSON.stringify(fetched.body), base])
       }
-      if (manual || candidateChanged) await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.pull", JSON.stringify({ app, hash: fetched.hash })])
+      // Recovery from a recorded error is audited once, so the log shows where the failure ended.
+      if (manual || candidateChanged || prior?.error != null) await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.pull", JSON.stringify({ app, hash: fetched.hash })])
     } else {
       const code = errorCode(failure)
       const prior = (await c.query<RegistryStatus>(`select * from acl_registry where app=$1 for update`, [app])).rows[0]
@@ -136,7 +134,10 @@ export async function stageRegistry(app: string, actor: string, force = false) {
 /** Compute the reviewed diff on the caller's connection and snapshot. Never checks out a second pool client. */
 export async function registryDiff(c: Reader, app: string) {
   const status = (await c.query<RegistryStatus>(`select * from acl_registry where app=$1`, [app])).rows[0]
-  return status?.candidate ? await stagedDiff(c, app, status.candidate) : null
+  if (!status?.candidate) return null
+  const diff = await stagedDiff(c, app, status.candidate)
+  // Apply binds to the base stored at staging; after a direct manifest write, say the review is stale instead of offering a refused Apply.
+  return { ...diff, stale: (status.base_etag ?? null) !== diff.base_etag }
 }
 /** Periodic pull service: jittered ticks, one pull at a time, and no live-catalog writes. */
 export function startRegistryRefresh() {
