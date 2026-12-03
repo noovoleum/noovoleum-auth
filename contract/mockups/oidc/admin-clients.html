@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCP clients · Security settings · Noovoleum Auth</title>
+<link rel="stylesheet" href="oidc.css">
+</head>
+<body>
+<div class="console">
+  <nav class="side" aria-label="Platform navigation">
+    <div class="grp">Platform</div><a href="#">Applications</a><a href="#">Audit log</a><a class="on" href="#" aria-current="page">Security settings</a>
+  </nav>
+  <main>
+    <div class="topbar"><b>Noovoleum Auth</b><span class="muted">/ Security settings</span></div>
+    <div class="content">
+      <header class="ph"><div><h1>MCP clients</h1><p>People approve their own connections. There is nothing for you to approve here.</p></div></header>
+      <div class="grid2">
+        <section class="section" aria-labelledby="defaults">
+          <h2 id="defaults">Self-serve policy</h2>
+          <div class="policy-row"><div><b>Allow self-serve clients</b><p class="muted small">Effective for apps that inherit the platform setting.</p></div><span class="badge"><span class="dot"></span> On</span></div>
+          <div class="policy-row"><div><b>Require user consent</b><p class="muted small">Turning this off disables self-serve access; it never skips consent.</p></div><span class="badge"><span class="dot"></span> On</span></div>
+          <a class="btn" href="#confirm-settings">Review policy change</a>
+        </section>
+        <section class="section" aria-labelledby="app-rules">
+          <h2 id="app-rules">App overrides</h2>
+          <div class="policy-row"><div><b>ucollect Operations</b><p class="muted small">Inherits platform policy</p></div><span class="badge"><span class="dot"></span> On</span></div>
+          <div class="policy-row"><div><b>ucollect Finance</b><p class="muted small">App override</p></div><span class="badge off"><span class="dot"></span> Off</span></div>
+          <a class="btn" href="#confirm-app">Review app override</a>
+        </section>
+      </div>
+      <section class="section" aria-labelledby="clients-title">
+        <div class="grant-head"><div><h2 id="clients-title">Connected clients</h2><p class="muted small">Read-only inventory · no account identities</p></div><a class="btn" style="width:auto" href="#block">Add block</a></div>
+        <div class="table">
+          <table aria-labelledby="clients-title">
+            <thead><tr><th scope="col">Client reference</th><th scope="col">Callback</th><th scope="col">App</th><th scope="col">Status</th><th scope="col">Accounts</th></tr></thead>
+            <tbody>
+              <tr><td data-label="Client reference"><b class="break">clients.example.test</b><span class="muted xs">Metadata document · unverified</span></td><td data-label="Callback" class="break"><code>127.0.0.1</code></td><td data-label="App">ucollect Operations</td><td data-label="Status"><span class="badge"><span class="dot"></span> Connected</span></td><td data-label="Accounts">12</td></tr>
+              <tr><td data-label="Client reference"><b class="break">c_dcr_F2Rk7t</b><span class="muted xs">Dynamic registration · unverified</span></td><td data-label="Callback" class="break"><code>connector.example.test</code></td><td data-label="App">Nusantara Traceability</td><td data-label="Status"><span class="badge"><span class="dot"></span> Connected</span></td><td data-label="Accounts">3</td></tr>
+              <tr><td data-label="Client reference"><b class="break">blocked.example.test</b><span class="muted xs">Metadata host block</span></td><td data-label="Callback">—</td><td data-label="App">All apps</td><td data-label="Status"><span class="badge off"><span class="dot"></span> Blocked</span></td><td data-label="Accounts">0</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="muted small">Pre-approved clients are managed separately under Applications and are unaffected by these controls.</p>
+      </section>
+      <section id="applied" class="section state-panel" aria-labelledby="applied-title"><h2 id="applied-title">Security change applied</h2><p>Connections affected by the change cannot get new tokens. Existing access tokens may still work for about 5 minutes.</p><a href="#">Back to specimen</a></section>
+    </div>
+  </main>
+</div>
+<section class="dialog-scrim state-panel" id="block"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="block-title">
+  <h2 id="block-title">Block a self-serve client</h2><p>Block one exact client reference or every metadata document on an exact host.</p>
+  <div class="field"><label for="block-type">Block type</label><select id="block-type" class="input"><option>Metadata host</option><option>Metadata document URL</option><option>Dynamic registration client ID</option></select></div>
+  <div class="field"><label for="host">Target</label><input id="host" class="input" value="clients.example.test" aria-describedby="block-effect"></div>
+  <p id="block-effect" class="alert warn">This example blocks every CIMD client on this exact host. It does not block DCR callbacks to the same host.</p><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#verify">Verify identity</a></div>
+</div></section>
+<section class="dialog-scrim state-panel" id="confirm-settings"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title"><h2 id="settings-title">Turn off self-serve clients?</h2><p>Self-serve clients won’t be able to connect or get new tokens. Turning it back on will require people to approve again.</p><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#verify">Verify identity</a></div></div></section>
+<section class="dialog-scrim state-panel" id="confirm-app"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="app-title"><h2 id="app-title">Turn off self-serve for ucollect Operations?</h2><p>This affects this app only, including existing self-serve connections. It does not affect pre-approved clients.</p><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#verify">Verify identity</a></div></div></section>
+<section class="dialog-scrim state-panel" id="verify"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="verify-title"><h2 id="verify-title">Verify your identity</h2><p>Confirm this security change using an authenticator code. The live console uses its shared verification flow.</p><div class="field"><label for="otp">Authenticator code</label><input id="otp" class="input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code"></div><div class="row"><a class="btn" href="#">Cancel</a><a class="btn primary" href="#applied">Apply change</a></div></div></section>
+</body>
+</html>
