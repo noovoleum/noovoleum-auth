@@ -1,6 +1,6 @@
 # AUTH-18 agent clients screenshot gallery
 
-After frames are from `feat/oidc-agent-clients` head `7a38dcd6db59e428a884816bd4141e1b16688f4e`, captured by `test/applications.browser.py` with synthetic fixtures. The Agents flow is new, so the merge-base cannot reach it; before cells are `n/a (new)`.
+After frames are from `feat/oidc-agent-clients` head `a1afde17f9fe707c55bd836d14d7b699ac009190`, captured by `test/applications.browser.py` with synthetic fixtures. The Agents flow is new, so the merge-base cannot reach it; before cells are `n/a (new)`.
 
 ## desktop 1440px, light
 
