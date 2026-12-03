@@ -514,6 +514,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             staged = page.get_by_role("group", name="Staged registry update")
             expect(staged.get_by_text("Version 4 → 5", exact=True)).to_be_visible()
             expect(staged.get_by_role("button", name="Apply update", exact=True)).to_be_visible()
+            shot("registry-version-only", full=True)
             # Reset to a reviewable diff for the read-only checks below.
             apps["partner-portal"]["registry_diff"] = {"current_version": 4, "candidate_version": 5, "base_etag": "base-4", "display_name_changed": False, "stale": False,
                 "added": ["partner-portal:box:audit"], "changed": [], "removed": ["partner-portal:box:scan"], "restores": []}
