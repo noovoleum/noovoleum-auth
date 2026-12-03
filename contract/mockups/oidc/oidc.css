@@ -161,6 +161,15 @@ main{min-width:0;overflow-x:hidden}
 .facts dd code{color:var(--foreground)}
 .unverified{color:var(--tone-warning);border-color:color-mix(in oklab,var(--tone-warning) 45%,transparent)}
 .loud{font-weight:650}
+/* Component boundaries (cards, buttons, inputs, dialogs) at >= 3:1 against their surface in both themes,
+   as contract/mockups/signin-v2/signin.css:17 does for inputs. Inner dividers keep --border. */
+:root{--boundary:color-mix(in oklab,var(--muted-foreground) 70%,transparent)}
+.card,.btn,.input,.dialog,.section,.who,.table{border-color:var(--boundary)}
+.btn.primary,.btn.danger{border-color:transparent}
+@media (max-width:640px){.input{height:44px}}
+.grid2{align-items:start}
+.nowrap{white-space:nowrap}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .status{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .callout{display:grid;gap:3px}
 .stack .subheading,.content .subheading{font-size:14px;font-weight:650}

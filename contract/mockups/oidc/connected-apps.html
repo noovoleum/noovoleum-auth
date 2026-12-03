@@ -18,37 +18,41 @@
       <p class="alert info">Disconnecting stops the client from getting new tokens. It does not sign you out of Noovoleum Auth.</p>
       <section class="section" aria-labelledby="local-client">
         <div class="grant-head">
-          <div><p class="kicker">Client · Metadata document</p><h2 id="local-client">clients.example.test</h2><span class="badge unverified">Unverified client</span></div>
+          <div><p class="kicker">Client · Metadata document</p><h2 id="local-client" class="break">https://clients.example.test/<wbr>inspector.json</h2><span class="badge unverified">Unverified client</span></div>
           <a class="btn" style="width:auto" href="#disconnect-client">Disconnect client</a>
         </div>
         <div class="grant-grid">
           <article class="section grant">
             <div class="status"><h3 class="subheading">ucollect Operations</h3><span class="badge"><span class="dot"></span> Connected</span></div>
-            <dl class="small"><dt>Returns to</dt><dd><code>127.0.0.1</code> · On this device</dd><dt>Access</dt><dd>Your app permissions, profile, email, ongoing access</dd><dt>Connected</dt><dd>3 Dec 2026</dd></dl>
+            <dl class="small"><dt>Returns to</dt><dd><code>127.0.0.1</code> · on this device</dd><dt>Access</dt><dd>Your app permissions, profile, email, ongoing access</dd><dt>Connected</dt><dd>3 Dec 2026</dd></dl>
             <a class="btn" href="#disconnect-app">Disconnect from Operations</a>
           </article>
           <article class="section grant">
             <div class="status"><h3 class="subheading">ucollect Finance</h3><span class="badge off"><span class="dot"></span> Reconnect required</span></div>
-            <dl class="small"><dt>Returns to</dt><dd><code>127.0.0.1</code> · On this device</dd><dt>Why</dt><dd>The client’s details changed. Start again from the client to review its request.</dd></dl>
+            <dl class="small"><dt>Returns to</dt><dd><code>127.0.0.1</code> · on this device</dd><dt>Why</dt><dd>The client’s details changed. Start again from the client to review its request.</dd></dl>
             <a class="btn" href="#disconnect-finance">Remove Finance connection</a>
           </article>
         </div>
       </section>
       <section class="section" aria-labelledby="web-client">
-        <div class="grant-head"><div><p class="kicker">Client · Dynamic registration</p><h2 id="web-client">connector.example.test</h2><span class="badge unverified">Unverified client</span></div></div>
+        <div class="grant-head">
+          <div><p class="kicker">Client · Self-registered</p><h2 id="web-client" class="break">c_dcr_F2Rk7t</h2><span class="badge unverified">Unverified client</span></div>
+          <a class="btn" style="width:auto" href="#disconnect-web-client">Disconnect client</a>
+        </div>
         <article class="section grant">
           <div class="status"><h3 class="subheading">Nusantara Traceability</h3><span class="badge"><span class="dot"></span> Connected</span></div>
-          <dl class="small"><dt>Returns to</dt><dd><code>connector.example.test</code></dd><dt>Access</dt><dd>Your app permissions and account ID</dd><dt>Connected</dt><dd>2 Dec 2026</dd></dl>
+          <dl class="small"><dt>Returns to</dt><dd><code>connector.example.test</code> · hosted callback, not verified</dd><dt>Access</dt><dd>Your app permissions and account ID</dd><dt>Connected</dt><dd>2 Dec 2026</dd></dl>
           <a class="btn" href="#disconnect-web">Disconnect from Traceability</a>
         </article>
       </section>
-      <section id="disconnected" class="section state-panel" aria-labelledby="disconnected-title"><h2 id="disconnected-title">Connection removed</h2><p>You’re still signed in. This client can’t get new tokens for the connection you removed.</p><a href="#">Back to specimen</a></section>
+      <section id="disconnected" class="section state-panel" aria-labelledby="disconnected-title"><h2 id="disconnected-title">Connection removed</h2><p>You’re still signed in. This client can’t get new tokens for the connection you removed.</p></section>
     </div>
   </main>
 </div>
 <section class="dialog-scrim state-panel" id="disconnect-app"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="disconnect-app-title"><h2 id="disconnect-app-title">Disconnect from ucollect Operations?</h2><p>This stops new tokens for this app. A token already issued may still work for about 5 minutes.</p><p class="muted small">Other apps and your browser session stay signed in.</p><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#disconnected">Disconnect</a></div></div></section>
 <section class="dialog-scrim state-panel" id="disconnect-finance"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="disconnect-finance-title"><h2 id="disconnect-finance-title">Remove the Finance connection?</h2><p>Only this app connection is removed. The client must ask again if you reconnect it.</p><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#disconnected">Remove</a></div></div></section>
 <section class="dialog-scrim state-panel" id="disconnect-web"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="disconnect-web-title"><h2 id="disconnect-web-title">Disconnect from Nusantara Traceability?</h2><p>This client can’t get new tokens for Traceability. A token already issued may still work for about 5 minutes.</p><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#disconnected">Disconnect</a></div></div></section>
-<section class="dialog-scrim state-panel" id="disconnect-client"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="disconnect-client-title"><h2 id="disconnect-client-title">Disconnect this client from all your apps?</h2><p>This applies to your ucollect Operations and ucollect Finance connections from <code>clients.example.test</code>.</p><p class="muted small">Other people are not affected. You stay signed in. Existing access tokens may still work for about 5 minutes.</p><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#disconnected">Disconnect client</a></div></div></section>
+<section class="dialog-scrim state-panel" id="disconnect-client"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="disconnect-client-title"><h2 id="disconnect-client-title">Disconnect this client from all your apps?</h2><p>This applies to your ucollect Operations and ucollect Finance connections from <code class="break">https://clients.example.test/inspector.json</code>.</p><p class="muted small">Other people are not affected. You stay signed in. Existing access tokens may still work for about 5 minutes.</p><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#disconnected">Disconnect client</a></div></div></section>
+<section class="dialog-scrim state-panel" id="disconnect-web-client"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="disconnect-web-client-title"><h2 id="disconnect-web-client-title">Disconnect this client from all your apps?</h2><p>This applies to your Nusantara Traceability connection from <code>c_dcr_F2Rk7t</code>.</p><p class="muted small">Other people are not affected. You stay signed in. Existing access tokens may still work for about 5 minutes.</p><div class="row"><a class="btn" href="#">Cancel</a><a class="btn danger" href="#disconnected">Disconnect client</a></div></div></section>
 </body>
 </html>

@@ -19,7 +19,7 @@
       <div class="who"><span class="avatar" aria-hidden="true">RW</span><div><b>Raisal Wardana</b><p class="muted small">raisal.wardana@example.test</p></div></div>
       <dl class="facts">
         <dt>Client</dt><dd><span class="badge unverified">Unverified client</span></dd>
-        <dt>Returns to</dt><dd><code>127.0.0.1:6276</code> <span class="muted">· On this device</span></dd>
+        <dt>Returns to</dt><dd><code>127.0.0.1:6276</code> <span class="muted nowrap">· on this device</span></dd>
         <dt>Metadata host</dt><dd><code>clients.example.test</code></dd>
         <dt>App resource</dt><dd><code>https://mcp.example.test/<wbr>ops/<wbr>mcp</code></dd>
       </dl>
@@ -32,14 +32,40 @@
         <ul class="perm">
           <li><span><b>Act as you in ucollect Operations</b><span class="muted small">Only within your existing app permissions.</span></span></li>
           <li><span><b>See your account ID and profile</b><span class="muted small">Includes your name and email address for this request.</span></span></li>
-          <li><span><b>Stay connected without asking each time</b><span class="muted small">You can disconnect it later without signing out.</span></span></li>
+          <li><span><b>Stay connected without asking each time</b><span class="muted small">Up to 30 days. Disconnect anytime without signing out.</span></span></li>
         </ul>
       </div>
-      <div class="row"><a class="btn" href="#denied">Deny</a><a class="btn primary" aria-describedby="consent-warning" href="#allowed">Allow connection</a></div>
+      <div class="row"><a class="btn" href="#denied">Deny</a><a class="btn" aria-describedby="consent-warning" href="#allowed">Allow connection</a></div>
     </section>
-    <section id="allowed" class="card state-panel" aria-labelledby="allowed-title"><h2 id="allowed-title" class="subheading">Connection allowed</h2><p>In the live flow, Auth returns you to the callback after saving your approval.</p><a class="btn" href="connected-apps.html">View Connected apps</a></section>
-    <section id="denied" class="card state-panel" aria-labelledby="denied-title"><h2 id="denied-title" class="subheading">Connection denied</h2><p>No access was granted. You can close this tab or return to the client.</p><a class="btn" href="#">Back to specimen</a></section>
-    <section id="changed" class="card state-panel" aria-labelledby="changed-title"><h2 id="changed-title" class="subheading">This request changed</h2><p>No access was granted. Start again from the client to review a new request.</p><a class="btn" href="#">Back to specimen</a></section>
+    <section id="hosted" class="card state-panel" aria-labelledby="hosted-title">
+      <header class="card-h">
+        <p class="kicker">Connection request</p>
+        <h1 id="hosted-title">Connect to Nusantara Traceability?</h1>
+      </header>
+      <div class="who"><span class="avatar" aria-hidden="true">DS</span><div><b>Devi Susanti</b><p class="muted small">devi.susanti@example.test</p></div></div>
+      <dl class="facts">
+        <dt>Client</dt><dd><span class="badge unverified">Unverified client</span></dd>
+        <dt>Registered by</dt><dd>The client itself</dd>
+        <dt>Returns to</dt><dd><code>connector.example.test</code> <span class="muted nowrap">· hosted callback, not verified</span></dd>
+        <dt>App resource</dt><dd><code>https://trace.example.test/<wbr>mcp</code></dd>
+      </dl>
+      <div class="alert warn callout" id="hosted-warning">
+        <strong>Only allow if you started this connection.</strong>
+        <p>Noovoleum Auth hasn’t verified this client or the website it returns to. That website gets access to your account.</p>
+      </div>
+      <div>
+        <h2 class="subheading">What this client can do</h2>
+        <ul class="perm">
+          <li><span><b>Act as you in Nusantara Traceability</b><span class="muted small">Only within your existing app permissions.</span></span></li>
+          <li><span><b>See your account ID</b><span class="muted small">Not your name or email address.</span></span></li>
+        </ul>
+      </div>
+      <div class="row"><a class="btn" href="#denied">Deny</a><a class="btn" aria-describedby="hosted-warning" href="#allowed">Allow connection</a></div>
+    </section>
+    <section id="allowed" class="card state-panel" aria-labelledby="allowed-title"><h2 id="allowed-title" class="subheading">Connection allowed</h2><p>Returning you to the client. If nothing happens, you can close this tab.</p><a class="btn" href="connected-apps.html">View Connected apps</a></section>
+    <section id="denied" class="card state-panel" aria-labelledby="denied-title"><h2 id="denied-title" class="subheading">Connection denied</h2><p>No access was granted. You can close this tab or return to the client.</p></section>
+    <section id="changed" class="card state-panel" aria-labelledby="changed-title"><h2 id="changed-title" class="subheading">This request changed</h2><p>No access was granted. Start again from the client to review a new request.</p></section>
+    <section id="no-access" class="card state-panel" aria-labelledby="no-access-title"><h2 id="no-access-title" class="subheading">You don’t have access to ucollect Operations</h2><p>No access was granted. A client can only act within apps you already use. Ask someone who manages ucollect Operations for access, then start again from the client.</p></section>
   </div>
 </main>
 </body>
