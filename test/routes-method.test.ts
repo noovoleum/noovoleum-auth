@@ -127,4 +127,4 @@ test("route generator is green unmodified and fails clearly for independent disp
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
-})
+}, 120_000) // ten generator spawns, each a full TS program load; bun's 5 s default fails on CI runners
