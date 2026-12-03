@@ -6382,10 +6382,9 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
   const makeAdmin = async (label: string) => {
     const suffix = randomBytes(5).toString("hex")
     const email = `f9-${label}-${suffix}@noovoleum.test`
-    const userId = await cli("user", email, `F9 ${label}`)
+    await cli("user", email, `F9 ${label}`)
     await cli("member", "noovoleum", email, "member")
-    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), userId, randomUUID()])
-    await qa(`update member m set role='platform_owner' from "user" u where u.id=m."userId" and u.email=$1 and m."organizationId"=(select org_id from noov_platform)`, [email])
+    await qa(`update member m set role='platform_admin' from "user" u where u.id=m."userId" and u.email=$1 and m."organizationId"=(select org_id from noov_platform)`, [email])
     return signIn(host(), email)
   }
   const engine = (jar: Jar, app: string, path = "", method = "GET", body?: unknown, extra: Record<string, string> = {}) =>
@@ -6481,6 +6480,7 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
       const list = await (await engine(jar, "")).json() as { items: { app: string; registry_stale: boolean; registry_error: string | null }[] }
       expect(list.items.find((x) => x.app === app)).toMatchObject({ registry_stale: true, registry_error: "registry_response" })
     } finally {
+      await qa(`update acl_app set registry_url=null where app=$1`, [app])
       await cli("ceiling", "noovoleum", savedCeiling)
       await registryMode("ok", {})
     }
