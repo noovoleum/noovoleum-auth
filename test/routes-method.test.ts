@@ -76,6 +76,12 @@ const ternaryPinsIcon = (source: string) => deadGetCallback(
   'return p[2] === "icon" ? readSnapshot', ' : err(404,"not_found")')
 const nullishCallback = (source: string) => deadGetCallback(source, 'return "" ?? readSnapshot')
 const nestedCallback = (source: string) => deadGetCallback(source, 'return reply(await readSnapshot', ', 404)')
+// CR8: a block-scoped route binding must not lend its segment to a later, unrelated binding of the same name.
+const appItem = "/v1/engine/apps/:app"
+const staleIndex = (source: string) => replaceOnce(
+  replaceOnce(source, 'if (r.method === "GET" && !p[2]) return reply(', 'if (r.method === "HEAD" && !p[2]) return reply('),
+  '        const app = p[1]\n',
+  '        const app = p[1]\n        if (r.method === "GET") { const id = p[1] }\n        const id = "ok"\n        if (r.method === "GET" && p.length === 2 && p[0] === "apps" && id === "ok") return reply({})\n')
 
 test("engine dispatch parser keeps methods and full path shapes distinct", () => {
   const source = engineSource()
@@ -168,6 +174,8 @@ test("r3 F1: a template operation is not credited for an attachment-shaped path 
 })
 
 test("r3 F2: forwarding is only the exact prologue followed by the immediate return", () => {
+  // Contract (r4): GET changes and POST authorization share one forwarding prologue. Any change to it refuses BOTH machine
+  // rows, even one that only one of them would feel (a URL-only mutation): the prologue is matched exactly, not interpreted.
   const source = engineSource()
   for (const statement of ["p.splice(0)", "const alias = p; alias.splice(0)", "const copied = [...[p]]; copied[0]!.splice(0)", 'u.searchParams.set("after", "invalid")']) {
     const mutated = forwardPrologue(statement)(source)
@@ -198,6 +206,7 @@ test("r3 short-circuit statement: a route-dependent expression statement is refu
   const mutated = shortCircuitStatement(engineSource())
   refused(checkEngineRoute(mutated, "DELETE", icon), /server\/engine\.ts:\d+:\d+: unsupported expression statement/)
   clean(checkEngineRoute(mutated, "GET", icon))
+  clean(checkEngineRoute(mutated, "PUT", icon)) // r4: the left operand is false for PUT, so the right never runs
   for (const method of ["GET", "PUT", "DELETE"]) clean(checkEngineRoute(mutated, method, template))
 })
 
@@ -208,6 +217,13 @@ test("r3 CR2/CR6/CR7/CR8: stateful regexes, `??` responses, nested callbacks and
   refused(checkEngineRoute(nestedCallback(source), "GET", icon))
   refused(checkEngineRoute(shadowedApp(source), "GET", icon), /redeclares route-bound name 'app'/)
   for (const mutate of [nullishCallback, nestedCallback, shadowedApp]) for (const method of ["PUT", "DELETE"]) clean(checkEngineRoute(mutate(source), method, icon))
+})
+
+test("r4 CR8: a later binding of the same name gets no segment credit from an earlier block-scoped route binding", () => {
+  const mutated = staleIndex(engineSource())
+  refused(checkEngineRoute(mutated, "GET", appItem))
+  clean(checkEngineRoute(mutated, "GET", "/v1/engine/apps"))
+  clean(checkEngineRoute(mutated, "PATCH", appItem))
 })
 
 test("r3 CR4/CR5: skipped operands are not validated; a ternary's predicate pins the arm it selects", () => {

@@ -589,9 +589,15 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
         }
         states = []
       } else if (ts.isExpressionStatement(statement) && (ts.isConditionalExpression(unwrap(statement.expression)) || (ts.isBinaryExpression(unwrap(statement.expression)) && LOGICAL.includes((unwrap(statement.expression) as ts.BinaryExpression).operatorToken.kind))) && deps(statement.expression, env, routeVars, constantVars).route) {
-        // `r.method === "DELETE" && err(…)` as a statement: refused rather than modelled.
-        problem(statement, "unsupported expression statement: a route-dependent short-circuit or ternary")
-        states = []
+        // `r.method === "DELETE" && err(…)` as a statement: refused rather than modelled, except where the left operand is
+        // already decided for this method/path and the right side therefore never runs (siblings stay clean).
+        const expression = unwrap(statement.expression)
+        const skipped = ts.isBinaryExpression(expression) && expression.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken
+          && truth(evaluate(expression.left, env)) === (expression.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+        if (!skipped) {
+          problem(statement, "unsupported expression statement: a route-dependent short-circuit or ternary")
+          states = []
+        }
       } else if (ts.isThrowStatement(statement) || (ts.isExpressionStatement(statement) && exits(statement.expression))) {
         states = []
       } else if (ts.isSwitchStatement(statement)) {
