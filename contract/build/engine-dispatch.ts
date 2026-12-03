@@ -1,280 +1,493 @@
 import ts from "typescript"
 
-const UNKNOWN: unique symbol = Symbol("unknown")
-type Value = string | number | boolean | null | undefined | RegExp | Value[] | { [key: string]: Value } | typeof UNKNOWN
-type Env = Map<string, Value>
-type Tri = boolean | typeof UNKNOWN
-type Assumption = { expression: ts.Expression; expected: boolean }
-type State = Assumption[]
-
-const truth = (value: Value): Tri => value === UNKNOWN ? UNKNOWN : !!value
-const valuesEqual = (a: Value, b: Value) => a !== UNKNOWN && b !== UNKNOWN && a === b
-
-function regularExpression(node: ts.Node) {
-  if (!ts.isRegularExpressionLiteral(node)) return UNKNOWN
-  const text = node.text
-  const match = /^\/(.*)\/([a-z]*)$/.exec(text)
-  try { return match ? new RegExp(match[1]!, match[2]!) : new RegExp(text) } catch { return UNKNOWN }
+export type EngineRouteResult = {
+  matched: boolean
+  matches: Array<{ assumptions: string[]; response: string }>
+  problems: string[]
 }
 
-function evaluate(node: ts.Expression | undefined, env: Env): Value {
+type Value =
+  | { kind: "unknown" }
+  | { kind: "string"; value: string }
+  | { kind: "number"; value: number }
+  | { kind: "boolean"; value: boolean }
+  | { kind: "array"; values: Value[] }
+  | { kind: "regexp"; source: string; flags: string }
+  | { kind: "object"; properties: Map<string, Value> }
+
+const UNKNOWN: Value = { kind: "unknown" }
+type Env = Map<string, Value>
+type Deps = { route: boolean; runtime: boolean }
+type State = { assumptions: Array<{ expression: ts.Expression; truth: boolean }> }
+type Problem = { key: string; text: string }
+
+const WRAPPERS = new Set(["asActor", "transaction", "readSnapshot"])
+const FAILURE = /^(400|401|403|404|405|409|422|429|5\d\d)$/
+
+const truth = (v: Value): boolean | "UNKNOWN" => {
+  if (v.kind === "boolean") return v.value
+  if (v.kind === "string") return v.value.length > 0
+  if (v.kind === "number") return v.value !== 0
+  return "UNKNOWN"
+}
+
+function evaluate(node: ts.Node | undefined, env: Env): Value {
   if (!node) return UNKNOWN
-  if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAsExpression(node)
-    || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) return evaluate(node.expression, env)
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text
-  if (ts.isNumericLiteral(node)) return Number(node.text)
-  if (node.kind === ts.SyntaxKind.TrueKeyword) return true
-  if (node.kind === ts.SyntaxKind.FalseKeyword) return false
-  if (ts.isRegularExpressionLiteral(node)) return regularExpression(node)
-  if (ts.isIdentifier(node)) {
-    if (node.text === "undefined") return undefined
-    return env.has(node.text) ? env.get(node.text)! : UNKNOWN
+  if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node) || ts.isAwaitExpression(node) || ts.isTypeAssertionExpression(node)) return evaluate(node.expression, env)
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return { kind: "string", value: node.text }
+  if (ts.isNumericLiteral(node)) return { kind: "number", value: Number(node.text) }
+  if (node.kind === ts.SyntaxKind.TrueKeyword) return { kind: "boolean", value: true }
+  if (node.kind === ts.SyntaxKind.FalseKeyword) return { kind: "boolean", value: false }
+  if (ts.isRegularExpressionLiteral(node)) {
+    const lastSlash = node.text.lastIndexOf("/")
+    return { kind: "regexp", source: node.text.slice(1, lastSlash), flags: node.text.slice(lastSlash + 1) }
   }
-  if (ts.isArrayLiteralExpression(node)) return node.elements.map((element) => evaluate(element, env))
-  if (ts.isPropertyAccessExpression(node)) {
+  if (ts.isArrayLiteralExpression(node)) return { kind: "array", values: node.elements.map((element) => evaluate(element, env)) }
+  if (ts.isIdentifier(node)) return env.get(node.text) ?? UNKNOWN
+  if (ts.isElementAccessExpression(node)) {
     const target = evaluate(node.expression, env)
-    if (target === UNKNOWN) return UNKNOWN
-    if (node.name.text === "length" && (Array.isArray(target) || typeof target === "string")) return target.length
-    if (target !== null && (typeof target === "object" || typeof target === "function")) {
-      const value = (target as Record<string, Value>)[node.name.text]
-      return value === undefined ? UNKNOWN : value
-    }
+    const index = evaluate(node.argumentExpression, env)
+    if (target.kind === "array" && index.kind === "number" && Number.isInteger(index.value)) return target.values[index.value] ?? { kind: "string", value: "" }
+    if (target.kind === "object" && index.kind === "string") return target.properties.get(index.value) ?? UNKNOWN
     return UNKNOWN
   }
-  if (ts.isElementAccessExpression(node)) {
-    const target = evaluate(node.expression, env), index = evaluate(node.argumentExpression, env)
-    if (target === UNKNOWN || index === UNKNOWN) return UNKNOWN
-    if (Array.isArray(target) && typeof index === "number") return target[index]
-    if (target !== null && (typeof target === "object") && (typeof index === "string" || typeof index === "number")) {
-      const value = (target as Record<string, Value>)[String(index)]
-      return value === undefined ? UNKNOWN : value
+  if (ts.isPropertyAccessExpression(node)) {
+    if (ts.isIdentifier(node.expression) && node.expression.text === "r" && node.name.text === "method") {
+      const request = env.get("r")
+      if (request?.kind === "object") return request.properties.get("method") ?? UNKNOWN
     }
+    if (node.name.text === "length") {
+      const target = evaluate(node.expression, env)
+      if (target.kind === "array") return { kind: "number", value: target.values.length }
+      if (target.kind === "string") return { kind: "number", value: target.value.length }
+    }
+    const target = evaluate(node.expression, env)
+    if (target.kind === "object") return target.properties.get(node.name.text) ?? UNKNOWN
     return UNKNOWN
   }
   if (ts.isPrefixUnaryExpression(node)) {
     const value = evaluate(node.operand, env)
     if (node.operator === ts.SyntaxKind.ExclamationToken) {
-      const state = truth(value)
-      return state === UNKNOWN ? UNKNOWN : !state
+      const result = truth(value)
+      return result === "UNKNOWN" ? UNKNOWN : { kind: "boolean", value: !result }
     }
-    if (node.operator === ts.SyntaxKind.TypeOfKeyword) return value === UNKNOWN ? UNKNOWN : typeof value
-    if (node.operator === ts.SyntaxKind.PlusToken) return typeof value === "number" ? value : UNKNOWN
-    if (node.operator === ts.SyntaxKind.MinusToken) return typeof value === "number" ? -value : UNKNOWN
+    if (node.operator === ts.SyntaxKind.PlusToken && value.kind === "number") return value
+    if (node.operator === ts.SyntaxKind.MinusToken && value.kind === "number") return { kind: "number", value: -value.value }
     return UNKNOWN
   }
-  if (ts.isConditionalExpression(node)) {
-    const condition = truth(evaluate(node.condition, env))
-    if (condition === true) return evaluate(node.whenTrue, env)
-    if (condition === false) return evaluate(node.whenFalse, env)
-    const yes = evaluate(node.whenTrue, env), no = evaluate(node.whenFalse, env)
-    return valuesEqual(yes, no) ? yes : UNKNOWN
+  if (ts.isTypeOfExpression(node)) {
+    const value = evaluate(node.expression, env)
+    if (value.kind === "unknown") return UNKNOWN
+    const type = value.kind === "array" ? "object" : value.kind === "regexp" ? "object" : value.kind
+    return { kind: "string", value: type }
+  }
+  if (ts.isCallExpression(node)) {
+    if (ts.isPropertyAccessExpression(node.expression)) {
+      const target = evaluate(node.expression.expression, env)
+      const args = node.arguments.map((argument) => evaluate(argument, env))
+      if (node.expression.name.text === "test" && target.kind === "regexp" && args[0]?.kind === "string") {
+        try {
+          return { kind: "boolean", value: new RegExp(target.source, target.flags).test(args[0].value) }
+        } catch {
+          return UNKNOWN
+        }
+      }
+      if (node.expression.name.text === "includes" && target.kind === "array" && args.length) {
+        return { kind: "boolean", value: target.values.some((value) => JSON.stringify(value) === JSON.stringify(args[0])) }
+      }
+      if ((node.expression.name.text === "includes" || node.expression.name.text === "startsWith" || node.expression.name.text === "endsWith") && target.kind === "string" && args[0]?.kind === "string") {
+        const method = node.expression.name.text as "includes" | "startsWith" | "endsWith"
+        return { kind: "boolean", value: target.value[method](args[0].value) }
+      }
+    }
+    return UNKNOWN
   }
   if (ts.isBinaryExpression(node)) {
     const operator = node.operatorToken.kind
-    if (operator === ts.SyntaxKind.AmpersandAmpersandToken) {
+    if (operator === ts.SyntaxKind.AmpersandAmpersandToken || operator === ts.SyntaxKind.BarBarToken) {
       const left = truth(evaluate(node.left, env))
-      if (left === false) return false
+      if (operator === ts.SyntaxKind.AmpersandAmpersandToken) {
+        if (left === false) return { kind: "boolean", value: false }
+        const right = truth(evaluate(node.right, env))
+        if (left === true) return right === "UNKNOWN" ? UNKNOWN : { kind: "boolean", value: right }
+        return right === false ? { kind: "boolean", value: false } : UNKNOWN
+      }
+      if (left === true) return { kind: "boolean", value: true }
       const right = truth(evaluate(node.right, env))
-      if (left === true) return right
-      return right === false ? false : UNKNOWN
+      if (left === false) return right === "UNKNOWN" ? UNKNOWN : { kind: "boolean", value: right }
+      return right === true ? { kind: "boolean", value: true } : UNKNOWN
     }
-    if (operator === ts.SyntaxKind.BarBarToken) {
-      const left = truth(evaluate(node.left, env))
-      if (left === true) return true
-      const right = truth(evaluate(node.right, env))
-      if (left === false) return right
-      return right === true ? true : UNKNOWN
+    if (operator === ts.SyntaxKind.QuestionQuestionToken) {
+      const left = evaluate(node.left, env)
+      const empty = left.kind === "unknown" ? "UNKNOWN" : left.kind === "string" && left.value === "" ? true : false
+      if (empty === false) return left
+      if (empty === true) return evaluate(node.right, env)
+      return UNKNOWN
     }
     const left = evaluate(node.left, env)
-    if (operator === ts.SyntaxKind.QuestionQuestionToken) {
-      if (left === UNKNOWN) return UNKNOWN
-      return left === null || left === undefined ? evaluate(node.right, env) : left
-    }
     const right = evaluate(node.right, env)
-    if (left === UNKNOWN || right === UNKNOWN) return UNKNOWN
-    switch (operator) {
-      case ts.SyntaxKind.EqualsEqualsEqualsToken: return left === right
-      case ts.SyntaxKind.ExclamationEqualsEqualsToken: return left !== right
-      case ts.SyntaxKind.EqualsEqualsToken: return left == right
-      case ts.SyntaxKind.ExclamationEqualsToken: return left != right
-      case ts.SyntaxKind.LessThanToken: return (left as number) < (right as number)
-      case ts.SyntaxKind.LessThanEqualsToken: return (left as number) <= (right as number)
-      case ts.SyntaxKind.GreaterThanToken: return (left as number) > (right as number)
-      case ts.SyntaxKind.GreaterThanEqualsToken: return (left as number) >= (right as number)
-      case ts.SyntaxKind.PlusToken:
-        if (typeof left === "number" && typeof right === "number") return left + right
-        if (typeof left === "string" && typeof right === "string") return left + right
-        return UNKNOWN
-      default: return UNKNOWN
+    if (operator === ts.SyntaxKind.PlusToken && left.kind === "string" && right.kind === "string") return { kind: "string", value: left.value + right.value }
+    if ([ts.SyntaxKind.LessThanToken, ts.SyntaxKind.LessThanEqualsToken, ts.SyntaxKind.GreaterThanToken, ts.SyntaxKind.GreaterThanEqualsToken].includes(operator)) {
+      if (left.kind !== "number" || right.kind !== "number") return UNKNOWN
+      if (operator === ts.SyntaxKind.LessThanToken) return { kind: "boolean", value: left.value < right.value }
+      if (operator === ts.SyntaxKind.LessThanEqualsToken) return { kind: "boolean", value: left.value <= right.value }
+      if (operator === ts.SyntaxKind.GreaterThanToken) return { kind: "boolean", value: left.value > right.value }
+      return { kind: "boolean", value: left.value >= right.value }
     }
-  }
-  if (ts.isCallExpression(node)) {
-    const args = node.arguments.map((argument) => evaluate(argument, env))
-    if (ts.isPropertyAccessExpression(node.expression)) {
-      const target = evaluate(node.expression.expression, env), name = node.expression.name.text, first = args[0]
-      if (name === "test" && target instanceof RegExp && typeof first === "string") return target.test(first)
-      if (name === "includes" && Array.isArray(target)) {
-        if (first === UNKNOWN || target.some((item) => item === UNKNOWN)) return UNKNOWN
-        return target.some((item) => valuesEqual(item, first))
-      }
-      if (name === "startsWith" && typeof target === "string" && typeof first === "string") return target.startsWith(first)
-      if (name === "endsWith" && typeof target === "string" && typeof first === "string") return target.endsWith(first)
-      if (name === "isArray" && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === "Array") return first === UNKNOWN ? UNKNOWN : Array.isArray(first)
+    if (operator === ts.SyntaxKind.EqualsEqualsEqualsToken || operator === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
+      if (left.kind === "unknown" || right.kind === "unknown") return UNKNOWN
+      const equal = JSON.stringify(left) === JSON.stringify(right)
+      return { kind: "boolean", value: operator === ts.SyntaxKind.EqualsEqualsEqualsToken ? equal : !equal }
     }
-    return UNKNOWN
   }
   return UNKNOWN
 }
 
-function bindPattern(name: ts.BindingName, value: Value, env: Env) {
-  if (ts.isIdentifier(name)) { env.set(name.text, value); return }
-  if (ts.isArrayBindingPattern(name)) {
-    const values = Array.isArray(value) ? value : []
-    name.elements.forEach((element, index) => {
-      if (!ts.isOmittedExpression(element)) bindPattern(element.name, values[index], env)
-    })
-    return
+function deps(node: ts.Node | undefined, env: Env, routeVars: Set<string>, constantVars: Set<string>): Deps {
+  const none = { route: false, runtime: false }
+  if (!node) return none
+  const merge = (...items: Deps[]): Deps => ({ route: items.some((item) => item.route), runtime: items.some((item) => item.runtime) })
+  if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node) || ts.isAwaitExpression(node) || ts.isTypeAssertionExpression(node) || ts.isTypeOfExpression(node)) return deps(node.expression, env, routeVars, constantVars)
+  if (ts.isPrefixUnaryExpression(node)) return deps(node.operand, env, routeVars, constantVars)
+  if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return none
+  if (ts.isIdentifier(node)) {
+    if (node.text === "r") return { route: false, runtime: true }
+    if (routeVars.has(node.text)) return { route: true, runtime: false }
+    if (constantVars.has(node.text)) return none
+    return { route: false, runtime: true }
   }
-  for (const element of name.elements) bindPattern(element.name, UNKNOWN, env)
+  if (ts.isPropertyAccessExpression(node)) {
+    if (ts.isIdentifier(node.expression) && node.expression.text === "r") {
+      return node.name.text === "method" ? { route: true, runtime: false } : { route: false, runtime: true }
+    }
+    return deps(node.expression, env, routeVars, constantVars)
+  }
+  if (ts.isElementAccessExpression(node)) return merge(deps(node.expression, env, routeVars, constantVars), deps(node.argumentExpression, env, routeVars, constantVars))
+  if (ts.isCallExpression(node)) {
+    const callee = ts.isIdentifier(node.expression) && !routeVars.has(node.expression.text) && !constantVars.has(node.expression.text) ? none : deps(node.expression, env, routeVars, constantVars)
+    return merge(callee, ...node.arguments.map((argument) => deps(argument, env, routeVars, constantVars)))
+  }
+  if (ts.isArrayLiteralExpression(node)) return merge(...node.elements.map((element) => deps(element, env, routeVars, constantVars)))
+  if (ts.isObjectLiteralExpression(node)) return merge(...node.properties.map((property) => deps(property, env, routeVars, constantVars)))
+  if (ts.isBinaryExpression(node)) return merge(deps(node.left, env, routeVars, constantVars), deps(node.right, env, routeVars, constantVars))
+  if (ts.isConditionalExpression(node)) return merge(deps(node.condition, env, routeVars, constantVars), deps(node.whenTrue, env, routeVars, constantVars), deps(node.whenFalse, env, routeVars, constantVars))
+  if (ts.isSpreadElement(node) || ts.isSpreadAssignment(node)) return deps(node.expression, env, routeVars, constantVars)
+  if (ts.isPropertyAssignment(node)) return deps(node.initializer, env, routeVars, constantVars)
+  if (ts.isTemplateExpression(node)) return merge(...node.templateSpans.map((span) => deps(span.expression, env, routeVars, constantVars)))
+  return none
 }
 
-const unwrap = (node: ts.Expression): ts.Expression => {
-  if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAsExpression(node)
-    || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node) || ts.isAwaitExpression(node)) return unwrap(node.expression)
-  return node
+function consistent(assumptions: State["assumptions"], parts: Value[], method: string, env: Env) {
+  for (const assumption of assumptions) {
+    const branchEnv: Env = new Map(env)
+    branchEnv.set("parts", { kind: "array", values: parts })
+    const result = truth(evaluate(assumption.expression, branchEnv))
+    if (result !== "UNKNOWN" && result !== assumption.truth) return false
+  }
+  return true
 }
 
-function directSuccess(node: ts.Expression) {
-  const expression = unwrap(node)
-  if (ts.isNewExpression(expression) && ts.isIdentifier(expression.expression) && expression.expression.text === "Response") return true
-  return ts.isCallExpression(expression) && ts.isIdentifier(expression.expression) && expression.expression.text === "reply"
-}
-
-function scanFunction(
-  fn: ts.FunctionDeclaration,
-  pathVariable: string,
-  parts: string[],
-  method: string,
-  sourceFile: ts.SourceFile,
-  matches: string[],
-) {
-  const base: Env = new Map([
-    [pathVariable, parts],
-    ["r", { method }],
-    ["method", method],
-  ])
-
-  const consistent = (assumption: Assumption, env: Env) => {
-    const actual = truth(evaluate(assumption.expression, env))
-    return actual === UNKNOWN || actual === assumption.expected
-  }
-
-  const record = (node: ts.Node, env: Env, states: State[]) => {
-    if (!states.some((state) => state.every((assumption) => consistent(assumption, env)))) return
-    const at = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile))
-    const label = `${sourceFile.fileName}:${at.line + 1}`
-    if (!matches.includes(label)) matches.push(label)
-  }
-
-  function unique(states: State[]) {
-    const seen = new Map<string, State>()
-    for (const state of states) {
-      const key = state.map((assumption) => `${assumption.expected ? "+" : "-"}${assumption.expression.getText(sourceFile)}`).join("\n")
-      if (!seen.has(key)) seen.set(key, state)
-    }
-    return [...seen.values()]
-  }
-
-  function scanStatements(statements: readonly ts.Statement[], env: Env, initial: State[]): State[] {
-    let states = initial
-    for (const statement of statements) {
-      if (!states.length) break
-      states = scanStatement(statement, env, states)
-    }
-    return states
-  }
-
-  function scanBranch(statement: ts.Statement, env: Env, states: State[]) {
-    return scanStatement(statement, new Map(env), states)
-  }
-
-  function scanIf(statement: ts.IfStatement, env: Env, states: State[]): State[] {
-    const out: State[] = []
-    for (const state of states) {
-      const positive: State = [...state, { expression: statement.expression, expected: true }]
-      const negative: State = [...state, { expression: statement.expression, expected: false }]
-      const actual = truth(evaluate(statement.expression, env))
-      if (actual !== false && positive.every((assumption) => consistent(assumption, env)))
-        out.push(...scanBranch(statement.thenStatement, env, [positive]))
-      if (actual !== true && negative.every((assumption) => consistent(assumption, env))) {
-        if (statement.elseStatement) out.push(...scanBranch(statement.elseStatement, env, [negative]))
-        else out.push(negative)
-      }
-    }
-    return unique(out)
-  }
-
-  function scanBody(body: ts.ConciseBody, env: Env, states: State[]) {
-    if (ts.isBlock(body)) scanStatements(body.statements, new Map(env), states)
-    else {
-      scanWrappers(body, env, states)
-      if (directSuccess(body)) record(body, env, states)
+function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction, sourceFile: ts.SourceFile, parts: Value[], method: string, consumer: ts.FunctionDeclaration | undefined) {
+  const methodValue: Value = { kind: "string", value: method }
+  const partsValue: Value = { kind: "array", values: parts }
+  const pathVariable = ts.isFunctionDeclaration(fn) && fn.name?.text === "consumer" ? "parts" : "p"
+  const routeVars = new Set(["method", pathVariable])
+  const constantVars = new Set<string>()
+  const routeIndices = new Map<string, number>()
+  const base: Env = new Map()
+  for (const statement of sourceFile.statements) {
+    if (!ts.isVariableStatement(statement)) continue
+    for (const declaration of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(declaration.name) || !declaration.initializer || !ts.isRegularExpressionLiteral(declaration.initializer)) continue
+      base.set(declaration.name.text, evaluate(declaration.initializer, base))
+      constantVars.add(declaration.name.text)
     }
   }
+  base.set("method", methodValue)
+  base.set(pathVariable, partsValue)
+  base.set("r", { kind: "object", properties: new Map([["method", methodValue]]) })
+  const matches: Array<{ assumptions: string[]; response: string }> = []
+  const problems: Problem[] = []
+  const seenProblems = new Set<string>()
 
-  function scanWrappers(node: ts.Node, env: Env, states: State[]) {
-    const visit = (current: ts.Node): void => {
-      if (ts.isCallExpression(current) && ts.isIdentifier(current.expression)
-        && ["transaction", "readSnapshot", "asActor"].includes(current.expression.text)) {
-        for (const argument of current.arguments) {
-          if (ts.isArrowFunction(argument) || ts.isFunctionExpression(argument)) {
-            for (const state of states) scanBody(argument.body, new Map(env), [state])
-          } else visit(argument)
+  const problem = (node: ts.Node, message: string) => {
+    const position = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile))
+    const key = `${position.line + 1}:${position.character + 1}:${message}`
+    if (seenProblems.has(key)) return
+    seenProblems.add(key)
+    problems.push({ key, text: `server/engine.ts:${position.line + 1}:${position.character + 1}: ${message}` })
+  }
+
+  const callName = (node: ts.CallExpression) => {
+    const expression = node.expression
+    return ts.isIdentifier(expression) ? expression.text : ts.isPropertyAccessExpression(expression) ? expression.name.text : ""
+  }
+
+  const whitelistedRouteCall = (node: ts.CallExpression, env: Env) => {
+    if (!ts.isPropertyAccessExpression(node.expression)) return false
+    const name = node.expression.name.text
+    if (!["test", "includes", "startsWith", "endsWith"].includes(name)) return false
+    const target = evaluate(node.expression.expression, env)
+    const args = node.arguments.map((argument) => evaluate(argument, env))
+    if (name === "test") return target.kind === "regexp" && args[0]?.kind === "string"
+    if (name === "includes") return target.kind !== "unknown" && args.every((argument) => argument.kind !== "unknown")
+    return target.kind === "string" && args[0]?.kind === "string"
+  }
+
+  const validateRouteExpression = (node: ts.Node, env: Env) => {
+    const visit = (current: ts.Node) => {
+      if (ts.isArrowFunction(current) || ts.isFunctionExpression(current)) return
+      const dependency = deps(current, env, routeVars, constantVars)
+      if (ts.isCallExpression(current)) {
+        const routeMethod = ts.isPropertyAccessExpression(current.expression) && ["test", "includes", "startsWith", "endsWith"].includes(current.expression.name.text) && current.arguments.some((argument) => deps(argument, env, routeVars, constantVars).route)
+        if (routeMethod) {
+          if (!whitelistedRouteCall(current, env) || evaluate(current, env).kind === "unknown") problem(current, `unresolved route-selecting call '${current.getText(sourceFile)}'`)
+        } else {
+          if (!dependency.route) return
+          if (!dependency.runtime) {
+            if (!whitelistedRouteCall(current, env)) problem(current, `unsupported route-selecting call '${current.expression.getText(sourceFile)}'`)
+            else if (evaluate(current, env).kind === "unknown") problem(current, `unresolved route-selecting call '${current.getText(sourceFile)}'`)
+          } else return
         }
-        return
+      } else if (dependency.route && !dependency.runtime && evaluate(current, env).kind === "unknown") {
+        problem(current, `unresolved route-selecting expression '${current.getText(sourceFile)}'`)
       }
       ts.forEachChild(current, visit)
     }
     visit(node)
   }
 
-  function scanReturn(statement: ts.ReturnStatement, env: Env, states: State[]) {
-    if (statement.expression) {
-      scanWrappers(statement.expression, env, states)
-      if (directSuccess(statement.expression)) record(statement, env, states)
-    }
-  }
-
-  function scanStatement(statement: ts.Statement, env: Env, states: State[]): State[] {
-    if (ts.isIfStatement(statement)) return scanIf(statement, env, states)
-    if (ts.isBlock(statement)) return scanStatements(statement.statements, new Map(env), states)
-    if (ts.isReturnStatement(statement)) { scanReturn(statement, env, states); return [] }
-    if (ts.isThrowStatement(statement)) return []
-    if (ts.isVariableStatement(statement)) {
-      for (const declaration of statement.declarationList.declarations) {
-        const value = declaration.initializer ? evaluate(declaration.initializer, env) : UNKNOWN
-        if (!(ts.isIdentifier(declaration.name) && declaration.name.text === pathVariable)) bindPattern(declaration.name, value, env)
-        if (declaration.initializer) scanWrappers(declaration.initializer, env, states)
+  const statusOf = (expression: ts.Expression): number | undefined => {
+    const unwrapped = ts.isParenthesizedExpression(expression) || ts.isAwaitExpression(expression) ? expression.expression : expression
+    if (ts.isNewExpression(unwrapped) && ts.isIdentifier(unwrapped.expression) && unwrapped.expression.text === "Response") {
+      const status = unwrapped.arguments?.[1]
+      if (!status) return 200
+      if (ts.isObjectLiteralExpression(status)) {
+        const property = status.properties.find((item) => ts.isPropertyAssignment(item) && item.name.getText(sourceFile) === "status")
+        if (property && ts.isPropertyAssignment(property) && ts.isNumericLiteral(property.initializer)) return Number(property.initializer.text)
       }
-      return states
+      return 200
     }
-    if (ts.isExpressionStatement(statement)) { scanWrappers(statement.expression, env, states); return states }
-    if (ts.isTryStatement(statement)) return scanStatements(statement.tryBlock.statements, new Map(env), states)
-    return states
+    if (ts.isCallExpression(unwrapped) && ["reply", "respond"].includes(callName(unwrapped))) {
+      const status = unwrapped.arguments[1]
+      if (!status) return 200
+      if (ts.isNumericLiteral(status)) return Number(status.text)
+    }
+    return undefined
   }
 
-  scanStatements(fn.body!.statements, base, [[]])
+  const containsWrapperCall = (node: ts.Node): boolean => {
+    if (ts.isCallExpression(node) && WRAPPERS.has(callName(node))) return true
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return false
+    return ts.forEachChild(node, containsWrapperCall) === true
+  }
+
+  const directSuccess = (expression: ts.Expression): string | undefined => {
+    let unwrapped = expression
+    while (ts.isParenthesizedExpression(unwrapped) || ts.isAwaitExpression(unwrapped) || ts.isAsExpression(unwrapped)) unwrapped = unwrapped.expression
+    if (ts.isCallExpression(unwrapped) && ["reply", "respond"].includes(callName(unwrapped)) && unwrapped.arguments.some((argument) => containsWrapperCall(argument))) return undefined
+    const status = statusOf(unwrapped)
+    return status !== undefined && !FAILURE.test(String(status)) ? unwrapped.getText(sourceFile).slice(0, 120) : undefined
+  }
+
+  const collectPathIndices = (node: ts.Node, env: Env, out: Set<number>) => {
+    if (ts.isElementAccessExpression(node) && ts.isIdentifier(node.expression) && ["p", "parts"].includes(node.expression.text) && ts.isNumericLiteral(node.argumentExpression)) out.add(Number(node.argumentExpression.text))
+    else if (ts.isIdentifier(node)) {
+      const index = routeIndices.get(node.text)
+      if (index !== undefined) out.add(index)
+    }
+    if (ts.isCallExpression(node) && !whitelistedRouteCall(node, env)) return
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return
+    ts.forEachChild(node, (child) => collectPathIndices(child, env, out))
+  }
+
+  const record = (states: State[], env: Env, response: string) => {
+    const state = states[states.length - 1]
+    if (!consistent(state.assumptions, parts, method, env)) return
+    const covered = new Set<number>()
+    for (const assumption of state.assumptions) collectPathIndices(assumption.expression, env, covered)
+    for (let index = 0; index < parts.length; index++) if (!covered.has(index)) return
+    matches.push({ assumptions: state.assumptions.map((assumption) => `${assumption.truth ? "" : "!"}${assumption.expression.getText(sourceFile)}`), response })
+  }
+
+  let scanningConsumer = false
+  const scanConsumer = (env: Env, states: State[]) => {
+    if (!consumer?.body || scanningConsumer) return
+    scanningConsumer = true
+    routeVars.add("parts")
+    const childEnv: Env = new Map(env)
+    childEnv.set("parts", env.get(pathVariable) ?? partsValue)
+    scanStatements(consumer.body.statements, childEnv, states)
+    scanningConsumer = false
+  }
+
+  const scanBody = (body: ts.ConciseBody, env: Env, states: State[]) => {
+    if (ts.isBlock(body)) scanStatements(body.statements, env, states)
+    else {
+      scanExpressionCalls(body, env, states)
+      const response = directSuccess(body)
+      if (response) record(states, env, response)
+    }
+  }
+
+  function scanExpressionCalls(node: ts.Node, env: Env, states: State[]) {
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return
+    if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node) || ts.isAwaitExpression(node) || ts.isTypeAssertionExpression(node)) {
+      scanExpressionCalls(node.expression, env, states)
+      return
+    }
+    if (ts.isConditionalExpression(node)) {
+      scanExpressionCalls(node.condition, env, states)
+      const condition = truth(evaluate(node.condition, env))
+      if (condition !== false) scanExpressionCalls(node.whenTrue, env, states)
+      if (condition !== true) scanExpressionCalls(node.whenFalse, env, states)
+      return
+    }
+    if (ts.isBinaryExpression(node) && (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || node.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
+      scanExpressionCalls(node.left, env, states)
+      const left = truth(evaluate(node.left, env))
+      const scanRight = node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ? left !== false : left !== true
+      if (scanRight) {
+        scanExpressionCalls(node.right, env, states)
+      }
+      return
+    }
+    if (ts.isCallExpression(node)) {
+      const name = callName(node)
+      if (name === "consumer" && ts.isIdentifier(node.expression)) {
+        scanConsumer(env, states)
+        return
+      }
+      const callbacks: ts.ConciseBody[] = []
+      for (const argument of node.arguments) {
+        if (ts.isArrowFunction(argument) || ts.isFunctionExpression(argument)) {
+          if (WRAPPERS.has(name)) callbacks.push(argument.body)
+        } else scanExpressionCalls(argument, env, states)
+      }
+      for (const callback of callbacks) scanBody(callback, env, states)
+      return
+    }
+    ts.forEachChild(node, (child) => scanExpressionCalls(child, env, states))
+  }
+
+  const definitelyReturns = (statement: ts.Statement): boolean => {
+    if (ts.isReturnStatement(statement) || ts.isThrowStatement(statement)) return true
+    if (ts.isBlock(statement)) return statement.statements.length > 0 && definitelyReturns(statement.statements[statement.statements.length - 1])
+    if (ts.isIfStatement(statement) && statement.elseStatement) return definitelyReturns(statement.thenStatement) && definitelyReturns(statement.elseStatement)
+    return false
+  }
+
+  const scanIf = (statement: ts.IfStatement, env: Env, states: State[]): State[] => {
+    if (deps(statement.expression, env, routeVars, constantVars).route) validateRouteExpression(statement.expression, env)
+    const actual = truth(evaluate(statement.expression, env))
+    const positive: State[] = []
+    const negative: State[] = []
+    for (const state of states) {
+      if (actual !== false) positive.push({ assumptions: [...state.assumptions, { expression: statement.expression, truth: true }] })
+      if (actual !== true) negative.push({ assumptions: [...state.assumptions, { expression: statement.expression, truth: false }] })
+    }
+    scanStatements(ts.isBlock(statement.thenStatement) ? statement.thenStatement.statements : [statement.thenStatement], new Map(env), positive)
+    const continuations: State[] = []
+    if (!definitelyReturns(statement.thenStatement)) continuations.push(...positive)
+    if (statement.elseStatement) {
+      let negativeContinuations = negative
+      if (ts.isIfStatement(statement.elseStatement)) negativeContinuations = scanIf(statement.elseStatement, env, negative)
+      else scanStatements(ts.isBlock(statement.elseStatement) ? statement.elseStatement.statements : [statement.elseStatement], new Map(env), negative)
+      if (!definitelyReturns(statement.elseStatement)) continuations.push(...negativeContinuations)
+    } else continuations.push(...negative)
+    return continuations
+  }
+
+  const directPathIndex = (expression: ts.Expression): number | undefined => {
+    let current: ts.Expression = expression
+    while (ts.isParenthesizedExpression(current) || ts.isNonNullExpression(current) || ts.isAsExpression(current)) current = current.expression
+    if (ts.isElementAccessExpression(current) && ts.isIdentifier(current.expression) && ["p", "parts"].includes(current.expression.text) && ts.isNumericLiteral(current.argumentExpression)) return Number(current.argumentExpression.text)
+    return undefined
+  }
+
+  const bindPattern = (name: ts.BindingName, value: Value, env: Env): string[] => {
+    if (ts.isIdentifier(name)) {
+      env.set(name.text, value)
+      return [name.text]
+    }
+    const names: string[] = []
+    name.elements.forEach((element, index) => {
+      if (!ts.isBindingElement(element) || ts.isOmittedExpression(element)) return
+      let child = UNKNOWN
+      if (ts.isArrayBindingPattern(name) && value.kind === "array") child = value.values[index] ?? UNKNOWN
+      else if (ts.isObjectBindingPattern(name) && value.kind === "object" && ts.isIdentifier(element.name)) child = value.properties.get(element.name.text) ?? UNKNOWN
+      names.push(...bindPattern(element.name, child, env))
+    })
+    return names
+  }
+
+  const statementHasRouteSelection = (statement: ts.Statement, env: Env) => {
+    let selected = false
+    const visit = (node: ts.Node) => {
+      if (selected || ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return
+      if (ts.isExpressionStatement(node) || ts.isIfStatement(node) || ts.isSwitchStatement(node) || ts.isForStatement(node) || ts.isWhileStatement(node) || ts.isDoStatement(node) || ts.isReturnStatement(node)) {
+        const expression = ts.isExpressionStatement(node) ? node.expression : ts.isIfStatement(node) || ts.isSwitchStatement(node) ? node.expression : ts.isForStatement(node) ? node.condition : ts.isWhileStatement(node) || ts.isDoStatement(node) ? node.expression : node.expression
+        if (expression && deps(expression, env, routeVars, constantVars).route) selected = true
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(statement)
+    return selected
+  }
+
+  function scanStatements(statements: ts.NodeArray<ts.Statement> | readonly ts.Statement[], env: Env, initialStates: State[]) {
+    let states = initialStates
+    for (const statement of statements) {
+      if (!states.length) break
+      if (ts.isBlock(statement)) {
+        scanStatements(statement.statements, new Map(env), states)
+      } else if (ts.isVariableStatement(statement)) {
+        for (const declaration of statement.declarationList.declarations) {
+          if (!declaration.initializer) continue
+          if (ts.isIdentifier(declaration.name) && declaration.name.text === pathVariable) continue
+          const dependency = deps(declaration.initializer, env, routeVars, constantVars)
+          const names = bindPattern(declaration.name, evaluate(declaration.initializer, env), env)
+          if (ts.isIdentifier(declaration.name)) {
+            const index = directPathIndex(declaration.initializer)
+            if (index !== undefined) routeIndices.set(declaration.name.text, index)
+          } else if (ts.isArrayBindingPattern(declaration.name) && ts.isIdentifier(declaration.initializer) && ["p", "parts"].includes(declaration.initializer.text)) {
+            declaration.name.elements.forEach((element, index) => {
+              if (!ts.isOmittedExpression(element) && ts.isIdentifier(element.name)) routeIndices.set(element.name.text, index)
+            })
+          }
+          if (dependency.route && !dependency.runtime) for (const name of names) routeVars.add(name)
+        }
+      } else if (ts.isIfStatement(statement)) {
+        states = scanIf(statement, env, states)
+      } else if (ts.isReturnStatement(statement)) {
+        if (statement.expression) {
+          scanExpressionCalls(statement.expression, env, states)
+          const response = directSuccess(statement.expression)
+          if (response) record(states, env, response)
+        }
+        states = []
+      } else if (ts.isThrowStatement(statement)) {
+        states = []
+      } else if (ts.isSwitchStatement(statement)) {
+        if (deps(statement.expression, env, routeVars, constantVars).route) problem(statement, "unsupported route-selecting switch statement")
+      } else if (ts.isTryStatement(statement)) {
+        scanStatements(statement.tryBlock.statements, new Map(env), states)
+      } else if ((ts.isForStatement(statement) || ts.isForInStatement(statement) || ts.isForOfStatement(statement) || ts.isWhileStatement(statement) || ts.isDoStatement(statement)) && statementHasRouteSelection(statement, env)) {
+        problem(statement, "unsupported route-selecting loop")
+      }
+    }
+  }
+
+  if (fn.body && ts.isBlock(fn.body)) scanStatements(fn.body.statements, base, [{ assumptions: [] }])
+  return { matches, problems: problems.map((item) => item.text) }
 }
 
-export function checkEngineRoute(source: string, method: string, path: string) {
-  const sourceFile = ts.createSourceFile("server/engine.ts", source, ts.ScriptTarget.ES2023, true, ts.ScriptKind.TS)
-  const parts = path.split("/").filter(Boolean).slice(2).map((part) => part.startsWith(":") ? "a1" : part)
-  const matches: string[] = []
-  for (const [name, pathVariable] of [["consumer", "parts"], ["engine", "p"]] as const) {
-    const fn = sourceFile.statements.find((statement): statement is ts.FunctionDeclaration =>
-      ts.isFunctionDeclaration(statement) && statement.name?.text === name)
-    if (!fn?.body) throw new Error(`server/engine.ts: ${name} function not found`)
-    scanFunction(fn, pathVariable, parts, method, sourceFile, matches)
-  }
-  return { matched: matches.length > 0, matches }
+export function checkEngineRoute(engineSource: string, method: string, path: string): EngineRouteResult {
+  const sourceFile = ts.createSourceFile("engine.ts", engineSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const engine = sourceFile.statements.find((statement): statement is ts.FunctionDeclaration => ts.isFunctionDeclaration(statement) && statement.name?.text === "engine")
+  const consumer = sourceFile.statements.find((statement): statement is ts.FunctionDeclaration => ts.isFunctionDeclaration(statement) && statement.name?.text === "consumer")
+  if (!engine) throw new Error("engine not found in server/engine.ts")
+  const parts = path.replace(/^\/v1\/engine\/?/, "").split("/").filter(Boolean).map((segment) => ({ kind: "string" as const, value: segment.startsWith(":") ? "a1" : segment }))
+  const result = scanFunction(engine, sourceFile, parts, method, consumer)
+  return { matched: result.matches.length > 0, matches: result.matches, problems: result.problems }
 }

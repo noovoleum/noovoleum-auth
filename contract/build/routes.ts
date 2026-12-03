@@ -119,7 +119,7 @@ const OURS: Record<string, Class> = {
   "PATCH /v1/engine/orgs/:org/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/members/:member": "public-v1",
   "GET /v1/engine/orgs/:org/templates": "public-v1",
   "GET /v1/engine/orgs/:org/templates/:id": "public-v1", "PUT /v1/engine/orgs/:org/templates/:id": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id": "public-v1",
-  "GET /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1", "PUT /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1",
+  "PUT /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1",
 }
 
 // ---- 5. assemble -------------------------------------------------------------------------------------
@@ -152,7 +152,9 @@ for (const [key, klass] of Object.entries(OURS)) {
   if (bridgeKeys.includes(key) || !/^\/v1\/(engine\/|developer\/(?:docs|design\/))/.test(path)) continue
   if (key.includes("/engine/")) {
     const method = key.slice(0, key.indexOf(" "))
-    if (!checkEngineRoute(engineSource, method, path).matched) throw new Error(`server/engine.ts has no executable branch for ${key}`)
+    const dispatch = checkEngineRoute(engineSource, method, path)
+    if (dispatch.problems.length) throw new Error(`server/engine.ts has unsupported dispatch for ${key}: ${dispatch.problems.join("; ")}`)
+    if (!dispatch.matched) throw new Error(`server/engine.ts has no executable branch for ${key}`)
   }
   put(key, klass)
 }

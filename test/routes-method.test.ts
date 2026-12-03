@@ -7,19 +7,91 @@ import { checkEngineRoute } from "../contract/build/engine-dispatch.ts"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
 const icon = "/v1/engine/apps/:app/icon"
+const attachment = "/v1/engine/orgs/:org/templates/:id/members/:member"
+const template = "/v1/engine/orgs/:org/templates/:id"
 const guard = '        if (r.method !== "PUT" && r.method !== "DELETE") return err(404,"not_found")'
 const withoutDelete = '        if (r.method !== "PUT") return err(404,"not_found")'
+const consumerCall = 'if (["authorization", "changes"].includes(p[0]!)) return await consumer(r, p, u)'
+const engineSource = () => readFileSync(join(root, "server/engine.ts"), "utf8")
+const replaceOnce = (source: string, search: string, replacement: string) => {
+  expect(source).toContain(search)
+  return source.replace(search, replacement)
+}
+const withoutAttachmentBlock = (source: string) => {
+  const startText = '        if (p[4] === "members" && ID.test(p[5] ?? "")) {'
+  const endText = '        if (r.method === "GET") return reply({items:(await c.query(`select member_id'
+  const start = source.indexOf(startText)
+  const end = source.indexOf(endText, start)
+  expect(start).toBeGreaterThan(-1)
+  expect(end).toBeGreaterThan(start)
+  return `${source.slice(0, start)}        /* attachment block commented out for this control\n${source.slice(start, end).replaceAll("\\n", "\\n        ")}*/\n${source.slice(end)}`
+}
+const helperPredicate = (source: string) => replaceOnce(
+  replaceOnce(source, 'const err = (s: number, code: string): never =>', 'const iconWrite = (method: string) => method === "PUT"\nconst err = (s: number, code: string): never =>'),
+  'if (r.method !== "PUT" && r.method !== "DELETE") return err(404,"not_found")',
+  'if (!iconWrite(r.method)) return err(404,"not_found")',
+)
+const switchDispatch = (source: string) => replaceOnce(
+  source,
+  'if (p[0] === "apps" && p[2] === "icon" && p.length === 3 && APP.test(p[1] ?? "")) {',
+  'switch (r.method) { case "DELETE": return err(404,"not_found") }\n      if (p[0] === "apps" && p[2] === "icon" && p.length === 3 && APP.test(p[1] ?? "")) {',
+)
+const deadGetCallback = (source: string, replacement: string, suffix = "") => {
+  const start = source.indexOf('if (r.method === "GET") return readSnapshot')
+  const end = source.indexOf('\n        if (r.method !== "PUT"', start)
+  expect(start).toBeGreaterThan(-1)
+  expect(end).toBeGreaterThan(start)
+  const block = source.slice(start, end).replace('return readSnapshot', replacement).replace(/\}\)\s*$/, `})${suffix}`)
+  return source.slice(0, start) + block + source.slice(end)
+}
+const deadConditionalCallback = (source: string) => deadGetCallback(source, 'return false ? readSnapshot', ' : err(404,"not_found")')
+const deadShortCircuitCallback = (source: string) => deadGetCallback(source, 'return false && readSnapshot')
 
-test("engine dispatch parser keeps DELETE icon distinct from GET and PUT", () => {
-  const source = readFileSync(join(root, "server/engine.ts"), "utf8")
+test("engine dispatch parser keeps methods and full path shapes distinct", () => {
+  const source = engineSource()
   expect(source).toContain(guard)
   expect(checkEngineRoute(source, "DELETE", icon).matched).toBe(true)
   expect(checkEngineRoute(source.replace(guard, withoutDelete, 1), "DELETE", icon).matched).toBe(false)
   expect(checkEngineRoute(source.replace(guard, withoutDelete, 1), "PUT", icon).matched).toBe(true)
   expect(checkEngineRoute(source.replace(guard, withoutDelete, 1), "GET", icon).matched).toBe(true)
+  expect(checkEngineRoute(source, "GET", attachment).matched).toBe(false)
+  expect(checkEngineRoute(source, "PUT", attachment).matched).toBe(true)
+  expect(checkEngineRoute(source, "DELETE", attachment).matched).toBe(true)
+  for (const method of ["GET", "PUT", "DELETE"]) expect(checkEngineRoute(source, method, template).matched).toBe(true)
 })
 
-test("route generator exits non-zero with a clear message when DELETE icon is removed", async () => {
+test("unsupported route-selecting helpers and switch dispatch fail closed with source locations", () => {
+  const source = engineSource()
+  const helper = checkEngineRoute(helperPredicate(source), "DELETE", icon)
+  expect(helper.problems.join("\n")).toContain("unsupported route-selecting call 'iconWrite'")
+  expect(helper.problems.join("\n")).toMatch(/server\/engine\.ts:\d+:\d+/)
+  const switched = checkEngineRoute(switchDispatch(source), "DELETE", icon)
+  expect(switched.problems.join("\n")).toContain("unsupported route-selecting switch statement")
+  expect(switched.problems.join("\n")).toMatch(/server\/engine\.ts:\d+:\d+/)
+})
+
+test("dead callbacks, unattached consumers, and never-matching path regexes are not route evidence", () => {
+  const source = engineSource()
+  expect(checkEngineRoute(deadConditionalCallback(source), "GET", icon).matched).toBe(false)
+  expect(checkEngineRoute(deadConditionalCallback(source), "PUT", icon).matched).toBe(true)
+  expect(checkEngineRoute(deadShortCircuitCallback(source), "GET", icon).matched).toBe(false)
+  const neverMatching = replaceOnce(source, 'const APP = /^[a-z][a-z0-9_-]{1,31}$/', 'const APP = /^(?!)$/')
+  for (const method of ["GET", "PUT", "DELETE"]) expect(checkEngineRoute(neverMatching, method, icon).matched).toBe(false)
+  const dynamicRegex = replaceOnce(source, 'const APP = /^[a-z][a-z0-9_-]{1,31}$/', 'const APP = new RegExp("^[a-z][a-z0-9_-]{1,31}$")')
+  expect(checkEngineRoute(dynamicRegex, "GET", icon).problems.join("\n")).toContain("unresolved route-selecting call")
+  const detached = replaceOnce(source, consumerCall, 'if (["authorization", "changes"].includes(p[0]!)) { /* return await consumer(r, p, u) */ }')
+  expect(checkEngineRoute(detached, "GET", "/v1/engine/changes").matched).toBe(false)
+  expect(checkEngineRoute(detached, "POST", "/v1/engine/authorization").matched).toBe(false)
+})
+
+test("removing the attachment block rejects attachment rows while plain template rows still pass", () => {
+  const mutated = withoutAttachmentBlock(engineSource())
+  expect(checkEngineRoute(mutated, "PUT", attachment).matched).toBe(false)
+  expect(checkEngineRoute(mutated, "DELETE", attachment).matched).toBe(false)
+  for (const method of ["GET", "PUT", "DELETE"]) expect(checkEngineRoute(mutated, method, template).matched).toBe(true)
+})
+
+test("route generator is green unmodified and fails clearly for independent dispatch mutations", async () => {
   const work = mkdtempSync(join(tmpdir(), "noov-routes-method-"))
   try {
     for (const dir of ["server", "shared"]) cpSync(join(root, dir), join(work, dir), { recursive: true })
@@ -28,13 +100,30 @@ test("route generator exits non-zero with a clear message when DELETE icon is re
       copyFileSync(join(root, file), join(work, file))
     symlinkSync(join(root, "node_modules"), join(work, "node_modules"), "dir")
     const enginePath = join(work, "server/engine.ts")
-    const source = readFileSync(enginePath, "utf8")
-    expect(source).toContain(guard)
-    writeFileSync(enginePath, source.replace(guard, withoutDelete, 1))
-    const p = Bun.spawn([process.execPath, "contract/build/routes.ts"], { cwd: work, stdout: "pipe", stderr: "pipe" })
-    const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()])
-    expect(code).not.toBe(0)
-    expect(`${out}\n${err}`).toContain("server/engine.ts has no executable branch for DELETE /v1/engine/apps/:app/icon")
+    const original = readFileSync(enginePath, "utf8")
+    const run = async () => {
+      const p = Bun.spawn([process.execPath, "contract/build/routes.ts"], { cwd: work, stdout: "pipe", stderr: "pipe" })
+      const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()])
+      return { code, text: `${out}\n${err}` }
+    }
+    expect((await run()).code).toBe(0)
+    const mutations: Array<[string, (source: string) => string, string]> = [
+      ["DELETE icon method", (source) => replaceOnce(source, guard, withoutDelete), "server/engine.ts has no executable branch for DELETE /v1/engine/apps/:app/icon"],
+      ["attachment block", withoutAttachmentBlock, "server/engine.ts has no executable branch for PUT /v1/engine/orgs/:org/templates/:id/members/:member"],
+      ["consumer call", (source) => replaceOnce(source, consumerCall, 'if (["authorization", "changes"].includes(p[0]!)) { /* return await consumer(r, p, u) */ }'), "server/engine.ts has no executable branch for GET /v1/engine/changes"],
+      ["icon path", (source) => replaceOnce(source, 'p[2] === "icon"', '/* p[2] === "icon" */ p[2] === "avatar"'), "server/engine.ts has no executable branch for GET /v1/engine/apps/:app/icon"],
+      ["icon arity", (source) => replaceOnce(source, 'p[2] === "icon" && p.length === 3', 'p[2] === "icon" && p.length === 4'), "server/engine.ts has no executable branch for GET /v1/engine/apps/:app/icon"],
+      ["helper predicate", helperPredicate, "server/engine.ts has unsupported dispatch for PUT /v1/engine/apps/:app/icon"],
+      ["switch dispatch", switchDispatch, "server/engine.ts has unsupported dispatch for GET /v1/engine/apps"],
+      ["dead conditional callback", deadConditionalCallback, "server/engine.ts has no executable branch for GET /v1/engine/apps/:app/icon"],
+      ["never-matching APP regex", (source) => replaceOnce(source, 'const APP = /^[a-z][a-z0-9_-]{1,31}$/', 'const APP = /^(?!)$/'), "server/engine.ts has no executable branch for GET /v1/engine/apps/:app"],
+    ]
+    for (const [name, mutate, message] of mutations) {
+      writeFileSync(enginePath, mutate(original))
+      const result = await run()
+      if (result.code === 0) throw new Error(`${name}: generator unexpectedly passed`)
+      expect(result.text).toContain(message)
+    }
   } finally {
     rmSync(work, { recursive: true, force: true })
   }

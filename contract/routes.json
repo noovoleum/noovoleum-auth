@@ -900,11 +900,6 @@
     "class": "public-v1"
   },
   {
-    "method": "GET",
-    "path": "/v1/engine/orgs/:org/templates/:id/members/:member",
-    "class": "public-v1"
-  },
-  {
     "method": "PUT",
     "path": "/v1/engine/orgs/:org/templates/:id/members/:member",
     "class": "public-v1"
