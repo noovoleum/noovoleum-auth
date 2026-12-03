@@ -284,21 +284,24 @@ export function manifestEquivalent(currentBody: unknown, candidateBody: unknown)
   return etag(current) === etag(normalizeManifest(candidateBody, current))
 }
 /** Validate a remotely fetched manifest without accepting operator-only confirmation fields from it. */
-export function validateManifest(body: unknown) {
+export function validateManifest(app: string, body: unknown) {
   if (!object(body) || "confirm_removals" in body || "confirm_restores" in body) return bad()
-  normalizeManifest(body)
+  // Same full-identifier limit storeManifest enforces at apply: never stage a candidate apply must refuse.
+  if (manifestPerms(app, normalizeManifest(body).permissions).some((p) => p.length > 128)) bad()
 }
 export type RegistryDiff = { current_version: number | null; candidate_version: number; base_etag: string | null; display_name_changed: boolean; candidate_display_name: string
   added: string[]; changed: string[]; changed_descriptions: { permission: string; current: string; candidate: string }[]; removed: string[]; restores: string[] }
 /** Permission-level diff shown before a staged registry candidate is applied. */
-export function manifestDiff(app: string, currentBody: unknown, candidateBody: unknown, tombstones: string[] = []): RegistryDiff {
+/** `custom` permissions survive apply (catalog = manifest ∪ custom), so they are never reported as removed. */
+export function manifestDiff(app: string, currentBody: unknown, candidateBody: unknown, tombstones: string[] = [], custom: Manifest["permissions"] = {}): RegistryDiff {
   const current = currentBody ? normalizeManifest(currentBody) : null
   const candidate = normalizeManifest(candidateBody, current)
   const flat = (m: Manifest): Map<string, string> => new Map(Object.entries(m.permissions).flatMap(([resource, p]) =>
     p.actions.map((action) => [`${app}:${resource}:${action}`, p.description ?? ""] as const)))
   const before = current ? flat(current) : new Map<string, string>(), after = flat(candidate)
   const added = [...after.keys()].filter((p) => !before.has(p)).sort()
-  const removed = [...before.keys()].filter((p) => !after.has(p)).sort()
+  const kept = new Set(manifestPerms(app, custom))
+  const removed = [...before.keys()].filter((p) => !after.has(p) && !kept.has(p)).sort()
   const changed = [...after.keys()].filter((p) => before.has(p) && before.get(p) !== after.get(p)).sort()
   return { current_version: current?.manifest_version ?? null, candidate_version: candidate.manifest_version,
     base_etag: current ? etag(current) : null,

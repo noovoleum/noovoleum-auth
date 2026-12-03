@@ -6668,7 +6668,9 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
       const before = await state()
       expect([before.hash, before.error]).toEqual([hashOf(good), null])
       // No applied manifest yet: an invalid document must not replace the staged candidate.
-      for (const invalid of [{ ...good, manifest_version: "2" }, { ...good, unexpected: 1 }, {}, { ...good, display_name: "Bad\u0007name" }, { ...good, display_name: "Lone \ud800 surrogate" }]) {
+      for (const invalid of [{ ...good, manifest_version: "2" }, { ...good, unexpected: 1 }, {}, { ...good, display_name: "Bad\u0007name" }, { ...good, display_name: "Lone \ud800 surrogate" },
+        // r3 CR: each resource component is legal, but `${app}:${resource}:read` exceeds the 128-byte catalog limit apply enforces.
+        { ...good, permissions: { [Array.from({ length: 4 }, (_, i) => `${"abcd"[i]}${"x".repeat(31)}`).join(".")]: { actions: ["read"] } } }]) {
         await registryMode("ok", invalid)
         const r = await engine(jar, app, "/pull", "POST", {})
         expect([r.status, (await r.json()).code]).toEqual([400, "registry_json"])
@@ -6785,6 +6787,9 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
       // Pulling again re-bases the same bytes on the live manifest.
       expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
       expect((await detail(jar, app)).registry_diff.stale).toBe(false)
+      // r3 CR: a manifest permission an admin also holds as custom stays in the catalog after apply, so it is not "removed".
+      expect((await engine(jar, app, "/custom-permissions", "PUT", { permissions: { box: { actions: ["sync"] } } })).status).toBe(200)
+      expect((await detail(jar, app)).registry_diff.removed).toEqual([])
     } finally {
       await qa(`update acl_app set registry_url=null where app=$1`, [app])
       await cli("ceiling", "noovoleum", savedCeiling)

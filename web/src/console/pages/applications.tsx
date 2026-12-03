@@ -490,7 +490,7 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
         {staleDiff ? <p role="status" className="rounded-md border border-tone-warning/40 px-3 py-2 text-tone-warning">The live permissions changed since this update was fetched. Pull again to review it.</p>
           : canEdit && <div className="flex flex-wrap items-center gap-2">
           {diff.removed.length > 0
-            ? <ConfirmButton key={`${client.registry_hash}:${diff.removed.join("\n")}`} mode="hold" destructive size="sm" className={touch} disabled={busy} label="Remove and apply"
+            ? <ConfirmButton key={`${client.registry_hash}:${diff.base_etag}:${diff.removed.join("\n")}`} mode="hold" destructive size="sm" className={touch} disabled={busy} label="Remove and apply"
                 description="The reviewed permissions are removed and the staged registry version is applied." onConfirm={() => apply(diff)} />
             : <Button size="sm" className={touch} disabled={busy} onClick={() => void apply(diff)}>{diff.restores.length > 0 ? "Restore and apply" : "Apply update"}</Button>}
           <span className="text-xs text-muted-foreground">Hash {client.registry_hash ? <code>sha256:{client.registry_hash.slice(0, 12)}</code> : "unknown"}</span>

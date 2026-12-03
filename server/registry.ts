@@ -67,9 +67,9 @@ async function ensureStatus(c: Reader, app: string) {
 }
 /** Diff the validated bytes against the catalog as it exists in this transaction. */
 async function stagedDiff(c: Reader, app: string, candidate: unknown): Promise<RegistryDiff> {
-  const rows = (await c.query<{ manifest: unknown }>(`select manifest from acl_app where app=$1`, [app])).rows
+  const rows = (await c.query<{ manifest: unknown; custom_permissions: Parameters<typeof manifestDiff>[4] | null }>(`select manifest, custom_permissions from acl_app where app=$1`, [app])).rows
   const tombstones = (await c.query<{ permission: string }>(`select permission from acl_tombstone where app=$1`, [app])).rows.map((r) => r.permission)
-  return manifestDiff(app, rows[0]?.manifest, candidate, tombstones)
+  return manifestDiff(app, rows[0]?.manifest, candidate, tombstones, rows[0]?.custom_permissions ?? {})
 }
 const errorCode = (e: unknown) => e instanceof ManifestError ? e.code : "registry_unavailable"
 const logCode = (e: unknown) => e instanceof ManifestError ? e.code : e instanceof Error ? e.name : "Error"
@@ -88,7 +88,7 @@ export async function stageRegistry(app: string, actor: string, force = false) {
     // Network I/O happens before the ACL revision and app row locks: a slow registry never stalls authorization writes.
     try {
       fetched = await fetchRegistry(configured.source)
-      try { validateManifest(fetched.body) } catch { throw new ManifestError(400, "registry_json") }
+      try { validateManifest(app, fetched.body) } catch { throw new ManifestError(400, "registry_json") }
     } catch (e) { fetched = undefined; failure = e } // an invalid document is recorded as an error, never staged
     await c.query("begin")
     inTx = true
