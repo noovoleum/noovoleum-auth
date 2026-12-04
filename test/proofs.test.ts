@@ -6846,7 +6846,7 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
     const platform = await ORG("noovoleum"), savedCeiling = await ceilingOf(platform)
     const jar = await makeAdmin("periodic")
     const app = `f9per${randomBytes(4).toString("hex")}`
-    const port = PORT + 7500
+    const port = await freePort()
     const first = manifest(10, ["read"])
     const second = manifest(11, ["read", "export"])
     const refresh = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), REGISTRY_REFRESH: "on", REGISTRY_REFRESH_INTERVAL_MS: "120" }, stdout: "ignore", stderr: "inherit" })
@@ -7083,7 +7083,7 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
 })
 
 describe("F1A add users", () => {
-  const port = PORT + 7000, base = `http://127.0.0.1:${port}`
+  let port = 0, base = ""
   const mail: { to: string; subject: string; text: string }[] = []
   const hex = randomBytes(4).toString("hex")
   let ses: ReturnType<typeof Bun.serve> | undefined, srv: ReturnType<typeof Bun.spawn> | undefined
@@ -7110,6 +7110,7 @@ describe("F1A add users", () => {
   }
   const outcome = async (r: Response) => [r.status, (await r.json()).code] as const
   beforeAll(async () => {
+    port = await freePort(), base = `http://127.0.0.1:${port}`
     ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
       if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
       const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Subject: { Data: string }; Body: { Text: { Data: string } } } } }
@@ -7806,9 +7807,9 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
   })
 
   test("a link whose provider is configured is a way in, next to a passkey and on its own", async () => {
-    const srv = await spawn(PORT + 7100, { GOOGLE_CLIENT_ID: "f5-google", GOOGLE_CLIENT_SECRET: "f5-secret" })
+    const port = await freePort(), srv = await spawn(port, { GOOGLE_CLIENT_ID: "f5-google", GOOGLE_CLIENT_SECRET: "f5-secret" })
     try {
-      reqBase = `http://127.0.0.1:${PORT + 7100}`
+      reqBase = `http://127.0.0.1:${port}`
       const { id, who } = await passwordless("live")
       const google = await link(id), key = await passkey(id)
       expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([200, true]) // the Google link remains
@@ -7818,7 +7819,7 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
   })
 
   test("with an email code, a user left with no account and no passkey signs in with the code", async () => {
-    const port = PORT + 7000
+    const port = await freePort()
     const { id, email, who } = await passwordless("code")
     const google = await link(id), key = await passkey(id)
     const mail: { to: string; text: string }[] = []
@@ -8256,8 +8257,8 @@ describe("F4 audit", () => {
 })
 
 describe("F3D security settings", () => {
-  const port = PORT + 7300, base = `http://127.0.0.1:${port}`
-  const offPort = PORT + 7301, offBase = `http://127.0.0.1:${offPort}`
+  let port = 0, base = ""
+  let offPort = 0, offBase = ""
   const key = "signin.sso_email_domains"
   const mail: { to: string; subject: string; text: string }[] = []
   let ses: ReturnType<typeof Bun.serve> | undefined, up: ReturnType<typeof Bun.serve> | undefined
@@ -8289,6 +8290,7 @@ describe("F3D security settings", () => {
   }
   const env2 = ["noovoleum.example", "staff.example"]
   beforeAll(async () => {
+    port = await freePort(), base = `http://127.0.0.1:${port}`, offPort = await freePort(), offBase = `http://127.0.0.1:${offPort}`
     ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
       if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
       const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Subject: { Data: string }; Body: { Text: { Data: string } } } } }
@@ -8536,7 +8538,7 @@ describe("F3D security settings", () => {
 
   test("an invalid SSO_EMAIL_DOMAINS boot list refuses to boot", async () => {
     // Env configuration fails closed like any other bad env: the server never starts serving.
-    const badPort = port + 2
+    const badPort = await freePort()
     for (const domains of ["bücher.example", "xn--a.example", "\u00a0", "\u00a0staff.example"]) {
     const badEnv: Record<string, string> = { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(badPort), SSO_EMAIL_DOMAINS: domains,
       AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses!.port}`,
