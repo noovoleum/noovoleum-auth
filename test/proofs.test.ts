@@ -9233,4 +9233,22 @@ describe("F5C last sign-in lock: one transaction per user", () => {
       expect(await left(linked.id)).toEqual({ accounts: 0, passkeys: 1 })
     } finally { await dropUser(linked.id) }
   })
+
+  test("a removal that cannot get the account's lock within its timeout answers a retryable 503 and removes nothing", async () => {
+    // R-pr87 P3-1: unbounded waits let one stalled removal queue the account's others until the pool was exhausted.
+    const user = await passwordless("busy"), key = await passkey(user.id)
+    await link(user.id)
+    const holder = await db.connect()
+    try {
+      await holder.query(`select pg_advisory_lock(hashtext($1))`, [`signin:${user.id}`])
+      const started = performance.now()
+      expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, user.who))).toEqual([503, "sign_in_change_busy"])
+      expect(performance.now() - started).toBeLessThan(9_000) // lock_timeout 5 s, not the statement or test timeout
+      expect(await left(user.id)).toEqual({ accounts: 1, passkeys: 1 })
+    } finally {
+      await holder.query(`select pg_advisory_unlock_all()`).catch(() => {})
+      holder.release()
+      await dropUser(user.id)
+    }
+  }, 30_000)
 })

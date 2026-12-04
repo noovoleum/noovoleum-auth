@@ -17,6 +17,10 @@ import { pool, type Reader } from "./db.ts"
 
 const one = async <T extends Record<string, any> = Record<string, any>>(c: Reader, sql: string, args: unknown[]) => (await c.query<T>(sql, args)).rows[0]
 const unauthorized = () => new APIError("UNAUTHORIZED", { message: "Unauthorized", code: "UNAUTHORIZED" })
+// Retryable: another removal by this account holds the lock, or a statement ran out of its time (R-pr87 P3-1). Bounded so
+// a stalled removal cannot queue the account's other removals until the pool is exhausted for everyone.
+const busy = () => new APIError("SERVICE_UNAVAILABLE", { code: "sign_in_change_busy", message: "Another sign-in change is in progress. Try again in a moment." })
+const timedOut = (e: unknown) => { const code = (e as { code?: unknown } | null)?.code; return code === "55P03" || code === "57014" ? busy() : e }
 
 /** Refuse a removal that would leave the account with no way in. Runs inside the deleting transaction, after the
  *  per-user lock, so it sees the other removal's committed effect. A password sign-in cannot be removed with a session
@@ -61,6 +65,8 @@ async function transact<A>(context: AuthContext, key: string, f: (tx: Reader, ad
             return { rows: result.rows, rowCount: Number(result.numAffectedRows ?? result.rows.length) }
           } }
           adapter = await getAdapter({ ...context.options, database: { db: trx, type: "postgres" } })
+          await reader.query(`set local lock_timeout = '5s'`)
+          await reader.query(`set local statement_timeout = '10s'`)
           await reader.query(`select pg_advisory_xact_lock(hashtext($1))`, [key])
           return fn(adapter)
         }),
@@ -68,6 +74,8 @@ async function transact<A>(context: AuthContext, key: string, f: (tx: Reader, ad
         if (!reader || !adapter) throw new Error("sign-in lock requires a database transaction")
         return f(reader, adapter)
       }, { onAfterCommitHookError: () => context.logger.error("Post-commit sign-in method hook failed") })
+    } catch (error) {
+      throw timedOut(error)
     } finally {
       // An acknowledged commit does not make an open or failed transaction safe to reuse; discard on any uncertainty.
       if (client) client.release(!discard && client.getTransactionStatus() === "I" ? undefined : new Error("sign-in lock connection cleanup was not confirmed"))
