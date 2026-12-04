@@ -46,7 +46,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
     Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     with sync_playwright() as pw, pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH")) as browser:
-        for width, theme in [(1440, "light"), (1440, "dark"), (1024, "light"), (390, "light"), (390, "dark")]:
+        for width, theme in [(1440, "light"), (1440, "dark"), (1024, "light"), (1024, "dark"), (390, "light"), (390, "dark")]:
             phone = width < 800
             context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
             page = context.new_page()
@@ -98,6 +98,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     page.set_viewport_size({"width": width, "height": 900})
                     assert page.evaluate("matchMedia('(pointer: coarse)').matches") == phone, f"{name}: pointer emulation changed"
 
+            page.clock.install()  # time flows; lets case 4b make the read stale and refetch it on reconnect
             if phone:
                 assert page.evaluate("matchMedia('(pointer: coarse)').matches"), "phone run must emulate a coarse pointer"
 
@@ -122,12 +123,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 2. Missing fields read Unknown, never "NaN days", a blank or an eligibility claim.
             system["image_sha"] = None
             del system["migration_version"]
-            system["keys"] = [{k: v for k, v in key("ES256", ES_KID, True, 90000).items() if k not in ("age_seconds", "eligible")}]
+            system["keys"] = [{k: v for k, v in key("ES256", ES_KID, True, 90000).items() if k not in ("age_seconds", "eligible", "not_before")}]
             page.reload()
             expect(page.get_by_text(ES_KID, exact=True)).to_be_visible()
             text = page.locator("main").inner_text()
             assert "NaN" not in text and "Eligible now" not in text and "not eligible yet" not in text, text
-            expect(page.get_by_text("Unknown", exact=True)).to_have_count(4)  # image SHA, migration version, age, eligibility
+            assert "Invalid Date" not in text, text
+            expect(page.get_by_text("Unknown", exact=True)).to_have_count(5)  # image SHA, migration version, not before, age, eligibility
             shot("system-unknown")
 
             # 3. Failed read: the error and Retry only (44 px on phone); Retry recovers.
@@ -155,6 +157,30 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             for r in held:
                 r.fulfill(json=system)
             expect(page.get_by_text(ES_KID, exact=True)).to_be_visible()
+
+            # 4b. A background refresh of a settled read claims no eligibility until it settles; a failed one shows the error.
+            expect(page.get_by_text("Eligible now", exact=True)).to_be_visible()
+            for outcome in ("ok", "fail"):
+                mode["next"] = "hold"
+                page.clock.fast_forward("00:31")  # past the 30 s staleTime; reconnecting refetches stale reads
+                context.set_offline(True)
+                context.set_offline(False)
+                expect(page.get_by_role("status").filter(has_text="Refreshing")).to_be_visible()
+                expect(page.get_by_text(ES_KID, exact=True)).to_be_visible()
+                expect(page.get_by_text("Eligible now", exact=True)).to_have_count(0)
+                expect(page.get_by_text("Published · not eligible yet", exact=True)).to_have_count(0)
+                if outcome == "ok":
+                    shot("system-refreshing")
+                mode["next"] = "ok"
+                request = held.pop()
+                if outcome == "ok":
+                    request.fulfill(json=system)
+                    expect(page.get_by_text("Eligible now", exact=True)).to_be_visible()
+                    expect(page.get_by_role("status").filter(has_text="Refreshing")).to_have_count(0)
+                else:
+                    request.fulfill(status=503, content_type="application/problem+json", body=json.dumps({"code": "unavailable", "detail": "unavailable"}))
+                    expect(page.get_by_role("alert").filter(has_text="Could not load system state.")).to_be_visible()
+                    expect(page.get_by_text("Eligible now", exact=True)).to_have_count(0)
 
             # 5. Read without manage: the inventory without the CLI note; no read capability says so instead of exposing data.
             me["systemManage"] = False

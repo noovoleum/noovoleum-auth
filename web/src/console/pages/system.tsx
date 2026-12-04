@@ -43,6 +43,11 @@ function unknown(value: string | number | null | undefined) {
   return value === null || value === undefined ? <span className="font-medium text-foreground">Unknown</span> : value
 }
 
+function when(value: string | null | undefined) {
+  const date = value ? new Date(value) : undefined
+  return date && !Number.isNaN(date.getTime()) ? date.toLocaleString() : unknown(null)
+}
+
 function Fact({ label, value, source }: { label: string; value: ReactNode; source: string }) {
   return <div className="grid gap-1 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]">
     <dt className="font-medium">{label}<span className="block text-xs font-normal text-muted-foreground">{source}</span></dt>
@@ -53,6 +58,8 @@ function Fact({ label, value, source }: { label: string; value: ReactNode; sourc
 export function SystemPage() {
   const me = useMe()
   const query = useQuery({ ...systemQuery(me.user.id), enabled: !!me.systemRead })
+  // While a background refresh runs, retained data may be out of date: claim no eligibility until it settles.
+  const refreshing = query.isFetching || query.isPaused
   return <>
     <PageHeader title="System" description="Signing keys and the running build of this identity provider." />
     {!me.systemRead ? <p role="alert" className="text-sm">You don’t have permission to view system state.</p> : <>
@@ -67,13 +74,14 @@ export function SystemPage() {
           <dl className="divide-y border-y text-sm">
             <Fact label="Image SHA" source="IMAGE_SHA, GIT_SHA or SOURCE_SHA environment" value={query.data.image_sha ? <code>{query.data.image_sha}</code> : unknown(null)} />
             <Fact label="Migration version" source="noov_schema_version table" value={unknown(query.data.migration_version)} />
-            <Fact label="Checked" source="database clock" value={new Date(query.data.checked_at).toLocaleString()} />
+            <Fact label="Checked" source="database clock" value={when(query.data.checked_at)} />
           </dl>
         </section>
         <section className="space-y-3">
           <div>
             <h2 className="text-[17px] font-semibold">Signing keys</h2>
             <p className="text-sm text-muted-foreground">Public metadata from the signing_key and signing_key_rsa tables. Private key material never leaves the server. A new key is published at once but cannot sign until its not-before time.</p>
+            {refreshing && <p role="status" className="text-sm text-muted-foreground">Refreshing… eligibility shows once the current read settles.</p>}
             {me.systemManage && <p className="text-sm text-muted-foreground">Signing-key rotation runs from the operator CLI: <code className="whitespace-nowrap">cli key rotate</code></p>}
           </div>
           <Card className="gap-0 py-0">
@@ -84,9 +92,9 @@ export function SystemPage() {
               {query.data.keys.length ? query.data.keys.map((key) => <li key={key.kid} className="grid gap-3 px-4 py-3 text-sm xl:grid-cols-[5rem_minmax(14rem,1fr)_10rem_5rem_11rem] xl:items-center">
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Algorithm</span><span className="font-medium">{key.alg}</span></div>
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Key ID</span><span className="block font-mono text-xs [overflow-wrap:anywhere] xl:truncate">{key.kid}</span></div>
-                <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Not before</span><span className="text-xs text-muted-foreground">{new Date(key.not_before).toLocaleString()}</span></div>
+                <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Not before</span><span className="text-xs text-muted-foreground">{when(key.not_before)}</span></div>
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Age</span><span className="text-xs text-muted-foreground">{age(key.age_seconds)}</span></div>
-                <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Eligibility</span>{key.eligible === true ? <Badge variant="secondary">Eligible now</Badge> : key.eligible === false ? <Badge variant="outline">Published · not eligible yet</Badge> : unknown(null)}</div>
+                <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Eligibility</span>{refreshing ? <span className="text-muted-foreground">Checking…</span> : key.eligible === true ? <Badge variant="secondary">Eligible now</Badge> : key.eligible === false ? <Badge variant="outline">Published · not eligible yet</Badge> : unknown(null)}</div>
               </li>) : <li className="px-4 py-3 text-sm text-muted-foreground">No signing keys are stored.</li>}
             </ul>
           </Card>
