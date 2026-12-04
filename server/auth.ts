@@ -213,10 +213,19 @@ export const auth = betterAuth({
   // Better Auth requires verified matching emails on both sides. Do not trust a provider by name.
   // allowUnlinkingAll: its last-account rule only counts accounts; guards.ts keepSignIn also counts passkeys and the email code.
   account: { accountLinking: { requireLocalEmailVerified: true, allowUnlinkingAll: true } },
-  user: { async validateUserInfo({ user, source }) {
+  user: { async validateUserInfo({ user, source }, ctx) {
     if (source.action !== "link-account") return
     // Explicit links already require authentication and Better Auth's same-email check.
-    if ((await getOAuthState())?.link) return
+    const link = (await getOAuthState())?.link
+    if (link) {
+      // The IdP has just asserted this account's own address as verified. Better Auth writes that fact only on the next
+      // sign-in, and refuses that sign-in first, because it reads the flag before writing it (oauth2/link-account.mjs:277,
+      // :365). Write it at the link, for that address only. Nothing else on the account changes.
+      const signedIn = link.userId ? await ctx.context.internalAdapter.findUserById(link.userId) : null
+      if (signedIn && !signedIn.emailVerified && user.emailVerified === true && user.email?.toLowerCase() === signedIn.email?.toLowerCase())
+        await ctx.context.internalAdapter.updateUser(signedIn.id, { emailVerified: true })
+      return
+    }
     const provider = source.oauth?.providerId
     if (!provider || !socialSignIn.includes(provider) || user.emailVerified !== true) return { error: "account_not_linked" }
     // Google is authoritative for Gmail and Workspace, not third-party addresses on consumer Google accounts.

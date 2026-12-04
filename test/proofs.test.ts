@@ -5790,11 +5790,12 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     } finally { reqBase = BASE; sso.kill(); up.stop(true) }
   })
 
-  test("an existing account links the staff IdP through /link-social, another account cannot take that identity, and a linked sign-in rewrites nothing on the account", async () => {
+  test("an existing account links the staff IdP through /link-social, another account cannot take that identity, and the first linked sign-in of a locally unverified account succeeds without rewriting the account", async () => {
     const UP = await freePort(), port = await freePort(), base = `http://127.0.0.1:${port}`, upstream = `http://127.0.0.1:${UP}`
     const sub = `sso-link-${randomBytes(4).toString("hex")}`
     const holder = await mkUser("sso-link-a"), rival = await mkUser("sso-link-b")
-    for (const { id } of [holder, rival]) await qa(`update "user" set "emailVerified" = true where id = $1`, [id])
+    // The linking account stays unverified here, as an invited account is until it signs in by email.
+    await qa(`update "user" set "emailVerified" = true where id = $1`, [rival.id])
     // What the IdP says about its one user; each step below changes it.
     const profile = { email: holder.email, name: "Upstream name" }
     const up = Bun.serve({ port: UP, hostname: "127.0.0.1", fetch: (r) => {
@@ -5823,9 +5824,10 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
         return new URL(cb.headers.get("location")!, `http://${A_HOST}`)
       }
       const ownerOf = () => q<{ userId: string }>(`select "userId" from account where "providerId"='authentik' and "accountId"=$1`, [sub])
-      const accountRow = () => q<{ email: string; name: string }>(`select email, name from "user" where id=$1`, [holder.id])
+      const accountRow = () => q<{ email: string; name: string; emailVerified: boolean }>(`select email, name, "emailVerified" from "user" where id=$1`, [holder.id])
 
-      // 1. Account security's Link: signed in, the IdP asserts this account's address as verified.
+      // 1. Account security's Link: signed in, the IdP asserts this account's address as verified. That verifies the address
+      //    here and then; Better Auth alone would do it one sign-in later, after refusing that sign-in.
       const jar = await signIn(A_HOST, holder.email)
       const start = await post("/link-social", { provider: "authentik", callbackURL: "/account/security", errorCallbackURL: "/account/security" }, jar)
       expect(start.status).toBe(200)
@@ -5834,6 +5836,7 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       const linked = await back(jar, authz)
       expect([linked.pathname, linked.search]).toEqual(["/account/security", ""])
       expect(await ownerOf()).toEqual([{ userId: holder.id }])
+      expect(await accountRow()).toEqual([{ email: holder.email, name: "P24 sso-link-a", emailVerified: true }])
       const listed = await req(A_HOST, "/api/auth/list-accounts", { jar })
       expect((await listed.json() as { providerId: string }[]).map((a) => a.providerId).sort()).toEqual(["authentik", "credential"])
 
@@ -5845,14 +5848,18 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       expect([taken.pathname, taken.searchParams.get("error")]).toEqual(["/account/security", "account_already_linked_to_different_user"])
       expect(await ownerOf()).toEqual([{ userId: holder.id }])
 
-      // 3. A later sign-in through the IdP, which now says another address and name: a session for the same account, nothing rewritten.
+      // 3. The first sign-in through the IdP, a new browser, which now says another address and name: a session for the same
+      //    account on the first attempt, nothing rewritten.
       Object.assign(profile, { email: `renamed-${randomBytes(3).toString("hex")}@agrinas.test`, name: "Renamed upstream" })
       const fresh: Jar = {}
       const signInStart = await post("/sign-in/social", { provider: "authentik", callbackURL: "/" }, fresh)
       expect(signInStart.status).toBe(200)
-      expect((await back(fresh, new URL((await signInStart.json()).url))).pathname).toBe("/")
+      const signedIn = await back(fresh, new URL((await signInStart.json()).url))
+      expect([signedIn.pathname, signedIn.search]).toEqual(["/", ""])
+      // Two sessions for the account now: the password one, and this one, which the first IdP return issued.
+      expect(await sessions(holder.id)).toHaveLength(2)
       expect((await sessions(holder.id))[0]?.authMethod).toBeNull()
-      expect(await accountRow()).toEqual([{ email: holder.email, name: "P24 sso-link-a" }])
+      expect(await accountRow()).toEqual([{ email: holder.email, name: "P24 sso-link-a", emailVerified: true }])
     } finally { reqBase = BASE; sso.kill(); up.stop(true) }
   })
 })

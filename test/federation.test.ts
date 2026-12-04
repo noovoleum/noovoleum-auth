@@ -42,6 +42,7 @@ function fixture(local = user) {
         return owned ? { kind: "owned", user, account: owned } : null
       },
       async findUserByEmail(email: string) { return email === local.email ? { user: local, accounts } : null },
+      async findUserById(id: string) { return id === local.id ? local : null },
       async findAccountByKey(key: typeof account) { return accounts.find(a => a.providerId === key.providerId && a.accountId === key.accountId) },
       async updateAccount() { calls.push("update"); return accounts.at(-1) },
       async linkAccount(a: typeof accounts[number]) { calls.push("link"); accounts.push(a); return a },
@@ -84,6 +85,35 @@ test("a signed-in user links the staff SSO identity explicitly, and only with a 
   })
   expect(f.accounts).toEqual([previous, expect.objectContaining({ ...staff, userId: user.id })])
   expect(f.calls).toEqual(["create"])
+})
+
+test("a locally unverified account is marked verified at the link, only by the IdP's assertion of its own address", async () => {
+  const unverified = { ...user, emailVerified: false }
+  const f = fixture(unverified), link = { userId: user.id, email: user.email }
+  const staff = { providerId: "authentik", accountId: "staff-sub" }
+  const updates: unknown[] = []
+  Object.assign(f.ctx.context.internalAdapter, {
+    findUserById: async (id: string) => (id === user.id ? unverified : null),
+    updateUser: async (id: string, data: unknown) => { updates.push([id, data]); return { ...unverified, ...(data as object) } },
+  })
+  f.ctx.body = { callbackURL: "/account/security" }
+  f.ctx.setSignedCookie = async () => {}
+  Object.assign(f.ctx.context, {
+    oauthConfig: { storeStateStrategy: "database" }, secret: "fixture-only",
+    createAuthCookie: () => ({ name: "state", attributes: {} }),
+  })
+  f.ctx.context.internalAdapter.createVerificationValue = async (value: unknown) => value
+  await runWithRequestState(new WeakMap(), async () => {
+    await generateState(f.ctx, { link })
+    // Another address, asserted verified: refused by Better Auth's same-email check, and nothing is written about this account.
+    expect((await linkOAuth(f.ctx, { link, userInfo: { ...user, email: "other@noovoleum.test" }, account: staff, profile: {} })).linked).toBe(false)
+    // This address, not asserted verified: refused, and nothing is written.
+    expect((await linkOAuth(f.ctx, { link, userInfo: { ...user, emailVerified: false }, account: staff, profile: {} })).linked).toBe(false)
+    expect(updates).toEqual([])
+    expect(await linkOAuth(f.ctx, { link, userInfo: user, account: staff, profile: {} })).toEqual({ linked: true })
+  })
+  // One write, and only that: the account's own address is verified by the IdP's assertion of it.
+  expect(updates).toEqual([[user.id, { emailVerified: true }]])
 })
 
 test("a linked staff-SSO sign-in rewrites nothing on the account, even when the IdP now says another address", async () => {
