@@ -65,7 +65,7 @@ read for this design; no runtime behaviour of the SSO plugin has been executed.
 |---|---|
 | Better Auth `oauth2/link-account.mjs:99–392`: one function, `handleOAuthUserInfo`, resolves linked sign-in, the email-match link (`:166–225`, gated by trusted provider or verified email plus a verified local email), first-login creation (`:296–357`) and the session. `api/routes/callback.mjs:141–170`: an `APIError` from it becomes `?error=<code>` with no log line; a returned error is logged. | There is one place for account policy. It already runs for Google, Microsoft and the staff IdP. |
 | SSO plugin `index.mjs:3021,3993`: SAML and OIDC sign-ins call the same `handleOAuthUserInfo`, but with `source: { method: "sso-saml" }` or `"sso-oidc"` and the connection under `source.sso.providerId` (`:3034–3040`, `:4015–4021`). Our `validateUserInfo` reads `source.oauth.providerId` and acts only on `link-account`. | One account path, but today's rule does not carry over as it is: it would refuse every email-match link for a connection without reading which one, and says nothing about first-login creation. The rule must read `source.sso` too (§3). |
-| SSO plugin options (`index-CndkJEsk.d.mts:322–520`): `resolveUser` gives the last word on a verified identity inside the same transaction as the account and the session; `guardProviderMutation` runs after the provider row is locked, before an update or a delete; a creation does not pass through it. Defaults: `disableImplicitSignUp` unset (sign-up allowed), `organizationProvisioning.disabled` unset (members added, `index.mjs:178–194`), `domainVerification.enabled` unset (no check), `providersLimit` 10, `trustEmailVerified` off and deprecated, so the mapped `emailVerified` is false unless it is on (`index.mjs:2969,3935,3946,3959`). | Policy has a transaction-bound place to live (`resolveUser`) besides the early hook. Every sensitive option has an off value, and none of them is off unless it is set (§3). |
+| SSO plugin options (`index-CndkJEsk.d.mts:322–520`): `resolveUser` gives the last word on a verified identity inside the same transaction as the account and the session; `guardProviderMutation` runs after the provider row is locked, before an update or a delete; a creation does not pass through it. Defaults: `disableImplicitSignUp` unset (sign-up allowed), `organizationProvisioning.disabled` unset (members added, `index.mjs:178–194`), `domainVerification.enabled` unset (no check), `providersLimit` 10, `trustEmailVerified` off and deprecated, so the mapped `emailVerified` is false unless it is on (`index.mjs:2969,3935,3946,3959`). | Policy has a transaction-bound place to live (`resolveUser`) besides the early hook. Every sensitive option has an off value. Two are already off unless turned on (`defaultOverrideUserInfo`, `trustEmailVerified`); the others must be set (§3). |
 | SSO plugin `index.mjs:3157–3537` `/sso/register`: `sessionMiddleware` only; any signed-in user may register up to `providersLimit` (default 10, `:3324`), with or without an organization; with one, membership and the hard-coded owner/admin role (`:3340–3352`). Reserved ids: built-in account providers, configured social providers, the staff IdP (`:3354–3363`). | The native management routes are not an authorization model for this product. Keep them off; authorize through our own endpoints. |
 | SSO plugin `index.mjs:3558` `/sign-in/sso`: unauthenticated; resolves the connection from an email's domain, a domain, a provider id or an organization slug; refuses a connection whose domain is unverified only when `domainVerification.enabled` (`:2834,:3704`). TXT lookup for `_better-auth-token-<providerId>.<domain>` through `node:dns/promises` (`:2518–2520`, `:2590–2608`). | Registration must be restricted and verified before it can send anyone anywhere. Auth needs DNS egress. |
 | SSO plugin SAML (`index.mjs:1480–1520,2870,4215`): `InResponseTo` is validated unless disabled; IdP-initiated responses are refused unless `saml.allowIdpInitiated`; `wantAssertionsSigned` defaults to false. | Require signed assertions. IdP-initiated stays off. |
@@ -116,13 +116,13 @@ implementation PR carries, or a test that keeps a default which already holds, w
 
 | Row | What makes it true |
 |---|---|
-| No first-login creation | a refusal in `validateUserInfo` for every `create-user` that a connection starts (`source.sso` set), whatever the request says. The staff IdP's first login keeps creating its account. No database rule exists for that write: the `user` row's triggers (`noov_user_priv`, `noov_owner_invariant`) carry other rules, so a later PR has to add one. `disableImplicitSignUp: true` is set too, but it is not the gate: `POST /sign-in/sso` takes `requestSignUp`, and the OIDC callback then clears it (`index.mjs:3554`, `:4013`; the SAML callback does not read it) |
+| No first-login creation | a refusal in `validateUserInfo` for every `create-user` that a connection starts (`source.sso` set), whatever the request says. The staff IdP's first login keeps creating its account. No database rule exists for that write: the `user` row's triggers (`noov_user_priv`, `noov_owner_invariant`) carry other rules, so a later PR has to add one. `disableImplicitSignUp: true` is set too, but it is not the gate: `POST /sign-in/sso` takes `requestSignUp`, which bypasses that flag in the OIDC callback (`index.mjs:3554`, `:4013`; the SAML callback does not read it) |
 | No membership | `organizationProvisioning: { disabled: true }` |
 | No implicit link | `validateUserInfo` reading `source.sso.providerId`. `account.accountLinking.trustedProviders` plays no part in a plugin sign-in: the plugin decides trust itself, from the connection's `domainVerified` and the address's domain (`index.mjs:2992`, `:3965`), and passes it to Better Auth. That is why `domainVerification.enabled: true` comes before any allowance is even possible |
 | Nobody signs in through an unverified domain | `domainVerification.enabled: true` |
 | Only our endpoints write connections | `providersLimit: 0` (native registration then answers "disabled") plus the refusals in §5 |
-| A verified address means what it says | read the IdP's `email_verified` claim in `resolveUser`; not `trustEmailVerified`, which is deprecated and trusts every connection's claim |
-| No profile rewrite | already the default: `defaultOverrideUserInfo` falls back to `false` (`index.mjs:3415`). A test keeps it; a connection's registration may still set `overrideUserInfo` in its body, so the endpoint for connections has to refuse that field |
+| A verified address means what it says | OIDC: read the ID token's `email_verified` claim in `resolveUser`, for the address that is being linked. SAML carries assertion attributes, not an OIDC `email_verified`, so it needs its own trusted attribute mapping before any decision relies on one. Never `trustEmailVerified`, which is deprecated and trusts every connection's claim |
+| No profile rewrite | already the default: `defaultOverrideUserInfo` falls back to `false` (`index.mjs:3415`). A test keeps it; a connection's registration may still set `overrideUserInfo` in its body, so the endpoint for connections has to refuse that field. A `resolveUser` result carries a profile as well (`selectedUser.profile`, `index.mjs:4024`), so that result must never ask for a profile update |
 
 `validateUserInfo` gives the early refusal, as it does today, and it has to learn connections before it can allow
 anything: it reads `source.oauth.providerId` only, while the plugin passes `source.sso.providerId`. With the implicit-link
@@ -144,31 +144,33 @@ sequenceDiagram
     P->>A: POST /api/auth/sign-in/sso {email}
     A->>A: domain → one connection, enabled, domain verified
     alt none, or not verified
-        A-->>P: refusal; the page offers the email code
+        A-->>P: refusal; the page offers the other ways this account has
     else
         A-->>U: redirect to the IdP (OIDC: code + PKCE; SAML: AuthnRequest)
         U->>I: signs in
         I->>A: callback (code, or signed SAML response)
-        A->>A: verify issuer, audience, nonce or InResponseTo, signature
+        A->>A: verify issuer, audience and signature; SAML: InResponseTo. The pinned OIDC callback checks no nonce
         A->>A: resolveUser under the ACL lock: linked? verified domain? JIT?
         A-->>U: session, or /sign-in?error=<code>
     end
 ```
 
-- The email code is always available for a domain with a connection. A broken IdP is not a lockout, and there is no
-  "SSO required" switch in this design.
+- Where a mail sender is configured, the email code stays available for a domain with a connection, so a broken IdP
+  is not a lockout. Without a sender there is no such fallback. There is no "SSO required" switch in this design.
 - `/v1/meta` keeps publishing only the staff IdP. The page asks nothing about connections until an email is typed.
   Three things are disclosed, and they are not the same:
   - **Public protocol metadata.** `/sign-in/sso` can be called directly, without the page, by provider, organization
     or domain. Its answers differ between no connection, a connection of another protocol and one whose domain is not
-    verified (`index.mjs:3682`), and it says whether a domain has a connection and where to send the browser. `/sso/saml2/sp/metadata` for a connection publishes our entity ID and our assertion consumer URL, which
-    names the connection. Anyone who asks learns that a connection exists for a domain. SSO cannot work without this:
+    verified (`index.mjs:3682`), and it says whether a domain has a connection and where to send the browser. For OIDC the redirect URL carries the IdP's authorization endpoint and the client id.
+    `/sso/saml2/sp/metadata` for a connection serves SP metadata XML: our entity ID (the configured one, else the
+    issuer) and our assertion consumer URL, which names the connection. Anyone who asks learns that a connection exists for a domain. SSO cannot work without this:
     a connection nobody can find is a connection nobody can sign in through.
   - **What the person signing in sees.** A sign-in through a connection redirects to that organization's IdP, so that
     person sees where they are sent.
   - **Protected management reads.** A connection's configuration, such as its issuer, its certificates and its domain
     verification token, is returned by the management endpoints only, under the gates of section 5. The client secret is
-    never returned (section 2). Neither `/v1/meta` nor the two public routes above returns any of it.
+    never returned (section 2). Neither `/v1/meta` nor the two public routes above returns any of it. The public
+    fields above are only what the protocol needs; this stored record is not public.
 - A sign-in that an application started must keep its signed request across the IdP handoff. `/sign-in/social` does
   that through the provider's `oauth_query`; `/sign-in/sso` does not, so an application-started sign-in keeps offering
   the staff IdP only until the continuation is proven for connections.
@@ -178,7 +180,7 @@ sequenceDiagram
 
 | Action | Level | Gate |
 |---|---|---|
-| Read the connection, download SP metadata | normal | organization membership with `sso:connection:read`; platform roles with `auth:org:read` |
+| Read the connection's stored record, download SP metadata from the management API | normal | organization membership with `sso:connection:read`; platform roles with `auth:org:read`. The protocol's own metadata URL stays public (section 4) |
 | Create or replace a connection or its secret | critical | `sso:connection:manage`, step-up code, confirm gesture |
 | Verify the domain | critical | same |
 | Allow JIT or implicit link | critical | same, and never for the platform organization |
