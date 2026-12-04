@@ -1,8 +1,9 @@
 # Self-serve SSO: SAML and OIDC connections per organization
 
-**Status:** design for review, not implemented. Only two things ship now, in this PR: an account that already exists can
-link the staff IdP, and a refused SSO sign-in says so. Everything else needs the owner's decisions in §9 and an
-independent review before any code.
+**Status:** design for review, not implemented. Only the staff IdP link ships now, in this PR: an account that already
+exists can link it from Account security (Link, and Unlink like any provider row, offered on the installation's SSO
+domains), a refused SSO sign-in says so, and a linked sign-in rewrites nothing on the account. Everything else needs the
+owner's decisions under *Decisions for the owner* and an independent review before any code.
 
 ## Glossary
 
@@ -48,9 +49,9 @@ an account.
 
 | Basis | What exists |
 |---|---|
-| this PR | [`server/auth.ts:141–152`](../../server/auth.ts#L141-L152): the staff IdP is one `genericOAuth` provider chosen by env, PKCE, `requireEmailVerification`. [`:77`](../../server/auth.ts#L77): `SSO_EMAIL_DOMAINS` is a display hint only. [`web/src/console/sign-in.tsx:208`](../../web/src/console/sign-in.tsx#L208): the button appears for a mapped domain and posts `/sign-in/social`. |
-| this PR | [`web/src/console/pages/account-security.tsx`](../../web/src/console/pages/account-security.tsx): Account security links a provider through `/link-social` (signed in, same email). [`server/guards.ts:134`](../../server/guards.ts#L134): only password, email code and passkey sign-ins count as local; every federation callback stays non-local, so SSO cannot satisfy a freshness requirement. |
-| `main` `f3c4989` | Invitations, the capability catalog, the ACL lock with provenance GUCs, step-up and audit triggers exist and are reused unchanged ([contract/CONTRACT.md §11.4–11.5](../CONTRACT.md)). |
+| this PR | [`server/auth.ts:189–200`](../../server/auth.ts#L189-L200): the staff IdP is one `genericOAuth` provider chosen by env, PKCE, `requireEmailVerification`, `overrideUserInfo` off. [`:119`](../../server/auth.ts#L119): `SSO_EMAIL_DOMAINS` decides which addresses are offered the SSO button; it authorizes nothing. [`web/src/console/sign-in.tsx:231`](../../web/src/console/sign-in.tsx#L231): the button appears for a mapped domain and posts `/sign-in/social`. |
+| this PR | [`web/src/console/pages/account-security.tsx`](../../web/src/console/pages/account-security.tsx): Account security links a provider through `/link-social` (signed in, same email) and unlinks it through `/unlink-account`. [`server/guards.ts:134`](../../server/guards.ts#L134): only password, email code and passkey sign-ins count as local; every federation callback stays non-local, so SSO cannot satisfy a freshness requirement. |
+| `main` `3dce81a` | Invitations, the capability catalog, the ACL lock with provenance GUCs, step-up and audit triggers exist and are reused unchanged ([contract/CONTRACT.md §11.4–11.5](../CONTRACT.md)). Account self-service exists: [`guards.ts:636`](../../server/guards.ts#L636) `keepSignIn` refuses the removal of the last way to sign in, and a platform owner never unlinks with a session alone (`:640`). |
 
 **Provider source pin.** Package citations are under `package/dist/` of the registry tarballs `better-auth-1.7.29.tgz`
 (the `bun.lock` pin, with `better-call` 1.4.6) and `@better-auth/sso-1.7.29.tgz` (not a dependency today). They were
@@ -73,7 +74,7 @@ read for this design; no runtime behaviour of the SSO plugin has been executed.
 |---|---|
 | Keep the staff IdP as the only federation | Does not meet the request: no SAML, no per-organization provider. |
 | Build connections on `genericOAuth` with our own rows, verification and SAML code | Reject: a second SSO engine to test and maintain; SAML would still need a library. |
-| Adopt `@better-auth/sso` 1.7.29 for the protocols, keep its management routes off, own authorization and account policy | **Choose.** Same vendor and version as the pinned Better Auth; the account path is the one already in use. New dependency, so it is the owner's decision (§9). |
+| Adopt `@better-auth/sso` 1.7.29 for the protocols, keep its management routes off, own authorization and account policy | **Choose.** Same vendor and version as the pinned Better Auth; the account path is the one already in use. New dependency, so it is the owner's decision (under *Decisions for the owner*). |
 
 ## Decision
 
@@ -121,8 +122,13 @@ implementation PR must carry, with one proof per row:
 | A verified address means what it says | read the IdP's `email_verified` claim in `resolveUser`; not `trustEmailVerified`, which is deprecated and trusts every connection's claim |
 | No profile rewrite | `defaultOverrideUserInfo` left unset, and `overrideUserInfo` off on every OIDC connection |
 
-`validateUserInfo` gives the early refusal, as it does today. The binding rule stays the PostgreSQL row trigger at the
-account write, the existing fence pattern: a hook runs before the write lock.
+`validateUserInfo` gives the early refusal, as it does today, and it has to learn connections before it can allow
+anything: it reads `source.oauth.providerId` only, while the plugin passes `source.sso.providerId`. With the implicit-link
+allowance off for every connection, the changed hook refuses an email match for a connection exactly as it refuses the
+staff IdP today, and the Google hosted-domain check stays as it is. An allowance turned on for one connection changes the
+hook for that connection only, and only after its verified-domain check and our own reading of `email_verified`. The
+binding rule stays the PostgreSQL row trigger at the account write, the existing fence pattern: a hook runs before the
+write lock.
 
 ### 4. Sign-in
 
@@ -150,7 +156,9 @@ sequenceDiagram
 - The email code is always available for a domain with a connection. A broken IdP is not a lockout, and there is no
   "SSO required" switch in this design.
 - `/v1/meta` keeps publishing only the staff IdP. The page asks nothing about connections until an email is typed,
-  and the answer reveals no more than today's `ssoDomains` does: whether this domain has SSO.
+  and that answer reveals no more than today's `ssoDomains` does: whether this domain has SSO. A sign-in that then goes
+  through a connection redirects to that organization's IdP, so the person signing in sees where it is sent. SSO cannot
+  hide that, and this design does not claim it.
 - A sign-in that an application started must keep its signed request across the IdP handoff. `/sign-in/social` does
   that through the provider's `oauth_query`; `/sign-in/sso` does not, so an application-started sign-in keeps offering
   the staff IdP only until the continuation is proven for connections.
@@ -176,8 +184,8 @@ refused in the before-hook by endpoint pattern, because `disabledPaths` compares
 
 ### 6. Delivery
 
-1. **Now (this PR).** Account security links the staff IdP; the refused sign-in names the next step; a linked sign-in
-   rewrites nothing on the account.
+1. **Now (this PR).** Account security links and unlinks the staff IdP; the refused sign-in names the next step; a
+   linked sign-in rewrites nothing on the account.
 2. **OIDC connections.** Dependency, row and migration, the five `/v1` endpoints, the organization SSO page, domain
    verification, sign-in by domain. SAML routes stay disabled.
 3. **SAML connections.** IdP metadata or manual configuration with signed assertions, SP metadata download, the ACS
@@ -189,7 +197,7 @@ refused in the before-hook by endpoint pattern, because `disabledPaths` compares
 Each phase lands with a failing baseline on the previous revision:
 
 - An unknown domain, a disabled connection and an unverified domain each sign nobody in and write nothing.
-- A connection for `example.com` does or does not answer for `sub.example.com` exactly as decided (§9).
+- A connection for `example.com` does or does not answer for `sub.example.com` exactly as decided under *Decisions for the owner*.
 - An unlinked account is refused with `account_not_linked` while implicit link is off; with it on, an address the IdP
   does not verify, or a domain other than the verified one, is still refused.
 - The staff IdP's domain cannot be claimed, and its provider id is refused as a connection id.

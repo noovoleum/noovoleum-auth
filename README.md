@@ -17,8 +17,8 @@ Services (Nexus, Warden, ucoapp admin, …) are plain OIDC clients:
 | `RESOURCES` | comma list of API audiences, e.g. `https://nexus-api.noovoleum.com` |
 | `TRUSTED_ORIGINS` | comma list of browser origins allowed to call the auth API |
 | `APP_DB_ROLE` / `RUN_MIGRATIONS` | runtime DB role granted DML only; `RUN_MIGRATIONS=0` when the server runs as it (`cli migrate` runs as the owner role) |
-| `ZITADEL_ISSUER`, `ZITADEL_CLIENT_ID`, `ZITADEL_CLIENT_SECRET` or `AUTHENTIK_ISSUER`, `AUTHENTIK_CLIENT_ID`, `AUTHENTIK_CLIENT_SECRET` | optional staff SSO (Zitadel takes precedence; issuer without id/secret fails boot). A first login creates the account when none exists, with the IdP's name and address. An account that already exists, for example one created by invite, is **not** merged by email match: sign in by email code once and link SSO under Account security. The IdP must assert a verified address (`email_verified`). A linked sign-in never rewrites the account's name or address. Callback: `$BETTER_AUTH_URL/api/auth/callback/<provider>` |
-| `SSO_EMAIL_DOMAINS` | comma list of email domains that see **Continue with SSO** on sign-in (e.g. `noovoleum.com`); unset = shown for every address |
+| `ZITADEL_ISSUER`, `ZITADEL_CLIENT_ID`, `ZITADEL_CLIENT_SECRET` or `AUTHENTIK_ISSUER`, `AUTHENTIK_CLIENT_ID`, `AUTHENTIK_CLIENT_SECRET` | optional staff SSO (Zitadel takes precedence; issuer without id/secret fails boot). A first login creates the account when none exists, with the IdP's name and address. An account that already exists, for example one created by invite, is **not** merged by email match: sign in by email code once and link SSO under Account security, where it can be unlinked again like any other provider. The IdP must assert a verified address (`email_verified`). A linked sign-in never rewrites the account's name or address. Callback: `$BETTER_AUTH_URL/api/auth/callback/<provider>` |
+| `SSO_EMAIL_DOMAINS` | comma list of email domains that see **Continue with SSO** on sign-in and the SSO row in Account security (e.g. `noovoleum.com`); unset = shown for every address |
 | `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`, `MICROSOFT_CLIENT_ID`/`MICROSOFT_CLIENT_SECRET`/`MICROSOFT_TENANT_ID` | optional Google / Microsoft sign-in. Microsoft requires all three values and a single work or school Entra tenant GUID; shared and personal tenants are not supported. Each button appears only when configured. They never create an account. On first sign-in, they link to an existing account only when both sides verify the same email; Google must be authoritative for that address (Gmail or matching Workspace domain). Manual linking in Account security remains available. Callbacks: `$BETTER_AUTH_URL/api/auth/callback/google`, `/callback/microsoft` |
 | `AUTH_EMAIL_FROM` | verified SES sender (e.g. `noreply@auth.noovoleum.dev`) for sign-in codes, optional sign-in links, and email security confirmation. Needs `AWS_REGION` and a runtime role allowed `ses:SendEmail` from it. Unset disables email sign-in without falling back to a password. Keep SES click tracking off for sign-in links. |
 | `CLIENT_IP_HEADER` | client IP header for Better Auth rate limits. Behind Cloudflare Tunnel, set `cf-connecting-ip` only if the tunnel is the sole ingress and overwrites that header. Otherwise configure the trusted edge's header; unset uses Better Auth's default. Verify that clients get distinct rate-limit buckets before enabling traffic. |
@@ -51,7 +51,7 @@ Effective permissions in a token = member's roles ∩ registered catalog ∩ org
 - **Org ceiling** (platform admin only): what an org may ever grant. `PUT /v1/orgs/<id>/ceiling` (`{"permissions":{…}}`) or `node dist/server/server/cli.js ceiling <slug> '<json>'`; `{"*":["*"]}` for the Noovoleum org.
 - **Roles** are per-org data (Better Auth dynamic access control): `/api/auth/organization/{create,update,delete,list}-role`. Writes outside the catalog → 400, outside the ceiling → 403, above the editor's own permissions → 403 (Better Auth).
 - **Tokens**: `orgs: [{id, slug, name, kind, parent_id, path, scope, roles, permissions}]`; `permissions` only for the app whose audience the token is for. Edits apply at next refresh.
-- **Console** at `/` (org overview, members, roles, ceiling, registered apps, audit). Audit: `GET /v1/audit` (platform admin).
+- **Console** at `/` (org overview, members, roles, ceiling, registered apps, audit). Audit: `GET /v1/audit` (platform admin) returns a keyset page `{items,next}` rather than a bare array; use `next` as the opaque `before` cursor for following pages.
 - `sh acl-smoke.sh` runs a fresh Postgres + server + 13 checks (`KEEP=1` leaves it up).
 
 ## Stack and layout
@@ -77,7 +77,7 @@ Contract tags (`contract-vX.Y.Z`) describe wire compatibility and never publish 
 See [foundation and release holds](contract/NONPROD-FOUNDATION.md). Bun 1.4.5 builds
 standalone Node 24 server/CLI and web assets. The container runs as `node`.
 `DB_POOL_MAX` defaults to 10 and accepts integers 1–100; the planned nonprod runtime
-uses 2 plus one dedicated LISTEN connection. Owner migrations use pool 1 while runtime is quiesced.
+uses 2 plus one dedicated LISTEN connection plus up to 2 discovery connections (`/v1/meta`), so 5 per replica. Owner migrations use pool 1 while runtime is quiesced.
 
 No development runtime is permitted on Terminus;
 fxbuilder/fxcompute remain suspended. Existing private runtime configuration must

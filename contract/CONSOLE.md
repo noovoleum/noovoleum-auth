@@ -89,7 +89,7 @@ Ground rules:
 | 8 | **Sessions**: browser sessions + the OAuth grants (apps) hanging off each, residual token lifetime, back-channel delivery state (C14) | `auth:session:read` | Platform only: end session (ends all its app grants; the affected apps are shown before confirming), revoke one shared app grant (`auth:session:revoke`) | platform: all. Org admin: "revoke this org's app access" for a member, which writes a per-user/org/app revocation record that issuance, refresh, overflow and decisions all honour. It never touches the shared refresh token or session, and shows the remaining token lifetime (≤ 300 s). No IP/UA without `auth:audit.pii:read` (N15, R3-M4) |
 | 9 | **Audit log**: filters on time, actor, org (+ descendants), app, action, outcome, IP | `auth:audit:read` | export (`auth:audit:export`, step-up; exports are audited) | platform: all. Org admin: only events whose `org_path` **as stored at write time** is within their current subtree; never user-level events; a re-parent never reveals events from before the move (N15). IP/email masked unless `auth:audit.pii:read` |
 | 10 | **Security settings**: password + MFA policy (platform / per org), lifetimes, email domains, rate limits, IdP connections, impersonation switch | `auth:settings:read` | edit (`auth:settings:manage`, step-up, before/after audited) | platform only |
-| 11 | **System**: signing keys (`not_before`, age, next rotation), version/migrations, webhook endpoints + delivery log, audit sink and archive status, last checkpoint verification | `auth:system:read` | schedule key rotation (`not_before = now + 24 h`, contract §4.2), retry webhook, test sink (`auth:system:manage`, step-up) | platform only |
+| 11 | **System**: signing keys (`not_before`, age, next rotation), version/migrations, webhook endpoints + delivery log, audit sink and archive status, last checkpoint verification | `auth:system:read` | schedule key rotation (`not_before = now + 24 h`, contract §4.2), retry webhook, test sink (`auth:system:manage`, step-up). Key rotation is deferred: it runs from the operator CLI (`cli key rotate`) as the owner role, because the runtime role must not write signing keys (JWKS publishes every stored row). Console rotation needs an owner-materialised design (an audited request that `cli`/migrate turns into a key) in a follow-up | platform only |
 
 Every page shows where each value comes from and when it was last checked (database, sink cursor,
 checkpoint job, key adapter). A page shows "unknown", never green, when its source is unreachable (C15).
@@ -140,6 +140,13 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     secret still decrypts or produces a valid code.
     The password sign-in of an account cannot be unlinked, and an account that already has an authenticator cannot
     verify a code through that route again.
+    Account security also lets a person rename themselves (`/update-user`, 1–120 characters, email read-only), remove
+    passkeys, unlink Google/Microsoft, list their sessions and sign out one or all others. `/unlink-account` and
+    `/passkey/delete-passkey` refuse (`403 last_sign_in_method`) when nothing else would let the account sign in: another
+    linked account, a passkey, a password, or the email code (only where `/v1/meta` `emailCode` is true). A linked account counts only while its provider
+    is configured on this installation. Without a mail sender, recovery for an account left with no way to sign in is an
+    operator action. Self-service removals need a live session; only `/unlink-account` and `/list-sessions` need a fresh
+    one (signed in within 24 hours).
     Suspension and retrying session cleanup require both user management and session revocation;
     reactivation does not require session revocation. Auth session termination does not confirm delivery
     of logout notifications to connected apps. Operators with MFA can register app-bound clients in
@@ -175,7 +182,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 |---|---|
 | Sign-in | `auth.signup`, `auth.login.succeeded\|failed`, `auth.mfa.challenged\|failed`, `auth.password.reset_requested\|reset`, `auth.email.verified`, `auth.logout`, `auth.stepup` |
 | OAuth | `oauth.consent`, `oauth.code.issued`, `oauth.refresh.reuse_detected`, `oauth.refresh.failed`, `oauth.token.revoked`, `oauth.denied.no_app_access` (all unsampled). Token issuance counts are **metrics**, not audit events, and carry an explicit route-inventory exemption |
-| Sessions | `session.ended`, `session.grant_revoked` |
+| Sessions | `session.end_requested` (with the step-up spend), then `session.ended` or `session.end_failed`; `session.grant_revoked` |
 | Users | `user.created\|updated\|banned\|unbanned\|deleted\|restored` |
 | Orgs | `org.created\|renamed\|reparented\|status_changed\|deleted\|restored`, `org.ceiling.updated` |
 | Members / roles | `member.added\|removed\|role_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |

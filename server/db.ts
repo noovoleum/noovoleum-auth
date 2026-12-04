@@ -5,13 +5,17 @@ import { APIError } from "better-auth/api"
 
 /** Who is writing (CONSOLE §4.2). Set per request / CLI run; written into each mutation's own transaction.
  *  `enrollmentSession`: the one read-only session decision of an enrolment request (enrollment.ts); null = sign-in MFA. */
-export type Actor = { actor: string; op: string; userId?: string; system?: boolean; enrollmentSession?: AuthContext["session"] | null }
+export type Actor = { actor: string; op: string; userId?: string; system?: boolean; enrollmentSession?: AuthContext["session"] | null; databaseConflict?: string }
 export const actorCtx = new AsyncLocalStorage<Actor>()
 export const asActor = <A>(a: Actor, f: () => Promise<A>) => actorCtx.run(a, f)
 
 const poolMax = process.env.DB_POOL_MAX === undefined ? 10 : Number(process.env.DB_POOL_MAX)
 if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 100) throw new Error("DB_POOL_MAX must be an integer in [1, 100]")
 export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: poolMax })
+/** Unauthenticated discovery reads (/v1/meta) get their own two-connection pool with a server-side statement timeout
+ *  and a bounded checkout wait: a stalled read is cancelled by PostgreSQL and can never hold or queue ahead of the
+ *  sign-in connections in `pool`. */
+export const discoveryPool = new pg.Pool({ connectionString: process.env.DATABASE_URL, application_name: "noov-discovery", max: 2, statement_timeout: 750, connectionTimeoutMillis: 750 })
 export type Reader = { query<R extends pg.QueryResultRow = any>(text: string, values?: unknown[]): Promise<Pick<pg.QueryResult<R>, "rows" | "rowCount">> }
 export async function activeUser(id: string, c: Reader = pool) {
   return !!(await c.query(`select 1 from "user" where id=$1 and (not coalesce(banned,false) or "banExpires"<=now())`, [id])).rowCount
@@ -51,6 +55,9 @@ const multi = (s: string) => MULTI.test(s.replace(/'(?:[^']|'')*'/g, "''"))
 // the pool then drops); the client's listener below has already said it. Log the code alone; a message can carry the address.
 const lost = (e: Error & { code?: string }) => console.error(`database connection lost (${e.code ?? e.name})`)
 pool.on("error", () => {})
+// An idle discovery client that loses its socket emits `error` on the pool; unheard, it would end the process. The
+// pool drops that client itself and the next read opens a replacement. Checked-out clients reject their query instead.
+discoveryPool.on("error", lost)
 pool.on("connect", (client) => {
   client.on("error", lost)
   const raw = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>
@@ -97,7 +104,13 @@ pool.on("connect", (client) => {
   ;(client as unknown as { query: unknown }).query = (text: unknown, ...rest: unknown[]) => {
     if (typeof text !== "string") return raw(text, ...rest)
     const cb = typeof rest.at(-1) === "function" ? (rest.pop() as (e: unknown, r?: unknown) => void) : undefined
-    const p = run(text, rest)
+    const p = run(text, rest).catch((e) => {
+      if ((e as { code?: string })?.code === "NO002") {
+        const actor = actorCtx.getStore()
+        if (actor) actor.databaseConflict = "last_owner"
+      }
+      throw e
+    })
     if (!cb) return p
     p.then((r) => cb(null, r), (e) => cb(e))
   }

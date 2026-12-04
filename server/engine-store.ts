@@ -77,6 +77,11 @@ export async function migrateEngine(c: Reader = pool) {
     end $$;
     drop trigger if exists noov_attachment_scope on acl_attachment;
     create trigger noov_attachment_scope before insert or update on acl_attachment for each row execute function noov_attachment_scope();
+    create table if not exists auth_settings (
+      key text primary key check (key ~ '^[a-z0-9][a-z0-9_.-]{0,99}$'),
+      value jsonb not null,
+      updated_at timestamptz not null default clock_timestamp(),
+      updated_by text);
     create table if not exists acl_revision (one boolean primary key check(one), revision bigint not null);
     insert into acl_revision values(true,0) on conflict do nothing;
     create table if not exists acl_change (
@@ -192,6 +197,24 @@ export async function migrateEngine(c: Reader = pool) {
     ${["passkey","twoFactor","account"].map((t) => `
       drop trigger if exists noov_invalidation_lock on "${t}";
       create trigger noov_invalidation_lock before insert or update or delete on "${t}" for each statement execute function noov_invalidation_lock();`).join("\n")}
+    -- ponytail: keep this invariant in the database because Better Auth's member writers bypass the engine route.
+    create or replace function noov_assert_tenant_owner() returns trigger language plpgsql as $$
+    declare org text; pin text;
+    begin
+      org := OLD."organizationId";
+      select org_id into pin from noov_platform limit 1;
+      if org is distinct from pin and exists(select 1 from unnest(string_to_array(OLD.role,',')) as token(value) where token.value='owner') then
+        perform revision from acl_revision where one for update;
+        if exists(select 1 from organization where id=org) and not exists(
+          select 1 from member m cross join lateral unnest(string_to_array(m.role,',')) as token(value)
+          where m."organizationId"=org and token.value='owner') then
+          raise exception using errcode='NO002', message='last_owner';
+        end if;
+      end if;
+      return null;
+    end $$;
+    drop trigger if exists noov_tenant_owner on member;
+    create constraint trigger noov_tenant_owner after update or delete on member deferrable initially deferred for each row execute function noov_assert_tenant_owner();
     ${["user", "session", "organization", "member", "organizationRole", "oauthClient", "oauthClientResource", "oauthResource", "acl_app", "acl_permission", "acl_tombstone", "acl_org_ceiling", "acl_template", "acl_attachment"].map((t) => `
       drop trigger if exists noov_invalidation_lock on "${t}";
       create trigger noov_invalidation_lock before insert or update or delete on "${t}" for each statement execute function noov_invalidation_lock();

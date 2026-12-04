@@ -10,8 +10,11 @@ import { Members } from "./pages/members"
 import { Roles } from "./pages/roles"
 import { CeilingPage } from "./pages/ceiling"
 import { ApplicationsPage, ClientPage, RegisterApplication } from "./pages/applications"
+import { SystemOverview } from "./pages/system-overview"
 import { SystemSettings } from "./pages/system-settings"
+import { SystemPage } from "./pages/system"
 import { AuditPage, OrgAuditPage } from "./pages/audit"
+import { SessionsPage } from "./pages/sessions"
 import { DevLayout } from "./dev/dev-layout"
 import { DevIndex } from "./dev"
 import { ApiReferencePage } from "./dev/api-reference"
@@ -46,11 +49,16 @@ const redirects = createRoute({ getParentRoute: () => shell, path: "/application
   component: () => <ClientPage app={redirects.useParams().app} q={redirects.useSearch().q} tab="redirects" /> })
 const permissions = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/permissions", validateSearch: appSearch,
   component: () => <ClientPage app={permissions.useParams().app} q={permissions.useSearch().q} tab="permissions" /> })
+const agents = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/agents", validateSearch: appSearch,
+  component: () => <ClientPage app={agents.useParams().app} q={agents.useSearch().q} tab="agents" /> })
 const users = createRoute({ getParentRoute: () => shell, path: "/system/users", component: () => <Directory key="users" kind="users" /> })
 const user = createRoute({ getParentRoute: () => shell, path: "/system/users/$id", component: () => <DirectoryDetail key={user.useParams().id} kind="users" id={user.useParams().id} /> })
 const organizations = createRoute({ getParentRoute: () => shell, path: "/system/organizations", component: () => <Directory key="orgs" kind="orgs" /> })
 const organization = createRoute({ getParentRoute: () => shell, path: "/system/organizations/$id", component: () => <DirectoryDetail key={organization.useParams().id} kind="orgs" id={organization.useParams().id} /> })
+const sessions = createRoute({ getParentRoute: () => shell, path: "/system/sessions", component: SessionsPage })
+const systemOverview = createRoute({ getParentRoute: () => shell, path: "/system/overview", component: SystemOverview })
 const systemSettings = createRoute({ getParentRoute: () => shell, path: "/system/settings", component: SystemSettings })
+const system = createRoute({ getParentRoute: () => shell, path: "/system/system", component: SystemPage })
 // The App permissions catalog moved into each application's Permissions tab.
 const apps = createRoute({ getParentRoute: () => shell, path: "/registered-apps", component: () => <Navigate to="/applications" search={{ q: "" }} replace /> })
 const audit = createRoute({ getParentRoute: () => shell, path: "/audit", component: AuditPage })
@@ -63,7 +71,7 @@ const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integr
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, org.addChildren([orgIndex, overview, members, roles, ceiling, orgAudit]), applications, register, client, oauth, redirects, permissions, users, user, organizations, organization, systemSettings, apps, audit])]),
+  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, org.addChildren([orgIndex, overview, members, roles, ceiling, orgAudit]), applications, register, client, oauth, redirects, permissions, agents, users, user, organizations, organization, sessions, systemOverview, systemSettings, system, apps, audit])]),
   defaultPreload: "intent",
 })
 

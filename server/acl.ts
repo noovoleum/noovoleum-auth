@@ -9,6 +9,8 @@ import { migrateEngine } from "./engine-store.ts"
 import { ManifestError } from "./manifest-error.ts"
 
 type Perms = Record<string, string[]>
+/** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
+export const MIGRATION_VERSION = 1
 /** Deferred application approval workflows: no tenant role/template implicitly enables these writes. */
 export const approvalOwnedWrite = (p: string) => /:(?:[^:]*\.)?(?:stations?|pric(?:e|es|ing))(?:\.[^:]*)?:/.test(p) && !/:(read|list|view)$/.test(p)
 
@@ -105,6 +107,10 @@ export async function migrate() {
     create table if not exists acl_permission (app text not null references acl_app on delete cascade, resource text not null, action text not null, primary key (resource, action));
     create table if not exists acl_org_ceiling (org_id text not null, resource text not null, action text not null, primary key (org_id, resource, action));
     create table if not exists acl_audit (at timestamptz not null default now(), actor text not null, what text not null, detail jsonb);
+    alter table acl_audit add column if not exists id bigint generated always as identity;
+    create unique index if not exists acl_audit_id_key on acl_audit(id);
+    create index if not exists acl_audit_at_id_idx on acl_audit(at desc, id desc);
+    create index if not exists acl_audit_org_at_id_idx on acl_audit((detail->>'orgId'), at desc, id desc);
     alter table acl_app add column if not exists client_id text unique;
     alter table acl_app add column if not exists manifest jsonb;
     alter table acl_app add column if not exists display_name_override text;
@@ -112,6 +118,10 @@ export async function migrate() {
     alter table acl_app add column if not exists custom_permissions jsonb;
     create table if not exists acl_tombstone (app text not null references acl_app, permission text not null, primary key (app, permission));
     create table if not exists noov_platform (one boolean primary key default true check (one), org_id text not null unique);
+    create table if not exists noov_schema_version (one boolean primary key default true check (one), version integer not null, updated_at timestamptz not null default now());
+    insert into noov_schema_version (one, version) values (true, ${MIGRATION_VERSION})
+      on conflict (one) do update set version = greatest(noov_schema_version.version, excluded.version), updated_at = now()
+      where noov_schema_version.version < excluded.version;
     create table if not exists signing_key (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
       not_before timestamptz not null, created_at timestamptz not null default now());
     create table if not exists signing_key_rsa (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
@@ -144,7 +154,9 @@ export async function migrate() {
     drop trigger if exists noov_key_truncate on signing_key;
     create trigger noov_key_truncate before truncate on signing_key for each statement execute function noov_key_identity();
     drop trigger if exists noov_key_truncate on signing_key_rsa;
-    create trigger noov_key_truncate before truncate on signing_key_rsa for each statement execute function noov_key_identity();`)
+    create trigger noov_key_truncate before truncate on signing_key_rsa for each statement execute function noov_key_identity();
+    -- Review B1: no runtime-executable key writer. Drop the one an earlier build of this release line created.
+    drop function if exists public.noov_write_signing_key(text,text,jsonb,text,integer);`)
     await asActor({ actor: "system:migration", op: "db.migrate" }, () => migrateEngine(client))
     await client.query(AUDIT_TRIGGERS)
   // System-owned capabilities are code-defined, never an application-supplied manifest.
@@ -170,7 +182,7 @@ const AUDITED: Record<string, "privileged" | "open"> = {
   user: "open", session: "open", account: "open", organization: "privileged", member: "privileged", invitation: "privileged",
   organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthResource: "privileged",
   oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", noov_platform: "privileged",
-  acl_template: "privileged", acl_attachment: "privileged",
+  acl_template: "privileged", acl_attachment: "privileged", auth_settings: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged", acl_registry: "privileged",
   passkey: "open",
 }
@@ -185,7 +197,7 @@ const AUDIT_TRIGGERS = `
   declare a text := coalesce(current_setting('noov.actor', true), '');
   begin
     if a = '' and TG_ARGV[0] = 'privileged' then raise exception 'unattributed write to %', TG_TABLE_NAME; end if;
-    insert into audit_event (tbl, op, actor, operation, row_id) values (TG_TABLE_NAME, TG_OP, nullif(a, ''),
+    insert into public.audit_event (tbl, op, actor, operation, row_id) values (TG_TABLE_NAME, TG_OP, nullif(a, ''),
       nullif(current_setting('noov.op', true), ''), (select coalesce(j->>'id', j->>'org_id', j->>'app', j->>'kid') from (select case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end j) x));
     return null;
   end $$;
@@ -224,7 +236,7 @@ export async function grantRuntime(c: Reader = pool) {
     grant usage, select on all sequences in schema public to ${role};
     revoke update, delete, truncate on audit_event, acl_audit, acl_change from ${role};
     revoke insert, delete, truncate on acl_revision from ${role};
-    revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa from ${role};`)
+    revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa, noov_schema_version from ${role};`)
 }
 
 export async function audit(actor: string, what: string, detail: unknown) {
