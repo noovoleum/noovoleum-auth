@@ -162,7 +162,8 @@ export const auth = betterAuth({
   secret: env.BETTER_AUTH_SECRET,
   database: pool,
   // Better Auth requires verified matching emails on both sides. Do not trust a provider by name.
-  account: { accountLinking: { requireLocalEmailVerified: true } },
+  // allowUnlinkingAll: its last-account rule only counts accounts; guards.ts keepSignIn also counts passkeys and the email code.
+  account: { accountLinking: { requireLocalEmailVerified: true, allowUnlinkingAll: true } },
   user: { async validateUserInfo({ user, source }) {
     if (source.action !== "link-account") return
     // Explicit links already require authentication and Better Auth's same-email check.
