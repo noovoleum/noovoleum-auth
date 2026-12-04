@@ -1,6 +1,7 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
-import { auth, emailFrom, sendCode } from "./auth.ts"
+import { auth, emailFrom, sendCode, sendMail } from "./auth.ts"
+import { ownerAddedEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, assertPlatformOwners, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
@@ -238,16 +239,17 @@ const isPlatformRole = (role: string) => Object.hasOwn(PLATFORM_ROLES, role)
 /** Staff roles this page assigns. Developer access keeps its own toggle and ceiling check (CONSOLE §3). */
 const STAFF_ROLES = Object.keys(PLATFORM_ROLES).filter((role) => role !== "platform_developer")
 /** CONSOLE §0.3 for a staff role change, read in the caller's snapshot or transaction: the change's capability, an active
- *  target for any grant, a second owner's approval for a new owner while two exist (not built: refused), and owner and
- *  security never on one person while two or more owners remain. Returns the member row to write. */
+ *  target for any grant, nobody adding a role to themselves (removing one's own is allowed, so a sole owner who also holds
+ *  security can drop it and add a second owner), a second owner's approval for a new owner while two exist (not built:
+ *  refused), and owner and security never on one person while two or more owners remain. Returns the member row to write. */
 async function staffChange(c: Reader, actor: string, id: string, roles: string[]) {
   if (!await platformCapability(actor,"auth:platform.staff:manage",c)) return err(403,"forbidden")
-  if (id===actor) return err(403,"self_grant")
   const pin = await platformOrgId(c)
   if (!pin) return err(409,"pinned_org_missing")
   const target = await pinnedRole(c,id)
   const current = roleTokens(target?.role ?? "").filter((r) => STAFF_ROLES.includes(r))
   const added = roles.filter((r) => !current.includes(r)), removed = current.filter((r) => !roles.includes(r))
+  if (id===actor && (added.length || !removed.length)) return err(403,"self_grant")
   if (added.length && !await activeUser(id,c)) return err(409,"inactive_user")
   const role = [...roleTokens(target?.role ?? "").filter((r) => !STAFF_ROLES.includes(r)), ...roles].join(",")
   const {rows:[n]} = await c.query<{before: number; after: number; both: number}>(`with m as (
@@ -258,7 +260,7 @@ async function staffChange(c: Reader, actor: string, id: string, roles: string[]
   if (added.includes("platform_owner") && n!.before >= 2) return err(409,"owner_approval_required")
   // Only a change that touches owner or security answers for the pair, so an older state never blocks unrelated roles.
   if (n!.after >= 2 && n!.both && [...added, ...removed].some((r) => r === "platform_owner" || r === "platform_security")) return err(409,"separation_of_duties")
-  return { pin, target, role, current, changed: added.length + removed.length > 0 }
+  return { pin, target, role, current, changed: added.length + removed.length > 0, secondOwner: added.includes("platform_owner") && n!.before === 1 }
 }
 const safeURL = (s: unknown) => {
   if (typeof s !== "string" || s.length > 2048) return err(400, "invalid_url")
@@ -550,7 +552,7 @@ export async function engine(r: Request) {
         // State refusals also come first (read-only), so the console can return to the form before asking for a code.
         await readSnapshot((c) => staffChange(c,actor,id,next))
         const verify = await stepUp(actor,s.id,"auth:platform.staff:manage",b.method,b.code)
-        return transaction(async (c) => {
+        const change = await transaction(async (c) => {
           await verify(c)
           const change = await staffChange(c,actor,id,next)
           if (change.changed) {
@@ -564,8 +566,16 @@ export async function engine(r: Request) {
             // CONSOLE §1 through the F2a invariant: the owner quorum is checked after the write and before commit.
             await assertPlatformOwners(c)
           }
-          return reply({ok:true})
+          return change
         })
+        // CONSOLE §1: a sole owner adding a second one alone raises an external alert, after commit, to every owner.
+        // ponytail: fire-and-forget like sign-in codes; a pod stopping mid-send drops it, the staff.roles audit row stays.
+        if (change.secondOwner && emailFrom) void readSnapshot(async (c) => (await c.query<{email: string; name: string; added: boolean; actor: boolean}>(`select u.email,u.name,u.id=$2 added,u.id=$3 actor
+            from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and 'platform_owner'=any(string_to_array(m.role,','))`,[change.pin,id,actor])).rows)
+          .then((owners) => { const added = owners.find((o) => o.added), by = owners.find((o) => o.actor)
+            for (const o of owners) void sendMail(o.email, () => ownerAddedEmail(added?.name ?? "", added?.email ?? "", by?.name ?? "")) })
+          .catch(() => console.error("Owner alert failed"))
+        return reply({ok:true})
       }
       if ((p[0] === "users" || p[0] === "orgs") && p.length <= 2) {
         const isUser = p[0] === "users", id = p[1], actor = s.userId

@@ -39,6 +39,19 @@ export function codeEmail(otp: string, kind: CodeEmailKind) {
     expiry, "Do not share this code.", unexpected, text)
 }
 
+/** CONSOLE §1 alert: a sole platform owner added a second owner alone. Sent to every owner, including the new one. */
+export function ownerAddedEmail(name: string, email: string, by: string) {
+  const html = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
+  const subject = "A second Noovoleum platform owner was added"
+  const instruction = `${by} added ${name} (${email}) as a platform owner.`
+  const expiry = "Owners have full control of Noovoleum Auth."
+  const unexpected = "If you didn't expect this change, check Platform staff and the audit log now."
+  return authEmail(subject, "Security alert", "New platform owner", html(instruction),
+    `<div style="font-size:18px;font-weight:700;line-height:26px">${html(name)}<br><span style="font-size:14px;font-weight:400">${html(email)}</span></div>`,
+    expiry, "This alert is sent to every platform owner.", unexpected,
+    `${instruction}\n\n${expiry}\n\n${unexpected}`)
+}
+
 function authEmail(subject: string, label: string, title: string, instruction: string, action: string, expiry: string, warning: string, unexpected: string, text: string) {
   const html = `<!doctype html>
 <html lang="en">

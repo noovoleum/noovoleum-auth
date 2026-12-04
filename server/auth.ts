@@ -80,7 +80,7 @@ let ses: SESv2Client | undefined
 export const sendCode = (email: string, otp: string, kind: "sign-in" | "confirmation" = "sign-in") =>
   sendMail(email, () => codeEmail(otp, kind))
 
-async function sendMail(email: string, render: () => ReturnType<typeof codeEmail>) {
+export async function sendMail(email: string, render: () => ReturnType<typeof codeEmail>) {
   try {
     ses ??= new SESv2Client({ maxAttempts: 2 })
     await ses.send(new SendEmailCommand({

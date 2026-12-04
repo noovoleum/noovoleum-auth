@@ -6911,11 +6911,16 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
   test("invalid input is refused before step-up, then the same code grants a role with one audit row in the same transaction", async () => {
     const target = await user("granted")
     const proof = await fresh(), before = await receipts()
+    // The operator is this group's only actor: its attempt counter row is read directly, before any accepted change clears it.
+    const attempts = () => q<{ value: string; expiresAt: Date }>(`select value,"expiresAt" from verification where identifier=$1`, [`noov:step-up-attempt:${operatorId}`])
+    const counter = await attempts(), outcomes: unknown[] = []
     for (const body of [{ roles: ["platform_root"] }, { roles: "platform_admin" }, { roles: ["platform_admin", "platform_admin"] },
       { roles: ["platform_developer"] }, { roles: ["platform_admin"], note: "x" }, { roles: ["platform_admin", 1] }]) {
-      expect(await outcome(await staff(operatorJar, target.id, { ...body, ...proof }))).toEqual([400, "invalid_roles"])
+      outcomes.push(await outcome(await staff(operatorJar, target.id, { ...body, ...proof })))
     }
-    expect(await outcome(await staff(operatorJar, "not an id", { roles: [], ...proof }))).toEqual([400, "invalid_roles"])
+    outcomes.push(await outcome(await staff(operatorJar, "not an id", { roles: [], ...proof })))
+    expect(await attempts()).toEqual(counter)
+    expect(outcomes).toEqual(Array(7).fill([400, "invalid_roles"]))
     expect([await roleOf(target.id), await receipts()]).toEqual([null, before])
     // The refusals spent neither the code nor an attempt: the same code still confirms the real change.
     const granted = await staff(operatorJar, target.id, { roles: ["platform_support", "platform_admin"], ...proof })
@@ -6942,6 +6947,7 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
   test("nobody grants themselves a role", async () => {
     const before = await receipts()
     expect(await outcome(await staff(operatorJar, operatorId, { roles: ["platform_owner", "platform_security"], ...await fresh() }))).toEqual([403, "self_grant"])
+    expect(await outcome(await staff(operatorJar, operatorId, { roles: ["platform_owner"] }))).toEqual([403, "self_grant"])
     expect([await roleOf(operatorId), await receipts()]).toEqual(["platform_owner", before])
   }, 90_000)
 
@@ -6970,6 +6976,100 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     expect(await outcome(await req(host, "/v1/engine/staff", { jar: out }))).toEqual([403, "forbidden"])
     expect([await roleOf(target.id), await receipts()]).toEqual([null, before])
   }, 60_000)
+
+  /** The keeper steps down for one proof, leaving the operator the sole owner with `role`; `finally` restores both. */
+  const soleOwner = async (role: string, f: () => Promise<void>) => {
+    await qa(`update member set role='platform_auditor' where "organizationId"=$1 and "userId"=$2`, [pin, keeperId])
+    await qa(`update member set role=$3 where "organizationId"=$1 and "userId"=$2`, [pin, operatorId, role])
+    try { await f() } finally {
+      await qaRepair(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=any($2)`, [pin, [keeperId, operatorId]])
+    }
+  }
+
+  test("a sole owner holding security drops it, then adds a second owner alone; the alert reaches every owner", async () => {
+    const at = PORT + 8000, base = `http://127.0.0.1:${at}`, mails: { to: string[]; subject: string; text: string }[] = []
+    const ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
+      if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Subject: { Data: string }; Body: { Text: { Data: string } } } } }
+      mails.push({ to: b.Destination.ToAddresses, subject: b.Content.Simple.Subject.Data, text: b.Content.Simple.Body.Text.Data })
+      return Response.json({ MessageId: "fixture" })
+    } })
+    const own = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(at),
+      AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+    const second = await user("second-owner"), operatorEmail = `f3b-${hex}-operator@noov.test`
+    const was = reqBase
+    try {
+      for (let n = 0; !(await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)); n++) {
+        if (n > 120) throw new Error("the F3B alert server did not start")
+        await Bun.sleep(100)
+      }
+      reqBase = base
+      expect((await (await req(host, "/v1/meta")).json()).emailCode).toBe(true)
+      await soleOwner("platform_owner,platform_security", async () => {
+        const before = await receipts()
+        // Adding to oneself stays refused, before any code is asked for; so does a change that removes nothing.
+        expect(await outcome(await staff(operatorJar, operatorId, { roles: ["platform_owner", "platform_security", "platform_admin"] }))).toEqual([403, "self_grant"])
+        expect(await outcome(await staff(operatorJar, operatorId, { roles: ["platform_owner", "platform_security"] }))).toEqual([403, "self_grant"])
+        // While both roles sit on the sole owner, a second owner is refused (two owners, one holding both).
+        expect(await outcome(await staff(operatorJar, second.id, { roles: ["platform_owner"] }))).toEqual([409, "separation_of_duties"])
+        // Removing one's own owner role as the sole owner is a removal, so it reaches the owner invariant, which refuses it.
+        const proof = await fresh()
+        expect(await outcome(await staff(operatorJar, operatorId, { roles: ["platform_security"], ...proof }))).toEqual([409, "owner_invariant"])
+        expect([await roleOf(operatorId), await receipts()]).toEqual(["platform_owner,platform_security", before])
+        // The refusal rolled back, so the same code confirms the supported path: drop security, then add the second owner.
+        expect((await staff(operatorJar, operatorId, { roles: ["platform_owner"], ...proof })).status).toBe(200)
+        expect([await roleOf(operatorId), await receipts()]).toEqual(["platform_owner", before + 1])
+        expect(mails).toEqual([])
+        expect((await staff(operatorJar, second.id, { roles: ["platform_owner"], ...await fresh() })).status).toBe(200)
+        expect([await roleOf(second.id), await receipts()]).toEqual(["platform_owner", before + 2])
+        for (let n = 0; mails.length < 2 && n < 100; n++) await Bun.sleep(50)
+        expect(mails.map((m) => m.to[0]).sort()).toEqual([operatorEmail, second.email].sort())
+        for (const m of mails) {
+          expect(m.subject).toBe("A second Noovoleum platform owner was added")
+          expect(m.text).toContain(`F3B operator added F3B second-owner (${second.email}) as a platform owner.`)
+        }
+        const rows = await q(`select actor,detail from acl_audit where what='staff.roles' and detail->>'userId'=any($1) order by at desc`, [[second.id, operatorId]])
+        expect(rows.map((r) => [r.actor, r.detail.userId, r.detail.previousRoles, r.detail.roles])).toEqual([
+          [`user:${operatorId}`, second.id, [], ["platform_owner"]],
+          [`user:${operatorId}`, operatorId, ["platform_owner", "platform_security"], ["platform_owner"]]])
+        await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, second.id])
+      })
+    } finally {
+      reqBase = was
+      own.kill()
+      ses.stop(true)
+    }
+  }, 180_000)
+
+  test("the transaction rechecks separation of duties: a change that turns illegal after its preflight is refused", async () => {
+    const target = await user("raced")
+    await soleOwner("platform_owner", async () => {
+      const before = await receipts(), proof = await fresh()
+      // Hold the ACL fence: the request passes its read-only preflight (one owner, nobody holds both), then waits on the lock.
+      const fence = await db.connect()
+      let pending: Promise<Response> | undefined
+      try {
+        await fence.query("begin")
+        await fence.query(`select revision from acl_revision where one for update`)
+        const { rows: [{ pid }] } = await fence.query("select pg_backend_pid() pid")
+        pending = staff(operatorJar, target.id, { roles: ["platform_owner"], ...proof })
+        for (let n = 0; !(await q(`select 1 from pg_stat_activity where datname=current_database() and $1=any(pg_blocking_pids(pid))`, [pid])).length; n++) {
+          if (n > 2000) throw new Error("the role change never waited for the ACL fence")
+          await Bun.sleep(5)
+        }
+        // Meanwhile the sole owner gains security, which is legal alone and makes the second owner illegal.
+        await fence.query("select set_config('noov.actor', 'test:fixture', true)")
+        await fence.query(`update member set role='platform_owner,platform_security' where "organizationId"=$1 and "userId"=$2`, [pin, operatorId])
+        await fence.query("commit")
+      } catch (e) { await fence.query("rollback"); throw e } finally { fence.release() }
+      try {
+        expect(await outcome(await pending!)).toEqual([409, "separation_of_duties"])
+        expect([await roleOf(target.id), await roleOf(operatorId), await receipts()]).toEqual([null, "platform_owner,platform_security", before])
+      } finally { await qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, target.id]) }
+    })
+  }, 120_000)
 
   // Last: it leaves the operator without a usable second factor.
   test("removing the last usable owner is refused by the F2a invariant inside the change's transaction", async () => {
