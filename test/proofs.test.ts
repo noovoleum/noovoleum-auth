@@ -2771,6 +2771,8 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       const detail = await (await call("")).json()
       expect(detail.manifest_permissions).toEqual({ box: { actions: ["write"] }, reports: { actions: ["read"] } })
       expect(detail.custom_permissions).toEqual({ box: { actions: ["read"] }, ops: { actions: ["export"], description: "Export ops data" } })
+      const [lastSafe] = await q(`select detail from acl_audit where what='app.custom_permissions' and detail->>'app'='customperm' order by id desc limit 1`)
+      expect(lastSafe.detail.custom_permissions).toEqual({ box: { actions: ["read"] }, ops: { actions: ["export"] } })
       // Removing a custom perm a role still grants needs confirmation and is audited and tombstoned.
       await qa(`insert into "organizationRole" (id, "organizationId", role, permission, "createdAt") values ('custom-role',$1,'custom_role',$2,now())`, [agr, JSON.stringify({ "customperm:ops": ["export"] })])
       r = await custom({ box: { actions: ["read"] } })
@@ -9084,4 +9086,229 @@ describe("F3E system keys", () => {
     } finally { await cli("migrate") }
     expect(await q(`select version from noov_schema_version where one`)).toEqual([{ version: saved!.version }])
   })
+})
+
+describe("F4B audit pseudonymous", () => {
+  const host = new URL(ORIGIN).host
+  const fixture = () => randomBytes(6).toString("hex")
+  const ceilingJson = (rows: { resource: string; action: string }[]) =>
+    JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.resource)).map(([r, rs]) => [r, rs!.map((x) => x.action)])))
+  const receipt = async (what: string, key: "orgId" | "userId", id: string) => (await q<{ id: string; actor: string; detail: Record<string, unknown> }>(
+    `select id::text,actor,detail from acl_audit where what=$1 and detail->>$2=$3 order by id desc limit 1`, [what, key, id]))[0]!
+
+  const enrollTotp = async (jar: Jar) => {
+    const headers = { ...json(0), origin: `http://${host}` }
+    const factor = await req(host, "/api/auth/two-factor/enable", { method: "POST", jar, headers, body: JSON.stringify({ password: PW }) })
+    expect(factor.status).toBe(200)
+    const enrollment = await factor.json() as { totpURI: string; backupCodes: string[] }
+    const key = new URL(enrollment.totpURI).searchParams.get("secret")!
+    const { base32 } = await import("@better-auth/utils/base32")
+    const { createOTP } = await import("@better-auth/utils/otp")
+    const code = await createOTP(base32.decode(key)).totp()
+    const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+    expect((await req(host, "/api/auth/two-factor/verify-totp", { method: "POST", jar, headers: { ...headers, "x-auth-enrollment": binding }, body: JSON.stringify({ code }) })).status).toBe(200)
+    return code
+  }
+
+  test("native membership stores the subject ID and keeps email in the erasable sidecar", async () => {
+    const email = `f4b-devi-${fixture()}@noovoleum.test`
+    const userId = await cli("user", email, "Devi")
+    await cli("member", "noovoleum", email, "platform_auditor")
+    const row = await receipt("member.add", "userId", userId)
+    expect(row.detail).toEqual({ userId, orgId: await ORG("noovoleum"), role: "platform_auditor" })
+    expect(await q(`select user_id, pii from acl_audit_pii where audit_id=$1`, [row.id])).toEqual([{ user_id: userId, pii: { email } }])
+  }, 60_000)
+
+  test("ACL ceiling records the actor ID without storing the actor email on the audit row", async () => {
+    const tag = fixture(), email = `f4b-raisal-${tag}@noovoleum.test`
+    const userId = await cli("user", email, "Raisal")
+    await cli("member", "noovoleum", email, "platform_admin")
+    const orgId = await cli("org", `f4bnus${tag}`, "Nusantara Energi", email)
+    const pin = await ORG("noovoleum")
+    const saved = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org.ceiling": ["manage"] }))
+      const jar = await signIn(host, email)
+      const permissions = { "nexus:box": ["read"] }
+      const r = await req(host, `/v1/orgs/${orgId}/ceiling`, { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ permissions }) })
+      expect(r.status).toBe(200)
+      const row = await receipt("ceiling", "orgId", orgId)
+      expect(row.actor).toBe(`user:${userId}`)
+      expect(row.detail).toEqual({ orgId, permissions })
+      expect(await q(`select user_id, pii from acl_audit_pii where audit_id=$1`, [row.id])).toEqual([{ user_id: userId, pii: { email } }])
+    } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
+  }, 60_000)
+
+  test("engine session end stores IDs and separates the session IP", async () => {
+    const tag = fixture(), email = `f4b-session-sari-${tag}@noovoleum.test`, targetEmail = `f4b-session-budi-${tag}@bangchak.test`
+    const actorId = await cli("user", email, "Sari"), userId = await cli("user", targetEmail, "Budi")
+    await cli("member", "noovoleum", email, "platform_security")
+    const pin = await ORG("noovoleum")
+    const saved = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:session": ["revoke"] }))
+      const operator = await signIn(host, email), target = await signIn(host, targetEmail)
+      const signedIn = await req(host, "/api/auth/get-session", { jar: target })
+      expect(signedIn.status).toBe(200)
+      const sessionId = (await signedIn.json()).session.id as string
+      const ip = "203.0.113.79"
+      await qa(`update session set "ipAddress"=$2 where id=$1`, [sessionId, ip])
+      const code = await enrollTotp(operator)
+      const r = await req(host, `/v1/engine/sessions/${sessionId}/end`, { method: "POST", jar: operator,
+        headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ method: "totp", code }) })
+      expect(r.status).toBe(200)
+      for (const what of ["session.end_requested", "session.ended"]) {
+        const row = await receipt(what, "userId", userId)
+        expect(row).toMatchObject({ actor: `user:${actorId}`, detail: { userId, sessionId, apps: [] } })
+        expect(row.detail).not.toHaveProperty("ip")
+        expect(await q(`select user_id, pii from acl_audit_pii where audit_id=$1`, [row.id])).toEqual([{ user_id: userId, pii: { ip } }])
+      }
+    } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
+  }, 60_000)
+
+  test("bootstrap stores the first owner's email and name only in the sidecar", async () => {
+    const database = `f4b_setup_${fixture()}`
+    const url = new URL(DB); url.pathname = `/${database}`
+    const setupPort = await freePort(), publicPort = await freePort(), publicBase = `http://127.0.0.1:${publicPort}`
+    const installer = `http://127.0.0.1:${setupPort}`
+    const setup = { BETTER_AUTH_URL: publicBase, ISSUER: `${publicBase}/api/auth`, PORT: String(publicPort), SETUP_PORT: String(setupPort),
+      ALLOWED_HOSTS: `127.0.0.1:${publicPort}`, COOKIE_DOMAIN: "", TRUSTED_ORIGINS: publicBase,
+      BOOTSTRAP_EMAIL: "", AUTH_EMAIL_FROM: "", AUTHENTIK_ISSUER: "", ZITADEL_ISSUER: "" }
+    await db.query(`create database ${database}`)
+    const copy = new pg.Pool({ connectionString: url.href })
+    let runtime: ReturnType<typeof Bun.spawn> | undefined
+    try {
+      await sh([NODE, "dist/server/server/cli.js", "migrate"], { ...setup, DATABASE_URL: url.href, RUN_MIGRATIONS: "1" })
+      runtime = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, ...setup, DATABASE_URL: appUrl().replace(/\/[^/]+$/, `/${database}`), RUN_MIGRATIONS: "0" }, stdout: "ignore", stderr: "inherit" })
+      for (let i = 0; i < 100 && !await fetch(`${publicBase}/healthz`).then((r) => r.ok).catch(() => false); i++) {
+        if (runtime.exitCode !== null) throw new Error("bootstrap fixture exited")
+        await Bun.sleep(50)
+      }
+      const email = `f4b-raisal-${fixture()}@noovoleum.test`, name = "Raisal Wardana"
+      const r = await fetch(`${installer}/v1/setup`, { method: "POST", headers: { ...json(0), origin: installer }, body: JSON.stringify({ email, name, password: PW }) })
+      expect(r.status).toBe(201)
+      const { rows: [user] } = await copy.query(`select id from "user" where email=$1`, [email])
+      const { rows: [row] } = await copy.query(`select id::text,actor,detail from acl_audit where what='bootstrap-owner'`)
+      expect(row).toMatchObject({ actor: "system:installation", detail: { userId: user.id } })
+      expect(Object.keys(row.detail).sort()).toEqual(["orgId", "userId"])
+      expect((await copy.query(`select user_id,pii from acl_audit_pii where audit_id=$1`, [row.id])).rows).toEqual([{ user_id: user.id, pii: { email, name } }])
+    } finally {
+      if (runtime) { runtime.kill(); await runtime.exited }
+      await copy.end()
+      await db.query(`drop database ${database}`)
+    }
+  }, 60_000)
+
+  test("migrate rehearses twice on a disposable copy with the pre-split schema", async () => {
+    const database = `f4b_upgrade_${fixture()}`
+    const url = new URL(DB); url.pathname = `/${database}`
+    const migrate = () => sh([NODE, "dist/server/server/cli.js", "migrate"], { DATABASE_URL: url.href, RUN_MIGRATIONS: "1" })
+    await db.query(`create database ${database}`)
+    const copy = new pg.Pool({ connectionString: url.href })
+    try {
+      await migrate()
+      // Pin the pre-split DDL from 4ca0ed8, including the identity and append-only trigger.
+      await copy.query(`drop table if exists acl_audit_pii; drop table acl_audit;
+        create table acl_audit (at timestamptz not null default now(), actor text not null, what text not null, detail jsonb);
+        alter table acl_audit add column id bigint generated always as identity;
+        create unique index acl_audit_id_key on acl_audit(id);
+        create index acl_audit_at_id_idx on acl_audit(at desc, id desc);
+        create index acl_audit_org_at_id_idx on acl_audit((detail->>'orgId'), at desc, id desc);
+        create trigger noov_audit_immutable before update or delete or truncate on acl_audit for each statement execute function noov_audit_immutable();`)
+      const pii = { email: "legacy-sari@noovoleum.test", ip: "2001:db8::7", name: "Sari" }
+      const { rows: [old] } = await copy.query(`insert into acl_audit(actor,what,detail) values('system:installation','bootstrap-owner',$1) returning id::text, at::text`,
+        [JSON.stringify({ ...pii, userId: "sari-legacy", orgId: "legacy-org" })])
+      for (let i = 0; i < 2; i++) {
+        expect(await migrate()).toBe("ok")
+        expect((await copy.query(`select id::text, at::text, actor, what, detail from acl_audit`)).rows).toEqual([
+          { ...old, actor: "system:installation", what: "bootstrap-owner", detail: { userId: "sari-legacy", orgId: "legacy-org" } },
+        ])
+        expect((await copy.query(`select audit_id::text,user_id,pii from acl_audit_pii`)).rows).toEqual([
+          { audit_id: old.id, user_id: "sari-legacy", pii },
+        ])
+      }
+      await expect(copy.query(`update acl_audit set detail=null`)).rejects.toThrow("append-only")
+      const app = new pg.Pool({ connectionString: appUrl().replace(/\/[^/]+$/, `/${database}`) })
+      try {
+        await expect(app.query(`insert into acl_audit(actor,what,detail) values('system','boot','{}')`)).rejects.toThrow("must use the split format")
+        await expect(app.query(`update acl_audit_pii set pii=null`)).rejects.toThrow("permission denied")
+      } finally { await app.end() }
+    } finally {
+      await copy.end()
+      await db.query(`drop database ${database}`)
+    }
+  }, 60_000)
+
+  test("migrate scrubs historical records once, list and CSV enforce PII permissions, and legal hold blocks erasure", async () => {
+    const tag = fixture(), email = `f4b-sari-${tag}@noovoleum.test`, subjectEmail = `f4b-budi-${tag}@bangchak.test`
+    const actorId = await cli("user", email, "Sari"), userId = await cli("user", subjectEmail, "Budi Santoso")
+    await cli("member", "noovoleum", email, "platform_security")
+    const readerEmail = `f4b-devi-${tag}@noovoleum.test`
+    await cli("user", readerEmail, "Devi")
+    await cli("member", "noovoleum", readerEmail, "platform_auditor")
+    const orgId = await cli("org", `f4bbang${tag}`, "Bangchak Partners", subjectEmail)
+    const pin = await ORG("noovoleum")
+    const saved = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    const ip = "203.0.113.49", name = "Budi Santoso", note = `not-allowlisted-${tag}`
+    const detail = { orgId, userId, role: "member", email: subjectEmail, ip, name, note }
+    const [row] = await qa(`insert into acl_audit(actor,what,detail) values($1,'member.add',$2) returning id::text`, [email, JSON.stringify(detail)])
+    const readRow = () => q(`select actor,detail from acl_audit where id=$1`, [row.id])
+    const list = (jar: Jar, extra = {}) => req(host, `/v1/audit?${new URLSearchParams({ action: "member.add", actor: `user:${actorId}`, ...extra })}`, { jar })
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"], "auth:audit.pii": ["read"] }))
+      const security = await signIn(host, email), reader = await signIn(host, readerEmail)
+      const before = await list(security, { actor: email })
+      expect(before.status).toBe(200)
+      expect((await before.json()).items.find((r: any) => r.detail.userId === userId)).toMatchObject({ actor: email, detail })
+      await cli("migrate")
+      expect(await readRow()).toEqual([{ actor: `user:${actorId}`, detail: { orgId, userId, role: "member" } }])
+      const sidecar = () => q(`select slot,user_id,pii from acl_audit_pii where audit_id=$1 order by slot`, [row.id])
+      const moved = [{ slot: "actor", user_id: actorId, pii: { email } }, { slot: "detail", user_id: userId, pii: { email: subjectEmail, ip, name } }]
+      expect(await sidecar()).toEqual(moved)
+      await cli("migrate")
+      expect(await sidecar()).toEqual(moved)
+      const visible = await list(security, { actor: email })
+      expect(visible.status).toBe(200)
+      expect((await visible.json()).items).toEqual([expect.objectContaining({ actor: email, detail: { orgId, userId, role: "member", email: subjectEmail, ip, name } })])
+      const masked = await list(reader)
+      expect(masked.status).toBe(200)
+      expect((await masked.json()).items).toEqual([expect.objectContaining({ actor: "f***@noovoleum.test", detail: { orgId, userId, role: "member", email: "f***@bangchak.test", ip: "203.0.113.x", name: "[redacted]" } })])
+      for (const actor of [email, ip]) {
+        const forbidden = await list(reader, { actor })
+        expect([forbidden.status, (await forbidden.json()).code]).toEqual([400, "invalid_filter"])
+      }
+      expect((await (await list(reader, { q: ip })).json()).items).toEqual([])
+      expect((await (await list(security, { q: ip })).json()).items).toHaveLength(1)
+
+      const code = await enrollTotp(security)
+      // The real auditor role cannot export. An export-capable operator without the PII ceiling uses the same masker.
+      const exportPath = `/v1/audit/export?${new URLSearchParams({ action: "member.add", actor: `user:${actorId}` })}`
+      const exportRows = (jar: Jar) => req(host, exportPath, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ method: "totp", code }) })
+      expect((await exportRows(reader)).status).toBe(403)
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
+      const exported = await exportRows(security)
+      expect(exported.status).toBe(200)
+      const csv = await exported.text()
+      for (const redacted of ["f***@bangchak.test", "203.0.113.x", "[redacted]"]) expect(csv).toContain(redacted)
+      for (const hidden of [email, subjectEmail, ip, name]) expect(csv.includes(hidden)).toBe(false)
+      const [exportReceipt] = await q(`select id::text,detail from acl_audit where actor=$1 and what='audit.exported' order by id desc limit 1`, [`user:${actorId}`])
+      expect(exportReceipt.detail).toEqual({ scope: "system", rows: 1, actionSet: true, actorSet: true, qSet: false })
+      expect(await q(`select 1 from acl_audit_pii where audit_id=$1`, [exportReceipt.id])).toEqual([])
+
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"], "auth:audit.pii": ["read"] }))
+      await qa(`update acl_audit_pii set legal_hold=true where audit_id=$1 and slot='detail'`, [row.id])
+      await expect(cli("audit", "erase", "--user", userId)).rejects.toThrow("legal hold")
+      expect(await sidecar()).toEqual(moved)
+      await qa(`update acl_audit_pii set legal_hold=false where audit_id=$1 and slot='detail'`, [row.id])
+      await cli("audit", "erase", "--user", userId)
+      const erased = await list(security)
+      expect(erased.status).toBe(200)
+      expect((await erased.json()).items).toEqual([expect.objectContaining({ actor: email, detail: { orgId, userId, role: "member", piiErased: true } })])
+      expect(await readRow()).toEqual([{ actor: `user:${actorId}`, detail: { orgId, userId, role: "member" } }])
+      const erasure = await receipt("audit.pii_erased", "userId", userId)
+      expect(erasure.detail).toEqual({ userId })
+      expect(await q(`select 1 from acl_audit_pii where audit_id=$1`, [erasure.id])).toEqual([])
+      expect(await sidecar()).toEqual([moved[0], { slot: "detail", user_id: userId, pii: null }])
+    } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
+  }, 120_000)
 })

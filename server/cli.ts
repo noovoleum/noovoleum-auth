@@ -5,6 +5,7 @@
 //   ADMIN_EMAIL=... PASSWORD=... cli app rotate-secret <app>   -> {"client_secret"}; old secret stays valid until `app revoke-old <app>`
 //   cli org <slug> <name> <owner-email> [--platform | --parent <slug>] [--kind <kind>] | cli member <org-slug> <email> <role>
 //   cli ceiling <org-slug> <json> | cli role-scope <org-slug> <role> org|subtree
+//   cli audit erase --user <id>         (owner DB role; legal holds block erasure)
 //   cli key rotate [--alg ES256|RS256] [delaySeconds>=86400 | --force <n>]
 import { once } from "node:events"
 import { randomUUID } from "node:crypto"
@@ -14,6 +15,7 @@ import { generateRandomString } from "better-auth/crypto"
 import { auth, seedResources } from "./auth.ts"
 import { asActor, pool } from "./db.ts"
 import { migrate, loadCatalog, setCeiling, setPlatformOrg, requireRestrictedRole, ORG_KINDS, assertPlatformOwners, platformOrgId, roleTokens } from "./acl.ts"
+import { eraseAuditPii, writeAudit } from "./audit-write.ts"
 import { addKey, migrateKeys, origin } from "./keys.ts"
 import { hashSecret } from "./guards.ts"
 import { provisionAppFromCLI } from "./engine.ts"
@@ -24,10 +26,10 @@ const env = process.env
 const flag = (name: string) => a.flatMap((v, i) => (v === name && a[i + 1] ? [a[i + 1]!] : []))
 
 // CLI writes are attributed (CONSOLE §4.2) and count as platform-admin actions.
-await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a[0] ?? ""}`.trim(), system: true }, async () => {
-  if (cmd !== "setup-email" && env.RUN_MIGRATIONS !== "0") { // `cli migrate` = only this block (run as the owner/migration role, M6)
+await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "key"].includes(cmd ?? "") ? ` ${a[0] ?? ""}` : ""}`.trim(), system: true }, async () => {
+  if (cmd !== "setup-email" && cmd !== "audit" && env.RUN_MIGRATIONS !== "0") { // `cli migrate` = only this block (run as the owner/migration role, M6)
     await (await getMigrations(auth.options)).runMigrations()
-    await migrate()
+    await migrate(cmd === "migrate")
     if (cmd === "migrate") await prepareInstallation()
     await migrateKeys()
     await seedResources()
@@ -170,7 +172,7 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
         if ((await c.query(`select 1 from member where "organizationId"=$1 and "userId"=$2`, [org, user])).rowCount) throw new Error("user is already a member of this organization")
         await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [id, org, user, role])
         await assertPlatformOwners(c)
-        await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`cli:${env.USER ?? "unknown"}`, "member.add", JSON.stringify({ orgId: org, userId: user, role })])
+        await writeAudit(c, "system:cli", "member.add", { orgId: org, userId: user, role, email: a[1] })
         await c.query("commit")
         console.log(id)
       } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
@@ -178,6 +180,15 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
   } else if (cmd === "ceiling") {
     await setCeiling(await orgId(a[0]!), JSON.parse(a[1]!), "cli")
     console.log("ok")
+  } else if (cmd === "audit") {
+    if (a.length !== 3 || a[0] !== "erase" || a[1] !== "--user" || !a[2]) throw new Error("usage: cli audit erase --user <id>")
+    const c = await pool.connect()
+    try {
+      await c.query("begin")
+      const erased = await eraseAuditPii(c, a[2])
+      await c.query("commit")
+      console.log(`Erased ${erased} audit PII slots.`)
+    } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
   } else if (cmd === "migrate") {
     // m9 backfill: user-flow clients with no explicit scope inherit the global list (machine scopes included).
     await pool.query(`update "oauthClient" set scopes = '["openid","profile","email","offline_access"]' where scopes is null`)
@@ -189,6 +200,6 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     if (pid !== id) throw new Error(`platform org already pinned: ${pid}`)
     console.log(pid) // idempotent for the same org
   } else {
-    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling")
+    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling | audit erase --user <id>")
   }
 }).finally(() => pool.end())

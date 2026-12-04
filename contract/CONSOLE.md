@@ -249,7 +249,16 @@ Auth, oauth-provider or `/v1` route has no mapping.
   drill is part of the release gate.
 - **Exports:** filters are frozen to the caller's authorized scope, the export is audited, and CSV cells
   are escaped against formula injection.
-- The v0 `acl_audit` table is migrated once, then dropped.
+- The console evidence stays in `acl_audit`; `acl_audit_pii` holds erasable actor and subject snapshots.
+  The migration moves existing structured email/name/IP fields, drops free-form detail outside the allowlist,
+  and keeps the original row ID and timestamp. Run the owner-role migration before starting new pods; old
+  restricted pods cannot write the pre-split format after migration. Roll back only to a split-aware build.
+- To erase a subject's console audit PII, run `cli audit erase --user <id>` with the migration database role,
+  not the runtime role. The command is idempotent; it retains the evidence and marks the corresponding PII
+  slots erased. Any slot on legal hold blocks the entire request. The operator records holds on the matching
+  `acl_audit_pii` slots (`legal_hold`) before authorizing erasure. Erasure is by linked user ID; a legacy or
+  invitation address with no unambiguous user at capture cannot be erased by this command and requires
+  operator reconciliation. This command does not erase account data, earlier backups, or external copies.
 
 ## 5. Route inventory (R3-m9)
 The repo keeps one version-pinned file, `contract/routes.json`, generated from the pinned Better Auth

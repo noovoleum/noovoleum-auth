@@ -182,7 +182,10 @@ def main():
     assert "'pg_isready', '-h', '127.0.0.1'" in container_source
     assert 'const PROOF_TMP = resolve(process.env.TMPDIR ?? tmpdir())' in proofs
     assert '${PROOF_TMP}/noov-registry-' in proofs and '${PROOF_TMP}/noov-engine-live-' in proofs
-    print('SOURCE_CONTRACT_PASS: workflows/privacy/route-inventory gate/Python syntax; engine snapshot positive + 3 negatives')
+    audit_writers = [p.relative_to(root).as_posix() for p in sorted((root / 'server').rglob('*.ts'))
+                     for _ in re.finditer(r'\binsert\s+into\s+(?:public\.)?"?acl_audit"?(?![\w])', p.read_text(), re.I)]
+    assert audit_writers == ['server/audit-write.ts'], audit_writers
+    print('SOURCE_CONTRACT_PASS: workflows/privacy/route-inventory gate/Python syntax; engine snapshot positive + 3 negatives; one audit writer')
 
 
 if __name__ == '__main__':

@@ -1,0 +1,168 @@
+import { isIP } from "node:net"
+import { isAuditIdentifier } from "./audit-log.ts"
+import type { Reader } from "./db.ts"
+
+const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v)
+const text = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 4096 && !/[\p{Cc}\p{Cs}]/u.test(v)
+const address = (v: string) => v.includes("@") ? "email" : isIP(v) ? "ip" : undefined
+const identifier = (v: unknown) => text(v) && v.length <= 128 && /^[A-Za-z0-9._:*,-]+$/.test(v) && isAuditIdentifier(v) ? v : undefined
+const id = (v: unknown) => text(v) && /^[A-Za-z0-9_-]+$/.test(v) ? v : undefined
+const list = (v: unknown) => Array.isArray(v) ? v.flatMap((x) => identifier(x) ?? []) : undefined
+const map = (v: unknown, project: (x: unknown) => unknown) => object(v)
+  ? Object.fromEntries(Object.entries(v).flatMap(([k, x]) => identifier(k) ? [[k, project(x)]] : []).filter(([, x]) => x !== undefined)) : undefined
+const permissions = (v: unknown) => map(v, list)
+// The descriptions in custom permissions are arbitrary text. Audit the permission IDs, not the descriptions.
+const custom = (v: unknown) => v === null ? null : map(v, (p) => object(p) && Array.isArray(p.actions) ? { actions: list(p.actions) } : undefined)
+const bool = (v: unknown) => typeof v === "boolean" ? v : undefined
+const count = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0 ? v : undefined
+const instant = (v: unknown) => text(v) && /^\d{4}-\d{2}-\d{2}T\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(v) ? v : undefined
+const status = (v: unknown) => v === "active" || v === "suspended" || v === "pending" || v === "removed" ? v : undefined
+
+type Field = (v: unknown) => unknown
+const member = { orgId: id, userId: id, role: identifier, via: (v: unknown) => v === "invitation" || v === "leave" ? v : undefined }
+const role = { orgId: id, role: identifier, permission: permissions }
+const session = { sessionId: id, userId: id, apps: list }
+const organization = { orgId: id, previousStatus: status, status }
+const registry = { app: id, hash: identifier }
+const catalog = { app: id, removed: list, restored: list }
+const fields = {
+  boot: { version: identifier },
+  "bootstrap-owner": { orgId: id, userId: id },
+  ceiling: { orgId: id, permissions },
+  "role.create": role,
+  "role.update": role,
+  "member.add": member,
+  "member.remove": member,
+  "member.role": { ...member, previousRole: identifier },
+  "invitation.create": { orgId: id, role: identifier },
+  "invitation.cancel": { orgId: id, role: identifier },
+  "staff.roles": { orgId: id, userId: id, previousRoles: list, roles: list },
+  "user.created": { userId: id },
+  "organization.status": organization,
+  "organization.rename": organization,
+  "session.end_requested": session,
+  "session.ended": session,
+  "session.end_failed": session,
+  "settings.updated": { key: (v: unknown) => v === "signin.sso_email_domains" ? v : undefined, before: list, after: list },
+  register: catalog,
+  "app.custom_permissions": { ...catalog, custom_permissions: custom },
+  "registry.pull": registry,
+  "registry.pull_error": { app: id, error: identifier },
+  "registry.apply": { ...catalog, ...registry, unchanged: bool },
+  "audit.exported": { scope: (v: unknown) => v === "org" || v === "system" ? v : undefined, orgId: id, from: instant, to: instant, actionSet: bool, actorSet: bool, qSet: bool, rows: count },
+  "audit.pii_erased": { userId: id },
+} satisfies Record<string, Record<string, Field>>
+export type AuditEvent = keyof typeof fields
+
+type Pii = Record<string, string>
+type Subject = { user_id?: string; pii: Pii }
+const piiFields = { email: (v: string) => address(v) === "email", ip: (v: string) => !!isIP(v), name: (_v: string) => true }
+const directPii = (input: unknown): Pii => object(input) ? Object.fromEntries(Object.entries(piiFields).flatMap(([key, allows]) => {
+  const value = input[key]
+  return text(value) && allows(value) ? [[key, value]] : []
+})) : {}
+const subject = (pii: Pii, user_id?: string): Subject | null => Object.keys(pii).length ? { pii, user_id } : null
+const subjectFields: Partial<Record<AuditEvent, readonly (keyof typeof piiFields)[]>> = {
+  "bootstrap-owner": ["email", "name"],
+  "member.add": ["email"], "member.remove": ["email"], "member.role": ["email"],
+  "invitation.create": ["email"], "invitation.cancel": ["email"],
+  "session.end_requested": ["ip"], "session.ended": ["ip"], "session.end_failed": ["ip"],
+}
+
+/** Storage allowlist, including nested shapes. No arbitrary JSON reaches the durable evidence. */
+function prepareAudit(what: string, input: unknown, legacy = false) {
+  const known = Object.hasOwn(fields, what)
+  if (!known && !legacy && process.env.NODE_ENV !== "production") throw new Error("Unknown audit event")
+  const source = object(input) ? input : {}
+  // A production typo leaves an honest, payload-free receipt rather than leaking a caller-controlled action or detail.
+  const pii = directPii(legacy ? source : Object.fromEntries((known ? subjectFields[what as AuditEvent] ?? [] : []).map((key) => [key, source[key]])))
+  const detail = Object.fromEntries(Object.entries(known ? fields[what as AuditEvent] : { orgId: id, userId: id }).flatMap(([key, check]) => {
+    const value = source[key]
+    // Never re-emit addresses submitted as an identifier (e.g. a role name or an actor filter).
+    if (text(value) && address(value)) return []
+    const safe = check(value)
+    return safe === undefined ? [] : [[key, safe]]
+  }))
+  const safe = known || legacy ? detail : {}
+  return { what: known || (legacy && /^[A-Za-z][A-Za-z0-9._-]{0,127}$/.test(what) && isAuditIdentifier(what)) ? what : "audit.unknown",
+    detail: safe, subject: subject(pii, id(safe.userId)) }
+}
+
+function actorId(raw: string, userId?: string) {
+  if (id(userId)) return `user:${userId}`
+  if (/^(user|client|system)(?::[A-Za-z0-9_-]+)?$/.test(raw)) return raw
+  if (raw === "cli" || raw.startsWith("cli:")) return "system:cli"
+  return "unknown"
+}
+
+const sidecars = (actor: Subject | null, detail: Subject | null) => Object.entries({ actor, detail }).flatMap(([slot, p]) => p ? [{ slot, ...p }] : [])
+const storeSidecars = (audit: string) => `select a.id, p.slot, coalesce(p.user_id, (
+    select min(u.id) from "user" u where lower(u.email)=lower(p.pii->>'email') having count(*)=1
+  )), p.pii from ${audit} a cross join jsonb_to_recordset($1::jsonb) as p(slot text,user_id text,pii jsonb)`
+
+/** One SQL statement: both the pool and a caller's transaction commit the evidence and its sidecar together. */
+export async function writeAudit(c: Reader, actor: string, what: AuditEvent, input: Record<string, unknown>, attribution?: { userId: string; email: string }) {
+  const event = prepareAudit(what, input)
+  const author = attribution && event.what === what ? subject(directPii({ email: attribution.email }), id(attribution.userId)) : null
+  await c.query(`with evidence as (
+    insert into acl_audit(actor,what,detail,pii_split) values($2,$3,$4,true) returning id
+  ) insert into acl_audit_pii(audit_id,slot,user_id,pii) ${storeSidecars("evidence")}`,
+  [JSON.stringify(sidecars(author, event.subject)), actorId(actor, attribution?.userId), event.what, JSON.stringify(event.detail)])
+}
+
+/** Called inside the migration transaction, before reinstalling the append-only trigger. */
+export async function migrateAudit(c: Reader, backfill: boolean) {
+  const first = !(await c.query<{ present: boolean }>(`select to_regclass('public.acl_audit_pii') is not null as present`)).rows[0]!.present
+  await c.query(`alter table acl_audit add column if not exists pii_split boolean not null default false;
+    create table if not exists acl_audit_pii (
+      audit_id bigint not null references acl_audit(id), slot text not null check (slot in ('actor','detail')),
+      user_id text, pii jsonb, legal_hold boolean not null default false, primary key (audit_id, slot),
+      check (not legal_hold or pii is not null)
+    );
+    create index if not exists acl_audit_pii_user_idx on acl_audit_pii(user_id) where pii is not null;
+    -- Reject old application pods still writing the unsplit shape. Only the schema owner can load a historical copy.
+    create or replace function noov_audit_split() returns trigger language plpgsql set search_path = pg_catalog, pg_temp as $$
+    begin
+      if not NEW.pii_split and pg_has_role(current_user, (select relowner from pg_class where oid=TG_RELID), 'MEMBER') is not true
+        then raise exception 'audit write must use the split format'; end if;
+      return NEW;
+    end $$;
+    drop trigger if exists noov_audit_split on acl_audit;
+    create trigger noov_audit_split before insert on acl_audit for each row execute function noov_audit_split();`)
+  if (!first && !backfill) return
+  await c.query(`alter table acl_audit disable trigger noov_audit_immutable`)
+  // ponytail: bounded batches in one migration transaction; split into a resumable offline backfill if volume outgrows the deploy window.
+  let last = "0"
+  for (;;) {
+    const { rows } = await c.query<{ id: string; actor: string; what: string; detail: unknown; actor_user_id: string | null }>(
+      `select a.id::text, a.actor, a.what, a.detail,
+        (select min(u.id) from "user" u where lower(u.email)=lower(a.actor) having count(*)=1) as actor_user_id
+       from acl_audit a where a.id>$1 and not a.pii_split order by a.id limit 1000`, [last])
+    if (!rows.length) break
+    for (const row of rows) {
+      const email = text(row.actor) && address(row.actor) === "email" ? row.actor : undefined
+      const ip = isIP(row.actor) ? row.actor : undefined
+      const author = subject(directPii({ email, ip }), row.actor_user_id ?? undefined)
+      const event = prepareAudit(row.what, row.detail, true)
+      await c.query(`with evidence as (
+        update acl_audit set actor=$3, detail=$4, what=$5, pii_split=true where id=$2 returning id
+      ) insert into acl_audit_pii(audit_id,slot,user_id,pii) ${storeSidecars("evidence")}`,
+      [JSON.stringify(sidecars(author, event.subject)), row.id, actorId(row.actor, row.actor_user_id ?? undefined), JSON.stringify(event.detail), event.what])
+    }
+    last = rows.at(-1)!.id
+  }
+  await c.query(`alter table acl_audit enable trigger noov_audit_immutable`)
+}
+
+/** Operator DB role only. Tombstone the sidecar, not the immutable row; refuse all erasure if any slot is held. */
+export async function eraseAuditPii(c: Reader, userId: string) {
+  if (!id(userId)) throw new Error("usage: cli audit erase --user <id>")
+  // Lock in the writer's order. Serialize this rare command with held-slot changes and new sidecars.
+  await c.query(`lock table acl_audit in row exclusive mode`)
+  await c.query(`lock table acl_audit_pii in share row exclusive mode`)
+  if ((await c.query(`select 1 from acl_audit_pii where user_id=$1 and legal_hold and pii is not null limit 1`, [userId])).rowCount)
+    throw new Error("Audit PII is under legal hold")
+  const updated = await c.query(`update acl_audit_pii set pii=null where user_id=$1 and pii is not null`, [userId])
+  if (updated.rowCount) await writeAudit(c, "system:cli", "audit.pii_erased", { userId })
+  return updated.rowCount ?? 0
+}

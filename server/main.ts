@@ -11,7 +11,7 @@ import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, ver
 import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
 import { effectiveSsoDomains } from "./settings.ts"
-import { ManifestError, getManifest, audit, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens } from "./acl.ts"
+import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens } from "./acl.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
@@ -19,6 +19,7 @@ import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { engine, stepUp, stepUpEmailCode } from "./engine.ts"
 import { auditActorError, auditCsv, auditFilters, auditReceipt, presentAudits, selectAuditExport, selectAuditPage } from "./audit-log.ts"
+import { writeAudit } from "./audit-write.ts"
 import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
 import { startRegistryRefresh } from "./registry.ts"
@@ -145,7 +146,7 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
       Effect.gen(function*() {
         const me = yield* requireCapability("auth:org.ceiling:manage")
         const changed = yield* db(() => asActor({ actor: `user:${me.id}`, op: "orgs.ceiling.set", userId: me.id },
-          () => setCeiling(params.orgId, payload.permissions as Record<string, string[]>, me.email,me.id)))
+          () => setCeiling(params.orgId, payload.permissions as Record<string, string[]>, `user:${me.id}`, { userId: me.id, email: me.email })))
         if (!changed) return yield* new Forbidden({ message:"Current ceiling capability required" })
         const c = yield* db(() => ceiling(params.orgId))
         return { everything: c.everything, permissions: flat(c.rows) }
@@ -625,8 +626,7 @@ const auditExport = async (web: Request, orgId?: string) => {
         if (selected.kind === "invalid") throw selected.error
         if (selected.kind !== "rows") throw new Error("unexpected audit selection")
         const rows = selected.rows
-        await c.query(`insert into acl_audit(actor,what,detail) values($1,'audit.exported',$2)`, [`user:${active.user.id}`,
-          JSON.stringify(auditReceipt(filters, orgId, rows.length))])
+        await writeAudit(c, `user:${active.user.id}`, "audit.exported", auditReceipt(filters, orgId, rows.length))
         const csv = auditCsv(rows, pii)
         await c.query("commit")
         return new Response(csv, { headers: {
@@ -781,7 +781,7 @@ const boot = Effect.promise(async () => {
     await requireIdTokenKey()
     await warnPlatformCeiling()
     await loadCatalog()
-    await audit("system", "boot", { version: "0.2.0" })
+    await writeAudit(pool, "system", "boot", { version: "0.2.0" })
   })
   startRegistryRefresh()
 })
