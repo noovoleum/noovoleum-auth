@@ -6485,6 +6485,19 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     expect(detail.agent_clients).toEqual([expect.objectContaining({ client_id: made.client_id, name: "Noovoleum CLI", redirects: made.redirects, disabled: false, registered_by: (await q<{ name: string }>(`select name from "user" where id=$1`, [ids["owner@noov.test"]]))[0]!.name })])
     expect(detail.agent_clients[0].registered_by).not.toBe(ids["owner@noov.test"]) // #76: the display name, never the id or email
     expect(detail.agent_clients[0].registered_by).not.toContain("@")
+    // R-pr84 B2: a stored name that is the email, email-shaped or the user id is withheld; so is a registrant that is gone.
+    const ownerName = (await q<{ name: string }>(`select name from "user" where id=$1`, [ids["owner@noov.test"]]))[0]!.name
+    const registeredBy = async () => (await (await req(host, "/v1/engine/apps/nexus", { jar: admin })).json()).agent_clients[0].registered_by
+    try {
+      for (const name of ["owner@noov.test", "Owner@Noov.Test", "someone@else.example", ids["owner@noov.test"]!]) {
+        await qa(`update "user" set name=$2 where id=$1`, [ids["owner@noov.test"], name])
+        expect(await registeredBy()).toBeNull()
+      }
+    } finally { await qa(`update "user" set name=$2 where id=$1`, [ids["owner@noov.test"], ownerName]) }
+    expect(await registeredBy()).toBe(ownerName)
+    await qa(`update "oauthClient" set "userId"=null where "clientId"=$1`, [made.client_id])
+    try { expect(await registeredBy()).toBeNull() }
+    finally { await qa(`update "oauthClient" set "userId"=$2 where "clientId"=$1`, [made.client_id, ids["owner@noov.test"]]) }
     const [created] = await q<{ actor: string; operation: string; xact: string }>(`select actor,operation,xact::text from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.created' order by id desc limit 1`, [made.client_id])
     expect([created.actor, created.operation]).toEqual([`user:${ids["owner@noov.test"]}`, "oauth.client.agent.created"])
     expect(await q(`select tbl,op,actor,operation from audit_event where xact=(select xact from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.created' order by id desc limit 1) order by tbl`, [made.client_id]))
@@ -7197,6 +7210,14 @@ describe("F1A add users", () => {
     // M1: a trailing slash is not the create route: refused before any session lookup, so no renewal cookie either.
     const slash = await req(A_HOST, "/v1/engine/users/", { method: "POST", jar: { ...operatorJar }, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(valid) })
     expect([slash.status, slash.headers.getSetCookie().length]).toEqual([404, 0])
+  })
+
+  test("R-pr84: the machine routes refuse an empty path segment before any token check, as #66 did", async () => {
+    for (const [method, path] of [["POST", "/v1/engine/authorization/"], ["POST", "/v1/engine/authorization//"], ["POST", "/v1/engine/%61uthorization/"],
+      ["GET", "/v1/engine/changes/"], ["GET", "/v1/engine/changes/?wait=1"]] as const)
+      expect([path, (await req(A_HOST, path, { method })).status]).toEqual([path, 404])
+    // The canonical paths still reach the machine-token check.
+    expect((await req(A_HOST, "/v1/engine/changes")).status).toBe(401)
   })
 
   test("R-pr66: no email row in the audit for an audit-only reader; 254 chars accepted; no sender means no create", async () => {

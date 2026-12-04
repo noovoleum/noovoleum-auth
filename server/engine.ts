@@ -377,7 +377,8 @@ const agentRedirects = (v: unknown) => {
 }
 const agentFields = `c."clientId" client_id,c.name,c."redirectUris" redirects,coalesce(c.disabled,false) disabled,
   c."createdAt" created_at,c."updatedAt" updated_at,
-  (select u.name from "user" u where u.id=c."userId") registered_by` // #76 owner decision: the display name; null once the user is gone, never the id or email
+  (select case when u.name like '%@%' or u.name=u.id or lower(u.name)=lower(u.email) then null else u.name end
+    from "user" u where u.id=c."userId") registered_by` // #76 owner decision: the display name; null once the user is gone, and null when the stored name is email-shaped or the id (R-pr84 B2)
 const agentClients = async (c: Reader, app: string) => (await c.query(
   `select ${agentFields} from "oauthClient" c where c.metadata->>'noovAgentClient'=$1 order by c."createdAt",c."clientId"`, [app])).rows
 const agentRow = async (c: Reader, app: string, clientId: string) => (await c.query(
@@ -419,6 +420,10 @@ export async function provisionApp(c: Reader,user: string,app: string,b: Record<
 export const provisionAppFromCLI = (user: string,app: string,b: Record<string,any>) => transaction((c)=>provisionApp(c,user,app,b))
 
 async function consumer(r: Request, parts: string[], u: URL) {
+  // R-pr84 B1: the forward runs before engine's empty-segment guard (the route checker pins that prologue), so the
+  // machine routes apply #66's refusal themselves, first, before any token check: `authorization/` or `changes/` is 404.
+  // Same raw-path test as engine's guard: a runtime condition the route checker accepts (a call on `parts` is not).
+  if (/(^|\/)(\/|$)/.test(u.pathname.slice("/v1/engine/".length))) return err(404, "not_found")
   const machine = /^Bearer\s+(\S+)$/i.exec(r.headers.get("authorization") ?? "")?.[1] ?? ""
   const client = await verifyMachineToken(machine, `${origin}/v1/decisions`, "decisions")
   if (!client) return err(401, "unauthorized")
