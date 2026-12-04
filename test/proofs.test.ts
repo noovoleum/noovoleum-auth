@@ -7408,3 +7408,91 @@ describe("F3C sessions", () => {
     }
   }, 180_000)
 })
+
+describe("F3A overview", () => {
+  const H = () => new URL(ORIGIN).host
+  const overview = async (jar?: Jar) => {
+    const r = await req(H(), "/v1/admin/overview", { ...(jar && { jar }), headers: { accept: "application/json" } })
+    return { status: r.status, body: (await r.json().catch(() => null)) as any }
+  }
+  const TILE_KEYS = ["users", "organizations", "apps", "sessions", "keys"] as const
+
+  test("authority: auth:platform:read only — anonymous 401, outsider 403, platform_auditor 200 with the /v1/me flag", async () => {
+    const outside = `f3a-out-${randomBytes(4).toString("hex")}@noovoleum.test`
+    const auditor = `f3a-aud-${randomBytes(4).toString("hex")}@noovoleum.test`
+    const platform = await ORG("noovoleum")
+    const uid = async (email: string) => (await q(`select id from "user" where email=$1`, [email]))[0]!.id as string
+    await cli("user", outside, "F3A Outsider")
+    await cli("user", auditor, "F3A Auditor")
+    const oldCeiling = await q(`select resource, action from acl_org_ceiling where org_id=$1`, [platform])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+    await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1,$2,$3,'platform_auditor',now())`,
+      [randomUUID(), platform, await uid(auditor)])
+    try {
+      // Anonymous and capability-less callers never see platform facts.
+      expect((await overview({} as Jar)).status).toBe(401)
+      const outJar = await signIn(A_HOST, outside)
+      const outMe = await (await req(H(), "/v1/me", { jar: outJar })).json()
+      expect([outMe.platformRead ?? false, outMe.user.platformAdmin]).toEqual([false, false])
+      expect((await overview(outJar)).status).toBe(403)
+      // Capability, not a label: platform_auditor holds auth:platform:read (platform_auditor has no write powers).
+      const jar = await signIn(A_HOST, auditor)
+      const me = await (await req(H(), "/v1/me", { jar })).json()
+      expect([me.platformRead, me.user.platformAdmin]).toEqual([true, true])
+      expect((await overview(jar)).status).toBe(200)
+    } finally {
+      await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [platform, await uid(auditor)])
+      await qa(`delete from "user" where email=any($1)`, [[outside, auditor]])
+      const permissions: Record<string, string[]> = {}
+      for (const x of oldCeiling) (permissions[x.resource] ??= []).push(x.action)
+      await cli("ceiling", "noovoleum", JSON.stringify(permissions))
+    }
+  })
+
+  test("shape: one snapshot, every tile {value, source, checkedAt}; a failed tile says unknown without sinking the rest", async () => {
+    const auditor = `f3a-shape-${randomBytes(4).toString("hex")}@noovoleum.test`
+    const platform = await ORG("noovoleum")
+    await cli("user", auditor, "F3A Shape")
+    const uid = (await q(`select id from "user" where email=$1`, [auditor]))[0]!.id as string
+    const oldCeiling = await q(`select resource, action from acl_org_ceiling where org_id=$1`, [platform])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+    await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1,$2,$3,'platform_auditor',now())`, [randomUUID(), platform, uid])
+    // R-pr67-r2: restore only what this test changed: nothing before the revoke, the exact DIRECT grant after it.
+    let regrant = false
+    try {
+      const jar = await signIn(A_HOST, auditor)
+      const ok = await overview(jar)
+      expect(ok.status).toBe(200)
+      const b = ok.body
+      for (const k of TILE_KEYS) {
+        expect([k, b[k]!.source, Number.isNaN(Date.parse(b[k]!.checkedAt))]).toEqual([k, "database", false])
+        expect([k, b[k]!.value === null, b[k]!.error]).toEqual([k, false, undefined])
+      }
+      expect(b.users!.value.active > 0 && b.users!.value.suspended >= 0).toBe(true)
+      expect([typeof b.organizations!.value, typeof b.apps!.value, typeof b.sessions!.value]).toEqual(["number", "number", "number"])
+      expect([b.organizations!.value >= 2, b.apps!.value >= 3, b.sessions!.value >= 1]).toEqual([true, true, true]) // fixture orgs; nexus+warden+auth; this sign-in
+      const k = b.keys!.value
+      expect([typeof k.alg, ["ES256", "RS256"].includes(k.alg), k.ageDays >= 0, Number.isNaN(Date.parse(k.notBefore))]).toEqual(["string", true, true, false])
+      // C15: one unreachable source is that tile's "unknown", not a green lie and not a dead page.
+      // signing_key is read only by the keys tile here (the authority path never touches it).
+      const direct = (await q(`select exists(select 1 from pg_class c, aclexplode(c.relacl) a where c.oid='signing_key'::regclass and a.grantee=$1::regrole and a.privilege_type='SELECT') s`, [APP_ROLE]))[0].s as boolean
+      await qa(`revoke select on signing_key from ${APP_ROLE}`)
+      regrant = direct
+      let broken = await overview(jar)
+      expect(broken.status).toBe(200)
+      expect([broken.body.keys!.value, typeof broken.body.keys!.error]).toEqual([null, "string"])
+      expect(broken.body.keys!.error).toBe("Source unavailable") // no database diagnostics reach the client
+      expect(typeof broken.body.organizations!.value).toBe("number")
+      if (regrant) { await qa(`grant select on signing_key to ${APP_ROLE}`); regrant = false }
+      broken = await overview(jar)
+      expect(typeof broken.body.keys!.value.alg).toBe("string")
+    } finally {
+      if (regrant) await qa(`grant select on signing_key to ${APP_ROLE}`)
+      await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [platform, uid])
+      await qa(`delete from "user" where email=$1`, [auditor])
+      const permissions: Record<string, string[]> = {}
+      for (const x of oldCeiling) (permissions[x.resource] ??= []).push(x.action)
+      await cli("ceiling", "noovoleum", JSON.stringify(permissions))
+    }
+  })
+})

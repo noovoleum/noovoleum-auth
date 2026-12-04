@@ -741,6 +741,11 @@
   },
   {
     "method": "GET",
+    "path": "/v1/admin/overview",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
     "path": "/v1/apps",
     "class": "public-v1"
   },

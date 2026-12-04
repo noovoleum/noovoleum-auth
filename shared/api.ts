@@ -51,6 +51,8 @@ export const Me = Schema.Struct({
   authenticator: Schema.optional(Schema.Boolean),
   sessionRead: Schema.optional(Schema.Boolean), sessionRevoke: Schema.optional(Schema.Boolean),
   devDocsRead: Schema.optional(Schema.Boolean), devDesignRead: Schema.optional(Schema.Boolean),
+  /** Platform overview page and its `/v1/admin/overview` facts (`auth:platform:read`). */
+  platformRead: Schema.optional(Schema.Boolean),
 })
 export const RegisteredApp = Schema.Struct({
   app: Schema.String,
@@ -71,6 +73,17 @@ export const RegisterApp = Schema.Struct({
 export const Ceiling = Schema.Struct({ everything: Schema.Boolean, permissions: Schema.Array(Schema.String) })
 export const SetCeiling = Schema.Struct({ permissions: PermissionMap })
 export const AuditEntry = Schema.Struct({ at: Schema.String, actor: Schema.String, what: Schema.String, detail: Schema.Unknown })
+
+/** One overview tile (CONSOLE C15): a value with where it came from and when it was checked, or
+ *  `{ value: null, error }` when that query failed — the page shows "unknown", never green. */
+const checked = { source: Schema.String, checkedAt: Schema.String, error: Schema.optional(Schema.String) }
+export const PlatformOverview = Schema.Struct({
+  users: Schema.Struct({ value: Schema.NullOr(Schema.Struct({ active: Schema.Number, suspended: Schema.Number })), ...checked }),
+  organizations: Schema.Struct({ value: Schema.NullOr(Schema.Number), ...checked }),
+  apps: Schema.Struct({ value: Schema.NullOr(Schema.Number), ...checked }),
+  sessions: Schema.Struct({ value: Schema.NullOr(Schema.Number), ...checked }),
+  keys: Schema.Struct({ value: Schema.NullOr(Schema.Struct({ alg: Schema.NullOr(Schema.String), ageDays: Schema.NullOr(Schema.Number), notBefore: Schema.NullOr(Schema.String) })), ...checked }),
+})
 
 export class CurrentUser extends Context.Service<CurrentUser, {
   readonly id: string
@@ -115,6 +128,8 @@ export class ConsoleGroup extends HttpApiGroup.make("console")
       .annotate(OpenApi.Summary, "Last 200 access-control changes (platform admin)"),
     HttpApiEndpoint.get("orgAudit", "/v1/orgs/:orgId/audit", { params: OrgId, success: Schema.Array(AuditEntry), error: Forbidden })
       .annotate(OpenApi.Summary, "Last 200 changes in one organization (its owners and admins, or platform audit readers)"),
+    HttpApiEndpoint.get("overview", "/v1/admin/overview", { success: PlatformOverview, error: Forbidden })
+      .annotate(OpenApi.Summary, "Platform overview facts: counts, active sessions, newest signing key (auth:platform:read)"),
   )
   .middleware(SessionAuth)
   .annotateMerge(OpenApi.annotations({
