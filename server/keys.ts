@@ -34,30 +34,16 @@ export async function migrateKeys() {
   if (!(await pool.query(`select 1 from signing_key_rsa limit 1`)).rowCount) await addKey(86400, "RS256")
 }
 
-/** Publish a new key of `alg`, eligible for signing `delaySeconds` from now ("rotate key" = 24 h). Returns its kid.
- *  Writes go through the owner-only database function: the runtime role may schedule a delayed key, never an immediate one. */
-export async function addKey(delaySeconds: number, alg: Alg = "ES256", c?: Reader) {
+/** Publish a new key of `alg`, eligible for signing `delaySeconds` from now ("rotate key" = 24 h). Returns its kid. */
+export async function addKey(delaySeconds: number, alg: Alg = "ES256") {
   if (!Number.isFinite(delaySeconds) || delaySeconds < 0) throw new Error("delay must be >= 0 seconds")
   if (!(alg in TABLE)) throw new Error(`unsupported alg ${alg}`)
   const { publicKey, privateKey } = await generateKeyPair(alg, { extractable: true, ...(alg === "RS256" && { modulusLength: 2048 }) })
   const kid = randomUUID()
   const pub = { ...(await exportJWK(publicKey)), kid, alg, use: "sig" }
   const priv = await symmetricEncrypt({ key: secret(), data: JSON.stringify(await exportJWK(privateKey)) })
-  const write = async (w: Reader) => { await w.query(`select noov_write_signing_key($1,$2,$3,$4,$5)`, [alg, kid, pub, priv, delaySeconds]) }
-  const writeFresh = async () => {
-    const client = await pool.connect()
-    try {
-      await client.query("begin")
-      await write(client)
-      await client.query("commit")
-    } catch (e) {
-      await client.query("rollback").catch(() => undefined)
-      throw e
-    } finally {
-      client.release()
-    }
-  }
-  const insert = async () => { if (c) await write(c); else await writeFresh() }
+  const insert = () => pool.query(`insert into ${TABLE[alg]} (kid, public_jwk, private_jwk, not_before) values ($1, $2, $3, now() + make_interval(secs => $4))`,
+    [kid, pub, priv, delaySeconds])
   // C10 event map: the RSA insert carries its own event name; the caller's actor stays (none -> trigger refuses).
   await (alg === "RS256" ? asActor({ actor: "", ...actorCtx.getStore(), op: "keys.rsa.created" }, insert) : insert())
   return kid
