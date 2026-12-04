@@ -140,6 +140,13 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     secret still decrypts or produces a valid code.
     The password sign-in of an account cannot be unlinked, and an account that already has an authenticator cannot
     verify a code through that route again.
+    Account security also lets a person rename themselves (`/update-user`, 1–120 characters, email read-only), remove
+    passkeys, unlink Google/Microsoft, list their sessions and sign out one or all others. `/unlink-account` and
+    `/passkey/delete-passkey` refuse (`403 last_sign_in_method`) when nothing else would let the account sign in: another
+    linked account, a passkey, a password, or the email code (only where `/v1/meta` `emailCode` is true). A linked account counts only while its provider
+    is configured on this installation. Without a mail sender, recovery for an account left with no way to sign in is an
+    operator action. Self-service removals need a live session; only `/unlink-account` and `/list-sessions` need a fresh
+    one (signed in within 24 hours).
     Suspension and retrying session cleanup require both user management and session revocation;
     reactivation does not require session revocation. Auth session termination does not confirm delivery
     of logout notifications to connected apps. Operators with MFA can register app-bound clients in
@@ -175,7 +182,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 |---|---|
 | Sign-in | `auth.signup`, `auth.login.succeeded\|failed`, `auth.mfa.challenged\|failed`, `auth.password.reset_requested\|reset`, `auth.email.verified`, `auth.logout`, `auth.stepup` |
 | OAuth | `oauth.consent`, `oauth.code.issued`, `oauth.refresh.reuse_detected`, `oauth.refresh.failed`, `oauth.token.revoked`, `oauth.denied.no_app_access` (all unsampled). Token issuance counts are **metrics**, not audit events, and carry an explicit route-inventory exemption |
-| Sessions | `session.ended`, `session.grant_revoked` |
+| Sessions | `session.end_requested` (with the step-up spend), then `session.ended` or `session.end_failed`; `session.grant_revoked` |
 | Users | `user.created\|updated\|banned\|unbanned\|deleted\|restored` |
 | Orgs | `org.created\|renamed\|reparented\|status_changed\|deleted\|restored`, `org.ceiling.updated` |
 | Members / roles | `member.added\|removed\|role_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |

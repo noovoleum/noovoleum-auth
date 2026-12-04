@@ -84,6 +84,6 @@ check("unregistered permission dropped from token", JSON.stringify(p.permissions
 // 7. audit trail
 const admin = await signIn("admin@noov.test", PW);
 const audit = await (await fetch(`${B}/v1/audit`, { headers: { cookie: admin } })).json();
-check("audit has register + ceiling rows", audit.some((a) => a.what === "register") && audit.some((a) => a.what === "ceiling"), audit.length);
+check("audit has register + ceiling rows", audit.items.some((a) => a.what === "register") && audit.items.some((a) => a.what === "ceiling"), audit.items.length);
 console.log(fail ? `${fail} FAILED` : "ALL PASS");
 process.exit(fail ? 1 : 0);

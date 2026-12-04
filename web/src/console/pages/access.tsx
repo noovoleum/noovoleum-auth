@@ -1,11 +1,12 @@
 import { useEffect, useState, type FormEvent } from "react"
-import { Link } from "@tanstack/react-router"
+import { Link, useNavigate } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { AppIcon } from "@noovoleum/ui"
 import { ArrowUpRight, Mail } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { toast } from "@/components/ui/toast"
 import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
@@ -13,7 +14,7 @@ import { PageHeader, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { metaAtom } from "../data"
 import { Code } from "../sign-in"
-import { directoryDetailQuery, json, path, type Detail, type Row } from "../directory-data"
+import { ApiError, directoryDetailQuery, json, path, type Detail, type Row } from "../directory-data"
 import type { PersonalApp } from "../../../../shared/api.ts"
 
 type App = typeof PersonalApp.Type
@@ -42,17 +43,61 @@ export function MyApps() {
     {query.isPending ? <p role="status">Loading apps…</p> : query.isError ? <p role="alert">{query.error.message}</p> : <AppAccessList apps={query.data.filter((a) => `${a.title} ${a.id}`.toLowerCase().includes(search.trim().toLowerCase()))} />}
   </>
 }
+type Draft = { email: string; name: string }
+function AddUserDialog({ close, review, draft, error }: { close: () => void; review: (draft: Draft) => void; draft?: Draft; error?: string }) {
+  return <Dialog open onOpenChange={(open) => { if (!open) close() }}><DialogContent>
+    <DialogHeader><DialogTitle>Add user</DialogTitle><DialogDescription>Create a passwordless account. The person signs in with a code emailed to this address.</DialogDescription></DialogHeader>
+    <form className="space-y-3" onSubmit={(event) => {
+      event.preventDefault()
+      const form = event.currentTarget, fields = new FormData(form), name = form.elements.namedItem("name") as HTMLInputElement
+      const draft = { email: String(fields.get("email") ?? "").trim().toLowerCase(), name: String(fields.get("name") ?? "").trim() }
+      // The server refuses a blank or control-character name; catch it here, while the draft is still editable.
+      name.setCustomValidity(!draft.name || /[\u0000-\u001f\u007f]/.test(draft.name) ? "Enter a name." : "")
+      if (!form.reportValidity()) return
+      review(draft)
+    }}>
+      <label className="block text-sm font-medium">Email<Input name="email" type="email" required maxLength={254} autoComplete="off" autoFocus defaultValue={draft?.email} className="pointer-coarse:h-11" /></label>
+      <label className="block text-sm font-medium">Name<Input name="name" required maxLength={120} autoComplete="off" defaultValue={draft?.name} className="pointer-coarse:h-11" onInput={(e) => e.currentTarget.setCustomValidity("")} /></label>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11">Continue</Button></div>
+    </form>
+  </DialogContent></Dialog>
+}
+
 export function Directory({ kind }: { kind: "orgs" | "users" }) {
   const me = useMe()
+  const navigate = useNavigate(), cache = useQueryClient()
   const org = kind==="orgs", title = org ? "Organizations" : "Users"
   const [q,setQ] = useState(""), [after,setAfter] = useState("")
-  const [creating,setCreating] = useState(false)
+  const [creating,setCreating] = useState(false), [adding,setAdding] = useState<false | { draft?: Draft; error?: string }>(false)
+  const [action,setAction] = useState<UserAction>()
   const canRead = org ? me.orgRead : me.userRead
+  // Known on, known off, or not known yet (loading, refreshing, failed, field missing): only a settled, explicit
+  // value counts; anything else keeps Add user disabled without claiming email sign-in is off (R-pr66-r3 R1).
+  const meta = useAtomValue(metaAtom), settled = AsyncResult.isSuccess(meta) && !meta.waiting ? meta.value.emailCode : undefined
+  const emailSignIn = settled === true, emailSignInOff = settled === false
   const query = useQuery({ queryKey: ["directory",kind,me.user.id,q,after], enabled: !!canRead, retry: false,
     queryFn: ({signal}) => json<{items: Row[]; next: string | null}>(`${path(kind)}?${new URLSearchParams({q,after})}`,{signal}) })
   return <><PageHeader title={title} description={org ? "Search and manage organizations across the system." : "Find users, memberships, apps and active sessions."}
-    actions={org && me.orgManage && !creating ? <Button onClick={() => setCreating(true)}>Create organization</Button> : null} />
+    actions={org && me.orgManage && !creating ? <Button onClick={() => setCreating(true)}>Create organization</Button> :
+      !org && me.userManage && !adding ? <div className="flex flex-col items-end gap-1">
+        {emailSignInOff && <p id="add-user-off" className="order-last text-right text-sm text-muted-foreground">Adding users needs email sign-in, which is off here.</p>}
+        <Button className="pointer-coarse:h-11" disabled={!emailSignIn} aria-describedby={emailSignInOff ? "add-user-off" : undefined} onClick={() => setAdding({})}>Add user</Button>
+      </div> : null} />
     {creating && org && me.orgManage && <OrgEdit onDone={() => setCreating(false)} />}
+    {!org && adding && <AddUserDialog draft={adding.draft} error={adding.error} close={() => setAdding(false)} review={(draft) => {
+      setAdding(false)
+      setAction({ title: "Add user", url: path(kind), method: "POST", fields: draft,
+        // R-pr66 N1: a refusal about the draft itself goes back to the editable form, draft intact.
+        back: (e) => FIELD_ERRORS.includes(e.code ?? "") ? (setAdding({ draft, error: e.message }), true) : false,
+        description: `Create a passwordless account for ${draft.email}. They can sign in with an email code as soon as it is created.`,
+        onSuccess: ({ id }) => {
+          if (!id) return
+          toast.success(`${draft.email} can now sign in with an email code.`)
+          if (me.userRead) void navigate({ to: "/system/users/$id", params: { id } }) // R-pr66 N2: manage alone cannot read detail
+        } })
+    }} />}
+    {action && <ConfirmUserAction action={action} close={() => setAction(undefined)} refresh={() => cache.invalidateQueries({queryKey:["directory"]})} />}
     {!canRead ? <p role="alert">You don’t have access to this directory.</p> : <>
       <Input type="search" aria-label={`Search ${title.toLowerCase()}`} placeholder={org ? "Search name or slug" : "Search name or email"} value={q} maxLength={100} onChange={(e) => { setQ(e.target.value); setAfter("") }} className="max-w-xs" />
       {query.isPending ? <p role="status">Loading…</p> : query.isError ? <p role="alert">{query.error.message}</p> : query.data.items.length ? <ul className="divide-y rounded-lg border">
@@ -126,7 +171,11 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </form>
 }
-type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, boolean>; description: string }
+type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: React.ReactNode; session?: boolean
+  onSuccess?: (result: { id?: string }) => void
+  /** Takes over a refusal (returns true): the confirmation closes without showing it. */
+  back?: (error: Error & { code?: string }) => boolean }
+const FIELD_ERRORS = ["invalid_email", "invalid_name", "email_taken"]
 type Method = "totp" | "email"
 /** The code that POST /v1/step-up/email-code mails to the signed-in user: to confirm one critical action, or (`enroll`)
  *  to add an authenticator on an account with no password. Send, then a 30 s countdown before Resend. */
@@ -154,7 +203,7 @@ export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail:
 }
 /** Critical actions (CONSOLE §3): the operator proves it is them with an authenticator code or a code mailed to their
  *  own address, carried in the action request itself. There is no password. */
-function ConfirmUserAction({ action, close, refresh }: { action: UserAction; close: () => void; refresh: () => Promise<unknown> }) {
+export function ConfirmUserAction({ action, close, refresh, refreshConflict }: { action: UserAction; close: () => void; refresh: () => Promise<unknown>; refreshConflict?: () => Promise<unknown> }) {
   const me = useMe()
   const meta = useAtomValue(metaAtom)
   const email = AsyncResult.isSuccess(meta) && !!meta.value.emailCode
@@ -168,15 +217,37 @@ function ConfirmUserAction({ action, close, refresh }: { action: UserAction; clo
   const run = async (fallback: string, f: () => Promise<void>) => {
     if (busy) return
     setBusy(true); setError("")
-    try { await f() } catch (e) { setError(e instanceof Error ? e.message : fallback); setAttempt((n) => n + 1) }
+    try { await f() } catch (e) {
+      if (action.session && e instanceof ApiError) {
+        const terminal = e.status === 404 ? "This session already ended"
+          : e.code === "current" ? "You can’t end the session you’re using here."
+          : e.code === "protected_user" ? "This session belongs to a protected user."
+          : ""
+        if (terminal) {
+          toast.info(terminal)
+          await refresh().catch(() => {})
+          close()
+          return
+        }
+        if (e.code === "session_changed") {
+          await (refreshConflict?.() ?? refresh()).catch(() => {})
+          setError("The affected apps changed. Review them, then try again.")
+          setAttempt((n) => n + 1)
+          return
+        }
+      }
+      setError(e instanceof Error ? e.message : fallback); setAttempt((n) => n + 1)
+    }
     finally { setBusy(false) }
   }
   const send = () => run("Could not send the code.", mail.send)
   const confirm = (code: string) => run("Could not complete the action.", async () => {
-    const result = await json<{ok: boolean; failed?: number}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, method, code })})
+    const result = await json<{ok: boolean; failed?: number; id?: string}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, method, code })})
+      .catch((e: Error & { code?: string }) => { if (action.back?.(e)) { close(); return null } throw e })
+    if (!result) return
     await refresh()
     if (!result.ok) setError("Some sessions could not be ended. Check the current state before retrying.")
-    else close()
+    else { close(); action.onSuccess?.(result) }
   })
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
     <DialogHeader><DialogTitle>{action.title}</DialogTitle><DialogDescription>{action.description}</DialogDescription></DialogHeader>
@@ -240,7 +311,7 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
     {org ? <section><h2 className="font-semibold">Custom roles</h2><p className="text-sm text-muted-foreground">{item.roles?.join(", ") || "None."}</p></section> : <>
       <section className="space-y-2"><h2 className="font-semibold">App access</h2><AppAccessList apps={item.apps ?? []} /></section>
       {me.sessionRead && item.sessions && <section className="space-y-2"><h2 className="font-semibold">Active sessions</h2>{item.sessions.length ? <ul className="divide-y rounded-lg border">{item.sessions.map((s)=><li key={s.id} className="px-4 py-2 text-sm"><span>Started {new Date(s.created_at).toLocaleString()}</span><span className="block text-xs text-muted-foreground">Expires {new Date(s.expires_at).toLocaleString()}</span>
-        {me.sessionRevoke && !item.protected_user && <Button size="sm" variant="outline" className="mt-2" onClick={()=>setAction({title:`End session for ${item.name}`,url:`${path(kind,id)}/sessions/${encodeURIComponent(s.id)}`,method:"POST",description:"Ends this Auth session. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire."})}>End session</Button>}</li>)}</ul> : <p className="text-sm text-muted-foreground">None.</p>}</section>}
+        {me.sessionRevoke && !item.protected_user && <Button size="sm" variant="outline" className="mt-2" onClick={()=>setAction({title:`End session for ${item.name}`,url:`${path(kind,id)}/sessions/${encodeURIComponent(s.id)}`,method:"POST",description:"Ends this Auth session. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire.",session:true})}>End session</Button>}</li>)}</ul> : <p className="text-sm text-muted-foreground">None.</p>}</section>}
     </>}
   </>
 }

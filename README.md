@@ -51,7 +51,7 @@ Effective permissions in a token = member's roles ∩ registered catalog ∩ org
 - **Org ceiling** (platform admin only): what an org may ever grant. `PUT /v1/orgs/<id>/ceiling` (`{"permissions":{…}}`) or `node dist/server/server/cli.js ceiling <slug> '<json>'`; `{"*":["*"]}` for the Noovoleum org.
 - **Roles** are per-org data (Better Auth dynamic access control): `/api/auth/organization/{create,update,delete,list}-role`. Writes outside the catalog → 400, outside the ceiling → 403, above the editor's own permissions → 403 (Better Auth).
 - **Tokens**: `orgs: [{id, slug, name, kind, parent_id, path, scope, roles, permissions}]`; `permissions` only for the app whose audience the token is for. Edits apply at next refresh.
-- **Console** at `/` (org overview, members, roles, ceiling, registered apps, audit). Audit: `GET /v1/audit` (platform admin).
+- **Console** at `/` (org overview, members, roles, ceiling, registered apps, audit). Audit: `GET /v1/audit` (platform admin) returns a keyset page `{items,next}` rather than a bare array; use `next` as the opaque `before` cursor for following pages.
 - `sh acl-smoke.sh` runs a fresh Postgres + server + 13 checks (`KEEP=1` leaves it up).
 
 ## Stack and layout
@@ -77,7 +77,7 @@ Contract tags (`contract-vX.Y.Z`) describe wire compatibility and never publish 
 See [foundation and release holds](contract/NONPROD-FOUNDATION.md). Bun 1.4.5 builds
 standalone Node 24 server/CLI and web assets. The container runs as `node`.
 `DB_POOL_MAX` defaults to 10 and accepts integers 1–100; the planned nonprod runtime
-uses 2 plus one dedicated LISTEN connection. Owner migrations use pool 1 while runtime is quiesced.
+uses 2 plus one dedicated LISTEN connection plus up to 2 discovery connections (`/v1/meta`), so 5 per replica. Owner migrations use pool 1 while runtime is quiesced.
 
 No development runtime is permitted on Terminus;
 fxbuilder/fxcompute remain suspended. Existing private runtime configuration must

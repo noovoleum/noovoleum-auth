@@ -1,0 +1,145 @@
+"""Platform overview (AUTH-8, CONSOLE §2 page 1) against the built SPA with synthetic HTTP fixtures.
+
+Covers the System nav's first item (capability-gated), the /system/overview fact tiles including the
+C15 "unknown" state, the ⌘K palette entry, and the permission notice without `auth:platform:read`.
+Screenshots are synthetic-fixture renders.
+"""
+import json
+import os
+from datetime import datetime, timezone
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+
+class Site(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if not Path(urlsplit(self.path).path).suffix:
+            self.path = "/index.html"
+        return super().do_GET()
+
+    def log_message(self, *_):
+        pass
+
+
+web = Path(os.environ.get("AUTH_WEB", "dist/web")).resolve()
+assert (web / "index.html").is_file(), "Build the Auth web bundle first"
+screenshots = os.environ.get("AUTH_SCREENSHOTS")
+if screenshots:
+    Path(screenshots).mkdir(parents=True, exist_ok=True)
+
+CHECKED = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+ORGS = [
+    {"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": ["nexus:box:read"]},
+    {"id": "bangchak", "slug": "bangchak", "name": "Bangchak Partners", "role": "member", "permissions": []},
+]
+
+
+def me(platform_read=True):
+    base = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": True}, "orgs": ORGS,
+            "platformOwner": True, "appRead": True, "appManage": True, "settingsRead": True, "auditRead": True, "orgRead": True,
+            "orgManage": True, "userRead": True, "sessionRead": True}
+    return {**base, "platformRead": platform_read} if platform_read else base
+
+
+def overview():
+    tile = lambda value, **extra: {"value": value, "source": "database", "checkedAt": CHECKED, **extra}
+    return {
+        "users": tile({"active": 412, "suspended": 7}),
+        "organizations": tile(23),
+        "apps": tile(3),
+        "sessions": tile(None, error="Source unavailable"),  # C15: unknown, never green
+        "keys": tile({"alg": "RS256", "ageDays": 12, "notBefore": "2026-11-20T00:00:00Z"}),
+    }
+
+
+with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
+    Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    with sync_playwright() as pw, pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH")) as browser:
+        for width, theme in [(1440, "light"), (1440, "dark"), (390, "light"), (390, "dark")]:
+            phone = width < 800
+            context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
+            page = context.new_page()
+            page.set_default_timeout(5000)
+            page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
+            errors = []
+            page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
+
+            def fixture(pattern, body, status=200):
+                page.route(pattern, lambda r: r.fulfill(status=status, json=body))
+
+            fixture("**/api/auth/**", None)
+            fixture("**/v1/me/apps", [{"id": "nexus", "title": "Nexus", "href": "https://nexus.example"}])
+            fixture("**/v1/meta", {"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "ssoProvider": "authentik",
+                                   "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
+            fixture("**/v1/setup", {"code": "not_found"}, 404)
+            fixture("**/v1/admin/overview", overview())
+            page.route("**/v1/me", lambda r: r.fulfill(json=me(True)))
+
+            def shot(name):
+                page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running')")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
+                if screenshots:
+                    page.screenshot(path=f"{screenshots}/synthetic-{name}-{width}-{theme}.png", animations="disabled")
+
+            def open_sidebar():
+                if phone:
+                    page.get_by_role("button", name="Toggle Sidebar").first.click()
+                    expect(page.get_by_role("dialog", name="Sidebar")).to_be_visible()
+                return page.get_by_role("dialog", name="Sidebar") if phone else page.locator("[data-slot=sidebar-container]")
+
+            def close_sidebar():
+                if phone:
+                    page.keyboard.press("Escape")
+                    expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
+
+            # 1. Nav: Platform overview first in the System group when the capability is present.
+            page.goto(origin + "/")
+            expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
+            nav = open_sidebar()
+            system_items = nav.locator("[data-sidebar=group]").last.locator("[data-sidebar=menu-button]").all_inner_texts()
+            assert [s.strip() for s in system_items] == ["Platform overview", "Users", "Organizations", "Sessions", "Applications", "Audit log", "Settings"], system_items
+            expect(nav.get_by_role("link", name="Platform overview")).to_have_attribute("href", "/system/overview")
+
+            # 2. The page: fact tiles with source + checked footnotes, and the C15 unknown tile.
+            nav.get_by_role("link", name="Platform overview").click()
+            expect(page).to_have_url(origin + "/system/overview")
+            expect(page.get_by_role("heading", name="Platform overview", exact=True)).to_be_visible()
+            expect(page.get_by_text("412", exact=True)).to_be_visible()
+            expect(page.get_by_text("7 suspended", exact=True)).to_be_visible()
+            expect(page.get_by_text("23", exact=True)).to_be_visible()
+            expect(page.get_by_text("RS256", exact=True)).to_be_visible()
+            expect(page.get_by_text("Newest key 12 days old", exact=False).first).to_be_visible()
+            expect(page.get_by_text("Unknown", exact=True)).to_be_visible()
+            expect(page.get_by_text("Source unavailable", exact=True)).to_be_visible()
+            assert page.get_by_text("database · checked", exact=False).count() == 4, "each healthy tile names its source and check time"
+            assert page.get_by_text("database · unavailable", exact=False).count() == 1, "the failed tile never says checked"
+            close_sidebar()
+            shot("platform-overview")
+
+            # 3. ⌘K palette follows the nav.
+            page.keyboard.press("Control+k")
+            expect(page.get_by_role("dialog").get_by_role("option", name="Platform overview", exact=True)).to_be_visible()
+            page.keyboard.press("Escape")
+
+            # 4. Without the capability: no nav item, and the page refuses.
+            def read_only(r):
+                return r.fulfill(json=me(platform_read=False))
+            page.route("**/v1/me", read_only)
+            page.goto(origin + "/")
+            expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
+            nav = open_sidebar()
+            system_items = nav.locator("[data-sidebar=group]").last.locator("[data-sidebar=menu-button]").all_inner_texts()
+            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Sessions", "Applications", "Audit log", "Settings"], system_items
+            close_sidebar()
+            page.goto(origin + "/system/overview")
+            expect(page.locator("p[role=alert]")).to_contain_text("You don't have permission to view the platform overview")
+            page.unroute("**/v1/me", read_only)
+
+            assert not errors, errors
+            context.close()
+            print(f"PASS platform-overview {width}px {theme}: nav item, tiles, unknown state, palette, permission notice")

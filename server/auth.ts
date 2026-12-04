@@ -8,6 +8,7 @@ import { admin, emailOTP, genericOAuth, jwt, openAPI, organization } from "bette
 import { oauthProvider } from "@better-auth/oauth-provider"
 import { passkey } from "@better-auth/passkey"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
+import { domainToASCII, domainToUnicode } from "node:url"
 import { pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
@@ -73,8 +74,55 @@ const sessionPlugin = {
 
 /** Sign-in codes by email (SIGNIN-V2): on only when a sender is configured. Invite-only: unknown addresses get no email. */
 export const emailFrom = env.AUTH_EMAIL_FROM
-/** Email domains that get the Noovoleum SSO button. Empty = always shown when SSO is configured. */
-export const ssoDomains = list(env.SSO_EMAIL_DOMAINS).map((d) => d.toLowerCase())
+/** Domain policy: ASCII-only. Internationalized names are welcome in their punycode A-label (xn--) form, and an
+ *  xn-- label is accepted only when it is its own canonical ASCII form. Sign-in matching converts the typed domain
+ *  with the same IDNA rules; case folding stays because DNS ignores case. */
+const ASCII_SHAPE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/
+const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+function normalizeDomain(raw: string): string | null {
+  if (/[^\x00-\x7f]/.test(raw)) return null // any non-ASCII input is rejected: use the punycode (xn--) form
+  const domain = raw.trim().toLowerCase()
+  if (!domain) return null
+  if (!ASCII_SHAPE.test(domain) || domain.includes("..") || domain.endsWith(".")) return null
+  const labels = domain.split(".")
+  if (labels.length < 2 || labels.some((label) => !LABEL.test(label))) return null
+  // A last label URL would read as an IPv4 number (all digits, or 0x + hex) is IP-shaped, never a mail domain: sign-in
+  // could never match it, so it is refused here rather than saved.
+  if (/^(?:[0-9]+|0x[0-9a-f]*)$/.test(labels.at(-1)!)) return null
+  if (labels.some((label) => label.startsWith("xn--") && !validALabel(label))) return null
+  return domain
+}
+/** An xn-- label must decode to non-ASCII text that encodes back to exactly itself. Checked by explicit round trip:
+ *  `domainToASCII` alone passes malformed punycode through unchanged on Node 24 (it returned "" on Node 22).
+ *  ponytail: the contract is WHATWG URL-host (UTS #46) acceptance on the pinned Node 24 line, not strict IDNA2008
+ *  (contextual/bidi rules differ, and across Node majors); this only gates which addresses see the SSO button. Use a
+ *  pinned strict IDNA library if a domain list must ever authorize anything. */
+function validALabel(label: string): boolean {
+  const unicode = domainToUnicode(label)
+  return unicode !== label && /[^\x00-\x7f]/.test(unicode) && domainToASCII(unicode) === label
+}
+/** Normalize operator input: ASCII check before any folding, then trim, lowercase, drop duplicates, sort, cap the list. Null means invalid. */
+export function normalizeSsoDomains(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length > 100) return null
+  const out: string[] = []
+  for (const item of value) {
+    if (typeof item !== "string") return null
+    const domain = normalizeDomain(item)
+    if (!domain) return null
+    if (!out.includes(domain)) out.push(domain)
+  }
+  return out.sort()
+}
+/** Email domains that get the Noovoleum SSO button. Empty = always shown when SSO is configured. Normalized once at
+ *  load so the environment list and a PATCHed list share one canonical form; an invalid list refuses to boot,
+ *  failing closed like any other bad environment configuration. */
+export const ssoDomains = (() => {
+  // Non-ASCII is refused on the raw variable, before list() trims: a U+00A0-only token must not boot as "no list".
+  const raw = env.SSO_EMAIL_DOMAINS ?? ""
+  const normalized = /[^\x00-\x7f]/.test(raw) ? null : normalizeSsoDomains(list(raw))
+  if (!normalized) throw new Error("SSO_EMAIL_DOMAINS must be a comma list of ASCII domain names; use the punycode (xn--) form for internationalized names")
+  return normalized
+})()
 let ses: SESv2Client | undefined
 /** One-time codes by email: `sign-in` and the step-up `confirmation` code (engine.ts). True when SES took the message. */
 export const sendCode = (email: string, otp: string, kind: "sign-in" | "confirmation" = "sign-in") =>
@@ -162,7 +210,8 @@ export const auth = betterAuth({
   secret: env.BETTER_AUTH_SECRET,
   database: pool,
   // Better Auth requires verified matching emails on both sides. Do not trust a provider by name.
-  account: { accountLinking: { requireLocalEmailVerified: true } },
+  // allowUnlinkingAll: its last-account rule only counts accounts; guards.ts keepSignIn also counts passkeys and the email code.
+  account: { accountLinking: { requireLocalEmailVerified: true, allowUnlinkingAll: true } },
   user: { async validateUserInfo({ user, source }) {
     if (source.action !== "link-account") return
     // Explicit links already require authentication and Better Auth's same-email check.

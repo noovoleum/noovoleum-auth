@@ -1,4 +1,4 @@
-import { useCallback, useId, useRef, useState, type FormEvent } from "react"
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react"
 import { Link, useBlocker, useNavigate } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
@@ -36,9 +36,12 @@ const Client = Schema.Struct({ app: Schema.String, client_id: Schema.String, aud
   registry_url: Schema.optional(Schema.NullOr(Schema.String)), registry_hash: Schema.optional(Schema.NullOr(Schema.String)),
   registry_fetched_at: Schema.optional(Schema.NullOr(Schema.String)), registry_error: Schema.optional(Schema.NullOr(Schema.String)),
   registry_stale: Schema.optional(Schema.Boolean), registry_diff: Schema.optional(Schema.NullOr(RegistryDiff)),
-  manifest_permissions: Schema.optional(PermissionMap), custom_permissions: Schema.optional(PermissionMap) })
+  manifest_permissions: Schema.optional(PermissionMap), custom_permissions: Schema.optional(PermissionMap),
+  agent_clients: Schema.optional(Schema.Array(Schema.Struct({ client_id: Schema.String, name: Schema.String, redirects: Schema.Array(Schema.String),
+    disabled: Schema.Boolean, created_at: Schema.String, updated_at: Schema.String, registered_by: Schema.NullOr(Schema.String) }))) })
 const Clients = Schema.Struct({ items: Schema.Array(Client) })
 const IssuedClient = Schema.Struct({ app: Schema.String, client_id: Schema.String, client_secret: Schema.String })
+const IssuedAgent = Schema.Struct({ client_id: Schema.String, name: Schema.String, redirects: Schema.Array(Schema.String) })
 const Saved = Schema.Struct({ ok: Schema.Literal(true) })
 const Pulled = Schema.Struct({ ok: Schema.Literal(true), hash: Schema.optional(Schema.NullOr(Schema.String)) })
 const Applied = Schema.Struct({ etag: Schema.String })
@@ -51,6 +54,7 @@ const detailPath = "/applications/clients/$app" as const
 const oauthPath = "/applications/clients/$app/oauth" as const
 const redirectsPath = "/applications/clients/$app/redirects" as const
 const permissionsPath = "/applications/clients/$app/permissions" as const
+const agentsPath = "/applications/clients/$app/agents" as const
 const touch = "max-md:h-11 pointer-coarse:h-11"
 const grid = "grid grid-cols-[minmax(0,1fr)_1.25rem] items-center gap-x-3 px-4 md:grid-cols-[minmax(0,236fr)_minmax(0,300fr)_minmax(0,232fr)_1.5rem]"
 
@@ -138,7 +142,7 @@ function ApplicationsBack({ q }: { q: string }) {
   return <Link to="/applications" search={{ q }} className="rounded-sm text-sm font-medium text-muted-foreground hover:text-foreground">Applications</Link>
 }
 
-type Tab = "overview" | "oauth" | "redirects" | "permissions"
+type Tab = "overview" | "oauth" | "redirects" | "permissions" | "agents"
 type ClientPageProps = { app: string; q: string; tab: Tab }
 
 export function ClientPage(props: ClientPageProps) {
@@ -149,10 +153,14 @@ export function ClientPage(props: ClientPageProps) {
 function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const { appRead, appManage } = useMe()
   const rotation = useRef(false)
+  const sections = useRef<HTMLElement>(null)
   const query = useQuery({ queryKey: [...registryKey, app], queryFn: ({ signal }) => request(Client, app, { signal }), enabled: () => appRead === true && !rotation.current, retry: false, staleTime: 0 })
+  const client = query.data
+  useEffect(() => {
+    sections.current?.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "center" })
+  }, [current, client?.app])
   if (!appRead) return <p role="alert" className="text-sm">You don’t have permission to view applications.</p>
   if (query.isPending) return <Skeleton className="h-40 w-full" aria-label="Loading application" />
-  const client = query.data
   const unavailable = query.error instanceof AppRequestError && [401, 403, 404].includes(query.error.status)
   if (!client || unavailable) return <LoadFailure error={query.error} message="Could not load this application." retry={() => void query.refetch()} />
   const tab = "-mb-px inline-flex min-h-11 shrink-0 items-center border-b-2 border-transparent text-sm text-muted-foreground hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:font-semibold aria-[current=page]:text-foreground"
@@ -160,13 +168,14 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   return <>
     <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm"><ApplicationsBack q={q} /><ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" /><span className="min-w-0 truncate">{client.app}</span></nav>
     <PageHeader title={client.display_name ?? client.app} description={client.display_name && client.display_name !== client.app ? `${client.app} · OAuth client` : "OAuth client"} />
-    <nav aria-label="Application sections" className="flex gap-6 overflow-x-auto border-b">
-      {([[detailPath, "Overview"], [oauthPath, "OAuth"], [redirectsPath, "Redirect URIs"], [permissionsPath, "Permissions"]] as const).map(([to, label]) =>
+    <nav ref={sections} aria-label="Application sections" className="flex gap-6 overflow-x-auto border-b">
+      {([[detailPath, "Overview"], [oauthPath, "OAuth"], [redirectsPath, "Redirect URIs"], [permissionsPath, "Permissions"], [agentsPath, "Agents"]] as const).map(([to, label]) =>
         <Link key={to} to={to} params={{ app }} search={{ q }} activeOptions={{ exact: true }} className={tab}>{label}</Link>)}
     </nav>
     {query.isRefetchError && <LoadFailure error={query.error} message="Could not refresh this application. Retry before making more changes." retry={() => void query.refetch()} />}
     {current === "redirects" ? <Redirects key={app} client={client} canEdit={canEdit} />
       : current === "permissions" ? <Permissions key={app} client={client} canEdit={canEdit} />
+      : current === "agents" ? <Agents key={app} client={client} canEdit={canEdit} />
       : <>{current === "overview" && <dl className="divide-y border-y text-sm">
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)] sm:items-center">
           <dt className="font-medium">Client ID</dt><dd className="flex min-w-0 items-center justify-between gap-2"><code className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{client.client_id}</code><Button variant="outline" size="sm" className={touch} aria-label="Copy client ID" onClick={() => void copy(client.client_id)}>Copy</Button></dd>
@@ -599,6 +608,141 @@ function Redirects({ client, canEdit }: { client: Client; canEdit: boolean }) {
       </div>}
     </div>
   </section>
+}
+
+const loopbackRedirect = (value: string) => {
+  if (!/^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?:[/?]|$)/.test(value)) return false
+  try {
+    const url = new URL(value)
+    return !url.username && !url.password && !value.includes("#") && (url.port === "" || (Number(url.port) >= 1 && Number(url.port) <= 65535))
+  } catch { return false }
+}
+const agentRedirect = (value: string) => httpsUrl(value) || loopbackRedirect(value)
+const checkAgentRedirects = (uris: string[]) => !uris.length ? "Enter at least one redirect URI." : uris.length > 32 ? "Enter at most 32 redirect URIs."
+  : new Set(uris).size !== uris.length ? "Remove duplicate redirect URIs."
+  : uris.some((uri) => !agentRedirect(uri)) ? "Use loopback http URLs on 127.0.0.1 or [::1], or exact HTTPS URLs. localhost, credentials and fragments are not allowed." : undefined
+
+type AgentClient = NonNullable<Client["agent_clients"]>[number]
+
+function Agents({ client, canEdit }: { client: Client; canEdit: boolean }) {
+  const cache = useQueryClient()
+  const id = useId()
+  const formRef = useRef<HTMLFormElement>(null)
+  const [adding, setAdding] = useState(false)
+  const [editing, setEditing] = useState<AgentClient | null>(null)
+  const [issued, setIssued] = useState<typeof IssuedAgent.Type | null>(null)
+  const [redirectDraft, setRedirectDraft] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<{ message: string; field?: "name" | "redirects" }>()
+  const [disableError, setDisableError] = useState<{ client_id: string; message: string }>()
+  const agents = client.agent_clients
+  const draftRedirects = redirectLines(redirectDraft)
+  const draftSet = new Set(draftRedirects)
+  // Compare against the saved row, not the edit-time snapshot, so a redirect another admin added meanwhile also needs the hold.
+  const saved = editing ? agents?.find((x) => x.client_id === editing.client_id) ?? editing : null
+  const removing = saved ? saved.redirects.filter((uri) => !draftSet.has(uri)) : []
+  const refresh = () => Promise.all([cache.invalidateQueries({ queryKey: registryKey }), cache.invalidateQueries({ queryKey: [...registryKey, client.app] })])
+  async function save() {
+    if (!canEdit || busy || !formRef.current) return
+    const form = new FormData(formRef.current)
+    const name = String(form.get("name") ?? "").trim(), redirects = draftRedirects
+    if (!name || name.length > 100) { setError({ field: "name", message: "Enter a name of at most 100 characters." }); return }
+    const invalid = checkAgentRedirects(redirects)
+    if (invalid) { setError({ field: "redirects", message: invalid }); return }
+    setBusy(true); setError(undefined)
+    try {
+      if (editing) {
+        await request(Saved, client.app, { method: "PATCH", body: JSON.stringify({ name, redirects }) }, `/agent-clients/${encodeURIComponent(editing.client_id)}`)
+        setEditing(null); toast.success("Agent client saved"); void refresh()
+      } else {
+        const result = await request(IssuedAgent, client.app, { method: "POST", body: JSON.stringify({ name, redirects }) }, "/agent-clients")
+        setIssued(result); setAdding(false); void refresh()
+      }
+    } catch (e) { setError({ message: appError(e, editing ? "Could not save. Check the name and redirect URIs, then try again." : "Check the name and redirect URIs, then try again.") }) }
+    finally { setBusy(false) }
+  }
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (editing && removing.length) return
+    void save()
+  }
+  async function disableAgent(agent: AgentClient) {
+    if (busy) return
+    setBusy(true); setDisableError(undefined)
+    try {
+      await request(Saved, client.app, { method: "POST", body: "{}" }, `/agent-clients/${encodeURIComponent(agent.client_id)}/disable`)
+      toast.success("Agent client disabled"); void refresh()
+    } catch (e) {
+      const status = e instanceof AppRequestError ? e.status : 0
+      if (status === 404 || status === 409) { await refresh(); return }
+      // Don't await the refetch here: offline it pauses until reconnect and would keep the dialog undismissable.
+      setDisableError({ client_id: agent.client_id, message: appError(e, "Could not disable this agent client. Check the current agent clients before trying again.") })
+      void refresh()
+      throw e
+    } finally { setBusy(false) }
+  }
+  const closeForm = () => { setAdding(false); setEditing(null); setRedirectDraft(""); setError(undefined) }
+  const startEdit = (agent: AgentClient) => {
+    setEditing(agent); setAdding(false); setIssued(null); setRedirectDraft(agent.redirects.join("\n")); setError(undefined)
+    requestAnimationFrame(() => formRef.current?.scrollIntoView({ block: "start" }))
+  }
+  const described = (field: "name" | "redirects") => ({ "aria-invalid": error?.field === field, "aria-describedby": `${id}-${field}-help${error?.field === field ? ` ${id}-error` : ""}` })
+  return <div className="space-y-6">
+    <section className="space-y-3" aria-labelledby={`${id}-intro`}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="max-w-[620px] space-y-1">
+          <h2 id={`${id}-intro`} className="text-[17px] font-semibold">Agent clients</h2>
+          <p className="text-sm text-muted-foreground">Programs that act as a signed-in person in this app: CLIs, editor plugins and MCP clients. Each one is approved here. People sign in to them; they never get more than that person's roles allow.</p>
+        </div>
+        {canEdit && !adding && !editing && !issued && <Button className={touch} onClick={() => { setAdding(true); setRedirectDraft(""); setError(undefined) }}><Plus aria-hidden="true" /> Register agent client</Button>}
+      </div>
+      <div className="rounded-lg border bg-muted/50 px-4 py-3 text-sm text-muted-foreground">Public client, PKCE required, no secret. No machine scopes or sensitive-action approval. Agent clients never use client credentials. Registration is the approval; people are not asked again unless the agent explicitly requests consent.</div>
+    </section>
+    {issued && <section className="max-w-[620px] space-y-4 rounded-lg border p-4" aria-labelledby={`${id}-issued`}>
+      <h2 id={`${id}-issued`} className="text-[17px] font-semibold">Agent client registered</h2>
+      <p className="text-sm text-muted-foreground">There is no secret to copy. Put the client ID in the agent's config; it signs people in through the browser.</p>
+      <dl className="space-y-3 text-sm">
+        <div><dt className="mb-1 font-medium">Name</dt><dd>{issued.name}</dd></div>
+        <div><dt className="mb-1 font-medium">Client ID</dt><dd className="flex items-center gap-2 rounded-md border pl-3"><code className="min-w-0 flex-1 select-all py-2 text-xs [overflow-wrap:anywhere]">{issued.client_id}</code><Button variant="ghost" className={touch} aria-label="Copy agent client ID" onClick={() => void copy(issued.client_id)}>Copy</Button></dd></div>
+      </dl>
+      <div className="flex flex-wrap gap-2"><Button variant="outline" className={touch} onClick={() => setIssued(null)}>Done</Button>{canEdit && <Button variant="outline" className={touch} onClick={() => { setIssued(null); setAdding(true); setRedirectDraft("") }}>Register another</Button>}</div>
+    </section>}
+    {(adding || editing) && <form key={editing?.client_id ?? "new"} ref={formRef} className="max-w-[620px] space-y-5 rounded-lg border p-4" onSubmit={submit} onChange={() => setError(undefined)} aria-labelledby={`${id}-register`}>
+      <h2 id={`${id}-register`} className="text-[17px] font-semibold">{editing ? `Edit ${editing.name}` : "Register agent client"}</h2>
+      <fieldset className="min-w-0 space-y-4" disabled={busy}>
+        <div className="space-y-2"><Label htmlFor={`${id}-name`}>Name</Label><Input id={`${id}-name`} name="name" required maxLength={100} className={touch} placeholder="Noovoleum CLI" defaultValue={editing?.name ?? ""} {...described("name")} />
+          <p id={`${id}-name-help`} className="text-xs text-muted-foreground">Shown to administrators in this list.</p></div>
+        <div className="space-y-2"><Label>Type</Label><p className="pt-1 text-sm">Public client, PKCE required, no secret.</p></div>
+        <div className="space-y-2"><Label htmlFor={`${id}-redirects`}>Redirect URIs</Label><Textarea id={`${id}-redirects`} name="redirects" required spellCheck={false} className="min-h-24 font-mono text-xs" placeholder={"http://127.0.0.1/callback\nhttp://[::1]:4321/callback"} value={redirectDraft} onChange={(event) => setRedirectDraft(event.target.value)} {...described("redirects")} />
+          <p id={`${id}-redirects-help`} className="text-xs text-muted-foreground">Use http://127.0.0.1/… or http://[::1]/…; any port is allowed and everything else must match exactly. Otherwise use exact HTTPS. localhost, fragments and user info are refused.</p></div>
+        <div className="space-y-1"><Label>Access</Label><p className="text-sm text-muted-foreground">User scopes only: openid, profile, email and offline_access. No machine scopes or sensitive-action approval.</p></div>
+      </fieldset>
+      {error && <p id={`${id}-error`} role="alert" className="text-sm text-destructive">{error.message}</p>}
+      <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" className={touch} disabled={busy} onClick={closeForm}>Cancel</Button>{editing && removing.length
+        ? <ConfirmButton key={JSON.stringify([removing, draftRedirects])} mode="hold" destructive className={touch} disabled={busy} label="Save agent client"
+            description={`Removes ${removing.length} redirect URI${removing.length > 1 ? "s" : ""}. Sign-ins to ${removing.length > 1 ? "them" : "it"} stop working.`} onConfirm={save} />
+        : <Button className={touch} disabled={busy}>{busy ? editing ? "Saving…" : "Registering…" : editing ? "Save agent client" : "Register agent client"}</Button>}</div>
+    </form>}
+    <section className="space-y-3" aria-labelledby={`${id}-list`}>
+      <h2 id={`${id}-list`} className="text-[17px] font-semibold">Registered agents{agents ? ` · ${agents.length}` : ""}</h2>
+      {agents === undefined ? <p role="alert" className="rounded-lg border border-destructive/40 px-4 py-6 text-sm text-destructive">Could not load agent clients. The application response did not include their state.</p>
+      : agents.length ? <div className="overflow-hidden rounded-lg border">
+        <div aria-hidden="true" className="hidden h-8 grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)_7rem_12rem] items-center gap-3 bg-muted/60 px-4 text-xs font-semibold text-muted-foreground md:grid"><span>Name</span><span>Client ID</span><span>Redirects</span><span>Status</span><span /></div>
+        <ul aria-label="Agent clients" className="divide-y border-t">
+          {agents.map((agent) => <li key={agent.client_id} className="grid min-h-14 gap-2 px-4 py-3 text-sm md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)_7rem_12rem] md:items-center md:gap-3 md:py-2">
+            <div className="min-w-0"><div className="font-medium [overflow-wrap:anywhere]">{agent.name}</div><div className="text-xs text-muted-foreground">Registered {new Date(agent.created_at).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })}{agent.registered_by ? ` by ${agent.registered_by}` : ""}</div></div>
+            <code className="min-w-0 truncate text-xs text-muted-foreground" title={agent.client_id}>{agent.client_id}</code>
+            <div className="min-w-0 text-xs text-muted-foreground">{agent.redirects.length} redirect{agent.redirects.length === 1 ? "" : "s"}<div className="truncate font-mono" title={agent.redirects[0]}>{agent.redirects[0]}</div></div>
+            <div>{agent.disabled ? <Badge variant="outline" className="bg-muted">Disabled</Badge> : <Badge variant="outline">Enabled</Badge>}</div>
+            <div className="flex flex-wrap gap-2 md:justify-end">{canEdit && !agent.disabled && <><Button variant="outline" size="sm" className={touch} onClick={() => startEdit(agent)}>Edit</Button><ConfirmButton mode="type" destructive size="sm" className={touch} label="Disable…" title={`Disable ${agent.name} permanently?`} confirmText={agent.name} disabled={busy} error={disableError?.client_id === agent.client_id ? disableError.message : undefined}
+              description="Everyone using it is cut off at their next refresh, within 5 minutes. This can't be undone; to bring it back, register a new agent client and people sign in again. A sign-in finishing at this moment may still receive one 5-minute token." onConfirm={() => disableAgent(agent)} /></>}</div>
+          </li>)}
+        </ul>
+      </div> : <p className="rounded-lg border px-4 py-6 text-sm text-muted-foreground">No agent clients registered yet.</p>}
+    </section>
+    {error && !adding && !editing && <p role="alert" className="text-sm text-destructive">{error.message}</p>}
+    <p className="text-xs text-muted-foreground">To cut off one person's agent, end the browser session it came from on the Access page. Disabling here stops it for everyone.</p>
+  </div>
 }
 
 export function RegisterApplication({ q }: { q: string }) {

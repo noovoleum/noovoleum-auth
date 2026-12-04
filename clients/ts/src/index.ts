@@ -169,8 +169,21 @@ export class NoovAuth {
   }
   verifyAccessToken(token:string,audience:string){return verifyAccessToken(token,{issuer:this.#env.NOOV_AUTH_ISSUER!,audience,jwks:this.#config.jwks??new URL(this.#env.NOOV_AUTH_ISSUER!+'/jwks')});}
   async decide(userToken:string,org:string,p:string){return decide(await this.#credentials('/v1/decisions'),userToken,org,p);}
+  /** RFC 9728 §3.1 metadata URL for the exact configured audience, with the well-known path inserted before path and query. */
+  protectedResourceMetadataUrl(audience:string){
+    if(typeof audience!=='string'||!audience||audience.length>2048||audience.includes('#')||/[\u0000-\u0020\u007f\s\\"]/.test(audience))fail('audience');
+    let u:URL;try{u=new URL(audience)}catch{fail('audience')}
+    const authority=audience.replace(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//,'').split(/[/?#]/,1)[0];
+    if(u!.protocol!=='https:'||u!.username||u!.password||authority.includes('@'))fail('audience');
+    return `${u!.origin}/.well-known/oauth-protected-resource${u!.pathname==='/'?'':u!.pathname}${u!.search}`;
+  }
   /** Mount on the RESOURCE server's RFC 9728 well-known route; permissions manifest remains separate. */
-  protectedResourceMetadata(audience:string){if(!uri(audience))fail('audience');return {resource:audience,authorization_servers:[this.#env.NOOV_AUTH_ISSUER!],bearer_methods_supported:['header']};}
+  protectedResourceMetadata(audience:string){this.protectedResourceMetadataUrl(audience);return {resource:audience,authorization_servers:[this.#env.NOOV_AUTH_ISSUER!],bearer_methods_supported:['header']};}
+  /** RFC 9728 §5.1 401 response for this resource server. */
+  unauthorized(audience:string){
+    return new Response(JSON.stringify({type:'about:blank',title:'Unauthorized',status:401,code:'unauthorized',detail:'Invalid bearer token'}),{status:401,headers:{
+      'content-type':'application/problem+json','www-authenticate':`Bearer error="invalid_token", resource_metadata="${this.protectedResourceMetadataUrl(audience)}"`}});
+  }
   /** Instance-local enforcement: current server authority, never grants embedded in an old JWT. */
   async authorize(userToken:string,audience:string,org:string,p:string):Promise<boolean>{
     if(!id(org)||!permission(p))fail('authorization_input');

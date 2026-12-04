@@ -1,16 +1,28 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
-import { auth, emailFrom, sendCode } from "./auth.ts"
+import { auth, emailFrom, sendCode, ssoEnabled } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
-import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES, roleTokens } from "./acl.ts"
-import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
+import { cleanRedirect, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
 import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
+import { SSO_DOMAINS_KEY, normalizeSsoDomains, securitySettings, writeSsoDomains } from "./settings.ts"
 import { PNG } from "pngjs"
+import { z } from "zod"
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/
+const INSTANT_US = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.\d{6}Z$/
+const validInstantUs = (value: string) => {
+  const m = INSTANT_US.exec(value)
+  if (!m) return false
+  const [year, month, day, hour, minute, second] = m.slice(1).map(Number)
+  if (year! < 1000) return false
+  const t = new Date(Date.UTC(year!, month! - 1, day, hour, minute, second))
+  return t.getUTCFullYear() === year && t.getUTCMonth() === month! - 1 && t.getUTCDate() === day
+    && t.getUTCHours() === hour && t.getUTCMinutes() === minute && t.getUTCSeconds() === second
+}
 const APP = /^[a-z][a-z0-9_-]{1,31}$/
 const PERM = /^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$/
 const err = (s: number, code: string): never => { throw new ManifestError(s, code) }
@@ -88,8 +100,8 @@ const pinnedRole = async (c: Reader, user: string) => {
 // One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
 // POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
 // step-up token or a trusted-device cookie.
-const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage"]
-async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown) {
+const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage"]
+export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown) {
   const permissions = Array.isArray(required) ? required : [required]
   const authorized = async (c: Reader) => {
     const actual = await platformPermissions(actor,c)
@@ -217,13 +229,93 @@ async function mailStepUpCode(r: Request) {
 }
 
 async function endSessions(tokens: string[]) {
-  // Provider hooks run outside the ACL lock; they can perform network I/O.
+  // Provider hooks run outside the ACL lock; they can perform network I/O. A hook can also fail after the row is gone,
+  // so a caught failure is a failure only when the browser session is still there. Provider error text is never
+  // returned or persisted: it can carry query or credential fragments.
   let failed=0
   for (const token of tokens) {
     try { await auth.api.noovEndSession({body:{token}}) }
-    catch { failed++ }
+    catch {
+      let remains = true
+      try { remains = !!(await pool.query(`select 1 from session where token=$1`, [token])).rowCount } catch { remains = true }
+      if (remains) failed++
+    }
   }
   return {ok: failed===0, failed}
+}
+
+type SessionApp = { id: string; title: string; client_id: string; expires_at: Date | null; grant_ids: string[] }
+/** Live OAuth grants hanging off browser sessions, keyed by session id. Generic clients keep their client id as the label. */
+async function sessionApps(c: Reader, sids: string[]) {
+  const map = new Map<string, SessionApp[]>()
+  if (!sids.length) return map
+  const { rows } = await c.query<SessionApp & { session_id: string }>(`
+    select x.session_id, coalesce(a.app,x.client_id) id,
+      coalesce(a.display_name_override,a.manifest->>'display_name',a.app,x.client_id) title,
+      x.client_id, max(x.expires_at) expires_at, array_agg(x.grant_id order by x.grant_id) grant_ids
+    from (
+      select id grant_id, "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at from "oauthRefreshToken"
+      where "sessionId" = any($1::text[]) and revoked is null and ("expiresAt" is null or "expiresAt" > now())
+      union all
+      select id grant_id, "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at from "oauthAccessToken"
+      where "sessionId" = any($1::text[]) and revoked is null and ("expiresAt" is null or "expiresAt" > now())
+    ) x
+    left join acl_app a on a.client_id = x.client_id
+    group by x.session_id, x.client_id, a.app, a.display_name_override, a.manifest
+    order by x.session_id, title`, [sids])
+  for (const row of rows) {
+    const { session_id, ...app } = row
+    map.set(session_id, [...(map.get(session_id) ?? []), app])
+  }
+  return map
+}
+
+/** The one console path that ends a browser session by row id. `userId` is present only on the older per-user URL;
+ *  the platform sessions page reaches the same checks with the session id alone. */
+async function revokeSession(actor: string, operatorSid: string, userId: string | null, sid: string, method: unknown, code: unknown, expectedInput: unknown) {
+  if (expectedInput !== undefined && (!Array.isArray(expectedInput) || expectedInput.length > 200
+    || expectedInput.some((id) => typeof id !== "string" || id.length < 1 || id.length > 128))) return err(400, "invalid_request")
+  const expected = expectedInput === undefined ? null : [...expectedInput as string[]].sort()
+  // Capability first: without it every target answers the same 403, so session ids cannot be probed (r2 N1).
+  if (!await readSnapshot(async (c) => (await platformPermissions(actor, c)).includes("auth:session:revoke"))) return err(403, "forbidden")
+  const inspect = async (c: Reader) => {
+    const params = userId ? [sid, userId] : [sid]
+    const { rows: [row] } = await c.query<{ token: string; user_id: string }>(
+      `select token,"userId" user_id from session where id=$1${userId ? ` and "userId"=$2` : ""} and "expiresAt">clock_timestamp()`, params)
+    if (!row) return err(404, "not_found")
+    if (actor === row.user_id) return err(409, "current")
+    if (hasStaffRole((await pinnedRole(c, row.user_id))?.role ?? "")) return err(403, "protected_user")
+    const apps = (await sessionApps(c, [sid])).get(sid) ?? []
+    const grants = apps.flatMap((app) => app.grant_ids).sort()
+    if (expected && (expected.length !== grants.length || expected.some((id, index) => id !== grants[index]))) return err(409, "session_changed")
+    return { row, apps }
+  }
+  // Existence, freshness, ownership, staff protection and the shown grant set are all refusals of the target, so they
+  // are decided before a code or one of the operator's five attempts is spent. The locked recheck below catches a race.
+  await readSnapshot(inspect)
+  const verify = await stepUp(actor, operatorSid, "auth:session:revoke", method, code)
+  const target = await transaction(async (c) => {
+    await verify(c)
+    const current = await inspect(c)
+    // CONSOLE §2 row 8 is stricter than the provider default: offline_access belongs to the browser session here.
+    // Mark the refresh rows before deletion nulls their sessionId; the provider delete hook handles access rows.
+    await c.query(`update "oauthRefreshToken" set revoked=clock_timestamp() where "sessionId"=$1 and revoked is null`, [sid])
+    // The intent commits with the proof spend, so a provider delete whose outcome row is lost still leaves a durable
+    // trace: an end_requested with no ended/end_failed after it reads as "outcome unknown".
+    await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.end_requested",
+      JSON.stringify({ sessionId: sid, userId: current.row.user_id, apps: current.apps.map((app) => app.id) })])
+    return current
+  })
+  const detail = { sessionId: sid, userId: target.row.user_id, apps: target.apps.map((app) => app.id) }
+  const ended = await endSessions([target.row.token])
+  if (!ended.ok) {
+    await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.end_failed", JSON.stringify(detail)])
+    return err(502, "end_failed")
+  }
+  // The provider delete performs network I/O and cannot join the ACL transaction, so the truthful success row follows it.
+  await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.ended", JSON.stringify(detail)])
+  // The body, not a Response: each route returns reply(…) itself, the success shape the route inventory checker reads.
+  return { ok: true, failed: 0 }
 }
 async function policyAdmin(user: string, org: string, c: Reader) {
   if (!await activeUser(user,c)) return err(403,"forbidden")
@@ -234,6 +326,20 @@ async function policyAdmin(user: string, org: string, c: Reader) {
 }
 const auditMember = (c: Reader, actor: string, what: string, detail: Record<string, unknown>) =>
   c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, what, JSON.stringify(detail)])
+const MEMBER_ROLE = /^[a-z][a-z0-9_-]{0,63}$/
+const MEMBER_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const reservedMemberRole = (role: string) => role === "owner" || role.toLowerCase().startsWith("platform_")
+const memberRoleName = (role: unknown) => {
+  if (typeof role !== "string" || !MEMBER_ROLE.test(role)) return err(400, "invalid_role")
+  if (reservedMemberRole(role)) return err(400, "invalid_role")
+  return role
+}
+const assignableMemberRole = async (c: Reader, org: string, role: unknown) => {
+  const name = memberRoleName(role)
+  if (["admin", "member"].includes(name)) return name
+  if (!(await c.query(`select 1 from "organizationRole" where "organizationId"=$1 and role=$2`, [org, name])).rowCount) return err(400, "invalid_role")
+  return name
+}
 const safeURL = (s: unknown) => {
   if (typeof s !== "string" || s.length > 2048) return err(400, "invalid_url")
   let u: URL
@@ -249,6 +355,45 @@ const launchUrl = (v: unknown) => {
 const redirects = (v: unknown) => {
   if (!Array.isArray(v) || v.length > 32) return err(400, "invalid_redirects")
   return [...new Set(v.map(safeURL))]
+}
+const AGENT_SCOPES = ["openid", "profile", "email", "offline_access"]
+const agentName = (v: unknown) => {
+  if (typeof v !== "string" || !v.trim() || v.length > 100 || /[\u0000-\u001f\u007f]/.test(v)) return err(400, "invalid_name")
+  return v.trim()
+}
+/** OIDC-PARITY C5: loopback http on literal 127.0.0.1/[::1] with any valid port, or exact HTTPS. */
+const agentRedirect = (v: unknown) => {
+  const uri = cleanRedirect(v)
+  if (!uri) return err(400, "invalid_redirect_uri")
+  if (uri.startsWith("https://")) return uri
+  if (!stripLoopbackRedirectPort(uri)) return err(400, "invalid_redirect_uri")
+  return uri
+}
+const agentRedirects = (v: unknown) => {
+  if (!Array.isArray(v) || !v.length || v.length > 32) return err(400, "invalid_redirects")
+  const unique = [...new Set(v.map(agentRedirect))]
+  if (unique.length !== v.length) return err(400, "invalid_redirects")
+  return unique
+}
+const agentFields = `c."clientId" client_id,c.name,c."redirectUris" redirects,coalesce(c.disabled,false) disabled,
+  c."createdAt" created_at,c."updatedAt" updated_at,
+  (select case when u.name like '%@%' or u.name=u.id or lower(u.name)=lower(u.email) then null else u.name end
+    from "user" u where u.id=c."userId") registered_by` // #76 owner decision: the display name; null once the user is gone, and null when the stored name is email-shaped or the id (R-pr84 B2)
+const agentClients = async (c: Reader, app: string) => (await c.query(
+  `select ${agentFields} from "oauthClient" c where c.metadata->>'noovAgentClient'=$1 order by c."createdAt",c."clientId"`, [app])).rows
+const agentRow = async (c: Reader, app: string, clientId: string) => (await c.query(
+  `select ${agentFields} from "oauthClient" c where c.metadata->>'noovAgentClient'=$1 and c."clientId"=$2 for update`, [app, clientId])).rows[0]
+/** Pre-approved public native client for a person-operated agent. Exactly one application resource; never a secret. */
+async function provisionAgentClient(c: Reader, user: string, app: string, audience: string, b: Record<string, any>) {
+  if (Object.keys(b).some((k) => !["name", "redirects"].includes(k))) return err(400, "invalid_request")
+  const name = agentName(b.name), rs = agentRedirects(b.redirects)
+  if (!(await c.query(`select 1 from "oauthResource" where identifier=$1 and not coalesce(disabled,false)`, [audience])).rowCount) return err(409, "resource_disabled")
+  const id = randomUUID()
+  await c.query(`insert into "oauthClient"(id,"clientId","clientSecret","userId",name,"redirectUris","postLogoutRedirectUris",scopes,"clientCredentialsScopes","grantTypes","responseTypes","tokenEndpointAuthMethod","requirePKCE","skipConsent","enableEndSession",disabled,"applicationType","dpopBoundAccessTokens",metadata,"createdAt","updatedAt")
+    values($1,$1,null,$2,$3,$4,'[]',$5,'[]',$6,'["code"]','none',true,true,true,false,'native',false,$7,now(),now())`,
+    [id,user,name,JSON.stringify(rs),JSON.stringify(AGENT_SCOPES),JSON.stringify(["authorization_code","refresh_token"]),JSON.stringify({noovAgentClient:app})])
+  await c.query(`insert into "oauthClientResource"(id,"clientId","resourceId","createdAt") values($1,$2,$3,now())`, [randomUUID(), id, audience])
+  return { client_id: id, name, redirects: rs }
 }
 
 /** Shared CLI/HTTP onboarding: caller holds revision lock; no partial resource/client/binding. */
@@ -275,6 +420,10 @@ export async function provisionApp(c: Reader,user: string,app: string,b: Record<
 export const provisionAppFromCLI = (user: string,app: string,b: Record<string,any>) => transaction((c)=>provisionApp(c,user,app,b))
 
 async function consumer(r: Request, parts: string[], u: URL) {
+  // R-pr84 B1: the forward runs before engine's empty-segment guard (the route checker pins that prologue), so the
+  // machine routes apply #66's refusal themselves, first, before any token check: `authorization/` or `changes/` is 404.
+  // Same raw-path test as engine's guard: a runtime condition the route checker accepts (a call on `parts` is not).
+  if (/(^|\/)(\/|$)/.test(u.pathname.slice("/v1/engine/".length))) return err(404, "not_found")
   const machine = /^Bearer\s+(\S+)$/i.exec(r.headers.get("authorization") ?? "")?.[1] ?? ""
   const client = await verifyMachineToken(machine, `${origin}/v1/decisions`, "decisions")
   if (!client) return err(401, "unauthorized")
@@ -331,9 +480,11 @@ async function consumer(r: Request, parts: string[], u: URL) {
   })
 }
 
-/** The engine actions that carry a step-up code: ending a session, the developer toggle, suspend and reactivate. */
-const stepUpRoute = (method: string, p: string[]) => p[0] === "users" && ((method === "POST" && p.length === 4 && p[2] === "sessions")
-  || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer"))))
+/** The engine actions that carry a step-up code: adding a user, ending a session, the developer toggle, suspend/reactivate and security settings. */
+const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((method === "POST" && (p.length === 1 || (p.length === 4 && p[2] === "sessions")))
+  || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer")))))
+  || (p[0] === "sessions" && method === "POST" && p.length === 3 && p[2] === "end")
+  || (p[0] === "settings" && method === "PATCH" && p.length === 1)
 
 export async function engine(r: Request) {
   const cookies: string[] = []
@@ -344,6 +495,10 @@ export async function engine(r: Request) {
   try {
     const u = new URL(r.url), p = u.pathname.slice("/v1/engine/".length).split("/").map(decodeURIComponent)
     if (["authorization", "changes"].includes(p[0]!)) return await consumer(r, p, u)
+    // R-pr66 M1: `users/` would dodge stepUpRoute (no renewal) yet reach the create branch; refuse before any lookup.
+    // A runtime test on the raw path after the forward: the shape the route-inventory checker (contract/build/engine-dispatch.ts)
+    // accepts. Matches exactly when a segment of p is empty (leading, doubled or trailing slash, or no path at all).
+    if (/(^|\/)(\/|$)/.test(u.pathname.slice("/v1/engine/".length))) return err(404, "not_found")
     // Cookie writes are same-origin only; no ambient cross-site CSRF or proxy-origin guessing. Checked before the session
     // lookup. A step-up action looks at its session read-only, so it never renews or removes the session it checks
     // (r1 #5); every other route keeps the provider's own lookup, which renews a session that is due (r2 C2: a console
@@ -392,6 +547,48 @@ export async function engine(r: Request) {
           })
         })
       }
+      if (p[0] === "settings" && p.length === 1) {
+        if (r.method === "GET") return readSnapshot(async (c) => {
+          if (!await platformCapability(s.userId,"auth:settings:read",c)) return err(403,"forbidden")
+          return reply({ items: await securitySettings(c), readAt: new Date().toISOString() })
+        })
+        if (r.method !== "PATCH") return err(404,"not_found")
+        // Validate the setting, the value and the expected list before step-up: a bad request must never spend a code or an attempt.
+        if (Object.keys(b).some((k) => !["key","value","expected","method","code"].includes(k))) return err(400,"invalid_request")
+        if (b.key !== SSO_DOMAINS_KEY) return err(400,"invalid_setting")
+        const value = normalizeSsoDomains(b.value)
+        if (!value) return err(400,"invalid_setting_value")
+        const expected = normalizeSsoDomains(b.expected)
+        if (!expected) return err(400,"invalid_setting_value")
+        // Capability before any value read. The remaining race — manage revoked between this snapshot and the value
+        // reads — is accepted: it can produce a stale admission decision but can never authorise a write, because the
+        // step-up closure re-checks the permission under the lock before anything is spent or written.
+        if (!await platformCapability(s.userId,"auth:settings:manage")) return err(403,"forbidden")
+        // Decide before step-up, so a conflict or a no-op costs no attempt and no proof. The read happens outside the
+        // lock: a race here only moves the decision to the locked re-check below, never weakens it.
+        const configured = async (c: Reader) => (await securitySettings(c)).find((item) => item.key === SSO_DOMAINS_KEY)?.configured as string[] | undefined
+        const outside = await readSnapshot(configured)
+        if (outside !== undefined) {
+          if (JSON.stringify(outside) !== JSON.stringify(expected)) throw new ManifestError(409, "setting_changed", "setting_changed", { current: outside })
+          if (JSON.stringify(outside) === JSON.stringify(value)) return reply({ unchanged: true })
+        }
+        if (!ssoEnabled) return err(409,"sso_disabled")
+        const verify = await stepUp(s.userId,s.id,"auth:settings:manage",b.method,b.code)
+        return transaction(async (c) => {
+          const before = await configured(c)
+          if (before === undefined) return err(404,"not_found")
+          // Re-check both decisions under the lock. Equality first: a concurrent operator may have applied this very
+          // edit — then there is nothing to write and nothing to audit, and the proof stays unspent. An attempt
+          // charged by the step-up verification that already ran is accepted in this race window.
+          if (JSON.stringify(before) === JSON.stringify(value)) return reply({ unchanged: true })
+          if (JSON.stringify(before) !== JSON.stringify(expected)) throw new ManifestError(409, "setting_changed", "setting_changed", { current: before })
+          await verify(c)
+          await writeSsoDomains(c,`user:${s.userId}`,value)
+          await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`,
+            [`user:${s.userId}`,"settings.updated",JSON.stringify({ key: SSO_DOMAINS_KEY, before, after: value })])
+          return reply({ ok:true })
+        })
+      }
       if (p[0] === "apps") {
         if (!await platform(s.userId, pool,r.method==="GET")) return err(403, "forbidden")
         const app = p[1]
@@ -423,6 +620,45 @@ export async function engine(r: Request) {
         }
         if (p[2] === "custom-permissions" && p.length === 3 && r.method === "PUT")
           return reply(await setCustomPermissions(app,s.userId,b,(c) => platform(s.userId,c)))
+        if (p[2] === "agent-clients") {
+          const clientId = p[3]
+          if (clientId !== undefined && !ID.test(clientId)) return err(400, "invalid_client")
+          if (p.length === 3 && r.method === "POST") {
+            return asActor({ actor: `user:${s.userId}`, userId: s.userId, op: "oauth.client.agent.created" }, () => transaction(async (c) => {
+              if (!await platform(s.userId,c)) return err(403,"forbidden")
+              const a = (await c.query(`select audience from acl_app where app=$1 and client_id is not null for update`, [app])).rows[0]
+              if (!a) return err(404,"not_found")
+              return reply(await provisionAgentClient(c,s.userId,app,a.audience,b),201)
+            }))
+          }
+          if (!clientId) return err(404,"not_found")
+          if (p.length === 4 && r.method === "PATCH") {
+            if (Object.keys(b).some((k) => !["name","redirects"].includes(k)) || !Object.keys(b).length) return err(400,"invalid_request")
+            const name = "name" in b ? agentName(b.name) : undefined
+            const rs = "redirects" in b ? agentRedirects(b.redirects) : undefined
+            return asActor({ actor: `user:${s.userId}`, userId: s.userId, op: "oauth.client.agent.updated" }, () => transaction(async (c) => {
+              if (!await platform(s.userId,c)) return err(403,"forbidden")
+              const row = await agentRow(c,app,clientId)
+              if (!row) return err(404,"not_found")
+              if (row.disabled) return err(409,"client_disabled")
+              await c.query(`update "oauthClient" set name=coalesce($3,name),"redirectUris"=coalesce($4,"redirectUris"),"updatedAt"=now() where "clientId"=$1 and metadata->>'noovAgentClient'=$2`,
+                [clientId,app,name ?? null,rs ? JSON.stringify(rs) : null])
+              return reply({ ok:true })
+            }))
+          }
+          if (p.length === 5 && p[4] === "disable" && r.method === "POST") {
+            if (Object.keys(b).length) return err(400,"invalid_request")
+            return asActor({ actor: `user:${s.userId}`, userId: s.userId, op: "oauth.client.agent.disabled" }, () => transaction(async (c) => {
+              if (!await platform(s.userId,c)) return err(403,"forbidden")
+              const row = await agentRow(c,app,clientId)
+              if (!row) return err(404,"not_found")
+              if (row.disabled) return err(409,"client_disabled")
+              await c.query(`update "oauthClient" set disabled=true,"updatedAt"=now() where "clientId"=$1 and metadata->>'noovAgentClient'=$2`, [clientId,app])
+              return reply({ ok:true })
+            }))
+          }
+          return err(404,"not_found")
+        }
         return transaction(async (c) => {
           if (!await platform(s.userId,c,r.method==="GET")) return err(403,"forbidden")
           const a = (await c.query(`select client_id from acl_app where app=$1 for update`,[app])).rows[0]
@@ -431,7 +667,7 @@ export async function engine(r: Request) {
             return reply(await provisionApp(c,s.userId,app,b),201)
           }
           if (!a) return err(404,"not_found")
-          if (r.method === "GET" && !p[2]) return reply(await withRegistryDiff(c,(await c.query(`select ${appFields} from ${appJoin} where a.app=$1`,[app])).rows[0]))
+          if (r.method === "GET" && !p[2]) return reply({ ...(await withRegistryDiff(c,(await c.query(`select ${appFields} from ${appJoin} where a.app=$1`,[app])).rows[0])), agent_clients: await agentClients(c,app) })
           if (r.method === "POST" && ["rotate-secret","revoke-old"].includes(p[2]!)) {
             const row = (await c.query(`select "clientSecret" secret from "oauthClient" where "clientId"=$1 for update`,[a.client_id])).rows[0]
             const current = row.secret.split(" ")[0]
@@ -480,19 +716,77 @@ export async function engine(r: Request) {
           return err(404,"not_found")
         })
       }
+      if (p[0] === "sessions" && p.length === 1 && r.method === "GET") {
+        return readSnapshot(async (c) => {
+          if (!await platformCapability(s.userId,"auth:session:read",c)) return err(403,"forbidden")
+          const after = u.searchParams.get("after")
+          let created: string | null = null, afterId: string | null = null
+          if (after !== null) {
+            try {
+              if (after.length > 200 || !/^[A-Za-z0-9_-]+$/.test(after)) throw new Error()
+              const text = Buffer.from(after,"base64url").toString("utf8")
+              if (Buffer.from(text,"utf8").toString("base64url") !== after) throw new Error()
+              const parsed = JSON.parse(text)
+              if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || typeof parsed[1] !== "string"
+                || !validInstantUs(parsed[0]) || !ID.test(parsed[1])) throw new Error()
+              ;[created,afterId] = parsed
+            } catch { return err(400,"invalid_cursor") }
+          }
+          const pii = await platformCapability(s.userId,"auth:audit.pii:read",c)
+          const params = created ? [created,afterId] : []
+          const where = created ? ` and (s."createdAt" < $1::timestamptz or (s."createdAt" = $1::timestamptz and s.id < $2))` : ""
+          const { rows } = await c.query<any>(`
+            select s.id, s."userId" user_id, u.name user_name,
+              to_char((s."createdAt" at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') created_key, s."createdAt" created_at, s."expiresAt" expires_at
+              ${pii ? `,s."ipAddress" ip_address, s."userAgent" user_agent` : ""}
+            from session s join "user" u on u.id = s."userId"
+            where s."expiresAt" > now()${where}
+            order by s."createdAt" desc, s.id desc limit 51`, params)
+          const page = rows.slice(0,50)
+          const next = rows.length > 50 ? Buffer.from(JSON.stringify([page[49]!.created_key,page[49]!.id])).toString("base64url") : null
+          const apps = await sessionApps(c,page.map((row) => row.id))
+          const pin = await platformOrgId(c)
+          const staff = pin && page.length ? (await c.query<{ userId: string; role: string }>(
+            `select "userId",role from member where "organizationId"=$1 and "userId" = any($2::text[])`,
+            [pin,page.map((row) => row.user_id)])).rows : []
+          const protectedUsers = new Set([s.userId,...staff.filter((row) => hasStaffRole(row.role)).map((row) => row.userId)])
+          return reply({ items: page.map((row) => {
+            const item: any = { id: row.id, user: { id: row.user_id, name: row.user_name }, created_at: row.created_at,
+              expires_at: row.expires_at, apps: apps.get(row.id) ?? [], protected_user: protectedUsers.has(row.user_id), current: row.id === s.id }
+            if (pii) { item.ip_address = row.ip_address ?? null; item.user_agent = row.user_agent ?? null }
+            return item
+          }), next, pii })
+        })
+      }
+      if (p[0] === "sessions" && p.length === 2 && r.method === "GET") {
+        const [,sid] = p
+        if (!sid || !ID.test(sid)) return err(400,"invalid_request")
+        return readSnapshot(async (c) => {
+          if (!await platformCapability(s.userId,"auth:session:read",c)) return err(403,"forbidden")
+          const pii = await platformCapability(s.userId,"auth:audit.pii:read",c)
+          const row = (await c.query<any>(`select s.id,s."userId" user_id,u.name user_name,s."createdAt" created_at,s."expiresAt" expires_at
+            ${pii ? `,s."ipAddress" ip_address, s."userAgent" user_agent` : ""}
+            from session s join "user" u on u.id=s."userId" where s.id=$1 and s."expiresAt">now()`, [sid])).rows[0]
+          if (!row) return err(404,"not_found")
+          const apps = (await sessionApps(c,[sid])).get(sid) ?? []
+          const pin = await platformOrgId(c)
+          const staffRole = pin ? (await c.query<{role: string}>(`select role from member where "organizationId"=$1 and "userId"=$2 limit 2`,[pin,row.user_id])).rows : []
+          if (staffRole.length > 1) return err(409,"ambiguous_platform_membership")
+          const item: any = { id: row.id, user: { id: row.user_id, name: row.user_name }, created_at: row.created_at, expires_at: row.expires_at,
+            apps, protected_user: row.user_id===s.userId || hasStaffRole(staffRole[0]?.role ?? ""), current: row.id === s.id }
+          if (pii) { item.ip_address = row.ip_address ?? null; item.user_agent = row.user_agent ?? null }
+          return reply(item)
+        })
+      }
+      if (p[0] === "sessions" && p.length === 3 && p[2] === "end" && r.method === "POST") {
+        const [,sid] = p
+        if (!sid || !ID.test(sid) || Object.keys(b).some((k) => !["method","code","expected"].includes(k))) return err(400,"invalid_request")
+        return reply(await revokeSession(s.userId, s.id, null, sid, b.method, b.code, b.expected))
+      }
       if (p[0] === "users" && p.length === 4 && p[2] === "sessions" && r.method === "POST") {
         const [,id,,sid] = p
         if (!id || !sid || !ID.test(id) || !ID.test(sid) || Object.keys(b).some((k) => !["method","code"].includes(k))) return err(400,"invalid_request")
-        const actor = s.userId
-        const verify = await stepUp(actor,s.id,"auth:session:revoke",b.method,b.code)
-        const token = await transaction(async (c) => {
-          await verify(c)
-          if (actor===id || hasStaffRole((await pinnedRole(c,id))?.role ?? "")) return err(403,"protected_user")
-          const {rows:[target]} = await c.query<{token: string}>(`select token from session where id=$1 and "userId"=$2`,[sid,id])
-          if (!target) return err(404,"not_found")
-          return target.token
-        })
-        return reply(await endSessions([token]))
+        return reply(await revokeSession(s.userId, s.id, id, sid, b.method, b.code, undefined))
       }
       if (p[0] === "users" && p.length === 3 && p[2] === "developer" && r.method === "PATCH") {
         const id = p[1], actor = s.userId
@@ -540,7 +834,7 @@ export async function engine(r: Request) {
           if (!item) return err(404,"not_found")
           if (isUser) {
             const memberships = (await c.query(`select o.id,o.name,m.role from member m join organization o on o.id=m."organizationId" where m."userId"=$1 order by o.name,o.id limit 101`,[id])).rows
-            const sessions = await platformCapability(actor,"auth:session:read",c) ? (await c.query(`select id,"createdAt" created_at,"expiresAt" expires_at from session where "userId"=$1 and "expiresAt">now() order by "expiresAt" desc limit 50`,[id])).rows : null
+            const sessions = await platformCapability(s.userId,"auth:session:read",c) ? (await c.query(`select id,"createdAt" created_at,"expiresAt" expires_at from session where "userId"=$1 and "expiresAt">now() order by "expiresAt" desc limit 50`,[id])).rows : null
             const staffRole = (await pinnedRole(c,id))?.role ?? ""
             const protected_user = id===actor || hasStaffRole(staffRole)
             return reply({ ...item, protected_user, developer: roleTokens(staffRole).some((role)=>role==="platform_developer"),
@@ -551,6 +845,26 @@ export async function engine(r: Request) {
           return reply({ ...item, pinned: id===await platformOrgId(c), eligible: (await chains([id],c)).get(id)?.eligible ?? false,
             members: members.slice(0,100), more_members: members.length>100, roles: roles.slice(0,100).map((r) => r.role) })
         })
+        if (isUser && !id && r.method === "POST") {
+          if (Object.keys(b).some((k) => !["email","name","method","code"].includes(k))) return err(400,"invalid_request")
+          const email = z.string().trim().toLowerCase().max(254).email().safeParse(b.email)
+          if (!email.success) return err(400,"invalid_email")
+          const name = typeof b.name === "string" ? b.name.trim() : ""
+          if (!name || name.length > 120 || /[\u0000-\u001f\u007f]/.test(name)) return err(400,"invalid_name")
+          // R-pr66 M2: the created account signs in by email only; with no sender it could never sign in. Refuse before any
+          // proof is spent (capability first, so the refusal reveals nothing to callers without it).
+          if (!emailFrom) return await platformCapability(actor,"auth:user:manage") ? err(409,"email_sign_in_unavailable") : err(403,"forbidden")
+          const verify = await stepUp(actor,s.id,"auth:user:manage",b.method,b.code)
+          return transaction(async (c) => {
+            await verify(c)
+            if ((await c.query(`select 1 from "user" where lower(email)=$1`,[email.data])).rowCount) return err(409,"email_taken")
+            const userId = randomUUID()
+            // Passwordless by construction: no credential account, no Better Auth role, no organization membership.
+            await c.query(`insert into "user"(id,name,email,"emailVerified","createdAt","updatedAt") values($1,$2,$3,false,now(),now())`,[userId,name,email.data])
+            await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`,[`user:${actor}`,"user.created",JSON.stringify({ userId })]) // R-pr66 B1: ids only; the email stays behind auth:user:read
+            return reply({ ok:true, id:userId },201)
+          })
+        }
         if (isUser) {
           if (!id || r.method !== "PATCH" || typeof b.suspended !== "boolean" || Object.keys(b).some((k) => !["suspended","method","code"].includes(k))) return err(400,"invalid_request")
           const verify = await stepUp(actor,s.id,b.suspended ? ["auth:user:manage", "auth:session:revoke"] : "auth:user:manage",b.method,b.code)
@@ -596,20 +910,49 @@ export async function engine(r: Request) {
           return reply({ ok:true })
         })
       }
+      if (p[0] === "orgs" && p[2] === "members" && p.length === 3 && r.method === "POST") return transaction(async (c) => {
+        const org = p[1]
+        if (!org || !ID.test(org)) return err(400,"invalid_id")
+        if (Object.keys(b).some((k) => !["email","role"].includes(k)) || typeof b.email !== "string" || b.email.length > 254 || /[\u0000-\u001f\u007f]/.test(b.email)) return err(400,"invalid_request")
+        const email = b.email.trim().toLowerCase()
+        if (!MEMBER_EMAIL.test(email)) return err(400,"invalid_request")
+        const requestedRole = memberRoleName(b.role)
+        const operator = await platformCapability(s.userId,"auth:org:manage",c)
+        const tenant = await tenantAdmin(s.userId,org,c)
+        if (!operator && !tenant) return err(403,"forbidden")
+        if (org === await platformOrgId(c)) return err(403,"forbidden")
+        if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
+        const role = await assignableMemberRole(c,org,requestedRole)
+        const target = (await c.query<{id: string}>(`select id from "user" where lower(email)=$1`,[email])).rows[0]
+        if (!target) return err(404,"user_not_found")
+        if ((await c.query(`select 1 from member where "organizationId"=$1 and "userId"=$2`,[org,target.id])).rowCount) return err(409,"member_exists")
+        const member = randomUUID()
+        await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`,[member,org,target.id,role])
+        await auditMember(c,s.userId,"member.add",{ orgId:org, userId:target.id, role })
+        return reply({ id: member },201)
+      })
       if (p[0] === "orgs" && p[2] === "members" && p.length === 4 && (r.method === "PATCH" || r.method === "DELETE")) return transaction(async (c) => {
         const [,org,,member] = p
         if (!org || !member || !ID.test(org) || !ID.test(member)) return err(400,"invalid_id")
-        if (!await platformCapability(s.userId,"auth:org:manage",c) || org === await platformOrgId(c)) return err(403,"forbidden")
+        const operator = await platformCapability(s.userId,"auth:org:manage",c)
+        const tenant = r.method === "DELETE" && await tenantAdmin(s.userId,org,c)
+        if ((!operator && !tenant) || org === await platformOrgId(c)) return err(403,"forbidden")
         if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
         const role: unknown = b.role
         if (r.method === "PATCH") {
-          if (Object.keys(b).length !== 1 || typeof role !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(role) || role.startsWith("platform_") || role === "owner") return err(400,"invalid_role")
-          if (!["admin","member"].includes(role) && !(await c.query(`select 1 from "organizationRole" where "organizationId"=$1 and role=$2`,[org,role])).rowCount) return err(400,"invalid_role")
+          if (Object.keys(b).length !== 1) return err(400,"invalid_role")
+          await assignableMemberRole(c,org,role)
         }
         const target = (await c.query<{role: string; userId: string}>(`select role,"userId" from member where id=$1 and "organizationId"=$2`,[member,org])).rows[0]
         if (!target) return err(404,"not_found")
-        if (target.userId === s.userId || hasStaffRole(target.role) || roleTokens(target.role).some((role) => role === "owner")) return err(403,"protected_member")
+        const owner = roleTokens(target.role).includes("owner")
+        if (hasStaffRole(target.role) || (operator && !tenant && (target.userId === s.userId || owner))) return err(403,"protected_member")
         if (r.method === "DELETE") {
+          if (owner) {
+            const rows = (await c.query<{role: string}>(`select role from member where "organizationId"=$1 for update`,[org])).rows
+            const owners = rows.filter((row) => row.role.split(",").some((token) => token === "owner")).length
+            if (owners <= 1) return err(409,"last_owner")
+          }
           await c.query(`update session set "activeOrganizationId"=null where "userId"=$1 and "activeOrganizationId"=$2`,[target.userId,org])
           await c.query(`delete from member where id=$1`,[member])
           await auditMember(c,s.userId,"member.remove",{ orgId:org, userId:target.userId, role:target.role })
@@ -659,9 +1002,10 @@ export async function stepUpEmailCode(r: Request) {
 }
 function failure(e: unknown) {
   if (e instanceof ManifestError) return Response.json({ type:"about:blank",title:e.code,status:e.status,code:e.code,detail:e.message,...e.extra },{ status:e.status,headers:{ "content-type":"application/problem+json","cache-control":"no-store",...(e.status===401?{"www-authenticate":"Bearer"}:{}) } })
-    if ((e as {code?:string})?.code==="NO001") return reply({code:"owner_invariant"},409)
-    if ((e as {code?:string})?.code==="23505") return reply({code:"conflict"},409)
-    // Do not serialize DB/provider errors: they may include credential-bearing queries.
-    console.error("engine request failed", e instanceof Error ? e.name : "unknown")
-    return reply({ code:"unavailable" },503)
+  if ((e as {code?:string})?.code==="NO001") return reply({code:"owner_invariant"},409)
+  if ((e as {code?:string})?.code==="NO002") return Response.json({ type:"about:blank",title:"last_owner",status:409,code:"last_owner",detail:"last_owner" },{ status:409,headers:{ "content-type":"application/problem+json","cache-control":"no-store" } })
+  if ((e as {code?:string})?.code==="23505") return reply({code:"conflict"},409)
+  // Do not serialize DB/provider errors: they may include credential-bearing queries.
+  console.error("engine request failed", e instanceof Error ? e.name : "unknown")
+  return reply({ code:"unavailable" },503)
 }
