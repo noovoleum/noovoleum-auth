@@ -95,8 +95,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fixture("**/v1/setup", {"code": "not_found"}, 404)
             page.route("**/v1/apps", lambda r: r.fulfill(json=catalog))
             fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": ["nexus:box:read"]})
-            page.route("**/v1/orgs/*/audit", lambda r: r.fulfill(json=audit_rows(urlsplit(r.request.url).path.split("/")[3])))
-            fixture("**/v1/audit", SYSTEM_AUDIT)
+            page.route("**/v1/orgs/*/audit**", lambda r: r.fulfill(json={"items": audit_rows(urlsplit(r.request.url).path.split("/")[3]), "next": None}))
+            fixture("**/v1/audit**", {"items": SYSTEM_AUDIT, "next": None})
             page.route("**/api/auth/organization/get-full-organization?*", lambda r: r.fulfill(json={**ORGS[0], "members": MEMBERS}))
             fixture("**/api/auth/organization/list-roles?*", [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}])
 
@@ -383,12 +383,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # 8. Org audit and System audit.
             page.goto(origin + "/orgs/nusantara/audit")
-            for label in ("Member role changed", "Invitation sent", "Member added", "Role created", "Allowed permissions changed"):
-                expect(page.get_by_text(label, exact=True)).to_be_visible()
+            for what in ("member.role", "invitation.create", "member.add", "role.create", "ceiling"):
+                expect(page.locator(f'[data-audit-row="{what}"]:visible').first).to_be_visible()
             shot("org-audit")
             page.goto(origin + "/audit")
-            expect(page.get_by_text("App permissions registered", exact=True)).to_be_visible()
-            expect(page.get_by_text("Organization status changed", exact=True)).to_be_visible()
+            expect(page.locator('[data-audit-row="register"]:visible').first).to_be_visible()
+            expect(page.locator('[data-audit-row="organization.status"]:visible').first).to_be_visible()
             shot("system-audit")
 
             # 9. ⌘K follows the new nav; /registered-apps is gone.

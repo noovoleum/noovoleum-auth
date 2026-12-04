@@ -1,0 +1,294 @@
+// Audit log reads: validated filters, (at,id) keyset pages, server-side PII masking and CSV export encoding.
+import { isIP } from "node:net"
+import { ManifestError } from "./manifest-error.ts"
+import type { Reader } from "./db.ts"
+
+export type AuditCursor = { at: string; id: string }
+export type AuditFilters = {
+  before?: AuditCursor
+  beforeRaw?: string
+  from?: string
+  to?: string
+  toExclusive?: boolean
+  actor?: string
+  actorInvalidSyntax?: boolean
+  action?: string
+  q?: string
+  limit: number
+}
+export type AuditRow = { id: string; at: string; actor: string; what: string; detail: unknown }
+
+const bad = (code: string, detail = code): never => { throw new ManifestError(400, code, detail) }
+const CONTROL = /[\u0000-\u001f\u007f]/
+const days = (year: number, month: number) => [31, year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!
+const validDate = (y: number, m: number, d: number) => m >= 1 && m <= 12 && d >= 1 && d <= days(y, m)
+
+type ParsedIso = { value: string; micros: bigint; exclusive: boolean }
+type IsoResult = { ok: true; parsed: ParsedIso } | { ok: false; code: "invalid_time" | "invalid_filter" }
+const DAY_MICROS = 86_400_000_000n
+const daysFromCivil = (year: number, month: number, day: number) => {
+  const y = month <= 2 ? year - 1 : year
+  const era = Math.floor(y / 400)
+  const yoe = y - era * 400
+  const mp = (month + 9) % 12
+  const doy = Math.floor((153 * mp + 2) / 5) + day - 1
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy
+  return era * 146097 + doe - 719468
+}
+const microsFrom = (y: number, m: number, d: number, h: number, min: number, sec: number, fraction: string, offsetMinutes: number) => {
+  const seconds = BigInt(daysFromCivil(y, m, d)) * 86_400n + BigInt(h * 3600 + min * 60 + sec - offsetMinutes * 60)
+  return seconds * 1_000_000n + BigInt(fraction.padEnd(6, "0"))
+}
+const isoFromMicros = (micros: bigint) => new Date(Number(micros / 1_000n)).toISOString().replace(".000Z", ".000000Z")
+
+function iso(value: string, endOfDay: boolean): IsoResult {
+  if (value.length > 64) return { ok: false, code: "invalid_time" }
+  if (/^\d{5,}-/.test(value) || value.startsWith("-") || value.startsWith("+")) return { ok: false, code: "invalid_filter" }
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+  if (dateOnly) {
+    const [, y, m, d] = dateOnly.map(Number)
+    if (y! < 1 || y! > 9999) return { ok: false, code: "invalid_filter" }
+    if (!validDate(y!, m!, d!)) return { ok: false, code: "invalid_time" }
+    const midnight = microsFrom(y!, m!, d!, 0, 0, 0, "", 0)
+    const at = endOfDay ? midnight + DAY_MICROS : midnight
+    return { ok: true, parsed: { value: isoFromMicros(at), micros: at, exclusive: endOfDay } }
+  }
+  const full = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/.exec(value)
+  if (!full) return { ok: false, code: "invalid_time" }
+  const [, yy, mm, dd, hh, mi, ss, fraction = "", zone] = full
+  const [y, m, d, h, min, sec] = [yy, mm, dd, hh, mi, ss].map(Number)
+  if (y! < 1 || y! > 9999) return { ok: false, code: "invalid_filter" }
+  const offsetHours = Number(zone!.slice(1, 3)), offsetMins = Number(zone!.slice(4))
+  if (!validDate(y!, m!, d!) || h! > 23 || min! > 59 || sec! > 59 || offsetHours > 14 || offsetMins > 59) return { ok: false, code: "invalid_time" }
+  const sign = zone === "Z" || zone![0] === "+" ? 1 : -1
+  const micros = microsFrom(y!, m!, d!, h!, min!, sec!, fraction, zone === "Z" ? 0 : sign * (offsetHours * 60 + offsetMins))
+  return { ok: true, parsed: { value, micros, exclusive: false } }
+}
+
+const BIGINT_MAX = 9223372036854775807n
+const INSTANT_Z = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/
+const cursor = (raw: string): AuditCursor => {
+  if (!raw || raw.length > 200 || !/^[A-Za-z0-9_-]+$/.test(raw)) return bad("invalid_cursor")
+  const text = Buffer.from(raw, "base64url").toString("utf8")
+  if (Buffer.from(text, "utf8").toString("base64url") !== raw) return bad("invalid_cursor")
+  let value: unknown
+  try { value = JSON.parse(text) } catch { return bad("invalid_cursor") }
+  if (!Array.isArray(value) || value.length !== 2 || typeof value[0] !== "string" || typeof value[1] !== "string") return bad("invalid_cursor")
+  const at = iso(value[0], false)
+  if (!INSTANT_Z.test(value[0]) || !at.ok) return bad(!at.ok && at.code === "invalid_filter" ? "invalid_filter" : "invalid_cursor")
+  if (!/^(0|[1-9]\d*)$/.test(value[1])) return bad("invalid_cursor")
+  const id = BigInt(value[1])
+  if (id < 1n || id > BIGINT_MAX) return bad("invalid_cursor")
+  return { at: value[0], id: value[1] }
+}
+export const encodeCursor = (row: AuditRow) => Buffer.from(JSON.stringify([row.at, row.id])).toString("base64url")
+
+/** Parse list/export query parameters. Dates are strict ISO; a date-only `to` means the exclusive next UTC midnight. */
+export function auditFilters(input: URLSearchParams | Record<string, string | undefined>): AuditFilters {
+  const get = (name: string) => input instanceof URLSearchParams ? input.get(name) ?? undefined : input[name]
+  const out: AuditFilters = { limit: 50 }
+  const limit = get("limit")
+  if (limit !== undefined) {
+    if (!/^\d{1,3}$/.test(limit) || Number(limit) < 1 || Number(limit) > 200) bad("invalid_limit")
+    out.limit = Number(limit)
+  }
+  const parsed: Partial<Record<"from" | "to", ParsedIso>> = {}
+  for (const name of ["from", "to"] as const) {
+    const value = get(name)
+    if (value !== undefined) {
+      if (value === "") bad("invalid_filter")
+      const p = iso(value, name === "to")
+      if (!p.ok) return bad(p.code)
+      const valid = p.parsed
+      parsed[name] = valid
+      out[name] = valid.value
+      if (name === "to") out.toExclusive = valid.exclusive
+    }
+  }
+  if (parsed.from && parsed.to && parsed.from.micros > parsed.to.micros) bad("invalid_range")
+  const actor = get("actor")
+  if (actor !== undefined) {
+    if (actor === "") bad("invalid_filter")
+    if (actor.length > 200 || CONTROL.test(actor)) out.actorInvalidSyntax = true
+    out.actor = actor
+  }
+  const action = get("action")
+  if (action) {
+    if (action.length > 128 || CONTROL.test(action)) bad("invalid_action")
+    out.action = action
+  }
+  const q = get("q")
+  if (q) {
+    if (q.length > 100 || CONTROL.test(q)) bad("invalid_query")
+    out.q = q
+  }
+  const before = get("before")
+  if (before !== undefined) {
+    out.before = cursor(before)
+    out.beforeRaw = before
+  }
+  return out
+}
+
+const PSEUDONYMOUS_ACTOR = /^(user|client|system)(:[A-Za-z0-9._-]+)?$/
+export const auditActorError = (f: AuditFilters, pii: boolean) => {
+  if (f.actor === undefined) return undefined
+  if (f.actor === "") return new ManifestError(400, "invalid_filter")
+  if (f.actorInvalidSyntax) return new ManifestError(400, pii ? "invalid_actor" : "invalid_filter")
+  if (!pii && !PSEUDONYMOUS_ACTOR.test(f.actor)) return new ManifestError(400, "invalid_filter")
+  return undefined
+}
+function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
+  const actorError = auditActorError(f, pii)
+  if (actorError) return { error: actorError }
+  const sql: string[] = [], values: unknown[] = []
+  const add = (expression: (n: number) => string, value: unknown) => {
+    values.push(value)
+    sql.push(expression(values.length))
+  }
+  if (orgId) add((n) => `a.detail->>'orgId' = $${n}`, orgId)
+  if (f.from) add((n) => `a.at >= $${n}::timestamptz`, f.from)
+  if (f.to) add((n) => `a.at ${f.toExclusive ? "<" : "<="} $${n}::timestamptz`, f.to)
+  if (f.actor) add((n) => `a.actor = $${n}`, f.actor)
+  if (f.action) add((n) => `starts_with(a.what, $${n})`, f.action)
+  if (f.q) {
+    values.push(f.q)
+    const n = values.length
+    sql.push(pii ? `(strpos(a.what, $${n}) > 0 or strpos(a.detail::text, $${n}) > 0)` : `strpos(a.what, $${n}) > 0`)
+  }
+  if (f.before) {
+    values.push(f.before.at, f.before.id)
+    const at = values.length - 1, id = values.length
+    sql.push(`(a.at < $${at}::timestamptz or (a.at = $${at}::timestamptz and a.id < $${id}::bigint))`)
+  }
+  return { sql: sql.length ? `where ${sql.join(" and ")}` : "", values }
+}
+
+const PROJECTION = `a.id::text as id, to_char((a.at at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at, a.actor, a.what, a.detail`
+export type AuditSelection =
+  | { kind: "invalid"; error: ManifestError }
+  | { kind: "page"; items: AuditRow[]; next: string | null }
+  | { kind: "rows"; rows: AuditRow[] }
+
+export async function selectAuditPage(c: Reader, f: AuditFilters, orgId?: string, pii = false): Promise<AuditSelection> {
+  const w = where(f, orgId, pii)
+  if ("error" in w) return { kind: "invalid", error: w.error! }
+  const { rows } = await c.query<AuditRow>(`select ${PROJECTION} from acl_audit a ${w.sql} order by a.at desc, a.id desc limit ${f.limit + 1}`, w.values)
+  const items = rows.slice(0, f.limit)
+  return { kind: "page", items, next: rows.length > f.limit ? encodeCursor(items.at(-1)!) : null }
+}
+
+export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: string, pii = false): Promise<AuditSelection> {
+  const w = where({ ...f, before: undefined, limit: 10_000 }, orgId, pii)
+  if ("error" in w) return { kind: "invalid", error: w.error! }
+  const { rows } = await c.query<AuditRow>(`select ${PROJECTION} from acl_audit a ${w.sql} order by a.at desc, a.id desc limit 10001`, w.values)
+  return { kind: "rows", rows: rows.slice(0, 10_000) }
+}
+
+// Every `@` with text after it is an address: its local part is everything back to whitespace, `@` or a list/angle
+// delimiter (apostrophes, stars and quotes included) and is masked to its first character. The domain is shown and
+// needs no dot, so no Unicode, invisible character or IDN separator can take an address out of the match. A local part
+// starts only after a delimiter (lookbehind), so a long miss costs one pass, not one pass per start position.
+// The whole value is redacted when an address cannot be bounded: a quote anywhere except as one balanced pair around
+// the whole local part (`"john doe"@x`, `"a\"b"@x`, `o'brien@x`), or any `@` no match consumed (`a@x.io:owner=bob@y.io`,
+// `alice@`, `a@[x@y.z]`): each match consumes exactly one `@`, so a count mismatch means some local part went unmasked.
+const EMAIL = /(?<![^\s<>()[\],;@])([^\s<>()[\],;@]*)@(\[[^\]\s@]+\]|[^\s<>()[\],;@"']+)/gu
+const WRAPPED = /^(["'])[^"']*\1$/
+const maskEmails = (s: string) => {
+  const ats = s.split("@").length - 1
+  if (!ats) return s
+  let open = false, seen = 0
+  const out = s.replace(EMAIL, (_m: string, local: string, domain: string) => {
+    seen++
+    if (/["']/.test(local) && !WRAPPED.test(local)) open = true
+    return local ? `${local[0]}***@${domain}` : `@${domain}`
+  })
+  return open || seen !== ats ? "[redacted]" : out
+}
+// In each hex/colon/dot run, every start position is tested for the longest substring (up to 45 chars, the longest
+// textual IP) that isIP accepts. Overlapping addresses merge into one span, replaced by the masked form of the address
+// it starts with: v4 keeps three octets (`1.2.3.x`), v6 its first group (`2001:x`), and neither form is an address.
+// The masked run is checked once more: if any address is still in it (a kept `:` next to `:x` makes `::`), the whole
+// run becomes `x`. A run with no `:` or `.` cannot hold an address and is skipped (hashes, hex ids).
+// False positives go the safe way (`std::fmt` -> `std:xmt`).
+const IP_RUN = /[0-9A-Fa-f:.]+/g
+const maskIp = (ip: string) => (budget--, isIP(ip)) === 4 ? `${ip.slice(0, ip.lastIndexOf("."))}.x` : `${ip.split(":", 1)[0]}:x`
+const longestIp = (run: string, i: number) => {
+  for (let len = Math.min(run.length - i, 45); len > 1; len--) {
+    budget--
+    if (isIP(run.slice(i, i + len))) return len
+  }
+  return 0
+}
+const hasIp = (run: string) => { for (let i = 0; i < run.length; i++) if (longestIp(run, i)) return true; return false }
+const maskRun = (run: string) => {
+  if (!/[:.]/.test(run)) return run
+  let out = "", i = 0
+  while (i < run.length) {
+    const len = longestIp(run, i)
+    if (!len) { out += run[i++]; continue }
+    let end = i + len
+    for (let j = i + 1; j < end; j++) end = Math.max(end, j + longestIp(run, j))
+    out += maskIp(run.slice(i, i + len))
+    i = end
+  }
+  return hasIp(out) ? "x" : out
+}
+const maskIps = (s: string) => s.replace(IP_RUN, maskRun)
+// ponytail: one work budget per response, counted in isIP calls (the dominant cost; the regexes are linear). A string
+// met after the budget is spent, or longer than MASK_LIMIT, is redacted unread. 5M calls is about 1 s of CPU; one
+// string under the limit costs at most ~1.5M. Ordinary rows (timestamps, ids, short notes) cost tens of calls, so the
+// budget only bites on attacker-shaped detail. Raise it only if real exports hit it.
+const MASK_LIMIT = 16_384
+const RESPONSE_BUDGET = 5_000_000
+let budget = RESPONSE_BUDGET
+const maskString = (s: string) => s.length > MASK_LIMIT || budget <= 0 ? "[redacted]" : maskIps(maskEmails(s))
+export function maskPii(value: unknown): unknown {
+  if (typeof value === "string") return maskString(value)
+  if (Array.isArray(value)) return value.map(maskPii)
+  if (value && typeof value === "object") {
+    const used = new Set<string>(), next = new Map<string, number>()
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, v]) => {
+      let final = maskString(key)
+      const root = final.replace(/#\d+$/, "")
+      while (used.has(final)) { const n = next.get(root) ?? 2; next.set(root, n + 1); final = `${root}#${n}` }
+      used.add(final)
+      return [final, maskPii(v)]
+    }))
+  }
+  return value
+}
+/** Runs one response's masking under a fresh work budget (synchronous, so the module-level counter is not shared). */
+const withBudget = <T>(work: () => T): T => { budget = RESPONSE_BUDGET; try { return work() } finally { budget = RESPONSE_BUDGET } }
+export const presentAudit = (row: AuditRow, pii: boolean) => ({
+  at: row.at,
+  actor: pii ? row.actor : maskString(row.actor),
+  what: row.what,
+  detail: pii ? row.detail : maskPii(row.detail),
+})
+
+const csvCell = (value: unknown) => {
+  let s = String(value ?? "")
+  if (/^(?:[\t\r\n ]*[=+\-@]|[\u0000-\u001f\u007f])/.test(s)) s = `'${s}`
+  return `"${s.replace(/"/g, '""')}"`
+}
+export const presentAudits = (rows: AuditRow[], pii: boolean) => withBudget(() => rows.map((row) => presentAudit(row, pii)))
+export function auditCsv(rows: AuditRow[], pii: boolean) {
+  const body = withBudget(() => rows.map((row) => {
+    const shown = presentAudit(row, pii)
+    return [row.id, shown.at, shown.actor, shown.what, JSON.stringify(shown.detail ?? null)].map(csvCell).join(",")
+  }))
+  return `${["id", "at", "actor", "what", "detail"].join(",")}\n${body.join("\n")}${body.length ? "\n" : ""}`
+}
+
+/** Receipt metadata: filter presence and safe structured values, never arbitrary actor/search strings. */
+export const auditReceipt = (f: AuditFilters, orgId: string | undefined, rows: number) => Object.fromEntries([
+  ["scope", orgId ? "org" : "system"],
+  ...(orgId ? [["orgId", orgId] as const] : []),
+  ...(f.from ? [["from", f.from] as const] : []),
+  ...(f.to ? [["to", f.to] as const] : []),
+  ["actionSet", !!f.action],
+  ["actorSet", !!f.actor],
+  ["qSet", !!f.q],
+  ["rows", rows],
+])
