@@ -9,6 +9,7 @@ import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
 import { PNG } from "pngjs"
+import { z } from "zod"
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/
 const APP = /^[a-z][a-z0-9_-]{1,31}$/
@@ -331,8 +332,8 @@ async function consumer(r: Request, parts: string[], u: URL) {
   })
 }
 
-/** The engine actions that carry a step-up code: ending a session, the developer toggle, suspend and reactivate. */
-const stepUpRoute = (method: string, p: string[]) => p[0] === "users" && ((method === "POST" && p.length === 4 && p[2] === "sessions")
+/** The engine actions that carry a step-up code: adding a user, ending a session, the developer toggle, suspend and reactivate. */
+const stepUpRoute = (method: string, p: string[]) => p[0] === "users" && ((method === "POST" && (p.length === 1 || (p.length === 4 && p[2] === "sessions")))
   || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer"))))
 
 export async function engine(r: Request) {
@@ -343,6 +344,8 @@ export async function engine(r: Request) {
   }
   try {
     const u = new URL(r.url), p = u.pathname.slice("/v1/engine/".length).split("/").map(decodeURIComponent)
+    // R-pr66 M1: `users/` would dodge stepUpRoute (no renewal) yet reach the create branch; refuse before any lookup.
+    if (p.some((segment) => segment === "")) return err(404, "not_found")
     if (["authorization", "changes"].includes(p[0]!)) return await consumer(r, p, u)
     // Cookie writes are same-origin only; no ambient cross-site CSRF or proxy-origin guessing. Checked before the session
     // lookup. A step-up action looks at its session read-only, so it never renews or removes the session it checks
@@ -534,6 +537,26 @@ export async function engine(r: Request) {
           return reply({ ...item, pinned: id===await platformOrgId(c), eligible: (await chains([id],c)).get(id)?.eligible ?? false,
             members: members.slice(0,100), more_members: members.length>100, roles: roles.slice(0,100).map((r) => r.role) })
         })
+        if (isUser && !id && r.method === "POST") {
+          if (Object.keys(b).some((k) => !["email","name","method","code"].includes(k))) return err(400,"invalid_request")
+          const email = z.string().trim().toLowerCase().max(254).email().safeParse(b.email)
+          if (!email.success) return err(400,"invalid_email")
+          const name = typeof b.name === "string" ? b.name.trim() : ""
+          if (!name || name.length > 120 || /[\u0000-\u001f\u007f]/.test(name)) return err(400,"invalid_name")
+          // R-pr66 M2: the created account signs in by email only; with no sender it could never sign in. Refuse before any
+          // proof is spent (capability first, so the refusal reveals nothing to callers without it).
+          if (!emailFrom) return await platformCapability(actor,"auth:user:manage") ? err(409,"email_sign_in_unavailable") : err(403,"forbidden")
+          const verify = await stepUp(actor,s.id,"auth:user:manage",b.method,b.code)
+          return transaction(async (c) => {
+            await verify(c)
+            if ((await c.query(`select 1 from "user" where lower(email)=$1`,[email.data])).rowCount) return err(409,"email_taken")
+            const userId = randomUUID()
+            // Passwordless by construction: no credential account, no Better Auth role, no organization membership.
+            await c.query(`insert into "user"(id,name,email,"emailVerified","createdAt","updatedAt") values($1,$2,$3,false,now(),now())`,[userId,name,email.data])
+            await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`,[`user:${actor}`,"user.created",JSON.stringify({ userId })]) // R-pr66 B1: ids only; the email stays behind auth:user:read
+            return reply({ ok:true, id:userId },201)
+          })
+        }
         if (isUser) {
           if (!id || r.method !== "PATCH" || typeof b.suspended !== "boolean" || Object.keys(b).some((k) => !["suspended","method","code"].includes(k))) return err(400,"invalid_request")
           const verify = await stepUp(actor,s.id,b.suspended ? ["auth:user:manage", "auth:session:revoke"] : "auth:user:manage",b.method,b.code)

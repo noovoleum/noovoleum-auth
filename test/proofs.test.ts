@@ -49,7 +49,8 @@ const env: Record<string, string> = {
   BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https",
-  SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", REGISTRY_REFRESH: "off",
+  // The main server has no mail sender, whatever the shell exports; lanes that need one set it.
+  SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", AUTH_EMAIL_FROM: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", REGISTRY_REFRESH: "off",
 }
 const appUrl = () => env.DATABASE_URL.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
 const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
@@ -6831,4 +6832,156 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
       }
     }
   }, 30000)
+})
+
+describe("F1A add users", () => {
+  const port = PORT + 7000, base = `http://127.0.0.1:${port}`
+  const mail: { to: string; subject: string; text: string }[] = []
+  const hex = randomBytes(4).toString("hex")
+  let ses: ReturnType<typeof Bun.serve> | undefined, srv: ReturnType<typeof Bun.spawn> | undefined
+  let operator = "", outsider = "", operatorId = "", outsiderId = "", pin = ""
+  let operatorJar: Jar = {}, outsiderJar: Jar = {}, savedCeiling: { resource: string; action: string }[] = []
+  const created: string[] = []
+  const create = (body: unknown, who: Jar = operatorJar, from = ORIGIN) => req(A_HOST, "/v1/engine/users", {
+    method: "POST", jar: who, headers: { ...json(0), origin: from }, body: JSON.stringify(body) })
+  const sendStepUp = () => req(A_HOST, "/v1/step-up/email-code", { method: "POST", jar: operatorJar, headers: { origin: ORIGIN } })
+  const proof = async () => {
+    const r = await sendStepUp()
+    expect(r.status).toBe(200)
+    const code = /code is (\d{6})\./.exec(mail.findLast((m) => m.to === operator && m.subject === "Your Noovoleum confirmation code")?.text ?? "")?.[1]
+    if (!code) throw new Error("no confirmation code mailed to the operator")
+    return code
+  }
+  const sendSignInCode = (email: string) => req(A_HOST, "/api/auth/email-otp/send-verification-otp", {
+    method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, type: "sign-in" }) })
+  const signInCode = async (email: string, after: number) => {
+    for (let n = 0; n < 40 && !mail.slice(after).some((m) => m.to === email); n++) await Bun.sleep(50)
+    const code = /code is (\d{6})\./.exec(mail.slice(after).find((m) => m.to === email)?.text ?? "")?.[1]
+    if (!code) throw new Error(`no sign-in code mailed to ${email}`)
+    return code
+  }
+  const outcome = async (r: Response) => [r.status, (await r.json()).code] as const
+  beforeAll(async () => {
+    ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
+      if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Subject: { Data: string }; Body: { Text: { Data: string } } } } }
+      mail.push({ to: b.Destination.ToAddresses[0]!, subject: b.Content.Simple.Subject.Data, text: b.Content.Simple.Body.Text.Data })
+      return Response.json({ MessageId: "fixture" })
+    } })
+    operator = `raisal+f1a-${hex}@noov.test`, outsider = `sari+f1a-${hex}@noov.test`
+    operatorId = await cli("user", operator, "Raisal Wardana")
+    outsiderId = await cli("user", outsider, "Sari Murni")
+    pin = await ORG("noovoleum")
+    savedCeiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, operatorId])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["read", "manage"] }))
+    srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+      AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+    for (let n = 0; ; n++) {
+      if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+      if (n > 120 || srv.exitCode !== null) throw new Error("F1A server did not start")
+      await Bun.sleep(100)
+    }
+    operatorJar = await signIn(A_HOST, operator)
+    outsiderJar = await signIn(A_HOST, outsider)
+    reqBase = base
+  }, 120_000)
+  afterAll(async () => {
+    reqBase = BASE
+    srv?.kill(); ses?.stop(true)
+    await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(savedCeiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)]))))
+    await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, operatorId])
+    await qa(`delete from "user" where email=any($1)`, [[...created, operator, outsider]])
+  })
+  beforeEach(async () => {
+    mail.length = 0
+    await q(`delete from verification where identifier=$1 or starts_with(identifier,$2) or starts_with(identifier,$3)`,
+      [`noov:step-up-send:${operatorId}`, `noov:step-up-email:${operatorId}:`, `noov:step-up-attempt:${operatorId}`])
+  })
+
+  test("creates a passwordless user with manage plus step-up, audits it, and the user can sign in with an email code", async () => {
+    const email = `devi+f1a-${hex}@noov.test`
+    created.push(email)
+    const r = await create({ email: `  Devi+F1A-${hex}@Noov.Test  `, name: "  Devi Lestari  ", method: "email", code: await proof() })
+    const body = await r.json() as { id?: string; ok?: boolean }
+    expect([r.status, body.ok, typeof body.id]).toEqual([201, true, "string"])
+    const id = body.id!
+    expect(await q(`select id,email,name,role,"emailVerified" from "user" where id=$1`, [id]))
+      .toEqual([{ id, email, name: "Devi Lestari", role: null, emailVerified: false }])
+    expect(await q(`select 1 from account where "userId"=$1`, [id])).toEqual([])
+    expect(await q(`select 1 from member where "userId"=$1`, [id])).toEqual([])
+    expect(await q(`select actor,what,detail from acl_audit where what='user.created' and detail->>'userId'=$1`, [id]))
+      .toEqual([{ actor: `user:${operatorId}`, what: "user.created", detail: { userId: id } }]) // B1: no email in the audit row
+
+    // The console's meta flag is what enables email-code sign-in; the new row needs no password or pre-verified flag.
+    expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: true })
+    const count = mail.length
+    expect((await sendSignInCode(email)).status).toBe(200)
+    const otp = await signInCode(email, count)
+    const jar: Jar = {}
+    const signed = await req(A_HOST, "/api/auth/sign-in/email-otp", { method: "POST", jar,
+      headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, otp }) })
+    expect([signed.status, (await signed.json()).user?.email]).toEqual([200, email])
+    expect((await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).user?.email).toBe(email)
+    expect(await q(`select "emailVerified" from "user" where id=$1`, [id])).toEqual([{ emailVerified: true }])
+  }, 30_000)
+
+  test("refuses missing capability, missing step-up, cross-origin writes, invalid input, and role/membership keys", async () => {
+    const email = `sari+f1a-create-${hex}@noov.test`, valid = { email, name: "Sari Murni" }
+    expect(await outcome(await create({ ...valid, method: "email", code: "123456" }, outsiderJar))).toEqual([403, "forbidden"])
+    expect(await outcome(await create(valid))).toEqual([403, "step_up_required"])
+    expect(await outcome(await create(valid, operatorJar, "https://evil.test"))).toEqual([403, "invalid_origin"])
+    for (const body of [
+      { ...valid, email: "not-an-email" },
+      { ...valid, email: `${"x".repeat(64)}@${"d".repeat(63)}.${"d".repeat(63)}.${"d".repeat(57)}.test` }, // 255 chars: one over the sign-in form's 254
+      { ...valid, name: "   " },
+      { ...valid, name: "x".repeat(121) },
+      { ...valid, role: "admin" },
+      { ...valid, organizationId: pin },
+    ]) expect((await create(body)).status).toBe(400)
+    expect(await q(`select 1 from "user" where lower(email)=$1`, [email])).toEqual([])
+    // M1: a trailing slash is not the create route: refused before any session lookup, so no renewal cookie either.
+    const slash = await req(A_HOST, "/v1/engine/users/", { method: "POST", jar: { ...operatorJar }, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(valid) })
+    expect([slash.status, slash.headers.getSetCookie().length]).toEqual([404, 0])
+  })
+
+  test("R-pr66: no email row in the audit for an audit-only reader; 254 chars accepted; no sender means no create", async () => {
+    const local = "a".repeat(64), email254 = `${local}@${"d".repeat(63)}.${"d".repeat(63)}.${"d".repeat(56)}.test`
+    expect(email254.length).toBe(254)
+    created.push(email254)
+    operatorJar = await signIn(A_HOST, operator)
+    const ok = await create({ email: email254, name: "Budi Long", method: "email", code: await proof() })
+    expect(ok.status).toBe(201)
+    const { id } = await ok.json() as { id: string }
+    const audit = await q(`select detail from acl_audit where what='user.created' and detail->>'userId'=$1`, [id])
+    expect(JSON.stringify(audit)).not.toContain("@")
+    // The main proof server runs with no mail sender: the same operator is refused before any step-up proof is asked for.
+    reqBase = BASE
+    try {
+      expect((await (await req(A_HOST, "/v1/meta")).json() as { emailCode: boolean }).emailCode).toBe(false)
+      const jar = await signIn(A_HOST, operator)
+      const mailless = `sari+f1a-nomail-${hex}@noov.test`
+      const r = await req(A_HOST, "/v1/engine/users", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ email: mailless, name: "Sari" }) })
+      expect(await outcome(r)).toEqual([409, "email_sign_in_unavailable"])
+      const out = await req(A_HOST, "/v1/engine/users", { method: "POST", jar: await signIn(A_HOST, outsider), headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ email: mailless, name: "Sari" }) })
+      expect(await outcome(out)).toEqual([403, "forbidden"])
+      expect(await q(`select 1 from "user" where email=$1`, [mailless])).toEqual([])
+    } finally { reqBase = base }
+  }, 30_000)
+
+  test("a duplicate email is refused case-insensitively with email_taken and writes no second user or audit row", async () => {
+    const email = `budi+f1a-${hex}@noov.test`
+    created.push(email)
+    operatorJar = await signIn(A_HOST, operator) // one mailed code per live session every 30 seconds
+    const first = await create({ email, name: "Budi Santoso", method: "email", code: await proof() })
+    expect(first.status).toBe(201)
+    const before = await q(`select count(*)::int n from acl_audit where what='user.created'`)
+    operatorJar = await signIn(A_HOST, operator)
+    const duplicate = await create({ email: email.toUpperCase(), name: "Budi Santoso", method: "email", code: await proof() })
+    expect(await outcome(duplicate)).toEqual([409, "email_taken"])
+    expect(await q(`select count(*)::int n from "user" where lower(email)=$1`, [email])).toEqual([{ n: 1 }])
+    expect(await q(`select count(*)::int n from acl_audit where what='user.created'`)).toEqual(before)
+  })
 })
