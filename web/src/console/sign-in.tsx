@@ -57,8 +57,10 @@ export async function passkeyCredential(kind: "get" | "create", options: unknown
   return (cred as PublicKeyCredential).toJSON()
 }
 const NOT_AVAILABLE = "That sign-in method isn't available. Use your email instead. You can link Google or Microsoft after you sign in."
-// SSO is linked from Account security too; the message above would send the user past its row.
-const SSO_NOT_LINKED = "That sign-in method isn't linked to this account yet. Sign in another way, for example with your email code, then link SSO under Account security."
+// SSO is linked from Account security too; the message above would send the user past its row. No method is named: whether an
+// email code exists is only known once the page's settings have loaded, and this page shows the ways the account does have.
+// The row appears for an account on the SSO domains; another address has no IdP identity to link.
+const SSO_NOT_LINKED = "That sign-in method isn't linked to this account yet. Sign in another way, then link SSO under Account security."
 // The method this tab left for, so the refusal that comes back can name the next step. Per tab: another tab's start is
 // not this page's, and a provider that returns in a different tab, or blocked storage, gets the ordinary message.
 // Taken when read; the provider's own return address is not touched (it may be a signed query).
