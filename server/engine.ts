@@ -488,9 +488,10 @@ export async function engine(r: Request) {
   }
   try {
     const u = new URL(r.url), p = u.pathname.slice("/v1/engine/".length).split("/").map(decodeURIComponent)
-    // R-pr66 M1: `users/` would dodge stepUpRoute (no renewal) yet reach the create branch; refuse before any lookup.
-    if (p.some((segment) => segment === "")) return err(404, "not_found")
     if (["authorization", "changes"].includes(p[0]!)) return await consumer(r, p, u)
+    // R-pr66 M1: `users/` would dodge stepUpRoute (no renewal) yet reach the create branch; refuse before any lookup.
+    // Written as `includes` after the forward so the route-inventory checker (contract/build/engine-dispatch.ts) models it.
+    if (p.includes("")) return err(404, "not_found")
     // Cookie writes are same-origin only; no ambient cross-site CSRF or proxy-origin guessing. Checked before the session
     // lookup. A step-up action looks at its session read-only, so it never renews or removes the session it checks
     // (r1 #5); every other route keeps the provider's own lookup, which renews a session that is due (r2 C2: a console
