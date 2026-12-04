@@ -117,6 +117,7 @@ const OURS: Record<string, Class> = {
   "POST /v1/engine/apps/:app/agent-clients": "public-v1", "PATCH /v1/engine/apps/:app/agent-clients/:clientId": "public-v1",
   "POST /v1/engine/apps/:app/agent-clients/:clientId/disable": "public-v1",
   "GET /v1/engine/apps/:app/icon": "public-v1", "PUT /v1/engine/apps/:app/icon": "public-v1", "DELETE /v1/engine/apps/:app/icon": "public-v1",
+  "GET /v1/engine/system": "public-v1",
   "GET /v1/engine/sessions": "public-v1", "GET /v1/engine/sessions/:sid": "public-v1", "POST /v1/engine/sessions/:sid/end": "public-v1",
   "GET /v1/engine/settings": "public-v1", "PATCH /v1/engine/settings": "public-v1",
   "GET /v1/engine/users": "public-v1", "POST /v1/engine/users": "public-v1", "GET /v1/engine/users/:id": "public-v1", "PATCH /v1/engine/users/:id": "public-v1",

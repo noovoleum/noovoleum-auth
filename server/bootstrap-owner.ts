@@ -47,7 +47,7 @@ export async function prepareInstallation() {
     if ((await c.query(`select 1 from noov_platform where one`)).rowCount) return
     const populated = () => new Error("existing installation has no platform pin; restore the original pin before setup")
     // Run after schema/catalog creation, before seeding OAuth resources or signing keys.
-    // Everything except the revision singleton, system catalog and its insert audit must be empty.
+    // Everything except the revision and schema-version singletons, system catalog and its insert audit must be empty.
     if ((await c.query(`select 1 where
       exists (select 1 from acl_app where app <> 'auth' or audience <> $1 or
         client_id is not null or manifest is not null or launch_url is not null or registry_url is not null or
@@ -56,7 +56,7 @@ export async function prepareInstallation() {
       exists (select 1 from audit_event where tbl not in ('acl_app','acl_permission') or op <> 'INSERT' or row_id is distinct from 'auth')`,
       [origin, ownerPermissions])).rowCount) throw populated()
     const { rows: tables } = await c.query<{ relation: string }>(`select format('%I.%I',schemaname,tablename) as relation
-      from pg_tables where schemaname='public' and tablename not in ('acl_revision','acl_app','acl_permission','audit_event')`)
+      from pg_tables where schemaname='public' and tablename not in ('acl_revision','noov_schema_version','acl_app','acl_permission','audit_event')`)
     for (const { relation } of tables) {
       if ((await c.query(`select 1 from ${relation} limit 1`)).rowCount) throw populated()
     }

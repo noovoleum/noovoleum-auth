@@ -44,6 +44,8 @@ export const Me = Schema.Struct({
   settingsRead: Schema.optional(Schema.Boolean),
   settingsManage: Schema.optional(Schema.Boolean),
   auditRead: Schema.optional(Schema.Boolean), auditExport: Schema.optional(Schema.Boolean), auditPiiRead: Schema.optional(Schema.Boolean),
+  systemRead: Schema.optional(Schema.Boolean),
+  systemManage: Schema.optional(Schema.Boolean),
   orgRead: Schema.optional(Schema.Boolean), orgManage: Schema.optional(Schema.Boolean),
   userRead: Schema.optional(Schema.Boolean), userManage: Schema.optional(Schema.Boolean),
   staffManage: Schema.optional(Schema.Boolean),

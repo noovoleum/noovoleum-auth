@@ -54,7 +54,7 @@ function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolea
 }
 export const isOrgAdmin = (role: string) => role.split(",").some((r) => r === "owner" || r === "admin")
 const canReadOrgAudit = (me: Me, org: Org) => isOrgAdmin(org.role) || !!me.auditRead
-const hasSystem = (me: Me) => !!(me.platformRead || me.appRead || me.appManage || me.userRead || me.orgRead || me.orgManage || me.settingsRead || me.auditRead || me.sessionRead)
+const hasSystem = (me: Me) => !!(me.platformRead || me.appRead || me.appManage || me.userRead || me.orgRead || me.orgManage || me.settingsRead || me.auditRead || me.sessionRead || me.systemRead)
 const staffLabel = (me: Me) => me.platformOwner ? "Platform owner" : me.platformDeveloper ? "Platform developer" : null
 
 export function Shell() {
@@ -132,6 +132,7 @@ function AppSidebar() {
               <Link to={me.appRead ? "/applications" : "/applications/register"} search={{ q: "" }} onClick={close}><LayoutGrid /><span>Applications</span></Link>)}
             {me.auditRead && item("System audit log", !!match({ to: "/audit" }), <Link to="/audit" onClick={close}><History /><span>Audit log</span></Link>)}
             {me.settingsRead && item("Settings", !!match({ to: "/system/settings" }), <Link to="/system/settings" onClick={close}><Settings /><span>Settings</span></Link>)}
+            {me.systemRead && item("System", !!match({ to: "/system/system" }), <Link to="/system/system" onClick={close}><KeyRound /><span>System</span></Link>)}
           </SidebarMenu>
         </SidebarGroup>}
       </SidebarContent>
@@ -302,6 +303,7 @@ function Jump() {
             {(me.appRead || me.appManage) && <CommandItem onSelect={() => go(() => navigate({ to: me.appRead ? "/applications" : "/applications/register", search: { q: "" } }))}><LayoutGrid /> Applications</CommandItem>}
             {me.auditRead && <CommandItem value="System audit log" onSelect={() => go(() => navigate({ to: "/audit" }))}><History /> System audit log</CommandItem>}
             {me.settingsRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/settings" }))}><Settings /> System settings</CommandItem>}
+            {me.systemRead && <CommandItem value="System signing keys" onSelect={() => go(() => navigate({ to: "/system/system" }))}><KeyRound /> System</CommandItem>}
           </CommandGroup>}
         </CommandList>
       </CommandDialog>
