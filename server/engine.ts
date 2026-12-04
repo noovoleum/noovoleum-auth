@@ -353,6 +353,7 @@ async function staffChange(c: Reader, actor: string, id: string, roles: string[]
   // Only a change that touches owner or security answers for the pair, so an older state never blocks unrelated roles.
   if (n!.after >= 2 && n!.both && [...added, ...removed].some((r) => r === "platform_owner" || r === "platform_security")) return err(409,"separation_of_duties")
   return { pin, target, role, current, changed: added.length + removed.length > 0, secondOwner: added.includes("platform_owner") && n!.before === 1 }
+}
 const MEMBER_ROLE = /^[a-z][a-z0-9_-]{0,63}$/
 const MEMBER_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const reservedMemberRole = (role: string) => role === "owner" || role.toLowerCase().startsWith("platform_")
