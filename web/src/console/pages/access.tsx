@@ -188,7 +188,7 @@ export function ConfirmUserAction({ action, close, refresh, blocked = false }: {
     {!method ? <p className="text-sm">This action needs an authenticator code or an emailed code, and neither is available for your account.</p> : <form onSubmit={(event) => {
       event.preventDefault()
       confirm(String(new FormData(event.currentTarget).get("code") ?? ""))
-    }}><fieldset disabled={busy || blocked} className="space-y-3">
+    }}><fieldset disabled={busy} className="space-y-3">
       <h3 className="text-sm font-semibold">Confirm it’s you</h3>
       {blocked && <p role="status" className="text-sm text-muted-foreground">Checking the current state before you can confirm…</p>}
       {methods.length > 1 && <ToggleGroup type="single" variant="outline" size="sm" value={method} aria-label="Confirm with"
@@ -197,9 +197,9 @@ export function ConfirmUserAction({ action, close, refresh, blocked = false }: {
         <ToggleGroupItem value="email" className="pointer-coarse:h-11">Email me a code</ToggleGroupItem>
       </ToggleGroup>}
       {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p> : <MailedCodePrompt email={me.user.email} mail={mail} onSend={send} />}
-      <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy} onCommit={confirm} />
+      <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy || blocked} onCommit={confirm} />
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11">{busy ? "Verifying…" : "Verify and confirm"}</Button></div>
+      <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11" disabled={blocked}>{busy ? "Verifying…" : "Verify and confirm"}</Button></div>
     </fieldset></form>}
     <Link to="/account/security" className="text-sm underline">Account security</Link>
   </DialogContent></Dialog>

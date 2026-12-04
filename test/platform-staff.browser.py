@@ -210,7 +210,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert len(held) == 1, held
                 count = len(patches)
                 expect(confirm.get_by_role("button", name="Verify and confirm")).to_be_disabled()
-                expect(confirm.get_by_label("Authenticator code", exact=True)).to_be_disabled()
+                expect(confirm.get_by_label("Authenticator code", exact=True)).not_to_be_editable()
+                expect(confirm.get_by_role("button", name="Cancel")).to_be_enabled()
                 expect(form.get_by_role("button", name="Save roles")).to_be_disabled()
                 expect(form.get_by_text("Checking the current staff list before you can save…")).to_be_visible()
                 expect(form.get_by_role("checkbox", name="Support")).to_be_checked()
@@ -248,7 +249,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 search = page.get_by_label("Find a user to add as staff")
                 expect(page.get_by_text("Showing the first 200.")).to_be_visible()
                 expect(search).to_be_disabled()
-                hint = page.get_by_text("Adding staff is off while this list shows only the first 200 people, because someone you pick may already hold roles.")
+                hint = page.get_by_text("Adding staff is off while only the first 200 are shown: someone you pick may already hold platform roles.")
                 expect(hint).to_be_visible()
                 assert search.get_attribute("aria-describedby") == hint.get_attribute("id")
                 shot("staff-truncated")

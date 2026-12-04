@@ -46,7 +46,7 @@ export function PlatformStaff() {
         {canWrite && (me.userRead ? <AddStaff staff={query.data.items} truncated={query.data.more} onPick={setAdding} />
           : <p className="text-sm text-muted-foreground">Adding staff needs access to Users.</p>)}
         {/* Kept through a refresh with its draft; RoleForm disables saving until the read settles. */}
-        {adding && me.staffManage === true && <div className="rounded-lg border p-4"><p className="mb-2 font-semibold [overflow-wrap:anywhere]">{adding.name} <span className="text-sm font-normal text-muted-foreground">{adding.email}</span></p>
+        {adding && me.staffManage === true && <div className="rounded-lg border p-4"><p className="font-semibold [overflow-wrap:anywhere]">{adding.name}</p><p className="mb-2 text-sm text-muted-foreground [overflow-wrap:anywhere]">{adding.email}</p>
           <RoleForm key={adding.id} member={{ id: adding.id, name: adding.name, email: adding.email ?? "", roles: [], suspended: !!adding.suspended }} owners={query.data.owners} canWrite={canWrite} onDone={() => setAdding(undefined)} /></div>}
         {query.data.items.length ? <ul aria-label="Platform staff" className="divide-y rounded-lg border">
           {query.data.items.map((m) => <StaffRow key={m.id} member={m} owners={query.data.owners} canWrite={canWrite} self={m.id === me.user.id} />)}
@@ -138,7 +138,7 @@ function AddStaff({ staff, truncated, onPick }: { staff: Member[]; truncated: bo
   // Someone past the first 200 may already hold roles; an empty form for them would overwrite those roles.
   if (truncated) return <section className="space-y-2">
     <Input type="search" aria-label="Find a user to add as staff" placeholder="Add staff: search name or email" disabled aria-describedby={hint} className="sm:max-w-xs pointer-coarse:h-11" />
-    <p id={hint} className="text-sm text-muted-foreground">Adding staff is off while this list shows only the first 200 people, because someone you pick may already hold roles.</p>
+    <p id={hint} className="text-sm text-muted-foreground">Adding staff is off while only the first 200 are shown: someone you pick may already hold platform roles.</p>
   </section>
   const term = q.trim()
   const query = useQuery({ queryKey: ["directory", "users", "staff-add", term], enabled: term.length >= 2, retry: false,
