@@ -75,7 +75,7 @@ export function SystemPage() {
         <section className="space-y-3">
           <div>
             <h2 className="text-[17px] font-semibold">Build and schema</h2>
-            <p className="text-sm text-muted-foreground">Unknown is never shown as healthy. Values come from the running process environment and the database.</p>
+            <p className="text-sm text-muted-foreground">Values come from the running process environment and the database. A missing value reads Unknown.</p>
           </div>
           <dl className="divide-y border-y text-sm">
             <Fact label="Image SHA" source="IMAGE_SHA, GIT_SHA or SOURCE_SHA environment" value={query.data.image_sha ? <code>{query.data.image_sha}</code> : unknown(null)} />
@@ -88,12 +88,12 @@ export function SystemPage() {
             <h2 className="text-[17px] font-semibold">Signing keys</h2>
             <p className="text-sm text-muted-foreground">Public metadata from the signing_key and signing_key_rsa tables. Private key material never leaves the server. A newly scheduled key is published now but cannot sign until its not-before time, 24 hours later.</p>
           </div>
-          <Card className="py-0">
+          <Card className="gap-0 py-0">
             <div className="hidden grid-cols-[5rem_minmax(14rem,1fr)_10rem_5rem_11rem] gap-3 border-b px-4 py-2 text-xs font-medium text-muted-foreground lg:grid">
               <span>Algorithm</span><span>Key ID</span><span>Not before</span><span>Age</span><span>Eligibility</span>
             </div>
             <ul aria-label="Signing keys" className="divide-y">
-              {query.data.keys.length ? query.data.keys.map((key) => <li key={key.kid} className="grid gap-3 px-4 py-3 lg:grid-cols-[5rem_minmax(14rem,1fr)_10rem_5rem_11rem] lg:items-center">
+              {query.data.keys.length ? query.data.keys.map((key) => <li key={key.kid} className="grid gap-3 px-4 py-3 text-sm lg:grid-cols-[5rem_minmax(14rem,1fr)_10rem_5rem_11rem] lg:items-center">
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground lg:hidden">Algorithm</span><span className="font-medium">{key.alg}</span></div>
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground lg:hidden">Key ID</span><span className="block font-mono text-xs [overflow-wrap:anywhere] lg:truncate">{key.kid}</span></div>
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground lg:hidden">Not before</span><span className="text-xs text-muted-foreground">{new Date(key.not_before).toLocaleString()}</span></div>
