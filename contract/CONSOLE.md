@@ -150,7 +150,9 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     linked account, a passkey, a password, or the email code (only where `/v1/meta` `emailCode` is true). A linked account counts only while its provider
     is configured on this installation. Without a mail sender, recovery for an account left with no way to sign in is an
     operator action. Self-service removals need a live session; only `/unlink-account` and `/list-sessions` need a fresh
-    one (signed in within 24 hours).
+    one (signed in within 24 hours). Removals by one account run one at a time, check and delete in one transaction; one
+    that cannot start within the five-second lock timeout (ten-second statement timeout) answers a retryable
+    `503 sign_in_change_busy` and removes nothing.
     Suspension and retrying session cleanup require both user management and session revocation;
     reactivation does not require session revocation. Auth session termination does not confirm delivery
     of logout notifications to connected apps. Operators with MFA can register app-bound clients in

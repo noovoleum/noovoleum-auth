@@ -628,34 +628,7 @@ export async function evaluate(userId: string, audience: string, org: string, pe
   return !!app && (await pathCeiling(c.path, app, tx)).includes(permission)
 }
 
-// ---- protect the credential sign-in method -------------------------------------------------------------------------
-/** /unlink-account and /passkey/delete-passkey. The password sign-in cannot be removed with a session alone (it is what an
- *  account gives to enrol its authenticator), and no removal may leave the account with no way to sign in: an email code
- *  (only where a sender is configured, as /v1/meta `emailCode`), a passkey, a password, or another linked account. Better
- *  Auth's own rule only counts accounts, so auth.ts turns it off (allowUnlinkingAll) and this is the one guard. */
-async function keepSignIn(c: Ctx) {
-  const uid = actorCtx.getStore()?.userId // the session the bridge already validated, read-only
-  const unlink = c.path === "/unlink-account"
-  // F2A: a platform owner never unlinks a sign-in method with a session alone (checked before the body, fail closed).
-  if (unlink && uid && await one(`select 1 from member m join noov_platform p on p.org_id=m."organizationId" where m."userId"=$1 and exists(select 1 from unnest(string_to_array(m.role,',')) r where r='platform_owner')`, [uid]))
-    throw new APIError("CONFLICT", { code: "owner_invariant", message: "owner_invariant" })
-  const id = unlink ? c.body?.accountId : c.body?.id
-  if (!uid || typeof id !== "string") return // no session / bad body: the provider answers
-  if (unlink && await one(`select 1 from account where id=$1 and "userId"=$2 and "providerId"='credential'`, [id, uid])) {
-    throw new APIError("FORBIDDEN", { code: "credential_unlink_refused", message: "The password sign-in of this account cannot be removed." })
-  }
-  if (process.env.AUTH_EMAIL_FROM) return
-  // A link is a way in only while its provider is configured (Google/Microsoft by env, the SSO provider); the password only if set.
-  const live = (c.context.socialProviders ?? []).map((p) => p.id)
-  // ponytail: check-then-act. Reachable only with no mail sender, by two concurrent removals from the holder (each sees the other
-  // method). Upgrade: override both provider endpoints and take pg_advisory_xact_lock per user around this query and the delete
-  // (the server/enrollment.ts pattern).
-  const left = await one<{ ok: boolean }>(
-    `select exists(select 1 from account where "userId"=$1 and id<>$2 and ("providerId"=any($4) or ("providerId"='credential' and password is not null)))
-         or exists(select 1 from passkey where "userId"=$1 and id<>$3) ok`, [uid, unlink ? id : "", unlink ? "" : id, live])
-  if (!left?.ok) throw new APIError("FORBIDDEN", { code: "last_sign_in_method", message: "This is your only way to sign in. Add another sign-in method first." })
-}
-
+// ---- /update-user: the display name --------------------------------------------------------------------------------
 const NAME_MAX = 120
 /** /update-user: the display name is 1 to 120 characters, trimmed, with no control or bidi characters; `image` is not ours to set. */
 const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e]/
@@ -757,7 +730,6 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
   if (ctx.path === "/oauth2/token") return tokenGuard(c)
   // Codes are only for sign-in; the other code types' routes are disabled, so never mail one.
   if (ctx.path === "/email-otp/send-verification-otp" && c.body?.type !== "sign-in") throw new APIError("BAD_REQUEST", { message: "Invalid OTP type" })
-  if (ctx.path === "/unlink-account" || ctx.path === "/passkey/delete-passkey") await keepSignIn(c)
   if (ctx.path === "/update-user") validName(c)
   if (ctx.path?.startsWith("/organization/")) {
     await roleNameGuard(c)

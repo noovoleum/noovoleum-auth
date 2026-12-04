@@ -69,7 +69,7 @@ function Profile() {
 
 /** Sign-in methods: link or unlink Google / Microsoft (same email, signed in), add or remove passkeys. Linked methods are
  *  the only way those providers can sign in; they never create an account. The last way to sign in cannot be removed (the
- *  server refuses it too: guards.ts keepSignIn). */
+ *  server refuses it too: signin-lock.ts keepSignIn). */
 function SignInMethods() {
   const meta = useAtomValue(metaAtom)
   const social = AsyncResult.isSuccess(meta) ? meta.value.social ?? [] : []
@@ -84,7 +84,7 @@ function SignInMethods() {
       : "Linking didn't finish. Use an account with the same email address, then try again."
   })())
   const linked = new Map(accounts.data?.map((a) => [a.providerId, a.id]))
-  // Every way in, as the server counts them (guards.ts keepSignIn): the password, linked accounts whose provider is configured
+  // Every way in, as the server counts them (signin-lock.ts keepSignIn): the password, linked accounts whose provider is configured
   // here (Google / Microsoft from /v1/meta, the SSO provider), passkeys, and the email code where this installation sends one.
   const info = AsyncResult.isSuccess(meta) ? meta.value : undefined
   const emailCode = !!info?.emailCode
