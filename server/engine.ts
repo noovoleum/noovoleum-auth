@@ -314,7 +314,8 @@ async function revokeSession(actor: string, operatorSid: string, userId: string 
   }
   // The provider delete performs network I/O and cannot join the ACL transaction, so the truthful success row follows it.
   await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.ended", JSON.stringify(detail)])
-  return reply({ ok: true, failed: 0 })
+  // The body, not a Response: each route returns reply(…) itself, the success shape the route inventory checker reads.
+  return { ok: true, failed: 0 }
 }
 async function policyAdmin(user: string, org: string, c: Reader) {
   if (!await activeUser(user,c)) return err(403,"forbidden")
@@ -758,12 +759,12 @@ export async function engine(r: Request) {
       if (p[0] === "sessions" && p.length === 3 && p[2] === "end" && r.method === "POST") {
         const [,sid] = p
         if (!sid || !ID.test(sid) || Object.keys(b).some((k) => !["method","code","expected"].includes(k))) return err(400,"invalid_request")
-        return revokeSession(s.userId, s.id, null, sid, b.method, b.code, b.expected)
+        return reply(await revokeSession(s.userId, s.id, null, sid, b.method, b.code, b.expected))
       }
       if (p[0] === "users" && p.length === 4 && p[2] === "sessions" && r.method === "POST") {
         const [,id,,sid] = p
         if (!id || !sid || !ID.test(id) || !ID.test(sid) || Object.keys(b).some((k) => !["method","code"].includes(k))) return err(400,"invalid_request")
-        return revokeSession(s.userId, s.id, id, sid, b.method, b.code, undefined)
+        return reply(await revokeSession(s.userId, s.id, id, sid, b.method, b.code, undefined))
       }
       if (p[0] === "users" && p.length === 3 && p[2] === "developer" && r.method === "PATCH") {
         const id = p[1], actor = s.userId
