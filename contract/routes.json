@@ -946,17 +946,11 @@
   },
   {
     "method": "GET",
-<<<<<<< HEAD
-    "path": "/v1/engine/system",
-=======
     "path": "/v1/engine/sessions",
->>>>>>> origin/main
     "class": "public-v1"
   },
   {
     "method": "GET",
-<<<<<<< HEAD
-=======
     "path": "/v1/engine/sessions/:sid",
     "class": "public-v1"
   },
@@ -977,12 +971,16 @@
   },
   {
     "method": "GET",
+    "path": "/v1/engine/system",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
     "path": "/v1/engine/users",
     "class": "public-v1"
   },
   {
     "method": "POST",
->>>>>>> origin/main
     "path": "/v1/engine/users",
     "class": "public-v1"
   },
