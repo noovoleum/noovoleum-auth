@@ -1,0 +1,287 @@
+"""Account self-service against the built SPA with synthetic HTTP fixtures (no live accounts or secrets).
+
+Account security lets a signed-in person rename themselves, remove a passkey, unlink Google or Microsoft, see where they
+are signed in and sign other devices out, and refuses to remove the last way to sign in.
+Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark, of each state."""
+import json
+import os
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+
+class Site(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if not Path(urlsplit(self.path).path).suffix:
+            self.path = "/index.html"
+        return super().do_GET()
+
+    def log_message(self, *_):
+        pass
+
+
+web = Path(os.environ.get("AUTH_WEB", "dist/web")).resolve()
+assert (web / "index.html").is_file(), "Build the Auth web bundle first"
+screenshots = os.environ.get("AUTH_SCREENSHOTS")
+if screenshots:
+    Path(screenshots).mkdir(parents=True, exist_ok=True)
+
+EMAIL = "raisal@noovoleum.example"
+ISSUER = "https://auth.noovoleum.example/api/auth"
+ORG = {"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": []}
+MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
+FIREFOX = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
+IP = "203.0.113.77"  # a documentation address: the page must never show it
+
+
+def problem(code, message, status):
+    return {"status": status, "json": {"code": code, "message": message}}
+
+
+def fresh_state():
+    return {
+        "name": "Raisal Wardana",
+        "email": True,
+        "accounts": [{"id": "acc-google", "providerId": "google"}],
+        "passkeys": [{"id": "pk-mac", "name": "MacBook Touch ID", "createdAt": "2026-10-04T08:00:00Z"},
+                     {"id": "pk-phone", "name": None, "createdAt": "2026-11-20T08:00:00Z"}],
+        "sessions": [
+            {"id": "s-here", "token": "tok-here", "createdAt": "2026-12-02T01:00:00Z", "expiresAt": "2026-12-09T01:00:00Z", "userAgent": MAC, "ipAddress": IP},
+            {"id": "s-phone", "token": "tok-phone", "createdAt": "2026-12-01T07:00:00Z", "expiresAt": "2026-12-08T07:00:00Z", "userAgent": IPHONE, "ipAddress": IP},
+            {"id": "s-win", "token": "tok-win", "createdAt": "2026-11-28T03:00:00Z", "expiresAt": "2026-12-05T03:00:00Z", "userAgent": FIREFOX, "ipAddress": IP},
+        ],
+        "refuse": None,
+        "stale": False,
+        "sso": False,
+    }
+
+
+with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
+    Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH")) as browser:
+            for width, theme in [(1440, "light"), (1440, "dark"), (390, "light"), (390, "dark")]:
+                phone = width < 800
+                context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
+                page = context.new_page()
+                page.set_default_timeout(5000)
+                page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
+                errors = []
+                page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
+                state = fresh_state()
+                posts = []  # every write the page made: (path, body)
+
+                page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "raisal", "name": state["name"], "email": EMAIL, "platformAdmin": False}, "orgs": [ORG],
+                                                                  "mfaEnabled": True, "authenticator": True}))
+                page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": ISSUER, "sso": state["sso"], "ssoProvider": "authentik", "emailCode": state["email"],
+                                                                   "social": ["google", "microsoft"], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
+                page.route("**/v1/setup", lambda r: r.fulfill(status=404, json={"code": "not_found"}))
+                page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
+                page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[]))
+
+                def auth(r):
+                    path = urlsplit(r.request.url).path.removeprefix("/api/auth")
+                    if r.request.method == "POST":
+                        body = r.request.post_data_json
+                        posts.append((path, body))
+                        # The pinned server answers SESSION_NOT_FRESH on these two routes only.
+                        if state["stale"] and path == "/unlink-account":
+                            return r.fulfill(**problem("SESSION_NOT_FRESH", "Session is not fresh", 403))
+                        if state["refuse"] and path in ("/unlink-account", "/passkey/delete-passkey"):
+                            return r.fulfill(**state["refuse"])
+                    if state["stale"] and path == "/list-sessions":
+                        return r.fulfill(**problem("SESSION_NOT_FRESH", "Session is not fresh", 403))
+                    if path == "/list-accounts":
+                        return r.fulfill(json=state["accounts"])
+                    if path == "/passkey/list-user-passkeys":
+                        return r.fulfill(json=state["passkeys"])
+                    if path == "/list-sessions":
+                        return r.fulfill(json=state["sessions"])
+                    if path == "/get-session":
+                        return r.fulfill(json={"session": {"id": "s-here"}, "user": {"id": "raisal"}})
+                    if path == "/passkey/delete-passkey":
+                        state["passkeys"] = [p for p in state["passkeys"] if p["id"] != body["id"]]
+                        return r.fulfill(json={"status": True})
+                    if path == "/unlink-account":
+                        state["accounts"] = [a for a in state["accounts"] if a["id"] != body["accountId"]]
+                        return r.fulfill(json={"status": True})
+                    if path == "/revoke-session":
+                        state["sessions"] = [s for s in state["sessions"] if s["token"] != body["token"]]
+                        return r.fulfill(json={"status": True})
+                    if path == "/revoke-other-sessions":
+                        state["sessions"] = [s for s in state["sessions"] if s["id"] == "s-here"]
+                        return r.fulfill(json={"status": True})
+                    if path == "/update-user":
+                        state["name"] = body["name"]
+                        return r.fulfill(json={"status": True})
+                    return r.fulfill(status=404, json={})
+
+                page.route("**/api/auth/**", auth)
+
+                def shot(name):
+                    page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)")
+                    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
+                    if screenshots:
+                        page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled", full_page=True)
+
+                def load():
+                    page.goto(origin + "/account/security")
+                    expect(page.get_by_role("heading", name="Where you're signed in", exact=True)).to_be_visible()
+
+                def twice(button):
+                    """A double-click confirm: the first click arms it, the second (within three seconds) does it."""
+                    button.click()
+                    expect(button).to_contain_text("Click again to confirm")
+                    button.click()
+
+                def tall(*buttons):
+                    if phone:
+                        for b in buttons:
+                            assert b.bounding_box()["height"] >= 44, (b, b.bounding_box())
+
+                def last_post():
+                    return posts[-1]
+
+                if phone:
+                    assert page.evaluate("matchMedia('(pointer: coarse)').matches"), "phone run must emulate a coarse pointer"
+
+                # 1. The page: profile, methods with their passkeys, sessions. No IP address anywhere.
+                load()
+                expect(page.get_by_label("Display name", exact=True)).to_have_value("Raisal Wardana")
+                expect(page.get_by_text(EMAIL, exact=True)).to_be_visible()
+                expect(page.get_by_text("can't be changed here", exact=False)).to_be_visible()
+                expect(page.get_by_text("Your email code always works.", exact=False)).to_be_visible()
+                assert page.get_by_role("textbox").evaluate_all("els => els.filter(e => e.value === " + json.dumps(EMAIL) + ").length") == 0, "the email must not be editable"
+                expect(page.get_by_text("MacBook Touch ID")).to_be_visible()
+                expect(page.get_by_role("button", name="Remove Passkey", exact=True)).to_be_visible()  # the unnamed one
+                expect(page.get_by_text("Chrome on macOS")).to_be_visible()
+                expect(page.get_by_text("Safari on iOS")).to_be_visible()
+                expect(page.get_by_text("Firefox on Windows")).to_be_visible()
+                here = page.locator("li").filter(has_text="Chrome on macOS")
+                expect(here.get_by_text("This device", exact=True)).to_be_visible()
+                expect(here.get_by_role("button")).to_have_count(0)  # no sign-out for the session you are using
+                assert IP not in page.inner_text("body"), "an IP address is on the page"
+                tall(page.get_by_role("button", name="Save name", exact=True), page.get_by_role("button", name="Remove MacBook Touch ID"),
+                     page.get_by_role("button", name="Unlink Google"), page.get_by_role("button", name="Sign out Firefox on Windows"),
+                     page.get_by_role("button", name="Sign out other devices", exact=True), page.get_by_role("button", name="Link", exact=True))
+                shot("account-overview")
+
+                # 2. Remove a passkey: one click only arms it; the second removes exactly that passkey.
+                remove = page.get_by_role("button", name="Remove MacBook Touch ID")
+                remove.click()
+                assert not [p for p in posts if p[0] == "/passkey/delete-passkey"], posts
+                expect(remove).to_contain_text("Click again to confirm")
+                remove.click()
+                expect(page.get_by_role("status").filter(has_text="Passkey removed.")).to_be_visible()
+                assert last_post() == ("/passkey/delete-passkey", {"id": "pk-mac"}), posts
+                expect(page.get_by_text("MacBook Touch ID")).to_have_count(0)
+                expect(page.get_by_text("Passkeys · 1 added")).to_be_visible()
+                shot("account-passkey-removed")
+
+                # 3. Unlink Google; the row offers Link again.
+                twice(page.get_by_role("button", name="Unlink Google"))
+                expect(page.get_by_role("status").filter(has_text="Google unlinked.")).to_be_visible()
+                assert last_post() == ("/unlink-account", {"accountId": "acc-google"}), posts
+                expect(page.get_by_role("button", name="Unlink Google")).to_have_count(0)
+                expect(page.get_by_role("button", name="Link", exact=True)).to_have_count(2)
+                shot("account-google-unlinked")
+
+                # 4. The last way to sign in cannot be removed, here: no email code, one passkey, no linked account.
+                state.update(email=False, accounts=[], passkeys=[{"id": "pk-only", "name": "YubiKey", "createdAt": "2026-10-04T08:00:00Z"}])
+                before = len(posts)
+                load()
+                expect(page.get_by_role("button", name="Remove YubiKey")).to_be_disabled()
+                expect(page.get_by_text("Your passkey is your only way to sign in, so it can't be removed.", exact=False)).to_be_visible()
+                expect(page.get_by_text("Your email code always works.", exact=False)).to_have_count(0)  # no sender: the page must not promise it
+                shot("account-last-method")
+                # A link whose provider is not configured is no way in: it does not free the passkey, and is not named.
+                state["accounts"] = [{"id": "acc-ghost", "providerId": "ghost"}]
+                load()
+                expect(page.get_by_role("button", name="Remove YubiKey")).to_be_disabled()
+                # An SSO-only account is told so by name (SSO links are not listed as rows).
+                state.update(sso=True, accounts=[{"id": "acc-sso", "providerId": "authentik"}], passkeys=[])
+                load()
+                expect(page.get_by_text("Noovoleum SSO is your only way to sign in, so it can't be removed.", exact=False)).to_be_visible()
+                state.update(accounts=[], passkeys=[{"id": "pk-only", "name": "YubiKey", "createdAt": "2026-10-04T08:00:00Z"}])
+                state.update(sso=False)
+                load()
+                # Only the email code left: nothing is removable, so no passkey is named that does not exist.
+                state.update(email=True, accounts=[], passkeys=[])
+                load()
+                expect(page.get_by_text("Your email code always works.", exact=False)).to_be_visible()
+                expect(page.get_by_text("is your only way to sign in", exact=False)).to_have_count(0)
+                state.update(email=False)
+                # ... and a linked account on its own is the same. A passkey added next to it frees it again.
+                state.update(accounts=[{"id": "acc-google", "providerId": "google"}], passkeys=[])
+                load()
+                expect(page.get_by_role("button", name="Unlink Google")).to_be_disabled()
+                expect(page.get_by_text("Google is your only way to sign in", exact=False)).to_be_visible()
+                state["passkeys"] = [{"id": "pk-new", "name": "New key", "createdAt": "2026-12-02T08:00:00Z"}]
+                load()
+                expect(page.get_by_role("button", name="Unlink Google")).to_be_enabled()
+                expect(page.get_by_text("is your only way to sign in", exact=False)).to_have_count(0)
+                assert len(posts) == before, "a refused removal must send nothing"
+
+                # 5. The server refuses too (a page left behind): its words are shown and nothing changes.
+                state.update(email=True, accounts=[{"id": "acc-google", "providerId": "google"}], passkeys=[],
+                             refuse=problem("last_sign_in_method", "This is your only way to sign in. Add another sign-in method first.", 403))
+                load()
+                twice(page.get_by_role("button", name="Unlink Google"))
+                expect(page.get_by_role("alert").filter(has_text="This is your only way to sign in. Add another sign-in method first.")).to_be_visible()
+                expect(page.get_by_role("button", name="Unlink Google")).to_be_visible()
+                state["refuse"] = None
+                shot("account-server-refusal")
+
+                # 6. Sessions: sign one device out, then the rest.
+                state.update(email=True, accounts=[{"id": "acc-google", "providerId": "google"}])
+                load()
+                twice(page.get_by_role("button", name="Sign out Firefox on Windows"))
+                expect(page.get_by_role("status").filter(has_text="Device signed out.")).to_be_visible()
+                assert last_post() == ("/revoke-session", {"token": "tok-win"}), posts
+                expect(page.get_by_text("Firefox on Windows")).to_have_count(0)
+                shot("account-device-signed-out")
+                twice(page.get_by_role("button", name="Sign out other devices", exact=True))
+                expect(page.get_by_role("status").filter(has_text="Other devices signed out.")).to_be_visible()
+                assert last_post() == ("/revoke-other-sessions", {}), posts
+                expect(page.get_by_text("Safari on iOS")).to_have_count(0)
+                expect(page.get_by_text("Chrome on macOS")).to_be_visible()
+                expect(page.get_by_role("button", name="Sign out other devices", exact=True)).to_have_count(0)  # nothing else to sign out
+                shot("account-others-signed-out")
+
+                # 7. Name: trimmed and saved; empty is stopped on the page.
+                state.update(sessions=fresh_state()["sessions"])
+                load()
+                field = page.get_by_label("Display name", exact=True)
+                before = len(posts)
+                field.fill("   ")
+                page.get_by_role("button", name="Save name", exact=True).click()
+                expect(page.get_by_role("alert").filter(has_text="Use 1 to 120 characters for the name.")).to_be_visible()
+                assert len(posts) == before, "an empty name must send nothing"
+                field.fill("  Raisal Wardana-Putri  ")
+                page.get_by_role("button", name="Save name", exact=True).click()
+                expect(page.get_by_role("status").filter(has_text="Name saved.")).to_be_visible()
+                assert last_post() == ("/update-user", {"name": "Raisal Wardana-Putri"}), posts
+                expect(field).to_have_value("Raisal Wardana-Putri")
+                shot("account-name-saved")
+
+                # 8. A sign-in older than 24 hours: the two routes that need a fresh one (unlink, list sessions) say so.
+                state.update(stale=True, email=True, accounts=[{"id": "acc-google", "providerId": "google"}], passkeys=[])
+                load()
+                stale = "Sign in again first. This needs a sign-in from the last 24 hours."
+                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(1)  # the sessions list
+                shot("account-stale-sessions")
+                twice(page.get_by_role("button", name="Unlink Google"))
+                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(2)  # and the unlink
+                expect(page.get_by_role("button", name="Unlink Google")).to_be_visible()
+                state["stale"] = False
+
+                assert not errors, errors
+                context.close()
+                print(f"PASS account {width}px {theme}: name, passkeys, unlink, last-method refusal (page and server), dead links, SSO, sessions, stale sign-in", flush=True)
+    finally:
+        server.shutdown()

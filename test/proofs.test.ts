@@ -2,7 +2,7 @@
 // Starts PROOFS_PG_IMAGE (default postgres:16) on a unique port and the built server; removes both afterwards.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto"
-import { connect } from "node:net"
+import { connect, createServer } from "node:net"
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, SignJWT } from "jose"
 import pg from "pg"
 import { tmpdir } from "node:os"
@@ -24,16 +24,37 @@ const externalFixture = process.env.PROOFS_PG_FIXTURE
     })() : undefined
 let externalValidated=false
 const PG_IMAGE = process.env.PROOFS_PG_IMAGE ?? "postgres:16"
-const PG_PORT = 56000 + Math.floor(Math.random() * 900)
-const PORT = 47000 + Math.floor(Math.random() * 900)
-const REG_PORT = 49000 + Math.floor(Math.random() * 900)
+const claimedPorts = new Set<number>()
+const freePort = async () => {
+  for (;;) {
+    const port = await new Promise<number>((resolvePort, reject) => {
+      const listener = createServer()
+      listener.once("error", reject)
+      listener.listen(0, "127.0.0.1", () => {
+        const address = listener.address()
+        listener.close(() => {
+          if (typeof address === "object" && address) resolvePort(address.port)
+          else reject(new Error("port-0 listener did not expose a port"))
+        })
+      })
+    })
+    if (!claimedPorts.has(port)) {
+      claimedPorts.add(port)
+      return port
+    }
+  }
+}
+const PG_PORT = await freePort()
+const PORT = await freePort()
+const REG_PORT = await freePort()
+const MAIN_SETUP_PORT = await freePort()
 const REG_SOURCE = `https://registry.test:${REG_PORT}/.well-known/permissions.json`
 const PROOF_TMP = resolve(process.env.TMPDIR ?? tmpdir())
 const REG_DIR = `${PROOF_TMP}/noov-registry-${REG_PORT}`
 let registryServer: ReturnType<typeof Bun.spawn> | undefined
 const registryMode = (mode: string, body: unknown) => Bun.write(`${REG_DIR}/mode.json`,JSON.stringify({mode,body}))
 const PGC = `noov-proofs-pg-${PG_PORT}`
-const PRIVATE = `http://127.0.0.1:${PORT + 3000}`
+const PRIVATE = `http://127.0.0.1:${MAIN_SETUP_PORT}`
 const APP_ROLE = "noov_app" // M6: runtime role (DML only); the postgres superuser plays the migration role
 const PW = "correct-horse-battery"
 // Two service hosts on one auth server (§6.1a). *.localhost resolves to loopback; Host header routing picks the alias.
@@ -49,7 +70,8 @@ const env: Record<string, string> = {
   BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https",
-  SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", REGISTRY_REFRESH: "off",
+  // The main server has no mail sender, whatever the shell exports; lanes that need one set it.
+  SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", AUTH_EMAIL_FROM: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", REGISTRY_REFRESH: "off",
 }
 const appUrl = () => env.DATABASE_URL.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
 const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
@@ -243,7 +265,7 @@ beforeAll(async () => {
     globalThis.fetch = (url, init) => String(url) === ${JSON.stringify(`${ISSUER}/jwks`)}
       ? fetchHTTP(${JSON.stringify(`${BASE}/api/auth/jwks`)}, {...init, headers:{host:${JSON.stringify(new URL(ISSUER).host)}}})
       : fetchHTTP(url, init);`)
-  server = Bun.spawn([NODE, "--import", jwksTransport, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", SETUP_PORT: String(PORT + 3000) }, stdout: Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`), stderr: "inherit" })
+  server = Bun.spawn([NODE, "--import", jwksTransport, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", SETUP_PORT: String(MAIN_SETUP_PORT) }, stdout: Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`), stderr: "inherit" })
   for (let i = 0; ; i++) {
     const ok = await fetch(`${BASE}/healthz`).then((r) => r.ok).catch(() => false)
     if (ok) break
@@ -442,7 +464,7 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
   const database = `owner_setup_${randomBytes(8).toString("hex")}`
   const url = new URL(DB)
   url.pathname = `/${database}`
-  const port = PORT + 1500
+  const port = await freePort(), setupPort = await freePort()
   const base = `http://127.0.0.1:${port}`
   const origin = `http://localhost:${port}`
   const config = { BETTER_AUTH_URL: origin, ISSUER: `${origin}/api/auth`, PORT: String(port), ALLOWED_HOSTS: `localhost:${port}`, COOKIE_DOMAIN: "", TRUSTED_ORIGINS: origin, BOOTSTRAP_EMAIL: "setup@noov.test" }
@@ -456,7 +478,7 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     return Response.json(sesRejects ? { message: "Fixture rejected send" } : { MessageId: "fixture" }, { status: sesRejects ? 400 : 200 })
   } })
   async function start() {
-    runtime = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, ...config, DATABASE_URL: `postgres://${APP_ROLE}:${APP_ROLE}-pw@${url.host}/${database}`, RUN_MIGRATIONS: "0", SETUP_PORT: String(port + 3000), AUTHENTIK_ISSUER: "", ZITADEL_ISSUER: "" }, stdout: "ignore", stderr: "inherit" })
+    runtime = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, ...config, DATABASE_URL: `postgres://${APP_ROLE}:${APP_ROLE}-pw@${url.host}/${database}`, RUN_MIGRATIONS: "0", SETUP_PORT: String(setupPort), AUTHENTIK_ISSUER: "", ZITADEL_ISSUER: "" }, stdout: "ignore", stderr: "inherit" })
     for (let i = 0; i < 40; i++) {
       if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) return
       if (runtime.exitCode !== null) break
@@ -503,7 +525,7 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     expect((await postSetup("/v1/setup", fields)).status).toBe(404)
     expect((await bootstrap(randomBytes(32).toString("base64url"))).status).toBe(404)
     expect((await postSetup("/v1/setup/check", {}, "https://other.test")).status).toBe(403)
-    expect((await fetch(`http://127.0.0.1:${port + 3000}/v1/setup`).catch(() => null))).toBeNull()
+    expect((await fetch(`http://127.0.0.1:${setupPort}/v1/setup`).catch(() => null))).toBeNull()
     await sh([NODE, "dist/server/server/cli.js", "user", "operator@noov.test", "Existing Owner"], { ...config, DATABASE_URL: url.href })
     await fresh.query(`select set_config('noov.actor', 'test:fixture', false)`)
     const repair = async (sql: string, v: unknown[] = []) => {
@@ -1845,14 +1867,16 @@ describe("P9 delta closures (R-proofs-delta)", () => {
     const pin = (await q(`select org_id from noov_platform`))[0].org_id
     await qa(`delete from noov_platform`)
     try {
-      const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(PORT + 1) }, stdout: "pipe", stderr: "pipe" })
+      const port = await freePort()
+      const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port) }, stdout: "pipe", stderr: "pipe" })
       const code = await Promise.race([p.exited, Bun.sleep(15000).then(() => { p.kill(); return "timeout" })])
       expect(code).not.toBe("timeout")
       expect(await new Response(p.stderr).text() + await new Response(p.stdout).text()).toMatch(/platform org not pinned/)
     } finally { await qa(`insert into noov_platform (one, org_id) values (true, $1)`, [pin]) }
   })
   test("M6: the server refuses to boot as a schema owner / superuser", async () => {
-    const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, RUN_MIGRATIONS: "0", PORT: String(PORT + 2) }, stdout: "pipe", stderr: "pipe" })
+    const port = await freePort()
+    const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, RUN_MIGRATIONS: "0", PORT: String(port) }, stdout: "pipe", stderr: "pipe" })
     const code = await Promise.race([p.exited, Bun.sleep(15000).then(() => { p.kill(); return "timeout" })])
     expect(code).not.toBe("timeout")
     expect(await new Response(p.stderr).text() + await new Response(p.stdout).text()).toMatch(/superuser or owns audited tables/)
@@ -2190,7 +2214,7 @@ describe("P15 release metadata", () => {
 describe("P17 wakeup, replicas and bounded contention", () => {
   test("transactional notifications wake every server; cancellation closes listener; partition leases expire; reads and writes remain bounded", async () => {
     const {NoovAuth}=await import("../clients/ts/src/index.ts")
-    const secondPort=PORT+1000, secondBase=`http://127.0.0.1:${secondPort}`, host=new URL(ORIGIN).host
+    const secondPort=await freePort(), secondBase=`http://127.0.0.1:${secondPort}`, host=new URL(ORIGIN).host
     const second=Bun.spawn([NODE,"dist/server/server/main.js"],{env:{...env,DATABASE_URL:appUrl(),RUN_MIGRATIONS:"0",PORT:String(secondPort)},stdout:"ignore",stderr:"inherit"})
     try {
       for(let n=0;;n++){if(await fetch(secondBase+"/healthz").then(r=>r.ok).catch(()=>false))break;if(n>120)throw new Error("second replica unavailable");await Bun.sleep(100)}
@@ -2541,7 +2565,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
   const host = () => new URL(ORIGIN).host
   const post = (jar: Jar, path: string, body: unknown) =>
     req(host(), `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
-  const orgAudit = (jar: Jar, org: string) => req(host(), `/v1/orgs/${org}/audit`, { jar, headers: { accept: "application/json" } })
+  const orgAudit = (jar: Jar, org: string) => req(host(), `/v1/orgs/${org}/audit?limit=200`, { jar, headers: { accept: "application/json" } })
   const ceilingOf = async (org: string) => {
     const rows = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [org])
     const map: Record<string, string[]> = {}
@@ -2559,7 +2583,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     try {
       const own = await orgAudit(owner, agr)
       expect(own.status).toBe(200)
-      const rows = await own.json() as { at: string; detail: { orgId?: string } }[]
+      const rows = (await own.json() as { items: { at: string; detail: { orgId?: string } }[] }).items
       expect(rows.length).toBeGreaterThan(0)
       expect(rows.every((r) => r.detail.orgId === agr)).toBe(true)
       expect(rows.map((r) => r.at)).toEqual([...rows.map((r) => r.at)].sort().reverse())
@@ -2577,7 +2601,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       for (const org of [agr, platform]) {
         const r = await orgAudit(admin, org)
         expect(r.status).toBe(200)
-        expect((await r.json() as { detail: { orgId?: string } }[]).every((x) => x.detail.orgId === org)).toBe(true)
+        expect((await r.json() as { items: { detail: { orgId?: string } }[] }).items.every((x) => x.detail.orgId === org)).toBe(true)
       }
     } finally {
       if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
@@ -2622,18 +2646,18 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     expect((await post(await signIn(host(), leaver), "leave", { organizationId: agr })).status).toBe(200)
     const response = await orgAudit(owner, agr)
     expect(response.status).toBe(200)
-    const rows = (await response.json() as { at: string; actor: string; what: string; detail: Record<string, unknown> }[]).filter((r) => r.at >= new Date(since).toISOString())
+    const rows = (await response.json() as { items: { at: string; actor: string; what: string; detail: Record<string, unknown> }[] }).items.filter((r) => r.at >= new Date(since).toISOString())
     const kinds = rows.map((r) => r.what)
     for (const what of ["member.add", "member.remove", "member.role", "invitation.create", "invitation.cancel"]) expect(kinds).toContain(what)
     const ownerActor = `user:${ids["owner@agrinas.test"]}`
-    expect(rows.find((r) => r.what === "member.add" && r.detail.email === email)?.detail).toMatchObject({ orgId: agr, email, role: "member" })
-    expect(rows.find((r) => r.what === "member.remove" && r.detail.via !== "leave")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email } })
-    expect(rows.find((r) => r.what === "member.remove" && r.detail.via === "leave")).toMatchObject({ detail: { orgId: agr, email: leaver, role: "member" } })
+    expect(rows.find((r) => r.what === "member.add" && r.detail.email === `r***@agrinas.test`)?.detail).toMatchObject({ orgId: agr, email: `r***@agrinas.test`, role: "member" })
+    expect(rows.find((r) => r.what === "member.remove" && r.detail.via !== "leave")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: `r***@agrinas.test` } })
+    expect(rows.find((r) => r.what === "member.remove" && r.detail.via === "leave")).toMatchObject({ detail: { orgId: agr, email: `r***@agrinas.test`, role: "member" } })
     expect(rows.filter((r) => r.what === "member.role" && r.actor === ownerActor).map((r) => [r.detail.previousRole, r.detail.role]))
       .toEqual([["site_manager", "member"], ["member", "site_manager"]])
     expect(rows.filter((r) => r.what === "member.role" && r.actor === `user:${ids["admin@noov.test"]}`).map((r) => [r.detail.previousRole, r.detail.role]))
       .toEqual([["admin", "member"], ["member", "admin"]])
-    expect(rows.find((r) => r.what === "invitation.create")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: "r5-invitee@agrinas.test", role: "member" } })
+    expect(rows.find((r) => r.what === "invitation.create")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: "r***@agrinas.test", role: "member" } })
     expect(JSON.stringify(rows)).not.toContain(invitationId)
   })
 
@@ -2803,6 +2827,9 @@ describe("P20 OIDC parity: bridge-owned metadata, DPoP refusal, consent mutators
       for (const gone of ["dpop_signing_alg_values_supported", "registration_endpoint", "device_authorization_endpoint", "client_id_metadata_document_supported"])
         expect([path, gone in doc]).toEqual([path, false])
       expect((doc.grant_types_supported as string[]).some((g) => g.includes("device_code"))).toBe(false)
+      expect(doc.token_endpoint_auth_methods_supported).toContain("none")
+      for (const key of ["introspection_endpoint_auth_methods_supported", "revocation_endpoint_auth_methods_supported"])
+        expect(Array.isArray(doc[key]) ? doc[key] : []).not.toContain("none")
       // One document everywhere: OIDC discovery and RFC 8414 metadata come from the same provider builder (openid scope).
       first ??= doc
       expect(doc).toEqual(first as Record<string, unknown>)
@@ -3055,7 +3082,7 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
   test("mode RS256 with an eligible RSA key: ID token RS256 with the RSA kid, access token stays ES256, at_hash verifies", async () => {
     const kid = await cli("key", "rotate", "--alg", "RS256", "--force", "0")
     expect(await rsaKids()).toEqual([kid])
-    const port = PORT + 4000, base = `http://127.0.0.1:${port}`
+    const port = await freePort(), base = `http://127.0.0.1:${port}`
     const rs = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), ID_TOKEN_ALG: "RS256" }, stdout: "ignore", stderr: "inherit" })
     try {
       for (let n = 0; ; n++) {
@@ -3083,7 +3110,8 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
     const saved = await q<{ kid: string; nb: string }>(`select kid, not_before::text nb from signing_key_rsa`)
     await qa(`update signing_key_rsa set not_before = now() + interval '1 day' where not_before <= now()`)
     const boot = async (mode: string) => {
-      const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(PORT + 4001), ID_TOKEN_ALG: mode }, stdout: "pipe", stderr: "pipe" })
+      const port = await freePort()
+      const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), ID_TOKEN_ALG: mode }, stdout: "pipe", stderr: "pipe" })
       const code = await Promise.race([p.exited, Bun.sleep(15000).then(() => { p.kill(); return "timeout" })])
       return { code, out: await new Response(p.stderr).text() + await new Response(p.stdout).text() }
     }
@@ -3155,7 +3183,7 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
 })
 
 describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () => {
-  const port = PORT + 5000, base = `http://127.0.0.1:${port}`
+  let port = 0, base = ""
   const mail: { to: string; text: string; html?: string }[] = []
   let ses: ReturnType<typeof Bun.serve> | undefined, srv: ReturnType<typeof Bun.spawn> | undefined, user = ""
   const send = (email: string, type = "sign-in", host = A_HOST, prefix = "/api/auth") => req(host, `${prefix}/email-otp/send-verification-otp`,
@@ -3178,6 +3206,8 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
     } })
     user = `p22-${randomBytes(4).toString("hex")}@noov.test`
     await cli("user", user, "P22 Code")
+    port = await freePort()
+    base = `http://127.0.0.1:${port}`
     srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
       AUTH_EMAIL_FROM: "noreply@auth.test", SSO_EMAIL_DOMAINS: "noovoleum.com, Noov.Test", GOOGLE_CLIENT_ID: "p22-google", GOOGLE_CLIENT_SECRET: "p22-secret", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
       AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
@@ -3192,7 +3222,7 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
   afterAll(() => { reqBase = BASE; srv?.kill(); ses?.stop(true) })
 
   test("meta advertises email codes and SSO domains only when configured; without a sender the routes do not exist", async () => {
-    expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: true, emailMagicLink: true, ssoDomains: ["noovoleum.com", "noov.test"], social: ["google"] })
+    expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: true, emailMagicLink: true, ssoDomains: ["noov.test", "noovoleum.com"], social: ["google"] }) // canonical form: lowercased, sorted
     reqBase = BASE
     try {
       expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: false, emailMagicLink: false, ssoDomains: [], social: [] })
@@ -3428,7 +3458,7 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
 })
 
 describe("P25 step-up v2: a critical action takes an authenticator code or an emailed code, never a password", () => {
-  const port = PORT + 6000, base = `http://127.0.0.1:${port}`
+  let port = 0, base = ""
   const mail: { to: string; subject: string; text: string; html?: string }[] = []
   /** SES fixture failure mode: while set, every send signals `arrived`, waits for `release`, then answers 500 (the SDK
    *  retries once, so a one-shot failure would be masked by its second attempt). */
@@ -3509,11 +3539,10 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${sesPort}`,
     AWS_ENDPOINT_URL: `http://127.0.0.1:${sesPort}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
     AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
-  let solo = 0
   /** A step-up server of its own, on the same database: the two connections of its pool are one proof's whole budget, and
    *  nothing a proof does to them reaches the other proofs. `stop` it when done. */
   const alone = async () => {
-    const at = port + 100 + solo++, base = `http://127.0.0.1:${at}`, own = stepUp(at, ses!.port)
+    const at = await freePort(), base = `http://127.0.0.1:${at}`, own = stepUp(at, ses!.port)
     try {
       for (let n = 0; ; n++) {
         if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) return { base, stop: () => own.kill() }
@@ -3570,6 +3599,8 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     // platform_admin holds user management and session revocation; the ceiling leaves exactly those two.
     for (const who of [operatorId, secondId]) await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, who])
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["manage"], "auth:session": ["revoke"] }))
+    port = await freePort()
+    base = `http://127.0.0.1:${port}`
     srv = stepUp(port, ses.port)
     for (let n = 0; ; n++) {
       if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
@@ -5126,7 +5157,7 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
   test("sign-in v2 email code creates a fresh local session and resumes prompt=login", async () => {
     const { email, id } = await mkUser("email-code")
     await qa(`update "user" set "twoFactorEnabled"=true where id=$1`, [id])
-    const port = PORT + 5000, base = `http://127.0.0.1:${port}`
+    const port = await freePort(), base = `http://127.0.0.1:${port}`
     let code: string | undefined
     const ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
       if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
@@ -5704,14 +5735,15 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
   })
 
   test("r1 B2 + review gap: the real SSO callback (generic provider, local upstream) leaves a null session; prompt=login and an overflowing max_age get login_required, a plain request a code", async () => {
-    const UP = PORT + 4300, port = PORT + 4200, base = `http://127.0.0.1:${port}`, upstream = `http://127.0.0.1:${UP}`
+    const port = await freePort(), base = `http://127.0.0.1:${port}`
+    let upstream = ""
     const sub = `p24-up-${randomBytes(4).toString("hex")}`
     const { email, id } = await mkUser("sso-real")
     await qa(`update "user" set "emailVerified" = true where id = $1`, [id])
     // Federated accounts are linked explicitly (implicit linking is off): the account row the callback looks up.
     await qa(`insert into account (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") values ($1, $2, 'authentik', $3, now(), now())`,
       [randomBytes(8).toString("hex"), sub, id])
-    const up = Bun.serve({ port: UP, hostname: "127.0.0.1", fetch: (r) => {
+    const up = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r) => {
       const p = new URL(r.url).pathname
       if (p === "/.well-known/openid-configuration") return Response.json({ issuer: upstream, authorization_endpoint: `${upstream}/authorize`,
         token_endpoint: `${upstream}/token`, userinfo_endpoint: `${upstream}/userinfo` })
@@ -5719,6 +5751,7 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       if (p === "/userinfo") return Response.json({ id: sub, sub, email, email_verified: true, name: "P24 sso-real" })
       return new Response("not found", { status: 404 })
     } })
+    upstream = `http://127.0.0.1:${up.port}`
     const sso = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(),
       RUN_MIGRATIONS: "0", PORT: String(port), AUTHENTIK_ISSUER: upstream, AUTHENTIK_CLIENT_ID: "p24-upstream", AUTHENTIK_CLIENT_SECRET: "p24-upstream-secret" },
       stdout: "ignore", stderr: "inherit" })
@@ -6372,6 +6405,237 @@ describe("F2A owner invariant", () => {
     expect(await memberOf(u.id)).toEqual([])
     expect(await probe([u.id])).toEqual(before)
   }, 90_000)
+
+})
+
+
+// ---- O2: OIDC-PARITY P2 admin-approved public agent clients (C2, C4, C5, C10, SDK/audience interop) ---------------
+describe("O2 agent clients: provisioning, loopback redirects, revocation, audit and SDK interop", () => {
+  const host = new URL(ORIGIN).host
+  const MCP_AUD = "https://mcp.o2.test/api"
+  let admin: Jar, mcp: Client
+  const call = (app: string, action: string, method: string, body: unknown, jar: Jar = admin) =>
+    req(host, `/v1/engine/apps/${app}${action}`, { method, jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const createAgent = async (app: string, name: string, redirects: string[], status = 201) => {
+    const r = await call(app, "/agent-clients", "POST", { name, redirects })
+    expect([name, r.status, r.status === 201 ? "" : await r.text()]).toEqual([name, status, ""])
+    return status === 201 ? (await r.json()) as { client_id: string; name: string; redirects: string[] } : undefined
+  }
+  const agentClient = (id: string, redirect: string, aud = AUD) => ({ id, secret: "", redirect, aud }) as Client
+  const tokenPublic = async (c: Client, body: Record<string, string>) => {
+    const r = await req(host, "/api/auth/oauth2/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: c.id, ...body }) })
+    return { status: r.status, body: (await r.json()) as Record<string, any> }
+  }
+  const authorization = async (jar: Jar, c: Client, extra: Record<string, string> = {}) => {
+    const { verifier, challenge } = pkce()
+    const qs = authorizeQs(c, challenge)
+    for (const [k, v] of Object.entries(extra)) qs.set(k, v)
+    const r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
+    const text = await r.text()
+    const target = r.headers.get("location") ?? (r.status === 200 && text ? JSON.parse(text).url : undefined)
+    return { status: r.status, text, verifier, url: target ? new URL(target, `http://${A_HOST}`) : undefined }
+  }
+  const agentLogin = async (jar: Jar, c: Client) => {
+    const offer = await authorization(jar, c)
+    expect([offer.status, offer.url ? `${offer.url.origin}${offer.url.pathname}` : offer.text]).toEqual([200, c.redirect])
+    const code = offer.url!.searchParams.get("code")!
+    expect(code).toBeTruthy()
+    const t = await tokenPublic(c, { grant_type: "authorization_code", code, redirect_uri: c.redirect, code_verifier: offer.verifier, resource: c.aud })
+    expect(t.status).toBe(200)
+    expect(t.body.error).toBeUndefined()
+    return t.body as { access_token: string; refresh_token: string; id_token: string }
+  }
+  const refresh = (c: Client, refresh_token: string) => tokenPublic(c, { grant_type: "refresh_token", refresh_token, resource: c.aud })
+
+  beforeAll(async () => {
+    const pin = await ORG("noovoleum"), agr = await ORG("agrinas")
+    await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ids["owner@noov.test"]])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+    admin = await signIn(host, "owner@noov.test")
+    const created = JSON.parse(await cli("app", "create", "mcpagent", "--audience", MCP_AUD, "--redirect", "https://mcp.o2.test/cb"))
+    mcp = { id: created.client_id, secret: created.client_secret, redirect: "https://mcp.o2.test/cb", aud: MCP_AUD }
+    const machine = await token(mcp, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
+    expect((await register("mcpagent", machine.body.access_token, { box: ["read"] })).status).toBe(200)
+    await cli("ceiling", "agrinas", JSON.stringify({ "nexus:box": ["read", "command"], "warden:run": ["read"], "mcpagent:box": ["read"] }))
+    const siteManager = (await q<{ permission: string }>(`select permission from "organizationRole" where "organizationId"=$1 and role='site_manager'`, [agr]))[0]
+    await qa(`update "organizationRole" set permission=$2 where "organizationId"=$1 and role='site_manager'`, [agr, JSON.stringify({ ...JSON.parse(siteManager.permission), "mcpagent:box": ["read"] })])
+  })
+
+  test("C2/C10: the agent provisioner fixes a public native user-flow shape, rejects machine input and writes one correlated audited operation", async () => {
+    for (const body of [
+      { name: "Bad", redirects: ["http://127.0.0.1/cb"], scope: "apps:register" },
+      { name: "Bad", redirects: ["http://127.0.0.1/cb"], grant_types: ["client_credentials"] },
+      { name: "Bad", redirects: ["http://127.0.0.1/cb"], resources: [`${ORIGIN}/v1/decisions`] },
+      { name: "Bad", redirects: ["http://127.0.0.1/cb"], dpopBoundAccessTokens: true },
+    ]) expect((await call("nexus", "/agent-clients", "POST", body)).status).toBe(400)
+    for (const redirects of [[], ["http://localhost:3000/cb"], ["http://user@127.0.0.1/cb"], ["http://127.0.0.1/cb#frag"], ["http://127.1/cb"], ["http://192.168.1.20/cb"], ["custom://cb"], ["https://localhost/cb"], ["https://user@agent.example/cb"], ["https://agent.example/cb#frag"],
+      ["http://127.0.0.2/cb"], ["http://0x7f.1/cb"], ["http://0177.0.0.1/cb"], ["http://2130706433/cb"], ["http://[::ffff:127.0.0.1]/cb"], ["http://127.0.0.1./cb"], ["http://127.0.0.1:/cb"], ["http://127.0.0.1:0/cb"], ["http://127.0.0.1:65536/cb"], ["HTTP://127.0.0.1/cb"], ["http://127.0.0.1/cb "]])
+      expect((await call("nexus", "/agent-clients", "POST", { name: "Bad redirect", redirects })).status).toBe(400)
+    const staff = await signIn(host, "staff@agrinas.test")
+    expect((await call("nexus", "/agent-clients", "POST", { name: "Forbidden", redirects: ["http://127.0.0.1/cb"] }, staff)).status).toBe(403)
+
+    const made = (await createAgent("nexus", "Noovoleum CLI", ["http://127.0.0.1/callback?x=1", "http://[::1]:4321/oauth/callback", "https://agent.example/cb"]))!
+    expect(made).not.toHaveProperty("client_secret")
+    const [row] = await q(`select "clientSecret" secret,"applicationType" type,"tokenEndpointAuthMethod" auth_method,"requirePKCE" pkce,"skipConsent" skip_consent,scopes,"clientCredentialsScopes" machine,"grantTypes" grants,"responseTypes" responses,"dpopBoundAccessTokens" dpop,disabled,metadata from "oauthClient" where "clientId"=$1`, [made.client_id])
+    expect([row.secret, row.type, row.auth_method, row.pkce, row.skip_consent, row.dpop, row.disabled]).toEqual([null, "native", "none", true, true, false, false])
+    expect([row.scopes, row.machine, row.grants, row.responses]).toEqual([["openid", "profile", "email", "offline_access"], [], ["authorization_code", "refresh_token"], ["code"]])
+    expect(row.metadata).toEqual({ noovAgentClient: "nexus" })
+    expect(await q(`select "resourceId" from "oauthClientResource" where "clientId"=$1 order by 1`, [made.client_id])).toEqual([{ resourceId: AUD }])
+    const detail = await (await req(host, "/v1/engine/apps/nexus", { jar: admin })).json()
+    expect(detail.agent_clients).toEqual([expect.objectContaining({ client_id: made.client_id, name: "Noovoleum CLI", redirects: made.redirects, disabled: false, registered_by: (await q<{ name: string }>(`select name from "user" where id=$1`, [ids["owner@noov.test"]]))[0]!.name })])
+    expect(detail.agent_clients[0].registered_by).not.toBe(ids["owner@noov.test"]) // #76: the display name, never the id or email
+    expect(detail.agent_clients[0].registered_by).not.toContain("@")
+    // R-pr84 B2: a stored name that is the email, email-shaped or the user id is withheld; so is a registrant that is gone.
+    const ownerName = (await q<{ name: string }>(`select name from "user" where id=$1`, [ids["owner@noov.test"]]))[0]!.name
+    const registeredBy = async () => (await (await req(host, "/v1/engine/apps/nexus", { jar: admin })).json()).agent_clients[0].registered_by
+    try {
+      for (const name of ["owner@noov.test", "Owner@Noov.Test", "someone@else.example", ids["owner@noov.test"]!]) {
+        await qa(`update "user" set name=$2 where id=$1`, [ids["owner@noov.test"], name])
+        expect(await registeredBy()).toBeNull()
+      }
+    } finally { await qa(`update "user" set name=$2 where id=$1`, [ids["owner@noov.test"], ownerName]) }
+    expect(await registeredBy()).toBe(ownerName)
+    await qa(`update "oauthClient" set "userId"=null where "clientId"=$1`, [made.client_id])
+    try { expect(await registeredBy()).toBeNull() }
+    finally { await qa(`update "oauthClient" set "userId"=$2 where "clientId"=$1`, [made.client_id, ids["owner@noov.test"]]) }
+    const [created] = await q<{ actor: string; operation: string; xact: string }>(`select actor,operation,xact::text from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.created' order by id desc limit 1`, [made.client_id])
+    expect([created.actor, created.operation]).toEqual([`user:${ids["owner@noov.test"]}`, "oauth.client.agent.created"])
+    expect(await q(`select tbl,op,actor,operation from audit_event where xact=(select xact from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.created' order by id desc limit 1) order by tbl`, [made.client_id]))
+      .toEqual([{ tbl: "oauthClient", op: "INSERT", actor: created.actor, operation: created.operation }, { tbl: "oauthClientResource", op: "INSERT", actor: created.actor, operation: created.operation }])
+    const edited = ["http://127.0.0.1/callback?x=1", "https://agent.example/cb"]
+    expect((await call("nexus", `/agent-clients/${made.client_id}`, "PATCH", { name: "Noovoleum CLI renamed", redirects: edited })).status).toBe(200)
+    const afterEdit = await (await req(host, "/v1/engine/apps/nexus", { jar: admin })).json()
+    expect(afterEdit.agent_clients).toEqual([expect.objectContaining({ client_id: made.client_id, name: "Noovoleum CLI renamed", redirects: edited })])
+    expect((await q(`select op,operation from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.updated' order by id desc limit 1`, [made.client_id]))).toEqual([{ op: "UPDATE", operation: "oauth.client.agent.updated" }])
+
+    // Injected audit failure: insert privilege is absent only inside this try; the client and resource link roll back together.
+    const before = await q(`select count(*)::int n from "oauthClient" where metadata->>'noovAgentClient'='nexus'`)
+    await db.query(`revoke insert on audit_event from ${APP_ROLE}`)
+    try { expect((await call("nexus", "/agent-clients", "POST", { name: "Audit failure", redirects: ["http://127.0.0.1/cb"] })).status).toBe(503) }
+    finally { await db.query(`grant insert on audit_event to ${APP_ROLE}`) }
+    expect((await q(`select count(*)::int n from "oauthClient" where metadata->>'noovAgentClient'='nexus'`))[0].n).toBe(before[0].n)
+    expect((await q(`select count(*)::int n from "oauthClientResource" link join "oauthClient" c on c."clientId"=link."clientId" where c.name='Audit failure'`))[0].n).toBe(0)
+  })
+
+  test("C5: loopback ports vary only byte-for-byte otherwise; localhost, userinfo, fragments and HTTPS normalization stay refused", async () => {
+    const made = (await createAgent("nexus", "Loopback Agent", ["http://127.0.0.1/callback?x=1", "https://agent.example/cb"]))!
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const c = agentClient(made.client_id, "http://127.0.0.1:51234/callback?x=1")
+    const offer = await authorization(jar, c)
+    expect(`${offer.url!.origin}${offer.url!.pathname}${offer.url!.search.startsWith("?x=1") ? "?x=1" : ""}`).toBe("http://127.0.0.1:51234/callback?x=1")
+    expect(offer.url!.searchParams.get("code")).toBeTruthy()
+    const exchanged = await tokenPublic(c, { grant_type: "authorization_code", code: offer.url!.searchParams.get("code")!, redirect_uri: c.redirect, code_verifier: offer.verifier, resource: AUD })
+    expect([exchanged.status, typeof exchanged.body.access_token]).toEqual([200, "string"])
+    const exactHttps = agentClient(made.client_id, "https://agent.example/cb")
+    expect((await authorization(jar, exactHttps)).url!.searchParams.get("code")).toBeTruthy()
+
+    for (const redirect of [
+      "http://127.0.0.1:51234/callback?x=2", "http://127.0.0.1:51234/callback", "http://127.0.0.1:51234/other?x=1",
+      "http://localhost:51234/callback?x=1", "http://user@127.0.0.1:51234/callback?x=1", "http://127.0.0.1:51234/callback?x=1#frag",
+      "https://agent.example:443/cb", "https://agent.example/cb/",
+    ]) {
+      const r = await authorization(jar, agentClient(made.client_id, redirect))
+      expect([redirect, r.status, r.url?.searchParams.get("code") ?? null]).toEqual([redirect, 400, null])
+    }
+    // Registration refuses localhost, but the guard independently refuses even a legacy/compromised stored row.
+    const original = (await q(`select "redirectUris" from "oauthClient" where "clientId"=$1`, [made.client_id]))[0].redirectUris
+    await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [made.client_id, JSON.stringify(["http://localhost/callback?x=1", "http://192.168.1.20/callback?x=1"])])
+    try {
+      for (const redirect of ["http://localhost:51234/callback?x=1", "http://192.168.1.20/callback?x=1"]) {
+        const r = await authorization(jar, agentClient(made.client_id, redirect))
+        expect([redirect, r.status, r.url?.searchParams.get("code") ?? null]).toEqual([redirect, 400, null])
+      }
+    } finally { await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [made.client_id, JSON.stringify(original)]) }
+
+    // The guard now applies to legacy non-agent rows too: even an exact stored https localhost redirect is refused.
+    const nexusRedirects = (await q(`select "redirectUris" from "oauthClient" where "clientId"=$1`, [nexus.id]))[0].redirectUris
+    await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [nexus.id, JSON.stringify(["https://localhost:8443/cb"])])
+    try {
+      const r = await req(A_HOST, `/api/auth/oauth2/authorize?${authorizeQs({ ...nexus, redirect: "https://localhost:8443/cb" }, pkce().challenge)}`, { jar, headers: { accept: "application/json" } })
+      expect(r.status).toBe(400)
+    } finally { await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [nexus.id, JSON.stringify(nexusRedirects)]) }
+  })
+
+  test("C4: session end, terminal client disable, consent storage and refresh-family replay use existing revocation only", async () => {
+    const made = (await createAgent("nexus", "Revocation Agent", ["http://127.0.0.1/cb"]))!
+    const c = agentClient(made.client_id, "http://127.0.0.1:50123/cb")
+
+    // One user, one agent: ending the browser session ends the refresh token even though stored consent exists.
+    const consentJar = await signIn(A_HOST, "staff@agrinas.test")
+    const prompted = await authorization(consentJar, c, { prompt: "consent" })
+    expect(prompted.url!.pathname).toBe("/consent")
+    const accepted = await req(A_HOST, "/api/auth/oauth2/consent", { method: "POST", jar: consentJar, headers: { ...json(0), origin: `http://${A_HOST}`, "x-noov-consent-user": ids["staff@agrinas.test"]! }, body: JSON.stringify({ accept: true, oauth_query: prompted.url!.search.slice(1) }) })
+    expect(accepted.status).toBe(200)
+    expect((await q(`select count(*)::int n from "oauthConsent" where "userId"=$1 and "clientId"=$2`, [ids["staff@agrinas.test"], made.client_id]))[0].n).toBeGreaterThan(0)
+    const issued = await agentLogin(consentJar, c)
+    await req(A_HOST, "/api/auth/sign-out", { method: "POST", jar: consentJar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: "{}" })
+    const ended = await refresh(c, issued.refresh_token)
+    expect([ended.status, ended.body.error]).toEqual([400, "invalid_grant"])
+
+    // Refresh replay keeps the provider's duplicate-response grace: an immediate retry succeeds, while replay after
+    // the provider's reuse window is refused there (agent clients use the same semantics as every other client).
+    const replayJar = await signIn(A_HOST, "staff@agrinas.test")
+    const first = await agentLogin(replayJar, c)
+    const rotated = await refresh(c, first.refresh_token)
+    expect([rotated.status, typeof rotated.body.refresh_token]).toEqual([200, "string"])
+    const immediate = await refresh(c, first.refresh_token)
+    expect([immediate.status, immediate.body.error]).toEqual([200, undefined])
+    await qa(`update "oauthRefreshToken" set "rotatedAt"=now()-interval '11 seconds', "rotationReplayExpiresAt"=now()-interval '1 second' where token=$1`, [createHash("sha256").update(first.refresh_token).digest("base64url")])
+    const outside = await refresh(c, first.refresh_token)
+    expect([outside.status, outside.body.error]).toEqual([400, "invalid_grant"])
+    // ...and that late replay revoked the family: the rotated token is dead too.
+    expect((await refresh(c, rotated.body.refresh_token)).status).toBe(400)
+
+    // Disable is terminal. A code issued before disable cannot be redeemed afterwards; refresh is dead; PATCH cannot re-enable.
+    const disabledJar = await signIn(A_HOST, "staff@agrinas.test")
+    const live = await agentLogin(disabledJar, c)
+    const unredeemed = await authorization(disabledJar, c)
+    expect(unredeemed.url!.searchParams.get("code")).toBeTruthy()
+    expect((await call("nexus", `/agent-clients/${made.client_id}/disable`, "POST", {})).status).toBe(200)
+    expect((await authorization(disabledJar, c)).status).toBe(400)
+    expect((await tokenPublic(c, { grant_type: "authorization_code", code: unredeemed.url!.searchParams.get("code")!, redirect_uri: c.redirect, code_verifier: unredeemed.verifier, resource: AUD })).status).not.toBe(200)
+    expect((await refresh(c, live.refresh_token)).status).not.toBe(200)
+    expect((await call("nexus", `/agent-clients/${made.client_id}`, "PATCH", { disabled: false })).status).toBe(400)
+    expect((await call("nexus", `/agent-clients/${made.client_id}`, "PATCH", { name: "Too late" })).status).toBe(409)
+    expect((await q(`select op,operation from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.disabled' order by id desc limit 1`, [made.client_id]))).toEqual([{ op: "UPDATE", operation: "oauth.client.agent.disabled" }])
+  })
+
+  test("P2 tokens are ordinary v1 user tokens for both SDKs; /v1/decisions refuses agents; pathful MCP metadata is exact", async () => {
+    const made = (await createAgent("mcpagent", "Pre-registered MCP Agent", ["http://[::1]/mcp/callback"]))!
+    const c = agentClient(made.client_id, "http://[::1]:48765/mcp/callback", MCP_AUD)
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const issued = await agentLogin(jar, c)
+    const jwks = await (await req(host, "/api/auth/jwks")).json()
+    const payload = decodeJwt(issued.access_token)
+    expect([payload.azp, payload.client_id, payload.act, payload.cnf]).toEqual([made.client_id, made.client_id, undefined, undefined])
+    expect(Array.isArray(payload.aud) ? payload.aud : [payload.aud]).toContain(MCP_AUD)
+
+    const { verifyAccessToken, NoovAuth } = await import("../clients/ts/src/index.ts")
+    const claims = await verifyAccessToken(issued.access_token, { issuer: ISSUER, audience: MCP_AUD, jwks })
+    expect([claims.azp, claims.client_id]).toEqual([made.client_id, made.client_id])
+    const sdk = NoovAuth.fromEnv({ NOOV_AUTH_ISSUER: ISSUER, NOOV_AUTH_APP: "mcpagent", NOOV_AUTH_CLIENT_ID: mcp.id, NOOV_AUTH_CLIENT_SECRET: mcp.secret })
+    const metadataURL = "https://mcp.o2.test/.well-known/oauth-protected-resource/api"
+    expect(sdk.protectedResourceMetadataUrl(MCP_AUD)).toBe(metadataURL)
+    expect(sdk.protectedResourceMetadata(MCP_AUD)).toEqual({ resource: MCP_AUD, authorization_servers: [ISSUER], bearer_methods_supported: ["header"] })
+    const challenge = sdk.unauthorized(MCP_AUD)
+    expect([challenge.status, challenge.headers.get("www-authenticate"), challenge.headers.get("content-type")]).toEqual([401, `Bearer error="invalid_token", resource_metadata="${metadataURL}"`, "application/problem+json"])
+
+    const fixture = `${PROOF_TMP}/noov-agent-live-${PORT}.json`
+    await Bun.write(fixture, JSON.stringify({ Issuer: ISSUER, Audience: MCP_AUD, Token: issued.access_token, ClientID: made.client_id, JWKS: jwks }))
+    await (await import("node:fs/promises")).chmod(fixture, 0o600)
+    try {
+      const g = Bun.spawn(["go", "test", "-count=1", "-v", "-run", "^TestAgentTokenLive$", "."], { cwd: "clients/go", env: { ...process.env, NOOV_AGENT_LIVE: fixture }, stdout: "pipe", stderr: "pipe" })
+      const [out, error, rc] = await Promise.all([new Response(g.stdout).text(), new Response(g.stderr).text(), g.exited])
+      console.log(out)
+      if (rc !== 0) throw new Error(`Go agent SDK failed (${rc}): ${error}`)
+    } finally { await (await import("node:fs/promises")).unlink(fixture) }
+
+    const machine = (await token(mcp, { grant_type: "client_credentials", scope: "decisions", resource: `${ORIGIN}/v1/decisions` })).body.access_token
+    const decision = await req(host, "/v1/decisions", { method: "POST", headers: { ...json(0), authorization: `Bearer ${machine}` }, body: JSON.stringify({ token: issued.access_token, org: await ORG("agrinas"), permission: "mcpagent:box:read" }) })
+    expect([decision.status, (await decision.json()).allow]).toEqual([200, false])
+    // The first-party app-client flow is unchanged by the public-client loopback rules.
+    expect((await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)).access_token).toBeTruthy()
+  })
 })
 
 describe("F9 registry refresh: staged periodic pull, apply confirmations and trust boundary", () => {
@@ -6391,7 +6655,8 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
     return signIn(host(), email)
   }
   const engine = (jar: Jar, app: string, path = "", method = "GET", body?: unknown, extra: Record<string, string> = {}) =>
-    req(host(), `/v1/engine/apps/${app}${path}`, { jar, method, headers: { ...json(0), origin: ORIGIN, ...extra }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+    // No trailing slash for the list ("" app): #66 refuses any empty path segment, as the console never sends one.
+    req(host(), `/v1/engine/apps${app ? `/${app}` : ""}${path}`, { jar, method, headers: { ...json(0), origin: ORIGIN, ...extra }, ...(body !== undefined && { body: JSON.stringify(body) }) })
   const detail = async (jar: Jar, app: string) => {
     const r = await engine(jar, app)
     expect(r.status).toBe(200)
@@ -6597,7 +6862,7 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
     const platform = await ORG("noovoleum"), savedCeiling = await ceilingOf(platform)
     const jar = await makeAdmin("periodic")
     const app = `f9per${randomBytes(4).toString("hex")}`
-    const port = PORT + 7500
+    const port = await freePort()
     const first = manifest(10, ["read"])
     const second = manifest(11, ["read", "export"])
     const refresh = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), REGISTRY_REFRESH: "on", REGISTRY_REFRESH_INTERVAL_MS: "120" }, stdout: "ignore", stderr: "inherit" })
@@ -6831,4 +7096,1617 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
       }
     }
   }, 30000)
+})
+
+describe("F1A add users", () => {
+  let port = 0, base = ""
+  const mail: { to: string; subject: string; text: string }[] = []
+  const hex = randomBytes(4).toString("hex")
+  let ses: ReturnType<typeof Bun.serve> | undefined, srv: ReturnType<typeof Bun.spawn> | undefined
+  let operator = "", outsider = "", operatorId = "", outsiderId = "", pin = ""
+  let operatorJar: Jar = {}, outsiderJar: Jar = {}, savedCeiling: { resource: string; action: string }[] = []
+  const created: string[] = []
+  const create = (body: unknown, who: Jar = operatorJar, from = ORIGIN) => req(A_HOST, "/v1/engine/users", {
+    method: "POST", jar: who, headers: { ...json(0), origin: from }, body: JSON.stringify(body) })
+  const sendStepUp = () => req(A_HOST, "/v1/step-up/email-code", { method: "POST", jar: operatorJar, headers: { origin: ORIGIN } })
+  const proof = async () => {
+    const r = await sendStepUp()
+    expect(r.status).toBe(200)
+    const code = /code is (\d{6})\./.exec(mail.findLast((m) => m.to === operator && m.subject === "Your Noovoleum confirmation code")?.text ?? "")?.[1]
+    if (!code) throw new Error("no confirmation code mailed to the operator")
+    return code
+  }
+  const sendSignInCode = (email: string) => req(A_HOST, "/api/auth/email-otp/send-verification-otp", {
+    method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, type: "sign-in" }) })
+  const signInCode = async (email: string, after: number) => {
+    for (let n = 0; n < 40 && !mail.slice(after).some((m) => m.to === email); n++) await Bun.sleep(50)
+    const code = /code is (\d{6})\./.exec(mail.slice(after).find((m) => m.to === email)?.text ?? "")?.[1]
+    if (!code) throw new Error(`no sign-in code mailed to ${email}`)
+    return code
+  }
+  const outcome = async (r: Response) => [r.status, (await r.json()).code] as const
+  beforeAll(async () => {
+    port = await freePort(), base = `http://127.0.0.1:${port}`
+    ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
+      if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Subject: { Data: string }; Body: { Text: { Data: string } } } } }
+      mail.push({ to: b.Destination.ToAddresses[0]!, subject: b.Content.Simple.Subject.Data, text: b.Content.Simple.Body.Text.Data })
+      return Response.json({ MessageId: "fixture" })
+    } })
+    operator = `raisal+f1a-${hex}@noov.test`, outsider = `sari+f1a-${hex}@noov.test`
+    operatorId = await cli("user", operator, "Raisal Wardana")
+    outsiderId = await cli("user", outsider, "Sari Murni")
+    pin = await ORG("noovoleum")
+    savedCeiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, operatorId])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["read", "manage"] }))
+    srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+      AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+    for (let n = 0; ; n++) {
+      if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+      if (n > 120 || srv.exitCode !== null) throw new Error("F1A server did not start")
+      await Bun.sleep(100)
+    }
+    operatorJar = await signIn(A_HOST, operator)
+    outsiderJar = await signIn(A_HOST, outsider)
+    reqBase = base
+  }, 120_000)
+  afterAll(async () => {
+    reqBase = BASE
+    srv?.kill(); ses?.stop(true)
+    await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(savedCeiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)]))))
+    await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, operatorId])
+    await qa(`delete from "user" where email=any($1)`, [[...created, operator, outsider]])
+  })
+  beforeEach(async () => {
+    mail.length = 0
+    await q(`delete from verification where identifier=$1 or starts_with(identifier,$2) or starts_with(identifier,$3)`,
+      [`noov:step-up-send:${operatorId}`, `noov:step-up-email:${operatorId}:`, `noov:step-up-attempt:${operatorId}`])
+  })
+
+  test("creates a passwordless user with manage plus step-up, audits it, and the user can sign in with an email code", async () => {
+    const email = `devi+f1a-${hex}@noov.test`
+    created.push(email)
+    const r = await create({ email: `  Devi+F1A-${hex}@Noov.Test  `, name: "  Devi Lestari  ", method: "email", code: await proof() })
+    const body = await r.json() as { id?: string; ok?: boolean }
+    expect([r.status, body.ok, typeof body.id]).toEqual([201, true, "string"])
+    const id = body.id!
+    expect(await q(`select id,email,name,role,"emailVerified" from "user" where id=$1`, [id]))
+      .toEqual([{ id, email, name: "Devi Lestari", role: null, emailVerified: false }])
+    expect(await q(`select 1 from account where "userId"=$1`, [id])).toEqual([])
+    expect(await q(`select 1 from member where "userId"=$1`, [id])).toEqual([])
+    expect(await q(`select actor,what,detail from acl_audit where what='user.created' and detail->>'userId'=$1`, [id]))
+      .toEqual([{ actor: `user:${operatorId}`, what: "user.created", detail: { userId: id } }]) // B1: no email in the audit row
+
+    // The console's meta flag is what enables email-code sign-in; the new row needs no password or pre-verified flag.
+    expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: true })
+    const count = mail.length
+    expect((await sendSignInCode(email)).status).toBe(200)
+    const otp = await signInCode(email, count)
+    const jar: Jar = {}
+    const signed = await req(A_HOST, "/api/auth/sign-in/email-otp", { method: "POST", jar,
+      headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, otp }) })
+    expect([signed.status, (await signed.json()).user?.email]).toEqual([200, email])
+    expect((await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).user?.email).toBe(email)
+    expect(await q(`select "emailVerified" from "user" where id=$1`, [id])).toEqual([{ emailVerified: true }])
+  }, 30_000)
+
+  test("refuses missing capability, missing step-up, cross-origin writes, invalid input, and role/membership keys", async () => {
+    const email = `sari+f1a-create-${hex}@noov.test`, valid = { email, name: "Sari Murni" }
+    expect(await outcome(await create({ ...valid, method: "email", code: "123456" }, outsiderJar))).toEqual([403, "forbidden"])
+    expect(await outcome(await create(valid))).toEqual([403, "step_up_required"])
+    expect(await outcome(await create(valid, operatorJar, "https://evil.test"))).toEqual([403, "invalid_origin"])
+    for (const body of [
+      { ...valid, email: "not-an-email" },
+      { ...valid, email: `${"x".repeat(64)}@${"d".repeat(63)}.${"d".repeat(63)}.${"d".repeat(57)}.test` }, // 255 chars: one over the sign-in form's 254
+      { ...valid, name: "   " },
+      { ...valid, name: "x".repeat(121) },
+      { ...valid, role: "admin" },
+      { ...valid, organizationId: pin },
+    ]) expect((await create(body)).status).toBe(400)
+    expect(await q(`select 1 from "user" where lower(email)=$1`, [email])).toEqual([])
+    // M1: a trailing slash is not the create route: refused before any session lookup, so no renewal cookie either.
+    const slash = await req(A_HOST, "/v1/engine/users/", { method: "POST", jar: { ...operatorJar }, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(valid) })
+    expect([slash.status, slash.headers.getSetCookie().length]).toEqual([404, 0])
+  })
+
+  test("R-pr84: the machine routes refuse an empty path segment before any token check, as #66 did", async () => {
+    for (const [method, path] of [["POST", "/v1/engine/authorization/"], ["POST", "/v1/engine/authorization//"], ["POST", "/v1/engine/%61uthorization/"],
+      ["GET", "/v1/engine/changes/"], ["GET", "/v1/engine/changes/?wait=1"]] as const)
+      expect([path, (await req(A_HOST, path, { method })).status]).toEqual([path, 404])
+    // The canonical paths still reach the machine-token check.
+    expect((await req(A_HOST, "/v1/engine/changes")).status).toBe(401)
+  })
+
+  test("R-pr66: no email row in the audit for an audit-only reader; 254 chars accepted; no sender means no create", async () => {
+    const local = "a".repeat(64), email254 = `${local}@${"d".repeat(63)}.${"d".repeat(63)}.${"d".repeat(56)}.test`
+    expect(email254.length).toBe(254)
+    created.push(email254)
+    operatorJar = await signIn(A_HOST, operator)
+    const ok = await create({ email: email254, name: "Budi Long", method: "email", code: await proof() })
+    expect(ok.status).toBe(201)
+    const { id } = await ok.json() as { id: string }
+    const audit = await q(`select detail from acl_audit where what='user.created' and detail->>'userId'=$1`, [id])
+    expect(JSON.stringify(audit)).not.toContain("@")
+    // The main proof server runs with no mail sender: the same operator is refused before any step-up proof is asked for.
+    reqBase = BASE
+    try {
+      expect((await (await req(A_HOST, "/v1/meta")).json() as { emailCode: boolean }).emailCode).toBe(false)
+      const jar = await signIn(A_HOST, operator)
+      const mailless = `sari+f1a-nomail-${hex}@noov.test`
+      const r = await req(A_HOST, "/v1/engine/users", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ email: mailless, name: "Sari" }) })
+      expect(await outcome(r)).toEqual([409, "email_sign_in_unavailable"])
+      const out = await req(A_HOST, "/v1/engine/users", { method: "POST", jar: await signIn(A_HOST, outsider), headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ email: mailless, name: "Sari" }) })
+      expect(await outcome(out)).toEqual([403, "forbidden"])
+      expect(await q(`select 1 from "user" where email=$1`, [mailless])).toEqual([])
+    } finally { reqBase = base }
+  }, 30_000)
+
+  test("a duplicate email is refused case-insensitively with email_taken and writes no second user or audit row", async () => {
+    const email = `budi+f1a-${hex}@noov.test`
+    created.push(email)
+    operatorJar = await signIn(A_HOST, operator) // one mailed code per live session every 30 seconds
+    const first = await create({ email, name: "Budi Santoso", method: "email", code: await proof() })
+    expect(first.status).toBe(201)
+    const before = await q(`select count(*)::int n from acl_audit where what='user.created'`)
+    operatorJar = await signIn(A_HOST, operator)
+    const duplicate = await create({ email: email.toUpperCase(), name: "Budi Santoso", method: "email", code: await proof() })
+    expect(await outcome(duplicate)).toEqual([409, "email_taken"])
+    expect(await q(`select count(*)::int n from "user" where lower(email)=$1`, [email])).toEqual([{ n: 1 }])
+    expect(await q(`select count(*)::int n from acl_audit where what='user.created'`)).toEqual(before)
+  })
+})
+
+describe("F1B org members", () => {
+  test("tenant owners and admins add and remove members only in their own org; reserved roles, the last owner, unknown users and foreign origins are refused", async () => {
+    const suffix = randomBytes(5).toString("hex")
+    const host = new URL(ORIGIN).host
+    const raisal = `raisal-${suffix}@noovoleum.test`, devi = `devi-${suffix}@nusantara.test`
+    const budi = `budi-${suffix}@bangchak.test`, sari = `sari-${suffix}@nusantara.test`
+    const putri = `putri-${suffix}@nusantara.test`, wulan = `wulan-${suffix}@nusantara.test`
+    for (const [email, name] of [[raisal, "Raisal Wardana"], [devi, "Devi Lestari"], [budi, "Budi Santoso"], [sari, "Sari Wulandari"], [putri, "Putri Ayu"], [wulan, "Wulan Pertiwi"]] as const) await cli("user", email, name)
+    const nusantaraSlug = `nusantara-${suffix}`, bangchakSlug = `bangchak-${suffix}`
+    await cli("org", nusantaraSlug, "Nusantara", raisal)
+    await cli("org", bangchakSlug, "Bangchak", budi)
+    const own = await ORG(nusantaraSlug), other = await ORG(bangchakSlug)
+    const owner = await signIn(host, raisal), outsider = await signIn(host, budi)
+    const userId = async (email: string) => (await q<{ id: string }>(`select id from "user" where email=$1`, [email]))[0]!.id
+    const memberId = async (org: string, user: string) => (await q<{ id: string }>(`select id from member where "organizationId"=$1 and "userId"=$2`, [org, user]))[0]?.id
+    const [raisalId, deviId, budiId, sariId, putriId, wulanId] = await Promise.all([userId(raisal), userId(devi), userId(budi), userId(sari), userId(putri), userId(wulan)])
+    const post = (jar: Jar, org: string, body: Record<string, unknown>, origin = ORIGIN) => req(host, `/v1/engine/orgs/${org}/members`, {
+      jar, method: "POST", headers: { ...json(0), origin }, body: JSON.stringify(body),
+    })
+    const del = (jar: Jar, org: string, member: string, origin = ORIGIN) => req(host, `/v1/engine/orgs/${org}/members/${member}`, {
+      jar, method: "DELETE", headers: { origin },
+    })
+    const outcome = async (r: Response) => [r.status, (await r.json()).code]
+
+    expect(await outcome(await post(owner, other, { email: devi, role: "member" }))).toEqual([403, "forbidden"])
+    expect(await outcome(await post(owner, own, { email: devi, role: "member" }, "https://evil.test"))).toEqual([403, "invalid_origin"])
+    const missingEmail = `missing-${suffix}@nusantara.test`
+    const missing = await post(owner, own, { email: missingEmail, role: "member" })
+    const missingText = await missing.text()
+    expect([missing.status, JSON.parse(missingText).code, missingText.includes(missingEmail)]).toEqual([404, "user_not_found", false])
+    expect(await outcome(await post(owner, own, { email: devi, role: "platform_admin" }))).toEqual([400, "invalid_role"])
+    expect(await outcome(await post(owner, own, { email: devi, role: "owner" }))).toEqual([400, "invalid_role"])
+    const pin = await ORG("noovoleum")
+    expect(await outcome(await post(owner, pin, { email: devi, role: "member" }))).toEqual([403, "forbidden"])
+
+    const added = await post(owner, own, { email: devi, role: "admin" })
+    expect(added.status).toBe(201)
+    expect(await outcome(await post(owner, own, { email: devi, role: "member" }))).toEqual([409, "member_exists"])
+    const deviMember = (await memberId(own, deviId))!
+    expect(deviMember).toEqual(expect.any(String))
+    expect(await outcome(await del(outsider, own, deviMember))).toEqual([403, "forbidden"])
+    const otherOwnerMember = (await memberId(other, budiId))!
+    expect(await outcome(await del(owner, other, otherOwnerMember))).toEqual([403, "forbidden"])
+
+    const admin = await signIn(host, devi)
+    expect((await post(admin, own, { email: budi, role: "member" })).status).toBe(201)
+    const budiMember = (await memberId(own, budiId))!
+    expect(await outcome(await del(admin, own, budiMember, "https://evil.test"))).toEqual([403, "invalid_origin"])
+    expect((await del(admin, own, budiMember)).status).toBe(200)
+    expect(await memberId(own, budiId)).toBeUndefined()
+
+    const rows = await q<{ actor: string; what: string; detail: Record<string, unknown> }>(
+      `select actor,what,detail from acl_audit where detail->>'orgId'=$1 and detail->>'userId'=$2 order by at`, [own, budiId])
+    expect(rows).toEqual([
+      { actor: `user:${deviId}`, what: "member.add", detail: { orgId: own, userId: budiId, role: "member" } },
+      { actor: `user:${deviId}`, what: "member.remove", detail: { orgId: own, userId: budiId, role: "member" } },
+    ])
+    expect(JSON.stringify(rows)).not.toContain(budi)
+
+    const operatorJar = await signIn(host, "owner@noov.test")
+    const [platformMember] = await q<{id: string; role: string}>(`select m.id,m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email='owner@noov.test'`, [pin])
+    const ceilingRows = await q<{resource: string; action: string}>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await qaRepair(`update member set role='platform_owner' where id=$1`, [platformMember.id])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["manage"] }))
+    try {
+      expect((await post(operatorJar, own, { email: putri, role: "member" })).status).toBe(201)
+      expect(await memberId(own, putriId)).toEqual(expect.any(String))
+    } finally {
+      await qaRepair(`update member set role=$1 where id=$2`, [platformMember.role, platformMember.id])
+      await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceilingRows, (r) => r.resource)).map(([resource, rows]) => [resource, rows!.map((r) => r.action)]))))
+    }
+
+    await cli("member", nusantaraSlug, wulan, "owner")
+    const secondOwner = (await memberId(own, wulanId))!
+    expect((await del(owner, own, secondOwner)).status).toBe(200)
+    expect(await memberId(own, wulanId)).toBeUndefined()
+
+    const staffMembership = `f1b-platform-${suffix}`
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [staffMembership, own, sariId])
+    try {
+      expect(await outcome(await del(owner, own, staffMembership))).toEqual([403, "protected_member"])
+    } finally {
+      await qa(`delete from member where id=$1`, [staffMembership])
+    }
+
+    const ownerMember = (await memberId(own, raisalId))!
+    expect(await outcome(await del(owner, own, ownerMember))).toEqual([409, "last_owner"])
+    expect(await memberId(own, raisalId)).toBe(ownerMember)
+  })
+
+  test("the database owner invariant covers native member writers and concurrent removals", async () => {
+    const suffix = randomBytes(5).toString("hex")
+    const host = new URL(ORIGIN).host
+    const raisal = `native-raisal-${suffix}@noovoleum.test`, devi = `native-devi-${suffix}@nusantara.test`
+    for (const [email, name] of [[raisal, "Raisal Wardana"], [devi, "Devi Lestari"]] as const) await cli("user", email, name)
+    const soloSlug = `solo-${suffix}`, dualSlug = `dual-${suffix}`
+    await cli("org", soloSlug, "Solo Nusantara", raisal)
+    await cli("org", dualSlug, "Dual Nusantara", raisal)
+    await cli("member", dualSlug, devi, "owner")
+    const solo = await ORG(soloSlug), dual = await ORG(dualSlug)
+    const a = await signIn(host, raisal), b = await signIn(host, devi)
+    const userId = async (email: string) => (await q<{ id: string }>(`select id from "user" where email=$1`, [email]))[0]!.id
+    const memberId = async (org: string, user: string) => (await q<{ id: string }>(`select id from member where "organizationId"=$1 and "userId"=$2`, [org, user]))[0]!.id
+    const [aId, bId] = await Promise.all([userId(raisal), userId(devi)])
+    const native = (jar: Jar, path: string, body: Record<string, unknown>) => req(host, `/api/auth/organization/${path}`, {
+      jar, method: "POST", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body),
+    })
+    const ownerCount = async (org: string) => (await q<{ role: string }>(`select role from member where "organizationId"=$1`, [org]))
+      .filter((row) => row.role.split(",").some((token) => token === "owner")).length
+
+    const soloMember = await memberId(solo, aId)
+    for (const [path, body] of [
+      ["remove-member", { organizationId: solo, memberIdOrEmail: soloMember }],
+      ["update-member-role", { organizationId: solo, memberId: soloMember, role: "member" }],
+      ["leave", { organizationId: solo }],
+    ] as const) {
+      const refused = await native(a, path, body)
+      expect([path, refused.status]).toEqual([path, 409])
+      expect((await refused.json()).code).toBe("last_owner")
+      expect(await memberId(solo, aId)).toBe(soloMember)
+    }
+
+    await cli("member", soloSlug, devi, "member")
+    const tx = await db.connect()
+    try {
+      await tx.query("begin")
+      await tx.query("select set_config('noov.actor', 'test:fixture', true)")
+      await tx.query(`update member set role='owner' where "organizationId"=$1 and "userId"=$2`, [solo, bId])
+      await tx.query(`update member set role='member' where "organizationId"=$1 and "userId"=$2`, [solo, aId])
+      await tx.query("commit")
+    } catch (e) {
+      await tx.query("rollback").catch(() => {})
+      throw e
+    } finally { tx.release() }
+    expect((await q<{role: string}>(`select role from member where "organizationId"=$1 order by role`, [solo])).map((row) => row.role).sort()).toEqual(["member", "owner"])
+
+    const dualA = await memberId(dual, aId), dualB = await memberId(dual, bId)
+    const engineRemove = req(host, `/v1/engine/orgs/${dual}/members/${dualA}`, { jar: b, method: "DELETE", headers: { origin: ORIGIN } })
+    const nativeRemove = native(a, "remove-member", { organizationId: dual, memberIdOrEmail: dualB })
+    const [engineResult, nativeResult] = await Promise.all([engineRemove, nativeRemove])
+    const statuses = [engineResult.status, nativeResult.status].sort()
+    expect(statuses).toEqual([200, 409])
+    expect(await ownerCount(dual)).toBe(1)
+    await qa(`delete from organization where id=$1`, [solo])
+    expect(await q(`select id from member where "organizationId"=$1`, [solo])).toEqual([])
+  })
+})
+
+describe("F3C sessions", () => {
+  test("platform sessions list, pre-step-up refusals, grant freshness, races and end failure are truthful", async () => {
+    const hex = randomBytes(4).toString("hex")
+    const host = A_HOST, pin = await ORG("noovoleum")
+    const operatorEmail = `raisal.f3c.${hex}@noovoleum.test`
+    const targetEmail = `budi.f3c.${hex}@nusantara.test`
+    const staffEmail = `devi.f3c.${hex}@noovoleum.test`
+    const operatorId = await cli("user", operatorEmail, "Raisal Wardana")
+    const targetId = await cli("user", targetEmail, "Budi Santoso")
+    const staffId = await cli("user", staffEmail, "Devi Lestari")
+    const orgSlug = `f3c-nusantara-${hex}`
+    const orgId = await cli("org", orgSlug, "Nusantara Sessions", targetEmail)
+    const operatorMember = await cli("member", "noovoleum", operatorEmail, "member")
+    const staffMember = await cli("member", "noovoleum", staffEmail, "member")
+    await qa(`update member set role='platform_admin' where id=$1`, [staffMember])
+    const ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    const ceilingObject = (extra: Record<string, string[]> = {}) => {
+      const grouped = Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([resource, rows]) => [resource, rows!.map((r) => r.action)]))
+      for (const [resource, actions] of Object.entries(extra)) grouped[resource] = [...new Set([...(grouped[resource] ?? []), ...actions])].sort()
+      return JSON.stringify(grouped)
+    }
+    const role = async (name: string) => qa(`update member set role=$2 where id=$1`, [operatorMember, name])
+    const write = (path: string, body: unknown, jar: Jar, method = "POST") => req(host, path, {
+      jar, method, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body),
+    })
+    const sessionList = async (jar: Jar, after = "") => {
+      const r = await req(host, `/v1/engine/sessions${after ? `?after=${encodeURIComponent(after)}` : ""}`, { jar })
+      expect(r.status).toBe(200)
+      return await r.json() as { items: any[]; next: string | null; pii: boolean }
+    }
+    const findInPages = async (jar: Jar, id: string) => {
+      for (let after = "", pages = 0; pages < 4; pages++) {
+        const page = await sessionList(jar, after)
+        const row = page.items.find((item) => item.id === id)
+        if (row) return { row, page }
+        if (!page.next) break
+        after = page.next
+      }
+      return { row: undefined, page: undefined }
+    }
+    const auditRows = (what = "session.ended", sessionId = "") => q<any>(`select actor,what,detail from acl_audit where what=$1 and detail->>'sessionId'=$2 order by at`, [what, sessionId])
+    const liveGrantIds = async (sessionId: string) => (await q<{ id: string }>(`
+      select id from "oauthRefreshToken" where "sessionId"=$1 and revoked is null and ("expiresAt" is null or "expiresAt">now())
+      union all
+      select id from "oauthAccessToken" where "sessionId"=$1 and revoked is null and ("expiresAt" is null or "expiresAt">now())`, [sessionId])).map((row) => row.id).sort()
+    const stepRows = () => q<{ identifier: string; value: string }>(`select identifier,value from verification where identifier=$1 or starts_with(identifier,$2) order by identifier`, [`noov:step-up-attempt:${operatorId}`, `noov:step-up-used:${operatorId}:`])
+    const replayIds = () => q<{ identifier: string }>(`select identifier from verification where starts_with(identifier,$1) order by identifier`, [`noov:step-up-used:${operatorId}:`])
+    const latestRealSession = async (userId: string) => (await q<{ id: string }>(`select id from session where "userId"=$1 and id not like $2 order by "createdAt" desc,id desc limit 1`, [userId, `f3c-${hex}-%`]))[0]?.id
+    const signInNewSession = async (email: string, userId: string) => {
+      const before = (await q<{ id: string }>(`select id from session where "userId"=$1`, [userId])).map((row) => row.id)
+      await signIn(host, email)
+      const rows = await q<{ id: string }>(`select id from session where "userId"=$1 and not id=any($2::text[])`, [userId, before])
+      expect(rows).toHaveLength(1)
+      return rows[0]!.id
+    }
+    try {
+      await cli("ceiling", orgSlug, JSON.stringify({ "nexus:box": ["read"] }))
+      // Future-dated exact ties keep the keyset boundary inside fixture rows even when earlier proofs leave live sessions.
+      await qa(`insert into session(id,token,"userId","expiresAt","createdAt","updatedAt")
+        select 'f3c-'||$1||'-'||g, 'f3c-token-'||$1||'-'||g, $2, now()+interval '7 days',
+          now()+interval '1 hour', now()+interval '1 hour'
+        from generate_series(1,52) g`, [hex, targetId])
+      await qa(`insert into session(id,token,"userId","expiresAt","createdAt","updatedAt") values($1,$2,$3,now()-interval '1 hour',now()+interval '2 hours',now()+interval '2 hours')`,
+        [`f3c-expired-${hex}`, `f3c-expired-token-${hex}`, targetId])
+      expect((await q<{ n: number }>(`select count(distinct "createdAt")::int n from session where id like 'f3c-'||$1||'-%'`, [hex]))[0].n).toBe(1)
+      const targetJar = await signIn(host, targetEmail)
+      const issued = await login(targetJar, nexus, host)
+      const sid = decodeJwt(issued.id_token).sid as string
+      expect(sid).toBeTruthy()
+      await qa(`update session set "ipAddress"=$2,"userAgent"=$3 where id=$1`, [sid, "203.0.113.8", "F3C proof browser"])
+      await signIn(host, staffEmail)
+      const staffSid = await latestRealSession(staffId)
+      expect(staffSid).toBeTruthy()
+
+      const operatorJar = await signIn(host, operatorEmail)
+      const beforeRole = await req(host, "/v1/engine/sessions", { jar: operatorJar })
+      expect([beforeRole.status, (await beforeRole.json()).code]).toEqual([403, "forbidden"])
+      const enroll = await write("/api/auth/two-factor/enable", { password: PW }, operatorJar)
+      expect(enroll.status).toBe(200)
+      const enrollment = await enroll.json()
+      const encoded = new URL(enrollment.totpURI).searchParams.get("secret")!
+      const key = Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
+      const totp = (period = Math.floor(Date.now() / 30_000)) => {
+        const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+        const digest = createHmac("sha1", key).update(counter).digest()
+        return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+      }
+      const usedCodes = new Set<string>()
+      // The accepted window holds three codes; a proof needing more waits for the next period instead of failing.
+      const freshCode = async (): Promise<string> => {
+        for (let tries = 0; tries < 3; tries++) {
+          const period = Math.floor(Date.now() / 30_000)
+          for (const offset of [0, 1, -1]) {
+            const candidate = totp(period + offset)
+            if (!usedCodes.has(candidate)) {
+              usedCodes.add(candidate)
+              return candidate
+            }
+          }
+          await Bun.sleep(30_000 - (Date.now() % 30_000) + 250)
+        }
+        throw new Error("no unused TOTP code in the accepted window")
+      }
+      const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+      const verified = await req(host, "/api/auth/two-factor/verify-totp", {
+        jar: operatorJar, method: "POST", headers: { ...json(0), origin: `http://${host}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code: totp() }),
+      })
+      expect(verified.status).toBe(200)
+      const ownSid = await latestRealSession(operatorId)
+      expect(ownSid).toBeTruthy()
+      await cli("ceiling", "noovoleum", ceilingObject({ "auth:session": ["read", "revoke"], "auth:audit.pii": ["read"] }))
+      await role("platform_admin")
+
+      const badCursor = await req(host, "/v1/engine/sessions?after=not-a-cursor", { jar: operatorJar })
+      expect([badCursor.status, (await badCursor.json()).code]).toEqual([400, "invalid_cursor"])
+      const first = await sessionList(operatorJar)
+      expect(first.pii).toBe(false)
+      expect(first.items).toHaveLength(50)
+      expect(first.items.some((row) => row.id === `f3c-expired-${hex}`)).toBe(false)
+      expect(first.next).toBeTruthy()
+      const second = await sessionList(operatorJar, first.next!)
+      expect(second.items.length).toBeGreaterThan(0)
+      const ids = new Set(first.items.map((row) => row.id))
+      expect(second.items.some((row) => ids.has(row.id))).toBe(false)
+      // No omissions at the keyset boundary either: both pages together hold exactly the 52 tied fixture rows.
+      const fixtureIds = [...first.items, ...second.items].map((row) => row.id).filter((id) => id.startsWith(`f3c-${hex}-`)).sort()
+      expect(fixtureIds).toEqual(Array.from({ length: 52 }, (_, g) => `f3c-${hex}-${g + 1}`).sort())
+      const newer = (a: any, b: any) => new Date(a.created_at) > new Date(b.created_at) ||
+        (new Date(a.created_at).getTime() === new Date(b.created_at).getTime() && a.id > b.id)
+      expect(newer(first.items.at(-1), second.items[0]) || first.items.at(-1).id === second.items[0].id).toBe(true)
+      expect(first.items.at(-1).created_at).toBe(second.items[0].created_at) // the fixture boundary is an exact timestamp tie
+      const hiddenResult = findInPages(operatorJar, sid)
+      const { row: hidden, page: hiddenPage } = await hiddenResult
+      expect(hidden).toBeTruthy()
+      expect(hiddenPage.pii).toBe(false)
+      expect(hidden.user).toMatchObject({ id: targetId, name: "Budi Santoso" })
+      expect(hidden.user).not.toHaveProperty("email")
+      expect(hidden).not.toHaveProperty("ip_address")
+      expect(hidden).not.toHaveProperty("user_agent")
+      expect(hidden.protected_user).toBe(false)
+      expect(hidden.current).toBe(false)
+      expect(hidden.apps).toEqual(expect.arrayContaining([expect.objectContaining({ id: "nexus" })]))
+      const refreshGrantIds = (await q<{ id: string }>(`select id from "oauthRefreshToken" where "sessionId"=$1`, [sid])).map((row) => row.id)
+      expect(refreshGrantIds.length).toBeGreaterThan(0)
+      const ownRow = (await findInPages(operatorJar, ownSid!)).row
+      expect(ownRow).toMatchObject({ current: true, protected_user: true })
+      const staffRow = (await findInPages(operatorJar, staffSid!)).row
+      expect(staffRow).toMatchObject({ current: false, protected_user: true })
+
+      await role("platform_security")
+      const { row: shown, page: shownPage } = await findInPages(operatorJar, sid)
+      expect(shownPage.pii).toBe(true)
+      expect(shown).toMatchObject({ ip_address: "203.0.113.8", user_agent: "F3C proof browser" })
+
+      const end = (body: unknown, sessionId = sid) => write(`/v1/engine/sessions/${sessionId}/end`, body, operatorJar)
+      await role("platform_auditor")
+      // Without auth:session:revoke a live, missing or staff target all answer the same 403: ids cannot be probed.
+      for (const target of [sid, `f3c-missing-${hex}`, staffSid!]) {
+        const incapable = await end({ method: "totp", code: "000000", expected: [] }, target)
+        expect([incapable.status, (await incapable.json()).code]).toEqual([403, "forbidden"])
+      }
+      await role("platform_admin")
+      const noStepUp = await end({})
+      expect([noStepUp.status, (await noStepUp.json()).code]).toEqual([403, "step_up_required"])
+      expect(await auditRows("session.ended", sid)).toEqual([])
+
+      const code = await freshCode()
+      const untouched = await stepRows()
+      const stale = await end({ method: "totp", code }, `f3c-missing-${hex}`)
+      expect([stale.status, (await stale.json()).code]).toEqual([404, "not_found"])
+      const changed = await end({ method: "totp", code, expected: [`f3c-stale-grant-${hex}`] })
+      expect([changed.status, (await changed.json()).code]).toEqual([409, "session_changed"])
+      const invalid = await end({ method: "totp", code, extra: true })
+      expect([invalid.status, (await invalid.json()).code]).toEqual([400, "invalid_request"])
+      // Every target/input refusal above was evaluated before step-up: no attempt or proof was spent, so this code still works.
+      expect(await stepRows()).toEqual(untouched)
+      const done = await end({ method: "totp", code, expected: await liveGrantIds(sid) })
+      expect(done.status).toBe(200)
+      expect(await done.json()).toEqual({ ok: true, failed: 0 })
+      expect((await req(host, "/v1/me", { jar: targetJar })).status).toBe(401)
+      expect(await q(`select id from session where id=$1`, [sid])).toEqual([])
+      expect((await token(nexus, { grant_type: "refresh_token", refresh_token: issued.refresh_token, resource: AUD })).body.error).toBe("invalid_grant")
+      expect(await q(`select id from "oauthRefreshToken" where id=any($1::text[]) and revoked is not null`, [refreshGrantIds])).toHaveLength(refreshGrantIds.length)
+      expect(await auditRows("session.end_requested", sid)).toHaveLength(1)
+      const rows = await auditRows("session.ended", sid)
+      expect(rows).toHaveLength(1)
+      expect(rows[0].actor).toBe(`user:${operatorId}`)
+      expect(rows[0].detail).toMatchObject({ userId: targetId, sessionId: sid })
+      expect(rows[0].detail.apps).toContain("nexus")
+
+      for (const [sessionId, status, codeName] of [[ownSid!, 409, "current"], [staffSid!, 403, "protected_user"]] as const) {
+        const before = await stepRows()
+        const refused = await end({ method: "totp", code: "000000" }, sessionId)
+        expect([refused.status, (await refused.json()).code]).toEqual([status, codeName])
+        expect(await stepRows()).toEqual(before)
+      }
+
+      const raceSid = await signInNewSession(targetEmail, targetId)
+      const raceFn = `noov_f3c_race_${hex}`
+      await qa(`create or replace function ${raceFn}() returns trigger language plpgsql as $race$
+        begin
+          update session set "expiresAt"=clock_timestamp()-interval '1 second' where id='${raceSid}';
+          return null;
+        end
+      $race$`)
+      await qa(`create trigger ${raceFn} after insert or update on verification for each row execute function ${raceFn}()`)
+      try {
+        const beforeReplays = await replayIds()
+        const raced = await end({ method: "totp", code: await freshCode() }, raceSid!)
+        expect([raced.status, (await raced.json()).code]).toEqual([404, "not_found"])
+        // The outer transaction rolled back after the locked recheck: the verified proof itself was not spent.
+        expect(await replayIds()).toEqual(beforeReplays)
+        expect(await auditRows("session.ended", raceSid!)).toEqual([])
+      } finally {
+        await qa(`drop trigger if exists ${raceFn} on verification`).catch(() => {})
+        await qa(`drop function if exists ${raceFn}()`).catch(() => {})
+      }
+
+      const failSid = await signInNewSession(targetEmail, targetId)
+      const failFn = `noov_f3c_fail_${hex}`
+      await qa(`create or replace function ${failFn}() returns trigger language plpgsql as $fail$
+        begin
+          raise exception 'f3c-delete-blocked';
+        end
+      $fail$`)
+      await qa(`create trigger ${failFn} before delete on session for each row when (old.id='${failSid}') execute function ${failFn}()`)
+      try {
+        const failed = await end({ method: "totp", code: await freshCode() }, failSid!)
+        expect([failed.status, (await failed.json()).code]).toEqual([502, "end_failed"])
+        expect((await q<{ id: string }>(`select id from session where id=$1`, [failSid])).length).toBe(1)
+        expect(await auditRows("session.ended", failSid!)).toEqual([])
+        const failures = await auditRows("session.end_failed", failSid!)
+        expect(failures).toHaveLength(1)
+        expect(failures[0].actor).toBe(`user:${operatorId}`)
+        expect(failures[0].detail).toMatchObject({ userId: targetId, sessionId: failSid })
+        // Provider error text is never persisted (it can carry query or credential fragments).
+        expect(JSON.stringify(failures[0].detail)).not.toContain("f3c-delete-blocked")
+        expect(await auditRows("session.end_requested", failSid!)).toHaveLength(1)
+      } finally {
+        await qa(`drop trigger if exists ${failFn} on session`).catch(() => {})
+        await qa(`drop function if exists ${failFn}()`).catch(() => {})
+      }
+
+      // The ended row is lost after the provider deleted the session: the intent row committed with the spend survives.
+      const lostSid = await signInNewSession(targetEmail, targetId)
+      const lostFn = `noov_f3c_lost_${hex}`
+      await qa(`create or replace function ${lostFn}() returns trigger language plpgsql as $lost$
+        begin
+          raise exception 'f3c-audit-lost';
+        end
+      $lost$`)
+      await qa(`create trigger ${lostFn} before insert on acl_audit for each row
+        when (new.what='session.ended' and new.detail->>'sessionId'='${lostSid}') execute function ${lostFn}()`)
+      try {
+        const lost = await end({ method: "totp", code: await freshCode() }, lostSid!)
+        expect(lost.status).toBeGreaterThanOrEqual(500)
+        expect(await q(`select id from session where id=$1`, [lostSid])).toEqual([])
+        expect(await auditRows("session.ended", lostSid!)).toEqual([])
+        const intent = await auditRows("session.end_requested", lostSid!)
+        expect(intent).toHaveLength(1)
+        expect(intent[0].actor).toBe(`user:${operatorId}`)
+      } finally {
+        await qa(`drop trigger if exists ${lostFn} on acl_audit`).catch(() => {})
+        await qa(`drop function if exists ${lostFn}()`).catch(() => {})
+      }
+    } finally {
+      await q(`delete from verification where identifier=$1 or starts_with(identifier,$2)`, [`noov:step-up-attempt:${operatorId}`, `noov:step-up-used:${operatorId}:`])
+      await qa(`delete from member where id=any($1::text[])`, [[operatorMember, staffMember]]).catch(() => {})
+      await qa(`delete from member where "organizationId"=$1`, [orgId]).catch(() => {})
+      await qa(`delete from organization where id=$1`, [orgId]).catch(() => {})
+      await cli("ceiling", "noovoleum", ceilingObject())
+    }
+  }, 180_000)
+})
+
+describe("F3A overview", () => {
+  const H = () => new URL(ORIGIN).host
+  const overview = async (jar?: Jar) => {
+    const r = await req(H(), "/v1/admin/overview", { ...(jar && { jar }), headers: { accept: "application/json" } })
+    return { status: r.status, body: (await r.json().catch(() => null)) as any }
+  }
+  const TILE_KEYS = ["users", "organizations", "apps", "sessions", "keys"] as const
+
+  test("authority: auth:platform:read only — anonymous 401, outsider 403, platform_auditor 200 with the /v1/me flag", async () => {
+    const outside = `f3a-out-${randomBytes(4).toString("hex")}@noovoleum.test`
+    const auditor = `f3a-aud-${randomBytes(4).toString("hex")}@noovoleum.test`
+    const platform = await ORG("noovoleum")
+    const uid = async (email: string) => (await q(`select id from "user" where email=$1`, [email]))[0]!.id as string
+    await cli("user", outside, "F3A Outsider")
+    await cli("user", auditor, "F3A Auditor")
+    const oldCeiling = await q(`select resource, action from acl_org_ceiling where org_id=$1`, [platform])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+    await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1,$2,$3,'platform_auditor',now())`,
+      [randomUUID(), platform, await uid(auditor)])
+    try {
+      // Anonymous and capability-less callers never see platform facts.
+      expect((await overview({} as Jar)).status).toBe(401)
+      const outJar = await signIn(A_HOST, outside)
+      const outMe = await (await req(H(), "/v1/me", { jar: outJar })).json()
+      expect([outMe.platformRead ?? false, outMe.user.platformAdmin]).toEqual([false, false])
+      expect((await overview(outJar)).status).toBe(403)
+      // Capability, not a label: platform_auditor holds auth:platform:read (platform_auditor has no write powers).
+      const jar = await signIn(A_HOST, auditor)
+      const me = await (await req(H(), "/v1/me", { jar })).json()
+      expect([me.platformRead, me.user.platformAdmin]).toEqual([true, true])
+      expect((await overview(jar)).status).toBe(200)
+    } finally {
+      await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [platform, await uid(auditor)])
+      await qa(`delete from "user" where email=any($1)`, [[outside, auditor]])
+      const permissions: Record<string, string[]> = {}
+      for (const x of oldCeiling) (permissions[x.resource] ??= []).push(x.action)
+      await cli("ceiling", "noovoleum", JSON.stringify(permissions))
+    }
+  })
+
+  test("shape: one snapshot, every tile {value, source, checkedAt}; a failed tile says unknown without sinking the rest", async () => {
+    const auditor = `f3a-shape-${randomBytes(4).toString("hex")}@noovoleum.test`
+    const platform = await ORG("noovoleum")
+    await cli("user", auditor, "F3A Shape")
+    const uid = (await q(`select id from "user" where email=$1`, [auditor]))[0]!.id as string
+    const oldCeiling = await q(`select resource, action from acl_org_ceiling where org_id=$1`, [platform])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+    await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1,$2,$3,'platform_auditor',now())`, [randomUUID(), platform, uid])
+    // R-pr67-r2: restore only what this test changed: nothing before the revoke, the exact DIRECT grant after it.
+    let regrant = false
+    try {
+      const jar = await signIn(A_HOST, auditor)
+      const ok = await overview(jar)
+      expect(ok.status).toBe(200)
+      const b = ok.body
+      for (const k of TILE_KEYS) {
+        expect([k, b[k]!.source, Number.isNaN(Date.parse(b[k]!.checkedAt))]).toEqual([k, "database", false])
+        expect([k, b[k]!.value === null, b[k]!.error]).toEqual([k, false, undefined])
+      }
+      expect(b.users!.value.active > 0 && b.users!.value.suspended >= 0).toBe(true)
+      expect([typeof b.organizations!.value, typeof b.apps!.value, typeof b.sessions!.value]).toEqual(["number", "number", "number"])
+      expect([b.organizations!.value >= 2, b.apps!.value >= 3, b.sessions!.value >= 1]).toEqual([true, true, true]) // fixture orgs; nexus+warden+auth; this sign-in
+      const k = b.keys!.value
+      expect([typeof k.alg, ["ES256", "RS256"].includes(k.alg), k.ageDays >= 0, Number.isNaN(Date.parse(k.notBefore))]).toEqual(["string", true, true, false])
+      // C15: one unreachable source is that tile's "unknown", not a green lie and not a dead page.
+      // signing_key is read only by the keys tile here (the authority path never touches it).
+      const direct = (await q(`select exists(select 1 from pg_class c, aclexplode(c.relacl) a where c.oid='signing_key'::regclass and a.grantee=$1::regrole and a.privilege_type='SELECT') s`, [APP_ROLE]))[0].s as boolean
+      await qa(`revoke select on signing_key from ${APP_ROLE}`)
+      regrant = direct
+      let broken = await overview(jar)
+      expect(broken.status).toBe(200)
+      expect([broken.body.keys!.value, typeof broken.body.keys!.error]).toEqual([null, "string"])
+      expect(broken.body.keys!.error).toBe("Source unavailable") // no database diagnostics reach the client
+      expect(typeof broken.body.organizations!.value).toBe("number")
+      if (regrant) { await qa(`grant select on signing_key to ${APP_ROLE}`); regrant = false }
+      broken = await overview(jar)
+      expect(typeof broken.body.keys!.value.alg).toBe("string")
+    } finally {
+      if (regrant) await qa(`grant select on signing_key to ${APP_ROLE}`)
+      await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [platform, uid])
+      await qa(`delete from "user" where email=$1`, [auditor])
+      const permissions: Record<string, string[]> = {}
+      for (const x of oldCeiling) (permissions[x.resource] ??= []).push(x.action)
+      await cli("ceiling", "noovoleum", JSON.stringify(permissions))
+    }
+  })
+})
+
+describe("F5 account: self-service sign-in methods, sessions and name", () => {
+  const hex = randomBytes(4).toString("hex")
+  const auth = (path: string, body: unknown, who: Jar) =>
+    req(A_HOST, `/api/auth${path}`, { method: "POST", jar: who, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body) })
+  const outcome = async (r: Response) => { const b = await r.json().catch(() => ({})); return [r.status, b.code ?? b.status ?? null] as const }
+  /** A signed-in account that lost its password: the SSO / linked / passkey shape, with a live (fresh) session. */
+  const passwordless = async (n: string) => {
+    const email = `f5-${hex}-${n}@noov.test`, id = await cli("user", email, `F5 ${n}`)
+    const who = await signIn(A_HOST, email)
+    await qa(`delete from account where "userId"=$1 and "providerId"='credential'`, [id])
+    return { id, email, who }
+  }
+  const link = async (id: string) => {
+    const account = randomUUID()
+    await qa(`insert into account(id,"userId","providerId","accountId","createdAt","updatedAt") values($1,$2,'google',$3,now(),now())`, [account, id, `f5-google-${account}`])
+    return account
+  }
+  const passkey = async (id: string) => {
+    const key = randomUUID()
+    await qa(`insert into passkey(id,name,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'Fixture key','pk',$2,$3,0,'singleDevice',false,now())`, [key, id, key])
+    return key
+  }
+  /** A server of its own on the same database (the email sender and providers are the caller's to configure). */
+  const spawn = async (port: number, extra: Record<string, string>) => {
+    const srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+      AWS_REGION: "ap-southeast-1", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "", ...extra }, stdout: "ignore", stderr: "inherit" })
+    for (let n = 0; ; n++) {
+      if (await fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok).catch(() => false)) return srv
+      if (n > 120 || srv.exitCode !== null) { srv.kill(); throw new Error("server did not start") }
+      await Bun.sleep(100)
+    }
+  }
+  const left = async (id: string) => ({
+    accounts: (await q(`select 1 from account where "userId"=$1`, [id])).length, passkeys: (await q(`select 1 from passkey where "userId"=$1`, [id])).length,
+  })
+
+  test("without an email code, the last way to sign in cannot be removed (accounts and passkeys together)", async () => {
+    const { id, who } = await passwordless("last")
+    const google = await link(id), key = await passkey(id)
+    // The passkey still signs in, so the linked account may go.
+    expect(await outcome(await auth("/unlink-account", { accountId: google }, who))).toEqual([200, true])
+    // The passkey is now the only way in.
+    expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([403, "last_sign_in_method"])
+    expect(await left(id)).toEqual({ accounts: 0, passkeys: 1 })
+    // A link whose provider is not configured here is no way in: with only a dead link the passkey stays.
+    const dead = await link(id)
+    expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([403, "last_sign_in_method"])
+    expect(await outcome(await auth("/unlink-account", { accountId: dead }, who))).toEqual([200, true])
+    expect(await left(id)).toEqual({ accounts: 0, passkeys: 1 })
+    // The password still cannot be unlinked with a session alone, and counts as a way in while it exists.
+    const withPassword = await cli("user", `f5-${hex}-pw@noov.test`, "F5 pw")
+    const jar = await signIn(A_HOST, `f5-${hex}-pw@noov.test`), onlyKey = await passkey(withPassword)
+    expect(await outcome(await auth("/passkey/delete-passkey", { id: onlyKey }, jar))).toEqual([200, true]) // the password remains
+    // A link whose provider is not configured is no way in: it must not let the only passkey go.
+    const ghost = await passwordless("ghost"), ghostKey = await passkey(ghost.id)
+    await qa(`insert into account(id,"userId","providerId","accountId","createdAt","updatedAt") values($1,$2,'ghost','f5-ghost',now(),now())`, [randomUUID(), ghost.id])
+    expect(await outcome(await auth("/passkey/delete-passkey", { id: ghostKey }, ghost.who))).toEqual([403, "last_sign_in_method"])
+    expect(await left(ghost.id)).toEqual({ accounts: 1, passkeys: 1 })
+  })
+
+  test("a link whose provider is configured is a way in, next to a passkey and on its own", async () => {
+    const port = await freePort(), srv = await spawn(port, { GOOGLE_CLIENT_ID: "f5-google", GOOGLE_CLIENT_SECRET: "f5-secret" })
+    try {
+      reqBase = `http://127.0.0.1:${port}`
+      const { id, who } = await passwordless("live")
+      const google = await link(id), key = await passkey(id)
+      expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([200, true]) // the Google link remains
+      expect(await outcome(await auth("/unlink-account", { accountId: google }, who))).toEqual([403, "last_sign_in_method"]) // and is now the only one
+      expect(await left(id)).toEqual({ accounts: 1, passkeys: 0 })
+    } finally { reqBase = BASE; srv.kill() }
+  })
+
+  test("with an email code, a user left with no account and no passkey signs in with the code", async () => {
+    const port = await freePort()
+    const { id, email, who } = await passwordless("code")
+    const google = await link(id), key = await passkey(id)
+    const mail: { to: string; text: string }[] = []
+    const ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
+      if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Body: { Text: { Data: string } } } } }
+      mail.push({ to: b.Destination.ToAddresses[0]!, text: b.Content.Simple.Body.Text.Data })
+      return Response.json({ MessageId: "fixture" })
+    } })
+    const srv = await spawn(port, { AUTH_EMAIL_FROM: "noreply@auth.test", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false" }).catch((e) => { ses.stop(true); throw e })
+    try {
+      reqBase = `http://127.0.0.1:${port}`
+      expect(await outcome(await auth("/unlink-account", { accountId: google }, who))).toEqual([200, true])
+      expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([200, true])
+      expect(await left(id)).toEqual({ accounts: 0, passkeys: 0 })
+      // Nothing but the code is left, and it signs in: a sender is configured, so the guard let the last method go.
+      const sent = await req(A_HOST, "/api/auth/email-otp/send-verification-otp", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, type: "sign-in" }) })
+      expect(sent.status).toBe(200)
+      for (let i = 0; i < 40 && !mail.some((m) => m.to === email); i++) await Bun.sleep(50) // the send is not awaited
+      const code = /code is (\d{6})\./.exec(mail.find((m) => m.to === email)?.text ?? "")?.[1]
+      expect(code).toMatch(/^\d{6}$/)
+      const jar: Jar = {}
+      const signed = await req(A_HOST, "/api/auth/sign-in/email-otp", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, otp: code }) })
+      expect(signed.status).toBe(200)
+      expect((await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).user.email).toBe(email)
+    } finally { reqBase = BASE; srv.kill(); ses.stop(true) }
+  })
+
+  test("a display name is 1 to 120 characters; the email address cannot change", async () => {
+    const email = `f5-${hex}-name@noov.test`, id = await cli("user", email, "F5 name"), who = await signIn(A_HOST, email)
+    const name = () => q<{ name: string; email: string }>(`select name,email from "user" where id=$1`, [id]).then((r) => r[0]!)
+    for (const bad of ["", "   ", " padded ", "x".repeat(121), 7, null]) expect(await outcome(await auth("/update-user", { name: bad }, who))).toEqual([400, expect.anything()])
+    // Control and bidi characters inside the name, and `image`, which this page never sets.
+    for (const bad of ["Devi\u0000", "Bu\ndi", "Sari\u202eevil", "Ra\u200bisal"]) expect(await outcome(await auth("/update-user", { name: bad }, who))).toEqual([400, "invalid_name"])
+    for (const body of [{ image: "https://evil.test/x.png" }, { name: "Devi", image: "x".repeat(5000) }, { image: null }]) expect(await outcome(await auth("/update-user", body, who))).toEqual([400, "invalid_field"])
+    expect(await q(`select image from "user" where id=$1`, [id])).toEqual([{ image: null }])
+    expect(await name()).toEqual({ name: "F5 name", email })
+    expect((await auth("/update-user", { name: "Raisal Wardana" }, who)).status).toBe(200)
+    expect((await auth("/update-user", { name: "x".repeat(120) }, who)).status).toBe(200)
+    expect((await auth("/update-user", { name: "Devi", email: "devi@noov.test" }, who)).status).toBe(400)
+    expect(await name()).toEqual({ name: "x".repeat(120), email })
+  })
+
+  test("my sessions: list, sign out one device, sign out the others; never another user's", async () => {
+    const email = `f5-${hex}-sess@noov.test`, id = await cli("user", email, "F5 sess")
+    const here = await signIn(A_HOST, email), second = await signIn(A_HOST, email), third = await signIn(A_HOST, email)
+    const stranger = await signIn(A_HOST, `f5-${hex}-name@noov.test`)
+    const list = async (who: Jar) => (await (await req(A_HOST, "/api/auth/list-sessions", { jar: who })).json()) as { id: string; token: string }[]
+    const mine = await list(here)
+    expect(mine).toHaveLength(3)
+    // Another user's token revokes nothing.
+    expect((await auth("/revoke-session", { token: mine[0]!.token }, stranger)).status).toBe(200)
+    expect(await list(here)).toHaveLength(3)
+    // One device: the one `second` holds.
+    const secondId = ((await (await req(A_HOST, "/api/auth/get-session", { jar: second })).json()).session as { id: string }).id
+    const other = mine.find((s) => s.id === secondId)!
+    // One device.
+    expect((await auth("/revoke-session", { token: other.token }, here)).status).toBe(200)
+    expect(await q(`select 1 from session where "userId"=$1`, [id])).toHaveLength(2)
+    // The others.
+    expect((await auth("/revoke-other-sessions", {}, here)).status).toBe(200)
+    const remaining = await q<{ id: string }>(`select id from session where "userId"=$1`, [id])
+    expect(remaining).toHaveLength(1)
+    expect((await req(A_HOST, "/v1/me", { jar: here })).status).toBe(200)
+    void third
+  })
+})
+
+// ---- F4: audit filters, keyset paging, masking and export ---------------------------------------------------------
+describe("F4 audit", () => {
+  const host = () => new URL(ORIGIN).host
+  const hex = randomBytes(5).toString("hex")
+  const emails = {
+    security: `f4-sari-security-${hex}@noovoleum.test`,
+    reader: `f4-devi-reader-${hex}@noovoleum.test`,
+    nusantara: `f4-raisal-${hex}@nusantara.test`,
+    bangchak: `f4-budi-${hex}@bangchak.test`,
+    exporter: `f4-exporter-${hex}@noovoleum.test`,
+    exporterTwo: `f4-exporter-two-${hex}@noovoleum.test`,
+    precheck: `f4-precheck-${hex}@noovoleum.test`,
+  }
+  let pin = "", nusantara = "", bangchak = "", securityId = "", exporterId = "", precheckId = ""
+  let securityJar: Jar, readerJar: Jar, nusantaraJar: Jar, exporterJar: Jar, exporterTwoJar: Jar, precheckJar: Jar
+  let exporterSecret = "", exporterTwoSecret = "", precheckSecret = ""
+  let savedCeiling: { resource: string; action: string }[] = []
+  type AuditRow = { at: string; actor: string; what: string; detail: any }
+  type Page = { items: AuditRow[]; next: string | null }
+  const ceilingJson = (rows: { resource: string; action: string }[]) =>
+    JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.resource)).map(([resource, rs]) => [resource, rs!.map((r) => r.action)])))
+  const addRows = async (rows: { at: string; actor: string; what: string; detail: unknown }[]) => {
+    for (const row of rows) await qa(`insert into acl_audit(at,actor,what,detail) values($1,$2,$3,$4)`, [row.at, row.actor, row.what, JSON.stringify(row.detail)])
+  }
+  const list = async (jar: Jar, path: string, params: Record<string, string> = {}) => {
+    const qs = new URLSearchParams(params).toString()
+    return req(host(), `${path}${qs ? `?${qs}` : ""}`, { jar, headers: { accept: "application/json" } })
+  }
+  const page = async (r: Response) => {
+    expect(r.status).toBe(200)
+    return await r.json() as Page
+  }
+  const postExport = (jar: Jar, path: string, body: unknown = {}) =>
+    req(host(), path, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const key = (encoded: string) => Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
+  const totp = (encoded: string, period = Math.floor(Date.now() / 30_000)) => {
+    const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+    const digest = createHmac("sha1", key(encoded)).update(counter).digest()
+    return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+  }
+  // The server refuses a spent code as a replay for 3 minutes, keyed by actor and code value, and accepts the previous,
+  // current and next period. A proof that sends one request takes the current period's code; a proof that reuses one code
+  // across many requests takes the next period's, which stays valid for 60-90 s on this host's clock. A code value already
+  // handed out for this factor is never returned again.
+  const spent = new Set<string>()
+  const unspentTotp = (encoded: string, period: "current" | "next") => {
+    const code = totp(encoded, Math.floor(Date.now() / 30_000) + (period === "next" ? 1 : 0))
+    if (spent.has(`${encoded}:${code}`)) throw new Error("TOTP code already spent for this factor")
+    spent.add(`${encoded}:${code}`)
+    return code
+  }
+  const enrolTotp = async (jar: Jar) => {
+    const enable = await req(host(), "/api/auth/two-factor/enable", { method: "POST", jar, headers: { ...json(0), origin: `http://${host()}` }, body: JSON.stringify({ password: PW }) })
+    expect(enable.status).toBe(200)
+    const enrollment = await enable.json() as { totpURI: string; backupCodes: string[] }
+    const secret = new URL(enrollment.totpURI).searchParams.get("secret")!
+    const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+    const verified = await req(host(), "/api/auth/two-factor/verify-totp", { method: "POST", jar,
+      headers: { ...json(0), origin: `http://${host()}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code: totp(secret) }) })
+    expect(verified.status).toBe(200)
+    return secret
+  }
+
+  beforeAll(async () => {
+    pin = await ORG("noovoleum")
+    savedCeiling = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    securityId = await cli("user", emails.security, "Sari Security")
+    await cli("user", emails.reader, "Devi Reader")
+    await cli("user", emails.nusantara, "Raisal Wardana")
+    await cli("user", emails.bangchak, "Budi Santoso")
+    exporterId = await cli("user", emails.exporter, "Export Auditor")
+    await cli("member", "noovoleum", emails.security, "platform_security")
+    await cli("member", "noovoleum", emails.reader, "platform_admin")
+    // #71 caps platform owners at three, so the exporters hold platform_security (auth:audit:export) instead of owner.
+    await cli("member", "noovoleum", emails.exporter, "platform_security")
+    await cli("user", emails.exporterTwo, "Export Reviewer")
+    await cli("member", "noovoleum", emails.exporterTwo, "platform_security")
+    // The precheck proof reuses one code across 23 requests, so it gets its own actor and factor: no other proof can
+    // spend or collide with its code (R-pr70-r7). platform_security holds auth:audit:export and adds no owner.
+    precheckId = await cli("user", emails.precheck, "Export Precheck")
+    await cli("member", "noovoleum", emails.precheck, "platform_security")
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"], "auth:audit.pii": ["read"] }))
+    nusantara = await cli("org", `f4nus${hex}`, "Nusantara Energi", emails.nusantara)
+    bangchak = await cli("org", `f4bang${hex}`, "Bangchak Partners", emails.bangchak)
+    securityJar = await signIn(host(), emails.security)
+    readerJar = await signIn(host(), emails.reader)
+    nusantaraJar = await signIn(host(), emails.nusantara)
+    exporterJar = await signIn(host(), emails.exporter)
+    exporterTwoJar = await signIn(host(), emails.exporterTwo)
+    exporterSecret = await enrolTotp(exporterJar)
+    exporterTwoSecret = await enrolTotp(exporterTwoJar)
+    precheckJar = await signIn(host(), emails.precheck)
+    precheckSecret = await enrolTotp(precheckJar)
+  }, 180_000)
+
+  afterAll(async () => {
+    if (pin) await cli("ceiling", "noovoleum", ceilingJson(savedCeiling))
+  })
+
+  test("keyset pages are stable when newer matching rows are inserted", async () => {
+    const marker = `f4-page-${hex}`
+    const at = "2026-10-12T10:00:00.000Z"
+    await addRows(["one", "two", "three"].map((part) => ({ at, actor: "user:f4-page", what: `${marker}.${part}`, detail: { orgId: nusantara, token: marker } })))
+    const first = await page(await list(securityJar, "/v1/audit", { action: marker, limit: "2" }))
+    expect(first.items.map((r) => r.what)).toEqual([`${marker}.three`, `${marker}.two`])
+    expect(first.next).toEqual(expect.any(String))
+    await addRows([{ at: "2026-10-12T10:00:01.000Z", actor: "user:f4-page", what: `${marker}.four`, detail: { orgId: nusantara, token: marker } }])
+    const second = await page(await list(securityJar, "/v1/audit", { action: marker, limit: "2", before: first.next! }))
+    expect(second.items.map((r) => r.what)).toEqual([`${marker}.one`])
+    expect(second.next).toBeNull()
+    const micro = `f4-micro-${hex}`
+    await addRows([
+      { at: "2026-10-12T10:00:00.123001Z", actor: "user:f4-page", what: `${micro}.lower`, detail: {} },
+      { at: "2026-10-12T10:00:00.123002Z", actor: "user:f4-page", what: `${micro}.higher`, detail: {} },
+    ])
+    const microFirst = await page(await list(securityJar, "/v1/audit", { action: micro, limit: "1" }))
+    expect(microFirst.items.map((r) => r.what)).toEqual([`${micro}.higher`])
+    const microSecond = await page(await list(securityJar, "/v1/audit", { action: micro, limit: "1", before: microFirst.next! }))
+    expect(microSecond.items.map((r) => r.what)).toEqual([`${micro}.lower`])
+
+    const width = `f4-width-${hex}`
+    const sameAt = "2026-10-12T10:00:00.000003Z"
+    const maxId = BigInt((await q<{ max: string | null }>(`select max(id)::text as max from acl_audit`))[0]!.max ?? "0")
+    // The low id must be fresh: an all-nines max (9, 99, …) would collide, so step up one more power of ten.
+    let boundary = 10n ** BigInt(maxId.toString().length)
+    if (boundary - 1n <= maxId) boundary *= 10n
+    for (const [id, part] of [[boundary - 1n, "low"], [boundary, "middle"], [boundary + 1n, "high"]] as const)
+      await qa(`insert into acl_audit(id,at,actor,what,detail) overriding system value values($1,$2,$3,$4,$5)`, [id.toString(), sameAt, "user:f4-page", `${width}.${part}`, "{}"])
+    // Move the identity past the hand-picked ids, or a later plain insert collides with them on a small table.
+    await qa(`select setval(pg_get_serial_sequence('acl_audit','id'), (select max(id) from acl_audit))`)
+    const ids: string[] = []
+    let cursor: string | undefined
+    for (let n = 0; n < 3; n++) {
+      const params: Record<string, string> = { action: width, limit: "1" }
+      if (cursor) params.before = cursor
+      const out = await page(await list(securityJar, "/v1/audit", params))
+      ids.push(...out.items.map((r) => r.what))
+      cursor = out.next ?? undefined
+    }
+    expect(ids).toEqual([`${width}.high`, `${width}.middle`, `${width}.low`])
+    expect(cursor).toBeUndefined()
+    for (const [params, code] of [
+      [{ action: marker, limit: "201" }, "invalid_limit"],
+      [{ action: marker, limit: "0" }, "invalid_limit"],
+      [{ action: marker, before: "not-an-opaque-cursor" }, "invalid_cursor"],
+      [{ action: marker, before: "" }, "invalid_cursor"],
+      [{ action: marker, actor: "user:bad\u0000x" }, "invalid_actor"],
+      [{ action: marker, q: "bad\u0001x" }, "invalid_query"],
+    ] as const) {
+      const r = await list(securityJar, "/v1/audit", params)
+      expect([r.status, (await r.json()).code]).toEqual([400, code])
+    }
+  })
+
+  test("time, actor, action-prefix and substring filters apply independently", async () => {
+    const marker = `f4-filter-${hex}`
+    await addRows([
+      { at: "2026-10-10T09:00:00.000Z", actor: "user:exact-a", what: `${marker}.alpha`, detail: { orgId: nusantara, token: "alpha-token" } },
+      { at: "2026-10-10T12:00:00.000Z", actor: "user:exact-b", what: `${marker}.beta`, detail: { orgId: nusantara, token: "beta-token" } },
+      { at: "2026-10-10T15:00:00.000Z", actor: "user:exact-a", what: `${marker}.gamma`, detail: { orgId: nusantara, token: "needle-in-detail" } },
+      { at: "2026-10-11T09:00:00.000Z", actor: "user:exact-a", what: `${marker}.outside`, detail: { orgId: nusantara, token: "outside-token" } },
+    ])
+    const day = await page(await list(securityJar, "/v1/audit", { action: marker, from: "2026-10-10", to: "2026-10-10" }))
+    expect(day.items.map((r) => r.what)).toEqual([`${marker}.gamma`, `${marker}.beta`, `${marker}.alpha`])
+    const bounded = await page(await list(securityJar, "/v1/audit", { action: marker, from: "2026-10-10T10:00:00.000Z", to: "2026-10-10T13:00:00.000Z" }))
+    expect(bounded.items.map((r) => r.what)).toEqual([`${marker}.beta`])
+    const actor = await page(await list(securityJar, "/v1/audit", { action: marker, actor: "user:exact-a" }))
+    expect(actor.items.map((r) => r.what)).toEqual([`${marker}.outside`, `${marker}.gamma`, `${marker}.alpha`])
+    const prefix = await page(await list(securityJar, "/v1/audit", { action: `${marker}.al` }))
+    expect(prefix.items.map((r) => r.what)).toEqual([`${marker}.alpha`])
+    const detail = await page(await list(securityJar, "/v1/audit", { q: "needle-in-detail" }))
+    expect(detail.items.map((r) => r.what)).toEqual([`${marker}.gamma`])
+    const inWhat = await page(await list(securityJar, "/v1/audit", { q: `${marker}.beta` }))
+    expect(inWhat.items.map((r) => r.what)).toEqual([`${marker}.beta`])
+    const tooLong = await list(securityJar, "/v1/audit", { q: "x".repeat(101) })
+    expect([tooLong.status, (await tooLong.json()).code]).toEqual([400, "invalid_query"])
+    for (const [params, code] of [
+      [{ action: marker, from: "2026-02-30" }, "invalid_time"],
+      [{ action: marker, from: "2026-10-11T00:00:00Z", to: "2026-10-10T00:00:00Z" }, "invalid_range"],
+    ] as const) {
+      const r = await list(securityJar, "/v1/audit", params)
+      expect([r.status, (await r.json()).code]).toEqual([400, code])
+    }
+  })
+
+  test("filters cannot use protected emails as an oracle without pii read", async () => {
+    const marker = `f4-oracle-${hex}`
+    const actorEmail = `oracle.actor.${hex}@noovoleum.example`
+    const detailEmail = `oracle.detail.${hex}@nusantara.example`
+    await addRows([{ at: "2026-10-13T09:00:00.000Z", actor: actorEmail, what: marker, detail: { orgId: nusantara, email: detailEmail } }])
+    for (const params of [{ q: detailEmail }, { actor: actorEmail }] as const) {
+      const listed = await list(readerJar, "/v1/audit", params)
+      expect(listed.status).toBe(params.actor ? 400 : 200)
+      if (params.actor) expect((await listed.json()).code).toBe("invalid_filter")
+      else expect((await listed.json()).items).toEqual([])
+    }
+    expect((await page(await list(readerJar, "/v1/audit", { q: marker }))).items.map((r) => r.what)).toEqual([marker])
+    expect((await page(await list(securityJar, "/v1/audit", { q: detailEmail }))).items.map((r) => r.what)).toEqual([marker])
+    expect((await page(await list(securityJar, "/v1/audit", { actor: actorEmail }))).items.map((r) => r.what)).toEqual([marker])
+
+    const saved = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
+      const exportPath = `/v1/audit/export?${new URLSearchParams({ q: detailEmail })}`
+      const blocked = await postExport(exporterJar, exportPath, { method: "totp", code: unspentTotp(exporterSecret, "current") })
+      expect(blocked.status).toBe(200)
+      expect(await blocked.text()).not.toContain(marker)
+    } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
+  })
+
+  test("email addresses and IPs are masked unless the reader has auth:audit.pii:read", async () => {
+    const marker = `f4-pii-${hex}`
+    await addRows([{ at: "2026-10-13T10:00:00.000Z", actor: "raisal.f4@noovoleum.example", what: marker,
+      detail: { orgId: nusantara, email: "devi.f4@nusantara.example", ip: "203.0.113.45", note: "contact sari.f4@bangchak.example from 198.51.100.23 and ::1", nested: ["budi.f4@bangchak.example"], keyed: { "devi.key@nusantara.example": "198.51.100.24" } } }])
+    const unmasked = (await page(await list(securityJar, "/v1/audit", { action: marker }))).items[0]!
+    expect(unmasked.actor).toBe("raisal.f4@noovoleum.example")
+    expect(unmasked.detail).toMatchObject({ email: "devi.f4@nusantara.example", ip: "203.0.113.45", note: "contact sari.f4@bangchak.example from 198.51.100.23 and ::1", nested: ["budi.f4@bangchak.example"], keyed: { "devi.key@nusantara.example": "198.51.100.24" } })
+    const masked = (await page(await list(readerJar, "/v1/audit", { action: marker }))).items[0]!
+    expect(masked.actor).toBe("r***@noovoleum.example")
+    expect(masked.detail).toMatchObject({ email: "d***@nusantara.example", ip: "203.0.113.x", note: "contact s***@bangchak.example from 198.51.100.x and :x", nested: ["b***@bangchak.example"], keyed: { "d***@nusantara.example": "198.51.100.x" } })
+  })
+
+  test("org audit keeps tenant authority, filters rows and never shows another org or user-level events", async () => {
+    const marker = `f4-org-${hex}`
+    await addRows([
+      { at: "2026-10-14T10:00:00.000Z", actor: "user:org-a", what: `${marker}.alpha`, detail: { orgId: nusantara, token: `shared-needle-${hex}` } },
+      { at: "2026-10-14T11:00:00.000Z", actor: "user:org-b", what: `${marker}.beta`, detail: { orgId: bangchak, token: `shared-needle-${hex}` } },
+      { at: "2026-10-14T12:00:00.000Z", actor: "user:org-none", what: `${marker}.user`, detail: { token: `shared-needle-${hex}` } },
+    ])
+    const own = await page(await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { action: marker }))
+    expect(own.items.map((r) => r.what)).toEqual([`${marker}.alpha`])
+    const search = await page(await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { q: `shared-needle-${hex}` }))
+    expect(search.items).toEqual([])
+    expect((await page(await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { q: `${marker}.al` }))).items.map((r) => r.what)).toEqual([`${marker}.alpha`])
+    for (const org of [bangchak, pin, "no-such-org"]) expect((await list(nusantaraJar, `/v1/orgs/${org}/audit`)).status).toBe(403)
+    expect((await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { before: "bad" })).status).toBe(400)
+    for (const actor of [`org.actor.${hex}@nusantara.example`, "", `user:${"x".repeat(300)}`, "user:bad\u0000x"]) {
+      const r = await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { actor })
+      expect([r.status, (await r.json()).code]).toEqual([400, "invalid_filter"])
+    }
+  })
+
+  test("export is POST + step-up, audited, filter-scoped, CSV-safe and org-scoped", async () => {
+    const marker = `f4-export-${hex}`
+    await addRows([
+      { at: "2026-10-15T10:00:00.000Z", actor: "=HYPERLINK(\"https://evil.test\")", what: `${marker}.alpha`, detail: { orgId: nusantara, note: "formula cell fixture" } },
+      { at: "2026-10-15T11:00:00.000Z", actor: "user:export-b", what: `${marker}.beta`, detail: { orgId: nusantara, note: "plain" } },
+      { at: "2026-10-15T12:00:00.000Z", actor: "user:export-other", what: `${marker}.other`, detail: { orgId: bangchak, note: "other org" } },
+    ])
+    const systemPath = `/v1/audit/export?${new URLSearchParams({ action: marker })}`
+    const getExport = await req(host(), systemPath, { jar: securityJar })
+    expect(getExport.status).toBe(405)
+    expect(getExport.headers.get("allow")).toBe("POST")
+    const anonymous = await req(host(), systemPath, { method: "POST", headers: { ...json(0), origin: ORIGIN }, body: "{}" })
+    expect(anonymous.status).toBe(401)
+    expect(anonymous.headers.get("www-authenticate")).toContain("Bearer realm=\"noovoleum-auth\"")
+    expect((await postExport(readerJar, systemPath)).status).toBe(403)
+    const badRange = await postExport(securityJar, `${systemPath}&from=2026-10-11T00:00:00Z&to=2026-10-10T00:00:00Z`)
+    expect([badRange.status, (await badRange.json()).code]).toEqual([400, "invalid_range"])
+    const noProof = await postExport(securityJar, systemPath)
+    expect([noProof.status, (await noProof.json()).code]).toEqual([403, "step_up_required"])
+    const secret = await enrolTotp(securityJar)
+    const exported = await postExport(securityJar, systemPath, { method: "totp", code: totp(secret) })
+    expect(exported.status).toBe(200)
+    expect(exported.headers.get("content-type")).toMatch(/^text\/csv/)
+    expect(exported.headers.get("content-disposition")).toContain("attachment")
+    const csv = await exported.text()
+    expect(csv.split("\n")[0]).toBe("id,at,actor,what,detail")
+    expect(csv).toContain(`${marker}.alpha`)
+    expect(csv).toContain(`${marker}.beta`)
+    expect(csv).toContain(`${marker}.other`)
+    expect(csv).toContain("'=HYPERLINK")
+    expect(csv).not.toContain("audit.exported")
+    const auditRows = await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='audit.exported' order by at desc limit 20`)
+    const receipt = auditRows.find((r) => r.detail?.actionSet === true && r.detail?.scope === "system" && r.detail?.rows === 3)
+    expect(receipt).toMatchObject({ actor: `user:${securityId}`, detail: { scope: "system", rows: 3, actionSet: true, actorSet: false, qSet: false } })
+    expect(receipt!.detail).not.toHaveProperty("action")
+    expect(receipt!.detail).not.toHaveProperty("filters")
+
+    const orgPath = `/v1/orgs/${nusantara}/audit/export?${new URLSearchParams({ action: marker })}`
+    expect((await postExport(nusantaraJar, orgPath)).status).toBe(403) // tenant admin, but no auth:audit:export
+    const period = Math.floor(Date.now() / 30_000)
+    const orgExport = await postExport(securityJar, orgPath, { method: "totp", code: totp(secret, period + 1) })
+    expect(orgExport.status).toBe(200)
+    const orgCsv = await orgExport.text()
+    expect(orgCsv).toContain(`${marker}.alpha`)
+    expect(orgCsv).not.toContain(`${marker}.other`)
+    const orgReceipt = (await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='audit.exported' order by at desc limit 20`))
+      .find((r) => r.detail?.actionSet === true && r.detail?.orgId === nusantara && r.detail?.rows === 2)
+    expect(orgReceipt).toMatchObject({ actor: `user:${securityId}`, detail: { scope: "org", orgId: nusantara, rows: 2, actionSet: true } })
+    expect(orgReceipt!.detail).not.toHaveProperty("action")
+  })
+
+  test("export rejects actor, date and cursor filters before step-up accounting", async () => {
+    const marker = `f4-precheck-${hex}`
+    const saved = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    const attempts = async () => (await q<{ value: string }>(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${precheckId}`]))[0]?.value ?? "0"
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
+      // One unspent code serves every refused request and then the control, proving the refusals neither spent nor
+      // counted it. It stays valid for at least 60 s, the proof timeout (R-pr70-r4, R-pr70-r6).
+      const code = unspentTotp(precheckSecret, "next")
+      const before = await attempts()
+      const yearCursor = Buffer.from(JSON.stringify(["0000-01-01T00:00:00.000000Z", "1"])).toString("base64url")
+      const invalid: Array<[Record<string, string>, string]> = [
+        [{ action: marker, actor: `raw.actor.${hex}@nusantara.example` }, "invalid_filter"],
+        [{ action: marker, actor: "" }, "invalid_filter"],
+        [{ action: marker, actor: `user:${"x".repeat(300)}` }, "invalid_filter"],
+        [{ action: marker, actor: "user:bad\u0000x" }, "invalid_filter"],
+        [{ action: marker, from: "2026-10-10T00:00:00.123002Z", to: "2026-10-10T00:00:00.123001Z" }, "invalid_range"],
+        [{ action: marker, from: "" }, "invalid_filter"],
+        [{ action: marker, to: "" }, "invalid_filter"],
+        [{ action: marker, from: "0000-01-01" }, "invalid_filter"],
+        [{ action: marker, from: "0000-01-01T00:00:00Z" }, "invalid_filter"],
+        [{ action: marker, before: yearCursor }, "invalid_filter"],
+        [{ action: marker, before: "not-an-opaque-cursor" }, "invalid_cursor"],
+      ]
+      for (const path of ["/v1/audit/export", `/v1/orgs/${nusantara}/audit/export`]) {
+        for (const [params, expectedError] of invalid) {
+          const qs = new URLSearchParams(params).toString()
+          const r = await postExport(precheckJar, `${path}${qs ? `?${qs}` : ""}`, { method: "totp", code })
+          expect([r.status, (await r.json()).code]).toEqual([400, expectedError])
+        }
+      }
+      expect(await attempts()).toBe(before)
+      const valid = await postExport(precheckJar, `/v1/audit/export?${new URLSearchParams({ action: marker })}`, { method: "totp", code })
+      expect(valid.status).toBe(200)
+    } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
+  })
+
+  test("non-PII org export rows do not depend on detail email contents", async () => {
+    const marker = `f4-org-export-oracle-${hex}`
+    const saved = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    const parseCsv = (text: string) => {
+      const rows: string[][] = []
+      let row: string[] = [], cell = "", quoted = false
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i]!
+        if (quoted) {
+          if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++ }
+          else if (ch === '"') quoted = false
+          else cell += ch
+        } else if (ch === '"') quoted = true
+        else if (ch === ",") { row.push(cell); cell = "" }
+        else if (ch === "\n") { row.push(cell); rows.push(row); row = []; cell = "" }
+        else cell += ch
+      }
+      return rows.filter((r) => r.length > 1 || r[0] !== "")
+    }
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
+      await addRows([
+        { at: "2026-10-16T10:00:00.000000Z", actor: "user:org-export", what: marker,
+          detail: { orgId: nusantara, email: "alice.one@x.io", note: "oracle fixture" } },
+        { at: "2026-10-16T10:00:00.000000Z", actor: "user:org-export", what: marker,
+          detail: { orgId: nusantara, email: "alice.two@x.io", note: "oracle fixture" } },
+      ])
+      const path = `/v1/orgs/${nusantara}/audit/export?${new URLSearchParams({ action: marker })}`
+      const exported = await postExport(exporterTwoJar, path, { method: "totp", code: totp(exporterTwoSecret) })
+      expect(exported.status).toBe(200)
+      const rows = parseCsv(await exported.text()).slice(1)
+      expect(rows).toHaveLength(2)
+      expect(rows[0]!.slice(1)).toEqual(rows[1]!.slice(1))
+      expect(rows[0]![4]).toContain("a***@x.io")
+      expect(rows[0]![4]).not.toContain("alice.one")
+      expect(rows[0]![4]).not.toContain("alice.two")
+    } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
+  })
+})
+
+describe("F3D security settings", () => {
+  let port = 0, base = ""
+  let offPort = 0, offBase = ""
+  const key = "signin.sso_email_domains"
+  const mail: { to: string; subject: string; text: string }[] = []
+  let ses: ReturnType<typeof Bun.serve> | undefined, up: ReturnType<typeof Bun.serve> | undefined
+  let srv: ReturnType<typeof Bun.spawn> | undefined, offSrv: ReturnType<typeof Bun.spawn> | undefined
+  let operator = "", auditor = "", readerless = "", operatorId = "", auditorId = "", readerlessId = "", pin = ""
+  let jar: Jar, auditorJar: Jar, readerlessJar: Jar, ceilingRows: { resource: string; action: string }[] = []
+  const hex = randomBytes(4).toString("hex")
+  const send = (who: Jar = jar) => req(A_HOST, "/v1/step-up/email-code", { method: "POST", jar: who, headers: { origin: ORIGIN } })
+  const getSettings = (who?: Jar) => req(A_HOST, "/v1/engine/settings", who ? { jar: who } : {})
+  const patchSettings = (body: unknown, who: Jar = jar) => req(A_HOST, "/v1/engine/settings", {
+    method: "PATCH", jar: who, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const offReq = (path: string, init: RequestInit & { jar?: Jar } = {}) => {
+    const h = new Headers(init.headers)
+    if (init.jar) h.set("cookie", cookie(init.jar))
+    return fetch(`${offBase}${path}`, { ...init, headers: h, redirect: "manual" })
+  }
+  const offPatch = (body: unknown, who: Jar = jar) => offReq("/v1/engine/settings", {
+    method: "PATCH", jar: who, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const mailedCode = (who = operator) => {
+    const code = /code is (\d{6})\./.exec(mail.findLast((m) => m.to === who)?.text ?? "")?.[1]
+    if (!code) throw new Error("no confirmation code mailed")
+    return code
+  }
+  const liveCode = () => q<{ value: string }>(`select value from verification where starts_with(identifier,$1)`, [`noov:step-up-email:${operatorId}:`])
+  const attempts = () => q(`select 1 from verification where identifier=$1`, [`noov:step-up-attempt:${operatorId}`])
+  const stored = () => q<{ value: string[] }>(`select value from auth_settings where key=$1`, [key])
+  const seed = async (domains: string[]) => {
+    await qa(`insert into auth_settings(key,value,updated_by) values($1,$2,'f3d-seed') on conflict(key) do update set value=excluded.value`, [key, JSON.stringify(domains)])
+  }
+  const env2 = ["noovoleum.example", "staff.example"]
+  beforeAll(async () => {
+    port = await freePort(), base = `http://127.0.0.1:${port}`, offPort = await freePort(), offBase = `http://127.0.0.1:${offPort}`
+    ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
+      if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Subject: { Data: string }; Body: { Text: { Data: string } } } } }
+      mail.push({ to: b.Destination.ToAddresses[0]!, subject: b.Content.Simple.Subject.Data, text: b.Content.Simple.Body.Text.Data })
+      return Response.json({ MessageId: "fixture" })
+    } })
+    up = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (r) =>
+      new URL(r.url).pathname === "/.well-known/openid-configuration"
+        ? Response.json({ issuer: `http://127.0.0.1:${up!.port}`, authorization_endpoint: "http://127.0.0.1/authorize", token_endpoint: "http://127.0.0.1/token", userinfo_endpoint: "http://127.0.0.1/userinfo" })
+        : new Response("not found", { status: 404 }) })
+    operator = `f3d-ops-${hex}@noovoleum.example`, auditor = `f3d-audit-${hex}@noovoleum.example`, readerless = `f3d-none-${hex}@noovoleum.example`
+    operatorId = await cli("user", operator, "F3D Operator")
+    auditorId = await cli("user", auditor, "F3D Auditor")
+    readerlessId = await cli("user", readerless, "F3D Readerless")
+    pin = await ORG("noovoleum")
+    ceilingRows = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+    for (const [id, role] of [[operatorId, "platform_security"], [auditorId, "platform_auditor"]] as const)
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), pin, id, role])
+    const spawn = (portN: number, ssoEnv: Record<string, string>) => {
+      const pinned: Record<string, string | undefined> = { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(portN),
+        AUTH_EMAIL_FROM: "noreply@auth.test", SSO_EMAIL_DOMAINS: [...env2].reverse().join(",") /* deliberately unsorted: the boot list is normalized at load (E1) */, AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses!.port}`,
+        AWS_ENDPOINT_URL: `http://127.0.0.1:${ses!.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }
+      // SSO provider variables are pinned by absence: a set-but-empty variable counts as environment configuration.
+      for (const k of ["ZITADEL_ISSUER", "ZITADEL_CLIENT_ID", "ZITADEL_CLIENT_SECRET", "AUTHENTIK_ISSUER", "AUTHENTIK_CLIENT_ID", "AUTHENTIK_CLIENT_SECRET"]) delete pinned[k]
+      return Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...pinned, ...ssoEnv } as Record<string, string>, stdout: "ignore", stderr: "inherit" })
+    }
+    const ssoOn = { AUTHENTIK_ISSUER: `http://127.0.0.1:${up.port}`, AUTHENTIK_CLIENT_ID: "f3d-upstream", AUTHENTIK_CLIENT_SECRET: "f3d-upstream-secret" }
+    const ssoOff = {}
+    srv = spawn(port, ssoOn)
+    offSrv = spawn(offPort, ssoOff)
+    for (const b of [base, offBase]) {
+      for (let n = 0; ; n++) {
+        if (await fetch(`${b}/healthz`).then((r) => r.ok).catch(() => false)) break
+        if (n > 120 || srv.exitCode !== null) throw new Error("security settings server did not start")
+        await Bun.sleep(100)
+      }
+    }
+    reqBase = base
+    jar = await signIn(A_HOST, operator)
+    auditorJar = await signIn(A_HOST, auditor)
+    readerlessJar = await signIn(A_HOST, readerless)
+  }, 120_000)
+  afterAll(async () => {
+    reqBase = BASE
+    srv?.kill(); offSrv?.kill(); ses?.stop(true); up?.stop(true)
+    const ceiling = Object.fromEntries([...new Set(ceilingRows.map((r) => r.resource))].map((resource) => [resource, ceilingRows.filter((r) => r.resource === resource).map((r) => r.action)]))
+    await cli("ceiling", "noovoleum", JSON.stringify(ceiling))
+    await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [pin, [operatorId, auditorId]])
+    await qa(`drop trigger if exists f3d_fail_audit on acl_audit; drop function if exists f3d_fail_audit()`).catch(() => {})
+  })
+  beforeEach(async () => {
+    mail.length = 0
+    await q(`delete from verification where starts_with(identifier,$1)`, ["noov:step-up-"])
+    await qa(`delete from auth_settings`).catch(() => {})
+  })
+  /** One fresh mailed proof per use, so no test depends on another's leftover state. */
+  const freshProof = async () => {
+    // The send burst limiter (30 s per session) and budget count rows in the same verification table; clearing
+    // them here keeps every test independent of timing, as the beforeEach cleanup does across tests.
+    await q(`delete from verification where identifier=$1`, [`noov:step-up-send:${operatorId}`])
+    expect((await send()).status).toBe(200)
+    return mailedCode()
+  }
+  const rowOf = async (who: Jar, rowKey = key) => {
+    const r = await getSettings(who)
+    expect(r.status).toBe(200)
+    const items = (await r.json()).items as Record<string, any>[]
+    return Object.fromEntries(items.map((item) => [item.key, item]))[rowKey]
+  }
+
+  test("one table reports configured, effective, source, pending and when each setting applies", async () => {
+    expect((await getSettings()).status).toBe(401)
+    expect((await getSettings(readerlessJar)).status).toBe(403)
+    // The proof pins its environment: SSO on the main server, off on the second one.
+    expect((await (await req(A_HOST, "/v1/meta")).json()).sso).toBe(true)
+    for (const who of [jar, auditorJar]) {
+      const r = await getSettings(who)
+      expect(r.status).toBe(200)
+      const body = await r.json() as { items: Record<string, any>[]; readAt: string }
+      expect(Date.parse(body.readAt)).toBeGreaterThan(0)
+      const rows = Object.fromEntries(body.items.map((item) => [item.key, item]))
+      expect(Object.keys(rows).sort()).toEqual(expect.arrayContaining(["issuer", "signin.password", "signin.passkeys", "signin.email_code", "signin.email_magic_link", "signin.sso", "signin.sso_provider", "signin.sso_email_domains", "signin.social_providers", "tokens.access_ttl_seconds", "tokens.refresh_ttl_seconds"]))
+      expect(rows[key]).toMatchObject({ type: "domains", configured: env2, effective: env2, applies: "live", editable: true, pending: false, source: "environment" })
+      expect(rows["signin.sso"]).toMatchObject({ configured: true, effective: true, source: "environment" })
+      expect(rows["signin.sso_provider"]).toMatchObject({ configured: "authentik", effective: "authentik" })
+      expect(rows["signin.email_code"]).toMatchObject({ configured: true, effective: true, applies: "restart", editable: false, source: "environment" })
+      expect(rows["tokens.access_ttl_seconds"]).toMatchObject({ type: "duration", configured: 300, effective: 300, applies: "restart", editable: false, pending: false, source: "default" })
+      expect(rows["tokens.refresh_ttl_seconds"]).toMatchObject({ configured: 30 * 24 * 3600, effective: 30 * 24 * 3600, applies: "restart", editable: false, source: "default" })
+      expect(rows.issuer).toMatchObject({ configured: ISSUER, effective: ISSUER, applies: "restart", editable: false })
+    }
+    // N4: with SSO off the domains row is inactive, not editable, and its effective list is empty.
+    const off = await offReq("/v1/engine/settings", { jar })
+    expect(off.status).toBe(200)
+    const offRows = Object.fromEntries(((await off.json()).items as Record<string, any>[]).map((item) => [item.key, item]))
+    expect(offRows[key]).toMatchObject({ configured: env2, effective: [], editable: false, applies: "live", pending: false })
+    expect(offRows[key].note).toBe("Inactive until SSO is enabled")
+    expect(offRows["signin.sso"]).toMatchObject({ configured: false, effective: false, source: "default" })
+    expect(offRows["signin.email_code"]).toMatchObject({ configured: true, source: "environment" })
+    // Editing is refused where the stack cannot honour it.
+    const inactive = await offPatch({ key, value: ["a.example"], expected: env2, method: "email", code: "000000" })
+    expect([inactive.status, (await inactive.json()).code]).toEqual([409, "sso_disabled"])
+  })
+
+  test("editing SSO email domains is validated before step-up, applies live, and writes before/after audit", async () => {
+    expect((await (await req(A_HOST, "/v1/meta")).json()).ssoDomains).toEqual(env2)
+    const code = await freshProof()
+    const before = env2
+
+    const invalid = await patchSettings({ key, value: ["not a domain"], expected: before, method: "email", code })
+    expect([invalid.status, (await invalid.json()).code]).toEqual([400, "invalid_setting_value"])
+    // Validation happened before step-up: neither the issuance nor the shared attempt budget was spent.
+    expect((await liveCode()).some((row) => row.value.endsWith(":0"))).toBe(true)
+    expect(await attempts()).toEqual([])
+
+    // A read-only actor gets exactly 403 forbidden: no mutation, no proof spent.
+    const refused = await patchSettings({ key, value: ["nusantara.example"], expected: before, method: "email", code: "000000" }, auditorJar)
+    expect([refused.status, (await refused.json()).code]).toEqual([403, "forbidden"])
+    expect(await stored()).toEqual([])
+
+    const after = ["noovoleum.example", "nusantara.example"]
+    const written = await patchSettings({ key, value: [" Nusantara.EXAMPLE ", "noovoleum.example", "nusantara.example"], expected: before, method: "email", code })
+    expect(written.status).toBe(200)
+    expect(await liveCode()).toEqual([]) // the commit consumed the emailed proof
+    expect((await (await req(A_HOST, "/v1/meta")).json()).ssoDomains).toEqual(after)
+    expect((await stored())[0]?.value).toEqual(after)
+
+    const row = await rowOf(jar)
+    expect(row).toMatchObject({ configured: after, effective: after, applies: "live", editable: true, pending: false, source: "database" })
+    const audit = await q<{ actor: string; what: string; detail: any }>(`select actor,what,detail from acl_audit where what='settings.updated' order by at desc limit 1`)
+    expect(audit[0]?.actor).toBe(`user:${operatorId}`)
+    expect(audit[0]?.detail).toMatchObject({ key, before, after })
+  })
+
+  test("proof discipline: missing, bad and replayed proofs are refused; a read-only key never spends a proof", async () => {
+    const target = ["delta.example"]
+    const code = await freshProof()
+    // No proof at all.
+    const missing = await patchSettings({ key, value: target, expected: env2 })
+    expect([missing.status, (await missing.json()).code]).toEqual([403, "step_up_required"])
+    expect(await attempts()).toEqual([]) // the editor's proofless preflight on Continue costs no attempt
+    // A wrong proof, derived from the issued one so the random fixture can never issue it by chance.
+    const wrong = String((Number(code[0]) + 1) % 10) + code.slice(1)
+    const bad = await patchSettings({ key, value: target, expected: env2, method: "email", code: wrong })
+    expect([bad.status, (await bad.json()).code]).toEqual([403, "step_up_failed"])
+    expect(await stored()).toEqual([])
+    // A read-only key with a valid, unspent proof: 400 invalid_setting, and the proof still works afterwards.
+    const readonlyKey = await patchSettings({ key: "tokens.access_ttl_seconds", value: target, expected: env2, method: "email", code })
+    expect([readonlyKey.status, (await readonlyKey.json()).code]).toEqual([400, "invalid_setting"])
+    expect((await liveCode()).length).toBeGreaterThan(0)
+    const written = await patchSettings({ key, value: target, expected: env2, method: "email", code })
+    expect(written.status).toBe(200)
+    // Replaying the consumed proof is refused and changes nothing.
+    const replay = await patchSettings({ key, value: ["other.example"], expected: target, method: "email", code })
+    expect([replay.status, (await replay.json()).code]).toEqual([403, "step_up_required"])
+    expect((await stored())[0]?.value).toEqual(target)
+  })
+
+  test("a no-op write returns unchanged before step-up and needs no proof", async () => {
+    const audits = () => q<{ n: number }>(`select count(*)::int n from acl_audit where what='settings.updated' and detail->>'key'=$1`, [key])
+    const beforeCount = (await audits())[0]!.n
+    // A read-only actor gets exactly 403 even for a no-op body: capability gates before any value is read.
+    const auditorNoop = await patchSettings({ key, value: env2, expected: env2 }, auditorJar)
+    expect([auditorNoop.status, (await auditorNoop.json()).code]).toEqual([403, "forbidden"])
+    const r = await patchSettings({ key, value: ["staff.example", "noovoleum.example"], expected: env2 })
+    expect([r.status, (await r.json()).unchanged]).toEqual([200, true])
+    expect(await stored()).toEqual([]) // no row written for the environment value already in effect
+    expect((await audits())[0]!.n).toBe(beforeCount)
+    expect(await attempts()).toEqual([])
+  })
+
+  test("optimistic concurrency: a stale expected list conflicts and spends no proof", async () => {
+    await seed(["noovoleum.example", "staff.example"])
+    const first = await patchSettings({ key, value: ["alpha.example", "staff.example"], expected: ["noovoleum.example", "staff.example"], method: "email", code: await freshProof() })
+    expect(first.status).toBe(200)
+    const stale = await patchSettings({ key, value: ["beta.example"], expected: ["noovoleum.example", "staff.example"], method: "email", code: await freshProof() })
+    expect(stale.status).toBe(409)
+    const conflict = await stale.json()
+    expect(conflict.code).toBe("setting_changed")
+    expect(conflict.current).toEqual(["alpha.example", "staff.example"])
+    // The conflict is decided before step-up: neither the shared attempt budget nor the proof was touched.
+    expect(await attempts()).toEqual([])
+    const live = await liveCode()
+    expect(live.length).toBeGreaterThan(0)
+    const written = await patchSettings({ key, value: ["beta.example"], expected: ["alpha.example", "staff.example"], method: "email", code: mailedCode() })
+    expect(written.status).toBe(200)
+    expect((await stored())[0]?.value).toEqual(["beta.example"])
+  })
+
+  test("a forced audit failure rolls back the setting write and the proof spend", async () => {
+    let code = ""
+    try {
+      await qa(`create or replace function f3d_fail_audit() returns trigger language plpgsql as $$ begin raise exception 'f3d forced audit failure'; end $$`)
+      await qa(`drop trigger if exists f3d_fail_audit on acl_audit`)
+      await qa(`create trigger f3d_fail_audit before insert on acl_audit for each row execute function f3d_fail_audit()`)
+      code = await freshProof()
+      const r = await patchSettings({ key, value: ["gamma.example"], expected: env2, method: "email", code })
+      expect(r.status).toBeGreaterThanOrEqual(500)
+      expect(await stored()).toEqual([]) // the write rolled back
+      expect((await liveCode()).length).toBeGreaterThan(0) // the spend rolled back with it
+    } finally {
+      await qa(`drop trigger if exists f3d_fail_audit on acl_audit`)
+      await qa(`drop function if exists f3d_fail_audit()`)
+    }
+    const control = await patchSettings({ key, value: ["gamma.example"], expected: env2, method: "email", code })
+    expect(control.status).toBe(200)
+  })
+
+  test("stored state fails closed: unknown keys and malformed values, while /v1/meta degrades only SSO", async () => {
+    // Unknown key: the table refuses to project unknown state.
+    await qa(`insert into auth_settings(key,value,updated_by) values('signin.unknown','["a.example"]','f3d-seed')`)
+    expect((await getSettings(jar)).status).toBe(503)
+    // /v1/meta reads only its own key, so the unknown row does not degrade it.
+    const fine = await (await req(A_HOST, "/v1/meta")).json()
+    expect(fine.sso).toBe(true)
+    await qa(`delete from auth_settings where key='signin.unknown'`)
+
+    // A malformed value at the SSO key: GET 503, and meta hides only SSO while email and social are unchanged.
+    const healthy = await (await req(A_HOST, "/v1/meta")).json()
+    await seed(["zz.example", "aa.example"]) // valid domains, but not the canonical sorted form
+    expect((await getSettings(jar)).status).toBe(503)
+    const degradedRes = await req(A_HOST, "/v1/meta")
+    expect(degradedRes.status).toBe(200)
+    const degraded = await degradedRes.json()
+    expect(degraded.sso).toBe(false)
+    expect(degraded.emailCode).toBe(healthy.emailCode)
+    expect(degraded.social).toEqual(healthy.social)
+    expect(degraded.accessTokenTtlSeconds).toBe(healthy.accessTokenTtlSeconds)
+    await qa(`delete from auth_settings`)
+    expect((await (await req(A_HOST, "/v1/meta")).json()).sso).toBe(true)
+  })
+
+  test("domain policy: ASCII-only, punycode A-labels canonical, wildcards and trailing dots rejected", async () => {
+    const code = await freshProof()
+    // Malformed A-labels must be refused on every Node line (Node 24's domainToASCII passes xn--a through unchanged).
+    for (const value of [["bücher.example"], ["\u212a.example"], ["xn--"], ["xn--a.example"], ["xn--a-ecp.example"], ["example.xn--zz"], ["a.example."], ["\u00a0a.example"], ["127.0.0.1"], ["mail.10"], ["accounts.0x7f"], ["accounts.0x"]]) {
+      const r = await patchSettings({ key, value, expected: env2, method: "email", code })
+      expect([value, r.status, (await r.json()).code]).toEqual([value, 400, "invalid_setting_value"])
+    }
+    expect(await attempts()).toEqual([]) // every refusal happened before step-up
+    const written = await patchSettings({ key, value: ["xn--bcher-kva.example", "example.xn--p1ai"], expected: env2, method: "email", code })
+    expect(written.status).toBe(200)
+    expect((await stored())[0]?.value).toEqual(["example.xn--p1ai", "xn--bcher-kva.example"])
+  })
+
+  test("an invalid SSO_EMAIL_DOMAINS boot list refuses to boot", async () => {
+    // Env configuration fails closed like any other bad env: the server never starts serving.
+    const badPort = await freePort()
+    for (const domains of ["bücher.example", "xn--a.example", "\u00a0", "\u00a0staff.example"]) {
+    const badEnv: Record<string, string> = { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(badPort), SSO_EMAIL_DOMAINS: domains,
+      AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses!.port}`,
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses!.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }
+    for (const k of ["ZITADEL_ISSUER", "ZITADEL_CLIENT_ID", "ZITADEL_CLIENT_SECRET", "AUTHENTIK_ISSUER", "AUTHENTIK_CLIENT_ID", "AUTHENTIK_CLIENT_SECRET"]) delete badEnv[k]
+    const bad = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: badEnv, stdout: "ignore", stderr: "ignore" })
+    try {
+      for (let n = 0; n < 50 && bad.exitCode === null; n++) await Bun.sleep(100)
+      expect([domains, bad.exitCode === null ? "running" : bad.exitCode === 0 ? "exit 0" : "refused"]).toEqual([domains, "refused"])
+      expect(await fetch(`http://127.0.0.1:${badPort}/healthz`).then((r) => r.ok).catch(() => false)).toBe(false)
+    } finally { bad.kill(); await bad.exited }
+    }
+  })
+
+  test("/v1/meta cannot hang on the domains read: a stalled read degrades to sso:false within two seconds", async () => {
+    const healthy = await (await req(A_HOST, "/v1/meta")).json()
+    const blocker = await db.connect()
+    try {
+      await blocker.query("begin")
+      await blocker.query("lock table auth_settings in access exclusive mode")
+      const started = Date.now()
+      const r = await req(A_HOST, "/v1/meta", { signal: AbortSignal.timeout(5000) } as never)
+      const elapsed = Date.now() - started
+      expect(r.status).toBe(200)
+      const meta = await r.json()
+      expect(meta.sso).toBe(false)
+      expect(meta.ssoDomains).toEqual([])
+      expect(meta.emailCode).toBe(healthy.emailCode)
+      expect(meta.social).toEqual(healthy.social)
+      expect(meta.accessTokenTtlSeconds).toBe(healthy.accessTokenTtlSeconds)
+      expect(elapsed).toBeLessThan(2000)
+      // Isolation under overlap: keep discovery reads continuously blocked on the lock, and while a named discovery
+      // backend is confirmed waiting, a sign-in-pool request completes well inside the 750 ms cancellation window.
+      // (On a shared pool it would queue behind the stalled reads until they are cancelled.)
+      const blockerPid0 = (await blocker.query<{ pid: number }>("select pg_backend_pid() pid")).rows[0]!.pid
+      const discoveryWaiting = async () => (await q<{ n: number }>(`select count(*)::int n from pg_stat_activity
+        where application_name='noov-discovery' and $1 = any(pg_blocking_pids(pid))`, [blockerPid0]))[0]!.n
+      let stop = false
+      // Observed at once (no unhandled rejection while the barrier polls) and always joined before the lock is released.
+      // allSettled: a failed request is rethrown only after its siblings finish, so none outlives the lock.
+      const metaLoop = (async () => { const out: boolean[] = []; while (!stop) {
+        const batch = await Promise.allSettled([0, 1, 2].map(() => req(A_HOST, "/v1/meta", { signal: AbortSignal.timeout(5000) } as never).then((y) => y.json())))
+        for (const x of batch) { if (x.status === "rejected") throw x.reason; out.push(x.value.sso) }
+      } return out })().then((ok) => ({ ok }), (err: unknown) => ({ err }))
+      try {
+        let seen = 0
+        for (let n = 0; n < 60 && !seen; n++) { seen = await discoveryWaiting(); if (!seen) await Bun.sleep(25) }
+        expect(seen).toBeGreaterThan(0)
+        const overlapStart = Date.now()
+        expect((await req(A_HOST, "/v1/me", { jar, signal: AbortSignal.timeout(5000) } as never)).status).toBe(200)
+        expect(Date.now() - overlapStart).toBeLessThan(400)
+      } finally { stop = true; await metaLoop }
+      const settledLoop = await metaLoop
+      if ("err" in settledLoop) throw settledLoop.err
+      const burst = settledLoop.ok
+      expect(burst.length).toBeGreaterThan(0)
+      expect(burst.every((sso) => sso === false)).toBe(true)
+      // … are cancelled by PostgreSQL, not abandoned: nothing from the server still waits on the held lock …
+      const blockerPid = (await blocker.query<{ pid: number }>("select pg_backend_pid() pid")).rows[0]!.pid
+      let waiting = -1
+      for (let n = 0; n < 40 && waiting !== 0; n++) {
+        waiting = (await q<{ n: number }>(`select count(*)::int n from pg_stat_activity where $1 = any(pg_blocking_pids(pid))`, [blockerPid]))[0]!.n
+        if (waiting) await Bun.sleep(50)
+      }
+      expect(waiting).toBe(0)
+      // … and an unrelated DB-backed request still answers while the lock is held.
+      const meNow = Date.now()
+      expect((await req(A_HOST, "/v1/me", { jar, signal: AbortSignal.timeout(5000) } as never)).status).toBe(200)
+      expect(Date.now() - meNow).toBeLessThan(2000)
+    } finally { await blocker.query("rollback").catch(() => {}); blocker.release() }
+    // The lock is gone: the read is healthy again.
+    expect((await (await req(A_HOST, "/v1/meta")).json()).sso).toBe(true)
+    // An idle discovery connection that dies (failover, maintenance restart) neither ends the process nor breaks
+    // the next read: the pool drops it and opens a replacement.
+    const idle = await q<{ pid: number }>(`select pid from pg_stat_activity where application_name='noov-discovery' and state='idle'`)
+    expect(idle.length).toBeGreaterThan(0)
+    for (const { pid } of idle) await q(`select pg_terminate_backend($1)`, [pid])
+    await Bun.sleep(200)
+    expect(srv!.exitCode).toBeNull()
+    expect((await fetch(`${base}/healthz`)).ok).toBe(true)
+    expect((await (await req(A_HOST, "/v1/meta")).json()).sso).toBe(true)
+    expect((await q(`select pid from pg_stat_activity where application_name='noov-discovery' and pid <> all($1::int[])`, [idle.map((r) => r.pid)])).length).toBeGreaterThan(0)
+  })
+
+  /** Hold the ACL fence in a fixture transaction, start the PATCH, wait until that PATCH (and nothing else) is blocked
+   *  on the fixture backend, let the fixture commit `winner`, and return the PATCH's response. The fence is always
+   *  rolled back (or discarded) and the PATCH always settled, so a failure cannot strand a lock for later tests. */
+  const raceUnderFence = async (winner: string[], patch: () => Promise<Response>) => {
+    const fence = await db.connect()
+    let settled: Promise<{ ok: Response } | { err: unknown }> | undefined
+    try {
+      await fence.query("begin")
+      await fence.query("select set_config('noov.actor', 'test:fixture', true)")
+      await fence.query("select revision from acl_revision where one for update")
+      const fencePid = (await fence.query<{ pid: number }>("select pg_backend_pid() pid")).rows[0]!.pid
+      settled = patch().then((ok) => ({ ok }), (err) => ({ err })) // observed at once: no unhandled rejection while we wait
+      let blocked = false
+      for (let n = 0; n < 100 && !blocked; n++) {
+        blocked = (await q<{ n: number }>(`select count(*)::int n from pg_stat_activity where $1 = any(pg_blocking_pids(pid))`, [fencePid]))[0]!.n > 0
+        if (!blocked) await Bun.sleep(50)
+      }
+      expect(blocked).toBe(true)
+      // The concurrent operator's write, committed only now: it lands between the PATCH's unlocked and locked reads.
+      await fence.query(`insert into auth_settings(key,value,updated_by) values($1,$2,'f3d-race') on conflict(key) do update set value=excluded.value`, [key, JSON.stringify(winner)])
+      await fence.query("commit")
+      const out = await settled
+      if ("err" in out) throw out.err
+      return out.ok
+    } finally {
+      const clean = await fence.query("rollback").then(() => true, () => false)
+      fence.release(!clean)
+      await settled
+    }
+  }
+  const raceAudits = () => q<{ n: number }>(`select count(*)::int n from acl_audit where what='settings.updated' and detail->>'key'=$1`, [key])
+
+  test("a concurrent same-edit race returns unchanged under the lock: no audit row, no proof spent", async () => {
+    await seed(["aardvark.example"])
+    const beforeCount = (await raceAudits())[0]!.n
+    const code = await freshProof()
+    const r = await raceUnderFence(["behemoth.example"], () => patchSettings({ key, value: ["behemoth.example"], expected: ["aardvark.example"], method: "email", code }))
+    expect([r.status, (await r.json()).unchanged]).toEqual([200, true])
+    expect((await raceAudits())[0]!.n).toBe(beforeCount) // no settings.updated row for the raced write
+    expect((await stored())[0]?.value).toEqual(["behemoth.example"])
+    // The proof was never spent: the same issuance still completes a real write.
+    const written = await patchSettings({ key, value: ["caribou.example"], expected: ["behemoth.example"], method: "email", code })
+    expect(written.status).toBe(200)
+    expect((await stored())[0]?.value).toEqual(["caribou.example"])
+  })
+
+  test("a concurrent different-edit race conflicts under the lock: typed 409, no audit row, no proof spent", async () => {
+    await seed(["aardvark.example"])
+    const beforeCount = (await raceAudits())[0]!.n
+    const code = await freshProof()
+    const r = await raceUnderFence(["dingo.example"], () => patchSettings({ key, value: ["behemoth.example"], expected: ["aardvark.example"], method: "email", code }))
+    const body = await r.json()
+    expect([r.status, body.code, body.current]).toEqual([409, "setting_changed", ["dingo.example"]])
+    expect((await raceAudits())[0]!.n).toBe(beforeCount)
+    expect((await stored())[0]?.value).toEqual(["dingo.example"])
+    const written = await patchSettings({ key, value: ["behemoth.example"], expected: ["dingo.example"], method: "email", code })
+    expect(written.status).toBe(200)
+    expect((await stored())[0]?.value).toEqual(["behemoth.example"])
+  })
 })

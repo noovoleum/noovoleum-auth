@@ -95,8 +95,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fixture("**/v1/setup", {"code": "not_found"}, 404)
             page.route("**/v1/apps", lambda r: r.fulfill(json=catalog))
             fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": ["nexus:box:read"]})
-            page.route("**/v1/orgs/*/audit", lambda r: r.fulfill(json=audit_rows(urlsplit(r.request.url).path.split("/")[3])))
-            fixture("**/v1/audit", SYSTEM_AUDIT)
+            page.route("**/v1/orgs/*/audit**", lambda r: r.fulfill(json={"items": audit_rows(urlsplit(r.request.url).path.split("/")[3]), "next": None}))
+            fixture("**/v1/audit**", {"items": SYSTEM_AUDIT, "next": None})
             page.route("**/api/auth/organization/get-full-organization?*", lambda r: r.fulfill(json={**ORGS[0], "members": MEMBERS}))
             fixture("**/api/auth/organization/list-roles?*", [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}])
 
@@ -188,7 +188,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             labels = nav.locator("[data-sidebar=group-label]").all_inner_texts()
             assert [l.split("·")[0].strip() for l in labels] == ["Organization", "Developer", "System"], labels
             system_items = nav.locator("[data-sidebar=group]").last.locator("[data-sidebar=menu-button]").all_inner_texts()
-            assert [s.strip() for s in system_items] == ["Applications", "Users", "Organizations", "Audit log", "Settings"], system_items
+            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Sessions", "Applications", "Audit log", "Settings"], system_items
             expect(nav.get_by_role("link", name="Overview", exact=True)).to_have_attribute("href", "/orgs/nusantara/overview")
             expect(nav.get_by_role("link", name="Audit log", exact=True).first).to_have_attribute("href", "/orgs/nusantara/audit")
             for gone in ("App permissions", "Sign out"):
@@ -254,7 +254,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 6. Applications → OAuth tab (issuer and discovery from meta, scopes, credentials).
             page.goto(origin + "/applications/clients/partner-portal?q=part")
             tabs = page.get_by_role("navigation", name="Application sections")
-            expect(tabs.get_by_role("link")).to_have_text(["Overview", "OAuth", "Redirect URIs", "Permissions"])
+            expect(tabs.get_by_role("link")).to_have_text(["Overview", "OAuth", "Redirect URIs", "Permissions", "Agents"])
             expect(page.get_by_role("heading", name="Branding", exact=True)).to_be_visible()
             expect(page.get_by_role("heading", name="OAuth / OIDC", exact=True)).to_have_count(0)
             tabs.get_by_role("link", name="OAuth", exact=True).click()
@@ -383,12 +383,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # 8. Org audit and System audit.
             page.goto(origin + "/orgs/nusantara/audit")
-            for label in ("Member role changed", "Invitation sent", "Member added", "Role created", "Allowed permissions changed"):
-                expect(page.get_by_text(label, exact=True)).to_be_visible()
+            for what in ("member.role", "invitation.create", "member.add", "role.create", "ceiling"):
+                expect(page.locator(f'[data-audit-row="{what}"]:visible').first).to_be_visible()
             shot("org-audit")
             page.goto(origin + "/audit")
-            expect(page.get_by_text("App permissions registered", exact=True)).to_be_visible()
-            expect(page.get_by_text("Organization status changed", exact=True)).to_be_visible()
+            expect(page.locator('[data-audit-row="register"]:visible').first).to_be_visible()
+            expect(page.locator('[data-audit-row="organization.status"]:visible').first).to_be_visible()
             shot("system-audit")
 
             # 9. ⌘K follows the new nav; /registered-apps is gone.
