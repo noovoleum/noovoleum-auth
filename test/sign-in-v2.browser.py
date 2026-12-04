@@ -180,7 +180,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # link; only for that refusal and only in the tab that started SSO (the hint is taken when it is read).
                 page.goto(origin + "/sign-in?" + query + "&error=account_not_linked")
                 expect(page.get_by_text("That sign-in method isn't linked to this account yet.", exact=False)).to_be_visible()
-                expect(page.get_by_text("You can link SSO after you sign in", exact=False)).to_be_visible()
+                expect(page.get_by_text("then link SSO under Account security", exact=False)).to_be_visible()
                 expect(page.get_by_text("You can link Google or Microsoft", exact=False)).to_have_count(0)
                 expect(page).to_have_url(origin + "/sign-in?" + query)
                 shot("sso-not-linked")

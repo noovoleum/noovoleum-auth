@@ -340,13 +340,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(sso_row.get_by_role("button", name="Link", exact=True)).to_have_count(0)
             expect(sso_row.get_by_role("button", name="Unlink SSO", exact=True)).to_be_visible()  # the same row template as Google and Microsoft
             shot("account-security-sso-linked")
-            # The row follows the sign-in button's rule: an address outside the configured SSO domains is not offered it.
+            # The row follows the sign-in button's rule: an address outside the configured SSO domains is not offered a link.
+            page.unroute("**/api/auth/list-accounts")
+            page.route("**/api/auth/list-accounts", lambda r: r.fulfill(json=[]))
             page.unroute("**/v1/meta")
             page.route("**/v1/meta", lambda r: r.fulfill(json={**META, "ssoDomains": ["noovoleum.example"]}))
             page.reload()
             expect(page.get_by_role("button", name="Set up authenticator", exact=True)).to_be_enabled()
             expect(page.get_by_role("button", name="Link", exact=True)).to_have_count(0)  # the only Link here was the SSO row's
             expect(sso_row).to_have_count(0)
+            # A link that already exists stays listed there, whatever the domains say now, so it can be unlinked.
+            page.unroute("**/api/auth/list-accounts")
+            page.route("**/api/auth/list-accounts", lambda r: r.fulfill(json=[{"id": "acc-sso", "providerId": "authentik"}]))
+            page.reload()
+            expect(sso_row.get_by_role("button", name="Unlink SSO", exact=True)).to_be_visible()
+            expect(sso_row.get_by_role("button", name="Link", exact=True)).to_have_count(0)
+            shot("account-security-sso-linked-outside-domain")
             page.unroute("**/v1/meta")
             page.route("**/v1/meta", lambda r: r.fulfill(json=META))
             page.unroute("**/api/auth/list-accounts")  # the enrolment below again sees an account that answers nothing

@@ -1,9 +1,10 @@
 # Self-serve SSO: SAML and OIDC connections per organization
 
 **Status:** design for review, not implemented. Only the staff IdP link ships now, in this PR: an account that already
-exists can link it from Account security (Link, and Unlink like any provider row, offered on the installation's SSO
-domains), a refused SSO sign-in says so, and a linked sign-in rewrites nothing on the account. Everything else needs the
-owner's decisions under *Decisions for the owner* and an independent review before any code.
+exists can link it from Account security, with `Link`, or `Linked` and `Unlink` like any provider row; a new link is offered
+on the installation's SSO domains, and a link that exists stays listed; a refused SSO sign-in says so; and a linked sign-in
+rewrites nothing on the account. Everything else needs the owner's decisions under *Decisions for the owner* and an
+independent review before any code.
 
 ## Glossary
 
@@ -23,8 +24,8 @@ owner's decisions under *Decisions for the owner* and an independent review befo
 SSO is one env-configured staff IdP and, for an account that already exists, it does not work:
 
 - `user.validateUserInfo` refuses an email match for every provider except Google and Microsoft, so the staff IdP's
-  sign-in for an existing account ends as `account_not_linked` ([server/auth.ts:166–178](../../server/auth.ts#L166-L178),
-  [test/federation.test.ts:49–55](../../test/federation.test.ts#L49-L55)).
+  sign-in for an existing account ends as `account_not_linked` ([server/auth.ts:216–228](../../server/auth.ts#L216-L228),
+  [test/federation.test.ts:55–62](../../test/federation.test.ts#L55-L62)).
 - The console offered no way to link it: Account security listed only the configured social providers. The link route
   itself (`/link-social`) always accepted the staff IdP; nothing called it.
 - The sign-in page turns every refusal into "That sign-in method isn't available … You can link Google or Microsoft",
@@ -104,7 +105,7 @@ the ACL lock like `acl_app`. An organization has at most one connection; a domai
 | Action at sign-in | Default | When a connection is allowed more |
 |---|---|---|
 | Sign in an account already linked to this connection | allowed | — |
-| Sign in an account with the same, locally verified email that is not linked | **refused** (`account_not_linked`); the user links it from Account security | implicit link, per connection: only with a verified domain and an address whose `email_verified` claim our own code has read; a platform owner's account is never linked implicitly |
+| Sign in an account with the same, locally verified email that is not linked | **refused** (`account_not_linked`); the user links it from Account security. For the staff IdP that is `/link-social` today. The SSO plugin has no signed-in link flow for a connection, so phase 2 has to build one: it binds the IdP identity to the signed-in session and requires the verified address to equal the account's | implicit link, per connection: only with a verified domain and an address whose `email_verified` claim our own code has read; a platform owner's account is never linked implicitly |
 | First sign-in of an unknown address | **refused**; accounts still come from an invitation | JIT, per connection, only for a verified address at the verified domain; the new account gets no membership |
 | Add the user to the organization, or map IdP groups to roles | **not built** | not planned: memberships come from invitations and the role engine |
 | Replace the local name or email from the IdP profile | off | never for the email |
@@ -114,7 +115,7 @@ implementation PR must carry, with one proof per row:
 
 | Row | What makes it true |
 |---|---|
-| No first-login creation | `disableImplicitSignUp: true`, and a refusal in `validateUserInfo` for `create-user` outside a verified domain, backed by the `user` row trigger |
+| No first-login creation | a refusal in `validateUserInfo` for every `create-user`, whatever the request says, backed by the `user` row trigger. `disableImplicitSignUp: true` is set too, but it is not the gate: `POST /sign-in/sso` takes `requestSignUp`, and the OIDC callback then clears it (`index.mjs:3554`, `:4013`; the SAML callback does not read it) |
 | No membership | `organizationProvisioning: { disabled: true }` |
 | No implicit link | `account.accountLinking.trustedProviders` left unset (Better Auth then trusts no provider), `validateUserInfo` reading `source.sso.providerId`, and `domainVerification.enabled: true` before any allowance is even possible |
 | Nobody signs in through an unverified domain | `domainVerification.enabled: true` |

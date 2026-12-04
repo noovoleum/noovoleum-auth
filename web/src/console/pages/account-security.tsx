@@ -69,8 +69,9 @@ function Profile() {
 
 /** Sign-in methods: link or unlink SSO, Google or Microsoft (same email, signed in), add or remove passkeys. Linked methods
  *  are the only way Google and Microsoft can sign in; they never create an account. SSO also creates one on a first login, and
- *  an account that already exists links it here. The SSO row is offered where the sign-in page offers the button: on this
- *  installation's SSO domains. The last way to sign in cannot be removed (the server refuses it too: guards.ts keepSignIn). */
+ *  an account that already exists links it here. A new SSO link is offered where the sign-in page offers the button, on this
+ *  installation's SSO domains; a link that already exists stays listed, so it can be removed. The last way to sign in cannot
+ *  be removed (the server refuses it too: guards.ts keepSignIn). */
 function SignInMethods({ email }: { email: string }) {
   const meta = useAtomValue(metaAtom)
   const social = AsyncResult.isSuccess(meta) ? meta.value.social ?? [] : []
@@ -93,7 +94,8 @@ function SignInMethods({ email }: { email: string }) {
   const emailCode = !!info?.emailCode
   // SSO first, then the social providers: one row template for every provider that can be linked here.
   const providers = [
-    ...(info?.sso && ssoDomain(info, email) ? [{ id: info.ssoProvider, label: "SSO", Mark: Building2 }] : []),
+    // Offered on the SSO domains. A link that already exists stays listed whatever the domains say now, so it can be unlinked.
+    ...(info?.sso && (ssoDomain(info, email) || linked.has(info.ssoProvider)) ? [{ id: info.ssoProvider, label: "SSO", Mark: Building2 }] : []),
     ...social.filter((id) => SOCIAL[id]).map((id) => ({ id, ...SOCIAL[id]! })),
   ]
   const configured = (providerId: string) => providerId === "credential" || social.includes(providerId) || (!!info?.sso && providerId === info.ssoProvider)
