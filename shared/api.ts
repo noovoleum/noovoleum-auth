@@ -49,6 +49,8 @@ export const Me = Schema.Struct({
   authenticator: Schema.optional(Schema.Boolean),
   sessionRead: Schema.optional(Schema.Boolean), sessionRevoke: Schema.optional(Schema.Boolean),
   devDocsRead: Schema.optional(Schema.Boolean), devDesignRead: Schema.optional(Schema.Boolean),
+  /** Platform overview page and its `/v1/admin/overview` facts (`auth:platform:read`). */
+  platformRead: Schema.optional(Schema.Boolean),
 })
 export const RegisteredApp = Schema.Struct({
   app: Schema.String,

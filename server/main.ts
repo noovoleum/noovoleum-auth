@@ -92,7 +92,8 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
             userRead: permissions.has("auth:user:read"), userManage: permissions.has("auth:user:manage"),
             staffManage: permissions.has("auth:platform.staff:manage"),
             sessionRead: permissions.has("auth:session:read"), sessionRevoke: permissions.has("auth:session:revoke"),
-            devDocsRead: permissions.has("auth:developer.docs:read"), devDesignRead: permissions.has("auth:developer.design:read") }
+            devDocsRead: permissions.has("auth:developer.docs:read"), devDesignRead: permissions.has("auth:developer.design:read"),
+            platformRead: permissions.has("auth:platform:read") }
         }))
       }),
     apps: () => Effect.gen(function*() {

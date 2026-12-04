@@ -1,0 +1,138 @@
+// CONSOLE §2 page 6: platform staff and their platform roles. Role changes take a step-up code (§3) and are checked
+// against separation of duties (§0.3) and the owner invariant (§1) by the server; this page only explains them.
+import { useId, useState, type FormEvent } from "react"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
+import { Input } from "@/components/ui/input"
+import { PageHeader, useMe } from "../shell"
+import { json, path, type Row } from "../directory-data"
+import { ConfirmUserAction, type UserAction } from "./access"
+
+type Member = { id: string; name: string; email: string; roles: string[]; suspended: boolean }
+type Staff = { items: Member[]; more: boolean; owners: number; usable_owners: number }
+/** The roles this page assigns, in the server's order. Developer access has its own toggle on the user page. */
+const ROLES = [["platform_owner", "Owner"], ["platform_admin", "Admin"], ["platform_security", "Security"], ["platform_auditor", "Auditor"], ["platform_support", "Support"]] as const
+const LABEL: Record<string, string> = { ...Object.fromEntries(ROLES), platform_developer: "Developer" }
+const REFUSED: Record<string, string> = {
+  self_grant: "You can’t change your own platform roles. Ask another staff manager.",
+  separation_of_duties: "Not saved: choose Owner or Security for this person, not both.",
+  owner_approval_required: "A third owner needs a second owner’s approval, which isn’t available here yet.",
+  owner_invariant: "Keep at least one active owner with two-step verification and no more than three owners in total.",
+  inactive_user: "This user is suspended. Reactivate them before granting a role.",
+  invalid_roles: "Choose only the roles listed here.",
+  forbidden: "You don’t have access to this action.",
+}
+
+export function PlatformStaff() {
+  const me = useMe()
+  const [adding, setAdding] = useState<Row>()
+  const query = useQuery({ queryKey: ["staff", me.user.id], enabled: me.platformRead === true, retry: false,
+    queryFn: ({ signal }) => json<Staff>("/v1/engine/staff", { signal }) })
+  // Write controls only on a settled, successful read: loading, refreshing or failed state is unknown, never "allowed".
+  const canWrite = me.staffManage === true && query.isSuccess && !query.isFetching
+  return <>
+    <PageHeader title="Platform staff" description="People in the platform organization and the platform roles they hold." />
+    {me.platformRead !== true ? <p role="alert">You don’t have access to platform staff.</p>
+      : query.isPending ? <p role="status">Loading…</p> : query.isError ? <p role="alert">{query.error.message}</p> : <>
+        <dl className="flex flex-wrap gap-x-6 gap-y-1 text-sm text-muted-foreground">
+          <div className="flex gap-1.5"><dt>Owners</dt><dd className="font-medium text-foreground">{query.data.owners} of at most 3</dd></div>
+          <div className="flex gap-1.5"><dt>Active owners with two-step verification</dt><dd className="font-medium text-foreground">{query.data.usable_owners}</dd></div>
+        </dl>
+        {me.staffManage !== true && <p className="text-sm text-muted-foreground">You can view staff. Changing roles needs the staff management permission.</p>}
+        {canWrite && (me.userRead ? <AddStaff staff={query.data.items} onPick={setAdding} />
+          : <p className="text-sm text-muted-foreground">Adding staff needs access to Users.</p>)}
+        {adding && canWrite && <div className="rounded-lg border p-4"><p className="mb-2 font-semibold [overflow-wrap:anywhere]">{adding.name} <span className="text-sm font-normal text-muted-foreground">{adding.email}</span></p>
+          <RoleForm member={{ id: adding.id, name: adding.name, email: adding.email ?? "", roles: [], suspended: !!adding.suspended }} owners={query.data.owners} onDone={() => setAdding(undefined)} /></div>}
+        {query.data.items.length ? <ul aria-label="Platform staff" className="divide-y rounded-lg border">
+          {query.data.items.map((m) => <StaffRow key={m.id} member={m} owners={query.data.owners} canWrite={canWrite} self={m.id === me.user.id} />)}
+        </ul> : <p className="text-sm text-muted-foreground">No platform staff.</p>}
+        {query.data.more && <p className="text-sm text-muted-foreground">Showing the first 200.</p>}
+      </>}
+  </>
+}
+
+function StaffRow({ member, owners, canWrite, self }: { member: Member; owners: number; canWrite: boolean; self: boolean }) {
+  const [editing, setEditing] = useState(false)
+  const hint = useId()
+  return <li className="space-y-2 px-4 py-3">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="min-w-0">
+        <p className="font-semibold [overflow-wrap:anywhere]">{member.name}{self && <span className="font-normal text-muted-foreground"> (you)</span>}</p>
+        <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{member.email}</p>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {member.suspended && <Badge variant="destructive">Suspended</Badge>}
+        {member.roles.map((r) => <Badge key={r} variant={r === "platform_owner" ? "default" : "outline"}>{LABEL[r] ?? r}</Badge>)}
+        {canWrite && !self && !editing && <Button size="sm" variant="outline" className="pointer-coarse:h-11" onClick={() => setEditing(true)}>Change roles</Button>}
+        {canWrite && self && <Button size="sm" variant="outline" className="pointer-coarse:h-11" disabled aria-describedby={hint}>Change roles</Button>}
+      </div>
+    </div>
+    {canWrite && self && <p id={hint} className="text-xs text-muted-foreground">Nobody changes their own platform roles. Ask another staff manager.</p>}
+    {editing && <RoleForm member={member} owners={owners} onDone={() => setEditing(false)} />}
+  </li>
+}
+
+/** Pick the roles, ask the server whether the change is allowed (no code spent), then confirm with a step-up code.
+ *  A refusal about the change itself keeps the form and the draft; step-up refusals stay in the confirm dialog. */
+function RoleForm({ member, owners, onDone }: { member: Member; owners: number; onDone: () => void }) {
+  const cache = useQueryClient()
+  const [roles, setRoles] = useState(member.roles.filter((r) => r in LABEL && r !== "platform_developer"))
+  const [busy, setBusy] = useState(false), [error, setError] = useState(""), [action, setAction] = useState<UserAction>()
+  const hint = useId()
+  const url = `/v1/engine/staff/${encodeURIComponent(member.id)}`
+  const ordered = ROLES.map(([r]) => r).filter((r) => roles.includes(r))
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (busy) return
+    setBusy(true); setError("")
+    try {
+      const res = await fetch(url, { method: "PATCH", cache: "no-store", redirect: "error", headers: { accept: "application/json", "content-type": "application/json" }, body: JSON.stringify({ roles: ordered }) })
+      const { code } = await res.json().catch(() => ({})) as { code?: string }
+      if (res.ok) { await cache.invalidateQueries({ queryKey: ["staff"] }); onDone(); return }
+      if (code === "step_up_required") {
+        setAction({ title: `Change platform roles for ${member.name}`, url, method: "PATCH", fields: { roles: ordered },
+          description: ordered.length ? `New roles: ${ordered.map((r) => LABEL[r]).join(", ")}.` : "Removes every platform role this page manages." })
+        return
+      }
+      setError(REFUSED[code ?? ""] ?? (res.status === 409 ? "This change conflicts with current state." : "Could not complete the request."))
+    } catch { setError("Could not complete the request.") } finally { setBusy(false) }
+  }
+  // The confirm dialog sits outside this form: a portal still bubbles React's submit event to its React ancestors.
+  return <>{action && <ConfirmUserAction action={action} close={() => setAction(undefined)} refresh={async () => { await cache.invalidateQueries({ queryKey: ["staff"] }); onDone() }} />}
+  <form onSubmit={submit} className="space-y-3">
+    <fieldset disabled={busy} className="space-y-2" aria-describedby={hint}>
+      <legend className="text-sm font-medium">Platform roles</legend>
+      <div className="flex flex-wrap gap-x-4 gap-y-1">
+        {ROLES.map(([r, label]) => <label key={r} className="flex items-center gap-2 text-sm pointer-coarse:min-h-11">
+          <Checkbox aria-label={label} checked={roles.includes(r)} onCheckedChange={(v) => { setError(""); setRoles((x) => v === true ? [...x, r] : x.filter((y) => y !== r)) }} />{label}
+        </label>)}
+      </div>
+      <p id={hint} className="text-xs text-muted-foreground">
+        {owners >= 2 ? "Owner and Security can’t be held together while there are two or more owners. " : ""}Changes ask for a code from your authenticator app or email.
+      </p>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" variant="outline" className="pointer-coarse:h-11" onClick={onDone}>Cancel</Button>
+        <Button className="pointer-coarse:h-11">{busy ? "Checking…" : "Save roles"}</Button>
+      </div>
+    </fieldset>
+  </form></>
+}
+
+function AddStaff({ staff, onPick }: { staff: Member[]; onPick: (row: Row) => void }) {
+  const [q, setQ] = useState("")
+  const term = q.trim()
+  const query = useQuery({ queryKey: ["directory", "users", "staff-add", term], enabled: term.length >= 2, retry: false,
+    queryFn: ({ signal }) => json<{ items: Row[] }>(`${path("users")}?${new URLSearchParams({ q: term })}`, { signal }) })
+  const found = (query.data?.items ?? []).filter((u) => !staff.some((m) => m.id === u.id)).slice(0, 5)
+  return <section className="space-y-2">
+    <Input type="search" aria-label="Find a user to add as staff" placeholder="Add staff: search name or email" maxLength={100} value={q} onChange={(e) => setQ(e.target.value)} className="sm:max-w-xs" />
+    {term.length >= 2 && (query.isPending ? <p role="status" className="text-sm">Searching…</p> : query.isError ? <p role="alert" className="text-sm">{query.error.message}</p>
+      : found.length ? <ul aria-label="Users to add" className="divide-y rounded-lg border">{found.map((u) => <li key={u.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm">
+        <span className="min-w-0 [overflow-wrap:anywhere]">{u.name} <span className="text-muted-foreground">{u.email}</span></span>
+        <Button size="sm" variant="outline" className="pointer-coarse:h-11" onClick={() => { onPick(u); setQ("") }}>Add {u.name}</Button>
+      </li>)}</ul> : <p className="text-sm text-muted-foreground">No users to add.</p>)}
+  </section>
+}

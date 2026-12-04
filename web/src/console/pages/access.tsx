@@ -126,7 +126,7 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </form>
 }
-type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, boolean>; description: string }
+export type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: string }
 type Method = "totp" | "email"
 /** The code that POST /v1/step-up/email-code mails to the signed-in user: to confirm one critical action, or (`enroll`)
  *  to add an authenticator on an account with no password. Send, then a 30 s countdown before Resend. */
@@ -154,7 +154,7 @@ export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail:
 }
 /** Critical actions (CONSOLE §3): the operator proves it is them with an authenticator code or a code mailed to their
  *  own address, carried in the action request itself. There is no password. */
-function ConfirmUserAction({ action, close, refresh }: { action: UserAction; close: () => void; refresh: () => Promise<unknown> }) {
+export function ConfirmUserAction({ action, close, refresh }: { action: UserAction; close: () => void; refresh: () => Promise<unknown> }) {
   const me = useMe()
   const meta = useAtomValue(metaAtom)
   const email = AsyncResult.isSuccess(meta) && !!meta.value.emailCode
