@@ -8709,7 +8709,6 @@ describe("F3D security settings", () => {
     expect(written.status).toBe(200)
     expect((await stored())[0]?.value).toEqual(["behemoth.example"])
   })
-  })
 })
 
 describe("F3B platform staff: platform roles, separation of duties, step-up and the owner invariant", () => {
