@@ -16,7 +16,7 @@ type Staff = { items: Member[]; more: boolean; owners: number; usable_owners: nu
 const ROLES = [["platform_owner", "Owner"], ["platform_admin", "Admin"], ["platform_security", "Security"], ["platform_auditor", "Auditor"], ["platform_support", "Support"]] as const
 const LABEL: Record<string, string> = { ...Object.fromEntries(ROLES), platform_developer: "Developer" }
 const REFUSED: Record<string, string> = {
-  self_grant: "You can’t change your own platform roles. Ask another staff manager.",
+  self_grant: "You can remove your own platform roles, not add one. Ask another staff manager.",
   separation_of_duties: "Not saved: choose Owner or Security for this person, not both.",
   owner_approval_required: "A third owner needs a second owner’s approval, which isn’t available here yet.",
   owner_invariant: "Keep at least one active owner with two-step verification and no more than three owners in total.",
@@ -24,6 +24,8 @@ const REFUSED: Record<string, string> = {
   invalid_roles: "Choose only the roles listed here.",
   forbidden: "You don’t have access to this action.",
 }
+/** Refusals about the chosen roles, which the server can also find only in the write transaction: they go back to the form. */
+const DRAFT_REFUSALS = ["self_grant", "separation_of_duties", "owner_approval_required", "owner_invariant", "inactive_user"]
 
 export function PlatformStaff() {
   const me = useMe()
@@ -41,10 +43,11 @@ export function PlatformStaff() {
           <div className="flex gap-1.5"><dt>Active owners with two-step verification</dt><dd className="font-medium text-foreground">{query.data.usable_owners}</dd></div>
         </dl>
         {me.staffManage !== true && <p className="text-sm text-muted-foreground">You can view staff. Changing roles needs the staff management permission.</p>}
-        {canWrite && (me.userRead ? <AddStaff staff={query.data.items} onPick={setAdding} />
+        {canWrite && (me.userRead ? <AddStaff staff={query.data.items} truncated={query.data.more} onPick={setAdding} />
           : <p className="text-sm text-muted-foreground">Adding staff needs access to Users.</p>)}
-        {adding && canWrite && <div className="rounded-lg border p-4"><p className="mb-2 font-semibold [overflow-wrap:anywhere]">{adding.name} <span className="text-sm font-normal text-muted-foreground">{adding.email}</span></p>
-          <RoleForm member={{ id: adding.id, name: adding.name, email: adding.email ?? "", roles: [], suspended: !!adding.suspended }} owners={query.data.owners} onDone={() => setAdding(undefined)} /></div>}
+        {/* Kept through a refresh with its draft; RoleForm disables saving until the read settles. */}
+        {adding && me.staffManage === true && <div className="rounded-lg border p-4"><p className="mb-2 font-semibold [overflow-wrap:anywhere]">{adding.name} <span className="text-sm font-normal text-muted-foreground">{adding.email}</span></p>
+          <RoleForm key={adding.id} member={{ id: adding.id, name: adding.name, email: adding.email ?? "", roles: [], suspended: !!adding.suspended }} owners={query.data.owners} canWrite={canWrite} onDone={() => setAdding(undefined)} /></div>}
         {query.data.items.length ? <ul aria-label="Platform staff" className="divide-y rounded-lg border">
           {query.data.items.map((m) => <StaffRow key={m.id} member={m} owners={query.data.owners} canWrite={canWrite} self={m.id === me.user.id} />)}
         </ul> : <p className="text-sm text-muted-foreground">No platform staff.</p>}
@@ -65,18 +68,19 @@ function StaffRow({ member, owners, canWrite, self }: { member: Member; owners: 
       <div className="flex flex-wrap items-center gap-1.5">
         {member.suspended && <Badge variant="destructive">Suspended</Badge>}
         {member.roles.map((r) => <Badge key={r} variant={r === "platform_owner" ? "default" : "outline"}>{LABEL[r] ?? r}</Badge>)}
-        {canWrite && !self && !editing && <Button size="sm" variant="outline" className="pointer-coarse:h-11" onClick={() => setEditing(true)}>Change roles</Button>}
-        {canWrite && self && <Button size="sm" variant="outline" className="pointer-coarse:h-11" disabled aria-describedby={hint}>Change roles</Button>}
+        {canWrite && !editing && <Button size="sm" variant="outline" className="pointer-coarse:h-11" aria-describedby={self ? hint : undefined} onClick={() => setEditing(true)}>{self ? "Remove my roles" : "Change roles"}</Button>}
       </div>
     </div>
-    {canWrite && self && <p id={hint} className="text-xs text-muted-foreground">Nobody changes their own platform roles. Ask another staff manager.</p>}
-    {editing && <RoleForm member={member} owners={owners} onDone={() => setEditing(false)} />}
+    {canWrite && self && <p id={hint} className="text-xs text-muted-foreground">You can remove your own platform roles, not add one. Ask another staff manager to add one.</p>}
+    {editing && <RoleForm member={member} owners={owners} canWrite={canWrite} self={self} onDone={() => setEditing(false)} />}
   </li>
 }
 
 /** Pick the roles, ask the server whether the change is allowed (no code spent), then confirm with a step-up code.
- *  A refusal about the change itself keeps the form and the draft; step-up refusals stay in the confirm dialog. */
-function RoleForm({ member, owners, onDone }: { member: Member; owners: number; onDone: () => void }) {
+ *  A refusal about the change itself keeps the form and the draft, even one found only after the code; step-up,
+ *  authority and throttle refusals stay in the confirm dialog. While the staff list refreshes (`canWrite` false) the
+ *  draft stays but neither Save nor the confirm dialog can submit. */
+function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: Member; owners: number; canWrite: boolean; self?: boolean; onDone: () => void }) {
   const cache = useQueryClient()
   const [roles, setRoles] = useState(member.roles.filter((r) => r in LABEL && r !== "platform_developer"))
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [action, setAction] = useState<UserAction>()
@@ -85,7 +89,7 @@ function RoleForm({ member, owners, onDone }: { member: Member; owners: number; 
   const ordered = ROLES.map(([r]) => r).filter((r) => roles.includes(r))
   async function submit(event: FormEvent) {
     event.preventDefault()
-    if (busy) return
+    if (busy || !canWrite) return
     setBusy(true); setError("")
     try {
       const res = await fetch(url, { method: "PATCH", cache: "no-store", redirect: "error", headers: { accept: "application/json", "content-type": "application/json" }, body: JSON.stringify({ roles: ordered }) })
@@ -93,42 +97,55 @@ function RoleForm({ member, owners, onDone }: { member: Member; owners: number; 
       if (res.ok) { await cache.invalidateQueries({ queryKey: ["staff"] }); onDone(); return }
       if (code === "step_up_required") {
         setAction({ title: `Change platform roles for ${member.name}`, url, method: "PATCH", fields: { roles: ordered },
-          description: ordered.length ? `New roles: ${ordered.map((r) => LABEL[r]).join(", ")}.` : "Removes every platform role this page manages." })
+          description: ordered.length ? `New roles: ${ordered.map((r) => LABEL[r]).join(", ")}.` : "Removes every platform role this page manages.",
+          back: (e) => {
+            if (!DRAFT_REFUSALS.includes(e.code ?? "")) return false
+            setError(REFUSED[e.code!]!)
+            void cache.invalidateQueries({ queryKey: ["staff"] })
+            return true
+          } })
         return
       }
       setError(REFUSED[code ?? ""] ?? (res.status === 409 ? "This change conflicts with current state." : "Could not complete the request."))
     } catch { setError("Could not complete the request.") } finally { setBusy(false) }
   }
   // The confirm dialog sits outside this form: a portal still bubbles React's submit event to its React ancestors.
-  return <>{action && <ConfirmUserAction action={action} close={() => setAction(undefined)} refresh={async () => { await cache.invalidateQueries({ queryKey: ["staff"] }); onDone() }} />}
+  return <>{action && <ConfirmUserAction action={action} blocked={!canWrite} close={() => setAction(undefined)} refresh={async () => { await cache.invalidateQueries({ queryKey: ["staff"] }); onDone() }} />}
   <form onSubmit={submit} className="space-y-3">
     <fieldset disabled={busy} className="space-y-2" aria-describedby={hint}>
       <legend className="text-sm font-medium">Platform roles</legend>
       <div className="flex flex-wrap gap-x-4 gap-y-1">
         {ROLES.map(([r, label]) => <label key={r} className="flex items-center gap-2 text-sm pointer-coarse:min-h-11">
-          <Checkbox aria-label={label} checked={roles.includes(r)} onCheckedChange={(v) => { setError(""); setRoles((x) => v === true ? [...x, r] : x.filter((y) => y !== r)) }} />{label}
+          <Checkbox aria-label={label} checked={roles.includes(r)} disabled={self && !member.roles.includes(r)} onCheckedChange={(v) => { setError(""); setRoles((x) => v === true ? [...x, r] : x.filter((y) => y !== r)) }} />{label}
         </label>)}
       </div>
       <p id={hint} className="text-xs text-muted-foreground">
         {owners >= 2 ? "Owner and Security can’t be held together while there are two or more owners. " : ""}Changes ask for a code from your authenticator app or email.
       </p>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {!canWrite && <p id={`${hint}-wait`} role="status" className="text-sm text-muted-foreground">Checking the current staff list before you can save…</p>}
       <div className="flex flex-wrap gap-2">
         <Button type="button" variant="outline" className="pointer-coarse:h-11" onClick={onDone}>Cancel</Button>
-        <Button className="pointer-coarse:h-11">{busy ? "Checking…" : "Save roles"}</Button>
+        <Button className="pointer-coarse:h-11" disabled={!canWrite} aria-describedby={canWrite ? undefined : `${hint}-wait`}>{busy ? "Checking…" : "Save roles"}</Button>
       </div>
     </fieldset>
   </form></>
 }
 
-function AddStaff({ staff, onPick }: { staff: Member[]; onPick: (row: Row) => void }) {
+function AddStaff({ staff, truncated, onPick }: { staff: Member[]; truncated: boolean; onPick: (row: Row) => void }) {
   const [q, setQ] = useState("")
+  const hint = useId()
+  // Someone past the first 200 may already hold roles; an empty form for them would overwrite those roles.
+  if (truncated) return <section className="space-y-2">
+    <Input type="search" aria-label="Find a user to add as staff" placeholder="Add staff: search name or email" disabled aria-describedby={hint} className="sm:max-w-xs pointer-coarse:h-11" />
+    <p id={hint} className="text-sm text-muted-foreground">Adding staff is off while this list shows only the first 200 people, because someone you pick may already hold roles.</p>
+  </section>
   const term = q.trim()
   const query = useQuery({ queryKey: ["directory", "users", "staff-add", term], enabled: term.length >= 2, retry: false,
     queryFn: ({ signal }) => json<{ items: Row[] }>(`${path("users")}?${new URLSearchParams({ q: term })}`, { signal }) })
   const found = (query.data?.items ?? []).filter((u) => !staff.some((m) => m.id === u.id)).slice(0, 5)
   return <section className="space-y-2">
-    <Input type="search" aria-label="Find a user to add as staff" placeholder="Add staff: search name or email" maxLength={100} value={q} onChange={(e) => setQ(e.target.value)} className="sm:max-w-xs" />
+    <Input type="search" aria-label="Find a user to add as staff" placeholder="Add staff: search name or email" maxLength={100} value={q} onChange={(e) => setQ(e.target.value)} className="sm:max-w-xs pointer-coarse:h-11" />
     {term.length >= 2 && (query.isPending ? <p role="status" className="text-sm">Searching…</p> : query.isError ? <p role="alert" className="text-sm">{query.error.message}</p>
       : found.length ? <ul aria-label="Users to add" className="divide-y rounded-lg border">{found.map((u) => <li key={u.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm">
         <span className="min-w-0 [overflow-wrap:anywhere]">{u.name} <span className="text-muted-foreground">{u.email}</span></span>

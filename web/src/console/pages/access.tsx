@@ -126,7 +126,9 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </form>
 }
-export type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: string }
+export type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: string
+  /** A refusal the caller handles in its own form (true): the dialog closes instead of showing it. */
+  back?: (error: Error & { code?: string }) => boolean }
 type Method = "totp" | "email"
 /** The code that POST /v1/step-up/email-code mails to the signed-in user: to confirm one critical action, or (`enroll`)
  *  to add an authenticator on an account with no password. Send, then a 30 s countdown before Resend. */
@@ -154,7 +156,8 @@ export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail:
 }
 /** Critical actions (CONSOLE §3): the operator proves it is them with an authenticator code or a code mailed to their
  *  own address, carried in the action request itself. There is no password. */
-export function ConfirmUserAction({ action, close, refresh }: { action: UserAction; close: () => void; refresh: () => Promise<unknown> }) {
+/** `blocked`: the caller's data is refreshing, so its authority is unknown; the code can't be confirmed until it settles. */
+export function ConfirmUserAction({ action, close, refresh, blocked = false }: { action: UserAction; close: () => void; refresh: () => Promise<unknown>; blocked?: boolean }) {
   const me = useMe()
   const meta = useAtomValue(metaAtom)
   const email = AsyncResult.isSuccess(meta) && !!meta.value.emailCode
@@ -172,8 +175,10 @@ export function ConfirmUserAction({ action, close, refresh }: { action: UserActi
     finally { setBusy(false) }
   }
   const send = () => run("Could not send the code.", mail.send)
-  const confirm = (code: string) => run("Could not complete the action.", async () => {
+  const confirm = (code: string) => blocked ? undefined : run("Could not complete the action.", async () => {
     const result = await json<{ok: boolean; failed?: number}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, method, code })})
+      .catch((e: Error & { code?: string }) => { if (action.back?.(e)) { close(); return null } throw e })
+    if (!result) return
     await refresh()
     if (!result.ok) setError("Some sessions could not be ended. Check the current state before retrying.")
     else close()
@@ -183,8 +188,9 @@ export function ConfirmUserAction({ action, close, refresh }: { action: UserActi
     {!method ? <p className="text-sm">This action needs an authenticator code or an emailed code, and neither is available for your account.</p> : <form onSubmit={(event) => {
       event.preventDefault()
       confirm(String(new FormData(event.currentTarget).get("code") ?? ""))
-    }}><fieldset disabled={busy} className="space-y-3">
+    }}><fieldset disabled={busy || blocked} className="space-y-3">
       <h3 className="text-sm font-semibold">Confirm it’s you</h3>
+      {blocked && <p role="status" className="text-sm text-muted-foreground">Checking the current state before you can confirm…</p>}
       {methods.length > 1 && <ToggleGroup type="single" variant="outline" size="sm" value={method} aria-label="Confirm with"
         onValueChange={(next) => { if (next) setChosen(next as Method); setError(""); setAttempt((n) => n + 1) }}>
         <ToggleGroupItem value="totp" className="pointer-coarse:h-11">Authenticator app</ToggleGroupItem>
