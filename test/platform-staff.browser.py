@@ -103,6 +103,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         row = {"id": uid, "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": [], "suspended": False}
                         state["staff"].append(row)
                     row["roles"] = body["roles"] + [x for x in row["roles"] if x == "platform_developer"]
+                    if uid == "raisal" and "platform_owner" not in row["roles"]:
+                        state["manage"] = False  # the server stops granting staff management with the owner role
                     return r.fulfill(json={"ok": True})
 
                 page.route("**/v1/engine/staff/*", change)
@@ -254,6 +256,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert search.get_attribute("aria-describedby") == hint.get_attribute("id")
                 shot("staff-truncated")
                 state["more"] = False
+
+                # 4c. Removing one's own Owner role drops staff management: the page follows without a reload.
+                row("Raisal Wardana").get_by_role("button", name="Remove my roles").click()
+                row("Raisal Wardana").get_by_role("checkbox", name="Owner").click()
+                row("Raisal Wardana").get_by_role("button", name="Save roles").click()
+                page.get_by_role("dialog").get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
+                expect(page.get_by_text("You can view staff. Changing roles needs the staff management permission.")).to_be_visible()
+                expect(page.get_by_role("button", name="Change roles")).to_have_count(0)
+                assert patches[-1] == {"roles": [], "method": "totp", "code": CODE}, patches
 
                 # 5. A reader without staff management: the list, no write controls, and a sentence saying why.
                 state["manage"] = False

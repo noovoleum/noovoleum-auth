@@ -2,11 +2,13 @@
 // against separation of duties (§0.3) and the owner invariant (§1) by the server; this page only explains them.
 import { useId, useState, type FormEvent } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useAtomRefresh } from "@effect/atom-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { PageHeader, useMe } from "../shell"
+import { meAtom } from "../data"
 import { json, path, type Row } from "../directory-data"
 import { ConfirmUserAction, type UserAction } from "./access"
 
@@ -82,6 +84,9 @@ function StaffRow({ member, owners, canWrite, self }: { member: Member; owners: 
  *  draft stays but neither Save nor the confirm dialog can submit. */
 function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: Member; owners: number; canWrite: boolean; self?: boolean; onDone: () => void }) {
   const cache = useQueryClient()
+  const refreshMe = useAtomRefresh(meAtom)
+  // A self-removal can drop staff management; refresh Me too so the controls match the server.
+  const settled = async () => { await cache.invalidateQueries({ queryKey: ["staff"] }); if (self) refreshMe(); onDone() }
   const [roles, setRoles] = useState(member.roles.filter((r) => r in LABEL && r !== "platform_developer"))
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [action, setAction] = useState<UserAction>()
   const hint = useId()
@@ -94,7 +99,7 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
     try {
       const res = await fetch(url, { method: "PATCH", cache: "no-store", redirect: "error", headers: { accept: "application/json", "content-type": "application/json" }, body: JSON.stringify({ roles: ordered }) })
       const { code } = await res.json().catch(() => ({})) as { code?: string }
-      if (res.ok) { await cache.invalidateQueries({ queryKey: ["staff"] }); onDone(); return }
+      if (res.ok) { await settled(); return }
       if (code === "step_up_required") {
         setAction({ title: `Change platform roles for ${member.name}`, url, method: "PATCH", fields: { roles: ordered },
           description: ordered.length ? `New roles: ${ordered.map((r) => LABEL[r]).join(", ")}.` : "Removes every platform role this page manages.",
@@ -110,7 +115,7 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
     } catch { setError("Could not complete the request.") } finally { setBusy(false) }
   }
   // The confirm dialog sits outside this form: a portal still bubbles React's submit event to its React ancestors.
-  return <>{action && <ConfirmUserAction action={action} blocked={!canWrite} close={() => setAction(undefined)} refresh={async () => { await cache.invalidateQueries({ queryKey: ["staff"] }); onDone() }} />}
+  return <>{action && <ConfirmUserAction action={action} blocked={!canWrite} close={() => setAction(undefined)} refresh={settled} />}
   <form onSubmit={submit} className="space-y-3">
     <fieldset disabled={busy} className="space-y-2" aria-describedby={hint}>
       <legend className="text-sm font-medium">Platform roles</legend>
