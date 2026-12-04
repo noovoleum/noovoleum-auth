@@ -249,9 +249,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 #    needs the code mailed to this session, on the step that starts it and on the one that confirms it.
                 state.update(email=True, usable=True)
                 page.goto(origin + "/account/security")
-                expect(page.get_by_role("listitem").filter(has=page.get_by_text("SSO", exact=True))).to_have_count(0)  # no staff IdP here
                 setup = page.get_by_role("button", name="Set up authenticator", exact=True)
                 expect(setup).to_be_enabled()
+                expect(page.get_by_text("We’ll email a 6-digit code to", exact=False)).to_be_visible()  # /v1/meta answered
+                expect(page.get_by_role("listitem").filter(has=page.get_by_text("SSO", exact=True))).to_have_count(0)  # no staff IdP here
                 expect(page.get_by_label("Your password", exact=True)).to_have_count(0)
                 expect(page.get_by_text("Critical actions ask for a code from this app instead of your password.")).to_be_visible()
                 mailed = page.get_by_label("Email code", exact=True)

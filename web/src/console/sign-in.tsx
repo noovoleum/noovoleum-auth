@@ -60,7 +60,8 @@ const NOT_AVAILABLE = "That sign-in method isn't available. Use your email inste
 // SSO is linked from Account security too; the message above would send the user past its row.
 const SSO_NOT_LINKED = "That sign-in method isn't linked to this account yet. Use your email instead. You can link SSO after you sign in, under Account security."
 // The method this tab left for, so the refusal that comes back can name the next step. Per tab: another tab's start is
-// not this page's. Taken when read; the provider's own return address is not touched (it may be a signed query).
+// not this page's, and a provider that returns in a different tab, or blocked storage, gets the ordinary message.
+// Taken when read; the provider's own return address is not touched (it may be a signed query).
 const PENDING_KEY = "noov.signin.pending"
 const pendingMethod = {
   set(method: string) { try { sessionStorage.setItem(PENDING_KEY, method) } catch { /* storage blocked */ } },
@@ -140,6 +141,10 @@ export const Notice = ({ children }: { children: ReactNode }) => (
 
 type Step = { kind: "start" } | { kind: "saved" } | { kind: "profiles" } | { kind: "code"; email: string; remember: boolean; link?: boolean; typing?: boolean } | { kind: "totp" }
 
+/** Whether the staff IdP answers for an address: every address until domains are configured. */
+export const ssoDomain = (m: { ssoDomains?: readonly string[] } | undefined, address: string) =>
+  !m?.ssoDomains?.length || m.ssoDomains.includes(address.trim().toLowerCase().split("@")[1] ?? "")
+
 export function SignIn() {
   const [magic, setMagic] = useState<string>()
   const [magicRefused, setMagicRefused] = useState(false)
@@ -205,8 +210,7 @@ export function SignIn() {
     return () => clearTimeout(t)
   }, [wait])
 
-  const canSso = (address: string) => !forced && !!m?.sso &&
-    (!m.ssoDomains?.length || m.ssoDomains.includes(address.trim().toLowerCase().split("@")[1] ?? ""))
+  const canSso = (address: string) => !forced && !!m?.sso && ssoDomain(m, address)
   const ssoHere = canSso(email)
   const social = forced ? undefined : m?.social
   const go = (next: Step) => { setError(undefined); setStep(next) }

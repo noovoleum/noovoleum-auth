@@ -40,7 +40,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             org = {"id": "cedar", "slug": "cedar", "name": "Cedar Logistics", "role": "admin", "permissions": []}
             page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "actor", "name": "Ayu Nara", "email": "ayu@cedar.example", "platformAdmin": False}, "orgs": [org], **authority}))
             page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
-            page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": "https://auth.noovoleum.example", "sso": True, "ssoProvider": "authentik", "emailCode": True, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
+            META = {"issuer": "https://auth.noovoleum.example", "sso": True, "ssoProvider": "authentik", "emailCode": True, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}
+            page.route("**/v1/meta", lambda r: r.fulfill(json=META))
             # An account with no password proves an authenticator enrolment with a code mailed to its session (step-up v2).
             def send_enrol_code(route):
                 # The enrolment asks for its own code: a POST whose whole body is that purpose, nothing else.
@@ -282,6 +283,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("already linked to another Noovoleum user", exact=False)).to_be_visible()
             page.goto(origin + "/account/security?error=email_does_not_match")
             expect(page.get_by_text("Linking didn't finish", exact=False)).to_be_visible()
+            page.goto(origin + "/account/security?error=unable_to_link_account")
+            expect(page.get_by_text("didn't confirm your email address as verified", exact=False)).to_be_visible()
+            expect(page.get_by_text("Use an account with the same email address", exact=False)).to_have_count(0)
             page.goto(origin + "/account/security")
             expect(page.get_by_role("heading", name="Account security", exact=True)).to_be_visible()
             expect(page.get_by_text("Linking didn't finish", exact=False)).to_have_count(0)
@@ -302,6 +306,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(sso_row.get_by_text("Linked", exact=True)).to_be_visible()
             expect(sso_row.get_by_role("button", name="Link", exact=True)).to_have_count(0)
             shot("account-security-sso-linked")
+            # The row follows the sign-in button's rule: an address outside the configured SSO domains is not offered it.
+            page.unroute("**/v1/meta")
+            page.route("**/v1/meta", lambda r: r.fulfill(json={**META, "ssoDomains": ["noovoleum.example"]}))
+            page.reload()
+            expect(page.get_by_role("button", name="Set up authenticator", exact=True)).to_be_enabled()
+            expect(page.get_by_role("button", name="Link", exact=True)).to_have_count(0)  # the only Link here was the SSO row's
+            expect(sso_row).to_have_count(0)
+            page.unroute("**/v1/meta")
+            page.route("**/v1/meta", lambda r: r.fulfill(json=META))
             page.unroute("**/api/auth/list-accounts")  # the enrolment below again sees an account that answers nothing
             page.unroute("**/api/auth/link-social")
             page.goto(origin + "/account/security")

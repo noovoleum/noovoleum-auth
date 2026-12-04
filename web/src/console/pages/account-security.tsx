@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { PageHeader, useMe } from "../shell"
 import { metaAtom } from "../data"
-import { Code, SOCIAL, passkeyCredential, passkeySupported } from "../sign-in"
+import { Code, SOCIAL, passkeyCredential, passkeySupported, ssoDomain } from "../sign-in"
 import { MailedCodePrompt, useMailedCode } from "./access"
 
 const call = async <A,>(path: string, body?: unknown): Promise<A> => {
@@ -28,10 +28,12 @@ const bind = async (codes: string[]) => {
 
 /** Sign-in methods: link SSO, Google or Microsoft (same email, signed in) and add passkeys. Google and Microsoft sign in
  *  linked accounts only; an account that already exists can sign in with SSO only once it is linked here. */
-function SignInMethods() {
+function SignInMethods({ email }: { email: string }) {
   const meta = useAtomValue(metaAtom)
-  const social = AsyncResult.isSuccess(meta) ? meta.value.social ?? [] : []
-  const sso = AsyncResult.isSuccess(meta) && meta.value.sso ? { id: meta.value.ssoProvider, label: "SSO", Mark: Building2 } : undefined
+  const m = AsyncResult.isSuccess(meta) ? meta.value : undefined
+  const social = m?.social ?? []
+  // Offered where the sign-in page offers the button: on this installation's SSO domains.
+  const sso = m?.sso && ssoDomain(m, email) ? { id: m.ssoProvider, label: "SSO", Mark: Building2 } : undefined
   const accounts = useQuery(linkedAccounts)
   const passkeys = useQuery({ queryKey: ["passkeys"], queryFn: () => call<{ id: string }[]>("/passkey/list-user-passkeys").then((a) => (Array.isArray(a) ? a : [])) })
   // A failed SSO/Google/Microsoft link returns here with ?error=… (Better Auth's errorCallbackURL); say so once.
@@ -39,7 +41,9 @@ function SignInMethods() {
   const [error, setError] = useState(() => {
     const code = new URLSearchParams(location.search).get("error")
     if (!code) return ""
-    return code === "account_already_linked_to_different_user"
+    return code === "unable_to_link_account"
+      ? "Linking didn't finish: your organization's sign-in provider didn't confirm your email address as verified, or your sign-in here had changed. Start again, and ask your administrator if it keeps failing."
+      : code === "account_already_linked_to_different_user"
       ? "That account is already linked to another Noovoleum user. Link a different account here, or sign in as that user instead."
       : "Linking didn't finish. Use an account with the same email address, then try again."
   })
@@ -184,7 +188,7 @@ export function AccountSecurity() {
     finally { setBusy(false) }
   }
   return <><PageHeader title="Account security" description="How you sign in, and the authenticator app for sensitive changes." />
-    <SignInMethods />
+    <SignInMethods email={me.user.email} />
     {confirmed ? <section className="space-y-3 rounded-lg border p-4">
       <p role="status">Authenticator enabled. Keep these single-use backup codes somewhere safe. They cannot authorize System changes.</p>
       {setup && <ul className="grid gap-1 font-mono text-sm sm:grid-cols-2">{setup.backupCodes.map((code) => <li key={code}>{code}</li>)}</ul>}
