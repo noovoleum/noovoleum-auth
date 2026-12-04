@@ -194,7 +194,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 | Members / roles | `member.added\|removed\|role_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
 | Apps / clients | `app.registered\|permission_removed\|permission_restored`, `client.created\|updated\|secret_rotated\|disabled` |
 | Platform | `platform.staff_changed`, `platform.owner_change_requested\|approved`, `recovery.enabled\|used`, `settings.updated`, `key.rotated`, `impersonation.enabled\|started\|ended` |
-| Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed` |
+| Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed`, `audit.pii_erased`, `audit.split` (the one-way PII split of historical rows, `{ rows }`), `audit.unknown` (an unknown event name in production) |
 
 ### 4.2 Correctness (C07, N11)
 - A change and its audit row are written **in the same transaction, by construction**. Security-state
@@ -211,7 +211,10 @@ Auth, oauth-provider or `/v1` route has no mapping.
   transaction on the acquired connection: it first runs `set_config('noov.actor', …, true)` and
   `set_config('noov.op', …, true)`, then the mutation, on that same connection, so pooled connections
   can never leak context between requests. This covers base-adapter and transaction-adapter writes and
-  deletes, the CLI and jobs. Privileged writes without context fail closed. `actor_type: unknown` is
+  deletes, the CLI and jobs. Privileged writes without context fail closed. CLI writes are attributed to
+  the constant `system:cli` (database triggers see `cli:operator`): an OS user name inside a container is
+  neither meaningful nor pseudonymous, so the person is identified by the cluster or database access record
+  of the job that ran the command. `actor_type: unknown` is
   allowed only for operations classified as anonymous or system (sign-up, sign-in), never for admin
   paths. Vector: concurrent, differently attributed requests reusing pooled connections.
 - Attempts that are denied or fail are separate event types and never imply a change happened. One
@@ -255,12 +258,21 @@ Auth, oauth-provider or `/v1` route has no mapping.
   The migration moves existing structured email/name/IP fields, drops free-form detail outside the allowlist,
   and keeps the original row ID and timestamp. Run the owner-role migration before starting new pods; old
   restricted pods cannot write the pre-split format after migration. Roll back only to a split-aware build.
+  No earlier build is split-aware, so after this migration an image rollback crash-loops: recover forward
+  (fix and redeploy), or restore the database from the pre-migration backup together with the old image.
+  Take that backup before deploying it. The rewrite is dated by one `audit.split` receipt. Sidecar rows can
+  be changed or removed only by the migration role; a trigger enforces this, so an older image's grant
+  sweep cannot reopen them to the runtime role. An unknown event name throws (and its change rolls back)
+  unless `NODE_ENV=production`, where it is written as `audit.unknown` with no detail.
 - To erase a subject's console audit PII, run `cli audit erase --user <id>` with the migration database role,
   not the runtime role. The command is idempotent; it retains the evidence and marks the corresponding PII
   slots erased. Any slot on legal hold blocks the entire request. The operator records holds on the matching
-  `acl_audit_pii` slots (`legal_hold`) before authorizing erasure. Erasure is by linked user ID; a legacy or
-  invitation address with no unambiguous user at capture cannot be erased by this command and requires
-  operator reconciliation. This command does not erase account data, earlier backups, or external copies.
+  `acl_audit_pii` slots (`legal_hold`) before authorizing erasure. Erasure covers slots linked to the user ID
+  and unlinked slots holding the user's current email address (for example an invitation sent before they
+  had an account); a hold on either blocks it. An address the user no longer has, or an invitee who never
+  became a user, is outside this command: an operator clears it with owner SQL on the matching unlinked
+  slots, checking `legal_hold` first and recording the reason. This command does not erase account data,
+  earlier backups, or external copies.
 
 ## 5. Route inventory (R3-m9)
 The repo keeps one version-pinned file, `contract/routes.json`, generated from the pinned Better Auth

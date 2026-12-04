@@ -51,6 +51,7 @@ const fields = {
   "registry.apply": { ...catalog, ...registry, unchanged: bool },
   "audit.exported": { scope: (v: unknown) => v === "org" || v === "system" ? v : undefined, orgId: id, from: instant, to: instant, actionSet: bool, actorSet: bool, qSet: bool, rows: count },
   "audit.pii_erased": { userId: id },
+  "audit.split": { rows: count },
 } satisfies Record<string, Record<string, Field>>
 export type AuditEvent = keyof typeof fields
 
@@ -128,11 +129,25 @@ export async function migrateAudit(c: Reader, backfill: boolean) {
       return NEW;
     end $$;
     drop trigger if exists noov_audit_split on acl_audit;
-    create trigger noov_audit_split before insert on acl_audit for each row execute function noov_audit_split();`)
+    create trigger noov_audit_split before insert on acl_audit for each row execute function noov_audit_split();
+    -- R-pr85 M2: only the owner (migration role) may change or remove sidecar PII. A trigger, not just the grant: an
+    -- older image's grantRuntime re-grants DML on every table it does not know, which would let the runtime role
+    -- clear a legal hold or erase without a receipt.
+    create or replace function noov_audit_pii_owner() returns trigger language plpgsql set search_path = pg_catalog, pg_temp as $$
+    begin
+      if pg_catalog.pg_has_role(current_user, (select c.relowner from pg_catalog.pg_class c where c.oid = TG_RELID), 'MEMBER') is not true
+        then raise exception 'only the migration role may change %', TG_TABLE_NAME; end if;
+      if TG_OP = 'DELETE' then return OLD; end if;
+      return NEW;
+    end $$;
+    drop trigger if exists noov_audit_pii_owner on acl_audit_pii;
+    create trigger noov_audit_pii_owner before update or delete on acl_audit_pii for each row execute function noov_audit_pii_owner();
+    drop trigger if exists noov_audit_pii_truncate on acl_audit_pii;
+    create trigger noov_audit_pii_truncate before truncate on acl_audit_pii for each statement execute function noov_audit_pii_owner();`)
   if (!first && !backfill) return
   await c.query(`alter table acl_audit disable trigger noov_audit_immutable`)
   // ponytail: bounded batches in one migration transaction; split into a resumable offline backfill if volume outgrows the deploy window.
-  let last = "0"
+  let last = "0", rewritten = 0
   for (;;) {
     const { rows } = await c.query<{ id: string; actor: string; what: string; detail: unknown; actor_user_id: string | null }>(
       `select a.id::text, a.actor, a.what, a.detail,
@@ -150,19 +165,27 @@ export async function migrateAudit(c: Reader, backfill: boolean) {
       [JSON.stringify(sidecars(author, event.subject)), row.id, actorId(row.actor, row.actor_user_id ?? undefined), JSON.stringify(event.detail), event.what])
     }
     last = rows.at(-1)!.id
+    rewritten += rows.length
   }
+  // R-pr85 m5: the one-way rewrite of historical rows leaves an ids-only receipt that dates it.
+  if (rewritten) await writeAudit(c, "system:migration", "audit.split", { rows: rewritten })
   await c.query(`alter table acl_audit enable trigger noov_audit_immutable`)
 }
 
 /** Operator DB role only. Tombstone the sidecar, not the immutable row; refuse all erasure if any slot is held. */
 export async function eraseAuditPii(c: Reader, userId: string) {
   if (!id(userId)) throw new Error("usage: cli audit erase --user <id>")
-  // Lock in the writer's order. Serialize this rare command with held-slot changes and new sidecars.
+  // Same lock order as a writer (acl_audit, then the sidecar), so no deadlock with a concurrent write. The sidecar lock
+  // is what serializes this rare command with held-slot changes and new sidecars.
   await c.query(`lock table acl_audit in row exclusive mode`)
   await c.query(`lock table acl_audit_pii in share row exclusive mode`)
-  if ((await c.query(`select 1 from acl_audit_pii where user_id=$1 and legal_hold and pii is not null limit 1`, [userId])).rowCount)
+  // Linked slots, plus unlinked ones carrying this user's current address: an invitation to someone who was not yet a
+  // user is stored unlinked (R-pr85 M1). An address the user no longer has, or an invitee who never joined, is outside
+  // this command (see CONSOLE §4.4).
+  const subjectSlots = `(user_id=$1 or (user_id is null and lower(pii->>'email')=(select lower(email) from "user" where id=$1)))`
+  if ((await c.query(`select 1 from acl_audit_pii where ${subjectSlots} and legal_hold and pii is not null limit 1`, [userId])).rowCount)
     throw new Error("Audit PII is under legal hold")
-  const updated = await c.query(`update acl_audit_pii set pii=null where user_id=$1 and pii is not null`, [userId])
+  const updated = await c.query(`update acl_audit_pii set pii=null where ${subjectSlots} and pii is not null`, [userId])
   if (updated.rowCount) await writeAudit(c, "system:cli", "audit.pii_erased", { userId })
   return updated.rowCount ?? 0
 }

@@ -9220,9 +9220,11 @@ describe("F4B audit pseudonymous", () => {
         [JSON.stringify({ ...pii, userId: "sari-legacy", orgId: "legacy-org" })])
       for (let i = 0; i < 2; i++) {
         expect(await migrate()).toBe("ok")
-        expect((await copy.query(`select id::text, at::text, actor, what, detail from acl_audit`)).rows).toEqual([
+        expect((await copy.query(`select id::text, at::text, actor, what, detail from acl_audit where what<>'audit.split'`)).rows).toEqual([
           { ...old, actor: "system:installation", what: "bootstrap-owner", detail: { userId: "sari-legacy", orgId: "legacy-org" } },
         ])
+        // R-pr85 m5: the one-way rewrite is dated by one ids-only receipt, written once.
+        expect((await copy.query(`select actor, detail from acl_audit where what='audit.split'`)).rows).toEqual([{ actor: "system:migration", detail: { rows: 1 } }])
         expect((await copy.query(`select audit_id::text,user_id,pii from acl_audit_pii`)).rows).toEqual([
           { audit_id: old.id, user_id: "sari-legacy", pii },
         ])
@@ -9310,6 +9312,47 @@ describe("F4B audit pseudonymous", () => {
       expect(await q(`select 1 from acl_audit_pii where audit_id=$1`, [erasure.id])).toEqual([])
       expect(await sidecar()).toEqual([moved[0], { slot: "detail", user_id: userId, pii: null }])
     } finally { await cli("ceiling", "noovoleum", ceilingJson(saved)) }
+  }, 120_000)
+
+  test("erasure reaches an invitation address captured before the invitee was a user, and a hold on it still refuses", async () => {
+    // R-pr85 M1: invitations to non-users are stored unlinked; erase by id must still find them by the user's address.
+    const tag = fixture(), invitee = `f4b-Wulan-${tag}@Bangchak.test`, orgId = await ORG("noovoleum")
+    const invite = async () => (await qa<{ id: string }>(`insert into acl_audit(actor,what,detail) values('system:cli','invitation.create',$1) returning id::text`,
+      [JSON.stringify({ orgId, role: "member", email: invitee })]))[0]!.id
+    const held = await invite(), free = await invite()
+    await cli("migrate")
+    const slots = () => q(`select audit_id::text,user_id,pii from acl_audit_pii where audit_id=any($1) order by audit_id`, [[held, free]])
+    expect(await slots()).toEqual([held, free].map((audit_id) => ({ audit_id, user_id: null, pii: { email: invitee } })))
+    const userId = await cli("user", invitee.toLowerCase(), "Wulan")
+    await qa(`update acl_audit_pii set legal_hold=true where audit_id=$1`, [held])
+    await expect(cli("audit", "erase", "--user", userId)).rejects.toThrow("legal hold")
+    expect(await slots()).toEqual([held, free].map((audit_id) => ({ audit_id, user_id: null, pii: { email: invitee } })))
+    await qa(`update acl_audit_pii set legal_hold=false where audit_id=$1`, [held])
+    await cli("audit", "erase", "--user", userId)
+    expect(await slots()).toEqual([held, free].map((audit_id) => ({ audit_id, user_id: null, pii: null })))
+    expect((await receipt("audit.pii_erased", "userId", userId)).detail).toEqual({ userId })
+  }, 120_000)
+
+  test("an older image's grant block cannot reopen sidecar PII to the runtime role", async () => {
+    // R-pr85 M2: replay 4ca0ed8's grantRuntime sweep (DML on every table it does not know), then try as the runtime role.
+    const tag = fixture(), email = `f4b-tari-${tag}@noovoleum.test`
+    const userId = await cli("user", email, "Tari")
+    await cli("member", "noovoleum", email, "platform_auditor")
+    const row = await receipt("member.add", "userId", userId)
+    await qa(`update acl_audit_pii set legal_hold=true where audit_id=$1`, [row.id])
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try {
+      await db.query(`grant select, insert, update, delete on all tables in schema public to ${APP_ROLE}`)
+      expect((await q(`select has_table_privilege($1,'acl_audit_pii','UPDATE') u, has_table_privilege($1,'acl_audit_pii','DELETE') d`, [APP_ROLE]))[0]).toEqual({ u: true, d: true })
+      await expect(app.query(`update acl_audit_pii set legal_hold=false, pii=null where audit_id=$1`, [row.id])).rejects.toThrow("only the migration role may change acl_audit_pii")
+      await expect(app.query(`delete from acl_audit_pii where audit_id=$1`, [row.id])).rejects.toThrow("only the migration role may change acl_audit_pii")
+      expect(await q(`select legal_hold,pii from acl_audit_pii where audit_id=$1`, [row.id])).toEqual([{ legal_hold: true, pii: { email } }])
+    } finally {
+      await app.end()
+      await cli("migrate") // current grantRuntime revokes the replayed grants again
+      await qa(`update acl_audit_pii set legal_hold=false where audit_id=$1`, [row.id])
+    }
+    expect((await q(`select has_table_privilege($1,'acl_audit_pii','UPDATE') u`, [APP_ROLE]))[0]).toEqual({ u: false })
   }, 120_000)
 })
 
