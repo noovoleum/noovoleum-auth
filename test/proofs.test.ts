@@ -6832,3 +6832,153 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
     }
   }, 30000)
 })
+
+describe("F3B platform staff: platform roles, separation of duties, step-up and the owner invariant", () => {
+  const hex = randomBytes(4).toString("hex"), host = new URL(ORIGIN).host
+  let pin = "", operatorId = "", keeperId = "", operatorJar: Jar, ceiling: { resource: string; action: string }[] = []
+  let otp: (period?: number) => string
+  let savedOwners: { id: string; userId: string; role: string; createdAt: Date }[] = []
+  let ceilingCaptured = false, ownerRestoreArmed = false
+  const createdUsers = new Set<string>()
+  const user = async (label: string) => {
+    const email = `f3b-${hex}-${label}@noov.test`, id = await cli("user", email, `F3B ${label}`)
+    createdUsers.add(id)
+    return { email, id }
+  }
+  const roleOf = async (userId: string) => (await q<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [pin, userId]))[0]?.role ?? null
+  const receipts = async () => (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='staff.roles'`))[0]!.n
+  const staff = (jar: Jar, id: string, body: unknown) => req(host, `/v1/engine/staff/${encodeURIComponent(id)}`, { jar, method: "PATCH", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const outcome = async (r: Response) => [r.status, (await r.json()).code]
+  const used = new Set<string>()
+  const fresh = async () => {
+    const deadline = performance.now() + 65_000
+    while (performance.now() < deadline) {
+      const period = Math.floor(Date.now() / 30_000), code = otp(period)
+      if (!used.has(code)) { used.add(code); return { method: "totp", code } }
+      await Bun.sleep(Math.max(1, (period + 1) * 30_000 - Date.now()))
+    }
+    throw new Error("No fresh fixture TOTP within 65 seconds")
+  }
+  beforeAll(async () => {
+    const capturedPin = await ORG("noovoleum")
+    ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [capturedPin])
+    savedOwners = await q(`select id,"userId",role,"createdAt" from member where "organizationId"=$1 and exists (select 1 from unnest(string_to_array(role,',')) r where r='platform_owner')`, [capturedPin])
+    pin = capturedPin
+    if (savedOwners.length) {
+      await qaRepair(`delete from member where id=any($1)`, [savedOwners.map((r) => r.id)])
+      ownerRestoreArmed = true
+    }
+    // Two owners: a usable keeper (passkey) and the operator, who proves itself with an authenticator.
+    const keeper = await user("keeper")
+    keeperId = keeper.id
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), keeperId, randomUUID()])
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, keeperId])
+    const operator = await user("operator")
+    operatorId = operator.id
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, operatorId])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:platform": ["read"], "auth:platform.staff": ["manage"] }))
+    ceilingCaptured = true
+    operatorJar = await signIn(host, operator.email)
+    const write = (path: string, body: unknown) => req(host, path, { jar: operatorJar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify(body) })
+    const enrolled = await write("/api/auth/two-factor/enable", { password: PW })
+    expect(enrolled.status).toBe(200)
+    const enrollment = await enrolled.json()
+    const encoded = new URL(enrollment.totpURI).searchParams.get("secret")!
+    const key = Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
+    otp = (period = Math.floor(Date.now() / 30_000)) => {
+      const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+      const digest = createHmac("sha1", key).update(counter).digest()
+      return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+    }
+    const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+    const verified = await req(host, "/api/auth/two-factor/verify-totp", {
+      jar: operatorJar, method: "POST", headers: { ...json(0), origin: `http://${host}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code: otp() }),
+    })
+    expect(verified.status).toBe(200)
+    const me = await (await req(host, "/v1/me", { jar: operatorJar })).json()
+    expect([me.staffManage, me.mfaEnabled, me.authenticator]).toEqual([true, true, true])
+  }, 120_000)
+  afterAll(async () => {
+    const errors: unknown[] = []
+    const attempt = async (fn: () => Promise<unknown>) => { try { await fn() } catch (e) { errors.push(e) } }
+    for (const id of createdUsers) for (const sql of [`delete from member where "userId"=$1`, `delete from "twoFactor" where "userId"=$1`, `delete from passkey where "userId"=$1`,
+      `delete from account where "userId"=$1`, `delete from session where "userId"=$1`, `delete from "user" where id=$1`]) await attempt(() => qaRepair(sql, [id]))
+    if (ceilingCaptured) await attempt(() => cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)])))))
+    for (const row of ownerRestoreArmed ? savedOwners : []) await attempt(() => qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`, [row.id, pin, row.userId, row.role, row.createdAt]))
+    if (errors.length) throw new AggregateError(errors, "F3B teardown failed")
+  })
+
+  test("invalid input is refused before step-up, then the same code grants a role with one audit row in the same transaction", async () => {
+    const target = await user("granted")
+    const proof = await fresh(), before = await receipts()
+    for (const body of [{ roles: ["platform_root"] }, { roles: "platform_admin" }, { roles: ["platform_admin", "platform_admin"] },
+      { roles: ["platform_developer"] }, { roles: ["platform_admin"], note: "x" }, { roles: ["platform_admin", 1] }]) {
+      expect(await outcome(await staff(operatorJar, target.id, { ...body, ...proof }))).toEqual([400, "invalid_roles"])
+    }
+    expect(await outcome(await staff(operatorJar, "not an id", { roles: [], ...proof }))).toEqual([400, "invalid_roles"])
+    expect([await roleOf(target.id), await receipts()]).toEqual([null, before])
+    // The refusals spent neither the code nor an attempt: the same code still confirms the real change.
+    const granted = await staff(operatorJar, target.id, { roles: ["platform_support", "platform_admin"], ...proof })
+    expect(granted.status).toBe(200)
+    expect(await roleOf(target.id)).toBe("platform_admin,platform_support")
+    expect(await receipts()).toBe(before + 1)
+    const [row] = await q(`select a.actor,a.detail, exists(select 1 from audit_event e where e.tbl='member' and e.op='INSERT'
+      and e.xact::text::bigint % 4294967296 = a.xmin::text::bigint) same_xact from acl_audit a where a.what='staff.roles' and a.detail->>'userId'=$1`, [target.id])
+    expect(row).toMatchObject({ actor: `user:${operatorId}`, same_xact: true, detail: { orgId: pin, userId: target.id, previousRoles: [], roles: ["platform_admin", "platform_support"] } })
+    const list = await req(host, "/v1/engine/staff", { jar: operatorJar })
+    expect(list.status).toBe(200)
+    const body = await list.json()
+    expect(body.items.find((i: { id: string }) => i.id === target.id)).toMatchObject({ roles: ["platform_admin", "platform_support"], suspended: false })
+    expect([body.owners, body.usable_owners]).toEqual([2, 2])
+  }, 120_000)
+
+  test("a role change without step-up is refused and changes nothing", async () => {
+    const target = await user("no-step-up"), before = await receipts()
+    expect(await outcome(await staff(operatorJar, target.id, { roles: ["platform_support"] }))).toEqual([403, "step_up_required"])
+    expect(await outcome(await staff(operatorJar, target.id, { roles: ["platform_support"], method: "totp", code: "12345" }))).toEqual([403, "step_up_required"])
+    expect([await roleOf(target.id), await receipts()]).toEqual([null, before])
+  }, 60_000)
+
+  test("nobody grants themselves a role", async () => {
+    const before = await receipts()
+    expect(await outcome(await staff(operatorJar, operatorId, { roles: ["platform_owner", "platform_security"], ...await fresh() }))).toEqual([403, "self_grant"])
+    expect([await roleOf(operatorId), await receipts()]).toEqual(["platform_owner", before])
+  }, 90_000)
+
+  test("owner and security are refused together while two or more owners remain; a third owner needs approval", async () => {
+    const before = await receipts(), plain = await user("security")
+    // The keeper is an owner and there are two: adding security to it is refused, before any code is asked for.
+    expect(await outcome(await staff(operatorJar, keeperId, { roles: ["platform_owner", "platform_security"] }))).toEqual([409, "separation_of_duties"])
+    expect(await outcome(await staff(operatorJar, plain.id, { roles: ["platform_owner", "platform_security"] }))).toEqual([409, "owner_approval_required"])
+    expect(await outcome(await staff(operatorJar, plain.id, { roles: ["platform_owner"] }))).toEqual([409, "owner_approval_required"])
+    expect([await roleOf(keeperId), await roleOf(plain.id), await receipts()]).toEqual(["platform_owner", null, before])
+    // Security alone, on someone who is not an owner, is allowed.
+    expect((await staff(operatorJar, plain.id, { roles: ["platform_security"], ...await fresh() })).status).toBe(200)
+    expect([await roleOf(plain.id), await receipts()]).toEqual(["platform_security", before + 1])
+  }, 120_000)
+
+  test("a reader without auth:platform.staff:manage sees the list but no write flag, and its writes get 403", async () => {
+    const auditor = await user("auditor"), outsider = await user("outsider"), target = await user("reader-target")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_auditor',now())`, [randomUUID(), pin, auditor.id])
+    const jar = await signIn(host, auditor.email), before = await receipts()
+    const me = await (await req(host, "/v1/me", { jar })).json()
+    expect(me.staffManage).toBe(false)
+    expect((await req(host, "/v1/engine/staff", { jar })).status).toBe(200)
+    expect(await outcome(await staff(jar, target.id, { roles: ["platform_support"], method: "totp", code: "123456" }))).toEqual([403, "forbidden"])
+    expect(await outcome(await staff(jar, target.id, { roles: ["platform_support"] }))).toEqual([403, "forbidden"])
+    const out = await signIn(host, outsider.email)
+    expect(await outcome(await req(host, "/v1/engine/staff", { jar: out }))).toEqual([403, "forbidden"])
+    expect([await roleOf(target.id), await receipts()]).toEqual([null, before])
+  }, 60_000)
+
+  // Last: it leaves the operator without a usable second factor.
+  test("removing the last usable owner is refused by the F2a invariant inside the change's transaction", async () => {
+    // The operator keeps its authenticator (it can still step up) but loses its password sign-in, so the F2a predicate
+    // no longer counts it as usable; the keeper is then the last usable owner.
+    await qaRepair(`delete from account where "userId"=$1 and "providerId"='credential'`, [operatorId])
+    expect((await q(`select owners,usable from noov_count_platform_owners($1)`, [pin]))[0]).toEqual({ owners: 2, usable: 1 })
+    const before = await receipts()
+    expect(await outcome(await staff(operatorJar, keeperId, { roles: [], ...await fresh() }))).toEqual([409, "owner_invariant"])
+    expect([await roleOf(keeperId), await receipts()]).toEqual(["platform_owner", before])
+  }, 90_000)
+})

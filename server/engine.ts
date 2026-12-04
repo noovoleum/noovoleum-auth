@@ -2,7 +2,7 @@
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
 import { auth, emailFrom, sendCode } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
-import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES, roleTokens } from "./acl.ts"
+import { approvalOwnedWrite, assertPlatformOwners, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, origin, signNotification } from "./keys.ts"
 import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
@@ -234,6 +234,32 @@ async function policyAdmin(user: string, org: string, c: Reader) {
 }
 const auditMember = (c: Reader, actor: string, what: string, detail: Record<string, unknown>) =>
   c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, what, JSON.stringify(detail)])
+const isPlatformRole = (role: string) => Object.hasOwn(PLATFORM_ROLES, role)
+/** Staff roles this page assigns. Developer access keeps its own toggle and ceiling check (CONSOLE §3). */
+const STAFF_ROLES = Object.keys(PLATFORM_ROLES).filter((role) => role !== "platform_developer")
+/** CONSOLE §0.3 for a staff role change, read in the caller's snapshot or transaction: the change's capability, an active
+ *  target for any grant, a second owner's approval for a new owner while two exist (not built: refused), and owner and
+ *  security never on one person while two or more owners remain. Returns the member row to write. */
+async function staffChange(c: Reader, actor: string, id: string, roles: string[]) {
+  if (!await platformCapability(actor,"auth:platform.staff:manage",c)) return err(403,"forbidden")
+  if (id===actor) return err(403,"self_grant")
+  const pin = await platformOrgId(c)
+  if (!pin) return err(409,"pinned_org_missing")
+  const target = await pinnedRole(c,id)
+  const current = roleTokens(target?.role ?? "").filter((r) => STAFF_ROLES.includes(r))
+  const added = roles.filter((r) => !current.includes(r)), removed = current.filter((r) => !roles.includes(r))
+  if (added.length && !await activeUser(id,c)) return err(409,"inactive_user")
+  const role = [...roleTokens(target?.role ?? "").filter((r) => !STAFF_ROLES.includes(r)), ...roles].join(",")
+  const {rows:[n]} = await c.query<{before: number; after: number; both: number}>(`with m as (
+      select role from member where "organizationId"=$1 and "userId"<>$2 union all select $3::text where $3::text<>'')
+    select (select count(*) from member where "organizationId"=$1 and 'platform_owner'=any(string_to_array(role,',')))::int before,
+      count(*) filter (where 'platform_owner'=any(string_to_array(role,',')))::int after,
+      count(*) filter (where string_to_array(role,',') @> array['platform_owner','platform_security'])::int both from m`,[pin,id,role])
+  if (added.includes("platform_owner") && n!.before >= 2) return err(409,"owner_approval_required")
+  // Only a change that touches owner or security answers for the pair, so an older state never blocks unrelated roles.
+  if (n!.after >= 2 && n!.both && [...added, ...removed].some((r) => r === "platform_owner" || r === "platform_security")) return err(409,"separation_of_duties")
+  return { pin, target, role, current, changed: added.length + removed.length > 0 }
+}
 const safeURL = (s: unknown) => {
   if (typeof s !== "string" || s.length > 2048) return err(400, "invalid_url")
   let u: URL
@@ -331,9 +357,9 @@ async function consumer(r: Request, parts: string[], u: URL) {
   })
 }
 
-/** The engine actions that carry a step-up code: ending a session, the developer toggle, suspend and reactivate. */
-const stepUpRoute = (method: string, p: string[]) => p[0] === "users" && ((method === "POST" && p.length === 4 && p[2] === "sessions")
-  || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer"))))
+/** The engine actions that carry a step-up code: ending a session, the developer toggle, suspend and reactivate, staff roles. */
+const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((method === "POST" && p.length === 4 && p[2] === "sessions")
+  || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer"))))) || (p[0] === "staff" && method === "PATCH" && p.length === 2)
 
 export async function engine(r: Request) {
   const cookies: string[] = []
@@ -499,6 +525,44 @@ export async function engine(r: Request) {
             if (!target) await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`,[randomUUID(),pin,id,next.join(",")])
             else if (next.length) await c.query(`update member set role=$2 where id=$1`,[target.id,next.join(",")])
             else await c.query(`delete from member where id=$1`,[target.id])
+          }
+          return reply({ok:true})
+        })
+      }
+      if (p[0] === "staff" && p.length === 1 && r.method === "GET") return readSnapshot(async (c) => {
+        if (!await platformCapability(s.userId,"auth:platform:read",c)) return err(403,"forbidden")
+        const pin = await platformOrgId(c)
+        if (!pin) return err(409,"pinned_org_missing")
+        // ponytail: one page of 200; platform staff is a handful of people. Page it if that ever stops being true.
+        const {rows} = await c.query<{id: string; name: string; email: string; role: string; suspended: boolean}>(`select u.id,u.name,u.email,m.role,
+          (coalesce(u.banned,false) and (u."banExpires" is null or u."banExpires">now())) suspended
+          from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and m.role ~ '(^|,)platform_' order by u.name,u.id limit 201`,[pin])
+        const {rows:[count]} = await c.query<{owners: number; usable: number}>(`select owners,usable from noov_count_platform_owners($1)`,[pin])
+        return reply({ items: rows.slice(0,200).map(({role,...row}) => ({ ...row, roles: roleTokens(role).filter(isPlatformRole) })),
+          more: rows.length>200, owners: count?.owners ?? 0, usable_owners: count?.usable ?? 0 })
+      })
+      if (p[0] === "staff" && p.length === 2 && r.method === "PATCH") {
+        const id = p[1], actor = s.userId, roles: unknown = b.roles
+        // Every input refusal comes before step-up, so a bad request never spends a code or an attempt.
+        if (!id || !ID.test(id) || Object.keys(b).some((k) => !["roles","method","code"].includes(k)) || !Array.isArray(roles) || roles.length > STAFF_ROLES.length
+          || !roles.every((role) => typeof role === "string" && STAFF_ROLES.includes(role)) || new Set(roles).size !== roles.length) return err(400,"invalid_roles")
+        const next = STAFF_ROLES.filter((role) => roles.includes(role))
+        // State refusals also come first (read-only), so the console can return to the form before asking for a code.
+        await readSnapshot((c) => staffChange(c,actor,id,next))
+        const verify = await stepUp(actor,s.id,"auth:platform.staff:manage",b.method,b.code)
+        return transaction(async (c) => {
+          await verify(c)
+          const change = await staffChange(c,actor,id,next)
+          if (change.changed) {
+            if (!change.target) await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`,[randomUUID(),change.pin,id,change.role])
+            else if (change.role) await c.query(`update member set role=$2 where id=$1`,[change.target.id,change.role])
+            else {
+              await c.query(`update session set "activeOrganizationId"=null where "userId"=$1 and "activeOrganizationId"=$2`,[id,change.pin])
+              await c.query(`delete from member where id=$1`,[change.target.id])
+            }
+            await auditMember(c,actor,"staff.roles",{ orgId:change.pin, userId:id, previousRoles:change.current, roles:next })
+            // CONSOLE §1 through the F2a invariant: the owner quorum is checked after the write and before commit.
+            await assertPlatformOwners(c)
           }
           return reply({ok:true})
         })
