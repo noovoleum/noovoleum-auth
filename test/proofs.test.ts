@@ -9255,8 +9255,9 @@ describe("F5C last sign-in lock: one transaction per user", () => {
   test("a statement that outlives its ten-second limit inside the removal answers the same 503 and removes nothing", async () => {
     // The advisory lock is free; the delete itself stalls (a trigger sleeps past statement_timeout). lock_timeout alone
     // would never fire here, so this pins the statement bound separately (R-pr87-r1 P3-3).
+    // A second passkey is the way in that remains (no Google on the shared server, so a link would not count).
     const user = await passwordless("slow"), key = await passkey(user.id)
-    await link(user.id)
+    await passkey(user.id)
     await q(`create or replace function noov_f5c_slow() returns trigger language plpgsql as $$ begin perform pg_sleep(30); return old; end $$`)
     await q(`create trigger noov_f5c_slow before delete on passkey for each row execute function noov_f5c_slow()`)
     try {
@@ -9265,7 +9266,7 @@ describe("F5C last sign-in lock: one transaction per user", () => {
       const took = performance.now() - started
       expect(took).toBeGreaterThan(9_000) // the statement bound, not the lock bound
       expect(took).toBeLessThan(20_000)
-      expect(await left(user.id)).toEqual({ accounts: 1, passkeys: 1 })
+      expect(await left(user.id)).toEqual({ accounts: 0, passkeys: 2 })
     } finally {
       await q(`drop trigger if exists noov_f5c_slow on passkey`)
       await q(`drop function if exists noov_f5c_slow()`)
