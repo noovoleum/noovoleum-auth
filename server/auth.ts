@@ -32,6 +32,7 @@ export async function seedResources() {
 
 export const accessTokenTtl = Number(env.ACCESS_TOKEN_TTL ?? 300)
 export const refreshTokenTtl = Number(env.REFRESH_TOKEN_TTL ?? 30 * 24 * 3600)
+// The database rule noov_sso_link_verifies (engine-store.ts) names both ids: a new one needs both places.
 export const ssoProvider = env.ZITADEL_ISSUER ? "zitadel" : "authentik"
 export const ssoEnabled = !!(env.ZITADEL_ISSUER || env.AUTHENTIK_ISSUER)
 /** OIDC claims_supported. The provider also bounds signed `claims.userinfo` names by it; the consent page maps them. */
@@ -213,19 +214,12 @@ export const auth = betterAuth({
   // Better Auth requires verified matching emails on both sides. Do not trust a provider by name.
   // allowUnlinkingAll: its last-account rule only counts accounts; guards.ts keepSignIn also counts passkeys and the email code.
   account: { accountLinking: { requireLocalEmailVerified: true, allowUnlinkingAll: true } },
-  user: { async validateUserInfo({ user, source }, ctx) {
+  user: { async validateUserInfo({ user, source }) {
     if (source.action !== "link-account") return
-    // Explicit links already require authentication and Better Auth's same-email check.
-    const link = (await getOAuthState())?.link
-    if (link) {
-      // The IdP has just asserted this account's own address as verified. Better Auth writes that fact only on the next
-      // sign-in, and refuses that sign-in first, because it reads the flag before writing it (oauth2/link-account.mjs:277,
-      // :365). Write it at the link, for that address only. Nothing else on the account changes.
-      const signedIn = link.userId ? await ctx.context.internalAdapter.findUserById(link.userId) : null
-      if (signedIn && !signedIn.emailVerified && user.emailVerified === true && user.email?.toLowerCase() === signedIn.email?.toLowerCase())
-        await ctx.context.internalAdapter.updateUser(signedIn.id, { emailVerified: true })
-      return
-    }
+    // Explicit links already require authentication and Better Auth's same-email check. The hook writes nothing: a link to
+    // the staff IdP verifies an address that is not verified here yet by a rule in the database, with the link row itself
+    // (engine-store.ts, noov_sso_link_verifies).
+    if ((await getOAuthState())?.link) return
     const provider = source.oauth?.providerId
     if (!provider || !socialSignIn.includes(provider) || user.emailVerified !== true) return { error: "account_not_linked" }
     // Google is authoritative for Gmail and Workspace, not third-party addresses on consumer Google accounts.

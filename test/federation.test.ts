@@ -42,7 +42,7 @@ function fixture(local = user) {
         return owned ? { kind: "owned", user, account: owned } : null
       },
       async findUserByEmail(email: string) { return email === local.email ? { user: local, accounts } : null },
-      async findUserById(id: string) { return id === local.id ? local : null },
+      async findUserById(id: string) { return id === local.id ? local : null }, // Better Auth's own reads; the hook must not need it
       async findAccountByKey(key: typeof account) { return accounts.find(a => a.providerId === key.providerId && a.accountId === key.accountId) },
       async updateAccount() { calls.push("update"); return accounts.at(-1) },
       async linkAccount(a: typeof accounts[number]) { calls.push("link"); accounts.push(a); return a },
@@ -87,15 +87,12 @@ test("a signed-in user links the staff SSO identity explicitly, and only with a 
   expect(f.calls).toEqual(["create"])
 })
 
-test("a locally unverified account is marked verified at the link, only by the IdP's assertion of its own address", async () => {
-  const unverified = { ...user, emailVerified: false }
-  const f = fixture(unverified), link = { userId: user.id, email: user.email }
-  const staff = { providerId: "authentik", accountId: "staff-sub" }
+test("an explicit link writes nothing on the account, for the staff IdP and for Google, even when the address is not verified here yet", async () => {
+  // A rule in the database verifies the address with the staff IdP's link row itself (engine-store.ts, noov_sso_link_verifies);
+  // the proof against a real server covers it. The hook must not: a write here would hold for a link Better Auth refuses.
+  const f = fixture({ ...user, emailVerified: false }), link = { userId: user.id, email: user.email }
   const updates: unknown[] = []
-  Object.assign(f.ctx.context.internalAdapter, {
-    findUserById: async (id: string) => (id === user.id ? unverified : null),
-    updateUser: async (id: string, data: unknown) => { updates.push([id, data]); return { ...unverified, ...(data as object) } },
-  })
+  f.ctx.context.internalAdapter.updateUser = async (id: string, data: unknown) => { updates.push([id, data]); return user }
   f.ctx.body = { callbackURL: "/account/security" }
   f.ctx.setSignedCookie = async () => {}
   Object.assign(f.ctx.context, {
@@ -105,15 +102,15 @@ test("a locally unverified account is marked verified at the link, only by the I
   f.ctx.context.internalAdapter.createVerificationValue = async (value: unknown) => value
   await runWithRequestState(new WeakMap(), async () => {
     await generateState(f.ctx, { link })
-    // Another address, asserted verified: refused by Better Auth's same-email check, and nothing is written about this account.
-    expect((await linkOAuth(f.ctx, { link, userInfo: { ...user, email: "other@noovoleum.test" }, account: staff, profile: {} })).linked).toBe(false)
-    // This address, not asserted verified: refused, and nothing is written.
-    expect((await linkOAuth(f.ctx, { link, userInfo: { ...user, emailVerified: false }, account: staff, profile: {} })).linked).toBe(false)
-    expect(updates).toEqual([])
-    expect(await linkOAuth(f.ctx, { link, userInfo: user, account: staff, profile: {} })).toEqual({ linked: true })
+    for (const providerId of ["authentik", "google"]) {
+      const account = { providerId, accountId: `${providerId}-sub` }
+      expect(await linkOAuth(f.ctx, { link, userInfo: { ...user, id: `${providerId}-upstream-id` }, account, profile: {} })).toEqual({ linked: true })
+      // Another address, or one the IdP does not assert as verified: Better Auth refuses, and nothing is written either way.
+      expect((await linkOAuth(f.ctx, { link, userInfo: { ...user, email: "other@noovoleum.test" }, account, profile: {} })).linked).toBe(false)
+      expect((await linkOAuth(f.ctx, { link, userInfo: { ...user, emailVerified: false }, account, profile: {} })).linked).toBe(false)
+    }
   })
-  // One write, and only that: the account's own address is verified by the IdP's assertion of it.
-  expect(updates).toEqual([[user.id, { emailVerified: true }]])
+  expect(updates).toEqual([])
 })
 
 test("a linked staff-SSO sign-in rewrites nothing on the account, even when the IdP now says another address", async () => {

@@ -191,6 +191,20 @@ export async function migrateEngine(c: Reader = pool) {
     create constraint trigger noov_owner_invariant after insert or delete or update of "userId",verified on "twoFactor" deferrable initially deferred for each row execute function noov_assert_platform_owners();
     drop trigger if exists noov_owner_invariant on account;
     create constraint trigger noov_owner_invariant after insert or delete or update of "userId","providerId","accountId",password on account deferrable initially deferred for each row execute function noov_assert_platform_owners();
+    -- A link to the staff IdP verifies an address that is not verified here yet (an invited account is, until it signs in
+    -- by email). Better Auth writes that link row only after it has checked the session, the IdP's verified address and its
+    -- equality with the signed-in account's address (oauth2/link-account.mjs:47-72), so the verification holds with the
+    -- link, in one commit, and never without it. Only for the staff IdP: the two ids are those of ssoProvider in
+    -- server/auth.ts. Without this rule Better Auth verifies the address one sign-in later, and refuses that sign-in first.
+    create or replace function noov_sso_link_verifies() returns trigger language plpgsql as $$
+    begin
+      update public."user" set "emailVerified" = true, "updatedAt" = now()
+      where "id" = NEW."userId" and "emailVerified" is distinct from true;
+      return null;
+    end $$;
+    drop trigger if exists noov_sso_link_verifies on account;
+    create trigger noov_sso_link_verifies after insert on account for each row
+      when (NEW."providerId" in ('authentik', 'zitadel')) execute function noov_sso_link_verifies();
     -- ponytail: every factor or account write now serializes on this one fence row and advances its revision,
     -- including non-owner writes, so RR handoffs cannot reuse a stale snapshot. If sign-in throughput ever shows
     -- contention, replace this with a per-user advisory fence that still shares one quorum version.
