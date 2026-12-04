@@ -51,9 +51,9 @@ an account.
 
 | Basis | What exists |
 |---|---|
-| this PR | [`server/auth.ts:189–200`](../../server/auth.ts#L189-L200): the staff IdP is one `genericOAuth` provider chosen by env, PKCE, `requireEmailVerification`, `overrideUserInfo` off. [`:119`](../../server/auth.ts#L119): `SSO_EMAIL_DOMAINS` decides which addresses are offered the SSO button; it authorizes nothing. [`web/src/console/sign-in.tsx:233`](../../web/src/console/sign-in.tsx#L233): the button appears for a mapped domain, and [`:271`](../../web/src/console/sign-in.tsx#L271) is `startSso`, which posts `/sign-in/social`. |
-| this PR | [`web/src/console/pages/account-security.tsx`](../../web/src/console/pages/account-security.tsx): Account security links a provider through `/link-social` (signed in, same email) and unlinks it through `/unlink-account`. [`server/guards.ts:134`](../../server/guards.ts#L134): only password, email code and passkey sign-ins count as local; every federation callback stays non-local, so SSO cannot satisfy a freshness requirement. |
-| `main` `3dce81a` | Invitations, the capability catalog, the ACL lock with provenance GUCs, step-up and audit triggers exist and are reused unchanged ([contract/CONTRACT.md §11.4–11.5](../CONTRACT.md)). Account self-service exists: [`guards.ts:636`](../../server/guards.ts#L636) `keepSignIn` refuses the removal of the last way to sign in, and a platform owner never unlinks with a session alone (`:640`). |
+| this PR | [`server/auth.ts:189–200`](../../server/auth.ts#L189-L200): the staff IdP is one `genericOAuth` provider chosen by env, PKCE, `requireEmailVerification`, `overrideUserInfo` off. [`:119`](../../server/auth.ts#L119): `SSO_EMAIL_DOMAINS` decides which addresses are offered the SSO button; it authorizes nothing. [`web/src/console/sign-in.tsx:233`](../../web/src/console/sign-in.tsx#L233): the button appears for a configured domain, and for every address while none are configured, and [`:271`](../../web/src/console/sign-in.tsx#L271) is `startSso`, which posts `/sign-in/social`. |
+| this PR | [`web/src/console/pages/account-security.tsx`](../../web/src/console/pages/account-security.tsx): Account security links a provider through `/link-social` (signed in, same email) and unlinks it through `/unlink-account`. [`server/guards.ts:134`](../../server/guards.ts#L134): only email code and passkey sign-ins, a password sign-in without an enrolled second factor, and the second-factor verification of a sign-in count as local; every federation callback stays non-local, so SSO cannot satisfy a freshness requirement. |
+| `main` `4ca0ed8` | Invitations, the capability catalog, the ACL lock with provenance GUCs, step-up and audit triggers exist and are reused unchanged ([contract/CONTRACT.md §11.4–11.5](../CONTRACT.md)). Account self-service exists: [`guards.ts:636`](../../server/guards.ts#L636) `keepSignIn` refuses the removal of the last way to sign in, and a platform owner never unlinks with a session alone (`:640`). |
 
 **Provider source pin.** Package citations are under `package/dist/` of the registry tarballs `better-auth-1.7.29.tgz`
 (the `bun.lock` pin, with `better-call` 1.4.6) and `@better-auth/sso-1.7.29.tgz` (not a dependency today). They were
@@ -166,9 +166,9 @@ sequenceDiagram
     a connection nobody can find is a connection nobody can sign in through.
   - **What the person signing in sees.** A sign-in through a connection redirects to that organization's IdP, so that
     person sees where they are sent.
-  - **Protected management reads.** A connection's configuration, such as its issuer, client secret, certificates and
-    domain verification token, is returned by the `/v1` endpoints in section 5 only, under their capability. Neither
-    `/v1/meta` nor the two public routes above returns any of it.
+  - **Protected management reads.** A connection's configuration, such as its issuer, its certificates and its domain
+    verification token, is returned by the management endpoints only, under the gates of section 5. The client secret is
+    never returned (section 2). Neither `/v1/meta` nor the two public routes above returns any of it.
 - A sign-in that an application started must keep its signed request across the IdP handoff. `/sign-in/social` does
   that through the provider's `oauth_query`; `/sign-in/sso` does not, so an application-started sign-in keeps offering
   the staff IdP only until the continuation is proven for connections.
