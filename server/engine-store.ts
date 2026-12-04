@@ -51,6 +51,16 @@ export async function migrateEngine(c: Reader = pool) {
     alter table acl_app add column if not exists registry_url text;
     alter table acl_app add column if not exists registry_hash text;
     alter table acl_app add column if not exists registry_fetched_at timestamptz;
+    create table if not exists acl_registry (
+      app text primary key references acl_app(app) on delete cascade,
+      fetched_at timestamptz,
+      hash text,
+      candidate jsonb,
+      base_etag text,
+      error text,
+      error_at timestamptz,
+      updated_at timestamptz not null default clock_timestamp());
+    insert into acl_registry(app,fetched_at,hash) select app,registry_fetched_at,registry_hash from acl_app where registry_url is not null on conflict do nothing;
     create table if not exists acl_template (
       org_id text not null references organization(id) on delete cascade, id text not null,
       name text not null, permissions jsonb not null, version integer not null check(version > 0),

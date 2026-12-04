@@ -826,6 +826,11 @@
   },
   {
     "method": "POST",
+    "path": "/v1/engine/apps/:app/pull/apply",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
     "path": "/v1/engine/apps/:app/revoke-old",
     "class": "public-v1"
   },

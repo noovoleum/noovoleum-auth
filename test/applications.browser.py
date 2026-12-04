@@ -56,8 +56,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             pending_registration = []
             flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0}
             rotation_refreshes = []
+            registry_pulls = []
             rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
-            apps["partner-portal"].update(display_name="Partner Portal", has_icon=True)
+            apps["partner-portal"].update(display_name="Partner Portal", has_icon=True,
+                registry_url="https://registry.partner.example/.well-known/permissions.json", registry_hash="a" * 64,
+                registry_fetched_at="2026-12-02T08:00:00.000Z", registry_error=None, registry_stale=False, registry_diff=None,
+                manifest_permissions={"box": {"actions": ["read", "write"], "description": "Operate the box"}})
+            apps["inventory-sync"].update(registry_url="https://registry.inventory.example/.well-known/permissions.json",
+                registry_hash="c" * 64, registry_fetched_at="2026-12-01T08:00:00.000Z", registry_error="registry_timeout", registry_stale=True, registry_diff=None)
             icon_gets = []
             png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNw0AAAAASUVORK5CYII=")
             placeholder = "DEMO ONLY — NOT A CREDENTIAL"
@@ -104,6 +110,46 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         apps["partner-portal"]["rotation_pending"] = True
                         flags["rotation_refresh_status"] = rotation_failure
                         return r.fulfill(json={"client_secret": rotated_placeholder})
+                    if app == "partner-portal/pull":
+                        assert method == "POST" and payload == {}
+                        registry_pulls.append(payload)
+                        n = len(registry_pulls)
+                        if n == 1:
+                            diff = {"current_version": 1, "candidate_version": 2, "base_etag": "base-1", "display_name_changed": False, "stale": False,
+                                "added": ["partner-portal:box:export"], "changed": ["partner-portal:box:read"],
+                                "changed_descriptions": [{"permission": "partner-portal:box:read", "current": "Operate the box", "candidate": "Read boxes differently"}],
+                                "removed": ["partner-portal:box:write"], "restores": []}
+                            digest = "b" * 64
+                        elif n == 2:
+                            diff = {"current_version": 2, "candidate_version": 3, "base_etag": "base-2", "display_name_changed": False, "stale": False,
+                                "added": ["partner-portal:box:scan"], "changed": [], "removed": [], "restores": []}
+                            digest = "d" * 64
+                        elif n == 3:
+                            diff = {"current_version": 3, "candidate_version": 4, "base_etag": "base-3", "display_name_changed": False, "stale": False,
+                                "added": ["partner-portal:box:write"], "changed": [], "removed": [], "restores": ["partner-portal:box:write"]}
+                            digest = "e" * 64
+                        else:
+                            # A direct manifest write landed after staging: the server reports the review as stale.
+                            diff = {"current_version": 5, "candidate_version": 5, "base_etag": "base-5", "display_name_changed": True, "candidate_display_name": "Partner Portal Next", "stale": True,
+                                "added": [], "changed": [], "removed": ["partner-portal:box:scan"], "restores": []}
+                            digest = "f" * 64
+                        apps["partner-portal"].update(registry_hash=digest, registry_error=None, registry_stale=False, registry_diff=diff)
+                        return r.fulfill(json={"ok": True})
+                    if app == "partner-portal/pull/apply":
+                        assert method == "POST"
+                        if payload["candidate_hash"] == "b" * 64:
+                            assert payload == {"candidate_hash": "b" * 64, "confirm_removals": ["partner-portal:box:write"], "base_etag": "base-1"}
+                            apps["partner-portal"].update(registry_diff=None,
+                                manifest_permissions={"box": {"actions": ["read", "export"], "description": "Read boxes differently"}})
+                        elif payload["candidate_hash"] == "d" * 64:
+                            assert payload == {"candidate_hash": "d" * 64, "base_etag": "base-2"}
+                            apps["partner-portal"].update(registry_diff=None,
+                                manifest_permissions={"box": {"actions": ["read", "export", "scan"], "description": "Read boxes differently"}})
+                        else:
+                            assert payload == {"candidate_hash": "e" * 64, "confirm_restores": ["partner-portal:box:write"], "base_etag": "base-3"}
+                            apps["partner-portal"].update(registry_diff=None,
+                                manifest_permissions={"box": {"actions": ["read", "export", "scan", "write"], "description": "Read boxes differently"}})
+                        return r.fulfill(json={"etag": "fixture-etag"})
                     if flags["uncertain"]:
                         return r.fulfill(status=503, json={"error": "fixture_unavailable"})
                     apps[app] = {"app": app, "client_id": "fixture-client-id", "disabled": False, **payload}
@@ -121,6 +167,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(json={"items": list(apps.values())})
                 return r.fulfill(json=apps[app]) if app in apps else r.fulfill(status=404, json={"error": "not_found"})
 
+            def permission_catalog(r):
+                items = []
+                for app in apps.values():
+                    permissions = []
+                    for source in ("manifest_permissions", "custom_permissions"):
+                        for resource, spec in (app.get(source) or {}).items():
+                            permissions.extend(f"{app['app']}:{resource}:{action}" for action in spec["actions"])
+                    items.append({"app": app["app"], "audience": app["audience"], "permissions": sorted(permissions), "updatedAt": "2026-12-02T08:00:00Z"})
+                return r.fulfill(json=items)
+
+            page.route("**/v1/apps", permission_catalog)
             page.route("**/v1/engine/apps**", engine)
 
             def dismiss_toasts():
@@ -129,10 +186,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
                 expect(page.locator("[data-slot=toast]")).to_have_count(0)
 
-            def shot(name):
+            def shot(name, full=False):
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if screenshots:
-                    page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled")
+                    page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled", full_page=full)
 
             page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[{"id": "partner-portal", "title": "Partner Portal", "href": None, "icon": None, "organizations": [{"id": "cedar", "name": "Cedar Logistics"}]}]))
             page.goto(origin + "/")
@@ -279,6 +336,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             partner = page.get_by_role("link", name="Partner Portal", exact=True)
             expect(partner).to_be_visible()
             expect(page.get_by_text("Disabled", exact=True)).to_have_count(1)
+            expect(page.get_by_text("Registry error", exact=True)).to_have_count(1)
+            expect(page.get_by_text("Registry stale", exact=True)).to_have_count(1)
             page.get_by_role("button", name="Account menu", exact=True).click()
             expect(page.get_by_role("menu").get_by_text("Platform owner", exact=True)).to_be_visible()
             page.keyboard.press("Escape")
@@ -387,6 +446,78 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             hold(page.get_by_role("button", name="Save redirects", exact=True))
             expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
             assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/new/callback"]})
+            page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
+            expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
+            fetch_permissions = page.get_by_role("button", name="Fetch permissions", exact=True)
+            expect(fetch_permissions).to_be_visible()
+            fetch_permissions.click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 1 → 2", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Added", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Changed", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Removed", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:export", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:read", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:write", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Operate the box →", exact=False)).to_be_visible()
+            expect(staged.get_by_text("Read boxes differently", exact=True)).to_be_visible()
+            dismiss_toasts()
+            shot("registry-staged-diff", full=True)
+            apply_update = staged.get_by_role("button", name="Remove and apply", exact=True)
+            write_count = len(writes)
+            apply_update.click()  # a click is not the removal confirmation
+            page.wait_for_timeout(1400)
+            assert len(writes) == write_count, writes[write_count:]
+            hold(apply_update)
+            expect(staged).to_have_count(0)
+            expect(page.get_by_role("list", name="Registered permissions").get_by_text("box:export", exact=True)).to_be_visible()
+            assert writes[-1] == ("POST", "partner-portal/pull/apply", {"candidate_hash": "b" * 64, "confirm_removals": ["partner-portal:box:write"], "base_etag": "base-1"})
+            dismiss_toasts()
+            shot("registry-applied", full=True)
+
+            # Add-only apply is a plain click and needs no removal/restore confirmation.
+            fetch_permissions.click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 2 → 3", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:scan", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Removed", exact=True)).to_have_count(0)
+            staged.get_by_role("button", name="Apply update", exact=True).click()
+            expect(staged).to_have_count(0)
+            expect(page.get_by_role("list", name="Registered permissions").get_by_text("box:scan", exact=True)).to_be_visible()
+            assert writes[-1] == ("POST", "partner-portal/pull/apply", {"candidate_hash": "d" * 64, "base_etag": "base-2"})
+            dismiss_toasts()
+
+            # Restore-only apply is explicit but not destructive; it sends the reviewed restore list.
+            fetch_permissions.click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 3 → 4", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Restores previously removed permissions")).to_be_visible()
+            staged.get_by_role("button", name="Restore and apply", exact=True).click()
+            expect(staged).to_have_count(0)
+            expect(page.get_by_role("list", name="Registered permissions").get_by_text("box:write", exact=True)).to_be_visible()
+            assert writes[-1] == ("POST", "partner-portal/pull/apply", {"candidate_hash": "e" * 64, "confirm_restores": ["partner-portal:box:write"], "base_etag": "base-3"})
+            dismiss_toasts()
+
+            # A stale staging base hides every apply control and says to pull again.
+            fetch_permissions.click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("The live permissions changed since this update was fetched. Pull again to review it.", exact=True)).to_be_visible()
+            expect(staged.get_by_text("The app display name changes to “Partner Portal Next” when applied.", exact=True)).to_be_visible()
+            for label in ("Apply update", "Remove and apply", "Restore and apply"):
+                expect(staged.get_by_role("button", name=label, exact=True)).to_have_count(0)
+            dismiss_toasts()
+            shot("registry-stale-base", full=True)
+            # r3 R4: a version-only candidate (no permission or name change) is still a reviewable update with Apply.
+            apps["partner-portal"]["registry_diff"] = {"current_version": 4, "candidate_version": 5, "base_etag": "base-4", "display_name_changed": False, "stale": False,
+                "added": [], "changed": [], "removed": [], "restores": []}
+            page.reload()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 4 → 5", exact=True)).to_be_visible()
+            expect(staged.get_by_role("button", name="Apply update", exact=True)).to_be_visible()
+            shot("registry-version-only", full=True)
+            # Reset to a reviewable diff for the read-only checks below.
+            apps["partner-portal"]["registry_diff"] = {"current_version": 4, "candidate_version": 5, "base_etag": "base-4", "display_name_changed": False, "stale": False,
+                "added": ["partner-portal:box:audit"], "changed": [], "removed": ["partner-portal:box:scan"], "restores": []}
             page.get_by_role("main").get_by_role("link", name="Applications", exact=True).click()
             expect(search).to_have_value("54f636a2")
             page.get_by_role("link", name="Register application", exact=True).click()
@@ -461,6 +592,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("link", name="Redirect URIs", exact=True).click()
             expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
             expect(edit).to_have_count(0)
+            # A reader sees the staged diff but no fetch or apply controls.
+            page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 4 → 5", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:audit", exact=True)).to_be_visible()
+            for label in ("Apply update", "Remove and apply", "Restore and apply"):
+                expect(page.get_by_role("button", name=label, exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Fetch permissions", exact=True)).to_have_count(0)
+            shot("registry-reader", full=True)
             page.goto(origin + "/applications/register")
             expect(page.get_by_text("You don’t have permission to register applications.")).to_be_visible()
             authority.update(appRead=False, settingsRead=False, userRead=False, orgRead=False, orgManage=False, auditRead=False, devDesignRead=True)
@@ -479,7 +619,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("design-playground")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (7 if theme == "light" else 6), writes  # +1: the add-only redirect save
+            assert len(writes) == (14 if theme == "light" else 13), writes  # +1: the add-only redirect save; +4: add-only/restore-only registry pull/apply pairs; +1: stale-base pull
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

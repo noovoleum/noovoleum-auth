@@ -2,10 +2,10 @@
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
 import { auth, emailFrom, sendCode } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
-import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES, roleTokens } from "./acl.ts"
+import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, origin, signNotification } from "./keys.ts"
-import { fetchRegistry, registryTarget } from "./registry.ts"
+import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
 import { PNG } from "pngjs"
@@ -56,12 +56,21 @@ function checkedIcon(bytes: Buffer) {
   if (encoded.length>256*1024) return err(400,"invalid_icon")
   return encoded
 }
-const appFields = `a.app,a.audience,a.client_id,a.registry_url,a.registry_hash,a.registry_fetched_at,a.manifest is not null has_manifest,c.disabled,c."redirectUris" redirects,
+const appFields = `a.app,a.audience,a.client_id,a.registry_url,reg.hash registry_hash,reg.fetched_at registry_fetched_at,reg.error registry_error,
+  case when a.registry_url is not null and (reg.fetched_at is null or reg.fetched_at < clock_timestamp() - interval '2 hours') then true else false end registry_stale,
+  reg.candidate is not null registry_candidate,
+  a.manifest is not null has_manifest,c.disabled,c."redirectUris" redirects,
   coalesce(a.manifest->'permissions','{}'::jsonb) manifest_permissions,coalesce(a.custom_permissions,'{}'::jsonb) custom_permissions,
   coalesce(a.display_name_override,a.manifest->>'display_name',a.app) display_name,a.display_name_override,a.launch_url,
   a.icon_png is not null has_icon,c.scopes,c."clientCredentialsScopes" machine_scopes,c."grantTypes" grant_types,
   c."tokenEndpointAuthMethod" token_auth_method,c."requirePKCE" require_pkce,c."skipConsent" skip_consent,
   position(' ' in coalesce(c."clientSecret",''))>0 rotation_pending`
+const appJoin = `acl_app a join "oauthClient" c on c."clientId"=a.client_id left join acl_registry reg on reg.app=a.app`
+/** Public engine shape: never expose the fetched candidate itself, only its reviewed permission diff. */
+const withRegistryDiff = async (c: Reader, row: Record<string, any>) => {
+  const { registry_candidate: staged, ...out } = row
+  return { ...out, registry_diff: staged ? await registryDiff(c, row.app) : null }
+}
 const transaction = async <T>(f: (c: Reader) => Promise<T>) => {
   const c = await pool.connect()
   try { await c.query("begin"); await c.query(`select revision from acl_revision where one for update`); const r = await f(c); await c.query("commit"); return r }
@@ -260,6 +269,7 @@ export async function provisionApp(c: Reader,user: string,app: string,b: Record<
     [id,hashSecret(secret),user,app,JSON.stringify(rs),JSON.stringify(["openid","profile","email","offline_access"]),JSON.stringify(["apps:register","decisions"]),JSON.stringify(["client_credentials",...(rs.length?["authorization_code","refresh_token"]:[])]),JSON.stringify(rs.length?["code"]:[]),JSON.stringify(rs.map((u)=>new URL("/apps/",u).toString()))])
   for (const resource of [aud,`${origin}/v1/apps`,`${origin}/v1/decisions`]) await c.query(`insert into "oauthClientResource"(id,"clientId","resourceId","createdAt") values($1,$2,$3,now())`,[randomUUID(),id,resource])
   await c.query(`insert into acl_app(app,audience,client_id,registry_url) values($1,$2,$3,$4)`,[app,aud,id,source])
+  if (source) await c.query(`insert into acl_registry(app) values($1) on conflict do nothing`,[app])
   return { app, audience:aud, client_id:id, client_secret:secret }
 }
 export const provisionAppFromCLI = (user: string,app: string,b: Record<string,any>) => transaction((c)=>provisionApp(c,user,app,b))
@@ -368,15 +378,30 @@ export async function engine(r: Request) {
       if (p[0] === "apps") {
         if (!await platform(s.userId, pool,r.method==="GET")) return err(403, "forbidden")
         const app = p[1]
-        if (!app && r.method === "GET") return reply({items:(await pool.query(`select ${appFields} from acl_app a join "oauthClient" c on c."clientId"=a.client_id order by a.app`)).rows})
+        if (!app && r.method === "GET") return readSnapshot(async (c) => {
+          const rows = (await c.query(`select ${appFields} from ${appJoin} order by a.app`)).rows
+          const items = []
+          for (const row of rows) items.push(await withRegistryDiff(c, row))
+          return reply({ items })
+        })
         if (!app || !APP.test(app) || ["auth","system","platform"].includes(app)) return err(400, "invalid_app")
-        if (p[2] === "pull" && r.method === "POST") {
+        if (p[2] === "pull" && p.length === 3 && r.method === "POST") {
+          if (Object.keys(b).length) return err(400,"invalid_request")
+          if (!await platform(s.userId,pool)) return err(403,"forbidden")
           const a = (await pool.query(`select client_id,registry_url from acl_app where app=$1`, [app])).rows[0]
           if (!a?.registry_url) return err(404, "not_found")
-          const fetched = await fetchRegistry(a.registry_url)
+          const status = await stageRegistry(app, `user:${s.userId}`)
+          return reply({ ok: true, hash: status?.hash ?? null })
+        }
+        if (p[2] === "pull" && p[3] === "apply" && p.length === 4 && r.method === "POST") {
+          if (Object.keys(b).some((k) => !["candidate_hash","base_etag","confirm_removals","confirm_restores"].includes(k))
+            || typeof b.candidate_hash !== "string" || !/^[a-f0-9]{64}$/.test(b.candidate_hash)
+            || (b.base_etag !== null && typeof b.base_etag !== "string")
+            || ["confirm_removals","confirm_restores"].some((k) => k in b && (!Array.isArray(b[k]) || !b[k].every((x: unknown) => typeof x === "string")))) return err(400,"invalid_request")
           if (!await platform(s.userId,pool)) return err(403,"forbidden")
-          const result = await registerApp(app,a.client_id,{ ...fetched.body, ...(b.confirm_removals && { confirm_removals:b.confirm_removals }), ...(b.confirm_restores && { confirm_restores:b.confirm_restores }) },Object.fromEntries(r.headers),a.registry_url,(c) => platform(s.userId,c))
-          await pool.query(`update acl_app set registry_hash=$2,registry_fetched_at=now() where app=$1 and registry_url=$3`,[app,fetched.hash,a.registry_url])
+          const a = (await pool.query(`select client_id,registry_url from acl_app where app=$1`, [app])).rows[0]
+          if (!a?.registry_url) return err(404, "not_found")
+          const result = await applyRegistryCandidate(app,a.client_id,b.candidate_hash,b.base_etag,b,a.registry_url,(c) => platform(s.userId,c),`user:${s.userId}`)
           return reply(result)
         }
         if (p[2] === "custom-permissions" && p.length === 3 && r.method === "PUT")
@@ -389,7 +414,7 @@ export async function engine(r: Request) {
             return reply(await provisionApp(c,s.userId,app,b),201)
           }
           if (!a) return err(404,"not_found")
-          if (r.method === "GET" && !p[2]) return reply((await c.query(`select ${appFields} from acl_app a join "oauthClient" c on c."clientId"=a.client_id where a.app=$1`,[app])).rows[0])
+          if (r.method === "GET" && !p[2]) return reply(await withRegistryDiff(c,(await c.query(`select ${appFields} from ${appJoin} where a.app=$1`,[app])).rows[0]))
           if (r.method === "POST" && ["rotate-secret","revoke-old"].includes(p[2]!)) {
             const row = (await c.query(`select "clientSecret" secret from "oauthClient" where "clientId"=$1 for update`,[a.client_id])).rows[0]
             const current = row.secret.split(" ")[0]
@@ -427,7 +452,11 @@ export async function engine(r: Request) {
             }
             if ("registry_url" in b) {
               if (b.registry_url !== null) registryTarget(String(b.registry_url))
-              await c.query(`update acl_app set registry_url=$2,registry_hash=null,registry_fetched_at=null where app=$1`,[app,b.registry_url])
+              const changed = !!(await c.query(`update acl_app set registry_url=$2 where app=$1 and registry_url is distinct from $2 returning app`,[app,b.registry_url])).rowCount
+              if (changed) {
+                await c.query(`insert into acl_registry(app) values($1) on conflict do nothing`,[app])
+                await c.query(`update acl_registry set fetched_at=null,hash=null,candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`,[app])
+              }
             }
             return reply({ ok:true })
           }
