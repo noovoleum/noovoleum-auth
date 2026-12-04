@@ -971,6 +971,16 @@
   },
   {
     "method": "GET",
+    "path": "/v1/engine/staff",
+    "class": "public-v1"
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/engine/staff/:id",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
     "path": "/v1/engine/system",
     "class": "public-v1"
   },
