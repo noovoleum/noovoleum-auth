@@ -112,6 +112,21 @@ def check_workflows(ci, dev, prod):
     assert '    timeout-minutes: 5\n' in prod and '    timeout-minutes: 15\n' in prod
 
 
+SETTLED = "!document.querySelector('[data-starting-style],[data-ending-style]') && "
+
+
+def check_settle_waits(suites):
+    """Every literal page-wide `document.getAnimations()` predicate given to wait_for_function first waits out ui-sdk's
+    enter/exit markers. Literal predicates only: a predicate built at runtime is not seen."""
+    for name, text in suites.items():
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, ast.Call) and getattr(node.func, 'attr', None) == 'wait_for_function':
+                for arg in node.args[:1] + [k.value for k in node.keywords if k.arg == 'expression']:
+                    s = arg.value if isinstance(arg, ast.Constant) and isinstance(arg.value, str) else ''
+                    if 'document.getAnimations()' in s:
+                        assert SETTLED in s and s.index(SETTLED) < s.index('document.getAnimations()'), f'{name}: settle wait ignores ui-sdk enter/exit frames'
+
+
 def main():
     ci = (root / '.github/workflows/ci.yml').read_text()
     dev = (root / '.github/workflows/deploy-dev.yml').read_text()
@@ -152,9 +167,12 @@ def main():
         ast.parse(p.read_text())
     # Browser suites run on a workstation, not in CI. ui-sdk keeps `data-starting-style` on a popup for one frame plus a
     # task before its transition exists, so a settle wait on getAnimations() alone passes mid-entry (44 px reads 41.8).
-    for p in sorted((root / 'test').glob('*.browser.py')):
-        for wait in re.findall(r'wait_for_function\("[^"]*document\.getAnimations\(\)[^"]*"', p.read_text()):
-            assert '[data-starting-style],[data-ending-style]' in wait, f'{p.name}: settle wait ignores ui-sdk enter/exit frames'
+    suites = {p.name: p.read_text() for p in sorted((root / 'test').glob('*.browser.py'))}
+    check_settle_waits(suites)  # valid-input control
+    unguarded = '''page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running')")\n'''
+    reject(check_settle_waits, {**suites, 'mutant.py': unguarded})
+    reject(check_settle_waits, {**suites, 'mutant.py': unguarded.replace('(', '(\n    ', 1)})  # the same wait, reformatted
+    reject(check_settle_waits, {**suites, 'mutant.py': unguarded.replace('("', '(expression="', 1)})
     # Current tree only; never read ignored credential files or dependency/build directories.
     names = subprocess.check_output(['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], cwd=root).decode().split('\0')
     private_domain = re.compile(rb'(?:entelechia\.cloud|nevrlabs\.(?:group|com))', re.I)
