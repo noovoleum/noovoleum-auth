@@ -171,7 +171,7 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </form>
 }
-type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: React.ReactNode; session?: boolean
+export type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: React.ReactNode; session?: boolean
   onSuccess?: (result: { id?: string }) => void
   /** Takes over a refusal (returns true): the confirmation closes without showing it. */
   back?: (error: Error & { code?: string }) => boolean }
@@ -203,7 +203,8 @@ export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail:
 }
 /** Critical actions (CONSOLE §3): the operator proves it is them with an authenticator code or a code mailed to their
  *  own address, carried in the action request itself. There is no password. */
-export function ConfirmUserAction({ action, close, refresh, refreshConflict }: { action: UserAction; close: () => void; refresh: () => Promise<unknown>; refreshConflict?: () => Promise<unknown> }) {
+/** `blocked`: the caller's data is refreshing, so its authority is unknown; the code can't be confirmed until it settles. */
+export function ConfirmUserAction({ action, close, refresh, refreshConflict, blocked = false }: { action: UserAction; close: () => void; refresh: () => Promise<unknown>; refreshConflict?: () => Promise<unknown>; blocked?: boolean }) {
   const me = useMe()
   const meta = useAtomValue(metaAtom)
   const email = AsyncResult.isSuccess(meta) && !!meta.value.emailCode
@@ -241,7 +242,7 @@ export function ConfirmUserAction({ action, close, refresh, refreshConflict }: {
     finally { setBusy(false) }
   }
   const send = () => run("Could not send the code.", mail.send)
-  const confirm = (code: string) => run("Could not complete the action.", async () => {
+  const confirm = (code: string) => blocked ? undefined : run("Could not complete the action.", async () => {
     const result = await json<{ok: boolean; failed?: number; id?: string}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, method, code })})
       .catch((e: Error & { code?: string }) => { if (action.back?.(e)) { close(); return null } throw e })
     if (!result) return
@@ -256,15 +257,16 @@ export function ConfirmUserAction({ action, close, refresh, refreshConflict }: {
       confirm(String(new FormData(event.currentTarget).get("code") ?? ""))
     }}><fieldset disabled={busy} className="space-y-3">
       <h3 className="text-sm font-semibold">Confirm it’s you</h3>
+      {blocked && <p role="status" className="text-sm text-muted-foreground">Checking the current state before you can confirm…</p>}
       {methods.length > 1 && <ToggleGroup type="single" variant="outline" size="sm" value={method} aria-label="Confirm with"
         onValueChange={(next) => { if (next) setChosen(next as Method); setError(""); setAttempt((n) => n + 1) }}>
         <ToggleGroupItem value="totp" className="pointer-coarse:h-11">Authenticator app</ToggleGroupItem>
         <ToggleGroupItem value="email" className="pointer-coarse:h-11">Email me a code</ToggleGroupItem>
       </ToggleGroup>}
       {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p> : <MailedCodePrompt email={me.user.email} mail={mail} onSend={send} />}
-      <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy} onCommit={confirm} />
+      <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy || blocked} onCommit={confirm} />
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11">{busy ? "Verifying…" : "Verify and confirm"}</Button></div>
+      <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11" disabled={blocked}>{busy ? "Verifying…" : "Verify and confirm"}</Button></div>
     </fieldset></form>}
     <Link to="/account/security" className="text-sm underline">Account security</Link>
   </DialogContent></Dialog>

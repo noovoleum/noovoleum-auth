@@ -6,7 +6,7 @@ import { Link, Navigate, Outlet, useMatchRoute, useNavigate, useParams, useLocat
 import { useAtomValue } from "@effect/atom-react"
 import { useQuery } from "@tanstack/react-query"
 import { AsyncResult } from "effect/reactivity"
-import { Boxes, BookOpen, Building2, Check, ChevronsUpDown, Gauge, History, KeyRound, LayoutGrid, LogOut, MonitorSmartphone, Search, Settings, ShieldHalf, Users, Activity } from "lucide-react"
+import { Boxes, BookOpen, Building2, Check, ChevronsUpDown, Gauge, History, KeyRound, LayoutGrid, LogOut, MonitorSmartphone, Search, Settings, ShieldHalf, Users, UserCog, Activity } from "lucide-react"
 import { AppIcon, AppSwitcher, TopBar } from "@noovoleum/ui"
 import {
   Sidebar, SidebarContent, SidebarGroup, SidebarGroupLabel, SidebarInset, SidebarMenu,
@@ -127,6 +127,7 @@ function AppSidebar() {
             {me.platformRead && item("Platform overview", !!match({ to: "/system/overview" }), <Link to="/system/overview" onClick={close}><Activity /><span>Platform overview</span></Link>)}
             {me.userRead && item("Users", !!match({ to: "/system/users", fuzzy: true }), <Link to="/system/users" onClick={close}><Users /><span>Users</span></Link>)}
             {(me.orgRead || me.orgManage) && item("Organizations", !!match({ to: "/system/organizations", fuzzy: true }), <Link to="/system/organizations" onClick={close}><Building2 /><span>Organizations</span></Link>)}
+            {me.platformRead && item("Platform staff", !!match({ to: "/system/staff" }), <Link to="/system/staff" onClick={close}><UserCog /><span>Platform staff</span></Link>)}
             {me.sessionRead && item("Sessions", !!match({ to: "/system/sessions" }), <Link to="/system/sessions" onClick={close}><MonitorSmartphone /><span>Sessions</span></Link>)}
             {(me.appRead || me.appManage) && item("Applications", !!match({ to: "/applications", fuzzy: true }),
               <Link to={me.appRead ? "/applications" : "/applications/register"} search={{ q: "" }} onClick={close}><LayoutGrid /><span>Applications</span></Link>)}
@@ -299,6 +300,7 @@ function Jump() {
             {me.platformRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/overview" }))}><Activity /> Platform overview</CommandItem>}
             {me.userRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/users" }))}><Users /> Users</CommandItem>}
             {(me.orgRead || me.orgManage) && <CommandItem onSelect={() => go(() => navigate({ to: "/system/organizations" }))}><Building2 /> Organizations</CommandItem>}
+            {me.platformRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/staff" }))}><UserCog /> Platform staff</CommandItem>}
             {me.sessionRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/sessions" }))}><MonitorSmartphone /> Sessions</CommandItem>}
             {(me.appRead || me.appManage) && <CommandItem onSelect={() => go(() => navigate({ to: me.appRead ? "/applications" : "/applications/register", search: { q: "" } }))}><LayoutGrid /> Applications</CommandItem>}
             {me.auditRead && <CommandItem value="System audit log" onSelect={() => go(() => navigate({ to: "/audit" }))}><History /> System audit log</CommandItem>}

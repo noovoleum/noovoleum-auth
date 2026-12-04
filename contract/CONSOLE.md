@@ -44,7 +44,9 @@ Ground rules:
    catalog against the grammar (N2). Tenant `owner`/`admin` are different roles and remain tenant-only.
 
 3. **Separation of duties.** `platform_owner` and `platform_security` cannot be held by the same
-   person while there are ≥ 2 owners. Nobody can grant a role to themselves.
+   person while there are ≥ 2 owners. Nobody can grant a role to themselves. Removing one's own role (a
+   strict subset of the roles held) is allowed, with step-up and the owner invariant, so a sole owner who
+   also holds `platform_security` drops it before adding a second owner.
 4. **No flag in tokens.** Platform powers never appear as a token flag (contract §4.3.4, C03). Every
    `/v1/admin/*` request recomputes the caller's current permissions from the database. A missing
    membership, catalog entry or ceiling, or a lookup error, means deny.
@@ -62,7 +64,9 @@ Ground rules:
   unlink.
 - **Adding an owner or transferring ownership** needs the approval of a second owner, when one exists.
   With exactly 1 owner, the owner can add a second owner alone (step-up + external alert). It can
-  never deadlock.
+  never deadlock. The alert is an email to every owner, the new one included, sent after commit; the
+  `staff.roles` audit row is the durable record (a failed send is not retried). With no mail sender
+  configured (`AUTH_EMAIL_FROM` unset) the add still succeeds and the server logs that the alert was skipped.
 - **Break-glass recovery,** for when every owner is lost (N14). It needs **two people**:
   - a sealed recovery credential held by security in the vault, under split custody;
   - plus host-CLI enablement (`cli recovery enable --ticket …`) by a second person, which records the
