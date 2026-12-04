@@ -324,8 +324,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Linking didn't finish", exact=False)).to_have_count(0)
             setup = page.get_by_role("button", name="Set up authenticator", exact=True)
             expect(setup).to_be_enabled()
-            # SSO is linked from here too: one row for the configured staff IdP. Link goes to that provider with this page
-            # as the way back, and the row reads Linked once the account holds the provider.
+            # SSO is linked from here too: one row for the configured staff IdP, here on an explicit match of this account's
+            # own domain, not only on the open list. Link goes to that provider with this page as the way back, and the row
+            # reads Linked once the account holds the provider.
+            page.route("**/v1/meta", lambda r: r.fulfill(json={**META, "ssoDomains": ["cedar.example"]}))
+            page.reload()  # the page reads the domains when it loads
+            expect(setup).to_be_enabled()
             links = []
             page.route("**/api/auth/link-social", lambda r: (links.append(r.request.post_data_json), r.fulfill(json={"url": origin + "/provider/sso"})))
             page.route("**/provider/sso", lambda r: r.fulfill(body="<title>At the provider</title>", content_type="text/html"))
