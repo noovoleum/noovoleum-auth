@@ -17,6 +17,10 @@ process.env.MICROSOFT_CLIENT_ID = clientId
 process.env.MICROSOFT_CLIENT_SECRET = "test-only"
 process.env.GOOGLE_CLIENT_ID = "google-fixture"
 process.env.GOOGLE_CLIENT_SECRET = "test-only"
+// The staff IdP as well: the SSO cases below read its genericOAuth configuration.
+process.env.AUTHENTIK_ISSUER = "https://idp.noovoleum.test"
+process.env.AUTHENTIK_CLIENT_ID = "staff-fixture"
+process.env.AUTHENTIK_CLIENT_SECRET = "test-only"
 mock.module("better-auth", () => ({ betterAuth: (options: any) => ({ options }) }))
 const { auth } = await import("../server/auth.ts")
 const { pool } = await import("../server/db.ts")
@@ -28,7 +32,9 @@ function fixture(local = user) {
   const accounts = [{ ...account, providerId: "old-provider", accountId: "old-sub", userId: user.id }]
   const calls: string[] = []
   const context = {
-    options: auth.options, trustedProviders: [], socialProviders: [],
+    // Mirrors the server: account.accountLinking.trustedProviders is not configured, so Better Auth's getTrustedProviders
+    // returns an empty list and nothing here is a trusted provider.
+    options: auth.options, trustedProviders: (auth.options.account?.accountLinking?.trustedProviders ?? []) as never[], socialProviders: [],
     logger: { error() {}, warn() {} },
     internalAdapter: {
       async findAccountOwnerByKey(key: typeof account) {
@@ -67,7 +73,8 @@ test("a signed-in user links the staff SSO identity explicitly, and only with a 
   f.ctx.context.internalAdapter.createVerificationValue = async (value: unknown) => value
   await runWithRequestState(new WeakMap(), async () => {
     await generateState(f.ctx, { link })
-    // An address the IdP has not verified links nothing: SSO is not a trusted provider, so Better Auth's own gate refuses.
+    // An address the IdP has not verified links nothing: nothing is a trusted provider here (`account.accountLinking.
+    // trustedProviders` is not configured, so Better Auth's getTrustedProviders returns an empty list, as the fixture does).
     const unverified = await linkOAuth(f.ctx, { link, userInfo: { ...user, emailVerified: false }, account: staff, profile: {} })
     expect(unverified.linked).toBe(false)
     expect(unverified).toMatchObject({ error: { code: "unable_to_link_account" } })
@@ -77,6 +84,26 @@ test("a signed-in user links the staff SSO identity explicitly, and only with a 
   })
   expect(f.accounts).toEqual([previous, expect.objectContaining({ ...staff, userId: user.id })])
   expect(f.calls).toEqual(["create"])
+})
+
+test("a linked staff-SSO sign-in rewrites nothing on the account, even when the IdP now says another address", async () => {
+  // The plugin keeps the options it was created with: { config: [...] }.
+  const staff = ((auth.options.plugins as unknown as { id?: string; options?: { config?: { providerId?: string; overrideUserInfo?: boolean }[] } }[])
+    .find((p) => p.id === "generic-oauth"))?.options?.config?.[0]
+  expect(staff?.providerId).toBe("authentik") // found: the next line cannot pass by reading nothing
+  expect(staff?.overrideUserInfo ?? false).toBe(false)
+  const f = fixture()
+  f.accounts.push({ providerId: "authentik", accountId: "staff-sub", userId: user.id })
+  const updates: unknown[] = []
+  f.ctx.context.internalAdapter.updateUser = async (id: string, data: unknown) => { updates.push([id, data]); return user }
+  const signedIn = await handleOAuthUserInfo(f.ctx, {
+    userInfo: { ...user, email: "renamed@noovoleum.test", name: "Renamed upstream" },
+    account: { providerId: "authentik", accountId: "staff-sub" },
+    overrideUserInfo: staff?.overrideUserInfo,
+  })
+  expect(signedIn.data?.session.userId).toBe(user.id)
+  expect(f.calls).toEqual(["update", "session"])
+  expect(updates).toEqual([])
 })
 
 test("explicit link preserves previous provider; different email and foreign subject refuse without writes", async () => {

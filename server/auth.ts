@@ -147,7 +147,8 @@ const federation = ssoEnabled
       scopes: ["openid", "email", "profile"],
       pkce: true,
       requireEmailVerification: true,
-      overrideUserInfo: true,
+      // overrideUserInfo stays off: a linked sign-in must not rewrite the account's own name or address, which
+      // invitations and email sign-in depend on. A first login still creates the account with the IdP's values.
     }] })]
   : []
 

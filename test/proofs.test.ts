@@ -5756,6 +5756,72 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       coded(await viaSso(await loginQuery(authorizeQs(nexus, pkce().challenge)))) // control: the same callback completes a plain request
     } finally { reqBase = BASE; sso.kill(); up.stop(true) }
   })
+
+  test("an existing account links the staff IdP through /link-social, another account cannot take that identity, and a linked sign-in rewrites nothing on the account", async () => {
+    const UP = PORT + 4400, port = PORT + 4500, base = `http://127.0.0.1:${port}`, upstream = `http://127.0.0.1:${UP}`
+    const sub = `sso-link-${randomBytes(4).toString("hex")}`
+    const holder = await mkUser("sso-link-a"), rival = await mkUser("sso-link-b")
+    for (const { id } of [holder, rival]) await qa(`update "user" set "emailVerified" = true where id = $1`, [id])
+    // What the IdP says about its one user; each step below changes it.
+    const profile = { email: holder.email, name: "Upstream name" }
+    const up = Bun.serve({ port: UP, hostname: "127.0.0.1", fetch: (r) => {
+      const p = new URL(r.url).pathname
+      if (p === "/.well-known/openid-configuration") return Response.json({ issuer: upstream, authorization_endpoint: `${upstream}/authorize`,
+        token_endpoint: `${upstream}/token`, userinfo_endpoint: `${upstream}/userinfo` })
+      if (p === "/token") return Response.json({ access_token: "sso-link-at", token_type: "Bearer", expires_in: 300 })
+      if (p === "/userinfo") return Response.json({ id: sub, sub, email: profile.email, email_verified: true, name: profile.name })
+      return new Response("not found", { status: 404 })
+    } })
+    const sso = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(),
+      RUN_MIGRATIONS: "0", PORT: String(port), AUTHENTIK_ISSUER: upstream, AUTHENTIK_CLIENT_ID: "sso-link", AUTHENTIK_CLIENT_SECRET: "sso-link-secret" },
+      stdout: "ignore", stderr: "inherit" })
+    try {
+      for (let n = 0; ; n++) {
+        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+        if (n > 120 || sso.exitCode !== null) throw new Error("SSO server did not start")
+        await Bun.sleep(100)
+      }
+      reqBase = base
+      /** The browser's return from the IdP: the answer is the Navigate response's Location. */
+      const back = async (jar: Jar, authz: URL) => {
+        const cb = await req(A_HOST, `/api/auth/callback/authentik?code=sso-link-code&state=${encodeURIComponent(authz.searchParams.get("state")!)}`,
+          { jar, headers: { accept: "text/html", "sec-fetch-mode": "navigate" } })
+        expect(cb.status).toBe(302)
+        return new URL(cb.headers.get("location")!, `http://${A_HOST}`)
+      }
+      const ownerOf = () => q<{ userId: string }>(`select "userId" from account where "providerId"='authentik' and "accountId"=$1`, [sub])
+      const accountRow = () => q<{ email: string; name: string }>(`select email, name from "user" where id=$1`, [holder.id])
+
+      // 1. Account security's Link: signed in, the IdP asserts this account's address as verified.
+      const jar = await signIn(A_HOST, holder.email)
+      const start = await post("/link-social", { provider: "authentik", callbackURL: "/account/security", errorCallbackURL: "/account/security" }, jar)
+      expect(start.status).toBe(200)
+      const authz = new URL((await start.json()).url)
+      expect(`${authz.origin}${authz.pathname}`).toBe(`${upstream}/authorize`)
+      const linked = await back(jar, authz)
+      expect([linked.pathname, linked.search]).toEqual(["/account/security", ""])
+      expect(await ownerOf()).toEqual([{ userId: holder.id }])
+      const listed = await req(A_HOST, "/api/auth/list-accounts", { jar })
+      expect((await listed.json() as { providerId: string }[]).map((a) => a.providerId).sort()).toEqual(["authentik", "credential"])
+
+      // 2. Another signed-in account, the same IdP identity: refused, and the link does not move.
+      profile.email = rival.email
+      const rivalJar = await signIn(A_HOST, rival.email)
+      const rivalStart = await post("/link-social", { provider: "authentik", callbackURL: "/account/security", errorCallbackURL: "/account/security" }, rivalJar)
+      const taken = await back(rivalJar, new URL((await rivalStart.json()).url))
+      expect([taken.pathname, taken.searchParams.get("error")]).toEqual(["/account/security", "account_already_linked_to_different_user"])
+      expect(await ownerOf()).toEqual([{ userId: holder.id }])
+
+      // 3. A later sign-in through the IdP, which now says another address and name: a session for the same account, nothing rewritten.
+      Object.assign(profile, { email: `renamed-${randomBytes(3).toString("hex")}@agrinas.test`, name: "Renamed upstream" })
+      const fresh: Jar = {}
+      const signInStart = await post("/sign-in/social", { provider: "authentik", callbackURL: "/" }, fresh)
+      expect(signInStart.status).toBe(200)
+      expect((await back(fresh, new URL((await signInStart.json()).url))).pathname).toBe("/")
+      expect((await sessions(holder.id))[0]?.authMethod).toBeNull()
+      expect(await accountRow()).toEqual([{ email: holder.email, name: "P24 sso-link-a" }])
+    } finally { reqBase = BASE; sso.kill(); up.stop(true) }
+  })
 })
 
 describe("F2A owner invariant", () => {
