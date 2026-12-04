@@ -573,7 +573,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Done", exact=True).click()
             created_row = page.get_by_role("list", name="Agent clients").get_by_role("listitem").filter(has_text="Noovoleum test CLI")
             expect(created_row.get_by_text("Enabled", exact=True)).to_be_visible()
-            expect(created_row.get_by_text("by actor", exact=False)).to_be_visible()
+            expect(created_row.get_by_text("by Raisal Wardana", exact=False)).to_be_visible()
             created_row.get_by_role("button", name="Edit", exact=True).click()
             expect(page.get_by_role("heading", name="Edit Noovoleum test CLI", exact=True)).to_be_visible()
             page.get_by_label("Redirect URIs", exact=True).fill("http://[::1]:4545/oauth/callback")
