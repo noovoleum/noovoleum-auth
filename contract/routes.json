@@ -785,17 +785,17 @@
     "class": "public-v1"
   },
   {
-    "method": "POST",
-    "path": "/v1/engine/apps",
-    "class": "public-v1"
-  },
-  {
     "method": "GET",
     "path": "/v1/engine/apps/:app",
     "class": "public-v1"
   },
   {
     "method": "PATCH",
+    "path": "/v1/engine/apps/:app",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
     "path": "/v1/engine/apps/:app",
     "class": "public-v1"
   },
@@ -822,6 +822,11 @@
   {
     "method": "POST",
     "path": "/v1/engine/apps/:app/pull",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/apps/:app/pull/apply",
     "class": "public-v1"
   },
   {
@@ -896,11 +901,6 @@
   },
   {
     "method": "DELETE",
-    "path": "/v1/engine/orgs/:org/templates/:id/members/:member",
-    "class": "public-v1"
-  },
-  {
-    "method": "GET",
     "path": "/v1/engine/orgs/:org/templates/:id/members/:member",
     "class": "public-v1"
   },

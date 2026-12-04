@@ -14,6 +14,7 @@ import { randomBytes } from "node:crypto"
 import { readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { checkEngineRoute } from "./engine-dispatch.ts"
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..")
 const CLASSES = ["public-canonical", "public-alias", "server-only", "public-v1", "disabled"] as const
@@ -106,9 +107,9 @@ const OURS: Record<string, Class> = {
   "POST /v1/decisions": "server-only", "POST /v1/sessions/:sid/end": "server-only",
   "GET /v1/engine/changes": "server-only", "POST /v1/engine/authorization": "server-only",
   // Engine (console, cookie session + Origin check): server/engine.ts dispatch under the bridge's `* /v1/engine/*`.
-  "GET /v1/engine/apps": "public-v1", "POST /v1/engine/apps": "public-v1",
-  "GET /v1/engine/apps/:app": "public-v1", "PATCH /v1/engine/apps/:app": "public-v1",
-  "POST /v1/engine/apps/:app/pull": "public-v1", "PUT /v1/engine/apps/:app/custom-permissions": "public-v1",
+  "GET /v1/engine/apps": "public-v1",
+  "GET /v1/engine/apps/:app": "public-v1", "POST /v1/engine/apps/:app": "public-v1", "PATCH /v1/engine/apps/:app": "public-v1",
+  "POST /v1/engine/apps/:app/pull": "public-v1", "POST /v1/engine/apps/:app/pull/apply": "public-v1", "PUT /v1/engine/apps/:app/custom-permissions": "public-v1",
   "POST /v1/engine/apps/:app/rotate-secret": "public-v1", "POST /v1/engine/apps/:app/revoke-old": "public-v1",
   "GET /v1/engine/apps/:app/icon": "public-v1", "PUT /v1/engine/apps/:app/icon": "public-v1", "DELETE /v1/engine/apps/:app/icon": "public-v1",
   "GET /v1/engine/system": "public-v1", "POST /v1/engine/system/keys": "public-v1",
@@ -119,19 +120,14 @@ const OURS: Record<string, Class> = {
   "PATCH /v1/engine/orgs/:org/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/members/:member": "public-v1",
   "GET /v1/engine/orgs/:org/templates": "public-v1",
   "GET /v1/engine/orgs/:org/templates/:id": "public-v1", "PUT /v1/engine/orgs/:org/templates/:id": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id": "public-v1",
-  "GET /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1", "PUT /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1",
+  "PUT /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1",
 }
 
 // ---- 5. assemble -------------------------------------------------------------------------------------
-// Engine rows are listed by hand (its dispatch is not statically routable), so each of their literal segments must
-// still be compared against a path part in server/engine.ts (`p[...] === "x"` / `.includes(p[...])` on the same line);
-// a renamed branch fails here instead of leaving a dead classification behind. A comment mention does not count.
-// Trailing `// …` comments are cut first, so a renamed branch cannot survive in a comment on the same line.
-// ponytail: segments only, not methods: engine dispatch picks the method inside each branch; per-method coverage is
-// the proofs' job (each engine route has one), and a method-aware check needs a parser.
-const engineSource = readFileSync(join(root, "server/engine.ts"), "utf8").split("\n").filter((l) => /\bp\[/.test(l))
-  .map((l) => l.replace(/\s\/\/.*$/, "")).join("\n")
-const engineSegment = (path: string) => path.split("/").filter((s) => s && !s.startsWith(":")).slice(2) // drop "", "v1", "engine"
+// Engine rows are listed by hand (its dispatch is not statically routable), but each row must still match an
+// executable method + path branch in server/engine.ts. The TypeScript parser sees only real expressions, so comments
+// and sibling methods cannot keep a stale row alive.
+const engineSource = readFileSync(join(root, "server/engine.ts"), "utf8")
 const rows = new Map<string, Row>() // key: `METHOD path`; our routes in front of the provider's same-path ones
 const used = new Set<string>()
 const put = (key: string, klass: Class) => { rows.set(key, { method: key.slice(0, key.indexOf(" ")), path: key.slice(key.indexOf(" ") + 1), class: klass }); used.add(key) }
@@ -155,7 +151,12 @@ for (const key of Object.keys(PATTERNS)) if (!bridgeKeys.includes(key)) throw ne
 for (const [key, klass] of Object.entries(OURS)) {
   const path = key.slice(key.indexOf(" ") + 1)
   if (bridgeKeys.includes(key) || !/^\/v1\/(engine\/|developer\/(?:docs|design\/))/.test(path)) continue
-  for (const segment of engineSegment(path)) if (key.includes("/engine/") && !engineSource.includes(`"${segment}"`)) throw new Error(`server/engine.ts has no branch "${segment}" for ${key}`)
+  if (key.includes("/engine/")) {
+    const method = key.slice(0, key.indexOf(" "))
+    const dispatch = checkEngineRoute(engineSource, method, path)
+    if (dispatch.problems.length) throw new Error(`server/engine.ts has unsupported dispatch for ${key}: ${dispatch.problems.join("; ")}`)
+    if (!dispatch.matched) throw new Error(`server/engine.ts has no executable branch for ${key}`)
+  }
   put(key, klass)
 }
 const openapiPath = /openapiPath: "([^"]+)"/.exec(mainSource)?.[1]

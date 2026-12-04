@@ -1,6 +1,6 @@
 // Contract §15 spike proofs P1..P7 against a real server + Postgres. Run: `bun run proofs`.
 // Starts PROOFS_PG_IMAGE (default postgres:16) on a unique port and the built server; removes both afterwards.
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto"
 import { connect } from "node:net"
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, SignJWT } from "jose"
@@ -49,7 +49,7 @@ const env: Record<string, string> = {
   BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https",
-  SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0",
+  SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", REGISTRY_REFRESH: "off",
 }
 const appUrl = () => env.DATABASE_URL.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
 const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
@@ -70,6 +70,17 @@ const qa = async <T = any>(sql: string, v: unknown[] = []) => {
   try {
     await c.query("begin")
     await c.query("select set_config('noov.actor', 'test:fixture', true)")
+    const r = await c.query(sql, v)
+    await c.query("commit")
+    return r.rows as T[]
+  } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
+}
+/** Superuser-only fixture repair: bypasses user triggers for deliberate legacy/broken fixture states. Never use this to prove runtime SQL. */
+const qaRepair = async <T = any>(sql: string, v: unknown[] = []) => {
+  const c = await db.connect()
+  try {
+    await c.query("begin")
+    await c.query("select set_config('noov.actor', 'test:fixture', true), set_config('session_replication_role', 'replica', true)")
     const r = await c.query(sql, v)
     await c.query("commit")
     return r.rows as T[]
@@ -106,6 +117,13 @@ const signIn = async (host: string, email: string, prefix = "/api/auth", extra: 
   const r = await req(host, `${prefix}/sign-in/email`, { method: "POST", jar, headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ email, password: PW, ...extra }) })
   expect(r.status).toBe(200)
   return jar
+}
+const expectSession = async (userId: string) => {
+  for (let i = 0; i < 20; i++) {
+    if ((await q(`select id from session where "userId"=$1`, [userId])).length) return
+    await Bun.sleep(50)
+  }
+  expect((await q(`select id from session where "userId"=$1`, [userId])).length).toBeGreaterThan(0)
 }
 const pkce = () => {
   const verifier = randomBytes(32).toString("base64url")
@@ -192,11 +210,23 @@ beforeAll(async () => {
   await Bun.write(`${REG_DIR}/server.mjs`, `import https from 'node:https';import fs from 'node:fs';const dir=${JSON.stringify(REG_DIR)};
     https.createServer({key:fs.readFileSync(dir+'/key.pem'),cert:fs.readFileSync(dir+'/cert.pem')},(req,res)=>{
       const m=JSON.parse(fs.readFileSync(dir+'/mode.json','utf8'));
+      fs.appendFileSync(dir+'/hits',String(req.url)+'\\n');
       if(m.mode==='redirect'){res.writeHead(302,{location:'http://169.254.169.254/latest/meta-data/'});res.end();return;}
       if(m.mode==='timeout')return;
+      if(m.mode==='slow'){setTimeout(()=>{res.setHeader('content-type','application/json');res.end(JSON.stringify(m.body))},650);return;}
       res.setHeader('content-type','application/json');res.end(m.mode==='oversize'?'x'.repeat(300000):JSON.stringify(m.body));
     }).listen(${REG_PORT},'127.0.0.1');`)
-  registryServer=Bun.spawn([NODE,`${REG_DIR}/server.mjs`],{stdout:"ignore",stderr:"inherit"})
+  registryServer=Bun.spawn([NODE,`${REG_DIR}/server.mjs`],{stdout:"ignore",stderr:Bun.file(`${REG_DIR}/fixture.stderr`)})
+  for (let n = 0; ; n++) {
+    const open = await new Promise<boolean>((resolve) => {
+      const socket = connect({ host: "127.0.0.1", port: REG_PORT })
+      socket.once("connect", () => { socket.end(); resolve(true) })
+      socket.once("error", () => resolve(false))
+    })
+    if (open) break
+    if (n > 80 || registryServer.exitCode !== null) throw new Error(`registry fixture server did not start (exit ${registryServer.exitCode}): ${await Bun.file(`${REG_DIR}/fixture.stderr`).text()}`)
+    await Bun.sleep(50)
+  }
   env.NODE_EXTRA_CA_CERTS=`${REG_DIR}/cert.pem`
   env.REGISTRY_EGRESS_PINS=JSON.stringify({[`registry.test:${REG_PORT}`]:"127.0.0.1"})
   // CI builds only the server. Give its console route a real static fallback.
@@ -316,12 +346,12 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     const configured = await platformConfig()
     expect((await bootstrap("owner@noov.test")).status).toBe(409)
     const tenantOwner = ids["owner@noov.test"]
-    await qa(`update member set role=$3 where "organizationId"=$1 and "userId"=$2`, [platform,tenantOwner,"owner,\tplatform_owner"])
+    await qaRepair(`update member set role=$3 where "organizationId"=$1 and "userId"=$2`, [platform,tenantOwner,"owner,platform_owner"])
     try {
       expect((await bootstrap(emails[0]!)).status).toBe(404)
       expect(await users()).toEqual([])
     } finally {
-      await qa(`update member set role='owner' where "organizationId"=$1 and "userId"=$2`, [platform,tenantOwner])
+      await qaRepair(`update member set role='owner' where "organizationId"=$1 and "userId"=$2`, [platform,tenantOwner])
     }
     const attempts = await Promise.all(emails.map((email) => bootstrap(email)))
     expect(attempts.map((r) => r.status).sort()).toEqual([201, 404])
@@ -341,12 +371,44 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     })
     expect((await req(host, "/v1/audit", { jar })).status).toBe(200)
     expect(await q(`select actor from audit_event where tbl='member' and op='INSERT' and operation='setup.create-owner' and row_id=$1`, [membership.id])).toEqual([{actor: "system:installation"}])
-    await qa(`delete from member where id=$1`, [membership.id])
+    // D1: the first owner starts unusable without tripping the latch; a native verified TOTP enrollment flips it,
+    // after which removing that owner's last factor is an owner_invariant refusal rather than a silent lockout.
+    expect((await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`))[0]!.owner_enrolled).toBe(false)
+    const enabled = await req(host, "/api/auth/two-factor/enable", { jar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ password: PW }) })
+    expect(enabled.status).toBe(200)
+    const enrollment = await enabled.json()
+    const encoded = new URL(enrollment.totpURI).searchParams.get("secret")!
+    const bits = encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("")
+    const key = Buffer.from(bits.match(/.{8}/g)!.map((byte) => parseInt(byte, 2)))
+    const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30_000)))
+    const digest = createHmac("sha1", key).update(counter).digest()
+    const code = String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+    const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+    const verified = await req(host, "/api/auth/two-factor/verify-totp", { jar, method: "POST", headers: { ...json(0), origin: `http://${host}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code }) })
+    expect(verified.status).toBe(200)
+    expect((await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`))[0]!.owner_enrolled).toBe(true)
+    // `/two-factor/disable` is intentionally disabled, so SQLSTATE NO001 is the correct TOTP-negative boundary here.
+    const [factor] = await q<{ id: string }>(`select id from "twoFactor" where "userId"=$1`, [winner!.id])
+    const refusedDelete = await qa(`delete from "twoFactor" where id=$1`, [factor!.id]).catch((e) => e)
+    expect((refusedDelete as pg.DatabaseError).code).toBe("NO001")
+    expect((await q(`select id from "twoFactor" where id=$1`, [factor!.id])).length).toBe(1)
+    // Keep one usable owner for the rest of the shared fixture before removing this throwaway bootstrap owner.
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), tenantOwner, randomUUID()])
+    await qa(`update member set role='owner,platform_owner' where "organizationId"=$1 and "userId"=$2`, [platform, tenantOwner])
+    expect((await q<{ owners: number; usable: number }>(`select owners,usable from noov_count_platform_owners($1)`, [platform]))[0]).toEqual({ owners: 2, usable: 2 })
+    await qa(`delete from member where id=$1`, [membership.id]).catch((e) => { throw new Error(`keeper-member-delete: ${(e as Error).message}`) })
+    expect(await q(`select id from member where "organizationId"=$1 and "userId"=$2`, [platform, winner!.id])).toEqual([])
+    expect((await q<{ owners: number; usable: number }>(`select owners,usable from noov_count_platform_owners($1)`, [platform]))[0]).toEqual({ owners: 1, usable: 1 })
     expect((await req(host, path)).status).toBe(404)
     expect((await req(host, "/", { headers: { accept: "text/html" } })).status).toBe(200)
     expect((await bootstrap(emails.find((e) => e !== winner!.email)!)).status).toBe(404)
   } finally {
-    await qa(`delete from "user" where email=any($1)`, [emails])
+    await qaRepair(`delete from member where "userId" in (select id from "user" where email=any($1))`, [emails])
+    await qaRepair(`delete from "twoFactor" where "userId" in (select id from "user" where email=any($1))`, [emails])
+    await qaRepair(`delete from passkey where "userId" in (select id from "user" where email=any($1))`, [emails])
+    await qaRepair(`delete from account where "userId" in (select id from "user" where email=any($1))`, [emails])
+    await qaRepair(`delete from session where "userId" in (select id from "user" where email=any($1))`, [emails])
+    await qaRepair(`delete from "user" where email=any($1)`, [emails]).catch((e) => { throw new Error(`bootstrap-user-cleanup: ${(e as Error).message}`) })
     await qa(`delete from acl_org_ceiling where org_id=$1`, [platform])
   }
 })
@@ -444,12 +506,22 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     expect((await fetch(`http://127.0.0.1:${port + 3000}/v1/setup`).catch(() => null))).toBeNull()
     await sh([NODE, "dist/server/server/cli.js", "user", "operator@noov.test", "Existing Owner"], { ...config, DATABASE_URL: url.href })
     await fresh.query(`select set_config('noov.actor', 'test:fixture', false)`)
-    await fresh.query(`insert into member(id,"organizationId","userId",role,"createdAt")
+    const repair = async (sql: string, v: unknown[] = []) => {
+      const c = await fresh.connect()
+      try {
+        await c.query("begin")
+        await c.query("select set_config('session_replication_role','replica',true)")
+        await c.query(sql, v)
+        await c.query("commit")
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    }
+    await repair(`insert into member(id,"organizationId","userId",role,"createdAt")
       select 'existing-owner',p.org_id,u.id,'platform_owner',now() from noov_platform p cross join "user" u where u.email='operator@noov.test'`)
     expect((await setup()).status).toBe(404) // Existing owner, before any bootstrap receipt.
     await expect(send()).rejects.toThrow("First-time setup is not available")
     expect(messages).toHaveLength(0)
-    await fresh.query(`delete from "user" where email='operator@noov.test'`)
+    await repair(`delete from member where "userId" in (select id from "user" where email='operator@noov.test')`)
+    await repair(`delete from "user" where email='operator@noov.test'`)
     expect((await setup()).status).toBe(200)
     await expect(send({ DATABASE_URL: url.href, ALLOW_DB_OWNER: "1" })).rejects.toThrow("Use the restricted Auth runtime DB role")
     expect(messages).toHaveLength(0)
@@ -529,7 +601,7 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     expect(coverage).toMatchObject({ entries: coverage.system - 2, other: 0 })
     const sent = messages.length
     await expect(send()).rejects.toThrow("First-time setup is not available")
-    await fresh.query(`delete from member where "userId"=$1`, [user.id])
+    await repair(`delete from member where "userId"=$1`, [user.id])
     expect((await setup()).status).toBe(404) // Receipt alone keeps the setup link hidden.
     await expect(send()).rejects.toThrow("First-time setup is not available")
     expect(messages).toHaveLength(sent)
@@ -578,7 +650,7 @@ test("v3 Developer capabilities are independent at content delivery", async () =
   try {
     expect((await req(host, docs)).status).toBe(401)
     expect((await req(host, asset)).status).toBe(401)
-    await qa(`update member set role='platform_developer' where id=$1`, [member.id])
+    await qaRepair(`update member set role='platform_developer' where id=$1`, [member.id])
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:developer.docs": ["read"] }))
     const r = await req(host, docs, { jar })
     expect(r.status).toBe(200)
@@ -599,7 +671,7 @@ test("v3 Developer capabilities are independent at content delivery", async () =
     expect((await req(host, "/v1/openapi.json")).status).toBe(200)
     expect((await req(host, "/docs")).headers.get("location")).toBe("/dev/api")
   } finally {
-    await qa(`update member set role=$1 where id=$2`, [member.role, member.id])
+    await qaRepair(`update member set role=$1 where id=$2`, [member.role, member.id])
     await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(restore).map(([resource, rows]) => [resource, rows!.map((r) => r.action)]))))
   }
 })
@@ -699,6 +771,14 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
   const ceiling = await q<{resource:string;action:string}>(`select resource,action from acl_org_ceiling where org_id=$1`,[pin])
   const write = (path: string, body: unknown, jar = actor, method = "PATCH", origin = ORIGIN, signal?: AbortSignal) => req(host,path,{jar,method,signal,headers:{...json(0),origin},body:JSON.stringify(body)})
   const user = `/v1/engine/users/${id}`
+  // The platform must always keep a usable owner (noov_owner_invariant), or no member change in it can commit. The full
+  // suite inherits one from the bootstrap proof; the step-up CI shard runs this proof alone, so seed one here.
+  const usable = await q(`select 1 from member m join passkey p on p."userId"=m."userId" where m."organizationId"=$1 and m.role ~ '(^|,)platform_owner(,|$)'`,[pin])
+  if (!usable.length) {
+    const keeper = await cli("user", `keeper-${randomBytes(4).toString("hex")}@noov.test`, "Fixture Owner")
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), keeper, randomUUID()])
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, keeper])
+  }
   try {
     await qa(`update member set role='platform_owner' where id=$1`,[member.id])
     await cli("ceiling","noovoleum",JSON.stringify({"auth:user":["manage"],"auth:session":["revoke"],"auth:platform.staff":["manage"],"auth:developer.docs":["read"]}))
@@ -1396,16 +1476,26 @@ describe("P6 reserved platform_* roles (§3.6, CONSOLE §0)", () => {
     expect(r.status).toBe(403)
     r = await post(owner, "invite-member", { organizationId: agr, email: "x@agrinas.test", role: "platform_auditor" })
     expect(r.status).toBe(403)
+    r = await post(owner, "update-member-role", { organizationId: agr, memberId: m, role: " site_manager" })
+    expect(r.status).toBe(400)
+    r = await post(owner, "invite-member", { organizationId: agr, email: "x@agrinas.test", role: "member, owner" })
+    expect(r.status).toBe(400)
+    for (const role of ["member,", ",member", "member,,owner", ["member", ""], []] as unknown[]) {
+      expect((await post(owner, "update-member-role", { organizationId: agr, memberId: m, role })).status).toBe(400)
+      expect((await post(owner, "invite-member", { organizationId: agr, email: "empty-token@agrinas.test", role })).status).toBe(400)
+    }
+    expect(await q(`select 1 from invitation where email = 'empty-token@agrinas.test'`)).toEqual([])
     // addMember has no HTTP route (server-only); the organizationHooks gate covers it (here via the CLI path).
     await expect(cli("member", "agrinas", "owner@noov.test", "platform_admin")).rejects.toThrow(/reserved_role/)
     expect((await q(`select count(*)::int n from "organizationRole" where role like 'platform%'`))[0].n).toBe(0)
-    expect((await q(`select count(*)::int n from member where role like '%platform_%'`))[0].n).toBe(0)
+    expect((await q(`select count(*)::int n from member where role like '%platform_%' and "organizationId"=$1`,[agr]))[0].n).toBe(0)
   })
   test("tenant owner of the platform org cannot assign platform_* roles", async () => {
     const owner = await signIn(A_HOST, "owner@noov.test") // Better Auth made them `owner` of the platform org
     const noov = await ORG("noovoleum")
     await cli("member", "noovoleum", "staff@agrinas.test", "member")
     const m = (await q(`select id from member where "userId" = $1 and "organizationId" = $2`, [ids["staff@agrinas.test"], noov]))[0].id
+    const platformRolesBefore = (await q(`select count(*)::int n from member where role like '%platform_%'`))[0].n
     // B1: platform roles are code constants (never rows), and the platform org takes no native mutation from a session.
     for (const [path, body] of [
       ["create-role", { organizationId: noov, role: "platform_admin", permission: {} }],
@@ -1420,8 +1510,10 @@ describe("P6 reserved platform_* roles (§3.6, CONSOLE §0)", () => {
     }
     expect((await q(`select count(*)::int n from "organizationRole" where "organizationId" = $1`, [noov]))[0].n).toBe(0)
     expect((await q(`select slug from organization where id = $1`, [noov]))[0].slug).toBe("noovoleum")
-    expect((await q(`select count(*)::int n from member where role like '%platform_%'`))[0].n).toBe(0)
+    expect((await q(`select count(*)::int n from member where role like '%platform_%'`))[0].n).toBe(platformRolesBefore)
     // The platform-admin path (CLI = system actor, later the /v1/admin adapter) can, in the platform org only.
+    // A passkey makes this first owner usable without changing password sign-in; F2A refuses later owner writes below one usable owner.
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), ids["admin@noov.test"], randomUUID()])
     await cli("member", "noovoleum", "admin@noov.test", "platform_owner")
     expect((await q(`select role from member where "userId" = $1 and "organizationId" = $2`, [ids["admin@noov.test"], noov]))[0].role).toBe("platform_owner")
   })
@@ -2321,30 +2413,41 @@ describe("P16 engine vertical slices", () => {
       expect((await call(admin,"/apps/engineapp","PATCH",{registry_url})).status).toBe(400)
     await sdk.administer(headers(admin),"/apps/engineapp","PATCH",{registry_url:REG_SOURCE})
     const manifest={manifest_version:1,display_name:"Engine",permissions:{box:{actions:["read","write"]}}}
+    const pullHash = async () => {
+      expect((await call(admin,"/apps/engineapp/pull","POST",{})).status).toBe(200)
+      const detail = await (await call(admin,"/apps/engineapp")).json()
+      expect(detail.registry_hash).toEqual(expect.any(String))
+      return detail.registry_hash
+    }
+    const applyPull = async (hash: string, body: Record<string, unknown> = {}) => {
+      const d = await (await call(admin,"/apps/engineapp")).json()
+      return call(admin,"/apps/engineapp/pull/apply","POST",{candidate_hash:hash,base_etag:d.registry_diff?.base_etag ?? null,...body})
+    }
     await registryMode("ok",manifest)
-    let pulled=await call(admin,"/apps/engineapp/pull","POST",{}, {"if-none-match":"*"})
-    expect(pulled.status).toBe(200)
-    let tag=(await pulled.json()).etag
+    let hash=await pullHash()
+    expect((await applyPull(hash)).status).toBe(200)
     await registryMode("ok",{...manifest,manifest_version:2,permissions:{box:{actions:["read"]}}})
-    expect((await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})).status).toBe(409)
-    pulled=await call(admin,"/apps/engineapp/pull","POST",{confirm_removals:["engineapp:box:write"]},{"if-match":tag})
-    expect(pulled.status).toBe(200);tag=(await pulled.json()).etag
+    hash=await pullHash()
+    expect((await applyPull(hash)).status).toBe(409)
+    expect((await applyPull(hash,{confirm_removals:["engineapp:box:write"]})).status).toBe(200)
     await registryMode("ok",{...manifest,manifest_version:3})
-    expect((await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})).status).toBe(409)
-    pulled=await call(admin,"/apps/engineapp/pull","POST",{confirm_restores:["engineapp:box:write"]},{"if-match":tag})
-    expect(pulled.status).toBe(200);tag=(await pulled.json()).etag
+    hash=await pullHash()
+    expect((await applyPull(hash)).status).toBe(409)
+    expect((await applyPull(hash,{confirm_restores:["engineapp:box:write"]})).status).toBe(200)
     await registryMode("ok",manifest)
-    expect((await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})).status).toBe(409)
+    hash=await pullHash()
+    expect((await applyPull(hash)).status).toBe(409) // stale_manifest: version 1 cannot overwrite version 3
     for(const mode of ["redirect","oversize","timeout"]) {
       await registryMode(mode,manifest)
-      expect((await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})).status).toBe(mode==="timeout"?503:400)
+      expect((await call(admin,"/apps/engineapp/pull","POST",{})).status).toBe(mode==="timeout"?503:400)
       expect((await q(`select manifest->>'manifest_version' v from acl_app where app='engineapp'`))[0].v).toBe("3")
     }
     await registryMode("ok",manifest)
     // V-E: template references participate in manifest removal confirmation, even without a member attachment.
     await qa(`insert into acl_template(org_id,id,name,permissions,version)values($1,'review-removal','Review',$2,1)`,[agr,JSON.stringify(["engineapp:box:write"])])
     await registryMode("ok",{...manifest,manifest_version:4,permissions:{box:{actions:["read"]}}})
-    const referenced=await call(admin,"/apps/engineapp/pull","POST",{}, {"if-match":tag})
+    hash=await pullHash()
+    const referenced=await applyPull(hash)
     expect(referenced.status).toBe(409);expect((await referenced.json()).code).toBe("removal_unconfirmed")
     await qa(`delete from acl_template where org_id=$1 and id='review-removal'`,[agr])
     const creds={id:app.client_id,secret:app.client_secret}
@@ -2534,7 +2637,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     expect(JSON.stringify(rows)).not.toContain(invitationId)
   })
 
-  test("registry refetch: the console's if-match * pull, confirm diffs, hash/fetched readback and unsafe_registry code", async () => {
+  test("registry refetch: staged pull, confirm diffs, hash/fetched readback and unsafe_registry code", async () => {
     const admin = await signIn(host(), "admin@noov.test"), platform = await ORG("noovoleum")
     const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
     const savedCeiling = await ceilingOf(platform)
@@ -2548,21 +2651,29 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       const before = await detail()
       expect(before).toMatchObject({ has_manifest: true, registry_url: REG_SOURCE })
       await registryMode("ok", manifest(20, ["read"]))
-      let r = await call("/pull", "POST", {}, { "if-match": "*" })
+      let r = await call("/pull", "POST", {})
+      expect(r.status).toBe(200)
+      let staged = await detail()
+      expect(staged.registry_diff).toMatchObject({ removed: ["engineapp:box:write"] })
+      expect(staged.registry_hash).toBe(createHash("sha256").update(JSON.stringify(manifest(20, ["read"]))).digest("hex"))
+      r = await call("/pull/apply", "POST", { candidate_hash: staged.registry_hash, base_etag: staged.registry_diff.base_etag })
       expect(r.status).toBe(409)
       expect(await r.json()).toMatchObject({ code: "removal_unconfirmed", permissions: ["engineapp:box:write"] })
-      r = await call("/pull", "POST", { confirm_removals: ["engineapp:box:write"] }, { "if-match": "*" })
+      r = await call("/pull/apply", "POST", { candidate_hash: staged.registry_hash, base_etag: staged.registry_diff.base_etag, confirm_removals: ["engineapp:box:write"] })
       expect(r.status).toBe(200)
       expect((await r.json()).etag).toEqual(expect.any(String))
       const after = await detail()
-      expect(after.registry_hash).toBe(createHash("sha256").update(JSON.stringify(manifest(20, ["read"]))).digest("hex"))
+      expect(after.registry_hash).toBe(staged.registry_hash)
       expect(new Date(after.registry_fetched_at).getTime()).toBeGreaterThan(before.registry_fetched_at ? new Date(before.registry_fetched_at).getTime() - 1 : 0)
       const catalog = await (await req(host(), "/v1/apps", { jar: admin })).json() as { app: string; permissions: string[] }[]
       expect(catalog.find((a) => a.app === "engineapp")?.permissions).toEqual(["engineapp:box:read"])
       await registryMode("ok", manifest(21, ["read", "write"]))
-      r = await call("/pull", "POST", {}, { "if-match": "*" })
+      expect((await call("/pull", "POST", {})).status).toBe(200)
+      staged = await detail()
+      expect(staged.registry_diff.restores).toEqual(["engineapp:box:write"])
+      r = await call("/pull/apply", "POST", { candidate_hash: staged.registry_hash, base_etag: staged.registry_diff.base_etag })
       expect(await r.json()).toMatchObject({ code: "restore_unconfirmed", permissions: ["engineapp:box:write"] })
-      expect((await call("/pull", "POST", { confirm_restores: ["engineapp:box:write"] }, { "if-match": "*" })).status).toBe(200)
+      expect((await call("/pull/apply", "POST", { candidate_hash: staged.registry_hash, base_etag: staged.registry_diff.base_etag, confirm_restores: ["engineapp:box:write"] })).status).toBe(200)
       r = await call("", "PATCH", { registry_url: "https://unpinned.test/.well-known/permissions.json" })
       expect(r.status).toBe(400)
       expect((await r.json()).code).toBe("unsafe_registry")
@@ -2623,7 +2734,10 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       // Refetch from /.well-known/permissions.json also keeps them.
       expect((await call("", "PATCH", { registry_url: REG_SOURCE })).status).toBe(200)
       await registryMode("ok", manifest(3, { box: ["write"], reports: ["read"] }))
-      expect((await call("/pull", "POST", {}, { "if-match": "*" })).status).toBe(200)
+      expect((await call("/pull", "POST", {})).status).toBe(200)
+      expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export"]) // staged, not applied
+      const staged = await (await call("")).json()
+      expect((await call("/pull/apply", "POST", { candidate_hash: staged.registry_hash, base_etag: staged.registry_diff.base_etag })).status).toBe(200)
       expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export", "customperm:reports:read"])
       // The app-owned manifest read is unchanged: only what the app registered.
       const own = await req(host(), "/v1/apps/customperm", { headers: sdk })
@@ -5642,6 +5756,1081 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       coded(await viaSso(await loginQuery(authorizeQs(nexus, pkce().challenge)))) // control: the same callback completes a plain request
     } finally { reqBase = BASE; sso.kill(); up.stop(true) }
   })
+})
+
+describe("F2A owner invariant", () => {
+  const hex = randomBytes(4).toString("hex"), host = new URL(ORIGIN).host
+  let pin = "", operatorId = "", operatorJar: Jar, ceiling: { resource: string; action: string }[] = []
+  let otp: (period?: number) => string
+  let savedOwners: { id: string; userId: string; role: string; createdAt: Date }[] = []
+  const createdUsers = new Set<string>()
+  const ownerRows = () => q<{ id: string; userId: string; role: string }>(`select m.id,m."userId",m.role from member m
+    where m."organizationId"=$1 and exists (select 1 from unnest(string_to_array(m.role,',')) role where role='platform_owner') order by m.id`, [pin])
+  const memberOf = (userId: string) => q<{ id: string; role: string }>(`select id,role from member where "organizationId"=$1 and "userId"=$2`, [pin, userId])
+  const user = async (label: string) => {
+    const email = `f2a-${hex}-${label}@noov.test`, id = await cli("user", email, `F2A ${label}`)
+    createdUsers.add(id)
+    return { email, id }
+  }
+  const passkey = async (userId: string) => {
+    const id = randomUUID()
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [id, userId, randomUUID()])
+    return id
+  }
+  const totp = async (userId: string, copies = 1) => {
+    for (let i = 0; i < copies; i++) await qa(`insert into "twoFactor"(id,secret,"backupCodes","userId",verified) values($1,'fixture','fixture',$2,true)`, [randomUUID(), userId])
+    await qa(`update "user" set "twoFactorEnabled"=true where id=$1`, [userId])
+  }
+  const usableOwner = async (label: string, factor: "totp" | "passkey" = "totp") => {
+    const u = await user(label)
+    const factorId = factor === "passkey" ? await passkey(u.id) : (await totp(u.id), "")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, u.id])
+    return { ...u, factorId }
+  }
+  const cleanupUser = async (id: string) => {
+    const errors: unknown[] = []
+    for (const sql of [
+      `delete from member where "userId"=$1`, `delete from "twoFactor" where "userId"=$1`, `delete from passkey where "userId"=$1`,
+      `delete from account where "userId"=$1`, `delete from session where "userId"=$1`, `delete from "user" where id=$1`,
+    ]) {
+      try { await qa(sql, [id]) } catch (e) { errors.push(e) }
+    }
+    if (errors.length) throw new AggregateError(errors, `cleanupUser ${id} failed`)
+  }
+  const probe = async (userIds: string[] = []) => ({
+    owners: await ownerRows(),
+    sessions: userIds.length ? await q<{ id: string }>(`select id from session where "userId"=any($1) order by id`, [userIds]) : [],
+    events: (await q<{ n: number; max: number | null }>(`select count(*)::int n,max(id)::int max from audit_event`))[0],
+    receipts: (await q<{ n: number }>(`select count(*)::int n from acl_audit`))[0]!.n,
+  })
+  let ceilingCaptured = false, ownerRestoreArmed = false
+  beforeAll(async () => {
+    const capturedPin = await ORG("noovoleum")
+    ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [capturedPin])
+    savedOwners = await q<{ id: string; userId: string; role: string; createdAt: Date }>(`select id,"userId",role,"createdAt" from member
+      where "organizationId"=$1 and exists (select 1 from unnest(string_to_array(role,',')) r where r='platform_owner')`, [capturedPin])
+    pin = capturedPin
+    if (savedOwners.length) {
+      await qaRepair(`delete from member where id=any($1)`, [savedOwners.map((r) => r.id)])
+      ownerRestoreArmed = true
+    }
+    const operator = await user("operator")
+    operatorId = operator.id
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, operatorId])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["manage"], "auth:session": ["revoke"] }))
+    ceilingCaptured = true
+    operatorJar = await signIn(host, operator.email)
+    const write = (path: string, body: unknown) => req(host, path, { jar: operatorJar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify(body) })
+    const enrolled = await write("/api/auth/two-factor/enable", { password: PW })
+    expect(enrolled.status).toBe(200)
+    const enrollment = await enrolled.json()
+    const encoded = new URL(enrollment.totpURI).searchParams.get("secret")!
+    const key = Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
+    otp = (period = Math.floor(Date.now() / 30_000)) => {
+      const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+      const digest = createHmac("sha1", key).update(counter).digest()
+      return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+    }
+    const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+    const verified = await req(host, "/api/auth/two-factor/verify-totp", {
+      jar: operatorJar, method: "POST", headers: { ...json(0), origin: `http://${host}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code: otp() }),
+    })
+    expect(verified.status).toBe(200)
+  }, 120_000)
+  afterAll(async () => {
+    const errors: unknown[] = []
+    const attempt = async (fn: () => Promise<unknown>) => { try { await fn() } catch (e) { errors.push(e) } }
+    for (const id of createdUsers) await attempt(() => cleanupUser(id))
+    if (pin && ceilingCaptured) await attempt(() => cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)])))) as Promise<unknown>)
+    for (const row of ownerRestoreArmed ? savedOwners : []) await attempt(() => qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`, [row.id, pin, row.userId, row.role, row.createdAt]))
+    if (errors.length) throw new AggregateError(errors, "F2A teardown failed")
+  })
+  const used = new Set<string>()
+  const fresh = async () => {
+    const deadline = performance.now() + 65_000
+    while (performance.now() < deadline) {
+      const period = Math.floor(Date.now() / 30_000), code = otp(period)
+      if (!used.has(code)) { used.add(code); return code }
+      await Bun.sleep(Math.max(1, (period + 1) * 30_000 - Date.now()))
+    }
+    throw new Error("No fresh fixture TOTP within 65 seconds")
+  }
+  const clearOwners = async () => qaRepair(`delete from member where "organizationId"=$1 and exists (select 1 from unnest(string_to_array(role,',')) r where r='platform_owner')`, [pin])
+  afterEach(async () => { await clearOwners() })
+
+  test("a platform admin still cannot suspend an owner", async () => {
+    const owner = await usableOwner("owner-protected", "passkey")
+    await signIn(host, owner.email)
+    await expectSession(owner.id)
+    const before = await probe([owner.id])
+    const r = await req(host, `/v1/engine/users/${owner.id}`, {
+      jar: operatorJar, method: "PATCH", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ suspended: true, method: "totp", code: await fresh() }),
+    })
+    expect([r.status, (await r.json()).code]).toEqual([403, "protected_user"])
+    expect(await probe([owner.id])).toEqual(before)
+  }, 90_000)
+
+  test("passkey delete refuses one usable owner going to zero and allows an owner with another factor", async () => {
+    const owner = await usableOwner("owner-passkey", "passkey")
+    const jar = await signIn(host, owner.email)
+    const del = () => req(host, "/api/auth/passkey/delete-passkey", { jar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ id: owner.factorId }) })
+    const before = await probe([owner.id])
+    const refused = await del()
+    expect([refused.status, (await refused.clone().json()).code]).toEqual([409, "owner_invariant"])
+    expect((await q(`select id from passkey where id=$1`, [owner.factorId])).length).toBe(1)
+    expect(await probe([owner.id])).toEqual(before)
+    await totp(owner.id)
+    const allowed = await del()
+    expect([allowed.status, (await q(`select id from passkey where id=$1`, [owner.factorId])).length]).toEqual([200, 0])
+  }, 90_000)
+
+  test("IdP unlink refuses every platform owner and allows a non-owner", async () => {
+    const owner = await usableOwner("owner-unlink", "passkey")
+    const accountId = randomUUID()
+    await qa(`insert into account(id,"userId","providerId","accountId","createdAt","updatedAt") values($1,$2,'authentik',$3,now(),now())`, [accountId, owner.id, randomUUID()])
+    const jar = await signIn(host, owner.email)
+    const unlink = (jar: Jar, account: string) => req(host, "/api/auth/unlink-account", { jar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ accountId: account }) })
+    const before = await probe([owner.id])
+    const refused = await unlink(jar, accountId)
+    expect([refused.status, (await refused.clone().json()).code]).toEqual([409, "owner_invariant"])
+    expect((await q(`select id from account where id=$1`, [accountId])).length).toBe(1)
+    expect(await probe([owner.id])).toEqual(before)
+    const plain = await user("plain-unlink"), plainAccount = randomUUID()
+    await qa(`insert into account(id,"userId","providerId","accountId","createdAt","updatedAt") values($1,$2,'authentik',$3,now(),now())`, [plainAccount, plain.id, randomUUID()])
+    const plainJar = await signIn(host, plain.email)
+    const allowed = await unlink(plainJar, plainAccount)
+    expect([allowed.status, (await q(`select id from account where id=$1`, [plainAccount])).length]).toEqual([200, 0])
+  }, 90_000)
+
+  test("platform owner addition allows two going to three and refuses three going to four", async () => {
+    await usableOwner("owner-c")
+    await usableOwner("owner-d")
+    const third = await user("owner-candidate-3"), fourth = await user("owner-candidate-4")
+    await signIn(host, third.email)
+    await signIn(host, fourth.email)
+    await expectSession(third.id)
+    await expectSession(fourth.id)
+    expect((await ownerRows()).length).toBe(2)
+    const added = await cli("member", "noovoleum", third.email, "platform_owner")
+    expect(added).not.toBe("")
+    expect((await ownerRows()).length).toBe(3)
+    const before = await probe([fourth.id])
+    await expect(cli("member", "noovoleum", fourth.email, "platform_owner")).rejects.toThrow("owner_invariant")
+    expect((await ownerRows()).length).toBe(3)
+    expect(await memberOf(fourth.id)).toEqual([])
+    expect(await probe([fourth.id])).toEqual(before)
+  }, 120_000)
+
+  test("canonical owner text is counted", async () => {
+    await usableOwner("owner-canonical-a")
+    await usableOwner("owner-canonical-b")
+    const canonical = await user("owner-canonical-c")
+    await cli("member", "noovoleum", canonical.email, "platform_owner")
+    expect((await memberOf(canonical.id))[0]?.role).toBe("platform_owner")
+    expect((await ownerRows()).length).toBe(3)
+  }, 90_000)
+
+  test("direct SQL ban as the runtime role refuses one going to zero and allows two going to one", async () => {
+    const first = await usableOwner("owner-sql-a", "passkey")
+    await signIn(host, first.email)
+    await expectSession(first.id)
+    const runtime = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    const ban = async (id: string) => {
+      const c = await runtime.connect()
+      try {
+        await c.query("begin")
+        await c.query("select set_config('noov.actor','test:runtime',true)")
+        await c.query(`update "user" set banned=true,"banExpires"=null where id=$1`, [id])
+        await c.query("commit")
+        return null
+      } catch (e) { await c.query("rollback").catch(() => {}); return e as Error } finally { c.release() }
+    }
+    const banned = async (id: string) => (await q<{ banned: boolean }>(`select coalesce(banned,false) banned from "user" where id=$1`, [id]))[0]!.banned
+    try {
+      const before = await probe([first.id])
+      const refused = await ban(first.id)
+      expect((refused as pg.DatabaseError | null)?.code).toBe("NO001")
+      expect(await banned(first.id)).toBe(false)
+      expect(await probe([first.id])).toEqual(before)
+      await usableOwner("owner-sql-b", "passkey")
+      expect(await ban(first.id)).toBeNull()
+      expect(await banned(first.id)).toBe(true)
+    } finally { await runtime.end(); await clearOwners() }
+  }, 90_000)
+
+  test("repeatable-read deletion of different owners' last factors serializes and preserves one usable owner", async () => {
+    const a = await usableOwner("owner-race-a", "passkey"), b = await usableOwner("owner-race-b", "passkey")
+    let one: pg.PoolClient | undefined, two: pg.PoolClient | undefined
+    try {
+      one = await db.connect()
+      try { two = await db.connect() } catch (e) { one.release(); one = undefined; throw e }
+      for (const c of [one, two]) {
+        await c.query("begin isolation level repeatable read")
+        await c.query("select set_config('noov.actor','test:race',true)")
+      }
+      const firstDelete = one.query(`delete from passkey where id=$1`, [b.factorId])
+      const secondDelete = two.query(`delete from passkey where id=$1`, [a.factorId])
+      await firstDelete
+      const commit = async (client: pg.PoolClient, targetFactor: string, write: Promise<unknown>) => {
+        const writeError = await write.then(() => null).catch((e) => e as pg.DatabaseError)
+        if (writeError) return { targetFactor, status: "refused", code: writeError.code ?? null }
+        try { await client.query("commit"); return { targetFactor, status: "committed", code: null as string | null } }
+        catch (e) { return { targetFactor, status: "refused", code: (e as pg.DatabaseError).code ?? null } }
+      }
+      const outcomes = await Promise.all([commit(one, b.factorId, firstDelete), commit(two, a.factorId, secondDelete)])
+      expect(outcomes.map((o) => o.status)).toContain("committed")
+      expect(outcomes.filter((o) => o.status === "committed")).toHaveLength(1)
+      const refused = outcomes.find((o) => o.status === "refused")
+      expect(refused).toBeDefined()
+      expect(["NO001", "40001"]).toContain(refused!.code)
+      const surviving = await q<{ id: string }>(`select id from passkey where id=any($1)`, [[a.factorId, b.factorId]])
+      expect(surviving.map((r) => r.id)).toEqual([refused!.targetFactor])
+      expect(await q(`select id from audit_event where tbl='passkey' and op='DELETE' and row_id=$1`, [refused!.targetFactor])).toEqual([])
+    } finally {
+      for (const client of [one, two]) {
+        if (!client) continue
+        let discard = false
+        try { await client.query("rollback") } catch { discard = true }
+        client.release(discard)
+      }
+    }
+  }, 90_000)
+
+  test("member UPDATE evaluates both sides: moving the sole usable owner out is refused, moving with another owner succeeds", async () => {
+    const tenantId = randomUUID()
+    await qa(`insert into organization (id, name, slug, "createdAt", kind, status) values ($1,$2,$3,now(),'unit','active')`, [tenantId, `F2A tenant ${hex}`, `f2a-${hex}`])
+    const sole = await usableOwner("owner-move-sole", "passkey")
+    const [membership] = await memberOf(sole.id)
+    const refused = await qa(`update member set "organizationId"=$2 where id=$1`, [membership!.id, tenantId]).catch((e) => e)
+    expect((refused as pg.DatabaseError).code).toBe("NO001")
+    expect((await q<{ organizationId: string }>(`select "organizationId" from member where id=$1`, [membership!.id]))[0]!.organizationId).toBe(pin)
+    await usableOwner("owner-move-second", "passkey")
+    await qa(`update member set "organizationId"=$2 where id=$1`, [membership!.id, tenantId])
+    expect((await q<{ organizationId: string }>(`select "organizationId" from member where id=$1`, [membership!.id]))[0]!.organizationId).toBe(tenantId)
+  }, 90_000)
+
+  test("factor UPDATE evaluates both owners: reassignment away from the sole usable owner is refused", async () => {
+    const owner = await usableOwner("owner-reassign", "passkey"), plain = await user("plain-reassign")
+    const refused = await qa(`update passkey set "userId"=$2 where id=$1`, [owner.factorId, plain.id]).catch((e) => e)
+    expect((refused as pg.DatabaseError).code).toBe("NO001")
+    expect((await q<{ userId: string }>(`select "userId" from passkey where id=$1`, [owner.factorId]))[0]!.userId).toBe(owner.id)
+    await usableOwner("owner-reassign-second", "passkey")
+    await qa(`update passkey set "userId"=$2 where id=$1`, [owner.factorId, plain.id])
+    expect((await q<{ userId: string }>(`select "userId" from passkey where id=$1`, [owner.factorId]))[0]!.userId).toBe(plain.id)
+  }, 90_000)
+
+  test("owner handoff races candidate factor deletion at read committed and repeatable read", async () => {
+    for (const isolation of ["read committed", "repeatable read"]) {
+      const owner = await usableOwner(`owner-handoff-${isolation === "read committed" ? "rc" : "rr"}`, "passkey")
+      const candidate = await user(`candidate-handoff-${isolation === "read committed" ? "rc" : "rr"}`)
+      const factorId = await passkey(candidate.id)
+      const [ownerMembership] = await memberOf(owner.id)
+      const membershipId = randomUUID()
+      let handoff: pg.PoolClient | undefined, factorDelete: pg.PoolClient | undefined
+      try {
+        handoff = await db.connect()
+        try { factorDelete = await db.connect() } catch (e) { handoff.release(); handoff = undefined; throw e }
+        for (const c of [handoff, factorDelete]) {
+          await c.query(`begin isolation level ${isolation}`)
+          await c.query("select set_config('noov.actor','test:handoff',true)")
+        }
+        await handoff.query(`delete from member where id=$1`, [ownerMembership!.id])
+        await handoff.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [membershipId, pin, candidate.id])
+        const candidateDelete = factorDelete.query(`delete from passkey where id=$1`, [factorId])
+        const handoffWrites = Promise.resolve()
+        const commit = async (client: pg.PoolClient, kind: string, write: Promise<unknown>) => {
+          const writeError = await write.then(() => null).catch((e) => e as pg.DatabaseError)
+          if (writeError) return { kind, status: "refused", code: writeError.code ?? null }
+          try { await client.query("commit"); return { kind, status: "committed", code: null as string | null } }
+          catch (e) { return { kind, status: "refused", code: (e as pg.DatabaseError).code ?? null } }
+        }
+        const outcomes = await Promise.all([commit(handoff, "handoff", handoffWrites), commit(factorDelete, "factor", candidateDelete)])
+        expect(outcomes.filter((o) => o.status === "committed")).toHaveLength(1)
+        expect(outcomes.find((o) => o.kind === "handoff")?.status).toBe("committed")
+        const refused = outcomes.find((o) => o.kind === "factor")
+        expect(refused?.status).toBe("refused")
+        expect(["NO001", "40001"]).toContain(refused!.code)
+        expect((await q<{ owners: number; usable: number }>(`select owners,usable from noov_count_platform_owners($1)`, [pin]))[0]!.usable).toBeGreaterThanOrEqual(1)
+      } finally {
+        for (const client of [handoff, factorDelete]) {
+          if (!client) continue
+          let discard = false
+          try { await client.query("rollback") } catch { discard = true }
+          client.release(discard)
+        }
+        await clearOwners()
+      }
+    }
+  }, 120_000)
+
+  test("factor-first owner handoff races serialize at read committed, repeatable read, and serializable", async () => {
+    for (const isolation of ["read committed", "repeatable read", "serializable"]) {
+      const tag = isolation === "read committed" ? "rc" : isolation === "repeatable read" ? "rr" : "ser"
+      const owner = await usableOwner(`owner-factor-first-${tag}`, "passkey")
+      const candidate = await user(`candidate-factor-first-${tag}`)
+      const factorId = await passkey(candidate.id)
+      const [ownerMembership] = await memberOf(owner.id)
+      let handoff: pg.PoolClient | undefined, factorDelete: pg.PoolClient | undefined
+      try {
+        factorDelete = await db.connect()
+        try { handoff = await db.connect() } catch (e) { factorDelete.release(); factorDelete = undefined; throw e }
+        for (const c of [factorDelete, handoff]) {
+          await c.query(`begin isolation level ${isolation}`)
+          await c.query("select set_config('noov.actor','test:factor-first',true)")
+        }
+        const factorPid = (await factorDelete.query<{pid: number}>("select pg_backend_pid() pid")).rows[0]!.pid
+        const handoffPid = (await handoff.query<{pid: number}>("select pg_backend_pid() pid")).rows[0]!.pid
+        const factorWrite = factorDelete.query(`delete from passkey where id=$1`, [factorId])
+        await factorWrite
+        const handoffWrites = (async () => {
+          await handoff!.query(`delete from member where id=$1`, [ownerMembership!.id])
+          await handoff!.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, candidate.id])
+        })()
+        const deadline = performance.now() + 5_000
+        for (;;) {
+          const blocked = await q(`select 1 from pg_stat_activity where pid=$1 and $2=any(pg_blocking_pids(pid))`, [handoffPid, factorPid])
+          if (blocked.length) break
+          if (performance.now() >= deadline) throw new Error("handoff did not queue behind the candidate factor writer")
+          await Bun.sleep(10)
+        }
+        const commit = async (client: pg.PoolClient, kind: string, write: Promise<unknown>) => {
+          const writeError = await write.then(() => null).catch((e) => e as pg.DatabaseError)
+          if (writeError) return { kind, status: "refused", code: writeError.code ?? null }
+          try { await client.query("commit"); return { kind, status: "committed", code: null as string | null } }
+          catch (e) { return { kind, status: "refused", code: (e as pg.DatabaseError).code ?? null } }
+        }
+        const outcomes = await Promise.all([commit(factorDelete, "factor", factorWrite), commit(handoff, "handoff", handoffWrites)])
+        expect(outcomes.filter((o) => o.status === "committed")).toHaveLength(1)
+        expect(outcomes.find((o) => o.kind === "factor")?.status).toBe("committed")
+        const refused = outcomes.find((o) => o.kind === "handoff")
+        expect(refused?.status).toBe("refused")
+        expect(["NO001", "40001"]).toContain(refused!.code)
+        expect((await q<{ owners: number; usable: number }>(`select owners,usable from noov_count_platform_owners($1)`, [pin]))[0]!.usable).toBeGreaterThanOrEqual(1)
+      } finally {
+        for (const client of [handoff, factorDelete]) {
+          if (!client) continue
+          let discard = false
+          try { await client.query("rollback") } catch { discard = true }
+          client.release(discard)
+        }
+        await clearOwners()
+      }
+    }
+  }, 120_000)
+
+  test("fence-first factor writes cannot deadlock the engine fence-then-factor order", async () => {
+    const owner = await usableOwner("owner-lock-order")
+    let engineOrder: pg.PoolClient | undefined, writer: pg.PoolClient | undefined
+    try {
+      engineOrder = await db.connect()
+      try { writer = await db.connect() } catch (e) { engineOrder.release(); engineOrder = undefined; throw e }
+      await engineOrder.query("begin")
+      await engineOrder.query("select revision from acl_revision where one for update")
+      await writer.query("begin")
+      await writer.query("select set_config('noov.actor','test:lock-order',true)")
+      const enginePid = (await engineOrder.query<{pid: number}>("select pg_backend_pid() pid")).rows[0]!.pid
+      const writerPid = (await writer.query<{pid: number}>("select pg_backend_pid() pid")).rows[0]!.pid
+      const deletion = writer.query(`delete from "twoFactor" where "userId"=$1`, [owner.id]).then(() => "deleted").catch((e) => e)
+      const deadline = performance.now() + 5_000
+      for (;;) {
+        const blocked = await q(`select 1 from pg_stat_activity where pid=$1 and $2=any(pg_blocking_pids(pid))`, [writerPid, enginePid])
+        if (blocked.length) break
+        if (performance.now() >= deadline) throw new Error("factor writer did not queue behind the engine fence holder")
+        await Bun.sleep(10)
+      }
+      const share = await engineOrder.query(`select id from "twoFactor" where "userId"=$1 for share`, [owner.id]).then((r) => r.rowCount).catch((e) => e as pg.DatabaseError)
+      expect(share).toBe(1)
+      await engineOrder.query("commit")
+      const outcome = await deletion
+      expect((outcome as pg.DatabaseError)?.code).not.toBe("40P01")
+      const writeCommit = await writer.query("commit").then(() => null).catch((e) => e as pg.DatabaseError)
+      expect(writeCommit?.code).toBe("NO001")
+    } finally {
+      for (const client of [engineOrder, writer]) {
+        if (!client) continue
+        let discard = false
+        try { await client.query("rollback") } catch { discard = true }
+        client.release(discard)
+      }
+    }
+  }, 90_000)
+
+  test("flag-only loss refuses the sole TOTP owner and flag-only repair arms the latch", async () => {
+    const owner = await usableOwner("owner-flag")
+    const [latchBefore] = await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`)
+    const runtime = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    const flag = async (value: boolean) => {
+      const c = await runtime.connect()
+      try {
+        await c.query("begin")
+        await c.query("select set_config('noov.actor','test:runtime',true)")
+        await c.query(`update "user" set "twoFactorEnabled"=$2 where id=$1`, [owner.id, value])
+        await c.query("commit")
+        return null
+      } catch (e) { await c.query("rollback").catch(() => {}); return e as pg.DatabaseError } finally { c.release() }
+    }
+    try {
+      expect((await flag(false))?.code).toBe("NO001")
+      expect((await q<{ enabled: boolean }>(`select "twoFactorEnabled" enabled from "user" where id=$1`, [owner.id]))[0]!.enabled).toBe(true)
+      await qaRepair(`update noov_platform set owner_enrolled=false where one`)
+      await qa(`update "user" set "twoFactorEnabled"=false where id=$1`, [owner.id])
+      expect(await flag(true)).toBeNull()
+      expect((await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`))[0]!.owner_enrolled).toBe(true)
+    } finally {
+      await qaRepair(`update noov_platform set owner_enrolled=$1 where one`, [latchBefore!.owner_enrolled])
+      await runtime.end()
+    }
+  }, 90_000)
+
+  test("a stale IdP link and a wrong credential accountId never count as the primary method", async () => {
+    const owner = await user("owner-stale-idp")
+    const factorId = await passkey(owner.id)
+    await totp(owner.id)
+    await qa(`update account set "accountId"=$2 where "userId"=$1 and "providerId"='credential'`, [owner.id, randomUUID()])
+    await qa(`insert into account(id,"userId","providerId","accountId","createdAt","updatedAt") values($1,$2,'authentik',$3,now(),now())`, [randomUUID(), owner.id, randomUUID()])
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, owner.id])
+    const refused = await qa(`delete from passkey where id=$1`, [factorId]).catch((e) => e)
+    expect((refused as pg.DatabaseError).code).toBe("NO001")
+    expect((await q(`select id from passkey where id=$1`, [factorId])).length).toBe(1)
+
+    await clearOwners()
+    const wrong = await user("owner-wrong-accountid")
+    await totp(wrong.id)
+    await qa(`update account set "accountId"=$2 where "userId"=$1 and "providerId"='credential'`, [wrong.id, randomUUID()])
+    const insert = await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, wrong.id]).catch((e) => e)
+    expect((insert as pg.DatabaseError).code).toBe("NO001")
+    expect(await memberOf(wrong.id)).toEqual([])
+  }, 90_000)
+
+  test("the revision singleton is protected and its absence fails an owner-factor delete closed", async () => {
+    expect((await q<{ insert: boolean; delete: boolean }>(`select has_table_privilege($1,'public.acl_revision','INSERT') insert, has_table_privilege($1,'public.acl_revision','DELETE') delete`, [APP_ROLE]))[0]).toEqual({ insert: false, delete: false })
+    const runtime = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    const runtimeDelete = await runtime.connect().then(async (c) => {
+      try {
+        await c.query("begin")
+        await c.query("select set_config('noov.actor','test:runtime',true)")
+        await c.query(`delete from acl_revision where one`)
+        await c.query("commit")
+        return null
+      } catch (e) { await c.query("rollback").catch(() => {}); return e as pg.DatabaseError } finally { c.release() }
+    })
+    await runtime.end()
+    expect(runtimeDelete?.code).toBe("42501")
+    const owner = await usableOwner("owner-missing-fence", "passkey")
+    await usableOwner("owner-missing-fence-control", "passkey")
+    const [fence] = await q<{ revision: number }>(`select revision from acl_revision where one`)
+    await qaRepair(`delete from acl_revision where one`)
+    try {
+      const refused = await qa(`delete from passkey where id=$1`, [owner.factorId]).catch((e) => e)
+      expect((refused as pg.DatabaseError).code).toBe("NO001")
+      expect((await q(`select id from passkey where id=$1`, [owner.factorId])).length).toBe(1)
+    } finally {
+      await qaRepair(`insert into acl_revision values(true,$1) on conflict(one) do nothing`, [fence!.revision])
+    }
+  }, 90_000)
+
+  test("the canonical role CHECK rejects locale-sensitive whitespace byte-for-byte", async () => {
+    const bom = await user("owner-bom"), tabbed = await user("owner-tabbed")
+    for (const [u, role] of [[bom, "\ufeffplatform_owner"], [tabbed, "\tplatform_owner"]] as const) {
+      const refused = await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), pin, u.id, role]).catch((e) => e)
+      expect((refused as pg.DatabaseError).code).toBe("23514")
+      expect((refused as pg.DatabaseError).constraint).toBe("member_role_canonical")
+      expect(await memberOf(u.id)).toEqual([])
+    }
+  }, 90_000)
+
+  test("deleting the last primary method of a TOTP-only owner is refused, while token refresh columns update", async () => {
+    const owner = await usableOwner("owner-primary")
+    const [account] = await q<{ id: string }>(`select id from account where "userId"=$1 and "providerId"='credential'`, [owner.id])
+    expect(account).toBeDefined()
+    const refused = await qa(`delete from account where id=$1`, [account!.id]).catch((e) => e)
+    expect((refused as pg.DatabaseError).code).toBe("NO001")
+    expect((await q(`select id from account where id=$1`, [account!.id])).length).toBe(1)
+    await qaRepair(`update "user" set "twoFactorEnabled"=false where id=$1`, [owner.id])
+    try {
+      await qa(`update account set "accessToken"='refreshed',"refreshToken"='refreshed',"accessTokenExpiresAt"=now(),"refreshTokenExpiresAt"=now() where id=$1`, [account!.id])
+      const predicateWrite = await qa(`update account set password=password where id=$1`, [account!.id]).catch((e) => e)
+      expect((predicateWrite as pg.DatabaseError).code).toBe("NO001")
+    } finally {
+      await qaRepair(`update "user" set "twoFactorEnabled"=true where id=$1`, [owner.id])
+    }
+  }, 90_000)
+
+  test("legacy role migration drops non-canonical tokens without manufacturing identity", async () => {
+    const broken = await user("role-platform-broken"), mixed = await user("role-mixed"), whitespace = await user("role-whitespace")
+    await qaRepair(`alter table member drop constraint member_role_canonical`)
+    try {
+      await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_ owner',now())`, [randomUUID(), pin, broken.id])
+      await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'admin,platf orm_owner',now())`, [randomUUID(), pin, mixed.id])
+      await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,' \t ',now())`, [randomUUID(), pin, whitespace.id])
+      const eventsBefore = (await q<{ n: number }>(`select count(*)::int n from audit_event`))[0]!.n
+      await cli("migrate")
+      expect((await memberOf(broken.id))[0]?.role).toBe("member")
+      expect((await memberOf(mixed.id))[0]?.role).toBe("admin")
+      expect((await memberOf(whitespace.id))[0]?.role).toBe("member")
+      const eventsAfter = (await q<{ n: number }>(`select count(*)::int n from audit_event`))[0]!.n
+      await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
+      expect((await q<{ n: number }>(`select count(*)::int n from audit_event`))[0]!.n).toBe(eventsAfter)
+      expect(eventsAfter).toBeGreaterThan(eventsBefore)
+    } finally {
+      await qaRepair(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [broken.id, mixed.id, whitespace.id]])
+      await qaRepair(`do $$ begin if not exists(select 1 from pg_constraint where conname='member_role_canonical' and conrelid='public.member'::regclass) then alter table public.member add constraint member_role_canonical check(role ~ '^[a-z][a-z0-9_-]{0,63}(,[a-z][a-z0-9_-]{0,63})*$'); end if; end $$`)
+    }
+  }, 90_000)
+
+  test("migration refuses an existing over-cap platform owner set", async () => {
+    const owners = [await user("cap-owner-a"), await user("cap-owner-b"), await user("cap-owner-c"), await user("cap-owner-d")]
+    for (const u of owners) await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, u.id])
+    await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow("over-cap")
+  }, 90_000)
+
+  test("an empty credential password does not count as usable evidence", async () => {
+    await clearOwners()
+    const u = await user("owner-empty-password")
+    await totp(u.id)
+    await qa(`update account set password='' where "userId"=$1 and "providerId"='credential'`, [u.id])
+    const insert = await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, u.id]).catch((e) => e)
+    expect((insert as pg.DatabaseError).code).toBe("NO001")
+    expect(await memberOf(u.id)).toEqual([])
+  }, 90_000)
+
+  test("migration preflights tenant owner loss before dropping non-canonical tokens", async () => {
+    const tenantId = randomUUID(), u = await user("tenant-legacy-owner")
+    await qa(`insert into organization (id, name, slug, "createdAt", kind, status) values ($1,$2,$3,now(),'unit','active')`, [tenantId, `F2A tenant legacy ${hex}`, `f2a-legacy-${hex}`])
+    await qaRepair(`alter table member drop constraint member_role_canonical`)
+    try {
+      for (const legacy of [" owner ", "\towner", "owner\n", "Owner"]) {
+        await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), tenantId, u.id, legacy])
+        await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow(tenantId)
+        expect((await q<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [tenantId, u.id]))[0]!.role).toBe(legacy)
+        await qaRepair(`delete from member where "organizationId"=$1`, [tenantId])
+      }
+    } finally {
+      await qaRepair(`delete from member where "organizationId"=$1`, [tenantId])
+      await qaRepair(`delete from organization where id=$1`, [tenantId])
+      await qaRepair(`do $$ begin if not exists(select 1 from pg_constraint where conname='member_role_canonical' and conrelid='public.member'::regclass) then alter table public.member add constraint member_role_canonical check(role ~ '^[a-z][a-z0-9_-]{0,63}(,[a-z][a-z0-9_-]{0,63})*$'); end if; end $$`)
+    }
+  }, 90_000)
+
+  test("migration backfill and protective DDL commit atomically", async () => {
+    const database = `owner_mig_${randomBytes(8).toString("hex")}`
+    const url = new URL(DB)
+    url.pathname = `/${database}`
+    const migration = { DATABASE_URL: url.href, RUN_MIGRATIONS: "1" }
+    await db.query(`create database ${database}`)
+    const scratch = new pg.Pool({ connectionString: url.href })
+    const write = async (sql: string, values: unknown[] = []) => {
+      const c = await scratch.connect()
+      try {
+        await c.query("begin")
+        await c.query("select set_config('noov.actor','test:fixture',true)")
+        const r = await c.query(sql, values)
+        await c.query("commit")
+        return r
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    }
+    try {
+      const userId = await sh([NODE, "dist/server/server/cli.js", "user", "migration-atomic@noov.test", "Migration Atomic"], migration)
+      const tenantId = randomUUID()
+      await write(`insert into organization (id, name, slug, "createdAt", kind, status) values ($1,$2,$3,now(),'unit','active')`, [tenantId, "Migration atomic", `migration-atomic-${randomBytes(4).toString("hex")}`])
+      await write(`alter table member drop constraint member_role_canonical`)
+      await write(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'custom role',now())`, [randomUUID(), tenantId, userId])
+      await scratch.query(`drop function if exists public.noov_invalidate() cascade`)
+      await scratch.query(`create function public.noov_invalidate() returns integer language sql as $$ select 1 $$`)
+      await expect(sh([NODE, "dist/server/server/cli.js", "migrate"], migration)).rejects.toThrow("cannot change return type")
+      expect((await scratch.query<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [tenantId, userId])).rows[0]!.role).toBe("custom role")
+    } finally {
+      await scratch.end()
+      await db.query(`drop database ${database}`)
+    }
+  }, 120_000)
+
+  test("migration initializes the enrollment latch when a usable owner already exists", async () => {
+    await usableOwner("owner-latch-init", "passkey")
+    const [latchBefore] = await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`)
+    await qaRepair(`update noov_platform set owner_enrolled=false where one`)
+    try {
+      await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
+      expect((await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`))[0]!.owner_enrolled).toBe(true)
+    } finally {
+      await qaRepair(`update noov_platform set owner_enrolled=$1 where one`, [latchBefore!.owner_enrolled])
+    }
+  }, 90_000)
+
+  test("the runtime role cannot update the owner enrollment latch and the trigger function is security definer", async () => {
+    expect((await q<{ update: boolean }>(`select has_table_privilege($1,'public.noov_platform','UPDATE') update`, [APP_ROLE]))[0]!.update).toBe(false)
+    expect((await q<{ definer: boolean }>(`select prosecdef definer from pg_proc where proname='noov_assert_platform_owners'`))[0]!.definer).toBe(true)
+  }, 90_000)
+
+  test("verified plus pending TOTP rows do not count as MFA evidence", async () => {
+    const u = await user("owner-two-totp")
+    await qa(`insert into "twoFactor"(id,secret,"backupCodes","userId",verified) values($1,'fixture','fixture',$2,true)`, [randomUUID(), u.id])
+    await qa(`insert into "twoFactor"(id,secret,"backupCodes","userId",verified) values($1,'fixture','fixture',$2,false)`, [randomUUID(), u.id])
+    await qa(`update "user" set "twoFactorEnabled"=true where id=$1`, [u.id])
+    const before = await probe([u.id])
+    await expect(qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, u.id])).rejects.toThrow("owner_invariant")
+    expect(await memberOf(u.id)).toEqual([])
+    expect(await probe([u.id])).toEqual(before)
+  }, 90_000)
+})
+
+describe("F9 registry refresh: staged periodic pull, apply confirmations and trust boundary", () => {
+  const host = () => new URL(ORIGIN).host
+  const ceilingOf = async (org: string) => {
+    const rows = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [org])
+    const map: Record<string, string[]> = {}
+    for (const r of rows) (map[r.resource] ??= []).push(r.action)
+    return JSON.stringify(map)
+  }
+  const makeAdmin = async (label: string) => {
+    const suffix = randomBytes(5).toString("hex")
+    const email = `f9-${label}-${suffix}@noovoleum.test`
+    await cli("user", email, `F9 ${label}`)
+    await cli("member", "noovoleum", email, "member")
+    await qa(`update member m set role='platform_admin' from "user" u where u.id=m."userId" and u.email=$1 and m."organizationId"=(select org_id from noov_platform)`, [email])
+    return signIn(host(), email)
+  }
+  const engine = (jar: Jar, app: string, path = "", method = "GET", body?: unknown, extra: Record<string, string> = {}) =>
+    req(host(), `/v1/engine/apps/${app}${path}`, { jar, method, headers: { ...json(0), origin: ORIGIN, ...extra }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+  const detail = async (jar: Jar, app: string) => {
+    const r = await engine(jar, app)
+    expect(r.status).toBe(200)
+    return r.json()
+  }
+  const catalog = async (jar: Jar, app: string) => ((await (await req(host(), "/v1/apps", { jar })).json()) as { app: string; permissions: string[] }[]).find((x) => x.app === app)?.permissions ?? []
+  const manifest = (v: number, actions: string[], description = "Operate the box") => ({ manifest_version: v, display_name: "Registry fixture", permissions: { box: { actions, description } } })
+  const hashOf = (body: unknown) => createHash("sha256").update(JSON.stringify(body)).digest("hex")
+  const waitFor = async (what: string, probe: () => Promise<boolean>, ms = 7000) => {
+    for (let n = 0; n * 50 < ms; n++) {
+      if (await probe()) return
+      await Bun.sleep(50)
+    }
+    throw new Error(`timed out waiting for ${what}`)
+  }
+  const hits = async () => {
+    try { return (await Bun.file(`${REG_DIR}/hits`).text()).split("\n").filter(Boolean).length } catch { return 0 }
+  }
+
+  test("pull stages a diff, apply needs removal confirmation, errors and staleness are visible, unsafe sources refuse", async () => {
+    const platform = await ORG("noovoleum"), savedCeiling = await ceilingOf(platform)
+    const jar = await makeAdmin("stage")
+    const app = `f9reg${randomBytes(4).toString("hex")}`
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+      const created = JSON.parse(await cli("app", "create", app, "--audience", `https://${app}.test`, "--registry-url", REG_SOURCE))
+      expect(created.client_id).toBeTruthy()
+      for (const bad of ["http://registry.test/.well-known/permissions.json", `${REG_SOURCE}?q=1`, `${REG_SOURCE}#frag`, REG_SOURCE.replace("permissions.json", "other.json"), "https://169.254.169.254/.well-known/permissions.json", "https://unpinned.test/.well-known/permissions.json"]) {
+        const refused = await engine(jar, app, "", "PATCH", { registry_url: bad })
+        expect([refused.status, (await refused.json()).code]).toEqual([400, "unsafe_registry"])
+      }
+
+      const first = manifest(1, ["read", "write"])
+      await registryMode("ok", first)
+      expect((await detail(jar, app)).registry_diff ?? null).toBe(null)
+      let r = await engine(jar, app, "/pull", "POST", {})
+      expect(r.status).toBe(200)
+      let d = await detail(jar, app)
+      expect(d.registry_hash).toBe(hashOf(first))
+      expect(d.registry_error).toBe(null)
+      expect(d.registry_stale).toBe(false)
+      expect(d.registry_diff).toMatchObject({ current_version: null, candidate_version: 1, added: [`${app}:box:read`, `${app}:box:write`], changed: [], removed: [] })
+      expect(await catalog(jar, app)).toEqual([]) // staging never applies by itself
+
+      r = await engine(jar, app, "/pull/apply", "POST", { candidate_hash: d.registry_hash, base_etag: d.registry_diff.base_etag })
+      expect(r.status).toBe(200)
+      expect((await r.json()).etag).toEqual(expect.any(String))
+      d = await detail(jar, app)
+      expect(d.registry_diff).toBe(null)
+      expect(await catalog(jar, app)).toEqual([`${app}:box:read`, `${app}:box:write`])
+
+      const second = { ...manifest(2, ["read", "export"], "Read boxes differently") }
+      await registryMode("ok", second)
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      d = await detail(jar, app)
+      expect(d.registry_diff).toMatchObject({ current_version: 1, candidate_version: 2, added: [`${app}:box:export`], changed: [`${app}:box:read`], removed: [`${app}:box:write`] })
+      expect(await catalog(jar, app)).toEqual([`${app}:box:read`, `${app}:box:write`])
+      for (const body of [{ candidate_hash: d.registry_hash, base_etag: d.registry_diff.base_etag }, { candidate_hash: d.registry_hash, base_etag: d.registry_diff.base_etag, confirm_removals: [] }]) {
+        r = await engine(jar, app, "/pull/apply", "POST", body)
+        expect([r.status, (await r.json()).code]).toEqual([409, "removal_unconfirmed"])
+        expect(await catalog(jar, app)).toEqual([`${app}:box:read`, `${app}:box:write`])
+        expect((await detail(jar, app)).registry_diff).toMatchObject({ removed: [`${app}:box:write`] })
+      }
+      r = await engine(jar, app, "/pull/apply", "POST", { candidate_hash: d.registry_hash, base_etag: d.registry_diff.base_etag, confirm_removals: [`${app}:box:write`] })
+      expect(r.status).toBe(200)
+      expect((await catalog(jar, app)).sort()).toEqual([`${app}:box:export`, `${app}:box:read`])
+
+      const third = manifest(3, ["read", "write", "export"])
+      await registryMode("ok", third)
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      d = await detail(jar, app)
+      expect(d.registry_diff.added).toContain(`${app}:box:write`)
+      expect(d.registry_diff.restores).toEqual([`${app}:box:write`])
+      r = await engine(jar, app, "/pull/apply", "POST", { candidate_hash: d.registry_hash, base_etag: d.registry_diff.base_etag })
+      expect([r.status, (await r.json()).code]).toEqual([409, "restore_unconfirmed"])
+      r = await engine(jar, app, "/pull/apply", "POST", { candidate_hash: d.registry_hash, base_etag: d.registry_diff.base_etag, confirm_restores: [`${app}:box:write`] })
+      expect(r.status).toBe(200)
+
+      // Pulling the bytes already applied records freshness but does not re-stage an empty review; the manual pull itself is audited.
+      const manualAudits = async () => (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='registry.pull' and detail->>'app'=$1`, [app]))[0]!.n
+      const beforeManualPull = await manualAudits()
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      expect(await manualAudits()).toBe(beforeManualPull + 1)
+      expect((await detail(jar, app)).registry_diff).toBe(null)
+
+      const successfulHash = (await detail(jar, app)).registry_hash
+      await registryMode("redirect", third)
+      r = await engine(jar, app, "/pull", "POST", {})
+      expect([r.status, (await r.json()).code]).toEqual([400, "registry_response"])
+      d = await detail(jar, app)
+      expect([d.registry_error, d.registry_hash]).toEqual(["registry_response", successfulHash])
+      expect((await catalog(jar, app)).sort()).toEqual([`${app}:box:export`, `${app}:box:read`, `${app}:box:write`])
+      await qa(`update acl_registry set fetched_at = clock_timestamp() - interval '3 hours' where app=$1`, [app])
+      d = await detail(jar, app)
+      expect(d.registry_stale).toBe(true)
+      const list = await (await engine(jar, "")).json() as { items: { app: string; registry_stale: boolean; registry_error: string | null }[] }
+      expect(list.items.find((x) => x.app === app)).toMatchObject({ registry_stale: true, registry_error: "registry_response" })
+    } finally {
+      await qa(`update acl_app set registry_url=null where app=$1`, [app])
+      await cli("ceiling", "noovoleum", savedCeiling)
+      await registryMode("ok", {})
+    }
+  }, 30000)
+
+  test("staged detail reads do not consume extra pool connections", async () => {
+    const platform = await ORG("noovoleum"), savedCeiling = await ceilingOf(platform)
+    const jar = await makeAdmin("pool")
+    const app = `f9pool${randomBytes(4).toString("hex")}`
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+      await cli("app", "create", app, "--audience", `https://${app}.test`, "--registry-url", REG_SOURCE)
+      await registryMode("ok", manifest(40, ["read"]))
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      const started = Date.now()
+      const [reads, me] = await Promise.all([
+        Promise.all([...Array(4)].map(() => detail(jar, app))),
+        req(host(), "/v1/me", { jar }),
+      ])
+      expect(reads.every((d) => d.registry_diff?.candidate_version === 40)).toBe(true)
+      expect(me.status).toBe(200)
+      expect(Date.now() - started).toBeLessThan(5000)
+    } finally {
+      await qa(`update acl_app set registry_url=null where app=$1`, [app])
+      await cli("ceiling", "noovoleum", savedCeiling)
+      await registryMode("ok", {})
+    }
+  }, 15000)
+
+  test("review binding, write conflicts, pull lock, control characters, redaction and reader-only access", async () => {
+    const platform = await ORG("noovoleum"), savedCeiling = await ceilingOf(platform)
+    const jar = await makeAdmin("bind")
+    const app = `f9bind${randomBytes(4).toString("hex")}`
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+      const created = JSON.parse(await cli("app", "create", app, "--audience", `https://${app}.test`, "--registry-url", REG_SOURCE))
+      const firstBody = manifest(50, ["read"])
+      await registryMode("ok", firstBody)
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      const first = await detail(jar, app)
+      const secondBody = manifest(51, ["read", "export"], "Changed box access")
+      await registryMode("ok", secondBody)
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      const second = await detail(jar, app)
+      let r = await engine(jar, app, "/pull/apply", "POST", { candidate_hash: first.registry_hash, base_etag: first.registry_diff.base_etag })
+      expect([r.status, (await r.json()).code]).toEqual([409, "staged_candidate_stale"])
+      r = await engine(jar, app, "/pull/apply", "POST", { candidate_hash: second.registry_hash, base_etag: "bogus-reviewed-base" })
+      expect([r.status, (await r.json()).code]).toEqual([409, "staged_candidate_stale"])
+
+      // An independently held advisory lease refuses the pull; after the holder disconnects, the same pull succeeds.
+      const holder = new pg.Client({ connectionString: DB })
+      await holder.connect()
+      try {
+        await holder.query(`select pg_advisory_lock(hashtext($1))`, [`registry-pull:${app}`])
+        r = await engine(jar, app, "/pull", "POST", {})
+        expect([r.status, (await r.json()).code]).toEqual([409, "registry_pull_in_progress"])
+      } finally { await holder.end() }
+      r = await engine(jar, app, "/pull", "POST", {})
+      expect(r.status).toBe(200)
+
+      // A direct higher-version write invalidates the previously reviewed staged candidate without changing it silently.
+      const t = await token({ id: created.client_id, secret: created.client_secret }, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
+      expect(t.status).toBe(200)
+      const directBody = { manifest_version: 53, display_name: "Direct fixture", permissions: { box: { actions: ["read", "sync"], description: "Direct write" } } }
+      const headers = { ...json(0), authorization: `Bearer ${t.body.access_token}` }
+      const put = await req(host(), `/v1/apps/${app}`, { method: "PUT", headers: { ...headers, "if-none-match": "*" }, body: JSON.stringify(directBody) })
+      expect(put.status).toBe(200)
+      r = await engine(jar, app, "/pull/apply", "POST", { candidate_hash: second.registry_hash, base_etag: second.registry_diff.base_etag })
+      expect(r.status).toBe(409)
+      expect((await catalog(jar, app)).sort()).toEqual([`${app}:box:read`, `${app}:box:sync`])
+
+      // Control characters are input-validation failures before the database write, not database errors.
+      await registryMode("ok", { manifest_version: 54, display_name: "Bad\u0000name", permissions: { box: { actions: ["read"], description: "bad\u0001description" } } })
+      r = await engine(jar, app, "/pull", "POST", {})
+      expect([r.status, (await r.json()).code]).toEqual([400, "registry_json"])
+      expect((await detail(jar, app)).registry_error).toBe("registry_json")
+      // The projection never carries the raw candidate or its body fields, only the computed diff.
+      const rawKeys = ["candidate", "registry_candidate", "manifest_version", "permissions"]
+      const shown = await detail(jar, app)
+      for (const k of rawKeys) expect(Object.keys(shown)).not.toContain(k)
+      const list = await engine(jar, "")
+      expect(list.status).toBe(200)
+      const listed = ((await list.json()) as { items: Record<string, unknown>[] }).items.find((x) => x.app === app)!
+      for (const k of rawKeys) expect(Object.keys(listed)).not.toContain(k)
+
+      // A platform auditor can review registry state but cannot fetch or apply it.
+      const suffix = randomBytes(5).toString("hex")
+      const email = `f9-reader-${suffix}@noovoleum.test`
+      await cli("user", email, "F9 reader")
+      await cli("member", "noovoleum", email, "member")
+      await qa(`update member m set role='platform_auditor' from "user" u where u.id=m."userId" and u.email=$1 and m."organizationId"=$2`, [email, platform])
+      const reader = await signIn(host(), email)
+      expect((await engine(reader, app)).status).toBe(200)
+      expect((await engine(reader, app, "/pull", "POST", {})).status).toBe(403)
+      expect((await engine(reader, app, "/pull/apply", "POST", { candidate_hash: second.registry_hash, base_etag: null })).status).toBe(403)
+    } finally {
+      await qa(`update acl_app set registry_url=null where app=$1`, [app])
+      await cli("ceiling", "noovoleum", savedCeiling)
+      await registryMode("ok", {})
+    }
+  }, 30000)
+
+  test("periodic refresh is jittered single-flight, stages without applying, and a failure keeps the last candidate and catalog", async () => {
+    const platform = await ORG("noovoleum"), savedCeiling = await ceilingOf(platform)
+    const jar = await makeAdmin("periodic")
+    const app = `f9per${randomBytes(4).toString("hex")}`
+    const port = PORT + 7500
+    const first = manifest(10, ["read"])
+    const second = manifest(11, ["read", "export"])
+    const refresh = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), REGISTRY_REFRESH: "on", REGISTRY_REFRESH_INTERVAL_MS: "120" }, stdout: "ignore", stderr: "inherit" })
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+      for (let n = 0; ; n++) {
+        if (await fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok).catch(() => false)) break
+        if (n > 120 || refresh.exitCode !== null) throw new Error("registry refresh server did not start")
+        await Bun.sleep(100)
+      }
+      await registryMode("ok", first)
+      await cli("app", "create", app, "--audience", `https://${app}.test`, "--registry-url", REG_SOURCE)
+      const auditCount = async () => (await q<{ n: number }>(`select count(*)::int n from acl_audit where what in ('registry.pull','registry.pull_error') and detail->>'app'=$1`, [app]))[0]!.n
+      await waitFor("periodic staged candidate", async () => (await q(`select hash from acl_registry where app=$1 and candidate is not null`, [app]))[0]?.hash === hashOf(first))
+      expect(await auditCount()).toBe(1)
+      expect(await catalog(jar, app)).toEqual([])
+      let row = (await q(`select hash, error, fetched_at is not null fetched, candidate is not null staged from acl_registry where app=$1`, [app]))[0]
+      expect(row).toMatchObject({ hash: hashOf(first), error: null, fetched: true, staged: true })
+
+      const beforeSlow = await hits()
+      await registryMode("slow", second)
+      await waitFor("the first slow periodic fetch", async () => await hits() > beforeSlow)
+      await Bun.sleep(300)
+      expect(await hits()).toBe(beforeSlow + 1) // interval ticks queue behind the in-flight fetch instead of overlapping it
+      await waitFor("slow periodic candidate", async () => (await q(`select hash from acl_registry where app=$1`, [app]))[0]?.hash === hashOf(second))
+      expect(await auditCount()).toBe(2)
+      await Bun.sleep(300)
+      expect(await auditCount()).toBe(2) // unchanged periodic bytes only refresh fetched_at; they do not append audit noise
+      row = (await q(`select hash, error, candidate is not null staged from acl_registry where app=$1`, [app]))[0]
+      expect(row).toMatchObject({ hash: hashOf(second), error: null, staged: true })
+      expect(await catalog(jar, app)).toEqual([])
+
+      await registryMode("redirect", second)
+      await waitFor("periodic error status", async () => (await q(`select error from acl_registry where app=$1`, [app]))[0]?.error === "registry_response")
+      // Baseline after the error is visible: a slow successful fetch can no longer commit in between.
+      const fetchedBeforeError = (await q<{ fetched_at: string }>(`select fetched_at from acl_registry where app=$1`, [app]))[0]!.fetched_at
+      expect(await auditCount()).toBe(3)
+      await Bun.sleep(300)
+      expect(await auditCount()).toBe(3) // a repeated unchanged error state is not re-audited
+      row = (await q(`select hash, error, fetched_at, candidate is not null staged from acl_registry where app=$1`, [app]))[0]
+      expect(row).toMatchObject({ hash: hashOf(second), error: "registry_response", fetched_at: fetchedBeforeError, staged: true })
+      expect(await catalog(jar, app)).toEqual([])
+
+      // Recovery from an error is audited once, then unchanged ticks are quiet again.
+      await registryMode("ok", second)
+      await waitFor("periodic recovery", async () => (await q(`select error from acl_registry where app=$1`, [app]))[0]?.error === null)
+      expect(await auditCount()).toBe(4)
+      await Bun.sleep(300)
+      expect(await auditCount()).toBe(4)
+    } finally {
+      refresh.kill()
+      await cli("ceiling", "noovoleum", savedCeiling)
+      await registryMode("ok", {})
+    }
+  }, 30000)
+
+  test("r2 invalid registry documents are recorded as errors and never staged", async () => {
+    const platform = await ORG("noovoleum"), savedCeiling = await ceilingOf(platform)
+    const jar = await makeAdmin("invalid")
+    const app = `f9inv${randomBytes(4).toString("hex")}`
+    const state = async () => (await q<{ hash: string; candidate: unknown; error: string | null }>(`select hash, candidate, error from acl_registry where app=$1`, [app]))[0]!
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+      await cli("app", "create", app, "--audience", `https://${app}.test`, "--registry-url", REG_SOURCE)
+      const good = manifest(1, ["read"])
+      await registryMode("ok", good)
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      const before = await state()
+      expect([before.hash, before.error]).toEqual([hashOf(good), null])
+      // No applied manifest yet: an invalid document must not replace the staged candidate.
+      for (const invalid of [{ ...good, manifest_version: "2" }, { ...good, unexpected: 1 }, {}, { ...good, display_name: "Bad\u0007name" }, { ...good, display_name: "Lone \ud800 surrogate" },
+        // r3 CR: each resource component is legal, but `${app}:${resource}:read` exceeds the 128-byte catalog limit apply enforces.
+        { ...good, permissions: { [Array.from({ length: 4 }, (_, i) => `${"abcd"[i]}${"x".repeat(31)}`).join(".")]: { actions: ["read"] } } }]) {
+        await registryMode("ok", invalid)
+        const r = await engine(jar, app, "/pull", "POST", {})
+        expect([r.status, (await r.json()).code]).toEqual([400, "registry_json"])
+        expect(await state()).toEqual({ ...before, error: "registry_json" })
+        const d = await detail(jar, app)
+        expect([d.registry_error, d.registry_hash, d.registry_diff?.candidate_version]).toEqual(["registry_json", hashOf(good), 1])
+        const list = await engine(jar, "")
+        expect(list.status).toBe(200)
+        expect(((await list.json()).items as { app: string; registry_error: string | null }[]).find((x) => x.app === app)?.registry_error).toBe("registry_json")
+      }
+      // With an applied manifest the error is recorded too, and the catalog stays as applied.
+      await registryMode("ok", good)
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      const d = await detail(jar, app)
+      expect((await engine(jar, app, "/pull/apply", "POST", { candidate_hash: d.registry_hash, base_etag: d.registry_diff.base_etag })).status).toBe(200)
+      await registryMode("ok", { ...manifest(2, ["read", "write"]), manifest_version: "2" })
+      const r = await engine(jar, app, "/pull", "POST", {})
+      expect([r.status, (await r.json()).code]).toEqual([400, "registry_json"])
+      expect((await state()).error).toBe("registry_json")
+      expect((await detail(jar, app)).registry_error).toBe("registry_json")
+      expect(await catalog(jar, app)).toEqual([`${app}:box:read`])
+    } finally {
+      await qa(`update acl_app set registry_url=null where app=$1`, [app])
+      await cli("ceiling", "noovoleum", savedCeiling)
+      await registryMode("ok", {})
+    }
+  }, 30000)
+
+  test("r2 stored manifests the older validator accepted stay readable, re-registrable and refreshable", async () => {
+    const platform = await ORG("noovoleum"), savedCeiling = await ceilingOf(platform)
+    const jar = await makeAdmin("legacy")
+    const app = `f9leg${randomBytes(4).toString("hex")}`
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+      const created = JSON.parse(await cli("app", "create", app, "--audience", `https://${app}.test`, "--registry-url", REG_SOURCE))
+      const t = await token({ id: created.client_id, secret: created.client_secret }, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
+      expect(t.status).toBe(200)
+      const headers = { ...json(0), authorization: `Bearer ${t.body.access_token}` }
+      const put = (body: unknown, extra: Record<string, string>) => req(host(), `/v1/apps/${app}`, { method: "PUT", headers: { ...headers, ...extra }, body: JSON.stringify(body) })
+      expect((await put(manifest(5, ["read"]), { "if-none-match": "*" })).status).toBe(200)
+      // What main's validator stored: a multi-line description.
+      await qa(`update acl_app set manifest = jsonb_set(manifest, '{permissions,box,description}', to_jsonb($2::text)) where app=$1`, [app, "Line one\nLine two"])
+      const got = await req(host(), `/v1/apps/${app}`, { headers })
+      expect(got.status).toBe(200)
+      const etag = got.headers.get("etag")!
+      expect((await got.json()).permissions.box.description).toBe("Line one\nLine two")
+      expect((await detail(jar, app)).manifest_permissions.box.description).toBe("Line one\nLine two")
+      expect((await engine(jar, app, "/custom-permissions", "PUT", { permissions: { reports: { actions: ["read"] } } })).status).toBe(200)
+      await registryMode("ok", manifest(6, ["read"]))
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      expect((await detail(jar, app)).registry_diff).toMatchObject({ current_version: 5, candidate_version: 6, changed: [`${app}:box:read`] })
+      let r = await put(manifest(7, ["read"]), { "if-match": etag })
+      expect(r.status).toBe(200)
+      // New input is still refused at the boundary: control characters and lone surrogates.
+      const next = r.headers.get("etag")!
+      for (const display_name of ["Bad\u0001name", "Lone \ud800 surrogate"]) {
+        r = await put({ ...manifest(8, ["read"]), display_name }, { "if-match": next })
+        expect([r.status, (await r.json()).code]).toEqual([400, "invalid_request"])
+      }
+      for (const description of ["tab\there", "Lone \udfff surrogate"]) {
+        r = await engine(jar, app, "/custom-permissions", "PUT", { permissions: { reports: { actions: ["read"], description } } })
+        expect([r.status, (await r.json()).code]).toEqual([400, "invalid_request"])
+      }
+    } finally {
+      await qa(`update acl_app set registry_url=null where app=$1`, [app])
+      await cli("ceiling", "noovoleum", savedCeiling)
+      await registryMode("ok", {})
+    }
+  }, 30000)
+
+  test("r2 stale staging base, changed descriptions, raw-candidate absence and pull lock release", async () => {
+    const platform = await ORG("noovoleum"), savedCeiling = await ceilingOf(platform)
+    const jar = await makeAdmin("stale")
+    const app = `f9stale${randomBytes(4).toString("hex")}`
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+      const created = JSON.parse(await cli("app", "create", app, "--audience", `https://${app}.test`, "--registry-url", REG_SOURCE))
+      await registryMode("ok", manifest(60, ["read", "write"]))
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      let d = await detail(jar, app)
+      expect((await engine(jar, app, "/pull/apply", "POST", { candidate_hash: d.registry_hash, base_etag: d.registry_diff.base_etag })).status).toBe(200)
+      await registryMode("ok", { ...manifest(61, ["read", "write"], "Read and write boxes"), display_name: "Registry fixture two" })
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      // The stage path released its advisory lock: a fresh session takes it, and the next pull is not refused.
+      const probe = new pg.Client({ connectionString: DB })
+      await probe.connect()
+      try {
+        expect((await probe.query(`select pg_try_advisory_lock(hashtext($1)) locked`, [`registry-pull:${app}`])).rows[0].locked).toBe(true)
+      } finally { await probe.end() }
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      d = await detail(jar, app)
+      expect(d.registry_diff).toMatchObject({ stale: false, display_name_changed: true, candidate_display_name: "Registry fixture two",
+        changed: [`${app}:box:read`, `${app}:box:write`],
+        changed_descriptions: [{ permission: `${app}:box:read`, current: "Operate the box", candidate: "Read and write boxes" },
+          { permission: `${app}:box:write`, current: "Operate the box", candidate: "Read and write boxes" }] })
+      const rawKeys = ["candidate", "registry_candidate", "manifest_version", "permissions"]
+      for (const k of rawKeys) expect(Object.keys(d)).not.toContain(k)
+
+      // A direct write moves the live base: the review says stale instead of offering an Apply that is always refused.
+      const t = await token({ id: created.client_id, secret: created.client_secret }, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
+      const headers = { ...json(0), authorization: `Bearer ${t.body.access_token}` }
+      const current = await req(host(), `/v1/apps/${app}`, { headers })
+      const put = await req(host(), `/v1/apps/${app}`, { method: "PUT", headers: { ...headers, "if-match": current.headers.get("etag")! }, body: JSON.stringify({ ...manifest(62, ["read", "sync"]), confirm_removals: [`${app}:box:write`] }) })
+      expect(put.status).toBe(200)
+      const after = await detail(jar, app)
+      expect(after.registry_diff).toMatchObject({ stale: true, current_version: 62, candidate_version: 61 })
+      expect(after.registry_diff.base_etag).not.toBe(d.registry_diff.base_etag)
+      const list = await (await engine(jar, "")).json() as { items: { app: string; registry_diff: { stale: boolean } | null }[] }
+      expect(list.items.find((x) => x.app === app)?.registry_diff?.stale).toBe(true)
+      // Even with the current base, the stored staging base refuses the apply.
+      const r = await engine(jar, app, "/pull/apply", "POST", { candidate_hash: after.registry_hash, base_etag: after.registry_diff.base_etag, confirm_removals: [`${app}:box:sync`] })
+      expect([r.status, (await r.json()).code]).toEqual([409, "staged_candidate_stale"])
+      expect((await catalog(jar, app)).sort()).toEqual([`${app}:box:read`, `${app}:box:sync`])
+      // Pulling again re-bases the same bytes on the live manifest.
+      expect((await engine(jar, app, "/pull", "POST", {})).status).toBe(200)
+      expect((await detail(jar, app)).registry_diff.stale).toBe(false)
+      // r3 CR: a manifest permission an admin also holds as custom stays in the catalog after apply, so it is not "removed".
+      expect((await engine(jar, app, "/custom-permissions", "PUT", { permissions: { box: { actions: ["sync"] } } })).status).toBe(200)
+      expect((await detail(jar, app)).registry_diff.removed).toEqual([])
+    } finally {
+      await qa(`update acl_app set registry_url=null where app=$1`, [app])
+      await cli("ceiling", "noovoleum", savedCeiling)
+      await registryMode("ok", {})
+    }
+  }, 30000)
+
+  test("r3 the due-apps query locks acl_app before acl_registry, so a tick cannot deadlock a concurrent migrate()", async () => {
+    const { DUE_APPS_SQL } = await import("../server/registry.ts")
+    let migration: pg.PoolClient | undefined, tick: pg.PoolClient | undefined
+    try {
+      migration = await db.connect()
+      try { tick = await db.connect() } catch (e) { migration.release(); migration = undefined; throw e }
+      // migrate() order: acl_app exclusive first (its ALTERs), acl_registry later (AUDIT_TRIGGERS).
+      await migration.query("begin")
+      await migration.query("set local lock_timeout = '5s'")
+      await migration.query("lock table acl_app in access exclusive mode")
+      const migrationPid = (await migration.query<{ pid: number }>("select pg_backend_pid() pid")).rows[0]!.pid
+      const tickPid = (await tick.query<{ pid: number }>("select pg_backend_pid() pid")).rows[0]!.pid
+      const due = tick.query(DUE_APPS_SQL, [100]).then((r) => r.rowCount).catch((e) => e as pg.DatabaseError)
+      const deadline = performance.now() + 5_000
+      for (;;) {
+        if ((await q(`select 1 from pg_stat_activity where pid=$1 and $2=any(pg_blocking_pids(pid))`, [tickPid, migrationPid])).length) break
+        if (performance.now() >= deadline) throw new Error("due-apps query did not queue behind the acl_app holder")
+        await Bun.sleep(10)
+      }
+      // With the reverse FROM order the tick already holds acl_registry here and this lock deadlocks (40P01).
+      const second = await migration.query("lock table acl_registry in access exclusive mode").then(() => null).catch((e) => e as pg.DatabaseError)
+      expect(second?.code).toBeUndefined()
+      await migration.query("commit")
+      const rows = await due
+      expect(typeof rows).toBe("number")
+    } finally {
+      for (const client of [migration, tick]) {
+        if (!client) continue
+        let discard = false
+        try { await client.query("rollback") } catch { discard = true }
+        client.release(discard)
+      }
+    }
+  }, 30000)
 })
 
 describe("F3E system keys", () => {

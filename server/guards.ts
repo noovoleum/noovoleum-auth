@@ -17,7 +17,7 @@ import { restoreMagicOffer } from "./magic-link.ts"
 // must agree with the one getSignedCookie/getSession make (review r1 B3).
 import { parseCookies } from "better-call"
 import { activeUser, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
-import { chains, orgAccess, pathCeiling, roleGuard, platformOrgId } from "./acl.ts"
+import { chains, orgAccess, pathCeiling, roleGuard, platformOrgId, roleTokens } from "./acl.ts"
 import { issuer, jwks, origin } from "./keys.ts"
 
 const sha = (v: string) => createHash("sha256").update(v).digest("base64url") // = provider defaultHasher (utils:451)
@@ -232,13 +232,13 @@ async function freshEnough(q: Record<string, unknown>, secret: string, sessionId
   return !(q.noov_max_age !== undefined && !(Number.isFinite(age) && age <= Number(q.noov_max_age) * 1000))
 }
 
-/** databaseHooks.verification.create.before: C11 "satisfied max_age bound kept to code issuance". The provider builds the
- *  code row from the admitted session (authTime = its createdAt) and the signed query, then calls this hook; a row carrying
- *  noov_max_age is written HERE and the adapter create is skipped (`false`, with-hooks.mjs:17). The insert is conditional
- *  on the deadline, evaluated by the database inside the statement, i.e. after any pool or table-lock wait (r3); the hook
+/** C11 "satisfied max_age bound kept to code issuance". The provider builds the code row from the admitted session
+ *  (authTime = its createdAt) and the signed query, then the internal adapter calls this seam; a row carrying
+ *  noov_max_age is written HERE and the internal-adapter seam reports that row as created. The insert is conditional
+ *  on the deadline, evaluated by the database inside the statement, i.e. after any pool or table-lock wait (r3); it
  *  reads the policy fields with JS JSON.parse, so unrelated query text (state, nonce) can never affect it (r4 N3). No row
  *  written becomes login_required plus one attempt row, no code. ponytail: DB clock vs the app-written authTime (NTP skew). */
-export async function codeIssuance(data: Record<string, unknown>, ctx: any): Promise<false | void> {
+export async function codeIssuance(data: Record<string, unknown>, ctx: any): Promise<true | void> {
   let v: any
   try { v = JSON.parse(String(data.value)) } catch { return }
   if (v?.type !== "authorization_code" || v.query?.noov_max_age === undefined) return
@@ -260,7 +260,7 @@ export async function codeIssuance(data: Record<string, unknown>, ctx: any): Pro
       const r = await c.query(`insert into verification (id, identifier, value, "expiresAt", "createdAt", "updatedAt")
         select $1, $2, $3, $4, $5, $6 where ${ok} returning ${ok} as ok`,
         [randomUUID(), data.identifier, data.value, data.expiresAt, data.createdAt, data.updatedAt, String(v.authTime), String(v.query.noov_max_age)])
-      if (r.rows[0]?.ok === true) { await c.query("commit"); return false } // stored; the provider's own create is skipped
+      if (r.rows[0]?.ok === true) { await c.query("commit"); return true }
       await c.query("rollback")
     } catch (e) {
       failed ??= e
@@ -427,13 +427,15 @@ async function tokenGuard(ctx: Ctx) {
 
 // ---- §3.6 reserved platform_* roles, platform org pinned by id (M7) -----------------------------------------------
 const ROLE_NAME = /^[a-z][a-z0-9_-]{0,63}$/
-const roleList = (r: unknown) => (Array.isArray(r) ? r : [r]).flatMap((x) => String(x ?? "").split(",")).map((s) => s.trim()).filter(Boolean)
+const roleList = (r: unknown) => (Array.isArray(r) ? r : [r]).flatMap((x) => roleTokens(String(x ?? "")))
 const reserved = (roles: string[]) => roles.some((r) => r.toLowerCase().startsWith("platform_"))
 const forbidden = (message: string) => new APIError("FORBIDDEN", { message })
 
 const isPlatformOrg = async (orgId: string | undefined | null) => !!orgId && orgId === (await platformOrgId())
 
-/** Shared write boundary for every role a member/invitation can receive. platform_* roles exist only in the platform org,
+/** Stored member roles are a byte-exact comma-separated canonical-token grammar (server/engine-store.ts member_role_canonical);
+ *  readers split on commas without trimming, so this guard intentionally treats whitespace as part of a token rather than repairing it.
+ *  Shared write boundary for every role a member/invitation can receive. platform_* roles exist only in the platform org,
  *  and only the platform admin path (system actor: CLI now, /v1/admin later with auth:platform.staff:manage + step-up)
  *  assigns them; native session routes on the platform org are locked anyway (N2: no role-name shortcut). */
 export async function assertAssignable(orgId: string | undefined, roles: string[]) {
@@ -478,7 +480,10 @@ async function roleNameGuard(ctx: Ctx) {
     if (reserved(names)) throw forbidden("reserved_role: platform_* roles are defined in code")
   }
   if (ctx.path === "/organization/update-member-role" || ctx.path === "/organization/invite-member") {
-    await assertAssignable(orgId, roleList(body.role))
+    // Raw admission splits without dropping empty segments: "a,", ",a", "a,,b" and ["a",""] are refused here, not at the CHECK.
+    const roles = (Array.isArray(body.role) ? body.role : [body.role]).flatMap((x) => String(x ?? "").split(","))
+    if (!roles.length || roles.some((role) => !ROLE_NAME.test(role))) throw new APIError("BAD_REQUEST", { message: "role outside canonical comma-token grammar" })
+    await assertAssignable(orgId, roles)
   }
 }
 
@@ -585,6 +590,8 @@ export async function evaluate(userId: string, audience: string, org: string, pe
  *  it. Other linked accounts unlink as before. */
 async function keepCredential(c: Ctx) {
   const uid = actorCtx.getStore()?.userId // the session the bridge already validated, read-only
+  if (uid && await one(`select 1 from member m join noov_platform p on p.org_id=m."organizationId" where m."userId"=$1 and exists(select 1 from unnest(string_to_array(m.role,',')) r where r='platform_owner')`, [uid]))
+    throw new APIError("CONFLICT", { code: "owner_invariant", message: "owner_invariant" })
   if (uid && typeof c.body?.accountId === "string" && await one(`select 1 from account where id=$1 and "userId"=$2 and "providerId"='credential'`, [c.body.accountId, uid])) {
     throw new APIError("FORBIDDEN", { code: "credential_unlink_refused", message: "The password sign-in of this account cannot be removed." })
   }

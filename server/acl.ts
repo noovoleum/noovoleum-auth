@@ -4,7 +4,7 @@ import { createAccessControl } from "better-auth/plugins/access"
 import { defaultStatements, ownerAc, adminAc, memberAc } from "better-auth/plugins/organization/access"
 import { createHash } from "node:crypto"
 import { APIError, getSessionFromCtx } from "better-auth/api"
-import { activeUser, actorCtx, pool, readSnapshot, type Reader } from "./db.ts"
+import { activeUser, actorCtx, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { migrateEngine } from "./engine-store.ts"
 import { ManifestError } from "./manifest-error.ts"
 
@@ -26,6 +26,9 @@ export const roles = {
   member: ac.newRole({ ...memberAc.statements } as never),
 }
 const builtin = new Set(Object.keys(defaultStatements))
+/** Canonical stored member roles: comma-separated exact tokens. Input validation rejects whitespace before storage. */
+// Stored roles use exact comma splitting: admission never repairs whitespace or case, and readers never trim tokens.
+export const roleTokens = (role: string) => role.split(",").filter(Boolean)
 
 // ---- platform org + platform roles (CONSOLE §0, M7/B1) -------------------------------------------------------------
 /** Platform roles are code constants: their exact permission strings, never organizationRole rows. */
@@ -38,6 +41,16 @@ export const PLATFORM_ROLES: Record<string, string[]> = {
   platform_support: ["auth:user:read", "auth:org:read", "auth:invitation:resend", "auth:session:revoke"],
 }
 PLATFORM_ROLES.platform_owner = [...new Set(["auth:platform.staff:manage", ...Object.values(PLATFORM_ROLES).flat()])].sort()
+/** CONSOLE §1: the application precheck uses the same SQL usability predicate as the deferred database trigger;
+ *  the trigger remains the final serialized authority at commit. */
+export async function assertPlatformOwners(c: Reader) {
+  const pin = await platformOrgId(c)
+  if (!pin) throw new ManifestError(409, "owner_invariant")
+  await c.query(`select id from organization where id=$1 for update`, [pin])
+  const { rows: [count] } = await c.query<{ owners: number; usable: number }>(`select owners,usable from noov_count_platform_owners($1)`, [pin])
+  const { rows: [state] } = await c.query<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`)
+  if ((count?.owners ?? 0) > 3 || (state?.owner_enrolled && (count?.usable ?? 0) < 1)) throw new ManifestError(409, "owner_invariant")
+}
 /** The platform org is pinned by immutable id (one-row config written at bootstrap), never by slug. */
 // The pin is write-once (runtime role has no write grant), so a found id is cached; absence never is (N1).
 let platformId: string | undefined
@@ -86,7 +99,10 @@ export async function requirePlatformOrg() {
 }
 
 export async function migrate() {
-  await pool.query(`
+  const client = await pool.connect()
+  try {
+    await client.query("begin")
+    await client.query(`
     create table if not exists acl_app (app text primary key, audience text unique not null, updated_at timestamptz not null default now());
     create table if not exists acl_permission (app text not null references acl_app on delete cascade, resource text not null, action text not null, primary key (resource, action));
     create table if not exists acl_org_ceiling (org_id text not null, resource text not null, action text not null, primary key (org_id, resource, action));
@@ -179,17 +195,23 @@ export async function migrate() {
       end if;
     end $$;
     revoke all on function public.noov_write_signing_key(text,text,jsonb,text,integer) from public;`)
-  await migrateEngine()
-  await pool.query(AUDIT_TRIGGERS)
+    await asActor({ actor: "system:migration", op: "db.migrate" }, () => migrateEngine(client))
+    await client.query(AUDIT_TRIGGERS)
   // System-owned capabilities are code-defined, never an application-supplied manifest.
-  await pool.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin])
-  for (const p of PLATFORM_ROLES.platform_owner!) await pool.query(`insert into acl_permission(app,resource,action) values('auth',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
-  // §3.4 org tree columns (Better Auth additionalFields, input: false): DB defaults + backfill for pre-existing rows.
-  await pool.query(`alter table organization alter column kind set default 'partner', alter column status set default 'active'`)
-  await pool.query(`update organization set kind = 'partner' where kind is null`)
-  await pool.query(`update organization set status = 'active' where status is null`)
-  await pool.query(`update organization set kind = 'platform' where id = (select org_id from noov_platform) and kind is distinct from 'platform'`)
-  await pool.query(`update "organizationRole" set "appliesToDescendants" = false where "appliesToDescendants" is null`)
+    await client.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin])
+    for (const p of PLATFORM_ROLES.platform_owner!) await client.query(`insert into acl_permission(app,resource,action) values('auth',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
+    // §3.4 org tree columns (Better Auth additionalFields, input: false): DB defaults + backfill for pre-existing rows.
+    await client.query(`alter table organization alter column kind set default 'partner', alter column status set default 'active'`)
+    await client.query(`update organization set kind = 'partner' where kind is null`)
+    await client.query(`update organization set status = 'active' where status is null`)
+    await client.query(`update organization set kind = 'platform' where id = (select org_id from noov_platform) and kind is distinct from 'platform'`)
+    await client.query(`update "organizationRole" set "appliesToDescendants" = false where "appliesToDescendants" is null`)
+    await grantRuntime(client)
+    await client.query("commit")
+  } catch (e) {
+    await client.query("rollback").catch(() => {})
+    throw e
+  } finally { client.release() }
 }
 
 // CONSOLE §4.2: the change and its audit row commit together, by construction. The actor/op come from the
@@ -199,7 +221,7 @@ const AUDITED: Record<string, "privileged" | "open"> = {
   organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthResource: "privileged",
   oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", noov_platform: "privileged",
   acl_template: "privileged", acl_attachment: "privileged",
-  acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged",
+  acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged", acl_registry: "privileged",
   passkey: "open",
 }
 const AUDIT_TRIGGERS = `
@@ -242,16 +264,17 @@ const AUDIT_TRIGGERS = `
  *  that runs migrate(); audit_event is INSERT/SELECT only. Signing keys are read-only to the runtime (review B1: JWKS
  *  publishes every stored row, so an INSERT grant would let runtime SQL authority add a trusted key); only the
  *  migration role writes them (bootstrap in migrate, `cli key rotate`). No-op when the runtime role IS the migration role (dev). */
-export async function grantRuntime() {
+export async function grantRuntime(c: Reader = pool) {
   const role = process.env.APP_DB_ROLE
   if (!role) return
   if (!/^[a-z_][a-z0-9_]{0,62}$/.test(role)) throw new Error("APP_DB_ROLE: bad role name")
-  await pool.query(`
+  await c.query(`
     grant usage on schema public to ${role};
     grant select, insert, update, delete on all tables in schema public to ${role};
     grant usage, select on all sequences in schema public to ${role};
     grant execute on function public.noov_write_signing_key(text,text,jsonb,text,integer) to ${role};
     revoke update, delete, truncate on audit_event, acl_audit, acl_change from ${role};
+    revoke insert, delete, truncate on acl_revision from ${role};
     revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa, noov_schema_version from ${role};`)
 }
 
@@ -279,6 +302,10 @@ const etag = (m: Manifest) => `"${createHash("sha256").update(JSON.stringify(m))
 const manifestPerms = (app: string, p: Manifest["permissions"]) => Object.entries(p).flatMap(([r, x]) => x.actions.map((a) => `${app}:${r}:${a}`)).sort()
 const union = (...lists: string[][]) => [...new Set(lists.flat())].sort()
 const bad = (): never => { throw new ManifestError(400, "invalid_request", "invalid manifest") }
+/** Incoming-input boundary only (fetched documents, registrations, custom permissions): C0/DEL controls and lone surrogates
+ * (jsonb refuses them). Stored manifests are never re-validated with this, so rows the older validator accepted stay readable. */
+export const unsafeText = (v: unknown): boolean => typeof v === "string" ? [...v].some((ch) => { const n = ch.codePointAt(0)!; return n < 32 || n === 127 || (n >= 0xd800 && n <= 0xdfff) })
+  : Array.isArray(v) ? v.some(unsafeText) : object(v) && Object.entries(v).some(([k, x]) => unsafeText(k) || unsafeText(x))
 const checkConfirmations = (body: Record<string, unknown>) => {
   for (const k of ["confirm_removals", "confirm_restores"]) if (k in body && (!Array.isArray(body[k]) || !(body[k] as unknown[]).every((p) => typeof p === "string"))) bad()
 }
@@ -300,6 +327,39 @@ function normalizeManifest(body: unknown, previous?: Manifest | null): Manifest 
   checkConfirmations(body)
   return { manifest_version: Number(body.manifest_version), display_name: body.display_name, permissions: normalizePermissions(body.permissions, previous?.permissions) }
 }
+export const manifestEtag = (m: unknown) => etag(normalizeManifest(m))
+/** True when a fetched candidate would normalize to exactly the manifest already applied. */
+export function manifestEquivalent(currentBody: unknown, candidateBody: unknown) {
+  if (!currentBody) return false
+  const current = normalizeManifest(currentBody)
+  return etag(current) === etag(normalizeManifest(candidateBody, current))
+}
+/** Validate a remotely fetched manifest without accepting operator-only confirmation fields from it. */
+export function validateManifest(app: string, body: unknown) {
+  if (!object(body) || "confirm_removals" in body || "confirm_restores" in body) return bad()
+  // Same full-identifier limit storeManifest enforces at apply: never stage a candidate apply must refuse.
+  if (manifestPerms(app, normalizeManifest(body).permissions).some((p) => p.length > 128)) bad()
+}
+export type RegistryDiff = { current_version: number | null; candidate_version: number; base_etag: string | null; display_name_changed: boolean; candidate_display_name: string
+  added: string[]; changed: string[]; changed_descriptions: { permission: string; current: string; candidate: string }[]; removed: string[]; restores: string[] }
+/** Permission-level diff shown before a staged registry candidate is applied. */
+/** `custom` permissions survive apply (catalog = manifest ∪ custom), so they are never reported as removed. */
+export function manifestDiff(app: string, currentBody: unknown, candidateBody: unknown, tombstones: string[] = [], custom: Manifest["permissions"] = {}): RegistryDiff {
+  const current = currentBody ? normalizeManifest(currentBody) : null
+  const candidate = normalizeManifest(candidateBody, current)
+  const flat = (m: Manifest): Map<string, string> => new Map(Object.entries(m.permissions).flatMap(([resource, p]) =>
+    p.actions.map((action) => [`${app}:${resource}:${action}`, p.description ?? ""] as const)))
+  const before = current ? flat(current) : new Map<string, string>(), after = flat(candidate)
+  const added = [...after.keys()].filter((p) => !before.has(p)).sort()
+  const kept = new Set(manifestPerms(app, custom))
+  const removed = [...before.keys()].filter((p) => !after.has(p) && !kept.has(p)).sort()
+  const changed = [...after.keys()].filter((p) => before.has(p) && before.get(p) !== after.get(p)).sort()
+  return { current_version: current?.manifest_version ?? null, candidate_version: candidate.manifest_version,
+    base_etag: current ? etag(current) : null,
+    display_name_changed: current?.display_name !== candidate.display_name, candidate_display_name: candidate.display_name,
+    added, changed, changed_descriptions: changed.map((p) => ({ permission: p, current: before.get(p)!, candidate: after.get(p)! })),
+    removed, restores: added.filter((p) => tombstones.includes(p)) }
+}
 export async function getManifest(app: string, clientId: string) {
   if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
   const row = (await pool.query<{ client_id: string; manifest: Manifest | null }>(`select client_id, manifest from acl_app where app = $1`, [app])).rows[0]
@@ -308,13 +368,32 @@ export async function getManifest(app: string, clientId: string) {
   const body = normalizeManifest(row.manifest)
   return { body, etag: etag(body) }
 }
+type AppManifestRow = { client_id: string; manifest: Manifest | null; custom_permissions: Manifest["permissions"] | null; registry_url: string | null }
+type ManifestWrite = { body: Manifest; etag: string; changed: boolean }
+
+/** Validate, version-check and write a manifest inside the caller's acl_revision + acl_app locks. */
+async function storeManifest(c: Reader, app: string, row: AppManifestRow, body: unknown, confirmations: Confirmations, actor: string, what: string, detail: Record<string, unknown>): Promise<ManifestWrite> {
+  const previous = row.manifest ? normalizeManifest(row.manifest) : null
+  const m = normalizeManifest(body, previous)
+  // Admin-added custom permissions survive every app registration or refetch.
+  const want = union(manifestPerms(app, m.permissions), manifestPerms(app, row.custom_permissions ?? {}))
+  if (want.some((p) => p.length > 128)) throw new ManifestError(400, "invalid_request", "permission exceeds 128 bytes")
+  if (previous && m.manifest_version < previous.manifest_version) throw new ManifestError(409, "stale_manifest")
+  if (previous && etag(m) === etag(previous)) return { body: m, etag: etag(m), changed: false }
+  if (previous && m.manifest_version === previous.manifest_version) throw new ManifestError(409, "manifest_conflict")
+  await c.query(`update acl_app set manifest = $2, updated_at = now() where app = $1`, [app, JSON.stringify(m)])
+  await writeCatalog(c, app, want, confirmations, actor, what, { ...detail, manifest: m })
+  return { body: m, etag: etag(m), changed: true }
+}
+
 export async function registerApp(app: string, clientId: string, body: unknown, headers: Record<string, string | undefined>, expectedSource?: string, authorize?: (c: Reader) => Promise<boolean>) {
   if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
+  if (unsafeText(body)) bad()
   const c = await pool.connect()
   try {
     await c.query("begin")
     await c.query(`select revision from acl_revision where one for update`)
-    const row = (await c.query<{ client_id: string; manifest: Manifest | null; custom_permissions: Manifest["permissions"] | null; registry_url: string | null }>(`select client_id, manifest, custom_permissions, registry_url from acl_app where app = $1 for update`, [app])).rows[0]
+    const row = (await c.query<AppManifestRow>(`select client_id, manifest, custom_permissions, registry_url from acl_app where app = $1 for update`, [app])).rows[0]
     if (!row || row.client_id !== clientId) throw new ManifestError(403, "forbidden")
     if (expectedSource !== undefined && row.registry_url !== expectedSource) throw new ManifestError(412, "registry_changed")
     if (authorize && !await authorize(c)) throw new ManifestError(403,"forbidden")
@@ -323,18 +402,35 @@ export async function registerApp(app: string, clientId: string, body: unknown, 
     if (!match && !none) throw new ManifestError(428, "precondition_required")
     if (match && none) throw new ManifestError(400, "invalid_request", "conflicting preconditions")
     if (previous ? (none !== undefined || !match?.split(",").map((s) => s.trim()).some((s) => s === "*" || s === etag(previous))) : none !== "*") throw new ManifestError(412, "precondition_failed")
-    const m = normalizeManifest(body, previous)
-    // Admin-added custom permissions survive every app registration or refetch.
-    const want = union(manifestPerms(app, m.permissions), manifestPerms(app, row.custom_permissions ?? {}))
-    if (want.some((p) => p.length > 128)) throw new ManifestError(400, "invalid_request", "permission exceeds 128 bytes")
-    if (previous && m.manifest_version < previous.manifest_version) throw new ManifestError(409, "stale_manifest")
-    if (previous && etag(m) === etag(previous)) { await c.query("commit"); return { body: m, etag: etag(m) } }
-    if (previous && m.manifest_version === previous.manifest_version) throw new ManifestError(409, "manifest_conflict")
-    await c.query(`update acl_app set manifest = $2, updated_at = now() where app = $1`, [app, JSON.stringify(m)])
-    await writeCatalog(c, app, want, body as Confirmations, `client:${clientId}`, "register", { app, manifest: m })
+    const result = await storeManifest(c, app, row, body, body as Confirmations, `client:${clientId}`, "register", { app })
     await c.query("commit")
-    await loadCatalog(c)
-    return { body: m, etag: etag(m) }
+    if (result.changed) await loadCatalog(c)
+    return { body: result.body, etag: result.etag }
+  } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
+}
+
+/** Apply the exact staged candidate the administrator reviewed. The base etag makes a direct manifest write meanwhile stale the review. */
+export async function applyRegistryCandidate(app: string, clientId: string, candidateHash: string, reviewedBase: string | null, confirmations: Confirmations, expectedSource: string, authorize: (c: Reader) => Promise<boolean>, actor: string) {
+  if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
+  const c = await pool.connect()
+  try {
+    await c.query("begin")
+    await c.query(`select revision from acl_revision where one for update`)
+    const row = (await c.query<AppManifestRow>(`select client_id, manifest, custom_permissions, registry_url from acl_app where app = $1 for update`, [app])).rows[0]
+    if (!row || row.client_id !== clientId) throw new ManifestError(403, "forbidden")
+    if (row.registry_url !== expectedSource) throw new ManifestError(412, "registry_changed")
+    if (authorize && !await authorize(c)) throw new ManifestError(403,"forbidden")
+    const staged = (await c.query<{ candidate: unknown; hash: string | null; base_etag: string | null }>(`select candidate,hash,base_etag from acl_registry where app=$1 for update`, [app])).rows[0]
+    if (!staged?.candidate) throw new ManifestError(404, "not_found", "no staged registry candidate")
+    const previous = row.manifest ? normalizeManifest(row.manifest) : null
+    const base = previous ? etag(previous) : null
+    if (staged.hash !== candidateHash || (staged.base_etag ?? null) !== base || reviewedBase !== base) throw new ManifestError(409, "staged_candidate_stale")
+    const result = await storeManifest(c, app, row, staged.candidate, confirmations, actor, "registry.apply", { app, hash: candidateHash })
+    await c.query(`update acl_registry set candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`, [app])
+    if (!result.changed) await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.apply", JSON.stringify({ app, hash: candidateHash, unchanged: true })])
+    await c.query("commit")
+    if (result.changed) await loadCatalog(c)
+    return { body: result.body, etag: result.etag }
   } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
 }
 
@@ -363,7 +459,7 @@ async function writeCatalog(c: Reader, app: string, want: string[], confirmation
 /** Admin-owned custom permissions: the effective catalog is the app manifest ∪ these. `authorize` runs under the locks. */
 export async function setCustomPermissions(app: string, userId: string, body: unknown, authorize: (c: Reader) => Promise<boolean>) {
   if (["auth","platform","system"].includes(app)) throw new ManifestError(403,"reserved_app")
-  if (!object(body) || Object.keys(body).some((k) => !["permissions", "confirm_removals", "confirm_restores"].includes(k))) return bad()
+  if (!object(body) || unsafeText(body) || Object.keys(body).some((k) => !["permissions", "confirm_removals", "confirm_restores"].includes(k))) return bad()
   checkConfirmations(body)
   const custom = Object.fromEntries(Object.entries(normalizePermissions(body.permissions)).filter(([, p]) => p.actions.length))
   const c = await pool.connect()
@@ -438,7 +534,7 @@ export async function roleGuard(ctx: any) {
 export async function tenantAdmin(userId: string, orgId: string, c: Reader) {
   if (orgId === await platformOrgId(c) || !(await chains([orgId], c)).get(orgId)?.eligible) return false
   const m = (await c.query<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [orgId, userId])).rows[0]
-  return !!m?.role.split(",").some((r) => r.trim() === "owner" || r.trim() === "admin")
+  return !!m && roleTokens(m.role).some((r) => r === "owner" || r === "admin")
 }
 
 /** Org kinds (§3.4); `platform` is set only by the bootstrap pin. */
@@ -490,7 +586,7 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
   for (const m of mem) {
     const ancestry = chain.get(m.id)
     if (!ancestry?.eligible) continue
-    const names = m.role.split(",").map((s) => s.trim()).filter((n) => ROLE_NAME.test(n))
+    const names = roleTokens(m.role).filter((n) => ROLE_NAME.test(n))
     const groups: Record<"org" | "subtree", { roles: string[]; perms: Set<string> }> = { org: { roles: [], perms: new Set() }, subtree: { roles: [], perms: new Set() } }
     const add = (scope: "org" | "subtree", role: string, perms: Iterable<string>) => {
       groups[scope].roles.push(role)

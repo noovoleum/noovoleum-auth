@@ -2,8 +2,8 @@
   "contract": "R1.8",
   "seed": "noovoleum-auth-v1-fixtures-test-only-seed",
   "versions": {
-    "better-auth": "1.7.15",
-    "@better-auth/oauth-provider": "1.7.15"
+    "better-auth": "1.7.29",
+    "@better-auth/oauth-provider": "1.7.29"
   },
   "rules": {
     "C4.1-typ": [

@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { z } from "zod"
 import { auth } from "./auth.ts"
-import { pathCeiling, PLATFORM_ROLES } from "./acl.ts"
+import { pathCeiling, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { issuer, origin } from "./keys.ts"
 import { hashSecret } from "./guards.ts"
@@ -78,7 +78,7 @@ async function setupPlatform(c: Reader) {
   if (!pin) return null
   const { rows } = await c.query<{ role: string }>(`
     select role from member where "organizationId"=$1 and strpos(role, 'platform_owner') > 0`, [pin.id])
-  return rows.some(({ role }) => role.split(",").some((r) => r.trim() === "platform_owner")) ? null : pin
+  return rows.some(({ role }) => roleTokens(role).some((r) => r === "platform_owner")) ? null : pin
 }
 
 async function hasOwnerCeiling(id: string, c: Reader) {

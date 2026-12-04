@@ -1,7 +1,8 @@
 import { betterAuth } from "better-auth"
-import { createAuthEndpoint, getOAuthState, APIError } from "better-auth/api"
+import { createAuthEndpoint, getOAuthState } from "better-auth/api"
 import { google } from "@better-auth/core/social-providers"
 import { verifyProviderIdToken } from "@better-auth/core/oauth2"
+import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context"
 import { z } from "zod"
 import { admin, emailOTP, genericOAuth, jwt, openAPI, organization } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
@@ -132,10 +133,6 @@ const canonical = new URL(env.BETTER_AUTH_URL ?? "http://localhost")
 const passkeys = passkey({
   rpID: canonical.hostname, rpName: "Noovoleum", origin: canonical.origin,
   authenticatorSelection: { residentKey: "required", userVerification: "required" },
-  // A passkey is both factors only with user verification (PIN or biometric); the stock verifier does not require it.
-  authentication: { afterVerification: async ({ verification }) => {
-    if (!verification.authenticationInfo.userVerified) throw new APIError("UNAUTHORIZED", { message: "Passkey user verification is required" })
-  } },
 })
 
 const m2mTtl = Number(env.M2M_TOKEN_TTL ?? 300)
@@ -208,7 +205,6 @@ export const auth = betterAuth({
     additionalFields: { authMethod: { type: "string", required: false, input: false } } },
   databaseHooks: {
     session: { create: { before: async (session, ctx) => ({ data: { ...session, authMethod: await sessionAuthMethod(ctx, session.userId) } }) } },
-    verification: { create: { before: (row, ctx) => codeIssuance(row, ctx) } }, // §2.2 C11: max_age held at code issuance
   },
   advanced: {
     ...(env.COOKIE_DOMAIN && { crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN } }),
@@ -267,3 +263,13 @@ export const auth = betterAuth({
     ...federation,
   ],
 })
+
+const authContext = await auth.$context
+const adapter = (authContext as { adapter?: any } | undefined)?.adapter
+if (adapter?.create) {
+  const create = adapter.create.bind(adapter)
+  adapter.create = async (input: { model: string; data: Record<string, unknown> }) => {
+    if (input.model === "verification" && await codeIssuance(input.data, tryGetCurrentAuthEndpointContext())) return { ...input.data }
+    return create(input)
+  }
+}
