@@ -162,8 +162,10 @@ sequenceDiagram
   - **Public protocol metadata.** `/sign-in/sso` can be called directly, without the page, by provider, organization
     or domain. Its answers differ between no connection, a connection of another protocol and one whose domain is not
     verified (`index.mjs:3682`), and it says whether a domain has a connection and where to send the browser. For OIDC the redirect URL carries the IdP's authorization endpoint and the client id.
-    `/sso/saml2/sp/metadata` for a connection serves SP metadata XML: our entity ID (the configured one, else the
-    issuer) and our assertion consumer URL, which names the connection. Anyone who asks learns that a connection exists for a domain. SSO cannot work without this:
+    `/sso/saml2/sp/metadata` for a connection serves SP metadata XML: our entity ID and our assertion consumer URL,
+    which names the connection. The plugin falls back to the connection's issuer when no SP entity ID is configured
+    (`index.mjs:1679`), so a connection is registered only with its own SP entity ID, and the IdP's issuer never
+    appears in public metadata. Anyone who asks learns that a connection exists for a domain. SSO cannot work without this:
     a connection nobody can find is a connection nobody can sign in through.
   - **What the person signing in sees.** A sign-in through a connection redirects to that organization's IdP, so that
     person sees where they are sent.
