@@ -102,7 +102,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
             nav = open_sidebar()
             system_items = nav.locator("[data-sidebar=group]").last.locator("[data-sidebar=menu-button]").all_inner_texts()
-            assert [s.strip() for s in system_items] == ["Platform overview", "Applications", "Users", "Organizations", "Audit log", "Settings"], system_items
+            assert [s.strip() for s in system_items] == ["Platform overview", "Users", "Organizations", "Sessions", "Applications", "Audit log", "Settings"], system_items
             expect(nav.get_by_role("link", name="Platform overview")).to_have_attribute("href", "/system/overview")
 
             # 2. The page: fact tiles with source + checked footnotes, and the C15 unknown tile.
@@ -134,7 +134,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
             nav = open_sidebar()
             system_items = nav.locator("[data-sidebar=group]").last.locator("[data-sidebar=menu-button]").all_inner_texts()
-            assert [s.strip() for s in system_items] == ["Applications", "Users", "Organizations", "Audit log", "Settings"], system_items
+            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Sessions", "Applications", "Audit log", "Settings"], system_items
             close_sidebar()
             page.goto(origin + "/system/overview")
             expect(page.locator("p[role=alert]")).to_contain_text("You don't have permission to view the platform overview")

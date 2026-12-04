@@ -125,11 +125,11 @@ function AppSidebar() {
           <SidebarGroupLabel>System</SidebarGroupLabel>
           <SidebarMenu>
             {me.platformRead && item("Platform overview", !!match({ to: "/system/overview" }), <Link to="/system/overview" onClick={close}><Activity /><span>Platform overview</span></Link>)}
-            {(me.appRead || me.appManage) && item("Applications", !!match({ to: "/applications", fuzzy: true }),
-              <Link to={me.appRead ? "/applications" : "/applications/register"} search={{ q: "" }} onClick={close}><LayoutGrid /><span>Applications</span></Link>)}
             {me.userRead && item("Users", !!match({ to: "/system/users", fuzzy: true }), <Link to="/system/users" onClick={close}><Users /><span>Users</span></Link>)}
             {(me.orgRead || me.orgManage) && item("Organizations", !!match({ to: "/system/organizations", fuzzy: true }), <Link to="/system/organizations" onClick={close}><Building2 /><span>Organizations</span></Link>)}
             {me.sessionRead && item("Sessions", !!match({ to: "/system/sessions" }), <Link to="/system/sessions" onClick={close}><MonitorSmartphone /><span>Sessions</span></Link>)}
+            {(me.appRead || me.appManage) && item("Applications", !!match({ to: "/applications", fuzzy: true }),
+              <Link to={me.appRead ? "/applications" : "/applications/register"} search={{ q: "" }} onClick={close}><LayoutGrid /><span>Applications</span></Link>)}
             {me.auditRead && item("System audit log", !!match({ to: "/audit" }), <Link to="/audit" onClick={close}><History /><span>Audit log</span></Link>)}
             {me.settingsRead && item("Settings", !!match({ to: "/system/settings" }), <Link to="/system/settings" onClick={close}><Settings /><span>Settings</span></Link>)}
           </SidebarMenu>
@@ -296,10 +296,10 @@ function Jump() {
           </CommandGroup>
           {hasSystem(me) && <CommandGroup heading="System">
             {me.platformRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/overview" }))}><Activity /> Platform overview</CommandItem>}
-            {(me.appRead || me.appManage) && <CommandItem onSelect={() => go(() => navigate({ to: me.appRead ? "/applications" : "/applications/register", search: { q: "" } }))}><LayoutGrid /> Applications</CommandItem>}
             {me.userRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/users" }))}><Users /> Users</CommandItem>}
             {(me.orgRead || me.orgManage) && <CommandItem onSelect={() => go(() => navigate({ to: "/system/organizations" }))}><Building2 /> Organizations</CommandItem>}
             {me.sessionRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/sessions" }))}><MonitorSmartphone /> Sessions</CommandItem>}
+            {(me.appRead || me.appManage) && <CommandItem onSelect={() => go(() => navigate({ to: me.appRead ? "/applications" : "/applications/register", search: { q: "" } }))}><LayoutGrid /> Applications</CommandItem>}
             {me.auditRead && <CommandItem value="System audit log" onSelect={() => go(() => navigate({ to: "/audit" }))}><History /> System audit log</CommandItem>}
             {me.settingsRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/settings" }))}><Settings /> System settings</CommandItem>}
           </CommandGroup>}
