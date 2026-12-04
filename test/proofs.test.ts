@@ -2,7 +2,7 @@
 // Starts PROOFS_PG_IMAGE (default postgres:16) on a unique port and the built server; removes both afterwards.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto"
-import { connect } from "node:net"
+import { connect, createServer } from "node:net"
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, SignJWT } from "jose"
 import pg from "pg"
 import { tmpdir } from "node:os"
@@ -24,16 +24,37 @@ const externalFixture = process.env.PROOFS_PG_FIXTURE
     })() : undefined
 let externalValidated=false
 const PG_IMAGE = process.env.PROOFS_PG_IMAGE ?? "postgres:16"
-const PG_PORT = 56000 + Math.floor(Math.random() * 900)
-const PORT = 47000 + Math.floor(Math.random() * 900)
-const REG_PORT = 49000 + Math.floor(Math.random() * 900)
+const claimedPorts = new Set<number>()
+const freePort = async () => {
+  for (;;) {
+    const port = await new Promise<number>((resolvePort, reject) => {
+      const listener = createServer()
+      listener.once("error", reject)
+      listener.listen(0, "127.0.0.1", () => {
+        const address = listener.address()
+        listener.close(() => {
+          if (typeof address === "object" && address) resolvePort(address.port)
+          else reject(new Error("port-0 listener did not expose a port"))
+        })
+      })
+    })
+    if (!claimedPorts.has(port)) {
+      claimedPorts.add(port)
+      return port
+    }
+  }
+}
+const PG_PORT = await freePort()
+const PORT = await freePort()
+const REG_PORT = await freePort()
+const MAIN_SETUP_PORT = await freePort()
 const REG_SOURCE = `https://registry.test:${REG_PORT}/.well-known/permissions.json`
 const PROOF_TMP = resolve(process.env.TMPDIR ?? tmpdir())
 const REG_DIR = `${PROOF_TMP}/noov-registry-${REG_PORT}`
 let registryServer: ReturnType<typeof Bun.spawn> | undefined
 const registryMode = (mode: string, body: unknown) => Bun.write(`${REG_DIR}/mode.json`,JSON.stringify({mode,body}))
 const PGC = `noov-proofs-pg-${PG_PORT}`
-const PRIVATE = `http://127.0.0.1:${PORT + 3000}`
+const PRIVATE = `http://127.0.0.1:${MAIN_SETUP_PORT}`
 const APP_ROLE = "noov_app" // M6: runtime role (DML only); the postgres superuser plays the migration role
 const PW = "correct-horse-battery"
 // Two service hosts on one auth server (§6.1a). *.localhost resolves to loopback; Host header routing picks the alias.
@@ -244,7 +265,7 @@ beforeAll(async () => {
     globalThis.fetch = (url, init) => String(url) === ${JSON.stringify(`${ISSUER}/jwks`)}
       ? fetchHTTP(${JSON.stringify(`${BASE}/api/auth/jwks`)}, {...init, headers:{host:${JSON.stringify(new URL(ISSUER).host)}}})
       : fetchHTTP(url, init);`)
-  server = Bun.spawn([NODE, "--import", jwksTransport, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", SETUP_PORT: String(PORT + 3000) }, stdout: Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`), stderr: "inherit" })
+  server = Bun.spawn([NODE, "--import", jwksTransport, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", SETUP_PORT: String(MAIN_SETUP_PORT) }, stdout: Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`), stderr: "inherit" })
   for (let i = 0; ; i++) {
     const ok = await fetch(`${BASE}/healthz`).then((r) => r.ok).catch(() => false)
     if (ok) break
@@ -443,7 +464,7 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
   const database = `owner_setup_${randomBytes(8).toString("hex")}`
   const url = new URL(DB)
   url.pathname = `/${database}`
-  const port = PORT + 1500
+  const port = await freePort(), setupPort = await freePort()
   const base = `http://127.0.0.1:${port}`
   const origin = `http://localhost:${port}`
   const config = { BETTER_AUTH_URL: origin, ISSUER: `${origin}/api/auth`, PORT: String(port), ALLOWED_HOSTS: `localhost:${port}`, COOKIE_DOMAIN: "", TRUSTED_ORIGINS: origin, BOOTSTRAP_EMAIL: "setup@noov.test" }
@@ -457,7 +478,7 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     return Response.json(sesRejects ? { message: "Fixture rejected send" } : { MessageId: "fixture" }, { status: sesRejects ? 400 : 200 })
   } })
   async function start() {
-    runtime = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, ...config, DATABASE_URL: `postgres://${APP_ROLE}:${APP_ROLE}-pw@${url.host}/${database}`, RUN_MIGRATIONS: "0", SETUP_PORT: String(port + 3000), AUTHENTIK_ISSUER: "", ZITADEL_ISSUER: "" }, stdout: "ignore", stderr: "inherit" })
+    runtime = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, ...config, DATABASE_URL: `postgres://${APP_ROLE}:${APP_ROLE}-pw@${url.host}/${database}`, RUN_MIGRATIONS: "0", SETUP_PORT: String(setupPort), AUTHENTIK_ISSUER: "", ZITADEL_ISSUER: "" }, stdout: "ignore", stderr: "inherit" })
     for (let i = 0; i < 40; i++) {
       if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) return
       if (runtime.exitCode !== null) break
@@ -504,7 +525,7 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     expect((await postSetup("/v1/setup", fields)).status).toBe(404)
     expect((await bootstrap(randomBytes(32).toString("base64url"))).status).toBe(404)
     expect((await postSetup("/v1/setup/check", {}, "https://other.test")).status).toBe(403)
-    expect((await fetch(`http://127.0.0.1:${port + 3000}/v1/setup`).catch(() => null))).toBeNull()
+    expect((await fetch(`http://127.0.0.1:${setupPort}/v1/setup`).catch(() => null))).toBeNull()
     await sh([NODE, "dist/server/server/cli.js", "user", "operator@noov.test", "Existing Owner"], { ...config, DATABASE_URL: url.href })
     await fresh.query(`select set_config('noov.actor', 'test:fixture', false)`)
     const repair = async (sql: string, v: unknown[] = []) => {
@@ -1846,14 +1867,16 @@ describe("P9 delta closures (R-proofs-delta)", () => {
     const pin = (await q(`select org_id from noov_platform`))[0].org_id
     await qa(`delete from noov_platform`)
     try {
-      const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(PORT + 1) }, stdout: "pipe", stderr: "pipe" })
+      const port = await freePort()
+      const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port) }, stdout: "pipe", stderr: "pipe" })
       const code = await Promise.race([p.exited, Bun.sleep(15000).then(() => { p.kill(); return "timeout" })])
       expect(code).not.toBe("timeout")
       expect(await new Response(p.stderr).text() + await new Response(p.stdout).text()).toMatch(/platform org not pinned/)
     } finally { await qa(`insert into noov_platform (one, org_id) values (true, $1)`, [pin]) }
   })
   test("M6: the server refuses to boot as a schema owner / superuser", async () => {
-    const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, RUN_MIGRATIONS: "0", PORT: String(PORT + 2) }, stdout: "pipe", stderr: "pipe" })
+    const port = await freePort()
+    const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, RUN_MIGRATIONS: "0", PORT: String(port) }, stdout: "pipe", stderr: "pipe" })
     const code = await Promise.race([p.exited, Bun.sleep(15000).then(() => { p.kill(); return "timeout" })])
     expect(code).not.toBe("timeout")
     expect(await new Response(p.stderr).text() + await new Response(p.stdout).text()).toMatch(/superuser or owns audited tables/)
@@ -2191,7 +2214,7 @@ describe("P15 release metadata", () => {
 describe("P17 wakeup, replicas and bounded contention", () => {
   test("transactional notifications wake every server; cancellation closes listener; partition leases expire; reads and writes remain bounded", async () => {
     const {NoovAuth}=await import("../clients/ts/src/index.ts")
-    const secondPort=PORT+1000, secondBase=`http://127.0.0.1:${secondPort}`, host=new URL(ORIGIN).host
+    const secondPort=await freePort(), secondBase=`http://127.0.0.1:${secondPort}`, host=new URL(ORIGIN).host
     const second=Bun.spawn([NODE,"dist/server/server/main.js"],{env:{...env,DATABASE_URL:appUrl(),RUN_MIGRATIONS:"0",PORT:String(secondPort)},stdout:"ignore",stderr:"inherit"})
     try {
       for(let n=0;;n++){if(await fetch(secondBase+"/healthz").then(r=>r.ok).catch(()=>false))break;if(n>120)throw new Error("second replica unavailable");await Bun.sleep(100)}
@@ -3059,7 +3082,7 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
   test("mode RS256 with an eligible RSA key: ID token RS256 with the RSA kid, access token stays ES256, at_hash verifies", async () => {
     const kid = await cli("key", "rotate", "--alg", "RS256", "--force", "0")
     expect(await rsaKids()).toEqual([kid])
-    const port = PORT + 4000, base = `http://127.0.0.1:${port}`
+    const port = await freePort(), base = `http://127.0.0.1:${port}`
     const rs = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), ID_TOKEN_ALG: "RS256" }, stdout: "ignore", stderr: "inherit" })
     try {
       for (let n = 0; ; n++) {
@@ -3087,7 +3110,8 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
     const saved = await q<{ kid: string; nb: string }>(`select kid, not_before::text nb from signing_key_rsa`)
     await qa(`update signing_key_rsa set not_before = now() + interval '1 day' where not_before <= now()`)
     const boot = async (mode: string) => {
-      const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(PORT + 4001), ID_TOKEN_ALG: mode }, stdout: "pipe", stderr: "pipe" })
+      const port = await freePort()
+      const p = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), ID_TOKEN_ALG: mode }, stdout: "pipe", stderr: "pipe" })
       const code = await Promise.race([p.exited, Bun.sleep(15000).then(() => { p.kill(); return "timeout" })])
       return { code, out: await new Response(p.stderr).text() + await new Response(p.stdout).text() }
     }
@@ -3159,7 +3183,7 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
 })
 
 describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () => {
-  const port = PORT + 5000, base = `http://127.0.0.1:${port}`
+  let port = 0, base = ""
   const mail: { to: string; text: string; html?: string }[] = []
   let ses: ReturnType<typeof Bun.serve> | undefined, srv: ReturnType<typeof Bun.spawn> | undefined, user = ""
   const send = (email: string, type = "sign-in", host = A_HOST, prefix = "/api/auth") => req(host, `${prefix}/email-otp/send-verification-otp`,
@@ -3182,6 +3206,8 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
     } })
     user = `p22-${randomBytes(4).toString("hex")}@noov.test`
     await cli("user", user, "P22 Code")
+    port = await freePort()
+    base = `http://127.0.0.1:${port}`
     srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
       AUTH_EMAIL_FROM: "noreply@auth.test", SSO_EMAIL_DOMAINS: "noovoleum.com, Noov.Test", GOOGLE_CLIENT_ID: "p22-google", GOOGLE_CLIENT_SECRET: "p22-secret", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
       AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
@@ -3432,7 +3458,7 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
 })
 
 describe("P25 step-up v2: a critical action takes an authenticator code or an emailed code, never a password", () => {
-  const port = PORT + 6000, base = `http://127.0.0.1:${port}`
+  let port = 0, base = ""
   const mail: { to: string; subject: string; text: string; html?: string }[] = []
   /** SES fixture failure mode: while set, every send signals `arrived`, waits for `release`, then answers 500 (the SDK
    *  retries once, so a one-shot failure would be masked by its second attempt). */
@@ -3513,11 +3539,10 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${sesPort}`,
     AWS_ENDPOINT_URL: `http://127.0.0.1:${sesPort}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
     AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
-  let solo = 0
   /** A step-up server of its own, on the same database: the two connections of its pool are one proof's whole budget, and
    *  nothing a proof does to them reaches the other proofs. `stop` it when done. */
   const alone = async () => {
-    const at = port + 100 + solo++, base = `http://127.0.0.1:${at}`, own = stepUp(at, ses!.port)
+    const at = await freePort(), base = `http://127.0.0.1:${at}`, own = stepUp(at, ses!.port)
     try {
       for (let n = 0; ; n++) {
         if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) return { base, stop: () => own.kill() }
@@ -3574,6 +3599,8 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     // platform_admin holds user management and session revocation; the ceiling leaves exactly those two.
     for (const who of [operatorId, secondId]) await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, who])
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["manage"], "auth:session": ["revoke"] }))
+    port = await freePort()
+    base = `http://127.0.0.1:${port}`
     srv = stepUp(port, ses.port)
     for (let n = 0; ; n++) {
       if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
@@ -5130,7 +5157,7 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
   test("sign-in v2 email code creates a fresh local session and resumes prompt=login", async () => {
     const { email, id } = await mkUser("email-code")
     await qa(`update "user" set "twoFactorEnabled"=true where id=$1`, [id])
-    const port = PORT + 5000, base = `http://127.0.0.1:${port}`
+    const port = await freePort(), base = `http://127.0.0.1:${port}`
     let code: string | undefined
     const ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
       if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
@@ -5708,14 +5735,15 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
   })
 
   test("r1 B2 + review gap: the real SSO callback (generic provider, local upstream) leaves a null session; prompt=login and an overflowing max_age get login_required, a plain request a code", async () => {
-    const UP = PORT + 4300, port = PORT + 4200, base = `http://127.0.0.1:${port}`, upstream = `http://127.0.0.1:${UP}`
+    const port = await freePort(), base = `http://127.0.0.1:${port}`
+    let upstream = ""
     const sub = `p24-up-${randomBytes(4).toString("hex")}`
     const { email, id } = await mkUser("sso-real")
     await qa(`update "user" set "emailVerified" = true where id = $1`, [id])
     // Federated accounts are linked explicitly (implicit linking is off): the account row the callback looks up.
     await qa(`insert into account (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") values ($1, $2, 'authentik', $3, now(), now())`,
       [randomBytes(8).toString("hex"), sub, id])
-    const up = Bun.serve({ port: UP, hostname: "127.0.0.1", fetch: (r) => {
+    const up = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r) => {
       const p = new URL(r.url).pathname
       if (p === "/.well-known/openid-configuration") return Response.json({ issuer: upstream, authorization_endpoint: `${upstream}/authorize`,
         token_endpoint: `${upstream}/token`, userinfo_endpoint: `${upstream}/userinfo` })
@@ -5723,6 +5751,7 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       if (p === "/userinfo") return Response.json({ id: sub, sub, email, email_verified: true, name: "P24 sso-real" })
       return new Response("not found", { status: 404 })
     } })
+    upstream = `http://127.0.0.1:${up.port}`
     const sso = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(),
       RUN_MIGRATIONS: "0", PORT: String(port), AUTHENTIK_ISSUER: upstream, AUTHENTIK_CLIENT_ID: "p24-upstream", AUTHENTIK_CLIENT_SECRET: "p24-upstream-secret" },
       stdout: "ignore", stderr: "inherit" })
