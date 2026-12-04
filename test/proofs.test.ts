@@ -2804,6 +2804,9 @@ describe("P20 OIDC parity: bridge-owned metadata, DPoP refusal, consent mutators
       for (const gone of ["dpop_signing_alg_values_supported", "registration_endpoint", "device_authorization_endpoint", "client_id_metadata_document_supported"])
         expect([path, gone in doc]).toEqual([path, false])
       expect((doc.grant_types_supported as string[]).some((g) => g.includes("device_code"))).toBe(false)
+      expect(doc.token_endpoint_auth_methods_supported).toContain("none")
+      for (const key of ["introspection_endpoint_auth_methods_supported", "revocation_endpoint_auth_methods_supported"])
+        expect(Array.isArray(doc[key]) ? doc[key] : []).not.toContain("none")
       // One document everywhere: OIDC discovery and RFC 8414 metadata come from the same provider builder (openid scope).
       first ??= doc
       expect(doc).toEqual(first as Record<string, unknown>)
@@ -6373,6 +6376,222 @@ describe("F2A owner invariant", () => {
     expect(await memberOf(u.id)).toEqual([])
     expect(await probe([u.id])).toEqual(before)
   }, 90_000)
+
+})
+
+
+// ---- O2: OIDC-PARITY P2 admin-approved public agent clients (C2, C4, C5, C10, SDK/audience interop) ---------------
+describe("O2 agent clients: provisioning, loopback redirects, revocation, audit and SDK interop", () => {
+  const host = new URL(ORIGIN).host
+  const MCP_AUD = "https://mcp.o2.test/api"
+  let admin: Jar, mcp: Client
+  const call = (app: string, action: string, method: string, body: unknown, jar: Jar = admin) =>
+    req(host, `/v1/engine/apps/${app}${action}`, { method, jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const createAgent = async (app: string, name: string, redirects: string[], status = 201) => {
+    const r = await call(app, "/agent-clients", "POST", { name, redirects })
+    expect([name, r.status, r.status === 201 ? "" : await r.text()]).toEqual([name, status, ""])
+    return status === 201 ? (await r.json()) as { client_id: string; name: string; redirects: string[] } : undefined
+  }
+  const agentClient = (id: string, redirect: string, aud = AUD) => ({ id, secret: "", redirect, aud }) as Client
+  const tokenPublic = async (c: Client, body: Record<string, string>) => {
+    const r = await req(host, "/api/auth/oauth2/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: c.id, ...body }) })
+    return { status: r.status, body: (await r.json()) as Record<string, any> }
+  }
+  const authorization = async (jar: Jar, c: Client, extra: Record<string, string> = {}) => {
+    const { verifier, challenge } = pkce()
+    const qs = authorizeQs(c, challenge)
+    for (const [k, v] of Object.entries(extra)) qs.set(k, v)
+    const r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
+    const text = await r.text()
+    const target = r.headers.get("location") ?? (r.status === 200 && text ? JSON.parse(text).url : undefined)
+    return { status: r.status, text, verifier, url: target ? new URL(target, `http://${A_HOST}`) : undefined }
+  }
+  const agentLogin = async (jar: Jar, c: Client) => {
+    const offer = await authorization(jar, c)
+    expect([offer.status, offer.url ? `${offer.url.origin}${offer.url.pathname}` : offer.text]).toEqual([200, c.redirect])
+    const code = offer.url!.searchParams.get("code")!
+    expect(code).toBeTruthy()
+    const t = await tokenPublic(c, { grant_type: "authorization_code", code, redirect_uri: c.redirect, code_verifier: offer.verifier, resource: c.aud })
+    expect(t.status).toBe(200)
+    expect(t.body.error).toBeUndefined()
+    return t.body as { access_token: string; refresh_token: string; id_token: string }
+  }
+  const refresh = (c: Client, refresh_token: string) => tokenPublic(c, { grant_type: "refresh_token", refresh_token, resource: c.aud })
+
+  beforeAll(async () => {
+    const pin = await ORG("noovoleum"), agr = await ORG("agrinas")
+    await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ids["owner@noov.test"]])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+    admin = await signIn(host, "owner@noov.test")
+    const created = JSON.parse(await cli("app", "create", "mcpagent", "--audience", MCP_AUD, "--redirect", "https://mcp.o2.test/cb"))
+    mcp = { id: created.client_id, secret: created.client_secret, redirect: "https://mcp.o2.test/cb", aud: MCP_AUD }
+    const machine = await token(mcp, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
+    expect((await register("mcpagent", machine.body.access_token, { box: ["read"] })).status).toBe(200)
+    await cli("ceiling", "agrinas", JSON.stringify({ "nexus:box": ["read", "command"], "warden:run": ["read"], "mcpagent:box": ["read"] }))
+    const siteManager = (await q<{ permission: string }>(`select permission from "organizationRole" where "organizationId"=$1 and role='site_manager'`, [agr]))[0]
+    await qa(`update "organizationRole" set permission=$2 where "organizationId"=$1 and role='site_manager'`, [agr, JSON.stringify({ ...JSON.parse(siteManager.permission), "mcpagent:box": ["read"] })])
+  })
+
+  test("C2/C10: the agent provisioner fixes a public native user-flow shape, rejects machine input and writes one correlated audited operation", async () => {
+    for (const body of [
+      { name: "Bad", redirects: ["http://127.0.0.1/cb"], scope: "apps:register" },
+      { name: "Bad", redirects: ["http://127.0.0.1/cb"], grant_types: ["client_credentials"] },
+      { name: "Bad", redirects: ["http://127.0.0.1/cb"], resources: [`${ORIGIN}/v1/decisions`] },
+      { name: "Bad", redirects: ["http://127.0.0.1/cb"], dpopBoundAccessTokens: true },
+    ]) expect((await call("nexus", "/agent-clients", "POST", body)).status).toBe(400)
+    for (const redirects of [[], ["http://localhost:3000/cb"], ["http://user@127.0.0.1/cb"], ["http://127.0.0.1/cb#frag"], ["http://127.1/cb"], ["http://192.168.1.20/cb"], ["custom://cb"], ["https://localhost/cb"], ["https://user@agent.example/cb"], ["https://agent.example/cb#frag"],
+      ["http://127.0.0.2/cb"], ["http://0x7f.1/cb"], ["http://0177.0.0.1/cb"], ["http://2130706433/cb"], ["http://[::ffff:127.0.0.1]/cb"], ["http://127.0.0.1./cb"], ["http://127.0.0.1:/cb"], ["http://127.0.0.1:0/cb"], ["http://127.0.0.1:65536/cb"], ["HTTP://127.0.0.1/cb"], ["http://127.0.0.1/cb "]])
+      expect((await call("nexus", "/agent-clients", "POST", { name: "Bad redirect", redirects })).status).toBe(400)
+    const staff = await signIn(host, "staff@agrinas.test")
+    expect((await call("nexus", "/agent-clients", "POST", { name: "Forbidden", redirects: ["http://127.0.0.1/cb"] }, staff)).status).toBe(403)
+
+    const made = (await createAgent("nexus", "Noovoleum CLI", ["http://127.0.0.1/callback?x=1", "http://[::1]:4321/oauth/callback", "https://agent.example/cb"]))!
+    expect(made).not.toHaveProperty("client_secret")
+    const [row] = await q(`select "clientSecret" secret,"applicationType" type,"tokenEndpointAuthMethod" auth_method,"requirePKCE" pkce,"skipConsent" skip_consent,scopes,"clientCredentialsScopes" machine,"grantTypes" grants,"responseTypes" responses,"dpopBoundAccessTokens" dpop,disabled,metadata from "oauthClient" where "clientId"=$1`, [made.client_id])
+    expect([row.secret, row.type, row.auth_method, row.pkce, row.skip_consent, row.dpop, row.disabled]).toEqual([null, "native", "none", true, true, false, false])
+    expect([row.scopes, row.machine, row.grants, row.responses]).toEqual([["openid", "profile", "email", "offline_access"], [], ["authorization_code", "refresh_token"], ["code"]])
+    expect(row.metadata).toEqual({ noovAgentClient: "nexus" })
+    expect(await q(`select "resourceId" from "oauthClientResource" where "clientId"=$1 order by 1`, [made.client_id])).toEqual([{ resourceId: AUD }])
+    const detail = await (await req(host, "/v1/engine/apps/nexus", { jar: admin })).json()
+    expect(detail.agent_clients).toEqual([expect.objectContaining({ client_id: made.client_id, name: "Noovoleum CLI", redirects: made.redirects, disabled: false })])
+    const [created] = await q<{ actor: string; operation: string; xact: string }>(`select actor,operation,xact::text from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.created' order by id desc limit 1`, [made.client_id])
+    expect([created.actor, created.operation]).toEqual([`user:${ids["owner@noov.test"]}`, "oauth.client.agent.created"])
+    expect(await q(`select tbl,op,actor,operation from audit_event where xact=(select xact from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.created' order by id desc limit 1) order by tbl`, [made.client_id]))
+      .toEqual([{ tbl: "oauthClient", op: "INSERT", actor: created.actor, operation: created.operation }, { tbl: "oauthClientResource", op: "INSERT", actor: created.actor, operation: created.operation }])
+    const edited = ["http://127.0.0.1/callback?x=1", "https://agent.example/cb"]
+    expect((await call("nexus", `/agent-clients/${made.client_id}`, "PATCH", { name: "Noovoleum CLI renamed", redirects: edited })).status).toBe(200)
+    const afterEdit = await (await req(host, "/v1/engine/apps/nexus", { jar: admin })).json()
+    expect(afterEdit.agent_clients).toEqual([expect.objectContaining({ client_id: made.client_id, name: "Noovoleum CLI renamed", redirects: edited })])
+    expect((await q(`select op,operation from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.updated' order by id desc limit 1`, [made.client_id]))).toEqual([{ op: "UPDATE", operation: "oauth.client.agent.updated" }])
+
+    // Injected audit failure: insert privilege is absent only inside this try; the client and resource link roll back together.
+    const before = await q(`select count(*)::int n from "oauthClient" where metadata->>'noovAgentClient'='nexus'`)
+    await db.query(`revoke insert on audit_event from ${APP_ROLE}`)
+    try { expect((await call("nexus", "/agent-clients", "POST", { name: "Audit failure", redirects: ["http://127.0.0.1/cb"] })).status).toBe(503) }
+    finally { await db.query(`grant insert on audit_event to ${APP_ROLE}`) }
+    expect((await q(`select count(*)::int n from "oauthClient" where metadata->>'noovAgentClient'='nexus'`))[0].n).toBe(before[0].n)
+    expect((await q(`select count(*)::int n from "oauthClientResource" link join "oauthClient" c on c."clientId"=link."clientId" where c.name='Audit failure'`))[0].n).toBe(0)
+  })
+
+  test("C5: loopback ports vary only byte-for-byte otherwise; localhost, userinfo, fragments and HTTPS normalization stay refused", async () => {
+    const made = (await createAgent("nexus", "Loopback Agent", ["http://127.0.0.1/callback?x=1", "https://agent.example/cb"]))!
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const c = agentClient(made.client_id, "http://127.0.0.1:51234/callback?x=1")
+    const offer = await authorization(jar, c)
+    expect(`${offer.url!.origin}${offer.url!.pathname}${offer.url!.search.startsWith("?x=1") ? "?x=1" : ""}`).toBe("http://127.0.0.1:51234/callback?x=1")
+    expect(offer.url!.searchParams.get("code")).toBeTruthy()
+    const exchanged = await tokenPublic(c, { grant_type: "authorization_code", code: offer.url!.searchParams.get("code")!, redirect_uri: c.redirect, code_verifier: offer.verifier, resource: AUD })
+    expect([exchanged.status, typeof exchanged.body.access_token]).toEqual([200, "string"])
+    const exactHttps = agentClient(made.client_id, "https://agent.example/cb")
+    expect((await authorization(jar, exactHttps)).url!.searchParams.get("code")).toBeTruthy()
+
+    for (const redirect of [
+      "http://127.0.0.1:51234/callback?x=2", "http://127.0.0.1:51234/callback", "http://127.0.0.1:51234/other?x=1",
+      "http://localhost:51234/callback?x=1", "http://user@127.0.0.1:51234/callback?x=1", "http://127.0.0.1:51234/callback?x=1#frag",
+      "https://agent.example:443/cb", "https://agent.example/cb/",
+    ]) {
+      const r = await authorization(jar, agentClient(made.client_id, redirect))
+      expect([redirect, r.status, r.url?.searchParams.get("code") ?? null]).toEqual([redirect, 400, null])
+    }
+    // Registration refuses localhost, but the guard independently refuses even a legacy/compromised stored row.
+    const original = (await q(`select "redirectUris" from "oauthClient" where "clientId"=$1`, [made.client_id]))[0].redirectUris
+    await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [made.client_id, JSON.stringify(["http://localhost/callback?x=1", "http://192.168.1.20/callback?x=1"])])
+    try {
+      for (const redirect of ["http://localhost:51234/callback?x=1", "http://192.168.1.20/callback?x=1"]) {
+        const r = await authorization(jar, agentClient(made.client_id, redirect))
+        expect([redirect, r.status, r.url?.searchParams.get("code") ?? null]).toEqual([redirect, 400, null])
+      }
+    } finally { await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [made.client_id, JSON.stringify(original)]) }
+
+    // The guard now applies to legacy non-agent rows too: even an exact stored https localhost redirect is refused.
+    const nexusRedirects = (await q(`select "redirectUris" from "oauthClient" where "clientId"=$1`, [nexus.id]))[0].redirectUris
+    await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [nexus.id, JSON.stringify(["https://localhost:8443/cb"])])
+    try {
+      const r = await req(A_HOST, `/api/auth/oauth2/authorize?${authorizeQs({ ...nexus, redirect: "https://localhost:8443/cb" }, pkce().challenge)}`, { jar, headers: { accept: "application/json" } })
+      expect(r.status).toBe(400)
+    } finally { await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [nexus.id, JSON.stringify(nexusRedirects)]) }
+  })
+
+  test("C4: session end, terminal client disable, consent storage and refresh-family replay use existing revocation only", async () => {
+    const made = (await createAgent("nexus", "Revocation Agent", ["http://127.0.0.1/cb"]))!
+    const c = agentClient(made.client_id, "http://127.0.0.1:50123/cb")
+
+    // One user, one agent: ending the browser session ends the refresh token even though stored consent exists.
+    const consentJar = await signIn(A_HOST, "staff@agrinas.test")
+    const prompted = await authorization(consentJar, c, { prompt: "consent" })
+    expect(prompted.url!.pathname).toBe("/consent")
+    const accepted = await req(A_HOST, "/api/auth/oauth2/consent", { method: "POST", jar: consentJar, headers: { ...json(0), origin: `http://${A_HOST}`, "x-noov-consent-user": ids["staff@agrinas.test"]! }, body: JSON.stringify({ accept: true, oauth_query: prompted.url!.search.slice(1) }) })
+    expect(accepted.status).toBe(200)
+    expect((await q(`select count(*)::int n from "oauthConsent" where "userId"=$1 and "clientId"=$2`, [ids["staff@agrinas.test"], made.client_id]))[0].n).toBeGreaterThan(0)
+    const issued = await agentLogin(consentJar, c)
+    await req(A_HOST, "/api/auth/sign-out", { method: "POST", jar: consentJar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: "{}" })
+    const ended = await refresh(c, issued.refresh_token)
+    expect([ended.status, ended.body.error]).toEqual([400, "invalid_grant"])
+
+    // Refresh replay keeps the provider's duplicate-response grace: an immediate retry succeeds, while replay after
+    // the provider's reuse window is refused there (agent clients use the same semantics as every other client).
+    const replayJar = await signIn(A_HOST, "staff@agrinas.test")
+    const first = await agentLogin(replayJar, c)
+    const rotated = await refresh(c, first.refresh_token)
+    expect([rotated.status, typeof rotated.body.refresh_token]).toEqual([200, "string"])
+    const immediate = await refresh(c, first.refresh_token)
+    expect([immediate.status, immediate.body.error]).toEqual([200, undefined])
+    await qa(`update "oauthRefreshToken" set "rotatedAt"=now()-interval '11 seconds', "rotationReplayExpiresAt"=now()-interval '1 second' where token=$1`, [createHash("sha256").update(first.refresh_token).digest("base64url")])
+    const outside = await refresh(c, first.refresh_token)
+    expect([outside.status, outside.body.error]).toEqual([400, "invalid_grant"])
+    // ...and that late replay revoked the family: the rotated token is dead too.
+    expect((await refresh(c, rotated.body.refresh_token)).status).toBe(400)
+
+    // Disable is terminal. A code issued before disable cannot be redeemed afterwards; refresh is dead; PATCH cannot re-enable.
+    const disabledJar = await signIn(A_HOST, "staff@agrinas.test")
+    const live = await agentLogin(disabledJar, c)
+    const unredeemed = await authorization(disabledJar, c)
+    expect(unredeemed.url!.searchParams.get("code")).toBeTruthy()
+    expect((await call("nexus", `/agent-clients/${made.client_id}/disable`, "POST", {})).status).toBe(200)
+    expect((await authorization(disabledJar, c)).status).toBe(400)
+    expect((await tokenPublic(c, { grant_type: "authorization_code", code: unredeemed.url!.searchParams.get("code")!, redirect_uri: c.redirect, code_verifier: unredeemed.verifier, resource: AUD })).status).not.toBe(200)
+    expect((await refresh(c, live.refresh_token)).status).not.toBe(200)
+    expect((await call("nexus", `/agent-clients/${made.client_id}`, "PATCH", { disabled: false })).status).toBe(400)
+    expect((await call("nexus", `/agent-clients/${made.client_id}`, "PATCH", { name: "Too late" })).status).toBe(409)
+    expect((await q(`select op,operation from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.disabled' order by id desc limit 1`, [made.client_id]))).toEqual([{ op: "UPDATE", operation: "oauth.client.agent.disabled" }])
+  })
+
+  test("P2 tokens are ordinary v1 user tokens for both SDKs; /v1/decisions refuses agents; pathful MCP metadata is exact", async () => {
+    const made = (await createAgent("mcpagent", "Pre-registered MCP Agent", ["http://[::1]/mcp/callback"]))!
+    const c = agentClient(made.client_id, "http://[::1]:48765/mcp/callback", MCP_AUD)
+    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const issued = await agentLogin(jar, c)
+    const jwks = await (await req(host, "/api/auth/jwks")).json()
+    const payload = decodeJwt(issued.access_token)
+    expect([payload.azp, payload.client_id, payload.act, payload.cnf]).toEqual([made.client_id, made.client_id, undefined, undefined])
+    expect(Array.isArray(payload.aud) ? payload.aud : [payload.aud]).toContain(MCP_AUD)
+
+    const { verifyAccessToken, NoovAuth } = await import("../clients/ts/src/index.ts")
+    const claims = await verifyAccessToken(issued.access_token, { issuer: ISSUER, audience: MCP_AUD, jwks })
+    expect([claims.azp, claims.client_id]).toEqual([made.client_id, made.client_id])
+    const sdk = NoovAuth.fromEnv({ NOOV_AUTH_ISSUER: ISSUER, NOOV_AUTH_APP: "mcpagent", NOOV_AUTH_CLIENT_ID: mcp.id, NOOV_AUTH_CLIENT_SECRET: mcp.secret })
+    const metadataURL = "https://mcp.o2.test/.well-known/oauth-protected-resource/api"
+    expect(sdk.protectedResourceMetadataUrl(MCP_AUD)).toBe(metadataURL)
+    expect(sdk.protectedResourceMetadata(MCP_AUD)).toEqual({ resource: MCP_AUD, authorization_servers: [ISSUER], bearer_methods_supported: ["header"] })
+    const challenge = sdk.unauthorized(MCP_AUD)
+    expect([challenge.status, challenge.headers.get("www-authenticate"), challenge.headers.get("content-type")]).toEqual([401, `Bearer error="invalid_token", resource_metadata="${metadataURL}"`, "application/problem+json"])
+
+    const fixture = `${PROOF_TMP}/noov-agent-live-${PORT}.json`
+    await Bun.write(fixture, JSON.stringify({ Issuer: ISSUER, Audience: MCP_AUD, Token: issued.access_token, ClientID: made.client_id, JWKS: jwks }))
+    await (await import("node:fs/promises")).chmod(fixture, 0o600)
+    try {
+      const g = Bun.spawn(["go", "test", "-count=1", "-v", "-run", "^TestAgentTokenLive$", "."], { cwd: "clients/go", env: { ...process.env, NOOV_AGENT_LIVE: fixture }, stdout: "pipe", stderr: "pipe" })
+      const [out, error, rc] = await Promise.all([new Response(g.stdout).text(), new Response(g.stderr).text(), g.exited])
+      console.log(out)
+      if (rc !== 0) throw new Error(`Go agent SDK failed (${rc}): ${error}`)
+    } finally { await (await import("node:fs/promises")).unlink(fixture) }
+
+    const machine = (await token(mcp, { grant_type: "client_credentials", scope: "decisions", resource: `${ORIGIN}/v1/decisions` })).body.access_token
+    const decision = await req(host, "/v1/decisions", { method: "POST", headers: { ...json(0), authorization: `Bearer ${machine}` }, body: JSON.stringify({ token: issued.access_token, org: await ORG("agrinas"), permission: "mcpagent:box:read" }) })
+    expect([decision.status, (await decision.json()).allow]).toEqual([200, false])
+    // The first-party app-client flow is unchanged by the public-client loopback rules.
+    expect((await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)).access_token).toBeTruthy()
+  })
 })
 
 describe("F9 registry refresh: staged periodic pull, apply confirmations and trust boundary", () => {

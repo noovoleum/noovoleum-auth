@@ -3,7 +3,7 @@ import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
 import { auth, emailFrom, sendCode, ssoEnabled } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
-import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { cleanRedirect, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, origin, signNotification } from "./keys.ts"
 import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
@@ -355,6 +355,43 @@ const redirects = (v: unknown) => {
   if (!Array.isArray(v) || v.length > 32) return err(400, "invalid_redirects")
   return [...new Set(v.map(safeURL))]
 }
+const AGENT_SCOPES = ["openid", "profile", "email", "offline_access"]
+const agentName = (v: unknown) => {
+  if (typeof v !== "string" || !v.trim() || v.length > 100 || /[\u0000-\u001f\u007f]/.test(v)) return err(400, "invalid_name")
+  return v.trim()
+}
+/** OIDC-PARITY C5: loopback http on literal 127.0.0.1/[::1] with any valid port, or exact HTTPS. */
+const agentRedirect = (v: unknown) => {
+  const uri = cleanRedirect(v)
+  if (!uri) return err(400, "invalid_redirect_uri")
+  if (uri.startsWith("https://")) return uri
+  if (!stripLoopbackRedirectPort(uri)) return err(400, "invalid_redirect_uri")
+  return uri
+}
+const agentRedirects = (v: unknown) => {
+  if (!Array.isArray(v) || !v.length || v.length > 32) return err(400, "invalid_redirects")
+  const unique = [...new Set(v.map(agentRedirect))]
+  if (unique.length !== v.length) return err(400, "invalid_redirects")
+  return unique
+}
+const agentFields = `c."clientId" client_id,c.name,c."redirectUris" redirects,coalesce(c.disabled,false) disabled,
+  c."createdAt" created_at,c."updatedAt" updated_at,c."userId" registered_by`
+const agentClients = async (c: Reader, app: string) => (await c.query(
+  `select ${agentFields} from "oauthClient" c where c.metadata->>'noovAgentClient'=$1 order by c."createdAt",c."clientId"`, [app])).rows
+const agentRow = async (c: Reader, app: string, clientId: string) => (await c.query(
+  `select ${agentFields} from "oauthClient" c where c.metadata->>'noovAgentClient'=$1 and c."clientId"=$2 for update`, [app, clientId])).rows[0]
+/** Pre-approved public native client for a person-operated agent. Exactly one application resource; never a secret. */
+async function provisionAgentClient(c: Reader, user: string, app: string, audience: string, b: Record<string, any>) {
+  if (Object.keys(b).some((k) => !["name", "redirects"].includes(k))) return err(400, "invalid_request")
+  const name = agentName(b.name), rs = agentRedirects(b.redirects)
+  if (!(await c.query(`select 1 from "oauthResource" where identifier=$1 and not coalesce(disabled,false)`, [audience])).rowCount) return err(409, "resource_disabled")
+  const id = randomUUID()
+  await c.query(`insert into "oauthClient"(id,"clientId","clientSecret","userId",name,"redirectUris","postLogoutRedirectUris",scopes,"clientCredentialsScopes","grantTypes","responseTypes","tokenEndpointAuthMethod","requirePKCE","skipConsent","enableEndSession",disabled,"applicationType","dpopBoundAccessTokens",metadata,"createdAt","updatedAt")
+    values($1,$1,null,$2,$3,$4,'[]',$5,'[]',$6,'["code"]','none',true,true,true,false,'native',false,$7,now(),now())`,
+    [id,user,name,JSON.stringify(rs),JSON.stringify(AGENT_SCOPES),JSON.stringify(["authorization_code","refresh_token"]),JSON.stringify({noovAgentClient:app})])
+  await c.query(`insert into "oauthClientResource"(id,"clientId","resourceId","createdAt") values($1,$2,$3,now())`, [randomUUID(), id, audience])
+  return { client_id: id, name, redirects: rs }
+}
 
 /** Shared CLI/HTTP onboarding: caller holds revision lock; no partial resource/client/binding. */
 export async function provisionApp(c: Reader,user: string,app: string,b: Record<string,any>) {
@@ -557,6 +594,45 @@ export async function engine(r: Request) {
         }
         if (p[2] === "custom-permissions" && p.length === 3 && r.method === "PUT")
           return reply(await setCustomPermissions(app,s.userId,b,(c) => platform(s.userId,c)))
+        if (p[2] === "agent-clients") {
+          const clientId = p[3]
+          if (clientId !== undefined && !ID.test(clientId)) return err(400, "invalid_client")
+          if (p.length === 3 && r.method === "POST") {
+            return asActor({ actor: `user:${s.userId}`, userId: s.userId, op: "oauth.client.agent.created" }, () => transaction(async (c) => {
+              if (!await platform(s.userId,c)) return err(403,"forbidden")
+              const a = (await c.query(`select audience from acl_app where app=$1 and client_id is not null for update`, [app])).rows[0]
+              if (!a) return err(404,"not_found")
+              return reply(await provisionAgentClient(c,s.userId,app,a.audience,b),201)
+            }))
+          }
+          if (!clientId) return err(404,"not_found")
+          if (p.length === 4 && r.method === "PATCH") {
+            if (Object.keys(b).some((k) => !["name","redirects"].includes(k)) || !Object.keys(b).length) return err(400,"invalid_request")
+            const name = "name" in b ? agentName(b.name) : undefined
+            const rs = "redirects" in b ? agentRedirects(b.redirects) : undefined
+            return asActor({ actor: `user:${s.userId}`, userId: s.userId, op: "oauth.client.agent.updated" }, () => transaction(async (c) => {
+              if (!await platform(s.userId,c)) return err(403,"forbidden")
+              const row = await agentRow(c,app,clientId)
+              if (!row) return err(404,"not_found")
+              if (row.disabled) return err(409,"client_disabled")
+              await c.query(`update "oauthClient" set name=coalesce($3,name),"redirectUris"=coalesce($4,"redirectUris"),"updatedAt"=now() where "clientId"=$1 and metadata->>'noovAgentClient'=$2`,
+                [clientId,app,name ?? null,rs ? JSON.stringify(rs) : null])
+              return reply({ ok:true })
+            }))
+          }
+          if (p.length === 5 && p[4] === "disable" && r.method === "POST") {
+            if (Object.keys(b).length) return err(400,"invalid_request")
+            return asActor({ actor: `user:${s.userId}`, userId: s.userId, op: "oauth.client.agent.disabled" }, () => transaction(async (c) => {
+              if (!await platform(s.userId,c)) return err(403,"forbidden")
+              const row = await agentRow(c,app,clientId)
+              if (!row) return err(404,"not_found")
+              if (row.disabled) return err(409,"client_disabled")
+              await c.query(`update "oauthClient" set disabled=true,"updatedAt"=now() where "clientId"=$1 and metadata->>'noovAgentClient'=$2`, [clientId,app])
+              return reply({ ok:true })
+            }))
+          }
+          return err(404,"not_found")
+        }
         return transaction(async (c) => {
           if (!await platform(s.userId,c,r.method==="GET")) return err(403,"forbidden")
           const a = (await c.query(`select client_id from acl_app where app=$1 for update`,[app])).rows[0]
@@ -565,7 +641,7 @@ export async function engine(r: Request) {
             return reply(await provisionApp(c,s.userId,app,b),201)
           }
           if (!a) return err(404,"not_found")
-          if (r.method === "GET" && !p[2]) return reply(await withRegistryDiff(c,(await c.query(`select ${appFields} from ${appJoin} where a.app=$1`,[app])).rows[0]))
+          if (r.method === "GET" && !p[2]) return reply({ ...(await withRegistryDiff(c,(await c.query(`select ${appFields} from ${appJoin} where a.app=$1`,[app])).rows[0])), agent_clients: await agentClients(c,app) })
           if (r.method === "POST" && ["rotate-secret","revoke-old"].includes(p[2]!)) {
             const row = (await c.query(`select "clientSecret" secret from "oauthClient" where "clientId"=$1 for update`,[a.client_id])).rows[0]
             const current = row.secret.split(" ")[0]

@@ -63,10 +63,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     for i, name in enumerate(("dispatch-console", "inventory-sync", "partner-portal", "reporting-export"))}
             writes = []
             pending_registration = []
-            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0}
+            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409]}
             rotation_refreshes = []
             registry_pulls = []
             rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
+            for item in apps.values():
+                item["agent_clients"] = []
+            apps["partner-portal"].update(display_name="Partner Portal", has_icon=True, agent_clients=[
+                {"client_id": "fixture-agent-active", "name": "Fixture CLI", "redirects": ["http://127.0.0.1/callback"], "disabled": False, "created_at": "2026-11-12T10:00:00Z", "updated_at": "2026-11-12T10:00:00Z", "registered_by": "actor"},
+                {"client_id": "fixture-agent-old", "name": "Old editor plugin", "redirects": ["http://127.0.0.1/legacy"], "disabled": True, "created_at": "2026-11-01T10:00:00Z", "updated_at": "2026-11-24T10:00:00Z", "registered_by": "actor"},
+            ])
             apps["partner-portal"].update(display_name="Partner Portal", has_icon=True,
                 registry_url="https://registry.partner.example/.well-known/permissions.json", registry_hash="a" * 64,
                 registry_fetched_at="2026-12-02T08:00:00.000Z", registry_error=None, registry_stale=False, registry_diff=None,
@@ -110,9 +116,27 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     payload = r.request.post_data_json
                     writes.append((method, app, payload))
                     if method == "PATCH":
+                        if app == "partner-portal/agent-clients/fixture-agent-created":
+                            assert payload == {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"]}
+                            apps["partner-portal"]["agent_clients"][0].update(payload)
+                            return r.fulfill(json={"ok": True})
                         apps[app].update(payload)
                         if "scopes" in payload:
                             apps[app]["scopes"] = ["openid", "offline_access", *payload["scopes"]]
+                        return r.fulfill(json={"ok": True})
+                    if app == "partner-portal/agent-clients":
+                        assert method == "POST" and set(payload) == {"name", "redirects"}
+                        assert payload["name"] == "Noovoleum test CLI"
+                        assert payload["redirects"] == ["http://127.0.0.1/callback", "http://[::1]:4545/oauth/callback"]
+                        created = {"client_id": "fixture-agent-created", "name": payload["name"], "redirects": payload["redirects"], "disabled": False, "created_at": "2026-11-25T10:00:00Z", "updated_at": "2026-11-25T10:00:00Z", "registered_by": "actor"}
+                        apps["partner-portal"]["agent_clients"].insert(0, created)
+                        return r.fulfill(status=201, json={"client_id": created["client_id"], "name": created["name"], "redirects": created["redirects"]})
+                    if app == "partner-portal/agent-clients/fixture-agent-created/disable":
+                        assert method == "POST" and payload == {}
+                        if flags["disable_replies"]:
+                            status = flags["disable_replies"].pop(0)
+                            return r.fulfill(status=status, json={"error": "already_disabled" if status == 409 else "unavailable"})
+                        apps["partner-portal"]["agent_clients"][0]["disabled"] = True
                         return r.fulfill(json={"ok": True})
                     if app == "partner-portal/rotate-secret":
                         assert method == "POST" and payload == {} and not apps["partner-portal"].get("rotation_pending")
@@ -195,10 +219,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
                 expect(page.locator("[data-slot=toast]")).to_have_count(0)
 
-            def shot(name, full=False):
+            def shot(name, full=False, allow_animations=False):
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if screenshots:
-                    page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled", full_page=full)
+                    page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="allow" if allow_animations else "disabled", full_page=full)
 
             page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[{"id": "partner-portal", "title": "Partner Portal", "href": None, "icon": None, "organizations": [{"id": "cedar", "name": "Cedar Logistics"}]}]))
             page.goto(origin + "/")
@@ -527,6 +551,76 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # Reset to a reviewable diff for the read-only checks below.
             apps["partner-portal"]["registry_diff"] = {"current_version": 4, "candidate_version": 5, "base_etag": "base-4", "display_name_changed": False, "stale": False,
                 "added": ["partner-portal:box:audit"], "changed": [], "removed": ["partner-portal:box:scan"], "restores": []}
+            page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Agents", exact=True).click()
+            expect(page.get_by_role("heading", name="Agent clients", exact=True)).to_be_visible()
+            page.wait_for_function("() => { const el = document.querySelector('nav[aria-label=\"Application sections\"] [aria-current=page]'); if (!el) return false; const r = el.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth }")
+            expect(page.get_by_text("Public client, PKCE required, no secret", exact=False)).to_be_visible()
+            expect(page.get_by_text("No machine scopes or sensitive-action approval", exact=False)).to_be_visible()
+            shot("agent-clients")
+            page.get_by_role("button", name="Register agent client", exact=True).click()
+            page.get_by_label("Name", exact=True).fill("Noovoleum test CLI")
+            page.get_by_label("Redirect URIs", exact=True).fill("http://127.0.0.1/callback\nhttp://[::1]:4545/oauth/callback")
+            expect(page.get_by_text("any port is allowed and everything else must match exactly", exact=False)).to_be_visible()
+            shot("agent-register")
+            page.get_by_role("button", name="Register agent client", exact=True).click()
+            expect(page.get_by_role("heading", name="Agent client registered", exact=True)).to_be_visible()
+            expect(page.get_by_text("There is no secret to copy.", exact=False)).to_be_visible()
+            verify_copy(page.get_by_role("button", name="Copy agent client ID", exact=True), "fixture-agent-created")
+            shot("agent-registered")
+            page.get_by_role("button", name="Done", exact=True).click()
+            created_row = page.get_by_role("list", name="Agent clients").get_by_role("listitem").filter(has_text="Noovoleum test CLI")
+            expect(created_row.get_by_text("Enabled", exact=True)).to_be_visible()
+            expect(created_row.get_by_text("by actor", exact=False)).to_be_visible()
+            created_row.get_by_role("button", name="Edit", exact=True).click()
+            expect(page.get_by_role("heading", name="Edit Noovoleum test CLI", exact=True)).to_be_visible()
+            page.get_by_label("Redirect URIs", exact=True).fill("http://[::1]:4545/oauth/callback")
+            shot("agent-edit")
+            n = len(writes)
+            save_agent = page.get_by_role("button", name="Save agent client", exact=True)
+            save_agent.click()
+            page.wait_for_timeout(1400)
+            assert len(writes) == n, writes[n:]
+            page.get_by_label("Name", exact=True).press("Enter")
+            page.wait_for_timeout(150)
+            assert len(writes) == n, writes[n:]
+            hold(save_agent)
+            expect(page.get_by_role("heading", name="Edit Noovoleum test CLI", exact=True)).to_have_count(0)
+            expect(created_row.get_by_text("1 redirect", exact=False)).to_be_visible()
+            created_row.get_by_role("button", name="Disable…", exact=True).click()
+            disable_dialog = page.locator('[role="alertdialog"], [role="dialog"]').filter(has_text="within 5 minutes")
+            expect(disable_dialog.get_by_text("within 5 minutes", exact=False)).to_be_visible()
+            expect(disable_dialog.get_by_text("can't be undone", exact=False)).to_be_visible()
+            page.wait_for_function("el => parseFloat(getComputedStyle(el).opacity) > 0.99 && !el.getAnimations({subtree: true}).some(a => a.playState === 'running')", arg=disable_dialog.element_handle())
+            box = disable_dialog.bounding_box()
+            assert box and box["y"] >= 0 and box["y"] + box["height"] <= 900
+            shot("agent-disable-dialog", allow_animations=True)
+            confirm = disable_dialog.get_by_role("button", name="Confirm", exact=True)
+            expect(confirm).to_be_disabled()
+            n = len(writes)
+            confirm.evaluate("button => button.click()")
+            page.wait_for_timeout(150)
+            assert len(writes) == n, writes[n:]
+            expect(disable_dialog.get_by_role("heading", name="Disable Noovoleum test CLI permanently?", exact=True)).to_be_visible()
+            if width < 800:
+                for control in [disable_dialog.locator("input"), confirm, disable_dialog.get_by_role("button", name="Cancel", exact=True)]:
+                    assert control.bounding_box()["height"] >= 44, control
+            disable_dialog.locator("input").fill("Noovoleum test CLI")
+            confirm.click()
+            # A 503 keeps the dialog open with the error inside it, and Cancel stays usable.
+            expect(disable_dialog.get_by_role("alert")).to_contain_text("Could not disable this agent client")
+            expect(disable_dialog.get_by_role("button", name="Cancel", exact=True)).to_be_enabled()
+            shot("agent-disable-error")
+            confirm.click()
+            # The fixture's next 409 means the row is already disabled/gone server-side: the UI refetches and closes instead of sticking.
+            expect(disable_dialog).to_have_count(0)
+            expect(created_row.get_by_text("Enabled", exact=True)).to_be_visible()
+            created_row.get_by_role("button", name="Disable…", exact=True).click()
+            disable_dialog = page.locator('[role="alertdialog"], [role="dialog"]').filter(has_text="within 5 minutes")
+            disable_dialog.locator("input").fill("Noovoleum test CLI")
+            disable_dialog.get_by_role("button", name="Confirm", exact=True).click()
+            expect(created_row.get_by_text("Disabled", exact=True)).to_be_visible()
+            assert writes[-5:] == [("POST", "partner-portal/agent-clients", {"name": "Noovoleum test CLI", "redirects": ["http://127.0.0.1/callback", "http://[::1]:4545/oauth/callback"]}), ("PATCH", "partner-portal/agent-clients/fixture-agent-created", {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"]}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {})]
+            shot("agent-disabled")
             page.get_by_role("main").get_by_role("link", name="Applications", exact=True).click()
             expect(search).to_have_value("54f636a2")
             page.get_by_role("link", name="Register application", exact=True).click()
@@ -630,7 +724,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("design-playground")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (14 if theme == "light" else 13), writes  # +1: the add-only redirect save; +4: add-only/restore-only registry pull/apply pairs; +1: stale-base pull
+            assert len(writes) == (19 if theme == "light" else 18), writes  # +1: the add-only redirect save; +4: add-only/restore-only registry pull/apply pairs; +1: stale-base pull; +5: agent register/edit/disable with its fixture 503 and 409 retries
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

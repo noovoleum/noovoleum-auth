@@ -254,7 +254,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 6. Applications → OAuth tab (issuer and discovery from meta, scopes, credentials).
             page.goto(origin + "/applications/clients/partner-portal?q=part")
             tabs = page.get_by_role("navigation", name="Application sections")
-            expect(tabs.get_by_role("link")).to_have_text(["Overview", "OAuth", "Redirect URIs", "Permissions"])
+            expect(tabs.get_by_role("link")).to_have_text(["Overview", "OAuth", "Redirect URIs", "Permissions", "Agents"])
             expect(page.get_by_role("heading", name="Branding", exact=True)).to_be_visible()
             expect(page.get_by_role("heading", name="OAuth / OIDC", exact=True)).to_have_count(0)
             tabs.get_by_role("link", name="OAuth", exact=True).click()

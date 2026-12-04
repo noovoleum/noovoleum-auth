@@ -170,7 +170,7 @@ export async function authorizeWireCheck(web: Request): Promise<Response | null>
   const [id, redirect] = [once("client_id"), once("redirect_uri")]
   const client = id && redirect ? await one<{ redirectUris: unknown; disabled: boolean | null }>(
     `select "redirectUris", disabled from "oauthClient" where "clientId" = $1`, [id]) : undefined
-  const trusted = !!client && !client.disabled && col(client.redirectUris).includes(redirect!)
+  const trusted = !!client && !client.disabled && redirectMatches(col(client.redirectUris), redirect!)
   const url = new URL(trusted ? redirect! : `${issuer}/error`)
   url.searchParams.set("error", "invalid_request")
   url.searchParams.set("error_description", `duplicate ${dup}`)
@@ -317,13 +317,56 @@ type Ctx = {
   context: { socialProviders?: { id: string }[]; authCookies: { sessionToken: { name: string } }; secret: string; secretConfig: string | SecretConfig; internalAdapter: { findSession(token: string): Promise<any> } }
 }
 
-/** Client + exact registered redirect_uri (read-only). Throws the authorize refusal. */
+// ---- OIDC-PARITY §3.2/C5: native loopback redirects -------------------------------------------------------
+/** The authority's raw host[:port], without normalizing decimal/hex IPv4 or case. */
+const authority = (uri: string) => {
+  if (!uri.startsWith("http://")) return undefined
+  const rest = uri.slice("http://".length), end = rest.search(/[/?#]/)
+  return rest.slice(0, end < 0 ? undefined : end)
+}
+/** Strip only the port from a literal loopback http redirect; undefined for anything else (including localhost). */
+export const stripLoopbackRedirectPort = (uri: string) => {
+  const auth = authority(uri)
+  if (!auth) return undefined
+  const bracket = auth.startsWith("[")
+  const host = bracket ? auth.slice(0, auth.indexOf("]") + 1) : auth.split(":", 1)[0]
+  if (!host || (bracket ? host !== "[::1]" : host !== "127.0.0.1") || /[@\\\s]/.test(auth)) return undefined
+  const after = auth.slice(host.length)
+  if (!after) return uri
+  if (!/^:\d+$/.test(after) || Number(after.slice(1)) < 1 || Number(after.slice(1)) > 65535) return undefined
+  const start = "http://".length, end = start + auth.length
+  return `${uri.slice(0, start + host.length)}${uri.slice(end)}`
+}
+const localhost = (u: URL) => u.hostname.replace(/\.+$/, "").toLowerCase() === "localhost"
+/** Registration and authorize both refuse userinfo, fragments, localhost and whitespace/backslash spellings. */
+export const cleanRedirect = (uri: unknown) => {
+  if (typeof uri !== "string" || !uri || uri.length > 2048 || uri.includes("#") || /[\s\\]/.test(uri)) return undefined
+  let u: URL
+  try { u = new URL(uri) } catch { return undefined }
+  if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password || localhost(u)) return undefined
+  return uri
+}
+/** True when a request URI is registered. Exact everywhere; only a literal loopback http port may vary. */
+export const redirectMatches = (registered: readonly string[], requested: string) => {
+  const clean = cleanRedirect(requested)
+  if (!clean) return false
+  const stripped = stripLoopbackRedirectPort(clean)
+  if (new URL(clean).protocol === "http:" && !stripped) return false
+  const want = stripped ?? clean
+  return registered.some((uri) => {
+    const candidate = cleanRedirect(uri)
+    if (!candidate) return false
+    return candidate === clean || (stripped !== undefined && stripLoopbackRedirectPort(candidate) === want)
+  })
+}
+
+/** Client + registered redirect_uri, with RFC 8252 loopback port matching (read-only). Throws the authorize refusal. */
 export async function offerRedirect(q: Record<string, unknown>) {
   const client = await one<{ redirectUris: unknown; disabled: boolean | null }>(
     `select "redirectUris", disabled from "oauthClient" where "clientId" = $1`, [q.client_id])
   if (!client || client.disabled) throw badRequest("invalid client")
   const redirect = String(q.redirect_uri ?? "")
-  if (!col(client.redirectUris).includes(redirect)) throw badRequest("invalid redirect_uri")
+  if (!redirectMatches(col(client.redirectUris), redirect)) throw badRequest("invalid redirect_uri")
   return redirect
 }
 /** One linked, non-machine resource (read-only). Throws the authorize refusal. */
@@ -414,7 +457,7 @@ async function tokenGuard(ctx: Ctx) {
   if (b.grant_type === "refresh_token") {
     const rt = await one<{ userId: string; clientId: string; sessionId: string | null; authTime: Date | null; resources: unknown }>(
       `select "userId", "clientId", "sessionId", "authTime", resources from "oauthRefreshToken" where token = $1`, [sha(String(b.refresh_token ?? ""))])
-    if (!rt) return // unknown: the provider refuses it
+    if (!rt) return // unknown or replayed: the provider refuses it (with its own reuse grace/window semantics)
     if (!await activeUser(rt.userId)) throw invalidGrant("user_banned")
     // The provider nulls sessionId when the session row is deleted (oauthRefreshToken.sessionId onDelete "set null").
     const s = rt.sessionId ? await one<{ expiresAt: Date }>(`select "expiresAt" from session where id = $1`, [rt.sessionId]) : undefined
