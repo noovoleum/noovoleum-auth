@@ -552,7 +552,11 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
    An account that already exists is not merged by an email match: that user links SSO once from Account security, signed
    in, with the same address asserted as verified by the IdP. A rule in the database marks an address which is not
    verified here yet as verified when that link's row is written, in the same commit and for the staff IdP only. The
-   link changes neither the account's name nor its address. A later sign-in through the IdP leaves the account's name and address its
+   link changes neither the account's name nor its address. A staff link that predates that rule, on an account whose
+   address is not verified here, is refused on the first sign-in at which the IdP asserts the address as verified, and
+   signs in on the next: the library writes the flag on the first attempt and checks the copy it loaded before
+   (`oauth2/link-account.mjs:277`, `:365`). Those rows are not backfilled: a link row alone does not show that the IdP
+   asserted the address. A later sign-in through the IdP leaves the account's name and address its
    own; on the account row it updates the link's stored tokens. The row is offered for the configured SSO email
    domains, and a link that already exists stays listed there whatever the domains say, so it can be removed like any
    other provider, never as the last way to sign in.
