@@ -150,6 +150,11 @@ def main():
         assert len(pin) == 64
     for p in (root / 'contract/build').glob('*.py'):
         ast.parse(p.read_text())
+    # Browser suites run on a workstation, not in CI. ui-sdk keeps `data-starting-style` on a popup for one frame plus a
+    # task before its transition exists, so a settle wait on getAnimations() alone passes mid-entry (44 px reads 41.8).
+    for p in sorted((root / 'test').glob('*.browser.py')):
+        for wait in re.findall(r'wait_for_function\("[^"]*document\.getAnimations\(\)[^"]*"', p.read_text()):
+            assert '[data-starting-style],[data-ending-style]' in wait, f'{p.name}: settle wait ignores ui-sdk enter/exit frames'
     # Current tree only; never read ignored credential files or dependency/build directories.
     names = subprocess.check_output(['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], cwd=root).decode().split('\0')
     private_domain = re.compile(rb'(?:entelechia\.cloud|nevrlabs\.(?:group|com))', re.I)

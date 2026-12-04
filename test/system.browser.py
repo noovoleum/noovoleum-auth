@@ -84,7 +84,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/engine/system/**", lambda r: r.fulfill(status=404, json={"code": "not_found"}))
 
             def shot(name):
-                page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)")
+                page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
                 # F11: every key row's content stays inside the card at every width.
                 spill = page.evaluate("""() => { const card = document.querySelector('ul[aria-label="Signing keys"]')?.parentElement

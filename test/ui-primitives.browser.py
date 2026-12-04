@@ -31,7 +31,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=design)
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
 
             def settle():
-                page.wait_for_function("() => document.getAnimations().every((a) => a.playState !== 'running')")
+                page.wait_for_function("() => !document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every((a) => a.playState !== 'running')")
 
             def shot(name):
                 settle()
