@@ -116,6 +116,7 @@ const OURS: Record<string, Class> = {
   "POST /v1/engine/apps/:app/rotate-secret": "public-v1", "POST /v1/engine/apps/:app/revoke-old": "public-v1",
   "GET /v1/engine/apps/:app/icon": "public-v1", "PUT /v1/engine/apps/:app/icon": "public-v1", "DELETE /v1/engine/apps/:app/icon": "public-v1",
   "GET /v1/engine/sessions": "public-v1", "GET /v1/engine/sessions/:sid": "public-v1", "POST /v1/engine/sessions/:sid/end": "public-v1",
+  "GET /v1/engine/settings": "public-v1", "PATCH /v1/engine/settings": "public-v1",
   "GET /v1/engine/users": "public-v1", "GET /v1/engine/users/:id": "public-v1", "PATCH /v1/engine/users/:id": "public-v1",
   "POST /v1/engine/users/:id/sessions/:sid": "public-v1", "PATCH /v1/engine/users/:id/developer": "public-v1",
   "GET /v1/engine/orgs": "public-v1", "POST /v1/engine/orgs": "public-v1",

@@ -1,6 +1,6 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
-import { auth, emailFrom, sendCode } from "./auth.ts"
+import { auth, emailFrom, sendCode, ssoEnabled } from "./auth.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { hashSecret, hasPassword, mailedCode, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
@@ -8,6 +8,7 @@ import { issuer, origin, signNotification } from "./keys.ts"
 import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
+import { SSO_DOMAINS_KEY, normalizeSsoDomains, securitySettings, writeSsoDomains } from "./settings.ts"
 import { PNG } from "pngjs"
 import { z } from "zod"
 
@@ -99,7 +100,7 @@ const pinnedRole = async (c: Reader, user: string) => {
 // One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
 // POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
 // step-up token or a trusted-device cookie.
-const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export"]
+const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage"]
 export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown) {
   const permissions = Array.isArray(required) ? required : [required]
   const authorized = async (c: Reader) => {
@@ -435,10 +436,11 @@ async function consumer(r: Request, parts: string[], u: URL) {
   })
 }
 
-/** The engine actions that carry a step-up code: adding a user, ending a session, the developer toggle, suspend and reactivate. */
+/** The engine actions that carry a step-up code: adding a user, ending a session, the developer toggle, suspend/reactivate and security settings. */
 const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((method === "POST" && (p.length === 1 || (p.length === 4 && p[2] === "sessions")))
   || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer")))))
   || (p[0] === "sessions" && method === "POST" && p.length === 3 && p[2] === "end")
+  || (p[0] === "settings" && method === "PATCH" && p.length === 1)
 
 export async function engine(r: Request) {
   const cookies: string[] = []
@@ -482,6 +484,48 @@ export async function engine(r: Request) {
         })
       }
       const b = r.method === "GET" || r.method === "DELETE" ? {} : await data(r)
+      if (p[0] === "settings" && p.length === 1) {
+        if (r.method === "GET") return readSnapshot(async (c) => {
+          if (!await platformCapability(s.userId,"auth:settings:read",c)) return err(403,"forbidden")
+          return reply({ items: await securitySettings(c), readAt: new Date().toISOString() })
+        })
+        if (r.method !== "PATCH") return err(404,"not_found")
+        // Validate the setting, the value and the expected list before step-up: a bad request must never spend a code or an attempt.
+        if (Object.keys(b).some((k) => !["key","value","expected","method","code"].includes(k))) return err(400,"invalid_request")
+        if (b.key !== SSO_DOMAINS_KEY) return err(400,"invalid_setting")
+        const value = normalizeSsoDomains(b.value)
+        if (!value) return err(400,"invalid_setting_value")
+        const expected = normalizeSsoDomains(b.expected)
+        if (!expected) return err(400,"invalid_setting_value")
+        // Capability before any value read. The remaining race — manage revoked between this snapshot and the value
+        // reads — is accepted: it can produce a stale admission decision but can never authorise a write, because the
+        // step-up closure re-checks the permission under the lock before anything is spent or written.
+        if (!await platformCapability(s.userId,"auth:settings:manage")) return err(403,"forbidden")
+        // Decide before step-up, so a conflict or a no-op costs no attempt and no proof. The read happens outside the
+        // lock: a race here only moves the decision to the locked re-check below, never weakens it.
+        const configured = async (c: Reader) => (await securitySettings(c)).find((item) => item.key === SSO_DOMAINS_KEY)?.configured as string[] | undefined
+        const outside = await readSnapshot(configured)
+        if (outside !== undefined) {
+          if (JSON.stringify(outside) !== JSON.stringify(expected)) throw new ManifestError(409, "setting_changed", "setting_changed", { current: outside })
+          if (JSON.stringify(outside) === JSON.stringify(value)) return reply({ unchanged: true })
+        }
+        if (!ssoEnabled) return err(409,"sso_disabled")
+        const verify = await stepUp(s.userId,s.id,"auth:settings:manage",b.method,b.code)
+        return transaction(async (c) => {
+          const before = await configured(c)
+          if (before === undefined) return err(404,"not_found")
+          // Re-check both decisions under the lock. Equality first: a concurrent operator may have applied this very
+          // edit — then there is nothing to write and nothing to audit, and the proof stays unspent. An attempt
+          // charged by the step-up verification that already ran is accepted in this race window.
+          if (JSON.stringify(before) === JSON.stringify(value)) return reply({ unchanged: true })
+          if (JSON.stringify(before) !== JSON.stringify(expected)) throw new ManifestError(409, "setting_changed", "setting_changed", { current: before })
+          await verify(c)
+          await writeSsoDomains(c,`user:${s.userId}`,value)
+          await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`,
+            [`user:${s.userId}`,"settings.updated",JSON.stringify({ key: SSO_DOMAINS_KEY, before, after: value })])
+          return reply({ ok:true })
+        })
+      }
       if (p[0] === "apps") {
         if (!await platform(s.userId, pool,r.method==="GET")) return err(403, "forbidden")
         const app = p[1]

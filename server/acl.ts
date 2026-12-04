@@ -174,7 +174,7 @@ const AUDITED: Record<string, "privileged" | "open"> = {
   user: "open", session: "open", account: "open", organization: "privileged", member: "privileged", invitation: "privileged",
   organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthResource: "privileged",
   oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", noov_platform: "privileged",
-  acl_template: "privileged", acl_attachment: "privileged",
+  acl_template: "privileged", acl_attachment: "privileged", auth_settings: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged", acl_registry: "privileged",
   passkey: "open",
 }

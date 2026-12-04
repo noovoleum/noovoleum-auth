@@ -77,6 +77,11 @@ export async function migrateEngine(c: Reader = pool) {
     end $$;
     drop trigger if exists noov_attachment_scope on acl_attachment;
     create trigger noov_attachment_scope before insert or update on acl_attachment for each row execute function noov_attachment_scope();
+    create table if not exists auth_settings (
+      key text primary key check (key ~ '^[a-z0-9][a-z0-9_.-]{0,99}$'),
+      value jsonb not null,
+      updated_at timestamptz not null default clock_timestamp(),
+      updated_by text);
     create table if not exists acl_revision (one boolean primary key check(one), revision bigint not null);
     insert into acl_revision values(true,0) on conflict do nothing;
     create table if not exists acl_change (

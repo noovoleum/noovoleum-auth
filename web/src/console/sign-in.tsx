@@ -192,8 +192,25 @@ export function SignIn() {
     return () => clearTimeout(t)
   }, [wait])
 
+  // Matching converts the typed domain to its punycode A-label form (the same IDNA rules the server enforces),
+  // so an internationalized address matches the stored xn-- form; case folding stays because DNS ignores case.
+  const domainOf = (address: string) => {
+    // Only ordinary spaces around the address are forgiven; everything else must be one local@domain mailbox.
+    const parts = address.replace(/^ +| +$/g, "").toLowerCase().split("@")
+    if (parts.length !== 2) return ""
+    const [local, raw] = parts as [string, string]
+    // Whitespace or controls anywhere, and URL delimiters in the domain, never match rather than letting the URL parser
+    // drop or cut them. ZWNJ/ZWJ pass only in the domain, where URL judges them in context; nothing judges the local part.
+    if (!local || !raw || /\s|\p{C}/u.test(local) || /\s|(?![\u200c\u200d])\p{C}/u.test(raw) || /[/?#:@\\[\]%]/.test(raw)) return ""
+    try {
+      const host = new URL(`http://${raw}`).hostname
+      // A plain ASCII domain whose last label isn't all digits, the same rule the server applies: URL turns IPv4 forms
+      // like 127.1 into 127.0.0.1, which is never a mail domain; digit-leading names like accounts.3com still match.
+      return /^(?:[a-z0-9-]+\.)+(?![0-9]+$)[a-z0-9-]+$/.test(host) ? host : ""
+    } catch { return "" }
+  }
   const canSso = (address: string) => !forced && !!m?.sso &&
-    (!m.ssoDomains?.length || m.ssoDomains.includes(address.trim().toLowerCase().split("@")[1] ?? ""))
+    (!m.ssoDomains?.length || m.ssoDomains.includes(domainOf(address)))
   const ssoHere = canSso(email)
   const social = forced ? undefined : m?.social
   const go = (next: Step) => { setError(undefined); setStep(next) }

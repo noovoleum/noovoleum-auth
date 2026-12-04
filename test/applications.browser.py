@@ -41,6 +41,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "actor", "name": "Ayu Nara", "email": "ayu@cedar.example", "platformAdmin": False}, "orgs": [org], **authority}))
             page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
             page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": "https://auth.noovoleum.example", "sso": True, "ssoProvider": "authentik", "emailCode": True, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
+            settings_rows = [
+                {"key": "issuer", "label": "Issuer", "type": "text", "configured": "https://auth.noovoleum.example/api/auth", "effective": "https://auth.noovoleum.example/api/auth",
+                 "applies": "restart", "editable": False, "pending": False, "source": "environment",
+                 "note": "The issuer is part of every issued token and is read when the authorization server starts."},
+                {"key": "signin.sso_email_domains", "label": "SSO email domains", "type": "domains", "configured": ["cedar.example"], "effective": ["cedar.example"],
+                 "applies": "live", "editable": True, "pending": False, "source": "environment",
+                 "note": "A mailbox domain on this list is offered the federated sign-in."},
+            ]
+            page.route("**/v1/engine/settings", lambda r: r.fulfill(json={"items": settings_rows, "readAt": "2025-01-01T00:00:00Z"}))
             # An account with no password proves an authenticator enrolment with a code mailed to its session (step-up v2).
             def send_enrol_code(route):
                 # The enrolment asks for its own code: a POST whose whole body is that purpose, nothing else.
@@ -554,7 +563,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("option", name="Allowed permissions", exact=True).click()
             expect(page).to_have_url(origin + "/orgs/cedar/ceiling")
             page.goto(origin + "/system/settings")
-            expect(page.get_by_text("https://auth.noovoleum.example", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Security settings", exact=True)).to_be_visible()
+            # The issuer row is visible in this viewport's layout only: configured + effective, not the hidden layout's copies.
+            expect(page.get_by_text("https://auth.noovoleum.example/api/auth", exact=True).filter(visible=True)).to_have_count(2)
             shot("settings")
             if theme == "light":
                 page.goto(origin + "/applications/register")

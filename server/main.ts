@@ -9,9 +9,10 @@ import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
-import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoDomains, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
+import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
+import { effectiveSsoDomains } from "./settings.ts"
 import { ManifestError, getManifest, audit, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens } from "./acl.ts"
-import { activeUser, asActor, pool, readSnapshot, type Actor } from "./db.ts"
+import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
@@ -56,7 +57,31 @@ const RegistrationAuthLive = Layer.succeed(RegistrationAuth)({
 // ---- handlers ---------------------------------------------------------------------------------
 
 const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
-  h.handle("meta", () => Effect.succeed({ issuer, sso: ssoEnabled, ssoProvider, emailCode: !!emailFrom, emailMagicLink: !!emailFrom, ssoDomains, social: socialSignIn, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl })))
+  h.handle("meta", () => db(async () => {
+    // A fault in the SSO-domain row or its read hides only the SSO button (fail closed: an empty list would mean
+    // everyone); email, social and passkey discovery never depend on that row.
+    let sso = ssoEnabled, domains: string[] = []
+    try {
+      // ponytail: fixed 750 ms budget for the domains read; make it configurable if production latency needs it.
+      // A stalled read degrades exactly like a rejected one: SSO hidden for this response, everything else normal.
+      let timer: ReturnType<typeof setTimeout>
+      domains = await Promise.race([
+        effectiveSsoDomains(discoveryPool).finally(() => clearTimeout(timer)),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("sso domains read timed out")), 750) }),
+      ])
+    }
+    catch (e) {
+      sso = false
+      // A category, never the driver's message: that text can carry SQL or connection detail.
+      const code = (e as { code?: unknown })?.code
+      const category = e instanceof Error && /timed out|timeout/i.test(e.message) ? "timeout"
+        : e instanceof Error && e.message === "invalid stored SSO email domains" ? "invalid stored value"
+        : typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? `database ${code}` : "database error"
+      console.error("sso email domains unreadable; hiding SSO for this response:", category)
+    }
+    return { issuer, sso, ssoProvider, emailCode: !!emailFrom, emailMagicLink: !!emailFrom,
+      ssoDomains: domains, social: socialSignIn, accessTokenTtlSeconds: accessTokenTtl, refreshTokenTtlSeconds: refreshTokenTtl }
+  })))
 
 const requireCapability = (permission: string) => Effect.gen(function*() {
   const me = yield* CurrentUser
@@ -92,7 +117,7 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           return { user, orgs, mfaEnabled, authenticator, platformOwner: platform ? roleTokens(platform.role).some((role) => role === "platform_owner") : false,
             platformDeveloper: platform ? roleTokens(platform.role).some((role) => role === "platform_developer") : false,
             appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
-            settingsRead: permissions.has("auth:settings:read"), auditRead: permissions.has("auth:audit:read"),
+            settingsRead: permissions.has("auth:settings:read"), settingsManage: permissions.has("auth:settings:manage"), auditRead: permissions.has("auth:audit:read"),
             auditExport: permissions.has("auth:audit:export"), auditPiiRead: permissions.has("auth:audit.pii:read"),
             orgRead: permissions.has("auth:org:read"), orgManage: permissions.has("auth:org:manage"),
             userRead: permissions.has("auth:user:read"), userManage: permissions.has("auth:user:manage"),
