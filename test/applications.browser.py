@@ -334,7 +334,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             sso_row.get_by_role("button", name="Link", exact=True).click()
             expect(page).to_have_url(origin + "/provider/sso")
             assert links == [{"provider": "authentik", "callbackURL": "/account/security", "errorCallbackURL": "/account/security"}], links
-            page.route("**/api/auth/list-accounts", lambda r: r.fulfill(json=[{"providerId": "authentik"}]))
+            page.route("**/api/auth/list-accounts", lambda r: r.fulfill(json=[{"id": "acc-sso", "providerId": "authentik"}]))  # the row needs the account's id to offer Unlink
             page.goto(origin + "/account/security")
             expect(sso_row.get_by_text("Linked", exact=True)).to_be_visible()
             expect(sso_row.get_by_role("button", name="Link", exact=True)).to_have_count(0)
