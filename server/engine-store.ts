@@ -195,7 +195,9 @@ export async function migrateEngine(c: Reader = pool) {
     -- by email). Better Auth writes that link row only after it has checked the session, the IdP's verified address and its
     -- equality with the signed-in account's address (oauth2/link-account.mjs:47-72), so the verification holds with the
     -- link, in one commit, and never without it. Only for the staff IdP: the two ids are those of ssoProvider in
-    -- server/auth.ts. Without this rule Better Auth verifies the address one sign-in later, and refuses that sign-in first.
+    -- server/auth.ts. A first login reaches that row only for an address the IdP asserts as verified: validateUserInfo
+    -- refuses the others before any row is written. Without this rule Better Auth verifies the address one sign-in later,
+    -- and refuses that sign-in first.
     create or replace function noov_sso_link_verifies() returns trigger language plpgsql as $$
     begin
       update public."user" set "emailVerified" = true, "updatedAt" = now()

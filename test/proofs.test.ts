@@ -5796,13 +5796,13 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     const holder = await mkUser("sso-link-a"), rival = await mkUser("sso-link-b")
     // Both stay unverified here, as invited accounts are until they sign in by email.
     // What the IdP says about its one user; each step below changes it.
-    const profile = { email: holder.email, name: "Upstream name" }
+    const profile = { email: holder.email, name: "Upstream name", verified: true, sub }
     const up = Bun.serve({ port: UP, hostname: "127.0.0.1", fetch: (r) => {
       const p = new URL(r.url).pathname
       if (p === "/.well-known/openid-configuration") return Response.json({ issuer: upstream, authorization_endpoint: `${upstream}/authorize`,
         token_endpoint: `${upstream}/token`, userinfo_endpoint: `${upstream}/userinfo` })
       if (p === "/token") return Response.json({ access_token: "sso-link-at", token_type: "Bearer", expires_in: 300 })
-      if (p === "/userinfo") return Response.json({ id: sub, sub, email: profile.email, email_verified: true, name: profile.name })
+      if (p === "/userinfo") return Response.json({ id: profile.sub, sub: profile.sub, email: profile.email, email_verified: profile.verified, name: profile.name })
       return new Response("not found", { status: 404 })
     } })
     const sso = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(),
@@ -5874,6 +5874,26 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       await qa(`insert into account (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") values ($1, $2, 'google', $3, now(), now())`,
         [randomBytes(8).toString("hex"), "sso-link-google", other.id])
       expect(await verified(other.id)).toBe(false)
+
+      // 5. A first login whose address the IdP does not assert as verified: refused with the code the page already knows, and
+      //    nothing is written. Better Auth alone writes the user and the link row first, and the rule above would then verify
+      //    the address.
+      const freshAddress = `sso-first-${randomBytes(3).toString("hex")}@agrinas.test`
+      Object.assign(profile, { sub: "sso-first-login", email: freshAddress, verified: false, name: "First login name" })
+      const refusedJar: Jar = {}
+      const refusedStart = await post("/sign-in/social", { provider: "authentik", callbackURL: "/", errorCallbackURL: "/sign-in" }, refusedJar)
+      const refused = await back(refusedJar, new URL((await refusedStart.json()).url))
+      expect([refused.pathname, refused.searchParams.get("error")]).toEqual(["/sign-in", "email_not_verified"])
+      expect(await q(`select id from "user" where email=$1`, [freshAddress])).toEqual([])
+      // 6. The same identity, its address now asserted as verified: the first login creates the account with the IdP's own
+      //    name and address, verified, and a session.
+      profile.verified = true
+      const firstJar: Jar = {}
+      const firstStart = await post("/sign-in/social", { provider: "authentik", callbackURL: "/" }, firstJar)
+      const first = await back(firstJar, new URL((await firstStart.json()).url))
+      expect([first.pathname, first.search]).toEqual(["/", ""])
+      expect(await q(`select name, "emailVerified" from "user" where email=$1`, [freshAddress])).toEqual([{ name: "First login name", emailVerified: true }])
+      expect(await sessions((await q<{ id: string }>(`select id from "user" where email=$1`, [freshAddress]))[0]!.id)).toHaveLength(1)
     } finally { reqBase = BASE; sso.kill(); up.stop(true) }
   })
 })

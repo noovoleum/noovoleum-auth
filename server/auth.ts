@@ -217,6 +217,13 @@ export const auth = betterAuth({
   // allowUnlinkingAll: its last-account rule only counts accounts; server/signin-lock.ts counts passkeys and the email code in the delete's own transaction.
   account: { accountLinking: { requireLocalEmailVerified: true, allowUnlinkingAll: true } },
   user: { async validateUserInfo({ user, source }) {
+    if (source.action === "create-user") {
+      // A first login through the staff IdP creates the account only for an address the IdP asserts as verified. Better Auth
+      // writes the user and the link row before it refuses an unverified address (oauth2/link-account.mjs:317-370), and the
+      // database's link rule would then verify it. A refusal here writes nothing.
+      if (source.oauth?.providerId === ssoProvider && user.emailVerified !== true) return { error: "email_not_verified" }
+      return
+    }
     if (source.action !== "link-account") return
     // Explicit links already require authentication and Better Auth's same-email check. The hook writes nothing: a link to
     // the staff IdP verifies an address that is not verified here yet by a rule in the database, with the link row itself

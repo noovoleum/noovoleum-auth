@@ -547,7 +547,8 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
    consuming app against its own data, not by noovoleum-auth. Plans will later arrive as an additive
    org attribute and plan-specific pool ceilings; `pending_review` stays available for platform
    admins to apply manually.
-7. Staff SSO (the configured staff IdP: Authentik, or Zitadel in dev) creates the account on first login, with no memberships.
+7. Staff SSO (the configured staff IdP: Authentik, or Zitadel in dev) creates the account on first login, with no memberships,
+   and only for an address the IdP asserts as verified; another is refused and creates nothing.
    An account that already exists is not merged by an email match: that user links SSO once from Account security, signed
    in, with the same address asserted as verified by the IdP. A rule in the database marks an address which is not
    verified here yet as verified when that link's row is written, in the same commit and for the staff IdP only. The

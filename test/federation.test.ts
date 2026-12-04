@@ -113,6 +113,16 @@ test("an explicit link writes nothing on the account, for the staff IdP and for 
   expect(updates).toEqual([])
 })
 
+test("a first login through the staff IdP creates an account only for an address the IdP asserts as verified", async () => {
+  const validate = auth.options.user!.validateUserInfo!
+  const firstLogin = (emailVerified: boolean, providerId: string) =>
+    validate({ user: { ...user, emailVerified }, source: { action: "create-user", method: "oauth", oauth: { providerId } } } as never, fixture().ctx as never)
+  // Refused before any row is written, with the code Better Auth uses for the same refusal after it has written them.
+  expect(await firstLogin(false, "authentik")).toEqual({ error: "email_not_verified" })
+  expect(await firstLogin(true, "authentik")).toBeUndefined()
+  expect(await firstLogin(false, "google")).toBeUndefined() // not this rule's provider
+})
+
 test("a linked staff-SSO sign-in rewrites nothing on the account, even when the IdP now says another address", async () => {
   // The plugin keeps the options it was created with: { config: [...] }.
   const staff = ((auth.options.plugins as unknown as { id?: string; options?: { config?: { providerId?: string; overrideUserInfo?: boolean }[] } }[])
