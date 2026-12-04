@@ -5,7 +5,7 @@ import { ownerAddedEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, assertPlatformOwners, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { cleanRedirect, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
-import { issuer, origin, signNotification } from "./keys.ts"
+import { issuer, listKeys, origin, signNotification } from "./keys.ts"
 import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
@@ -559,6 +559,23 @@ export async function engine(r: Request) {
         })
       }
       const b = r.method === "GET" || r.method === "DELETE" ? {} : await data(r)
+      if (p[0] === "system") {
+        if (!(p.length === 1 && r.method === "GET")) return err(404, "not_found")
+        return readSnapshot(async (c) => {
+          if (!await platformCapability(s.userId, "auth:system:read", c)) return err(403, "forbidden")
+          // A missing table fails at parse time, so the version is read in its own statement only when the table exists.
+          const { present, checked_at } = (await c.query<{ present: boolean; checked_at: Date }>(
+            `select to_regclass('public.noov_schema_version') is not null present, now() checked_at`)).rows[0]!
+          const version = present ? (await c.query<{ version: number }>(`select version from noov_schema_version where one`)).rows[0]?.version ?? null : null
+          const keys = (await listKeys(c)).map(({ public_jwk: _publicJwk, ...key }) => key)
+          return reply({
+            image_sha: [process.env.IMAGE_SHA, process.env.GIT_SHA, process.env.SOURCE_SHA].find((v) => v?.trim())?.trim() ?? null,
+            migration_version: version,
+            checked_at,
+            keys,
+          })
+        })
+      }
       if (p[0] === "settings" && p.length === 1) {
         if (r.method === "GET") return readSnapshot(async (c) => {
           if (!await platformCapability(s.userId,"auth:settings:read",c)) return err(403,"forbidden")

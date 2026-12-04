@@ -8960,3 +8960,121 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     expect([await roleOf(keeperId), await receipts()]).toEqual(["platform_owner", before])
   }, 90_000)
 })
+
+describe("F3E system keys", () => {
+  let port = 0, base = ""
+  const imageSha = `sha256:${"f3e5".repeat(16)}`
+  const hex = randomBytes(4).toString("hex")
+  let srv: ReturnType<typeof Bun.spawn> | undefined
+  let operatorId = "", readerId = "", outsiderId = "", pin = ""
+  let jar: Jar, readerJar: Jar, outsiderJar: Jar
+  let ceiling: { resource: string; action: string }[] = []
+  const onBase = async <A>(f: () => Promise<A>): Promise<A> => { const was = reqBase; reqBase = base; try { return await f() } finally { reqBase = was } }
+  const call = (path: string, method = "GET", body?: unknown, who: Jar = jar) => req(A_HOST, path, {
+    method, jar: who, headers: { ...json(0), origin: ORIGIN }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
+  const keyCount = async () => Number((await q<{ n: number }>(`select (select count(*) from signing_key)+(select count(*) from signing_key_rsa) n`))[0]!.n)
+  beforeAll(async () => {
+    port = await freePort(), base = `http://127.0.0.1:${port}`
+    operatorId = await cli("user", `f3e-operator-${hex}@noovoleum.test`, "Raisal System Operator")
+    readerId = await cli("user", `f3e-reader-${hex}@noovoleum.test`, "Devi System Reader")
+    outsiderId = await cli("user", `f3e-outsider-${hex}@noovoleum.test`, "Budi Outside Operator")
+    pin = await ORG("noovoleum")
+    ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values
+      ($1,$2,$3,'platform_security',now()),($4,$2,$5,'platform_auditor',now())`, [randomUUID(), pin, operatorId, randomUUID(), readerId])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:system": ["read", "manage"] }))
+    srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), IMAGE_SHA: imageSha, AUTH_EMAIL_FROM: "" }, stdout: "ignore", stderr: "inherit" })
+    try {
+      for (let n = 0; ; n++) {
+        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+        if (n > 120 || srv.exitCode !== null) throw new Error("F3E system server did not start")
+        await Bun.sleep(100)
+      }
+      await onBase(async () => {
+        jar = await signIn(A_HOST, `f3e-operator-${hex}@noovoleum.test`)
+        readerJar = await signIn(A_HOST, `f3e-reader-${hex}@noovoleum.test`)
+        outsiderJar = await signIn(A_HOST, `f3e-outsider-${hex}@noovoleum.test`)
+      })
+    } catch (e) { srv.kill(); throw e }
+  }, 120_000)
+  afterAll(async () => {
+    srv?.kill()
+    await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)]))))
+    const users = [operatorId, readerId, outsiderId].filter(Boolean)
+    for (const sql of [`delete from member where "userId"=any($1)`, `delete from "twoFactor" where "userId"=any($1)`, `delete from passkey where "userId"=any($1)`,
+      `delete from account where "userId"=any($1)`, `delete from session where "userId"=any($1)`, `delete from "user" where id=any($1)`]) await qa(sql, [users])
+  })
+
+  test("system read is capability-gated and reports public keys, image SHA and migration version without private material", async () => {
+    await onBase(async () => {
+      expect((await call("/v1/engine/system", "GET", undefined, outsiderJar)).status).toBe(403)
+      expect((await req(A_HOST, "/v1/engine/system")).status).toBe(401)
+      for (const who of [jar, readerJar]) {
+        const r = await call("/v1/engine/system", "GET", undefined, who)
+        expect(r.status).toBe(200)
+        const body = await r.json() as any
+        expect(body.image_sha).toBe(imageSha)
+        expect(body.migration_version).toBe((await q<{ version: number }>(`select version from noov_schema_version where one`))[0]!.version)
+        expect(Date.parse(body.checked_at)).toBeGreaterThan(0)
+        expect(body.keys.length).toBeGreaterThan(0)
+        expect(body.keys).toEqual(expect.arrayContaining([expect.objectContaining({ alg: "ES256" }), expect.objectContaining({ alg: "RS256" })]))
+        for (const key of body.keys) {
+          expect(key).toMatchObject({ alg: expect.stringMatching(/^(ES256|RS256)$/), kid: expect.any(String), not_before: expect.any(String), created_at: expect.any(String), age_seconds: expect.any(Number), eligible: expect.any(Boolean) })
+          expect(key).not.toHaveProperty("private_jwk")
+          expect(JSON.stringify(key)).not.toMatch(/"d"|"private_jwk"/)
+        }
+      }
+    })
+  })
+
+  test("the console has no key-rotation route: auth:system:manage gets 404 and no key is added", async () => {
+    await onBase(async () => {
+      const before = await keyCount()
+      for (const body of [{ alg: "ES256", method: "totp", code: "000000" }, { alg: "RS256" }]) {
+        const r = await call("/v1/engine/system/keys", "POST", body)
+        expect([r.status, (await r.json()).code]).toEqual([404, "not_found"])
+      }
+      expect(await keyCount()).toBe(before)
+    })
+  })
+
+  test("review B1 holds: the runtime role cannot write signing keys and no runtime key-write function exists after migrate", async () => {
+    await cli("migrate")
+    expect(await q(`select p.oid::regprocedure::text fn from pg_proc p join pg_namespace n on n.oid=p.pronamespace
+      where n.nspname='public' and p.proname='noov_write_signing_key'`)).toEqual([])
+    expect(await q(`select has_table_privilege($1,'signing_key','INSERT') es, has_table_privilege($1,'signing_key_rsa','INSERT') rsa,
+      exists(select 1 from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and p.prosecdef
+        and has_function_privilege($1, p.oid, 'EXECUTE') and p.prosrc ~* 'signing_key') definer`, [APP_ROLE]))
+      .toEqual([{ es: false, rsa: false, definer: false }])
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    const kid = randomUUID()
+    try {
+      const before = await keyCount()
+      for (const t of ["signing_key", "signing_key_rsa"]) {
+        const c = await app.connect()
+        try {
+          await c.query("begin")
+          await c.query(`select set_config('noov.actor','user:f3e-runtime',true)`)
+          await expect(c.query(`insert into ${t} (kid, public_jwk, private_jwk, not_before) values ($1, $2, 'x', now() + interval '1 day')`,
+            [kid, JSON.stringify({ kid })])).rejects.toThrow(/permission denied|only the migration role/)
+        } finally { await c.query("rollback").catch(() => undefined); c.release() }
+      }
+      expect(await keyCount()).toBe(before)
+    } finally { await app.end() }
+  })
+
+  test("a database without noov_schema_version reads migration_version null, not a failed read", async () => {
+    const [saved] = await q<{ version: number }>(`select version from noov_schema_version where one`)
+    try {
+      await qaRepair(`drop table noov_schema_version`)
+      await onBase(async () => {
+        const r = await call("/v1/engine/system")
+        expect(r.status).toBe(200)
+        const body = await r.json() as any
+        expect(body.migration_version).toBeNull()
+        expect(body.keys.length).toBeGreaterThan(0)
+      })
+    } finally { await cli("migrate") }
+    expect(await q(`select version from noov_schema_version where one`)).toEqual([{ version: saved!.version }])
+  })
+})
