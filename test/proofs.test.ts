@@ -6985,3 +6985,151 @@ describe("F1A add users", () => {
     expect(await q(`select count(*)::int n from acl_audit where what='user.created'`)).toEqual(before)
   })
 })
+
+describe("F1B org members", () => {
+  test("tenant owners and admins add and remove members only in their own org; reserved roles, the last owner, unknown users and foreign origins are refused", async () => {
+    const suffix = randomBytes(5).toString("hex")
+    const host = new URL(ORIGIN).host
+    const raisal = `raisal-${suffix}@noovoleum.test`, devi = `devi-${suffix}@nusantara.test`
+    const budi = `budi-${suffix}@bangchak.test`, sari = `sari-${suffix}@nusantara.test`
+    const putri = `putri-${suffix}@nusantara.test`, wulan = `wulan-${suffix}@nusantara.test`
+    for (const [email, name] of [[raisal, "Raisal Wardana"], [devi, "Devi Lestari"], [budi, "Budi Santoso"], [sari, "Sari Wulandari"], [putri, "Putri Ayu"], [wulan, "Wulan Pertiwi"]] as const) await cli("user", email, name)
+    const nusantaraSlug = `nusantara-${suffix}`, bangchakSlug = `bangchak-${suffix}`
+    await cli("org", nusantaraSlug, "Nusantara", raisal)
+    await cli("org", bangchakSlug, "Bangchak", budi)
+    const own = await ORG(nusantaraSlug), other = await ORG(bangchakSlug)
+    const owner = await signIn(host, raisal), outsider = await signIn(host, budi)
+    const userId = async (email: string) => (await q<{ id: string }>(`select id from "user" where email=$1`, [email]))[0]!.id
+    const memberId = async (org: string, user: string) => (await q<{ id: string }>(`select id from member where "organizationId"=$1 and "userId"=$2`, [org, user]))[0]?.id
+    const [raisalId, deviId, budiId, sariId, putriId, wulanId] = await Promise.all([userId(raisal), userId(devi), userId(budi), userId(sari), userId(putri), userId(wulan)])
+    const post = (jar: Jar, org: string, body: Record<string, unknown>, origin = ORIGIN) => req(host, `/v1/engine/orgs/${org}/members`, {
+      jar, method: "POST", headers: { ...json(0), origin }, body: JSON.stringify(body),
+    })
+    const del = (jar: Jar, org: string, member: string, origin = ORIGIN) => req(host, `/v1/engine/orgs/${org}/members/${member}`, {
+      jar, method: "DELETE", headers: { origin },
+    })
+    const outcome = async (r: Response) => [r.status, (await r.json()).code]
+
+    expect(await outcome(await post(owner, other, { email: devi, role: "member" }))).toEqual([403, "forbidden"])
+    expect(await outcome(await post(owner, own, { email: devi, role: "member" }, "https://evil.test"))).toEqual([403, "invalid_origin"])
+    const missingEmail = `missing-${suffix}@nusantara.test`
+    const missing = await post(owner, own, { email: missingEmail, role: "member" })
+    const missingText = await missing.text()
+    expect([missing.status, JSON.parse(missingText).code, missingText.includes(missingEmail)]).toEqual([404, "user_not_found", false])
+    expect(await outcome(await post(owner, own, { email: devi, role: "platform_admin" }))).toEqual([400, "invalid_role"])
+    expect(await outcome(await post(owner, own, { email: devi, role: "owner" }))).toEqual([400, "invalid_role"])
+    const pin = await ORG("noovoleum")
+    expect(await outcome(await post(owner, pin, { email: devi, role: "member" }))).toEqual([403, "forbidden"])
+
+    const added = await post(owner, own, { email: devi, role: "admin" })
+    expect(added.status).toBe(201)
+    expect(await outcome(await post(owner, own, { email: devi, role: "member" }))).toEqual([409, "member_exists"])
+    const deviMember = (await memberId(own, deviId))!
+    expect(deviMember).toEqual(expect.any(String))
+    expect(await outcome(await del(outsider, own, deviMember))).toEqual([403, "forbidden"])
+    const otherOwnerMember = (await memberId(other, budiId))!
+    expect(await outcome(await del(owner, other, otherOwnerMember))).toEqual([403, "forbidden"])
+
+    const admin = await signIn(host, devi)
+    expect((await post(admin, own, { email: budi, role: "member" })).status).toBe(201)
+    const budiMember = (await memberId(own, budiId))!
+    expect(await outcome(await del(admin, own, budiMember, "https://evil.test"))).toEqual([403, "invalid_origin"])
+    expect((await del(admin, own, budiMember)).status).toBe(200)
+    expect(await memberId(own, budiId)).toBeUndefined()
+
+    const rows = await q<{ actor: string; what: string; detail: Record<string, unknown> }>(
+      `select actor,what,detail from acl_audit where detail->>'orgId'=$1 and detail->>'userId'=$2 order by at`, [own, budiId])
+    expect(rows).toEqual([
+      { actor: `user:${deviId}`, what: "member.add", detail: { orgId: own, userId: budiId, role: "member" } },
+      { actor: `user:${deviId}`, what: "member.remove", detail: { orgId: own, userId: budiId, role: "member" } },
+    ])
+    expect(JSON.stringify(rows)).not.toContain(budi)
+
+    const operatorJar = await signIn(host, "owner@noov.test")
+    const [platformMember] = await q<{id: string; role: string}>(`select m.id,m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email='owner@noov.test'`, [pin])
+    const ceilingRows = await q<{resource: string; action: string}>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await qaRepair(`update member set role='platform_owner' where id=$1`, [platformMember.id])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["manage"] }))
+    try {
+      expect((await post(operatorJar, own, { email: putri, role: "member" })).status).toBe(201)
+      expect(await memberId(own, putriId)).toEqual(expect.any(String))
+    } finally {
+      await qaRepair(`update member set role=$1 where id=$2`, [platformMember.role, platformMember.id])
+      await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceilingRows, (r) => r.resource)).map(([resource, rows]) => [resource, rows!.map((r) => r.action)]))))
+    }
+
+    await cli("member", nusantaraSlug, wulan, "owner")
+    const secondOwner = (await memberId(own, wulanId))!
+    expect((await del(owner, own, secondOwner)).status).toBe(200)
+    expect(await memberId(own, wulanId)).toBeUndefined()
+
+    const staffMembership = `f1b-platform-${suffix}`
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [staffMembership, own, sariId])
+    try {
+      expect(await outcome(await del(owner, own, staffMembership))).toEqual([403, "protected_member"])
+    } finally {
+      await qa(`delete from member where id=$1`, [staffMembership])
+    }
+
+    const ownerMember = (await memberId(own, raisalId))!
+    expect(await outcome(await del(owner, own, ownerMember))).toEqual([409, "last_owner"])
+    expect(await memberId(own, raisalId)).toBe(ownerMember)
+  })
+
+  test("the database owner invariant covers native member writers and concurrent removals", async () => {
+    const suffix = randomBytes(5).toString("hex")
+    const host = new URL(ORIGIN).host
+    const raisal = `native-raisal-${suffix}@noovoleum.test`, devi = `native-devi-${suffix}@nusantara.test`
+    for (const [email, name] of [[raisal, "Raisal Wardana"], [devi, "Devi Lestari"]] as const) await cli("user", email, name)
+    const soloSlug = `solo-${suffix}`, dualSlug = `dual-${suffix}`
+    await cli("org", soloSlug, "Solo Nusantara", raisal)
+    await cli("org", dualSlug, "Dual Nusantara", raisal)
+    await cli("member", dualSlug, devi, "owner")
+    const solo = await ORG(soloSlug), dual = await ORG(dualSlug)
+    const a = await signIn(host, raisal), b = await signIn(host, devi)
+    const userId = async (email: string) => (await q<{ id: string }>(`select id from "user" where email=$1`, [email]))[0]!.id
+    const memberId = async (org: string, user: string) => (await q<{ id: string }>(`select id from member where "organizationId"=$1 and "userId"=$2`, [org, user]))[0]!.id
+    const [aId, bId] = await Promise.all([userId(raisal), userId(devi)])
+    const native = (jar: Jar, path: string, body: Record<string, unknown>) => req(host, `/api/auth/organization/${path}`, {
+      jar, method: "POST", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body),
+    })
+    const ownerCount = async (org: string) => (await q<{ role: string }>(`select role from member where "organizationId"=$1`, [org]))
+      .filter((row) => row.role.split(",").some((token) => token === "owner")).length
+
+    const soloMember = await memberId(solo, aId)
+    for (const [path, body] of [
+      ["remove-member", { organizationId: solo, memberIdOrEmail: soloMember }],
+      ["update-member-role", { organizationId: solo, memberId: soloMember, role: "member" }],
+      ["leave", { organizationId: solo }],
+    ] as const) {
+      const refused = await native(a, path, body)
+      expect([path, refused.status]).toEqual([path, 409])
+      expect((await refused.json()).code).toBe("last_owner")
+      expect(await memberId(solo, aId)).toBe(soloMember)
+    }
+
+    await cli("member", soloSlug, devi, "member")
+    const tx = await db.connect()
+    try {
+      await tx.query("begin")
+      await tx.query("select set_config('noov.actor', 'test:fixture', true)")
+      await tx.query(`update member set role='owner' where "organizationId"=$1 and "userId"=$2`, [solo, bId])
+      await tx.query(`update member set role='member' where "organizationId"=$1 and "userId"=$2`, [solo, aId])
+      await tx.query("commit")
+    } catch (e) {
+      await tx.query("rollback").catch(() => {})
+      throw e
+    } finally { tx.release() }
+    expect((await q<{role: string}>(`select role from member where "organizationId"=$1 order by role`, [solo])).map((row) => row.role).sort()).toEqual(["member", "owner"])
+
+    const dualA = await memberId(dual, aId), dualB = await memberId(dual, bId)
+    const engineRemove = req(host, `/v1/engine/orgs/${dual}/members/${dualA}`, { jar: b, method: "DELETE", headers: { origin: ORIGIN } })
+    const nativeRemove = native(a, "remove-member", { organizationId: dual, memberIdOrEmail: dualB })
+    const [engineResult, nativeResult] = await Promise.all([engineRemove, nativeRemove])
+    const statuses = [engineResult.status, nativeResult.status].sort()
+    expect(statuses).toEqual([200, 409])
+    expect(await ownerCount(dual)).toBe(1)
+    await qa(`delete from organization where id=$1`, [solo])
+    expect(await q(`select id from member where "organizationId"=$1`, [solo])).toEqual([])
+  })
+})

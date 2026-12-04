@@ -5,7 +5,7 @@ import { APIError } from "better-auth/api"
 
 /** Who is writing (CONSOLE §4.2). Set per request / CLI run; written into each mutation's own transaction.
  *  `enrollmentSession`: the one read-only session decision of an enrolment request (enrollment.ts); null = sign-in MFA. */
-export type Actor = { actor: string; op: string; userId?: string; system?: boolean; enrollmentSession?: AuthContext["session"] | null }
+export type Actor = { actor: string; op: string; userId?: string; system?: boolean; enrollmentSession?: AuthContext["session"] | null; databaseConflict?: string }
 export const actorCtx = new AsyncLocalStorage<Actor>()
 export const asActor = <A>(a: Actor, f: () => Promise<A>) => actorCtx.run(a, f)
 
@@ -97,7 +97,13 @@ pool.on("connect", (client) => {
   ;(client as unknown as { query: unknown }).query = (text: unknown, ...rest: unknown[]) => {
     if (typeof text !== "string") return raw(text, ...rest)
     const cb = typeof rest.at(-1) === "function" ? (rest.pop() as (e: unknown, r?: unknown) => void) : undefined
-    const p = run(text, rest)
+    const p = run(text, rest).catch((e) => {
+      if ((e as { code?: string })?.code === "NO002") {
+        const actor = actorCtx.getStore()
+        if (actor) actor.databaseConflict = "last_owner"
+      }
+      throw e
+    })
     if (!cb) return p
     p.then((r) => cb(null, r), (e) => cb(e))
   }

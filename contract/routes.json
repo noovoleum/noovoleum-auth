@@ -870,6 +870,11 @@
     "class": "public-v1"
   },
   {
+    "method": "POST",
+    "path": "/v1/engine/orgs/:org/members",
+    "class": "public-v1"
+  },
+  {
     "method": "DELETE",
     "path": "/v1/engine/orgs/:org/members/:member",
     "class": "public-v1"

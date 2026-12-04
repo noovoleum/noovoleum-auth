@@ -11,7 +11,7 @@ import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, ver
 import { Api, CurrentClient, CurrentUser, Forbidden, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoDomains, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
 import { ManifestError, getManifest, audit, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens } from "./acl.ts"
-import { activeUser, asActor, pool, readSnapshot } from "./db.ts"
+import { activeUser, asActor, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
@@ -75,8 +75,8 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           const entries = await orgAccess(user.id, null, c)
           const { rows } = await c.query<{ id: string; slug: string; name: string; role: string }>(
             `select o.id, o.slug, o.name, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [user.id])
-          const orgs = rows.map((o) => ({ ...o, permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() }))
           const pin = await platformOrgId(c)
+          const orgs = rows.map((o) => ({ ...o, pinned: o.id === pin, permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() }))
           const platform = orgs.find((o) => o.id === pin)
           const permissions = new Set(await platformPermissions(user.id, c, entries))
           // Membership is a label, not an override for a restricted ceiling.
@@ -251,10 +251,22 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
       }
       // OIDC-PARITY §6 event map: an accepted consent's oauthConsent row carries the event name, not the raw route.
       const op = web.method === "POST" && url.pathname === "/api/auth/oauth2/consent" ? "oauth.consent" : `${web.method} ${url.pathname}`
+      const actor: Actor = { actor: uid ? `user:${uid}` : "", op, userId: uid, enrollmentSession }
       try {
-        return await asActor({ actor: uid ? `user:${uid}` : "", op, userId: uid, enrollmentSession }, () => auth.handler(web))
+        return await asActor(actor, async () => {
+          const response = await auth.handler(web)
+          // The organization plugin answers some last-owner writes before SQL, and reports the deferred invariant after SQL.
+          // Both are the same domain conflict outwardly; keep the provider's raw database detail out of the response either way.
+          if (web.method === "POST" && /^\/api\/auth\/organization\/(remove-member|update-member-role|leave)$/.test(url.pathname) && [400, 500].includes(response.status)) {
+            const text = response.status === 400 ? await response.clone().text().catch(() => "") : ""
+            if (actor.databaseConflict === "last_owner" || /only owner|without an owner|last_owner|NO002/i.test(text))
+              return Response.json({ message: "last_owner", code: "last_owner" }, { status: 409, headers: { "cache-control": "no-store" } })
+          }
+          return response
+        })
       } catch (e) {
         if ((e as { code?: string })?.code === "NO001") return Response.json({ message: "owner_invariant", code: "owner_invariant" }, { status: 409, headers: { "cache-control": "no-store" } })
+        if ((e as { code?: string })?.code === "NO002") return Response.json({ message: "last_owner", code: "last_owner" }, { status: 409, headers: { "cache-control": "no-store" } })
         throw e
       }
     })
