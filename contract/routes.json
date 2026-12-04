@@ -741,6 +741,11 @@
   },
   {
     "method": "GET",
+    "path": "/v1/admin/overview",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
     "path": "/v1/apps",
     "class": "public-v1"
   },
@@ -757,6 +762,16 @@
   {
     "method": "GET",
     "path": "/v1/audit",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/audit/export",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/audit/export",
     "class": "public-v1"
   },
   {
@@ -797,6 +812,21 @@
   {
     "method": "POST",
     "path": "/v1/engine/apps/:app",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/apps/:app/agent-clients",
+    "class": "public-v1"
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/engine/apps/:app/agent-clients/:clientId",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/apps/:app/agent-clients/:clientId/disable",
     "class": "public-v1"
   },
   {
@@ -870,6 +900,11 @@
     "class": "public-v1"
   },
   {
+    "method": "POST",
+    "path": "/v1/engine/orgs/:org/members",
+    "class": "public-v1"
+  },
+  {
     "method": "DELETE",
     "path": "/v1/engine/orgs/:org/members/:member",
     "class": "public-v1"
@@ -911,16 +946,36 @@
   },
   {
     "method": "GET",
-    "path": "/v1/engine/staff",
-    "class": "public-v1"
-  },
-  {
-    "method": "PATCH",
-    "path": "/v1/engine/staff/:id",
+    "path": "/v1/engine/sessions",
     "class": "public-v1"
   },
   {
     "method": "GET",
+    "path": "/v1/engine/sessions/:sid",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/sessions/:sid/end",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/settings",
+    "class": "public-v1"
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/engine/settings",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/users",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
     "path": "/v1/engine/users",
     "class": "public-v1"
   },
@@ -982,6 +1037,16 @@
   {
     "method": "GET",
     "path": "/v1/orgs/:orgId/audit",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/orgs/:orgId/audit/export",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/orgs/:orgId/audit/export",
     "class": "public-v1"
   },
   {

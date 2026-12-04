@@ -99,6 +99,9 @@ const OURS: Record<string, Class> = {
   "GET /v1/me": "public-v1", "GET /v1/me/apps/overview": "public-v1", "GET /v1/me/apps": "public-v1", "GET /v1/apps": "public-v1",
   "GET /v1/orgs/:orgId/ceiling": "public-v1", "PUT /v1/orgs/:orgId/ceiling": "public-v1",
   "GET /v1/audit": "public-v1", "GET /v1/orgs/:orgId/audit": "public-v1",
+  "GET /v1/audit/export": "public-v1", "POST /v1/audit/export": "public-v1",
+  "GET /v1/orgs/:orgId/audit/export": "public-v1", "POST /v1/orgs/:orgId/audit/export": "public-v1",
+  "GET /v1/admin/overview": "public-v1", // F3a Platform overview (auth:platform:read)
   "GET /v1/me/orgs": "public-v1", "GET /v1/orgs/:id": "public-v1", // bearer user access token
   "POST /v1/step-up/email-code": "public-v1",
   "GET /v1/developer/docs": "public-v1", "GET /v1/developer/design/*": "public-v1", // session + developer capability (server/developer.ts)
@@ -111,13 +114,17 @@ const OURS: Record<string, Class> = {
   "GET /v1/engine/apps/:app": "public-v1", "POST /v1/engine/apps/:app": "public-v1", "PATCH /v1/engine/apps/:app": "public-v1",
   "POST /v1/engine/apps/:app/pull": "public-v1", "POST /v1/engine/apps/:app/pull/apply": "public-v1", "PUT /v1/engine/apps/:app/custom-permissions": "public-v1",
   "POST /v1/engine/apps/:app/rotate-secret": "public-v1", "POST /v1/engine/apps/:app/revoke-old": "public-v1",
+  "POST /v1/engine/apps/:app/agent-clients": "public-v1", "PATCH /v1/engine/apps/:app/agent-clients/:clientId": "public-v1",
+  "POST /v1/engine/apps/:app/agent-clients/:clientId/disable": "public-v1",
   "GET /v1/engine/apps/:app/icon": "public-v1", "PUT /v1/engine/apps/:app/icon": "public-v1", "DELETE /v1/engine/apps/:app/icon": "public-v1",
-  "GET /v1/engine/users": "public-v1", "GET /v1/engine/users/:id": "public-v1", "PATCH /v1/engine/users/:id": "public-v1",
+  "GET /v1/engine/sessions": "public-v1", "GET /v1/engine/sessions/:sid": "public-v1", "POST /v1/engine/sessions/:sid/end": "public-v1",
+  "GET /v1/engine/settings": "public-v1", "PATCH /v1/engine/settings": "public-v1",
+  "GET /v1/engine/users": "public-v1", "POST /v1/engine/users": "public-v1", "GET /v1/engine/users/:id": "public-v1", "PATCH /v1/engine/users/:id": "public-v1",
   "POST /v1/engine/users/:id/sessions/:sid": "public-v1", "PATCH /v1/engine/users/:id/developer": "public-v1",
   "GET /v1/engine/staff": "public-v1", "PATCH /v1/engine/staff/:id": "public-v1", // F3b Platform staff (CONSOLE §2 page 6)
   "GET /v1/engine/orgs": "public-v1", "POST /v1/engine/orgs": "public-v1",
   "GET /v1/engine/orgs/:id": "public-v1", "PATCH /v1/engine/orgs/:id": "public-v1",
-  "PATCH /v1/engine/orgs/:org/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/members/:member": "public-v1",
+  "POST /v1/engine/orgs/:org/members": "public-v1", "PATCH /v1/engine/orgs/:org/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/members/:member": "public-v1",
   "GET /v1/engine/orgs/:org/templates": "public-v1",
   "GET /v1/engine/orgs/:org/templates/:id": "public-v1", "PUT /v1/engine/orgs/:org/templates/:id": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id": "public-v1",
   "PUT /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1",

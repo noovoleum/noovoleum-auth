@@ -170,7 +170,7 @@ export async function authorizeWireCheck(web: Request): Promise<Response | null>
   const [id, redirect] = [once("client_id"), once("redirect_uri")]
   const client = id && redirect ? await one<{ redirectUris: unknown; disabled: boolean | null }>(
     `select "redirectUris", disabled from "oauthClient" where "clientId" = $1`, [id]) : undefined
-  const trusted = !!client && !client.disabled && col(client.redirectUris).includes(redirect!)
+  const trusted = !!client && !client.disabled && redirectMatches(col(client.redirectUris), redirect!)
   const url = new URL(trusted ? redirect! : `${issuer}/error`)
   url.searchParams.set("error", "invalid_request")
   url.searchParams.set("error_description", `duplicate ${dup}`)
@@ -314,16 +314,59 @@ type Ctx = {
   path?: string; body?: any; query?: any; method?: string; headers?: Headers; request?: Request
   authorizeSettings?: unknown; json: (b: unknown) => unknown; redirect: (url: string) => Error
   getSignedCookie: (name: string, secret: string) => Promise<string | false | null>
-  context: { authCookies: { sessionToken: { name: string } }; secret: string; secretConfig: string | SecretConfig; internalAdapter: { findSession(token: string): Promise<any> } }
+  context: { socialProviders?: { id: string }[]; authCookies: { sessionToken: { name: string } }; secret: string; secretConfig: string | SecretConfig; internalAdapter: { findSession(token: string): Promise<any> } }
 }
 
-/** Client + exact registered redirect_uri (read-only). Throws the authorize refusal. */
+// ---- OIDC-PARITY §3.2/C5: native loopback redirects -------------------------------------------------------
+/** The authority's raw host[:port], without normalizing decimal/hex IPv4 or case. */
+const authority = (uri: string) => {
+  if (!uri.startsWith("http://")) return undefined
+  const rest = uri.slice("http://".length), end = rest.search(/[/?#]/)
+  return rest.slice(0, end < 0 ? undefined : end)
+}
+/** Strip only the port from a literal loopback http redirect; undefined for anything else (including localhost). */
+export const stripLoopbackRedirectPort = (uri: string) => {
+  const auth = authority(uri)
+  if (!auth) return undefined
+  const bracket = auth.startsWith("[")
+  const host = bracket ? auth.slice(0, auth.indexOf("]") + 1) : auth.split(":", 1)[0]
+  if (!host || (bracket ? host !== "[::1]" : host !== "127.0.0.1") || /[@\\\s]/.test(auth)) return undefined
+  const after = auth.slice(host.length)
+  if (!after) return uri
+  if (!/^:\d+$/.test(after) || Number(after.slice(1)) < 1 || Number(after.slice(1)) > 65535) return undefined
+  const start = "http://".length, end = start + auth.length
+  return `${uri.slice(0, start + host.length)}${uri.slice(end)}`
+}
+const localhost = (u: URL) => u.hostname.replace(/\.+$/, "").toLowerCase() === "localhost"
+/** Registration and authorize both refuse userinfo, fragments, localhost and whitespace/backslash spellings. */
+export const cleanRedirect = (uri: unknown) => {
+  if (typeof uri !== "string" || !uri || uri.length > 2048 || uri.includes("#") || /[\s\\]/.test(uri)) return undefined
+  let u: URL
+  try { u = new URL(uri) } catch { return undefined }
+  if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password || localhost(u)) return undefined
+  return uri
+}
+/** True when a request URI is registered. Exact everywhere; only a literal loopback http port may vary. */
+export const redirectMatches = (registered: readonly string[], requested: string) => {
+  const clean = cleanRedirect(requested)
+  if (!clean) return false
+  const stripped = stripLoopbackRedirectPort(clean)
+  if (new URL(clean).protocol === "http:" && !stripped) return false
+  const want = stripped ?? clean
+  return registered.some((uri) => {
+    const candidate = cleanRedirect(uri)
+    if (!candidate) return false
+    return candidate === clean || (stripped !== undefined && stripLoopbackRedirectPort(candidate) === want)
+  })
+}
+
+/** Client + registered redirect_uri, with RFC 8252 loopback port matching (read-only). Throws the authorize refusal. */
 export async function offerRedirect(q: Record<string, unknown>) {
   const client = await one<{ redirectUris: unknown; disabled: boolean | null }>(
     `select "redirectUris", disabled from "oauthClient" where "clientId" = $1`, [q.client_id])
   if (!client || client.disabled) throw badRequest("invalid client")
   const redirect = String(q.redirect_uri ?? "")
-  if (!col(client.redirectUris).includes(redirect)) throw badRequest("invalid redirect_uri")
+  if (!redirectMatches(col(client.redirectUris), redirect)) throw badRequest("invalid redirect_uri")
   return redirect
 }
 /** One linked, non-machine resource (read-only). Throws the authorize refusal. */
@@ -414,7 +457,7 @@ async function tokenGuard(ctx: Ctx) {
   if (b.grant_type === "refresh_token") {
     const rt = await one<{ userId: string; clientId: string; sessionId: string | null; authTime: Date | null; resources: unknown }>(
       `select "userId", "clientId", "sessionId", "authTime", resources from "oauthRefreshToken" where token = $1`, [sha(String(b.refresh_token ?? ""))])
-    if (!rt) return // unknown: the provider refuses it
+    if (!rt) return // unknown or replayed: the provider refuses it (with its own reuse grace/window semantics)
     if (!await activeUser(rt.userId)) throw invalidGrant("user_banned")
     // The provider nulls sessionId when the session row is deleted (oauthRefreshToken.sessionId onDelete "set null").
     const s = rt.sessionId ? await one<{ expiresAt: Date }>(`select "expiresAt" from session where id = $1`, [rt.sessionId]) : undefined
@@ -586,15 +629,43 @@ export async function evaluate(userId: string, audience: string, org: string, pe
 }
 
 // ---- protect the credential sign-in method -------------------------------------------------------------------------
-/** /unlink-account: the password is what an account gives to enrol its authenticator, so a session alone cannot remove
- *  it. Other linked accounts unlink as before. */
-async function keepCredential(c: Ctx) {
+/** /unlink-account and /passkey/delete-passkey. The password sign-in cannot be removed with a session alone (it is what an
+ *  account gives to enrol its authenticator), and no removal may leave the account with no way to sign in: an email code
+ *  (only where a sender is configured, as /v1/meta `emailCode`), a passkey, a password, or another linked account. Better
+ *  Auth's own rule only counts accounts, so auth.ts turns it off (allowUnlinkingAll) and this is the one guard. */
+async function keepSignIn(c: Ctx) {
   const uid = actorCtx.getStore()?.userId // the session the bridge already validated, read-only
-  if (uid && await one(`select 1 from member m join noov_platform p on p.org_id=m."organizationId" where m."userId"=$1 and exists(select 1 from unnest(string_to_array(m.role,',')) r where r='platform_owner')`, [uid]))
+  const unlink = c.path === "/unlink-account"
+  // F2A: a platform owner never unlinks a sign-in method with a session alone (checked before the body, fail closed).
+  if (unlink && uid && await one(`select 1 from member m join noov_platform p on p.org_id=m."organizationId" where m."userId"=$1 and exists(select 1 from unnest(string_to_array(m.role,',')) r where r='platform_owner')`, [uid]))
     throw new APIError("CONFLICT", { code: "owner_invariant", message: "owner_invariant" })
-  if (uid && typeof c.body?.accountId === "string" && await one(`select 1 from account where id=$1 and "userId"=$2 and "providerId"='credential'`, [c.body.accountId, uid])) {
+  const id = unlink ? c.body?.accountId : c.body?.id
+  if (!uid || typeof id !== "string") return // no session / bad body: the provider answers
+  if (unlink && await one(`select 1 from account where id=$1 and "userId"=$2 and "providerId"='credential'`, [id, uid])) {
     throw new APIError("FORBIDDEN", { code: "credential_unlink_refused", message: "The password sign-in of this account cannot be removed." })
   }
+  if (process.env.AUTH_EMAIL_FROM) return
+  // A link is a way in only while its provider is configured (Google/Microsoft by env, the SSO provider); the password only if set.
+  const live = (c.context.socialProviders ?? []).map((p) => p.id)
+  // ponytail: check-then-act. Reachable only with no mail sender, by two concurrent removals from the holder (each sees the other
+  // method). Upgrade: override both provider endpoints and take pg_advisory_xact_lock per user around this query and the delete
+  // (the server/enrollment.ts pattern).
+  const left = await one<{ ok: boolean }>(
+    `select exists(select 1 from account where "userId"=$1 and id<>$2 and ("providerId"=any($4) or ("providerId"='credential' and password is not null)))
+         or exists(select 1 from passkey where "userId"=$1 and id<>$3) ok`, [uid, unlink ? id : "", unlink ? "" : id, live])
+  if (!left?.ok) throw new APIError("FORBIDDEN", { code: "last_sign_in_method", message: "This is your only way to sign in. Add another sign-in method first." })
+}
+
+const NAME_MAX = 120
+/** /update-user: the display name is 1 to 120 characters, trimmed, with no control or bidi characters; `image` is not ours to set. */
+const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e]/
+function validName(c: Ctx) {
+  const body = c.body ?? {}
+  if ("image" in body) throw new APIError("BAD_REQUEST", { code: "invalid_field", message: "That field can't be changed here." })
+  if (!("name" in body)) return
+  const name = body.name
+  if (typeof name !== "string" || !name.trim() || name !== name.trim() || name.length > NAME_MAX || HIDDEN.test(name))
+    throw new APIError("BAD_REQUEST", { code: "invalid_name", message: `Use 1 to ${NAME_MAX} characters for the name.` })
 }
 
 // ---- the one hooks.before -----------------------------------------------------------------------------------------
@@ -686,8 +757,8 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
   if (ctx.path === "/oauth2/token") return tokenGuard(c)
   // Codes are only for sign-in; the other code types' routes are disabled, so never mail one.
   if (ctx.path === "/email-otp/send-verification-otp" && c.body?.type !== "sign-in") throw new APIError("BAD_REQUEST", { message: "Invalid OTP type" })
-  // The password is what an account gives to enrol its authenticator, so a session alone cannot remove it.
-  if (ctx.path === "/unlink-account") await keepCredential(c)
+  if (ctx.path === "/unlink-account" || ctx.path === "/passkey/delete-passkey") await keepSignIn(c)
+  if (ctx.path === "/update-user") validName(c)
   if (ctx.path?.startsWith("/organization/")) {
     await roleNameGuard(c)
     return roleGuard(ctx as never)
