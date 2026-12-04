@@ -6482,7 +6482,9 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     expect(row.metadata).toEqual({ noovAgentClient: "nexus" })
     expect(await q(`select "resourceId" from "oauthClientResource" where "clientId"=$1 order by 1`, [made.client_id])).toEqual([{ resourceId: AUD }])
     const detail = await (await req(host, "/v1/engine/apps/nexus", { jar: admin })).json()
-    expect(detail.agent_clients).toEqual([expect.objectContaining({ client_id: made.client_id, name: "Noovoleum CLI", redirects: made.redirects, disabled: false })])
+    expect(detail.agent_clients).toEqual([expect.objectContaining({ client_id: made.client_id, name: "Noovoleum CLI", redirects: made.redirects, disabled: false, registered_by: (await q<{ name: string }>(`select name from "user" where id=$1`, [ids["owner@noov.test"]]))[0]!.name })])
+    expect(detail.agent_clients[0].registered_by).not.toBe(ids["owner@noov.test"]) // #76: the display name, never the id or email
+    expect(detail.agent_clients[0].registered_by).not.toContain("@")
     const [created] = await q<{ actor: string; operation: string; xact: string }>(`select actor,operation,xact::text from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.created' order by id desc limit 1`, [made.client_id])
     expect([created.actor, created.operation]).toEqual([`user:${ids["owner@noov.test"]}`, "oauth.client.agent.created"])
     expect(await q(`select tbl,op,actor,operation from audit_event where xact=(select xact from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.created' order by id desc limit 1) order by tbl`, [made.client_id]))

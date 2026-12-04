@@ -375,7 +375,8 @@ const agentRedirects = (v: unknown) => {
   return unique
 }
 const agentFields = `c."clientId" client_id,c.name,c."redirectUris" redirects,coalesce(c.disabled,false) disabled,
-  c."createdAt" created_at,c."updatedAt" updated_at,c."userId" registered_by`
+  c."createdAt" created_at,c."updatedAt" updated_at,
+  (select u.name from "user" u where u.id=c."userId") registered_by` // #76 owner decision: the display name; null once the user is gone, never the id or email
 const agentClients = async (c: Reader, app: string) => (await c.query(
   `select ${agentFields} from "oauthClient" c where c.metadata->>'noovAgentClient'=$1 order by c."createdAt",c."clientId"`, [app])).rows
 const agentRow = async (c: Reader, app: string, clientId: string) => (await c.query(
