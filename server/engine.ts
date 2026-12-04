@@ -882,6 +882,7 @@ export async function engine(r: Request) {
         })
         // CONSOLE §1: a sole owner adding a second one alone raises an external alert, after commit, to every owner.
         // ponytail: fire-and-forget like sign-in codes; a pod stopping mid-send drops it, the staff.roles audit row stays.
+        if (change.secondOwner && !emailFrom) console.error("Owner alert skipped: no email sender configured")
         if (change.secondOwner && emailFrom) void readSnapshot(async (c) => (await c.query<{email: string; name: string; added: boolean; actor: boolean}>(`select u.email,u.name,u.id=$2 added,u.id=$3 actor
             from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and 'platform_owner'=any(string_to_array(m.role,','))`,[change.pin,id,actor])).rows)
           .then((owners) => { const added = owners.find((o) => o.added), by = owners.find((o) => o.actor)

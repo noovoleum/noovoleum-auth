@@ -8857,9 +8857,11 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
 
   /** The keeper steps down for one proof, leaving the operator the sole owner with `role`; `finally` restores both. */
   const soleOwner = async (role: string, f: () => Promise<void>) => {
-    await qa(`update member set role='platform_auditor' where "organizationId"=$1 and "userId"=$2`, [pin, keeperId])
-    await qa(`update member set role=$3 where "organizationId"=$1 and "userId"=$2`, [pin, operatorId, role])
-    try { await f() } finally {
+    try {
+      await qa(`update member set role='platform_auditor' where "organizationId"=$1 and "userId"=$2`, [pin, keeperId])
+      await qa(`update member set role=$3 where "organizationId"=$1 and "userId"=$2`, [pin, operatorId, role])
+      await f()
+    } finally {
       await qaRepair(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=any($2)`, [pin, [keeperId, operatorId]])
     }
   }
@@ -8890,6 +8892,8 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
         // Adding to oneself stays refused, before any code is asked for; so does a change that removes nothing.
         expect(await outcome(await staff(operatorJar, operatorId, { roles: ["platform_owner", "platform_security", "platform_admin"] }))).toEqual([403, "self_grant"])
         expect(await outcome(await staff(operatorJar, operatorId, { roles: ["platform_owner", "platform_security"] }))).toEqual([403, "self_grant"])
+        // Swapping one role for another is still an add: dropping something does not license it.
+        expect(await outcome(await staff(operatorJar, operatorId, { roles: ["platform_owner", "platform_admin"] }))).toEqual([403, "self_grant"])
         // While both roles sit on the sole owner, a second owner is refused (two owners, one holding both).
         expect(await outcome(await staff(operatorJar, second.id, { roles: ["platform_owner"] }))).toEqual([409, "separation_of_duties"])
         // Removing one's own owner role as the sole owner is a removal, so it reaches the owner invariant, which refuses it.
@@ -8912,9 +8916,9 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
         expect(rows.map((r) => [r.actor, r.detail.userId, r.detail.previousRoles, r.detail.roles])).toEqual([
           [`user:${operatorId}`, second.id, [], ["platform_owner"]],
           [`user:${operatorId}`, operatorId, ["platform_owner", "platform_security"], ["platform_owner"]]])
-        await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, second.id])
       })
     } finally {
+      await qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, second.id])
       reqBase = was
       own.kill()
       ses.stop(true)
@@ -8941,11 +8945,14 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
         await fence.query("select set_config('noov.actor', 'test:fixture', true)")
         await fence.query(`update member set role='platform_owner,platform_security' where "organizationId"=$1 and "userId"=$2`, [pin, operatorId])
         await fence.query("commit")
-      } catch (e) { await fence.query("rollback"); throw e } finally { fence.release() }
-      try {
         expect(await outcome(await pending!)).toEqual([409, "separation_of_duties"])
         expect([await roleOf(target.id), await roleOf(operatorId), await receipts()]).toEqual([null, "platform_owner,platform_security", before])
-      } finally { await qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, target.id]) }
+      } finally {
+        await fence.query("rollback").catch(() => {}) // no-op after the commit; releases the fence when a step before it threw
+        fence.release()
+        await pending?.catch(() => {}) // a request freed by the rollback must finish before its target is deleted
+        await qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, target.id])
+      }
     })
   }, 120_000)
 

@@ -140,14 +140,14 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
 function AddStaff({ staff, truncated, onPick }: { staff: Member[]; truncated: boolean; onPick: (row: Row) => void }) {
   const [q, setQ] = useState("")
   const hint = useId()
+  const term = q.trim()
+  const query = useQuery({ queryKey: ["directory", "users", "staff-add", term], enabled: !truncated && term.length >= 2, retry: false,
+    queryFn: ({ signal }) => json<{ items: Row[] }>(`${path("users")}?${new URLSearchParams({ q: term })}`, { signal }) })
   // Someone past the first 200 may already hold roles; an empty form for them would overwrite those roles.
   if (truncated) return <section className="space-y-2">
     <Input type="search" aria-label="Find a user to add as staff" placeholder="Add staff: search name or email" disabled aria-describedby={hint} className="sm:max-w-xs pointer-coarse:h-11" />
     <p id={hint} className="text-sm text-muted-foreground">Adding staff is off while only the first 200 are shown: someone you pick may already hold platform roles.</p>
   </section>
-  const term = q.trim()
-  const query = useQuery({ queryKey: ["directory", "users", "staff-add", term], enabled: term.length >= 2, retry: false,
-    queryFn: ({ signal }) => json<{ items: Row[] }>(`${path("users")}?${new URLSearchParams({ q: term })}`, { signal }) })
   const found = (query.data?.items ?? []).filter((u) => !staff.some((m) => m.id === u.id)).slice(0, 5)
   return <section className="space-y-2">
     <Input type="search" aria-label="Find a user to add as staff" placeholder="Add staff: search name or email" maxLength={100} value={q} onChange={(e) => setQ(e.target.value)} className="sm:max-w-xs pointer-coarse:h-11" />
