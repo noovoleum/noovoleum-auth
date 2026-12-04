@@ -221,6 +221,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.locator("[data-slot=toast]")).to_have_count(0)
 
             def shot(name, full=False, allow_animations=False):
+                # animations="disabled" finishes running transitions but cannot finish one ui-sdk has not started yet.
+                page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]')")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if screenshots:
                     page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="allow" if allow_animations else "disabled", full_page=full)

@@ -25,7 +25,7 @@ independent review before any code.
 SSO is one env-configured staff IdP and, for an account that already exists, it does not work:
 
 - `user.validateUserInfo` refuses an email match for every provider except Google and Microsoft, so the staff IdP's
-  sign-in for an existing account ends as `account_not_linked` ([server/auth.ts:216–228](../../server/auth.ts#L216-L228),
+  sign-in for an existing account ends as `account_not_linked` ([server/auth.ts:219–233](../../server/auth.ts#L219-L233),
   [test/federation.test.ts:55–62](../../test/federation.test.ts#L55-L62)).
 - The console offered no way to link it: Account security listed only the configured social providers. The link route
   itself (`/link-social`) always accepted the staff IdP; nothing called it.
@@ -51,9 +51,9 @@ an account.
 
 | Basis | What exists |
 |---|---|
-| this PR | [`server/auth.ts:189–200`](../../server/auth.ts#L189-L200): the staff IdP is one `genericOAuth` provider chosen by env, PKCE, `requireEmailVerification`, `overrideUserInfo` off. [`:119`](../../server/auth.ts#L119): `SSO_EMAIL_DOMAINS` decides which addresses are offered the SSO button; it authorizes nothing. [`web/src/console/sign-in.tsx:233`](../../web/src/console/sign-in.tsx#L233): the button appears for a configured domain, and for every address while none are configured, and [`:271`](../../web/src/console/sign-in.tsx#L271) is `startSso`, which posts `/sign-in/social`. |
+| this PR | [`server/auth.ts:192–203`](../../server/auth.ts#L192-L203): the staff IdP is one `genericOAuth` provider chosen by env, PKCE, `requireEmailVerification`, `overrideUserInfo` off. [`:121`](../../server/auth.ts#L121): `SSO_EMAIL_DOMAINS` decides which addresses are offered the SSO button; it authorizes nothing. [`web/src/console/sign-in.tsx:233`](../../web/src/console/sign-in.tsx#L233): the button appears for a configured domain, and for every address while none are configured, and [`:271`](../../web/src/console/sign-in.tsx#L271) is `startSso`, which posts `/sign-in/social`. |
 | this PR | [`web/src/console/pages/account-security.tsx`](../../web/src/console/pages/account-security.tsx): Account security links a provider through `/link-social` (signed in, same email) and unlinks it through `/unlink-account`. [`server/guards.ts:134`](../../server/guards.ts#L134): only email code and passkey sign-ins, a password sign-in without an enrolled second factor, and the second-factor verification of a sign-in count as local; every federation callback stays non-local, so SSO cannot satisfy a freshness requirement. |
-| `main` `4ca0ed8` | Invitations, the capability catalog, the ACL lock with provenance GUCs, step-up and audit triggers exist and are reused unchanged ([contract/CONTRACT.md §11.4–11.5](../CONTRACT.md)). Account self-service exists: [`guards.ts:636`](../../server/guards.ts#L636) `keepSignIn` refuses the removal of the last way to sign in, and a platform owner never unlinks with a session alone (`:640`). |
+| `main` `9a60971` | Invitations, the capability catalog, the ACL lock with provenance GUCs, step-up and audit triggers exist and are reused unchanged ([contract/CONTRACT.md §11.4–11.5](../CONTRACT.md)). Account self-service exists: [`signin-lock.ts:29`](../../server/signin-lock.ts#L29) `keepSignIn` refuses the removal of the last way to sign in, inside the removal's own transaction, and a platform owner never unlinks with a session alone (`:31`). |
 
 **Provider source pin.** Package citations are under `package/dist/` of the registry tarballs `better-auth-1.7.29.tgz`
 (the `bun.lock` pin, with `better-call` 1.4.6) and `@better-auth/sso-1.7.29.tgz` (not a dependency today). They were

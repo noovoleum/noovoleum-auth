@@ -110,7 +110,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/engine/sessions**", sessions)
 
             def shot(name):
-                page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)")
+                page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
                 if screenshots:
                     page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled")
@@ -175,10 +175,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(dialog.get_by_text("Nexus (nexus)", exact=False)).to_be_visible()
             expect(dialog.get_by_text("Partner Portal (partner-portal)", exact=False)).to_be_visible()
             expect(dialog.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
+            shot("sessions-end-confirm")  # settles first; the positions below are read at rest
             affected = dialog.get_by_text("Affected apps", exact=True).bounding_box()
             proof = dialog.get_by_text("Confirm it’s you", exact=True).bounding_box()
             assert affected["y"] < proof["y"], (affected, proof)
-            shot("sessions-end-confirm")
             code = dialog.get_by_label("Authenticator code", exact=True)
             expect(code).to_be_focused()
             code.press_sequentially("123456")

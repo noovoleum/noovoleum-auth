@@ -9172,3 +9172,192 @@ describe("F3E system keys", () => {
     expect(await q(`select version from noov_schema_version where one`)).toEqual([{ version: saved!.version }])
   })
 })
+
+
+describe("F5C last sign-in lock: one transaction per user", () => {
+  const hex = randomBytes(4).toString("hex")
+  const auth = (path: string, body: unknown, who: Jar) =>
+    req(A_HOST, `/api/auth${path}`, { method: "POST", jar: who, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body) })
+  const outcome = async (r: Response) => { const b = await r.json().catch(() => ({})); return [r.status, b.code ?? b.status ?? null] as const }
+  /** A signed-in account that lost its password: the SSO / linked / passkey shape, with a live (fresh) session. */
+  const passwordless = async (n: string) => {
+    const email = `f5c-${hex}-${n}@noov.test`, id = await cli("user", email, `F5C ${n}`)
+    const who = await signIn(A_HOST, email)
+    await qa(`delete from account where "userId"=$1 and "providerId"='credential'`, [id])
+    return { id, email, who }
+  }
+  const link = async (id: string) => {
+    const account = randomUUID()
+    await qa(`insert into account(id,"userId","providerId","accountId","createdAt","updatedAt") values($1,$2,'google',$3,now(),now())`, [account, id, `f5c-google-${account}`])
+    return account
+  }
+  const passkey = async (id: string) => {
+    const key = randomUUID()
+    await qa(`insert into passkey(id,name,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'Fixture key','pk',$2,$3,0,'singleDevice',false,now())`, [key, id, key])
+    return key
+  }
+  /** A server of its own on the same database (the email sender and providers are the caller's to configure). */
+  const spawn = async (port: number, extra: Record<string, string>) => {
+    const srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+      AWS_REGION: "ap-southeast-1", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "", ...extra }, stdout: "ignore", stderr: "inherit" })
+    for (let n = 0; ; n++) {
+      if (await fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok).catch(() => false)) return srv
+      if (n > 120 || srv.exitCode !== null) { srv.kill(); throw new Error("server did not start") }
+      await Bun.sleep(100)
+    }
+  }
+  const left = async (id: string) => ({
+    accounts: (await q(`select 1 from account where "userId"=$1`, [id])).length, passkeys: (await q(`select 1 from passkey where "userId"=$1`, [id])).length,
+  })
+  const dropUser = async (id: string) => { await qa(`delete from "user" where id=$1`, [id]) }
+  // An int advisory key no `hashtext('signin:'||uuid)` produces (those are text hashes); the gate only exists for the test.
+  const GATE_KEY = 5_120_035
+  /** Hold every DELETE on account/passkey inside its transaction, past the app check, until `open()`. */
+  const deleteGate = async () => {
+    await q(`create or replace function noov_f5c_gate() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(${GATE_KEY}); return null; end $$`)
+    for (const t of ["account", "passkey"]) await q(`create trigger noov_f5c_gate before delete on ${t} for each statement execute function noov_f5c_gate()`)
+    const gate = await db.connect()
+    let opened = false
+    const open = async () => {
+      if (opened) return
+      opened = true
+      await gate.query(`select pg_advisory_unlock(${GATE_KEY})`).catch(() => {})
+      gate.release()
+    }
+    try {
+      await gate.query(`select pg_advisory_lock(${GATE_KEY})`)
+      return { open, drop: async () => {
+        await open()
+        for (const t of ["account", "passkey"]) await q(`drop trigger if exists noov_f5c_gate on ${t}`)
+        await q(`drop function if exists noov_f5c_gate()`)
+      } }
+    } catch (e) { await open(); throw e }
+  }
+  /** Wait until both removals are inside a lock wait: the gated delete, and — once the fix is in — the other request on the
+   *  per-user advisory lock the first holds. On the base both delete statements wait on the gate, each having passed its check. */
+  const bothWaiting = async () => {
+    for (let n = 0; n < 240; n++) {
+      const [row] = await q<{ n: number }>(`select count(*)::int n from pg_stat_activity where datname=current_database()
+        and wait_event_type='Lock' and (query ilike 'delete from %' or query ilike '%pg_advisory_xact_lock%')`)
+      if (row!.n >= 2) return
+      await Bun.sleep(50)
+    }
+    throw new Error("the two removals never overlapped")
+  }
+
+  test("two concurrent removals of the last two methods: exactly one wins and the account keeps a way in", async () => {
+    const port = await freePort(), srv = await spawn(port, { GOOGLE_CLIENT_ID: "f5c-google", GOOGLE_CLIENT_SECRET: "f5c-secret" })
+    let id: string | undefined, gate: Awaited<ReturnType<typeof deleteGate>> | undefined
+    try {
+      reqBase = `http://127.0.0.1:${port}`
+      // The guard's last-method rule only applies where no email code exists: pin that environment.
+      const meta = await (await req(A_HOST, "/v1/meta")).json() as { emailCode: boolean }
+      expect(meta.emailCode).toBe(false)
+      const who = await passwordless("race").then((u) => { id = u.id; return u.who })
+      const google = await link(id!), key = await passkey(id!)
+      expect(await left(id!)).toEqual({ accounts: 1, passkeys: 1 })
+      // Installed only now: the fixture's own credential-account delete is not part of the race.
+      gate = await deleteGate()
+      const unlinkP = auth("/unlink-account", { accountId: google }, who)
+      const deleteP = auth("/passkey/delete-passkey", { id: key }, who)
+      try { await bothWaiting() } finally { await gate.open() }
+      const results = await Promise.all([unlinkP, deleteP])
+      const outcomes = await Promise.all(results.map(outcome))
+      expect(outcomes.map(([status]) => status).sort()).toEqual([200, 403])
+      expect(outcomes.find(([status]) => status === 403)).toEqual([403, "last_sign_in_method"])
+      // Exactly one way in is left — never zero (the pre-fix race removed both).
+      const kept = await left(id!)
+      expect(kept.accounts + kept.passkeys).toBe(1)
+    } finally {
+      if (gate) await gate.drop()
+      if (id) await dropUser(id)
+      reqBase = BASE
+      srv.kill()
+    }
+  })
+
+  test("every refusal keeps its code and status, and a lone removal keeps the provider's response", async () => {
+    // A platform owner removes nothing with a session alone (through the new endpoint, not a hook). The passkey exists
+    // before the membership so the deferred owner invariant accepts a usable owner.
+    const owner = await passwordless("owner")
+    const platform = await ORG("noovoleum"), google = await link(owner.id)
+    await passkey(owner.id)
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), platform, owner.id])
+    try {
+      // The link is not the last way in (the passkey is), so this reaches the owner rule, not the last-method rule.
+      expect(await outcome(await auth("/unlink-account", { accountId: google }, owner.who))).toEqual([409, "owner_invariant"])
+      expect(await q(`select 1 from account where id=$1`, [google])).toHaveLength(1)
+    } finally {
+      // Teardown is a deliberate legacy-state edit: leaving the last owner is what the invariant refuses.
+      await qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [platform, owner.id])
+      await dropUser(owner.id)
+    }
+    // The password sign-in cannot be unlinked with a session alone; the last method cannot be removed at all.
+    const withPassword = `f5c-${hex}-pw@noov.test`, pwId = await cli("user", withPassword, "F5C pw")
+    const pwJar = await signIn(A_HOST, withPassword), onlyKey = await passkey(pwId)
+    try {
+      const credential = (await q<{ id: string }>(`select id from account where "userId"=$1 and "providerId"='credential'`, [pwId]))[0]!.id
+      expect(await outcome(await auth("/unlink-account", { accountId: credential }, pwJar))).toEqual([403, "credential_unlink_refused"])
+      // A normal removal still answers the provider's shape {status:true} and only takes the one row.
+      const removed = await auth("/passkey/delete-passkey", { id: onlyKey }, pwJar)
+      expect(removed.status).toBe(200)
+      expect(await removed.json()).toEqual({ status: true })
+      expect(await left(pwId)).toEqual({ accounts: 1, passkeys: 0 })
+      // With only one passkey left, a second delete is refused as the last way in and the row stays.
+      const last = await passkey(pwId)
+      await qa(`delete from account where "userId"=$1 and "providerId"='credential'`, [pwId])
+      expect(await outcome(await auth("/passkey/delete-passkey", { id: last }, pwJar))).toEqual([403, "last_sign_in_method"])
+      expect(await left(pwId)).toEqual({ accounts: 0, passkeys: 1 })
+    } finally { await dropUser(pwId) }
+    // Unlinking a linked account keeps the provider's shape too, and only the target row goes.
+    const linked = await passwordless("shape"), linkAccount = await link(linked.id), key = await passkey(linked.id)
+    try {
+      const removed = await auth("/unlink-account", { accountId: linkAccount }, linked.who)
+      expect(removed.status).toBe(200)
+      expect(await removed.json()).toEqual({ status: true })
+      expect(await left(linked.id)).toEqual({ accounts: 0, passkeys: 1 })
+      expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, linked.who))).toEqual([403, "last_sign_in_method"])
+      expect(await left(linked.id)).toEqual({ accounts: 0, passkeys: 1 })
+    } finally { await dropUser(linked.id) }
+  })
+
+  test("a removal that cannot get the account's lock within its timeout answers a retryable 503 and removes nothing", async () => {
+    // R-pr87 P3-1: unbounded waits let one stalled removal queue the account's others until the pool was exhausted.
+    const user = await passwordless("busy"), key = await passkey(user.id)
+    await link(user.id)
+    const holder = await db.connect()
+    try {
+      await holder.query(`select pg_advisory_lock(hashtext($1))`, [`signin:${user.id}`])
+      const started = performance.now()
+      expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, user.who))).toEqual([503, "sign_in_change_busy"])
+      expect(performance.now() - started).toBeLessThan(9_000) // lock_timeout 5 s, not the statement or test timeout
+      expect(await left(user.id)).toEqual({ accounts: 1, passkeys: 1 })
+    } finally {
+      await holder.query(`select pg_advisory_unlock_all()`).catch(() => {})
+      holder.release()
+      await dropUser(user.id)
+    }
+  }, 30_000)
+
+  test("a statement that outlives its ten-second limit inside the removal answers the same 503 and removes nothing", async () => {
+    // The advisory lock is free; the delete itself stalls (a trigger sleeps past statement_timeout). lock_timeout alone
+    // would never fire here, so this pins the statement bound separately (R-pr87-r1 P3-3).
+    // A second passkey is the way in that remains (no Google on the shared server, so a link would not count).
+    const user = await passwordless("slow"), key = await passkey(user.id)
+    await passkey(user.id)
+    await q(`create or replace function noov_f5c_slow() returns trigger language plpgsql as $$ begin perform pg_sleep(30); return old; end $$`)
+    await q(`create trigger noov_f5c_slow before delete on passkey for each row execute function noov_f5c_slow()`)
+    try {
+      const started = performance.now()
+      expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, user.who))).toEqual([503, "sign_in_change_busy"])
+      const took = performance.now() - started
+      expect(took).toBeGreaterThan(9_000) // the statement bound, not the lock bound
+      expect(took).toBeLessThan(20_000)
+      expect(await left(user.id)).toEqual({ accounts: 0, passkeys: 2 })
+    } finally {
+      await q(`drop trigger if exists noov_f5c_slow on passkey`)
+      await q(`drop function if exists noov_f5c_slow()`)
+      await dropUser(user.id)
+    }
+  }, 45_000)
+})

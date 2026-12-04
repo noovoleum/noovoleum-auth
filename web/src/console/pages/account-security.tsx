@@ -71,9 +71,8 @@ function Profile() {
  *  are the only way Google and Microsoft can sign in; they never create an account. SSO also creates one on a first login, and
  *  an account that already exists links it here. A new SSO link is offered where the sign-in page offers the button, on this
  *  installation's SSO domains; a link that already exists stays listed, so it can be removed. The last way to sign in cannot
- *  be removed (the server refuses it too: guards.ts keepSignIn). */
-function SignInMethods({ email }: { email: string }) {
-  const meta = useAtomValue(metaAtom)
+ *  be removed (the server refuses it too: signin-lock.ts keepSignIn). */
+function SignInMethods({ email }: { email: string }) {  const meta = useAtomValue(metaAtom)
   const social = AsyncResult.isSuccess(meta) ? meta.value.social ?? [] : []
   const accounts = useQuery(linkedAccounts)
   const passkeys = useQuery({ queryKey: ["passkeys"], queryFn: () => call<{ id: string; name?: string | null; createdAt?: string }[]>("/passkey/list-user-passkeys").then((a) => (Array.isArray(a) ? a : [])) })
@@ -88,7 +87,7 @@ function SignInMethods({ email }: { email: string }) {
       : "Linking didn't finish. Use an account with the same email address, then try again."
   })())
   const linked = new Map(accounts.data?.map((a) => [a.providerId, a.id]))
-  // Every way in, as the server counts them (guards.ts keepSignIn): the password, linked accounts whose provider is configured
+  // Every way in, as the server counts them (signin-lock.ts keepSignIn): the password, linked accounts whose provider is configured
   // here (Google / Microsoft from /v1/meta, the SSO provider), passkeys, and the email code where this installation sends one.
   const info = AsyncResult.isSuccess(meta) ? meta.value : undefined
   const emailCode = !!info?.emailCode

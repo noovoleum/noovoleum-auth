@@ -14,6 +14,7 @@ import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
 import { afterHook, beforeHook, codeIssuance, hashSecret, organizationHooks, sessionAuthMethod, verifySecret } from "./guards.ts"
 import { authenticator } from "./enrollment.ts"
+import { signInLock } from "./signin-lock.ts"
 import { microsoftSignIn } from "./microsoft.ts"
 import { codeEmail, magicLinkEmail } from "./code-email.ts"
 import { emailMagicLinks } from "./magic-link.ts"
@@ -179,10 +180,11 @@ export const socialSignIn = Object.keys(socialProviders)
 
 // Passkeys work on the canonical Auth host only (WebAuthn binds to one RP ID); service aliases fall back to email.
 const canonical = new URL(env.BETTER_AUTH_URL ?? "http://localhost")
-const passkeys = passkey({
+// signInLock overrides the plugin's delete endpoint and /unlink-account: one transaction, per-user lock, check then delete.
+const passkeys = signInLock(passkey({
   rpID: canonical.hostname, rpName: "Noovoleum", origin: canonical.origin,
   authenticatorSelection: { residentKey: "required", userVerification: "required" },
-})
+}))
 
 const m2mTtl = Number(env.M2M_TOKEN_TTL ?? 300)
 if (!Number.isInteger(m2mTtl) || m2mTtl < 60 || m2mTtl > 600) throw new Error("M2M_TOKEN_TTL must be an integer in [60, 600] seconds (§5)")
@@ -212,7 +214,7 @@ export const auth = betterAuth({
   secret: env.BETTER_AUTH_SECRET,
   database: pool,
   // Better Auth requires verified matching emails on both sides. Do not trust a provider by name.
-  // allowUnlinkingAll: its last-account rule only counts accounts; guards.ts keepSignIn also counts passkeys and the email code.
+  // allowUnlinkingAll: its last-account rule only counts accounts; server/signin-lock.ts counts passkeys and the email code in the delete's own transaction.
   account: { accountLinking: { requireLocalEmailVerified: true, allowUnlinkingAll: true } },
   user: { async validateUserInfo({ user, source }) {
     if (source.action !== "link-account") return
