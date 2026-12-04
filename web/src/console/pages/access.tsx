@@ -6,6 +6,7 @@ import { AsyncResult } from "effect/reactivity"
 import { AppIcon } from "@noovoleum/ui"
 import { ArrowUpRight, Mail } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { toast } from "@/components/ui/toast"
 import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
@@ -14,7 +15,7 @@ import { PageHeader, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { metaAtom } from "../data"
 import { Code } from "../sign-in"
-import { directoryDetailQuery, json, path, type Detail, type Row } from "../directory-data"
+import { ApiError, directoryDetailQuery, json, path, type Detail, type Row } from "../directory-data"
 import type { PersonalApp } from "../../../../shared/api.ts"
 
 type App = typeof PersonalApp.Type
@@ -171,7 +172,8 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </form>
 }
-type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: string; onSuccess?: (result: { id?: string }) => void
+type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: React.ReactNode; session?: boolean
+  onSuccess?: (result: { id?: string }) => void
   /** Takes over a refusal (returns true): the confirmation closes without showing it. */
   back?: (error: Error & { code?: string }) => boolean }
 const FIELD_ERRORS = ["invalid_email", "invalid_name", "email_taken"]
@@ -202,7 +204,7 @@ export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail:
 }
 /** Critical actions (CONSOLE §3): the operator proves it is them with an authenticator code or a code mailed to their
  *  own address, carried in the action request itself. There is no password. */
-function ConfirmUserAction({ action, close, refresh }: { action: UserAction; close: () => void; refresh: () => Promise<unknown> }) {
+export function ConfirmUserAction({ action, close, refresh, refreshConflict }: { action: UserAction; close: () => void; refresh: () => Promise<unknown>; refreshConflict?: () => Promise<unknown> }) {
   const me = useMe()
   const meta = useAtomValue(metaAtom)
   const email = AsyncResult.isSuccess(meta) && !!meta.value.emailCode
@@ -216,7 +218,27 @@ function ConfirmUserAction({ action, close, refresh }: { action: UserAction; clo
   const run = async (fallback: string, f: () => Promise<void>) => {
     if (busy) return
     setBusy(true); setError("")
-    try { await f() } catch (e) { setError(e instanceof Error ? e.message : fallback); setAttempt((n) => n + 1) }
+    try { await f() } catch (e) {
+      if (action.session && e instanceof ApiError) {
+        const terminal = e.status === 404 ? "This session already ended"
+          : e.code === "current" ? "You can’t end the session you’re using here."
+          : e.code === "protected_user" ? "This session belongs to a protected user."
+          : ""
+        if (terminal) {
+          toast.info(terminal)
+          await refresh().catch(() => {})
+          close()
+          return
+        }
+        if (e.code === "session_changed") {
+          await (refreshConflict?.() ?? refresh()).catch(() => {})
+          setError("The affected apps changed. Review them, then try again.")
+          setAttempt((n) => n + 1)
+          return
+        }
+      }
+      setError(e instanceof Error ? e.message : fallback); setAttempt((n) => n + 1)
+    }
     finally { setBusy(false) }
   }
   const send = () => run("Could not send the code.", mail.send)
@@ -290,7 +312,7 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
     {org ? <section><h2 className="font-semibold">Custom roles</h2><p className="text-sm text-muted-foreground">{item.roles?.join(", ") || "None."}</p></section> : <>
       <section className="space-y-2"><h2 className="font-semibold">App access</h2><AppAccessList apps={item.apps ?? []} /></section>
       {me.sessionRead && item.sessions && <section className="space-y-2"><h2 className="font-semibold">Active sessions</h2>{item.sessions.length ? <ul className="divide-y rounded-lg border">{item.sessions.map((s)=><li key={s.id} className="px-4 py-2 text-sm"><span>Started {new Date(s.created_at).toLocaleString()}</span><span className="block text-xs text-muted-foreground">Expires {new Date(s.expires_at).toLocaleString()}</span>
-        {me.sessionRevoke && !item.protected_user && <Button size="sm" variant="outline" className="mt-2" onClick={()=>setAction({title:`End session for ${item.name}`,url:`${path(kind,id)}/sessions/${encodeURIComponent(s.id)}`,method:"POST",description:"Ends this Auth session. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire."})}>End session</Button>}</li>)}</ul> : <p className="text-sm text-muted-foreground">None.</p>}</section>}
+        {me.sessionRevoke && !item.protected_user && <Button size="sm" variant="outline" className="mt-2" onClick={()=>setAction({title:`End session for ${item.name}`,url:`${path(kind,id)}/sessions/${encodeURIComponent(s.id)}`,method:"POST",description:"Ends this Auth session. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire.",session:true})}>End session</Button>}</li>)}</ul> : <p className="text-sm text-muted-foreground">None.</p>}</section>}
     </>}
   </>
 }

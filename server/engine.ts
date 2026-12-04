@@ -12,6 +12,16 @@ import { PNG } from "pngjs"
 import { z } from "zod"
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/
+const INSTANT_US = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.\d{6}Z$/
+const validInstantUs = (value: string) => {
+  const m = INSTANT_US.exec(value)
+  if (!m) return false
+  const [year, month, day, hour, minute, second] = m.slice(1).map(Number)
+  if (year! < 1000) return false
+  const t = new Date(Date.UTC(year!, month! - 1, day, hour, minute, second))
+  return t.getUTCFullYear() === year && t.getUTCMonth() === month! - 1 && t.getUTCDate() === day
+    && t.getUTCHours() === hour && t.getUTCMinutes() === minute && t.getUTCSeconds() === second
+}
 const APP = /^[a-z][a-z0-9_-]{1,31}$/
 const PERM = /^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$/
 const err = (s: number, code: string): never => { throw new ManifestError(s, code) }
@@ -218,13 +228,92 @@ async function mailStepUpCode(r: Request) {
 }
 
 async function endSessions(tokens: string[]) {
-  // Provider hooks run outside the ACL lock; they can perform network I/O.
+  // Provider hooks run outside the ACL lock; they can perform network I/O. A hook can also fail after the row is gone,
+  // so a caught failure is a failure only when the browser session is still there. Provider error text is never
+  // returned or persisted: it can carry query or credential fragments.
   let failed=0
   for (const token of tokens) {
     try { await auth.api.noovEndSession({body:{token}}) }
-    catch { failed++ }
+    catch {
+      let remains = true
+      try { remains = !!(await pool.query(`select 1 from session where token=$1`, [token])).rowCount } catch { remains = true }
+      if (remains) failed++
+    }
   }
   return {ok: failed===0, failed}
+}
+
+type SessionApp = { id: string; title: string; client_id: string; expires_at: Date | null; grant_ids: string[] }
+/** Live OAuth grants hanging off browser sessions, keyed by session id. Generic clients keep their client id as the label. */
+async function sessionApps(c: Reader, sids: string[]) {
+  const map = new Map<string, SessionApp[]>()
+  if (!sids.length) return map
+  const { rows } = await c.query<SessionApp & { session_id: string }>(`
+    select x.session_id, coalesce(a.app,x.client_id) id,
+      coalesce(a.display_name_override,a.manifest->>'display_name',a.app,x.client_id) title,
+      x.client_id, max(x.expires_at) expires_at, array_agg(x.grant_id order by x.grant_id) grant_ids
+    from (
+      select id grant_id, "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at from "oauthRefreshToken"
+      where "sessionId" = any($1::text[]) and revoked is null and ("expiresAt" is null or "expiresAt" > now())
+      union all
+      select id grant_id, "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at from "oauthAccessToken"
+      where "sessionId" = any($1::text[]) and revoked is null and ("expiresAt" is null or "expiresAt" > now())
+    ) x
+    left join acl_app a on a.client_id = x.client_id
+    group by x.session_id, x.client_id, a.app, a.display_name_override, a.manifest
+    order by x.session_id, title`, [sids])
+  for (const row of rows) {
+    const { session_id, ...app } = row
+    map.set(session_id, [...(map.get(session_id) ?? []), app])
+  }
+  return map
+}
+
+/** The one console path that ends a browser session by row id. `userId` is present only on the older per-user URL;
+ *  the platform sessions page reaches the same checks with the session id alone. */
+async function revokeSession(actor: string, operatorSid: string, userId: string | null, sid: string, method: unknown, code: unknown, expectedInput: unknown) {
+  if (expectedInput !== undefined && (!Array.isArray(expectedInput) || expectedInput.length > 200
+    || expectedInput.some((id) => typeof id !== "string" || id.length < 1 || id.length > 128))) return err(400, "invalid_request")
+  const expected = expectedInput === undefined ? null : [...expectedInput as string[]].sort()
+  // Capability first: without it every target answers the same 403, so session ids cannot be probed (r2 N1).
+  if (!await readSnapshot(async (c) => (await platformPermissions(actor, c)).includes("auth:session:revoke"))) return err(403, "forbidden")
+  const inspect = async (c: Reader) => {
+    const params = userId ? [sid, userId] : [sid]
+    const { rows: [row] } = await c.query<{ token: string; user_id: string }>(
+      `select token,"userId" user_id from session where id=$1${userId ? ` and "userId"=$2` : ""} and "expiresAt">clock_timestamp()`, params)
+    if (!row) return err(404, "not_found")
+    if (actor === row.user_id) return err(409, "current")
+    if (hasStaffRole((await pinnedRole(c, row.user_id))?.role ?? "")) return err(403, "protected_user")
+    const apps = (await sessionApps(c, [sid])).get(sid) ?? []
+    const grants = apps.flatMap((app) => app.grant_ids).sort()
+    if (expected && (expected.length !== grants.length || expected.some((id, index) => id !== grants[index]))) return err(409, "session_changed")
+    return { row, apps }
+  }
+  // Existence, freshness, ownership, staff protection and the shown grant set are all refusals of the target, so they
+  // are decided before a code or one of the operator's five attempts is spent. The locked recheck below catches a race.
+  await readSnapshot(inspect)
+  const verify = await stepUp(actor, operatorSid, "auth:session:revoke", method, code)
+  const target = await transaction(async (c) => {
+    await verify(c)
+    const current = await inspect(c)
+    // CONSOLE §2 row 8 is stricter than the provider default: offline_access belongs to the browser session here.
+    // Mark the refresh rows before deletion nulls their sessionId; the provider delete hook handles access rows.
+    await c.query(`update "oauthRefreshToken" set revoked=clock_timestamp() where "sessionId"=$1 and revoked is null`, [sid])
+    // The intent commits with the proof spend, so a provider delete whose outcome row is lost still leaves a durable
+    // trace: an end_requested with no ended/end_failed after it reads as "outcome unknown".
+    await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.end_requested",
+      JSON.stringify({ sessionId: sid, userId: current.row.user_id, apps: current.apps.map((app) => app.id) })])
+    return current
+  })
+  const detail = { sessionId: sid, userId: target.row.user_id, apps: target.apps.map((app) => app.id) }
+  const ended = await endSessions([target.row.token])
+  if (!ended.ok) {
+    await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.end_failed", JSON.stringify(detail)])
+    return err(502, "end_failed")
+  }
+  // The provider delete performs network I/O and cannot join the ACL transaction, so the truthful success row follows it.
+  await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.ended", JSON.stringify(detail)])
+  return reply({ ok: true, failed: 0 })
 }
 async function policyAdmin(user: string, org: string, c: Reader) {
   if (!await activeUser(user,c)) return err(403,"forbidden")
@@ -347,8 +436,9 @@ async function consumer(r: Request, parts: string[], u: URL) {
 }
 
 /** The engine actions that carry a step-up code: adding a user, ending a session, the developer toggle, suspend and reactivate. */
-const stepUpRoute = (method: string, p: string[]) => p[0] === "users" && ((method === "POST" && (p.length === 1 || (p.length === 4 && p[2] === "sessions")))
-  || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer"))))
+const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((method === "POST" && (p.length === 1 || (p.length === 4 && p[2] === "sessions")))
+  || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer")))))
+  || (p[0] === "sessions" && method === "POST" && p.length === 3 && p[2] === "end")
 
 export async function engine(r: Request) {
   const cookies: string[] = []
@@ -480,19 +570,77 @@ export async function engine(r: Request) {
           return err(404,"not_found")
         })
       }
+      if (p[0] === "sessions" && p.length === 1 && r.method === "GET") {
+        return readSnapshot(async (c) => {
+          if (!await platformCapability(s.userId,"auth:session:read",c)) return err(403,"forbidden")
+          const after = u.searchParams.get("after")
+          let created: string | null = null, afterId: string | null = null
+          if (after !== null) {
+            try {
+              if (after.length > 200 || !/^[A-Za-z0-9_-]+$/.test(after)) throw new Error()
+              const text = Buffer.from(after,"base64url").toString("utf8")
+              if (Buffer.from(text,"utf8").toString("base64url") !== after) throw new Error()
+              const parsed = JSON.parse(text)
+              if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || typeof parsed[1] !== "string"
+                || !validInstantUs(parsed[0]) || !ID.test(parsed[1])) throw new Error()
+              ;[created,afterId] = parsed
+            } catch { return err(400,"invalid_cursor") }
+          }
+          const pii = await platformCapability(s.userId,"auth:audit.pii:read",c)
+          const params = created ? [created,afterId] : []
+          const where = created ? ` and (s."createdAt" < $1::timestamptz or (s."createdAt" = $1::timestamptz and s.id < $2))` : ""
+          const { rows } = await c.query<any>(`
+            select s.id, s."userId" user_id, u.name user_name,
+              to_char((s."createdAt" at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') created_key, s."createdAt" created_at, s."expiresAt" expires_at
+              ${pii ? `,s."ipAddress" ip_address, s."userAgent" user_agent` : ""}
+            from session s join "user" u on u.id = s."userId"
+            where s."expiresAt" > now()${where}
+            order by s."createdAt" desc, s.id desc limit 51`, params)
+          const page = rows.slice(0,50)
+          const next = rows.length > 50 ? Buffer.from(JSON.stringify([page[49]!.created_key,page[49]!.id])).toString("base64url") : null
+          const apps = await sessionApps(c,page.map((row) => row.id))
+          const pin = await platformOrgId(c)
+          const staff = pin && page.length ? (await c.query<{ userId: string; role: string }>(
+            `select "userId",role from member where "organizationId"=$1 and "userId" = any($2::text[])`,
+            [pin,page.map((row) => row.user_id)])).rows : []
+          const protectedUsers = new Set([s.userId,...staff.filter((row) => hasStaffRole(row.role)).map((row) => row.userId)])
+          return reply({ items: page.map((row) => {
+            const item: any = { id: row.id, user: { id: row.user_id, name: row.user_name }, created_at: row.created_at,
+              expires_at: row.expires_at, apps: apps.get(row.id) ?? [], protected_user: protectedUsers.has(row.user_id), current: row.id === s.id }
+            if (pii) { item.ip_address = row.ip_address ?? null; item.user_agent = row.user_agent ?? null }
+            return item
+          }), next, pii })
+        })
+      }
+      if (p[0] === "sessions" && p.length === 2 && r.method === "GET") {
+        const [,sid] = p
+        if (!sid || !ID.test(sid)) return err(400,"invalid_request")
+        return readSnapshot(async (c) => {
+          if (!await platformCapability(s.userId,"auth:session:read",c)) return err(403,"forbidden")
+          const pii = await platformCapability(s.userId,"auth:audit.pii:read",c)
+          const row = (await c.query<any>(`select s.id,s."userId" user_id,u.name user_name,s."createdAt" created_at,s."expiresAt" expires_at
+            ${pii ? `,s."ipAddress" ip_address, s."userAgent" user_agent` : ""}
+            from session s join "user" u on u.id=s."userId" where s.id=$1 and s."expiresAt">now()`, [sid])).rows[0]
+          if (!row) return err(404,"not_found")
+          const apps = (await sessionApps(c,[sid])).get(sid) ?? []
+          const pin = await platformOrgId(c)
+          const staffRole = pin ? (await c.query<{role: string}>(`select role from member where "organizationId"=$1 and "userId"=$2 limit 2`,[pin,row.user_id])).rows : []
+          if (staffRole.length > 1) return err(409,"ambiguous_platform_membership")
+          const item: any = { id: row.id, user: { id: row.user_id, name: row.user_name }, created_at: row.created_at, expires_at: row.expires_at,
+            apps, protected_user: row.user_id===s.userId || hasStaffRole(staffRole[0]?.role ?? ""), current: row.id === s.id }
+          if (pii) { item.ip_address = row.ip_address ?? null; item.user_agent = row.user_agent ?? null }
+          return reply(item)
+        })
+      }
+      if (p[0] === "sessions" && p.length === 3 && p[2] === "end" && r.method === "POST") {
+        const [,sid] = p
+        if (!sid || !ID.test(sid) || Object.keys(b).some((k) => !["method","code","expected"].includes(k))) return err(400,"invalid_request")
+        return revokeSession(s.userId, s.id, null, sid, b.method, b.code, b.expected)
+      }
       if (p[0] === "users" && p.length === 4 && p[2] === "sessions" && r.method === "POST") {
         const [,id,,sid] = p
         if (!id || !sid || !ID.test(id) || !ID.test(sid) || Object.keys(b).some((k) => !["method","code"].includes(k))) return err(400,"invalid_request")
-        const actor = s.userId
-        const verify = await stepUp(actor,s.id,"auth:session:revoke",b.method,b.code)
-        const token = await transaction(async (c) => {
-          await verify(c)
-          if (actor===id || hasStaffRole((await pinnedRole(c,id))?.role ?? "")) return err(403,"protected_user")
-          const {rows:[target]} = await c.query<{token: string}>(`select token from session where id=$1 and "userId"=$2`,[sid,id])
-          if (!target) return err(404,"not_found")
-          return target.token
-        })
-        return reply(await endSessions([token]))
+        return revokeSession(s.userId, s.id, id, sid, b.method, b.code, undefined)
       }
       if (p[0] === "users" && p.length === 3 && p[2] === "developer" && r.method === "PATCH") {
         const id = p[1], actor = s.userId
@@ -540,7 +688,7 @@ export async function engine(r: Request) {
           if (!item) return err(404,"not_found")
           if (isUser) {
             const memberships = (await c.query(`select o.id,o.name,m.role from member m join organization o on o.id=m."organizationId" where m."userId"=$1 order by o.name,o.id limit 101`,[id])).rows
-            const sessions = await platformCapability(actor,"auth:session:read",c) ? (await c.query(`select id,"createdAt" created_at,"expiresAt" expires_at from session where "userId"=$1 and "expiresAt">now() order by "expiresAt" desc limit 50`,[id])).rows : null
+            const sessions = await platformCapability(s.userId,"auth:session:read",c) ? (await c.query(`select id,"createdAt" created_at,"expiresAt" expires_at from session where "userId"=$1 and "expiresAt">now() order by "expiresAt" desc limit 50`,[id])).rows : null
             const staffRole = (await pinnedRole(c,id))?.role ?? ""
             const protected_user = id===actor || hasStaffRole(staffRole)
             return reply({ ...item, protected_user, developer: roleTokens(staffRole).some((role)=>role==="platform_developer"),

@@ -7133,3 +7133,278 @@ describe("F1B org members", () => {
     expect(await q(`select id from member where "organizationId"=$1`, [solo])).toEqual([])
   })
 })
+
+describe("F3C sessions", () => {
+  test("platform sessions list, pre-step-up refusals, grant freshness, races and end failure are truthful", async () => {
+    const hex = randomBytes(4).toString("hex")
+    const host = A_HOST, pin = await ORG("noovoleum")
+    const operatorEmail = `raisal.f3c.${hex}@noovoleum.test`
+    const targetEmail = `budi.f3c.${hex}@nusantara.test`
+    const staffEmail = `devi.f3c.${hex}@noovoleum.test`
+    const operatorId = await cli("user", operatorEmail, "Raisal Wardana")
+    const targetId = await cli("user", targetEmail, "Budi Santoso")
+    const staffId = await cli("user", staffEmail, "Devi Lestari")
+    const orgSlug = `f3c-nusantara-${hex}`
+    const orgId = await cli("org", orgSlug, "Nusantara Sessions", targetEmail)
+    const operatorMember = await cli("member", "noovoleum", operatorEmail, "member")
+    const staffMember = await cli("member", "noovoleum", staffEmail, "member")
+    await qa(`update member set role='platform_admin' where id=$1`, [staffMember])
+    const ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    const ceilingObject = (extra: Record<string, string[]> = {}) => {
+      const grouped = Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([resource, rows]) => [resource, rows!.map((r) => r.action)]))
+      for (const [resource, actions] of Object.entries(extra)) grouped[resource] = [...new Set([...(grouped[resource] ?? []), ...actions])].sort()
+      return JSON.stringify(grouped)
+    }
+    const role = async (name: string) => qa(`update member set role=$2 where id=$1`, [operatorMember, name])
+    const write = (path: string, body: unknown, jar: Jar, method = "POST") => req(host, path, {
+      jar, method, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body),
+    })
+    const sessionList = async (jar: Jar, after = "") => {
+      const r = await req(host, `/v1/engine/sessions${after ? `?after=${encodeURIComponent(after)}` : ""}`, { jar })
+      expect(r.status).toBe(200)
+      return await r.json() as { items: any[]; next: string | null; pii: boolean }
+    }
+    const findInPages = async (jar: Jar, id: string) => {
+      for (let after = "", pages = 0; pages < 4; pages++) {
+        const page = await sessionList(jar, after)
+        const row = page.items.find((item) => item.id === id)
+        if (row) return { row, page }
+        if (!page.next) break
+        after = page.next
+      }
+      return { row: undefined, page: undefined }
+    }
+    const auditRows = (what = "session.ended", sessionId = "") => q<any>(`select actor,what,detail from acl_audit where what=$1 and detail->>'sessionId'=$2 order by at`, [what, sessionId])
+    const liveGrantIds = async (sessionId: string) => (await q<{ id: string }>(`
+      select id from "oauthRefreshToken" where "sessionId"=$1 and revoked is null and ("expiresAt" is null or "expiresAt">now())
+      union all
+      select id from "oauthAccessToken" where "sessionId"=$1 and revoked is null and ("expiresAt" is null or "expiresAt">now())`, [sessionId])).map((row) => row.id).sort()
+    const stepRows = () => q<{ identifier: string; value: string }>(`select identifier,value from verification where identifier=$1 or starts_with(identifier,$2) order by identifier`, [`noov:step-up-attempt:${operatorId}`, `noov:step-up-used:${operatorId}:`])
+    const replayIds = () => q<{ identifier: string }>(`select identifier from verification where starts_with(identifier,$1) order by identifier`, [`noov:step-up-used:${operatorId}:`])
+    const latestRealSession = async (userId: string) => (await q<{ id: string }>(`select id from session where "userId"=$1 and id not like $2 order by "createdAt" desc,id desc limit 1`, [userId, `f3c-${hex}-%`]))[0]?.id
+    const signInNewSession = async (email: string, userId: string) => {
+      const before = (await q<{ id: string }>(`select id from session where "userId"=$1`, [userId])).map((row) => row.id)
+      await signIn(host, email)
+      const rows = await q<{ id: string }>(`select id from session where "userId"=$1 and not id=any($2::text[])`, [userId, before])
+      expect(rows).toHaveLength(1)
+      return rows[0]!.id
+    }
+    try {
+      await cli("ceiling", orgSlug, JSON.stringify({ "nexus:box": ["read"] }))
+      // Future-dated exact ties keep the keyset boundary inside fixture rows even when earlier proofs leave live sessions.
+      await qa(`insert into session(id,token,"userId","expiresAt","createdAt","updatedAt")
+        select 'f3c-'||$1||'-'||g, 'f3c-token-'||$1||'-'||g, $2, now()+interval '7 days',
+          now()+interval '1 hour', now()+interval '1 hour'
+        from generate_series(1,52) g`, [hex, targetId])
+      await qa(`insert into session(id,token,"userId","expiresAt","createdAt","updatedAt") values($1,$2,$3,now()-interval '1 hour',now()+interval '2 hours',now()+interval '2 hours')`,
+        [`f3c-expired-${hex}`, `f3c-expired-token-${hex}`, targetId])
+      expect((await q<{ n: number }>(`select count(distinct "createdAt")::int n from session where id like 'f3c-'||$1||'-%'`, [hex]))[0].n).toBe(1)
+      const targetJar = await signIn(host, targetEmail)
+      const issued = await login(targetJar, nexus, host)
+      const sid = decodeJwt(issued.id_token).sid as string
+      expect(sid).toBeTruthy()
+      await qa(`update session set "ipAddress"=$2,"userAgent"=$3 where id=$1`, [sid, "203.0.113.8", "F3C proof browser"])
+      await signIn(host, staffEmail)
+      const staffSid = await latestRealSession(staffId)
+      expect(staffSid).toBeTruthy()
+
+      const operatorJar = await signIn(host, operatorEmail)
+      const beforeRole = await req(host, "/v1/engine/sessions", { jar: operatorJar })
+      expect([beforeRole.status, (await beforeRole.json()).code]).toEqual([403, "forbidden"])
+      const enroll = await write("/api/auth/two-factor/enable", { password: PW }, operatorJar)
+      expect(enroll.status).toBe(200)
+      const enrollment = await enroll.json()
+      const encoded = new URL(enrollment.totpURI).searchParams.get("secret")!
+      const key = Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
+      const totp = (period = Math.floor(Date.now() / 30_000)) => {
+        const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+        const digest = createHmac("sha1", key).update(counter).digest()
+        return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+      }
+      const usedCodes = new Set<string>()
+      // The accepted window holds three codes; a proof needing more waits for the next period instead of failing.
+      const freshCode = async (): Promise<string> => {
+        for (let tries = 0; tries < 3; tries++) {
+          const period = Math.floor(Date.now() / 30_000)
+          for (const offset of [0, 1, -1]) {
+            const candidate = totp(period + offset)
+            if (!usedCodes.has(candidate)) {
+              usedCodes.add(candidate)
+              return candidate
+            }
+          }
+          await Bun.sleep(30_000 - (Date.now() % 30_000) + 250)
+        }
+        throw new Error("no unused TOTP code in the accepted window")
+      }
+      const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+      const verified = await req(host, "/api/auth/two-factor/verify-totp", {
+        jar: operatorJar, method: "POST", headers: { ...json(0), origin: `http://${host}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code: totp() }),
+      })
+      expect(verified.status).toBe(200)
+      const ownSid = await latestRealSession(operatorId)
+      expect(ownSid).toBeTruthy()
+      await cli("ceiling", "noovoleum", ceilingObject({ "auth:session": ["read", "revoke"], "auth:audit.pii": ["read"] }))
+      await role("platform_admin")
+
+      const badCursor = await req(host, "/v1/engine/sessions?after=not-a-cursor", { jar: operatorJar })
+      expect([badCursor.status, (await badCursor.json()).code]).toEqual([400, "invalid_cursor"])
+      const first = await sessionList(operatorJar)
+      expect(first.pii).toBe(false)
+      expect(first.items).toHaveLength(50)
+      expect(first.items.some((row) => row.id === `f3c-expired-${hex}`)).toBe(false)
+      expect(first.next).toBeTruthy()
+      const second = await sessionList(operatorJar, first.next!)
+      expect(second.items.length).toBeGreaterThan(0)
+      const ids = new Set(first.items.map((row) => row.id))
+      expect(second.items.some((row) => ids.has(row.id))).toBe(false)
+      // No omissions at the keyset boundary either: both pages together hold exactly the 52 tied fixture rows.
+      const fixtureIds = [...first.items, ...second.items].map((row) => row.id).filter((id) => id.startsWith(`f3c-${hex}-`)).sort()
+      expect(fixtureIds).toEqual(Array.from({ length: 52 }, (_, g) => `f3c-${hex}-${g + 1}`).sort())
+      const newer = (a: any, b: any) => new Date(a.created_at) > new Date(b.created_at) ||
+        (new Date(a.created_at).getTime() === new Date(b.created_at).getTime() && a.id > b.id)
+      expect(newer(first.items.at(-1), second.items[0]) || first.items.at(-1).id === second.items[0].id).toBe(true)
+      expect(first.items.at(-1).created_at).toBe(second.items[0].created_at) // the fixture boundary is an exact timestamp tie
+      const hiddenResult = findInPages(operatorJar, sid)
+      const { row: hidden, page: hiddenPage } = await hiddenResult
+      expect(hidden).toBeTruthy()
+      expect(hiddenPage.pii).toBe(false)
+      expect(hidden.user).toMatchObject({ id: targetId, name: "Budi Santoso" })
+      expect(hidden.user).not.toHaveProperty("email")
+      expect(hidden).not.toHaveProperty("ip_address")
+      expect(hidden).not.toHaveProperty("user_agent")
+      expect(hidden.protected_user).toBe(false)
+      expect(hidden.current).toBe(false)
+      expect(hidden.apps).toEqual(expect.arrayContaining([expect.objectContaining({ id: "nexus" })]))
+      const refreshGrantIds = (await q<{ id: string }>(`select id from "oauthRefreshToken" where "sessionId"=$1`, [sid])).map((row) => row.id)
+      expect(refreshGrantIds.length).toBeGreaterThan(0)
+      const ownRow = (await findInPages(operatorJar, ownSid!)).row
+      expect(ownRow).toMatchObject({ current: true, protected_user: true })
+      const staffRow = (await findInPages(operatorJar, staffSid!)).row
+      expect(staffRow).toMatchObject({ current: false, protected_user: true })
+
+      await role("platform_security")
+      const { row: shown, page: shownPage } = await findInPages(operatorJar, sid)
+      expect(shownPage.pii).toBe(true)
+      expect(shown).toMatchObject({ ip_address: "203.0.113.8", user_agent: "F3C proof browser" })
+
+      const end = (body: unknown, sessionId = sid) => write(`/v1/engine/sessions/${sessionId}/end`, body, operatorJar)
+      await role("platform_auditor")
+      // Without auth:session:revoke a live, missing or staff target all answer the same 403: ids cannot be probed.
+      for (const target of [sid, `f3c-missing-${hex}`, staffSid!]) {
+        const incapable = await end({ method: "totp", code: "000000", expected: [] }, target)
+        expect([incapable.status, (await incapable.json()).code]).toEqual([403, "forbidden"])
+      }
+      await role("platform_admin")
+      const noStepUp = await end({})
+      expect([noStepUp.status, (await noStepUp.json()).code]).toEqual([403, "step_up_required"])
+      expect(await auditRows("session.ended", sid)).toEqual([])
+
+      const code = await freshCode()
+      const untouched = await stepRows()
+      const stale = await end({ method: "totp", code }, `f3c-missing-${hex}`)
+      expect([stale.status, (await stale.json()).code]).toEqual([404, "not_found"])
+      const changed = await end({ method: "totp", code, expected: [`f3c-stale-grant-${hex}`] })
+      expect([changed.status, (await changed.json()).code]).toEqual([409, "session_changed"])
+      const invalid = await end({ method: "totp", code, extra: true })
+      expect([invalid.status, (await invalid.json()).code]).toEqual([400, "invalid_request"])
+      // Every target/input refusal above was evaluated before step-up: no attempt or proof was spent, so this code still works.
+      expect(await stepRows()).toEqual(untouched)
+      const done = await end({ method: "totp", code, expected: await liveGrantIds(sid) })
+      expect(done.status).toBe(200)
+      expect(await done.json()).toEqual({ ok: true, failed: 0 })
+      expect((await req(host, "/v1/me", { jar: targetJar })).status).toBe(401)
+      expect(await q(`select id from session where id=$1`, [sid])).toEqual([])
+      expect((await token(nexus, { grant_type: "refresh_token", refresh_token: issued.refresh_token, resource: AUD })).body.error).toBe("invalid_grant")
+      expect(await q(`select id from "oauthRefreshToken" where id=any($1::text[]) and revoked is not null`, [refreshGrantIds])).toHaveLength(refreshGrantIds.length)
+      expect(await auditRows("session.end_requested", sid)).toHaveLength(1)
+      const rows = await auditRows("session.ended", sid)
+      expect(rows).toHaveLength(1)
+      expect(rows[0].actor).toBe(`user:${operatorId}`)
+      expect(rows[0].detail).toMatchObject({ userId: targetId, sessionId: sid })
+      expect(rows[0].detail.apps).toContain("nexus")
+
+      for (const [sessionId, status, codeName] of [[ownSid!, 409, "current"], [staffSid!, 403, "protected_user"]] as const) {
+        const before = await stepRows()
+        const refused = await end({ method: "totp", code: "000000" }, sessionId)
+        expect([refused.status, (await refused.json()).code]).toEqual([status, codeName])
+        expect(await stepRows()).toEqual(before)
+      }
+
+      const raceSid = await signInNewSession(targetEmail, targetId)
+      const raceFn = `noov_f3c_race_${hex}`
+      await qa(`create or replace function ${raceFn}() returns trigger language plpgsql as $race$
+        begin
+          update session set "expiresAt"=clock_timestamp()-interval '1 second' where id='${raceSid}';
+          return null;
+        end
+      $race$`)
+      await qa(`create trigger ${raceFn} after insert or update on verification for each row execute function ${raceFn}()`)
+      try {
+        const beforeReplays = await replayIds()
+        const raced = await end({ method: "totp", code: await freshCode() }, raceSid!)
+        expect([raced.status, (await raced.json()).code]).toEqual([404, "not_found"])
+        // The outer transaction rolled back after the locked recheck: the verified proof itself was not spent.
+        expect(await replayIds()).toEqual(beforeReplays)
+        expect(await auditRows("session.ended", raceSid!)).toEqual([])
+      } finally {
+        await qa(`drop trigger if exists ${raceFn} on verification`).catch(() => {})
+        await qa(`drop function if exists ${raceFn}()`).catch(() => {})
+      }
+
+      const failSid = await signInNewSession(targetEmail, targetId)
+      const failFn = `noov_f3c_fail_${hex}`
+      await qa(`create or replace function ${failFn}() returns trigger language plpgsql as $fail$
+        begin
+          raise exception 'f3c-delete-blocked';
+        end
+      $fail$`)
+      await qa(`create trigger ${failFn} before delete on session for each row when (old.id='${failSid}') execute function ${failFn}()`)
+      try {
+        const failed = await end({ method: "totp", code: await freshCode() }, failSid!)
+        expect([failed.status, (await failed.json()).code]).toEqual([502, "end_failed"])
+        expect((await q<{ id: string }>(`select id from session where id=$1`, [failSid])).length).toBe(1)
+        expect(await auditRows("session.ended", failSid!)).toEqual([])
+        const failures = await auditRows("session.end_failed", failSid!)
+        expect(failures).toHaveLength(1)
+        expect(failures[0].actor).toBe(`user:${operatorId}`)
+        expect(failures[0].detail).toMatchObject({ userId: targetId, sessionId: failSid })
+        // Provider error text is never persisted (it can carry query or credential fragments).
+        expect(JSON.stringify(failures[0].detail)).not.toContain("f3c-delete-blocked")
+        expect(await auditRows("session.end_requested", failSid!)).toHaveLength(1)
+      } finally {
+        await qa(`drop trigger if exists ${failFn} on session`).catch(() => {})
+        await qa(`drop function if exists ${failFn}()`).catch(() => {})
+      }
+
+      // The ended row is lost after the provider deleted the session: the intent row committed with the spend survives.
+      const lostSid = await signInNewSession(targetEmail, targetId)
+      const lostFn = `noov_f3c_lost_${hex}`
+      await qa(`create or replace function ${lostFn}() returns trigger language plpgsql as $lost$
+        begin
+          raise exception 'f3c-audit-lost';
+        end
+      $lost$`)
+      await qa(`create trigger ${lostFn} before insert on acl_audit for each row
+        when (new.what='session.ended' and new.detail->>'sessionId'='${lostSid}') execute function ${lostFn}()`)
+      try {
+        const lost = await end({ method: "totp", code: await freshCode() }, lostSid!)
+        expect(lost.status).toBeGreaterThanOrEqual(500)
+        expect(await q(`select id from session where id=$1`, [lostSid])).toEqual([])
+        expect(await auditRows("session.ended", lostSid!)).toEqual([])
+        const intent = await auditRows("session.end_requested", lostSid!)
+        expect(intent).toHaveLength(1)
+        expect(intent[0].actor).toBe(`user:${operatorId}`)
+      } finally {
+        await qa(`drop trigger if exists ${lostFn} on acl_audit`).catch(() => {})
+        await qa(`drop function if exists ${lostFn}()`).catch(() => {})
+      }
+    } finally {
+      await q(`delete from verification where identifier=$1 or starts_with(identifier,$2)`, [`noov:step-up-attempt:${operatorId}`, `noov:step-up-used:${operatorId}:`])
+      await qa(`delete from member where id=any($1::text[])`, [[operatorMember, staffMember]]).catch(() => {})
+      await qa(`delete from member where "organizationId"=$1`, [orgId]).catch(() => {})
+      await qa(`delete from organization where id=$1`, [orgId]).catch(() => {})
+      await cli("ceiling", "noovoleum", ceilingObject())
+    }
+  }, 180_000)
+})
