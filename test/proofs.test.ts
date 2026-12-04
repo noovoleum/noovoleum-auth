@@ -5823,8 +5823,10 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
         return new URL(cb.headers.get("location")!, `http://${A_HOST}`)
       }
       const ownerOf = () => q<{ userId: string }>(`select "userId" from account where "providerId"='authentik' and "accountId"=$1`, [sub])
-      const accountRow = () => q<{ email: string; name: string; emailVerified: boolean }>(`select email, name, "emailVerified" from "user" where id=$1`, [holder.id])
+      const accountRow = (id = holder.id) => q<{ email: string; name: string; emailVerified: boolean }>(`select email, name, "emailVerified" from "user" where id=$1`, [id])
       const verified = async (id: string) => (await q<{ emailVerified: boolean }>(`select "emailVerified" from "user" where id=$1`, [id]))[0]?.emailVerified
+      /** Rows in the three tables a sign-in can write; equal before and after a refusal that writes nothing. */
+      const rows = async () => (await q<{ n: number }>(`select ((select count(*) from "user") + (select count(*) from account) + (select count(*) from session))::int as n`))[0]?.n
       expect(await verified(holder.id)).toBe(false)
 
       // 1. Account security's Link: signed in, the IdP asserts this account's address as verified. The link row verifies the
@@ -5860,6 +5862,8 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       expect(signInStart.status).toBe(200)
       const signedIn = await back(fresh, new URL((await signInStart.json()).url))
       expect([signedIn.pathname, signedIn.search]).toEqual(["/", ""])
+      // The cookie the browser was given works on the next request.
+      expect(((await (await req(A_HOST, "/v1/me", { jar: fresh })).json()) as { user: { email: string } }).user.email).toBe(holder.email)
       // Two sessions for the account now: the password one, and this one, which the first IdP return issued.
       expect(await sessions(holder.id)).toHaveLength(2)
       expect((await sessions(holder.id))[0]?.authMethod).toBeNull()
@@ -5880,11 +5884,13 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       //    the address.
       const freshAddress = `sso-first-${randomBytes(3).toString("hex")}@agrinas.test`
       Object.assign(profile, { sub: "sso-first-login", email: freshAddress, verified: false, name: "First login name" })
+      const before = await rows()
       const refusedJar: Jar = {}
       const refusedStart = await post("/sign-in/social", { provider: "authentik", callbackURL: "/", errorCallbackURL: "/sign-in" }, refusedJar)
       const refused = await back(refusedJar, new URL((await refusedStart.json()).url))
       expect([refused.pathname, refused.searchParams.get("error")]).toEqual(["/sign-in", "email_not_verified"])
       expect(await q(`select id from "user" where email=$1`, [freshAddress])).toEqual([])
+      expect(await rows()).toBe(before)
       // 6. The same identity, its address now asserted as verified: the first login creates the account with the IdP's own
       //    name and address, verified, and a session.
       profile.verified = true
@@ -5894,6 +5900,31 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       expect([first.pathname, first.search]).toEqual(["/", ""])
       expect(await q(`select name, "emailVerified" from "user" where email=$1`, [freshAddress])).toEqual([{ name: "First login name", emailVerified: true }])
       expect(await sessions((await q<{ id: string }>(`select id from "user" where email=$1`, [freshAddress]))[0]!.id)).toHaveLength(1)
+
+      // 7. Pinned, not fixed: a staff link that predates the database rule, on an account whose address is not verified here.
+      //    The rule fires when the link row is written, so it does not apply to that row. Better Auth stores the verified flag
+      //    on the next sign-in at which the IdP asserts the address, and checks the copy it loaded before
+      //    (oauth2/link-account.mjs:277, :365): that sign-in is refused and the one after it signs in. The rows are not
+      //    backfilled; a link row alone does not show that the IdP asserted the address.
+      const old = await mkUser("sso-link-old")
+      await qa(`update "user" set "emailVerified" = true where id = $1`, [old.id])
+      await qa(`insert into account (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") values ($1, $2, 'authentik', $3, now(), now())`,
+        [randomBytes(8).toString("hex"), "sso-link-old", old.id])
+      await qa(`update "user" set "emailVerified" = false where id = $1`, [old.id])
+      expect(await verified(old.id)).toBe(false)
+      Object.assign(profile, { sub: "sso-link-old", email: old.email, verified: true, name: "Upstream name" })
+      const onceJar: Jar = {}
+      const onceStart = await post("/sign-in/social", { provider: "authentik", callbackURL: "/", errorCallbackURL: "/sign-in" }, onceJar)
+      const once = await back(onceJar, new URL((await onceStart.json()).url))
+      expect([once.pathname, once.searchParams.get("error")]).toEqual(["/sign-in", "email_not_verified"])
+      expect(await verified(old.id)).toBe(true)
+      expect(await sessions(old.id)).toHaveLength(0)
+      const againJar: Jar = {}
+      const againStart = await post("/sign-in/social", { provider: "authentik", callbackURL: "/" }, againJar)
+      const again = await back(againJar, new URL((await againStart.json()).url))
+      expect([again.pathname, again.search]).toEqual(["/", ""])
+      expect(await sessions(old.id)).toHaveLength(1)
+      expect(await accountRow(old.id)).toEqual([{ email: old.email, name: "P24 sso-link-old", emailVerified: true }])
     } finally { reqBase = BASE; sso.kill(); up.stop(true) }
   })
 })

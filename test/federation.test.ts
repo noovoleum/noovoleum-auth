@@ -87,7 +87,7 @@ test("a signed-in user links the staff SSO identity explicitly, and only with a 
   expect(f.calls).toEqual(["create"])
 })
 
-test("an explicit link writes nothing on the account, for the staff IdP and for Google, even when the address is not verified here yet", async () => {
+test("an explicit link makes no write of its own on the account, for the staff IdP and for Google, even when the address is not verified here yet", async () => {
   // A rule in the database verifies the address with the staff IdP's link row itself (engine-store.ts, noov_sso_link_verifies);
   // the proof against a real server covers it. The hook must not: a write here would hold for a link Better Auth refuses.
   const f = fixture({ ...user, emailVerified: false }), link = { userId: user.id, email: user.email }
@@ -100,16 +100,25 @@ test("an explicit link writes nothing on the account, for the staff IdP and for 
     createAuthCookie: () => ({ name: "state", attributes: {} }),
   })
   f.ctx.context.internalAdapter.createVerificationValue = async (value: unknown) => value
+  // Another address, or one the IdP does not assert as verified: Better Auth refuses, and nothing is written, neither a row
+  // nor any call on the adapter.
+  const refused = async (account: { providerId: string; accountId: string }, userInfo: typeof user) => {
+    const calls = f.calls.length, rows = structuredClone(f.accounts)
+    expect((await linkOAuth(f.ctx, { link, userInfo, account, profile: {} })).linked).toBe(false)
+    expect(f.calls).toHaveLength(calls)
+    expect(f.accounts).toEqual(rows)
+  }
   await runWithRequestState(new WeakMap(), async () => {
     await generateState(f.ctx, { link })
     for (const providerId of ["authentik", "google"]) {
       const account = { providerId, accountId: `${providerId}-sub` }
       expect(await linkOAuth(f.ctx, { link, userInfo: { ...user, id: `${providerId}-upstream-id` }, account, profile: {} })).toEqual({ linked: true })
-      // Another address, or one the IdP does not assert as verified: Better Auth refuses, and nothing is written either way.
-      expect((await linkOAuth(f.ctx, { link, userInfo: { ...user, email: "other@noovoleum.test" }, account, profile: {} })).linked).toBe(false)
-      expect((await linkOAuth(f.ctx, { link, userInfo: { ...user, emailVerified: false }, account, profile: {} })).linked).toBe(false)
+      await refused(account, { ...user, email: "other@noovoleum.test" })
+      await refused(account, { ...user, emailVerified: false })
     }
   })
+  // The link's own row, twice, and nothing on the user.
+  expect(f.calls).toEqual(["create", "create"])
   expect(updates).toEqual([])
 })
 
