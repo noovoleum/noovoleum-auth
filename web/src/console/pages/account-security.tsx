@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
-import { Fingerprint } from "lucide-react"
+import { Building2, Fingerprint } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { PageHeader, useMe } from "../shell"
@@ -26,14 +26,15 @@ const bind = async (codes: string[]) => {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")
 }
 
-/** Sign-in methods: link Google / Microsoft (same email, signed in) and add passkeys. Linked methods are the only
- *  way those providers can sign in; they never create an account. */
+/** Sign-in methods: link SSO, Google or Microsoft (same email, signed in) and add passkeys. Google and Microsoft sign in
+ *  linked accounts only; an account that already exists can sign in with SSO only once it is linked here. */
 function SignInMethods() {
   const meta = useAtomValue(metaAtom)
   const social = AsyncResult.isSuccess(meta) ? meta.value.social ?? [] : []
+  const sso = AsyncResult.isSuccess(meta) && meta.value.sso ? { id: meta.value.ssoProvider, label: "SSO", Mark: Building2 } : undefined
   const accounts = useQuery(linkedAccounts)
   const passkeys = useQuery({ queryKey: ["passkeys"], queryFn: () => call<{ id: string }[]>("/passkey/list-user-passkeys").then((a) => (Array.isArray(a) ? a : [])) })
-  // A failed Google/Microsoft link returns here with ?error=… (Better Auth's errorCallbackURL); say so once.
+  // A failed SSO/Google/Microsoft link returns here with ?error=… (Better Auth's errorCallbackURL); say so once.
   const [busy, setBusy] = useState(false), [done, setDone] = useState("")
   const [error, setError] = useState(() => {
     const code = new URLSearchParams(location.search).get("error")
@@ -47,21 +48,21 @@ function SignInMethods() {
     try { await f() } catch (e) { setError(e instanceof Error ? e.message : "Could not complete that.") } finally { setBusy(false) }
   }
   const linked = new Set(accounts.data?.map((a) => a.providerId))
+  const link = (provider: string) => run(async () => {
+    const r = await call<{ url?: string }>("/link-social", { provider, callbackURL: "/account/security", errorCallbackURL: "/account/security" })
+    if (r.url) location.href = r.url
+  })
   return <section className="max-w-lg space-y-3 rounded-lg border p-4">
     <h2 className="font-semibold">Sign-in methods</h2>
     <p className="text-sm text-muted-foreground">Your email code always works. Linked accounts must use the same email address as this account.</p>
     <ul className="divide-y rounded-md border">
-      {social.filter((id) => SOCIAL[id]).map((id) => {
-        const { label, Mark } = SOCIAL[id]!
-        return <li key={id} className="flex items-center gap-3 p-3 text-sm [&_svg]:size-4">
+      {[...(sso ? [sso] : []), ...social.filter((id) => SOCIAL[id]).map((id) => ({ id, ...SOCIAL[id]! }))].map(({ id, label, Mark }) => (
+        <li key={id} className="flex items-center gap-3 p-3 text-sm [&_svg]:size-4">
           <Mark /><span className="flex-1">{label}</span>
           {linked.has(id) ? <span className="text-muted-foreground">Linked</span>
-            : <Button size="sm" variant="outline" disabled={busy || accounts.isPending} onClick={() => run(async () => {
-              const r = await call<{ url?: string }>("/link-social", { provider: id, callbackURL: "/account/security", errorCallbackURL: "/account/security" })
-              if (r.url) location.href = r.url
-            })}>Link</Button>}
+            : <Button size="sm" variant="outline" disabled={busy || accounts.isPending} onClick={() => link(id)}>Link</Button>}
         </li>
-      })}
+      ))}
       <li className="flex items-center gap-3 p-3 text-sm">
         <Fingerprint className="size-4" /><span className="flex-1">Passkeys{passkeys.data?.length ? ` · ${passkeys.data.length} added` : ""}</span>
         {passkeySupported() && <Button size="sm" variant="outline" disabled={busy} onClick={() => run(async () => {

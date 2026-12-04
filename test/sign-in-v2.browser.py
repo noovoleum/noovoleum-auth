@@ -176,6 +176,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                                         "errorCallbackURL": "/sign-in?" + query, "loginHint": "raisal.wardana@noovoleum.com", "oauth_query": query}, request.value.post_data_json
                 expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
                 assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
+                # The provider refused this account: it exists here but is not linked to SSO. The page says so and where to
+                # link; only for that refusal and only in the tab that started SSO (the hint is taken when it is read).
+                page.goto(origin + "/sign-in?" + query + "&error=account_not_linked")
+                expect(page.get_by_text("That sign-in method isn't linked to this account yet.", exact=False)).to_be_visible()
+                expect(page.get_by_text("You can link SSO after you sign in", exact=False)).to_be_visible()
+                expect(page.get_by_text("You can link Google or Microsoft", exact=False)).to_have_count(0)
+                expect(page).to_have_url(origin + "/sign-in?" + query)
+                shot("sso-not-linked")
+                page.goto(origin + "/sign-in?" + query + "&error=account_not_linked")
+                expect(page.get_by_text("That sign-in method isn't available.", exact=False)).to_be_visible()
                 email.fill("devi@nusantara-energi.co.id")
                 expect(sso).to_have_count(0)
 

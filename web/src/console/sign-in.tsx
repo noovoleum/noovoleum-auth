@@ -57,6 +57,17 @@ export async function passkeyCredential(kind: "get" | "create", options: unknown
   return (cred as PublicKeyCredential).toJSON()
 }
 const NOT_AVAILABLE = "That sign-in method isn't available. Use your email instead. You can link Google or Microsoft after you sign in."
+// SSO is linked from Account security too; the message above would send the user past its row.
+const SSO_NOT_LINKED = "That sign-in method isn't linked to this account yet. Use your email instead. You can link SSO after you sign in, under Account security."
+// The method this tab left for, so the refusal that comes back can name the next step. Per tab: another tab's start is
+// not this page's. Taken when read; the provider's own return address is not touched (it may be a signed query).
+const PENDING_KEY = "noov.signin.pending"
+const pendingMethod = {
+  set(method: string) { try { sessionStorage.setItem(PENDING_KEY, method) } catch { /* storage blocked */ } },
+  take() {
+    try { const method = sessionStorage.getItem(PENDING_KEY); sessionStorage.removeItem(PENDING_KEY); return method } catch { return undefined }
+  },
+}
 
 // Saved profile: this browser only, never a credential. Choosing it starts that method again.
 type Method = "email" | "sso" | "google" | "microsoft"
@@ -176,10 +187,12 @@ export function SignIn() {
   useEffect(() => {
     const q = new URLSearchParams(location.search)
     if (!q.has("error")) return
+    const refused = q.get("error")
     q.delete("error"); q.delete("error_description")
     history.replaceState(null, "", `${location.pathname}${q.size ? `?${q}` : ""}${location.hash}`)
     setStep({ kind: "start" })
-    setError(NOT_AVAILABLE)
+    const fromSso = refused === "account_not_linked" && pendingMethod.take() === "sso"
+    setError(fromSso ? SSO_NOT_LINKED : NOT_AVAILABLE)
   }, [])
   useEffect(() => {
     const controller = new AbortController()
@@ -232,10 +245,12 @@ export function SignIn() {
     finish(result)
   })
   const startSso = (hint?: string) => run(async () => {
+    pendingMethod.set("sso")
     finish(await post("/sign-in/social", { provider: m?.ssoProvider ?? "authentik", callbackURL, errorCallbackURL, ...(hint && { loginHint: hint }) }))
   })
   const errorCallbackURL = `${location.pathname}${location.search}`
   const startSocial = (provider: string, remember = false) => run(async () => {
+    pendingMethod.set(provider)
     finish(await post("/sign-in/social", { provider, callbackURL, errorCallbackURL }, true, remember))
   })
   const startPasskey = () => run(async () => {

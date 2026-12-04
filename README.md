@@ -1,7 +1,7 @@
 # noovoleum-auth
 
 External identity provider for partner orgs (Agrinas, Bangchak, …). Better Auth + OAuth 2.1/OIDC provider plugin.
-Staff can also sign in via the "Noovoleum staff (SSO)" button, federated from Zitadel or Authentik (whichever is configured by env; Zitadel wins if both).
+Staff can also sign in with **Continue with SSO**, federated from Zitadel or Authentik (whichever is configured by env; Zitadel wins if both).
 
 Services (Nexus, Warden, ucoapp admin, …) are plain OIDC clients:
 - discovery: `$BETTER_AUTH_URL/api/auth/.well-known/openid-configuration` (also served at `/.well-known/openid-configuration`)
@@ -17,7 +17,7 @@ Services (Nexus, Warden, ucoapp admin, …) are plain OIDC clients:
 | `RESOURCES` | comma list of API audiences, e.g. `https://nexus-api.noovoleum.com` |
 | `TRUSTED_ORIGINS` | comma list of browser origins allowed to call the auth API |
 | `APP_DB_ROLE` / `RUN_MIGRATIONS` | runtime DB role granted DML only; `RUN_MIGRATIONS=0` when the server runs as it (`cli migrate` runs as the owner role) |
-| `ZITADEL_ISSUER`, `ZITADEL_CLIENT_ID`, `ZITADEL_CLIENT_SECRET` or `AUTHENTIK_ISSUER`, `AUTHENTIK_CLIENT_ID`, `AUTHENTIK_CLIENT_SECRET` | optional staff SSO (Zitadel takes precedence; issuer without id/secret fails boot) |
+| `ZITADEL_ISSUER`, `ZITADEL_CLIENT_ID`, `ZITADEL_CLIENT_SECRET` or `AUTHENTIK_ISSUER`, `AUTHENTIK_CLIENT_ID`, `AUTHENTIK_CLIENT_SECRET` | optional staff SSO (Zitadel takes precedence; issuer without id/secret fails boot). A first login creates the account when none exists. An account that already exists, for example one created by invite, is **not** merged by email match: sign in by email code once and link SSO under Account security. The IdP must assert a verified address (`email_verified`). Callback: `$BETTER_AUTH_URL/api/auth/callback/<provider>` |
 | `SSO_EMAIL_DOMAINS` | comma list of email domains that see **Continue with SSO** on sign-in (e.g. `noovoleum.com`); unset = shown for every address |
 | `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`, `MICROSOFT_CLIENT_ID`/`MICROSOFT_CLIENT_SECRET`/`MICROSOFT_TENANT_ID` | optional Google / Microsoft sign-in. Microsoft requires all three values and a single work or school Entra tenant GUID; shared and personal tenants are not supported. Each button appears only when configured. They never create an account. On first sign-in, they link to an existing account only when both sides verify the same email; Google must be authoritative for that address (Gmail or matching Workspace domain). Manual linking in Account security remains available. Callbacks: `$BETTER_AUTH_URL/api/auth/callback/google`, `/callback/microsoft` |
 | `AUTH_EMAIL_FROM` | verified SES sender (e.g. `noreply@auth.noovoleum.dev`) for sign-in codes, optional sign-in links, and email security confirmation. Needs `AWS_REGION` and a runtime role allowed `ses:SendEmail` from it. Unset disables email sign-in without falling back to a password. Keep SES click tracking off for sign-in links. |

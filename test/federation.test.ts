@@ -54,6 +54,31 @@ test("staff SSO cannot implicitly link an existing account", async () => {
   expect(f.calls).toEqual([])
 })
 
+test("a signed-in user links the staff SSO identity explicitly, and only with a provider-verified address", async () => {
+  const f = fixture(), link = { userId: user.id, email: user.email }
+  const previous = structuredClone(f.accounts[0])
+  const staff = { providerId: "authentik", accountId: "staff-sub" }
+  f.ctx.body = { callbackURL: "/account/security" }
+  f.ctx.setSignedCookie = async () => {}
+  Object.assign(f.ctx.context, {
+    oauthConfig: { storeStateStrategy: "database" }, secret: "fixture-only",
+    createAuthCookie: () => ({ name: "state", attributes: {} }),
+  })
+  f.ctx.context.internalAdapter.createVerificationValue = async (value: unknown) => value
+  await runWithRequestState(new WeakMap(), async () => {
+    await generateState(f.ctx, { link })
+    // An address the IdP has not verified links nothing: SSO is not a trusted provider, so Better Auth's own gate refuses.
+    const unverified = await linkOAuth(f.ctx, { link, userInfo: { ...user, emailVerified: false }, account: staff, profile: {} })
+    expect(unverified.linked).toBe(false)
+    expect(unverified).toMatchObject({ error: { code: "unable_to_link_account" } })
+    expect(f.accounts).toEqual([previous])
+    expect(f.calls).toEqual([])
+    expect(await linkOAuth(f.ctx, { link, userInfo: user, account: staff, profile: {} })).toEqual({ linked: true })
+  })
+  expect(f.accounts).toEqual([previous, expect.objectContaining({ ...staff, userId: user.id })])
+  expect(f.calls).toEqual(["create"])
+})
+
 test("explicit link preserves previous provider; different email and foreign subject refuse without writes", async () => {
   const f = fixture(), link = { userId: user.id, email: user.email }
   expect(await linkOAuthAccount(f.ctx, { link, userInfo: user, account, profile: {} })).toEqual({ linked: true })

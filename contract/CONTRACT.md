@@ -548,6 +548,8 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
    org attribute and plan-specific pool ceilings; `pending_review` stays available for platform
    admins to apply manually.
 7. Staff SSO (the configured staff IdP: Authentik, or Zitadel in dev) creates the account on first login, with no memberships.
+   An account that already exists is not merged by an email match: that user links SSO once from Account security, signed
+   in, with the same address asserted as verified by the IdP.
 8. `GET /v1/me/apps` returns `{id, title, href}[]` for the signed-in session. It lists active registered apps with an explicit HTTPS launch URL and at least one current effective permission for the user. No match returns `[]`. The launch URL is platform-managed (`auth:app:manage`) in Registered apps, separate from the OAuth audience, callback URLs and permission manifest. Clearing the URL hides the app from the launcher without changing app access. Each destination still enforces its own access.
 9. Account self-deletion (required by UU PDP) must exist before the public self-serve launch; it is
    designed separately.

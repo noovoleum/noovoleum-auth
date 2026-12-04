@@ -287,6 +287,24 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Linking didn't finish", exact=False)).to_have_count(0)
             setup = page.get_by_role("button", name="Set up authenticator", exact=True)
             expect(setup).to_be_enabled()
+            # SSO is linked from here too: one row for the configured staff IdP. Link goes to that provider with this page
+            # as the way back, and the row reads Linked once the account holds the provider.
+            links = []
+            page.route("**/api/auth/link-social", lambda r: (links.append(r.request.post_data_json), r.fulfill(json={"url": origin + "/provider/sso"})))
+            page.route("**/provider/sso", lambda r: r.fulfill(body="<title>At the provider</title>", content_type="text/html"))
+            sso_row = page.get_by_role("listitem").filter(has=page.get_by_text("SSO", exact=True))
+            shot("account-security-sso")
+            sso_row.get_by_role("button", name="Link", exact=True).click()
+            expect(page).to_have_url(origin + "/provider/sso")
+            assert links == [{"provider": "authentik", "callbackURL": "/account/security", "errorCallbackURL": "/account/security"}], links
+            page.route("**/api/auth/list-accounts", lambda r: r.fulfill(json=[{"providerId": "authentik"}]))
+            page.goto(origin + "/account/security")
+            expect(sso_row.get_by_text("Linked", exact=True)).to_be_visible()
+            expect(sso_row.get_by_role("button", name="Link", exact=True)).to_have_count(0)
+            shot("account-security-sso-linked")
+            page.unroute("**/api/auth/list-accounts")  # the enrolment below again sees an account that answers nothing
+            page.unroute("**/api/auth/link-social")
+            page.goto(origin + "/account/security")
             # This fixture account has no local password (/api/auth/list-accounts answers nothing): none is asked.
             expect(page.get_by_label("Your password", exact=True)).to_have_count(0)
             # It proves the enrolment with a code mailed to this session instead (x-auth-enroll-code on both steps).
