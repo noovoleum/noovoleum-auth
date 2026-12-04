@@ -185,12 +185,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("You can link Google or Microsoft", exact=False)).to_have_count(0)
                 expect(page).to_have_url(origin + "/sign-in?" + query)
                 shot("sso-not-linked")
-                # Without a mail sender the same refusal promises no method: the page below shows the ways this account has.
+                # Without a mail sender the same refusal promises no method. The hint is one-use, so SSO starts again first.
                 meta["emailCode"] = False
+                page.goto(origin + "/sign-in?" + query)
+                email.fill("raisal.wardana@noovoleum.com")
+                with page.expect_request("**/api/auth/sign-in/social"):
+                    sso.click()
+                expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
                 page.goto(origin + "/sign-in?" + query + "&error=account_not_linked")
                 expect(refusal).to_have_text(REFUSAL)
                 meta["emailCode"] = True
-                page.goto(origin + "/sign-in?" + query + "&error=account_not_linked")
+                page.goto(origin + "/sign-in?" + query + "&error=account_not_linked")  # the hint is gone: the ordinary message
                 expect(page.get_by_text("That sign-in method isn't available.", exact=False)).to_be_visible()
                 email.fill("devi@nusantara-energi.co.id")
                 expect(sso).to_have_count(0)
