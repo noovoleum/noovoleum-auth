@@ -1,42 +1,56 @@
-# PR #82 — link staff SSO from Account security; name the refused sign-in
+# PR #82, review round: before and after
 
-Before: `f3c498912d105ff82a01d277d202bae2c6f1313d` (the merge-base). After: `431388707df0b69b384352ce0363d1c2109b405d`. All fixtures are synthetic: each frame is the built page answering with fixture data, not a live Authentik login or a real account link.
+Before: `f3c498912d105ff82a01d277d202bae2c6f1313d` (the merge-base). After: `70c35ddc312fde96ef5428a3f6d99399c138dbed`. Every frame is the built page answering with synthetic fixture data. No live IdP login and no real account. One script took all 36 frames in one run on both trees.
 
-Two controls changed:
+## What changed, round 2
 
-- **Sign-in, refused after Continue with SSO.** Before: "That sign-in method isn't available. Use your email instead. You can link Google or Microsoft after you sign in." After: "That sign-in method isn't linked to this account yet. Use your email instead. You can link SSO after you sign in, under Account security." Both sides start the same way (`provider: authentik`) and then receive the provider's return with `error=account_not_linked`; the signed query is kept and the error is dropped from the address bar.
-- **Account security, Sign-in methods.** A new first row, `SSO`, with `Link`. It reads `Linked` once the account holds the IdP; the before column has no such row, so that state is `n/a (new)`.
+1. **Account security, after a refused link.** Before: "Linking didn't finish. Use an account with the same email address, then try again." After: "Linking didn't finish: your organization's sign-in provider didn't confirm your email address as verified, or your sign-in here had changed. Start again, and ask your administrator if it keeps failing." The old advice was wrong for this refusal: the address was the same.
 
-## 1440px · light
+2. **Account security, the SSO row follows the sign-in button's rule.** The row is offered only for an address on a configured SSO domain (`SSO_EMAIL_DOMAINS`). The control row shows an address outside those domains: no SSO row on either tree, 0 changed pixels in all four views.
+
+3. **Unchanged from round 1:** the sign-in refusal (row 1) and the SSO row with `Link` and `Linked` (rows 2 and 5). Their frames are byte-identical to round 1, apart from one before frame that differs by 14 pixels of one shade along a button edge (render jitter, not content).
+
+A server change has no frame: a sign-in through the staff IdP no longer rewrites the account's name or address (`test/proofs.test.ts` proves it on PostgreSQL).
+
+
+## 1440px, light
 
 | State | Before | After |
 |---|---|---|
-| Sign-in — refused after Continue with SSO | <img src="img/before-sso-refused-1440-light.png" width="400" alt="Before: sso-refused-1440-light"> | <img src="img/after-sso-refused-1440-light.png" width="400" alt="After: sso-refused-1440-light"> |
-| Account security — Sign-in methods | <img src="img/before-account-security-sso-1440-light.png" width="400" alt="Before: account-security-sso-1440-light"> | <img src="img/after-account-security-sso-1440-light.png" width="400" alt="After: account-security-sso-1440-light"> |
+| Sign-in, refused after Continue with SSO | <img src="img/before-sso-refused-1440-light.png" width="400" alt="Before: sso-refused-1440-light"> | <img src="img/after-sso-refused-1440-light.png" width="400" alt="After: sso-refused-1440-light"> |
+| Account security, address on an SSO domain | <img src="img/before-account-security-sso-1440-light.png" width="400" alt="Before: account-security-sso-1440-light"> | <img src="img/after-account-security-sso-1440-light.png" width="400" alt="After: account-security-sso-1440-light"> |
+| Account security, after a refused link | <img src="img/before-account-security-unverified-1440-light.png" width="400" alt="Before: account-security-unverified-1440-light"> | <img src="img/after-account-security-unverified-1440-light.png" width="400" alt="After: account-security-unverified-1440-light"> |
+| Control: address outside the SSO domains | <img src="img/before-account-security-outside-domain-1440-light.png" width="400" alt="Before: account-security-outside-domain-1440-light"> | <img src="img/after-account-security-outside-domain-1440-light.png" width="400" alt="After: account-security-outside-domain-1440-light"> |
 | Account security, SSO linked | n/a (new) | <img src="img/after-account-security-sso-linked-1440-light.png" width="400" alt="After: account-security-sso-linked-1440-light"> |
 
-## 1440px · dark
+## 1440px, dark
 
 | State | Before | After |
 |---|---|---|
-| Sign-in — refused after Continue with SSO | <img src="img/before-sso-refused-1440-dark.png" width="400" alt="Before: sso-refused-1440-dark"> | <img src="img/after-sso-refused-1440-dark.png" width="400" alt="After: sso-refused-1440-dark"> |
-| Account security — Sign-in methods | <img src="img/before-account-security-sso-1440-dark.png" width="400" alt="Before: account-security-sso-1440-dark"> | <img src="img/after-account-security-sso-1440-dark.png" width="400" alt="After: account-security-sso-1440-dark"> |
+| Sign-in, refused after Continue with SSO | <img src="img/before-sso-refused-1440-dark.png" width="400" alt="Before: sso-refused-1440-dark"> | <img src="img/after-sso-refused-1440-dark.png" width="400" alt="After: sso-refused-1440-dark"> |
+| Account security, address on an SSO domain | <img src="img/before-account-security-sso-1440-dark.png" width="400" alt="Before: account-security-sso-1440-dark"> | <img src="img/after-account-security-sso-1440-dark.png" width="400" alt="After: account-security-sso-1440-dark"> |
+| Account security, after a refused link | <img src="img/before-account-security-unverified-1440-dark.png" width="400" alt="Before: account-security-unverified-1440-dark"> | <img src="img/after-account-security-unverified-1440-dark.png" width="400" alt="After: account-security-unverified-1440-dark"> |
+| Control: address outside the SSO domains | <img src="img/before-account-security-outside-domain-1440-dark.png" width="400" alt="Before: account-security-outside-domain-1440-dark"> | <img src="img/after-account-security-outside-domain-1440-dark.png" width="400" alt="After: account-security-outside-domain-1440-dark"> |
 | Account security, SSO linked | n/a (new) | <img src="img/after-account-security-sso-linked-1440-dark.png" width="400" alt="After: account-security-sso-linked-1440-dark"> |
 
-## 390px · light
+## 390px, light
 
 | State | Before | After |
 |---|---|---|
-| Sign-in — refused after Continue with SSO | <img src="img/before-sso-refused-390-light.png" width="400" alt="Before: sso-refused-390-light"> | <img src="img/after-sso-refused-390-light.png" width="400" alt="After: sso-refused-390-light"> |
-| Account security — Sign-in methods | <img src="img/before-account-security-sso-390-light.png" width="400" alt="Before: account-security-sso-390-light"> | <img src="img/after-account-security-sso-390-light.png" width="400" alt="After: account-security-sso-390-light"> |
+| Sign-in, refused after Continue with SSO | <img src="img/before-sso-refused-390-light.png" width="400" alt="Before: sso-refused-390-light"> | <img src="img/after-sso-refused-390-light.png" width="400" alt="After: sso-refused-390-light"> |
+| Account security, address on an SSO domain | <img src="img/before-account-security-sso-390-light.png" width="400" alt="Before: account-security-sso-390-light"> | <img src="img/after-account-security-sso-390-light.png" width="400" alt="After: account-security-sso-390-light"> |
+| Account security, after a refused link | <img src="img/before-account-security-unverified-390-light.png" width="400" alt="Before: account-security-unverified-390-light"> | <img src="img/after-account-security-unverified-390-light.png" width="400" alt="After: account-security-unverified-390-light"> |
+| Control: address outside the SSO domains | <img src="img/before-account-security-outside-domain-390-light.png" width="400" alt="Before: account-security-outside-domain-390-light"> | <img src="img/after-account-security-outside-domain-390-light.png" width="400" alt="After: account-security-outside-domain-390-light"> |
 | Account security, SSO linked | n/a (new) | <img src="img/after-account-security-sso-linked-390-light.png" width="400" alt="After: account-security-sso-linked-390-light"> |
 
-## 390px · dark
+## 390px, dark
 
 | State | Before | After |
 |---|---|---|
-| Sign-in — refused after Continue with SSO | <img src="img/before-sso-refused-390-dark.png" width="400" alt="Before: sso-refused-390-dark"> | <img src="img/after-sso-refused-390-dark.png" width="400" alt="After: sso-refused-390-dark"> |
-| Account security — Sign-in methods | <img src="img/before-account-security-sso-390-dark.png" width="400" alt="Before: account-security-sso-390-dark"> | <img src="img/after-account-security-sso-390-dark.png" width="400" alt="After: account-security-sso-390-dark"> |
+| Sign-in, refused after Continue with SSO | <img src="img/before-sso-refused-390-dark.png" width="400" alt="Before: sso-refused-390-dark"> | <img src="img/after-sso-refused-390-dark.png" width="400" alt="After: sso-refused-390-dark"> |
+| Account security, address on an SSO domain | <img src="img/before-account-security-sso-390-dark.png" width="400" alt="Before: account-security-sso-390-dark"> | <img src="img/after-account-security-sso-390-dark.png" width="400" alt="After: account-security-sso-390-dark"> |
+| Account security, after a refused link | <img src="img/before-account-security-unverified-390-dark.png" width="400" alt="Before: account-security-unverified-390-dark"> | <img src="img/after-account-security-unverified-390-dark.png" width="400" alt="After: account-security-unverified-390-dark"> |
+| Control: address outside the SSO domains | <img src="img/before-account-security-outside-domain-390-dark.png" width="400" alt="Before: account-security-outside-domain-390-dark"> | <img src="img/after-account-security-outside-domain-390-dark.png" width="400" alt="After: account-security-outside-domain-390-dark"> |
 | Account security, SSO linked | n/a (new) | <img src="img/after-account-security-sso-linked-390-dark.png" width="400" alt="After: account-security-sso-linked-390-dark"> |
 
-Exact copy is asserted by the browser suites (`test/sign-in-v2.browser.py`, `test/applications.browser.py`); screenshots show the state, not the words.
+Exact copy is asserted by the browser suites (`test/sign-in-v2.browser.py`, `test/applications.browser.py`, `test/step-up.browser.py`); screenshots show the state, not the words.
