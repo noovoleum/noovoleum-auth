@@ -6642,7 +6642,8 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
     return signIn(host(), email)
   }
   const engine = (jar: Jar, app: string, path = "", method = "GET", body?: unknown, extra: Record<string, string> = {}) =>
-    req(host(), `/v1/engine/apps/${app}${path}`, { jar, method, headers: { ...json(0), origin: ORIGIN, ...extra }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+    // No trailing slash for the list ("" app): #66 refuses any empty path segment, as the console never sends one.
+    req(host(), `/v1/engine/apps${app ? `/${app}` : ""}${path}`, { jar, method, headers: { ...json(0), origin: ORIGIN, ...extra }, ...(body !== undefined && { body: JSON.stringify(body) }) })
   const detail = async (jar: Jar, app: string) => {
     const r = await engine(jar, app)
     expect(r.status).toBe(200)
@@ -7964,9 +7965,10 @@ describe("F4 audit", () => {
     exporterId = await cli("user", emails.exporter, "Export Auditor")
     await cli("member", "noovoleum", emails.security, "platform_security")
     await cli("member", "noovoleum", emails.reader, "platform_admin")
-    await cli("member", "noovoleum", emails.exporter, "platform_owner")
+    // #71 caps platform owners at three, so the exporters hold platform_security (auth:audit:export) instead of owner.
+    await cli("member", "noovoleum", emails.exporter, "platform_security")
     await cli("user", emails.exporterTwo, "Export Reviewer")
-    await cli("member", "noovoleum", emails.exporterTwo, "platform_owner")
+    await cli("member", "noovoleum", emails.exporterTwo, "platform_security")
     // The precheck proof reuses one code across 23 requests, so it gets its own actor and factor: no other proof can
     // spend or collide with its code (R-pr70-r7). platform_security holds auth:audit:export and adds no owner.
     precheckId = await cli("user", emails.precheck, "Export Precheck")
@@ -8018,6 +8020,8 @@ describe("F4 audit", () => {
     if (boundary - 1n <= maxId) boundary *= 10n
     for (const [id, part] of [[boundary - 1n, "low"], [boundary, "middle"], [boundary + 1n, "high"]] as const)
       await qa(`insert into acl_audit(id,at,actor,what,detail) overriding system value values($1,$2,$3,$4,$5)`, [id.toString(), sameAt, "user:f4-page", `${width}.${part}`, "{}"])
+    // Move the identity past the hand-picked ids, or a later plain insert collides with them on a small table.
+    await qa(`select setval(pg_get_serial_sequence('acl_audit','id'), (select max(id) from acl_audit))`)
     const ids: string[] = []
     let cursor: string | undefined
     for (let n = 0; n < 3; n++) {
