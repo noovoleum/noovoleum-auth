@@ -815,6 +815,21 @@
     "class": "public-v1"
   },
   {
+    "method": "POST",
+    "path": "/v1/engine/apps/:app/agent-clients",
+    "class": "public-v1"
+  },
+  {
+    "method": "PATCH",
+    "path": "/v1/engine/apps/:app/agent-clients/:clientId",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/apps/:app/agent-clients/:clientId/disable",
+    "class": "public-v1"
+  },
+  {
     "method": "PUT",
     "path": "/v1/engine/apps/:app/custom-permissions",
     "class": "public-v1"
