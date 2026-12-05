@@ -162,18 +162,25 @@ sequenceDiagram
   Three things are disclosed, and they are not the same:
   - **Public protocol metadata.** `/sign-in/sso` can be called directly, without the page, by provider, organization
     or domain. Its answers differ between no connection, a connection of another protocol and one whose domain is not
-    verified (`index.mjs:3682`), and it says whether a domain has a connection and where to send the browser. For OIDC the redirect URL carries the IdP's authorization endpoint and the client id.
+    verified (`index.mjs:3682`), and it says whether a domain has a connection and where to send the browser. Of the
+    connection it returns only what the redirect needs: for OIDC the IdP's authorization endpoint and the client id
+    (`index.mjs:3717–3735`), for SAML the address of the IdP's single sign-on service (`index.mjs:3748`, `:3768`).
     `/sso/saml2/sp/metadata` for a connection serves SP metadata XML: our entity ID and our assertion consumer URL,
-    which names the connection, and whatever else the SP XML we were given holds, such as the SP's own certificate. The plugin falls back to the connection's issuer when no SP entity ID is configured
-    (`index.mjs:1679`), so a connection is registered only with its own SP entity ID, and the IdP's issuer never
-    appears in public metadata. Anyone who asks learns that a connection exists for a domain. SSO cannot work without this:
-    a connection nobody can find is a connection nobody can sign in through.
+    which names the connection, and whatever else the SP XML we were given holds, such as the SP's own certificate.
+    Anyone who asks learns that a connection exists for a domain. SSO cannot work without this: a connection nobody
+    can find is a connection nobody can sign in through.
   - **What the person signing in sees.** A sign-in through a connection redirects to that organization's IdP, so that
     person sees where they are sent.
-  - **Protected management reads.** The connection's stored record is the IdP's side: its issuer, its protocol
-    configuration and certificates, and its domain verification token. It is returned by the management endpoints only,
-    under the gates of section 5. The client secret is write-only and never returned (section 2). Neither `/v1/meta`
-    nor the two public routes above returns any of it: they carry our side of the protocol, not the IdP's configuration.
+  - **Protected management reads.** The rest of the connection's stored record: the IdP's protocol configuration and
+    certificates, and its domain verification token. It is returned by the management endpoints only, under the gates
+    of section 5. The client secret is write-only and never returned (section 2). Neither `/v1/meta` nor the two
+    public routes above returns any of it.
+  One field has two meanings. The connection's top-level `issuer` is the IdP's issuer for an OIDC connection. For
+  SAML it is our own SP entity ID: the plugin documents `samlConfig.issuer` as the SP entity ID used in SP metadata
+  when `spMetadata.entityID` is not set (`index-CndkJEsk.d.mts:125–131`), registration copies the top-level value
+  into it (`index.mjs:3487`), and the plugin falls back to the connection's `issuer` as the SP entity ID when none is
+  configured (`index.mjs:1679`). So the rule: a SAML connection is registered with an SP entity ID of its own, the
+  IdP's issuer is never used as an SP entity ID, and it appears in no public metadata.
 - A sign-in that an application started must keep its signed request across the IdP handoff. `/sign-in/social` does
   that through the provider's `oauth_query`; `/sign-in/sso` does not, so an application-started sign-in keeps offering
   the staff IdP only until the continuation is proven for connections.
