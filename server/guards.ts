@@ -18,6 +18,7 @@ import { restoreMagicOffer } from "./magic-link.ts"
 import { parseCookies } from "better-call"
 import { activeUser, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
 import { chains, orgAccess, pathCeiling, roleGuard, platformOrgId, roleTokens } from "./acl.ts"
+import { writeAudit, type AuditEvent } from "./audit-write.ts"
 import { issuer, jwks, origin } from "./keys.ts"
 
 const sha = (v: string) => createHash("sha256").update(v).digest("base64url") // = provider defaultHasher (utils:451)
@@ -536,9 +537,8 @@ const lockPlatform = async ({ organization }: { organization?: { id: string } | 
   if (!actorCtx.getStore()?.system && (await isPlatformOrg(organization?.id))) throw forbidden("platform_org: managed through the platform admin path only")
 }
 /** Org audit trail for native membership/invitation writes. Never records invitation ids (they grant access). */
-const orgAudit = async (what: string, orgId: string, detail: Record<string, unknown>) => {
-  await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [actorCtx.getStore()?.actor || "unknown", what, JSON.stringify({ orgId, ...detail })])
-}
+const orgAudit = (what: AuditEvent, orgId: string, detail: Record<string, unknown>) =>
+  writeAudit(pool, actorCtx.getStore()?.actor || "unknown", what, { ...detail, orgId })
 type Who = { id: string; email: string }
 export const organizationHooks = {
   beforeUpdateOrganization: async ({ member }: { member?: { organizationId: string } }) => lockPlatform({ organization: member ? { id: member.organizationId } : null }),

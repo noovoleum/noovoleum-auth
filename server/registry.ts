@@ -2,6 +2,7 @@ import { request } from "node:https"
 import { isIP } from "node:net"
 import { createHash } from "node:crypto"
 import { ManifestError } from "./manifest-error.ts"
+import { writeAudit } from "./audit-write.ts"
 
 /** Operator-controlled pinned egress. No DNS lookup occurs, including at connect time.
  * Private addresses require their own explicit host/IP pin, never an app-provided exception. */
@@ -112,12 +113,12 @@ export async function stageRegistry(app: string, actor: string, force = false) {
           [app, fetched.hash, JSON.stringify(fetched.body), base])
       }
       // Recovery from a recorded error is audited once, so the log shows where the failure ended.
-      if (manual || candidateChanged || prior?.error != null) await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.pull", JSON.stringify({ app, hash: fetched.hash })])
+      if (manual || candidateChanged || prior?.error != null) await writeAudit(c, actor, "registry.pull", { app, hash: fetched.hash })
     } else {
       const code = errorCode(failure)
       const prior = (await c.query<RegistryStatus>(`select * from acl_registry where app=$1 for update`, [app])).rows[0]
       await c.query(`update acl_registry set error=$2,error_at=clock_timestamp(),updated_at=now() where app=$1`, [app, code])
-      if (manual || prior?.error !== code) await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.pull_error", JSON.stringify({ app, error: code })])
+      if (manual || prior?.error !== code) await writeAudit(c, actor, "registry.pull_error", { app, error: code })
     }
     await c.query("commit")
     inTx = false

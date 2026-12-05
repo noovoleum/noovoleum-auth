@@ -4,6 +4,7 @@ import { auth } from "./auth.ts"
 import { pathCeiling, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { issuer, origin } from "./keys.ts"
+import { writeAudit } from "./audit-write.ts"
 import { hashSecret } from "./guards.ts"
 
 const ownerPermissions = PLATFORM_ROLES.platform_owner!
@@ -155,6 +156,6 @@ export async function createFirstOwner(body: unknown, invited = false) {
     await c.query(`insert into "user"(id,name,email,"emailVerified","createdAt","updatedAt",role) values($1,$2,$3,$4,now(),now(),'user')`, [userId,name,email,invited])
     await c.query(`insert into account(id,"accountId","providerId","userId",password,"createdAt","updatedAt") values($1,$2,'credential',$2,$3,now(),now())`, [randomUUID(),userId,hash])
     await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(),pin.id,userId])
-    await c.query(`insert into acl_audit(actor,what,detail) values('system:installation','bootstrap-owner',$1)`, [JSON.stringify({orgId: pin.id,userId})])
+    await writeAudit(c, "system:installation", "bootstrap-owner", { orgId: pin.id, userId, email, name })
   }))
 }
