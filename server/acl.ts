@@ -7,10 +7,11 @@ import { APIError, getSessionFromCtx } from "better-auth/api"
 import { activeUser, actorCtx, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { migrateEngine } from "./engine-store.ts"
 import { ManifestError } from "./manifest-error.ts"
+import { migrateAudit, writeAudit, type AuditEvent } from "./audit-write.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 1
+export const MIGRATION_VERSION = 2
 /** Deferred application approval workflows: no tenant role/template implicitly enables these writes. */
 export const approvalOwnedWrite = (p: string) => /:(?:[^:]*\.)?(?:stations?|pric(?:e|es|ing))(?:\.[^:]*)?:/.test(p) && !/:(read|list|view)$/.test(p)
 
@@ -69,7 +70,7 @@ export async function requireRestrictedRole(allowDevOverride = true) {
   const { rows: [r] } = await pool.query<{ su: boolean; owns: number }>(
     `select (select rolsuper from pg_roles where rolname = current_user) su,
             (select count(*)::int from pg_tables where schemaname = 'public' and tableowner = current_user and tablename = any($1)) owns`,
-    [[...Object.keys(AUDITED), "audit_event", "acl_audit"]])
+    [[...Object.keys(AUDITED), "audit_event", "acl_audit", "acl_audit_pii"]])
   if (r!.su || r!.owns) throw new Error("runtime DB role is superuser or owns audited tables: run the server as APP_DB_ROLE (or ALLOW_DB_OWNER=1 for dev)")
 }
 /** Server boot: refuse to serve without a pinned, existing platform org (N1: no silent fallback to tenant powers). */
@@ -98,7 +99,7 @@ export async function requirePlatformOrg() {
   if (!rows.length) throw new Error("platform org not pinned (or pinned org missing): run `cli platform <slug>` as the migration role")
 }
 
-export async function migrate() {
+export async function migrate(backfillAudit = false) {
   const client = await pool.connect()
   try {
     await client.query("begin")
@@ -159,6 +160,7 @@ export async function migrate() {
     drop function if exists public.noov_write_signing_key(text,text,jsonb,text,integer);`)
     await asActor({ actor: "system:migration", op: "db.migrate" }, () => migrateEngine(client))
     await client.query(AUDIT_TRIGGERS)
+    await migrateAudit(client, backfillAudit)
   // System-owned capabilities are code-defined, never an application-supplied manifest.
     await client.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin])
     for (const p of PLATFORM_ROLES.platform_owner!) await client.query(`insert into acl_permission(app,resource,action) values('auth',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
@@ -234,13 +236,9 @@ export async function grantRuntime(c: Reader = pool) {
     grant usage on schema public to ${role};
     grant select, insert, update, delete on all tables in schema public to ${role};
     grant usage, select on all sequences in schema public to ${role};
-    revoke update, delete, truncate on audit_event, acl_audit, acl_change from ${role};
+    revoke update, delete, truncate on audit_event, acl_audit, acl_audit_pii, acl_change from ${role};
     revoke insert, delete, truncate on acl_revision from ${role};
     revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa, noov_schema_version from ${role};`)
-}
-
-export async function audit(actor: string, what: string, detail: unknown) {
-  await pool.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, what, JSON.stringify(detail)])
 }
 
 /** Rebuild the in-memory catalog from the DB (boot + before every role write, so all pods agree). */
@@ -333,7 +331,7 @@ type AppManifestRow = { client_id: string; manifest: Manifest | null; custom_per
 type ManifestWrite = { body: Manifest; etag: string; changed: boolean }
 
 /** Validate, version-check and write a manifest inside the caller's acl_revision + acl_app locks. */
-async function storeManifest(c: Reader, app: string, row: AppManifestRow, body: unknown, confirmations: Confirmations, actor: string, what: string, detail: Record<string, unknown>): Promise<ManifestWrite> {
+async function storeManifest(c: Reader, app: string, row: AppManifestRow, body: unknown, confirmations: Confirmations, actor: string, what: AuditEvent, detail: Record<string, unknown>): Promise<ManifestWrite> {
   const previous = row.manifest ? normalizeManifest(row.manifest) : null
   const m = normalizeManifest(body, previous)
   // Admin-added custom permissions survive every app registration or refetch.
@@ -388,7 +386,7 @@ export async function applyRegistryCandidate(app: string, clientId: string, cand
     if (staged.hash !== candidateHash || (staged.base_etag ?? null) !== base || reviewedBase !== base) throw new ManifestError(409, "staged_candidate_stale")
     const result = await storeManifest(c, app, row, staged.candidate, confirmations, actor, "registry.apply", { app, hash: candidateHash })
     await c.query(`update acl_registry set candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`, [app])
-    if (!result.changed) await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, "registry.apply", JSON.stringify({ app, hash: candidateHash, unchanged: true })])
+    if (!result.changed) await writeAudit(c, actor, "registry.apply", { app, hash: candidateHash, unchanged: true })
     await c.query("commit")
     if (result.changed) await loadCatalog(c)
     return { body: result.body, etag: result.etag }
@@ -398,7 +396,7 @@ export async function applyRegistryCandidate(app: string, clientId: string, cand
 type Confirmations = { confirm_removals?: string[]; confirm_restores?: string[] }
 /** The one acl_permission writer for an app: confirms removals still granted and tombstone restores, rewrites the
  *  app's rows, keeps tombstones and audits. Caller holds the acl_revision and acl_app row locks, then commits. */
-async function writeCatalog(c: Reader, app: string, want: string[], confirmations: Confirmations, actor: string, what: string, detail: Record<string, unknown>) {
+async function writeCatalog(c: Reader, app: string, want: string[], confirmations: Confirmations, actor: string, what: AuditEvent, detail: Record<string, unknown>) {
   const old = (await c.query<{ p: string }>(`select resource || ':' || action p from acl_permission where app = $1`, [app])).rows.map((r) => r.p)
   const removed = old.filter((p) => !want.includes(p))
   const grants = (await c.query<{ permission: string }>(`select permission from "organizationRole"`)).rows.map((r) => JSON.parse(r.permission) as Perms)
@@ -414,7 +412,7 @@ async function writeCatalog(c: Reader, app: string, want: string[], confirmation
   for (const p of want) await c.query(`insert into acl_permission values ($1,$2,$3)`, [app, p.slice(0, p.lastIndexOf(":")), p.slice(p.lastIndexOf(":") + 1)])
   for (const p of removed) await c.query(`insert into acl_tombstone values ($1,$2) on conflict do nothing`, [app, p])
   for (const p of restored) await c.query(`delete from acl_tombstone where app = $1 and permission = $2`, [app, p])
-  await c.query(`insert into acl_audit (actor, what, detail) values ($1,$2,$3)`, [actor, what, JSON.stringify({ ...detail, removed, restored })])
+  await writeAudit(c, actor, what, { ...detail, removed, restored })
 }
 
 /** Admin-owned custom permissions: the effective catalog is the app manifest ∪ these. `authorize` runs under the locks. */
@@ -444,15 +442,15 @@ export async function setCustomPermissions(app: string, userId: string, body: un
   } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
 }
 
-export async function setCeiling(orgId: string, permissions: Perms, actor: string, userId?: string) {
+export async function setCeiling(orgId: string, permissions: Perms, actor: string, attribution?: { userId: string; email: string }) {
   const c = await pool.connect()
   try {
     await c.query("begin")
     await c.query(`select revision from acl_revision where one for update`)
-    if (userId && !await platformCapability(userId,"auth:org.ceiling:manage",c)) { await c.query("rollback");return false }
+    if (attribution && !await platformCapability(attribution.userId,"auth:org.ceiling:manage",c)) { await c.query("rollback");return false }
     await c.query(`delete from acl_org_ceiling where org_id = $1`, [orgId])
     for (const [r, acts] of Object.entries(permissions)) for (const a of acts) await c.query(`insert into acl_org_ceiling values ($1,$2,$3)`, [orgId, r, a])
-    await c.query(`insert into acl_audit (actor, what, detail) values ($1,'ceiling',$2)`, [actor, JSON.stringify({ orgId, permissions })])
+    await writeAudit(c, actor, "ceiling", { orgId, permissions }, attribution)
     await c.query("commit")
     return true
   } catch (e) {
@@ -486,9 +484,9 @@ export async function roleGuard(ctx: any) {
   const { allowed } = await ceiling(orgId)
   const over = Object.entries(perm).flatMap(([r, acts]) => (builtin.has(r) ? [] : acts.filter((a) => !allowed(r, a)).map((a) => `${r}:${a}`)))
   if (over.length) throw new APIError("FORBIDDEN", { message: `outside org ceiling: ${over.join(", ")}` })
-  await audit(session?.user.email ?? "unknown", ctx.path === "/organization/create-role" ? "role.create" : "role.update", {
+  await writeAudit(pool, session ? `user:${session.user.id}` : "unknown", ctx.path === "/organization/create-role" ? "role.create" : "role.update", {
     orgId, role: ctx.body?.role ?? ctx.body?.roleName, permission: perm,
-  })
+  }, session ? { userId: session.user.id, email: session.user.email } : undefined)
 }
 
 /** Tenant owner/admin of an eligible, non-platform org. Platform-org authority is platform_* roles only. */

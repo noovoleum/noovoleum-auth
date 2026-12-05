@@ -1,6 +1,7 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
 import { auth, emailFrom, sendCode, sendMail, ssoEnabled } from "./auth.ts"
+import { writeAudit, type AuditEvent } from "./audit-write.ts"
 import { ownerAddedEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, assertPlatformOwners, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
@@ -281,8 +282,8 @@ async function revokeSession(actor: string, operatorSid: string, userId: string 
   if (!await readSnapshot(async (c) => (await platformPermissions(actor, c)).includes("auth:session:revoke"))) return err(403, "forbidden")
   const inspect = async (c: Reader) => {
     const params = userId ? [sid, userId] : [sid]
-    const { rows: [row] } = await c.query<{ token: string; user_id: string }>(
-      `select token,"userId" user_id from session where id=$1${userId ? ` and "userId"=$2` : ""} and "expiresAt">clock_timestamp()`, params)
+    const { rows: [row] } = await c.query<{ token: string; user_id: string; ip: string | null }>(
+      `select token,"userId" user_id,"ipAddress" ip from session where id=$1${userId ? ` and "userId"=$2` : ""} and "expiresAt">clock_timestamp()`, params)
     if (!row) return err(404, "not_found")
     if (actor === row.user_id) return err(409, "current")
     if (hasStaffRole((await pinnedRole(c, row.user_id))?.role ?? "")) return err(403, "protected_user")
@@ -303,18 +304,18 @@ async function revokeSession(actor: string, operatorSid: string, userId: string 
     await c.query(`update "oauthRefreshToken" set revoked=clock_timestamp() where "sessionId"=$1 and revoked is null`, [sid])
     // The intent commits with the proof spend, so a provider delete whose outcome row is lost still leaves a durable
     // trace: an end_requested with no ended/end_failed after it reads as "outcome unknown".
-    await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.end_requested",
-      JSON.stringify({ sessionId: sid, userId: current.row.user_id, apps: current.apps.map((app) => app.id) })])
+    await writeAudit(c, `user:${actor}`, "session.end_requested",
+      { sessionId: sid, userId: current.row.user_id, apps: current.apps.map((app) => app.id), ip: current.row.ip })
     return current
   })
-  const detail = { sessionId: sid, userId: target.row.user_id, apps: target.apps.map((app) => app.id) }
+  const detail = { sessionId: sid, userId: target.row.user_id, apps: target.apps.map((app) => app.id), ip: target.row.ip }
   const ended = await endSessions([target.row.token])
   if (!ended.ok) {
-    await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.end_failed", JSON.stringify(detail)])
+    await writeAudit(pool, `user:${actor}`, "session.end_failed", detail)
     return err(502, "end_failed")
   }
   // The provider delete performs network I/O and cannot join the ACL transaction, so the truthful success row follows it.
-  await pool.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, "session.ended", JSON.stringify(detail)])
+  await writeAudit(pool, `user:${actor}`, "session.ended", detail)
   // The body, not a Response: each route returns reply(…) itself, the success shape the route inventory checker reads.
   return { ok: true, failed: 0 }
 }
@@ -325,8 +326,8 @@ async function policyAdmin(user: string, org: string, c: Reader) {
   const m = (await c.query(`select role from member where "organizationId"=$1 and "userId"=$2`, [org, user])).rows[0]
   if (!m?.role.split(",").some((r: string) => r === "owner" || r === "admin")) err(403, "forbidden")
 }
-const auditMember = (c: Reader, actor: string, what: string, detail: Record<string, unknown>) =>
-  c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`, [`user:${actor}`, what, JSON.stringify(detail)])
+const auditMember = (c: Reader, actor: string, what: AuditEvent, detail: Record<string, unknown>) =>
+  writeAudit(c, `user:${actor}`, what, detail)
 const isPlatformRole = (role: string) => Object.hasOwn(PLATFORM_ROLES, role)
 /** Staff roles this page assigns. Developer access keeps its own toggle and ceiling check (CONSOLE §3). */
 const STAFF_ROLES = Object.keys(PLATFORM_ROLES).filter((role) => role !== "platform_developer")
@@ -613,8 +614,7 @@ export async function engine(r: Request) {
           if (JSON.stringify(before) !== JSON.stringify(expected)) throw new ManifestError(409, "setting_changed", "setting_changed", { current: before })
           await verify(c)
           await writeSsoDomains(c,`user:${s.userId}`,value)
-          await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`,
-            [`user:${s.userId}`,"settings.updated",JSON.stringify({ key: SSO_DOMAINS_KEY, before, after: value })])
+          await writeAudit(c, `user:${s.userId}`, "settings.updated", { key: SSO_DOMAINS_KEY, before, after: value })
           return reply({ ok:true })
         })
       }
@@ -937,7 +937,7 @@ export async function engine(r: Request) {
             const userId = randomUUID()
             // Passwordless by construction: no credential account, no Better Auth role, no organization membership.
             await c.query(`insert into "user"(id,name,email,"emailVerified","createdAt","updatedAt") values($1,$2,$3,false,now(),now())`,[userId,name,email.data])
-            await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`,[`user:${actor}`,"user.created",JSON.stringify({ userId })]) // R-pr66 B1: ids only; the email stays behind auth:user:read
+            await writeAudit(c, `user:${actor}`, "user.created", { userId }) // R-pr66 B1: the email stays behind auth:user:read
             return reply({ ok:true, id:userId },201)
           })
         }
@@ -981,7 +981,7 @@ export async function engine(r: Request) {
           const nextStatus = b.status ?? row.status
           if (nextName!==row.name || nextStatus!==row.status) {
             await c.query(`update organization set name=$2,status=$3 where id=$1`,[id,nextName,nextStatus])
-            await c.query(`insert into acl_audit(actor,what,detail) values($1,$2,$3)`,[`user:${actor}`,nextStatus!==row.status ? "organization.status" : "organization.rename",JSON.stringify({ orgId:id, previousStatus:row.status, status:nextStatus })])
+            await writeAudit(c, `user:${actor}`, nextStatus!==row.status ? "organization.status" : "organization.rename", { orgId:id, previousStatus:row.status, status:nextStatus })
           }
           return reply({ ok:true })
         })

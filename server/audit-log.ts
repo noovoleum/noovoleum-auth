@@ -135,7 +135,7 @@ export const auditActorError = (f: AuditFilters, pii: boolean) => {
   if (f.actor === undefined) return undefined
   if (f.actor === "") return new ManifestError(400, "invalid_filter")
   if (f.actorInvalidSyntax) return new ManifestError(400, pii ? "invalid_actor" : "invalid_filter")
-  if (!pii && !PSEUDONYMOUS_ACTOR.test(f.actor)) return new ManifestError(400, "invalid_filter")
+  if (!pii && (!PSEUDONYMOUS_ACTOR.test(f.actor) || !isAuditIdentifier(f.actor))) return new ManifestError(400, "invalid_filter")
   return undefined
 }
 function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
@@ -149,12 +149,12 @@ function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
   if (orgId) add((n) => `a.detail->>'orgId' = $${n}`, orgId)
   if (f.from) add((n) => `a.at >= $${n}::timestamptz`, f.from)
   if (f.to) add((n) => `a.at ${f.toExclusive ? "<" : "<="} $${n}::timestamptz`, f.to)
-  if (f.actor) add((n) => `a.actor = $${n}`, f.actor)
+  if (f.actor) add((n) => pii ? `(a.actor = $${n} or author.pii->>'email' = $${n} or author.pii->>'ip' = $${n})` : `a.actor = $${n}`, f.actor)
   if (f.action) add((n) => `starts_with(a.what, $${n})`, f.action)
   if (f.q) {
     values.push(f.q)
     const n = values.length
-    sql.push(pii ? `(strpos(a.what, $${n}) > 0 or strpos(a.detail::text, $${n}) > 0)` : `strpos(a.what, $${n}) > 0`)
+    sql.push(pii ? `(strpos(a.what, $${n}) > 0 or strpos(a.detail::text, $${n}) > 0 or strpos(subject.pii::text, $${n}) > 0)` : `strpos(a.what, $${n}) > 0`)
   }
   if (f.before) {
     values.push(f.before.at, f.before.id)
@@ -164,7 +164,15 @@ function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
   return { sql: sql.length ? `where ${sql.join(" and ")}` : "", values }
 }
 
-const PROJECTION = `a.id::text as id, to_char((a.at at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at, a.actor, a.what, a.detail`
+const PROJECTION = `a.id::text as id, to_char((a.at at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at,
+  coalesce(author.pii->>'email', author.pii->>'ip', a.actor) as actor, a.what,
+  case when subject.audit_id is null and not (author.audit_id is not null and author.pii is null) then a.detail
+    else coalesce(a.detail,'{}'::jsonb) || coalesce(subject.pii,'{}'::jsonb) ||
+      case when (author.audit_id is not null and author.pii is null) or (subject.audit_id is not null and subject.pii is null)
+        then '{"piiErased":true}'::jsonb else '{}'::jsonb end end as detail`
+const FROM = `from acl_audit a
+  left join acl_audit_pii author on author.audit_id=a.id and author.slot='actor'
+  left join acl_audit_pii subject on subject.audit_id=a.id and subject.slot='detail'`
 export type AuditSelection =
   | { kind: "invalid"; error: ManifestError }
   | { kind: "page"; items: AuditRow[]; next: string | null }
@@ -173,7 +181,7 @@ export type AuditSelection =
 export async function selectAuditPage(c: Reader, f: AuditFilters, orgId?: string, pii = false): Promise<AuditSelection> {
   const w = where(f, orgId, pii)
   if ("error" in w) return { kind: "invalid", error: w.error! }
-  const { rows } = await c.query<AuditRow>(`select ${PROJECTION} from acl_audit a ${w.sql} order by a.at desc, a.id desc limit ${f.limit + 1}`, w.values)
+  const { rows } = await c.query<AuditRow>(`select ${PROJECTION} ${FROM} ${w.sql} order by a.at desc, a.id desc limit ${f.limit + 1}`, w.values)
   const items = rows.slice(0, f.limit)
   return { kind: "page", items, next: rows.length > f.limit ? encodeCursor(items.at(-1)!) : null }
 }
@@ -181,7 +189,7 @@ export async function selectAuditPage(c: Reader, f: AuditFilters, orgId?: string
 export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: string, pii = false): Promise<AuditSelection> {
   const w = where({ ...f, before: undefined, limit: 10_000 }, orgId, pii)
   if ("error" in w) return { kind: "invalid", error: w.error! }
-  const { rows } = await c.query<AuditRow>(`select ${PROJECTION} from acl_audit a ${w.sql} order by a.at desc, a.id desc limit 10001`, w.values)
+  const { rows } = await c.query<AuditRow>(`select ${PROJECTION} ${FROM} ${w.sql} order by a.at desc, a.id desc limit 10001`, w.values)
   return { kind: "rows", rows: rows.slice(0, 10_000) }
 }
 
@@ -260,11 +268,13 @@ export function maskPii(value: unknown): unknown {
 }
 /** Runs one response's masking under a fresh work budget (synchronous, so the module-level counter is not shared). */
 const withBudget = <T>(work: () => T): T => { budget = RESPONSE_BUDGET; try { return work() } finally { budget = RESPONSE_BUDGET } }
+export const isAuditIdentifier = (value: string) => withBudget(() => maskString(value) === value)
 export const presentAudit = (row: AuditRow, pii: boolean) => ({
   at: row.at,
   actor: pii ? row.actor : maskString(row.actor),
   what: row.what,
-  detail: pii ? row.detail : maskPii(row.detail),
+  detail: pii ? row.detail : maskPii(row.detail && typeof row.detail === "object" && Object.hasOwn(row.detail, "name")
+    ? { ...row.detail, name: "[redacted]" } : row.detail),
 })
 
 const csvCell = (value: unknown) => {
