@@ -109,7 +109,8 @@ jobs:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     name: server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Job budget = setup (60-140 s, 200 s on a slow runner) + the proofs step's own limit below.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -132,7 +133,12 @@ jobs:
         run: cd clients/go && timeout 180 go test -run '^$' ./...
       - run: docker pull -q "$PROOFS_PG_IMAGE"
       - name: Full server and shipping SDK proofs
-        run: timeout 600 bun run proofs --test-name-pattern "$PROOFS_FILTER"
+        # The limit stops a hung run; it must not fail a slow, healthy one. Measured on 2026-12-05: the rest shard
+        # takes 503 s at the median and 596 s at most among runs that finished; six runs were cut at the earlier
+        # 600 s limit, four of them pushes to main, where a red gate publishes nothing. 900 s is 1.5x that slowest
+        # finished run. When a shard's slowest finished run passes 600 s, split it, as the step-up proof was split,
+        # instead of raising this.
+        run: timeout 900 bun run proofs --test-name-pattern "$PROOFS_FILTER"
   container:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: container (${{ matrix.arch }})
