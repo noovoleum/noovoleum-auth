@@ -1,6 +1,6 @@
 # PR #82: before and after
 
-Before: `9a609719bf8282658cf794961fc1321f00e83d99` (the merge-base, which is `main`). After: `b06402d4b68b8431982cedf56aa485b508e85926`. Every frame is the built page answering with synthetic fixture data: no live IdP login and no real account. One script took all 40 frames in one run on both trees, at 1440 and 390, light and dark.
+Before: `f6cc09c79baa9a0367b5db118e8cb9579d245f9b` (the merge-base, which is `main`). After: `62a447fa403e8f486f176130c23cd24e84feec9c`. Every frame is the built page answering with synthetic fixture data: no live IdP login and no real account. One script took all 40 frames in one run on both trees, at 1440 and 390, light and dark.
 
 ## What changed
 
