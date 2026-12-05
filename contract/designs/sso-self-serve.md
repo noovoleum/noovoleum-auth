@@ -204,6 +204,26 @@ given to an organization role through the existing role editor, inside the organ
 refused in the before-hook by endpoint pattern, because `disabledPaths` compares literal paths. `/sign-in/sso`,
 `/sso/callback/:providerId`, `/sso/saml2/sp/acs/:providerId` and `/sso/saml2/sp/metadata` stay public.
 
+**What becomes of the links.** A link holds a provider id and a subject, not an issuer, so the question is whether a
+provider id can come to mean another IdP while its links stand. The pinned plugin answers it in two of the routes
+refused above, so the endpoint that replaces each one keeps its rule, with a proof:
+
+- The IdP's identity does not change under a connection that has links. `/sso/update-provider` answers `CONFLICT`
+  when the issuer changes, or an OIDC endpoint or the client id, or for SAML the audience, the IdP's entity id and
+  sign-on services, the SP entity ID, the name ID format, the SP's assertion consumer services or
+  `wantAssertionsSigned`, while an `account` row of that provider id exists (`index.mjs:2376–2427`; the compared
+  fields at `:1948–1955` and `:1994–2012`). Moving a connection to another IdP is therefore a deletion and a new
+  registration: no link is carried over. A connection does not change organization either: an update takes the
+  issuer, the domain and the protocol configurations only (`:1931–1939`). A SAML signing certificate may rotate
+  under the same links. That is a change of trust anchors, which the plugin passes to `guardProviderMutation`
+  instead of refusing (`:2397–2398`, `:2415–2418`).
+- Deleting a connection deletes its links first, in the same transaction (`index.mjs:2476–2492`). Its provider id can
+  be registered again, because registration refuses an id that exists, not one that was deleted (`:3372`), and it
+  then has no links. Nothing holds a deletion back for an account's last way to sign in: `keepSignIn` guards the
+  account's own password removal and unlink ([server/signin-lock.ts:29](../../server/signin-lock.ts#L29)), not
+  this. So the confirmation states how many links go with the connection, and an account left with no other way has
+  the email code where a mail sender is configured (section 4), and nothing else.
+
 ### 6. Delivery
 
 1. **Now (this PR).** Account security links and unlinks the staff IdP; the refused sign-in names the next step; a
@@ -229,6 +249,10 @@ Each phase lands with a failing baseline on the previous revision:
   `InResponseTo` are each refused; the ID token for OIDC is verified against the discovery JWKS.
 - A connection sign-in is non-local: it does not satisfy `noov_local`.
 - The runtime role cannot write `ssoProvider` outside the attributed path; the audit row carries actor and operation.
+- Changing the identity of a connection that has links is refused and changes nothing. A connection without links may
+  change its identity, and a SAML signing certificate may rotate under existing links.
+- Deleting a connection removes exactly its links, in the same transaction, even where that is an account's last way
+  to sign in; its provider id can then be registered again, and starts with no links.
 - Browser: the organization SSO page in both themes at desktop and phone width, each refusal shown in plain words.
 
 ## Decisions for the owner
