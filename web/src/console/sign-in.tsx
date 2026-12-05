@@ -57,6 +57,20 @@ export async function passkeyCredential(kind: "get" | "create", options: unknown
   return (cred as PublicKeyCredential).toJSON()
 }
 const NOT_AVAILABLE = "That sign-in method isn't available. Use your email instead. You can link Google or Microsoft after you sign in."
+// SSO is linked from Account security too; the message above would send the user past its row. No method is named: whether an
+// email code exists is only known once the page's settings have loaded, and this page shows the ways the account does have.
+// The row is offered for an account on the SSO domains only, so the sentence stays conditional.
+const SSO_NOT_LINKED = "That sign-in method isn't linked to this account yet. Sign in another way. If SSO is available under Account security, link it there; if it is not, ask your administrator."
+// The method this tab left for, so the refusal that comes back can name the next step. Per tab: another tab's start is
+// not this page's, and a provider that returns in a different tab, or blocked storage, gets the ordinary message.
+// Taken when read; the provider's own return address is not touched (it may be a signed query).
+const PENDING_KEY = "noov.signin.pending"
+const pendingMethod = {
+  set(method: string) { try { sessionStorage.setItem(PENDING_KEY, method) } catch { /* storage blocked */ } },
+  take() {
+    try { const method = sessionStorage.getItem(PENDING_KEY); sessionStorage.removeItem(PENDING_KEY); return method } catch { return undefined }
+  },
+}
 
 // Saved profile: this browser only, never a credential. Choosing it starts that method again.
 type Method = "email" | "sso" | "google" | "microsoft"
@@ -129,6 +143,28 @@ export const Notice = ({ children }: { children: ReactNode }) => (
 
 type Step = { kind: "start" } | { kind: "saved" } | { kind: "profiles" } | { kind: "code"; email: string; remember: boolean; link?: boolean; typing?: boolean } | { kind: "totp" }
 
+// Matching converts the typed domain to its punycode A-label form (the same IDNA rules the server enforces),
+// so an internationalized address matches the stored xn-- form; case folding stays because DNS ignores case.
+const domainOf = (address: string) => {
+  // Only ordinary spaces around the address are forgiven; everything else must be one local@domain mailbox.
+  const parts = address.replace(/^ +| +$/g, "").toLowerCase().split("@")
+  if (parts.length !== 2) return ""
+  const [local, raw] = parts as [string, string]
+  // Whitespace or controls anywhere, and URL delimiters in the domain, never match rather than letting the URL parser
+  // drop or cut them. ZWNJ/ZWJ pass only in the domain, where URL judges them in context; nothing judges the local part.
+  if (!local || !raw || /\s|\p{C}/u.test(local) || /\s|(?![\u200c\u200d])\p{C}/u.test(raw) || /[/?#:@\\[\]%]/.test(raw)) return ""
+  try {
+    const host = new URL(`http://${raw}`).hostname
+    // A plain ASCII domain whose last label isn't all digits, the same rule the server applies: URL turns IPv4 forms
+    // like 127.1 into 127.0.0.1, which is never a mail domain; digit-leading names like accounts.3com still match.
+    return /^(?:[a-z0-9-]+\.)+(?![0-9]+$)[a-z0-9-]+$/.test(host) ? host : ""
+  } catch { return "" }
+}
+
+/** Whether the staff IdP answers for an address: every address until domains are configured. */
+export const ssoDomain = (m: { ssoDomains?: readonly string[] } | undefined, address: string) =>
+  !m?.ssoDomains?.length || m.ssoDomains.includes(domainOf(address))
+
 export function SignIn() {
   const [magic, setMagic] = useState<string>()
   const [magicRefused, setMagicRefused] = useState(false)
@@ -176,10 +212,12 @@ export function SignIn() {
   useEffect(() => {
     const q = new URLSearchParams(location.search)
     if (!q.has("error")) return
+    const refused = q.get("error")
     q.delete("error"); q.delete("error_description")
     history.replaceState(null, "", `${location.pathname}${q.size ? `?${q}` : ""}${location.hash}`)
     setStep({ kind: "start" })
-    setError(NOT_AVAILABLE)
+    const fromSso = refused === "account_not_linked" && pendingMethod.take() === "sso"
+    setError(fromSso ? SSO_NOT_LINKED : NOT_AVAILABLE)
   }, [])
   useEffect(() => {
     const controller = new AbortController()
@@ -192,25 +230,7 @@ export function SignIn() {
     return () => clearTimeout(t)
   }, [wait])
 
-  // Matching converts the typed domain to its punycode A-label form (the same IDNA rules the server enforces),
-  // so an internationalized address matches the stored xn-- form; case folding stays because DNS ignores case.
-  const domainOf = (address: string) => {
-    // Only ordinary spaces around the address are forgiven; everything else must be one local@domain mailbox.
-    const parts = address.replace(/^ +| +$/g, "").toLowerCase().split("@")
-    if (parts.length !== 2) return ""
-    const [local, raw] = parts as [string, string]
-    // Whitespace or controls anywhere, and URL delimiters in the domain, never match rather than letting the URL parser
-    // drop or cut them. ZWNJ/ZWJ pass only in the domain, where URL judges them in context; nothing judges the local part.
-    if (!local || !raw || /\s|\p{C}/u.test(local) || /\s|(?![\u200c\u200d])\p{C}/u.test(raw) || /[/?#:@\\[\]%]/.test(raw)) return ""
-    try {
-      const host = new URL(`http://${raw}`).hostname
-      // A plain ASCII domain whose last label isn't all digits, the same rule the server applies: URL turns IPv4 forms
-      // like 127.1 into 127.0.0.1, which is never a mail domain; digit-leading names like accounts.3com still match.
-      return /^(?:[a-z0-9-]+\.)+(?![0-9]+$)[a-z0-9-]+$/.test(host) ? host : ""
-    } catch { return "" }
-  }
-  const canSso = (address: string) => !forced && !!m?.sso &&
-    (!m.ssoDomains?.length || m.ssoDomains.includes(domainOf(address)))
+  const canSso = (address: string) => !forced && !!m?.sso && ssoDomain(m, address)
   const ssoHere = canSso(email)
   const social = forced ? undefined : m?.social
   const go = (next: Step) => { setError(undefined); setStep(next) }
@@ -249,10 +269,12 @@ export function SignIn() {
     finish(result)
   })
   const startSso = (hint?: string) => run(async () => {
+    pendingMethod.set("sso")
     finish(await post("/sign-in/social", { provider: m?.ssoProvider ?? "authentik", callbackURL, errorCallbackURL, ...(hint && { loginHint: hint }) }))
   })
   const errorCallbackURL = `${location.pathname}${location.search}`
   const startSocial = (provider: string, remember = false) => run(async () => {
+    pendingMethod.set(provider)
     finish(await post("/sign-in/social", { provider, callbackURL, errorCallbackURL }, true, remember))
   })
   const startPasskey = () => run(async () => {

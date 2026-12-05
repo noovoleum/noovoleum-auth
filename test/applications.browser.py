@@ -40,7 +40,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             org = {"id": "cedar", "slug": "cedar", "name": "Cedar Logistics", "role": "admin", "permissions": []}
             page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "actor", "name": "Ayu Nara", "email": "ayu@cedar.example", "platformAdmin": False}, "orgs": [org], **authority}))
             page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
-            page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": "https://auth.noovoleum.example", "sso": True, "ssoProvider": "authentik", "emailCode": True, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
+            META = {"issuer": "https://auth.noovoleum.example", "sso": True, "ssoProvider": "authentik", "emailCode": True, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}
+            page.route("**/v1/meta", lambda r: r.fulfill(json=META))
             settings_rows = [
                 {"key": "issuer", "label": "Issuer", "type": "text", "configured": "https://auth.noovoleum.example/api/auth", "effective": "https://auth.noovoleum.example/api/auth",
                  "applies": "restart", "editable": False, "pending": False, "source": "environment",
@@ -317,11 +318,55 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("already linked to another Noovoleum user", exact=False)).to_be_visible()
             page.goto(origin + "/account/security?error=email_does_not_match")
             expect(page.get_by_text("Linking didn't finish", exact=False)).to_be_visible()
+            page.goto(origin + "/account/security?error=unable_to_link_account")
+            expect(page.get_by_text("didn't confirm your email address as verified", exact=False)).to_be_visible()
+            expect(page.get_by_text("Use an account with the same email address", exact=False)).to_have_count(0)
             page.goto(origin + "/account/security")
             expect(page.get_by_role("heading", name="Account security", exact=True)).to_be_visible()
             expect(page.get_by_text("Linking didn't finish", exact=False)).to_have_count(0)
             setup = page.get_by_role("button", name="Set up authenticator", exact=True)
             expect(setup).to_be_enabled()
+            # SSO is linked from here too: one row for the configured staff IdP, here on an explicit match of this account's
+            # own domain, not only on the open list. Link goes to that provider with this page as the way back, and the row
+            # reads Linked once the account holds the provider.
+            page.route("**/v1/meta", lambda r: r.fulfill(json={**META, "ssoDomains": ["cedar.example"]}))
+            page.reload()  # the page reads the domains when it loads
+            expect(setup).to_be_enabled()
+            links = []
+            page.route("**/api/auth/link-social", lambda r: (links.append(r.request.post_data_json), r.fulfill(json={"url": origin + "/provider/sso"})))
+            page.route("**/provider/sso", lambda r: r.fulfill(body="<title>At the provider</title>", content_type="text/html"))
+            sso_row = page.get_by_role("listitem").filter(has=page.get_by_text("SSO", exact=True))
+            shot("account-security-sso")
+            sso_row.get_by_role("button", name="Link", exact=True).click()
+            expect(page).to_have_url(origin + "/provider/sso")
+            assert links == [{"provider": "authentik", "callbackURL": "/account/security", "errorCallbackURL": "/account/security"}], links
+            page.route("**/api/auth/list-accounts", lambda r: r.fulfill(json=[{"id": "acc-sso", "providerId": "authentik"}]))  # the row needs the account's id to offer Unlink
+            page.goto(origin + "/account/security")
+            expect(sso_row.get_by_text("Linked", exact=True)).to_be_visible()
+            expect(sso_row.get_by_role("button", name="Link", exact=True)).to_have_count(0)
+            expect(sso_row.get_by_role("button", name="Unlink SSO", exact=True)).to_be_visible()  # the same row template as Google and Microsoft
+            shot("account-security-sso-linked")
+            # The row follows the sign-in button's rule: an address outside the configured SSO domains is not offered a link.
+            page.unroute("**/api/auth/list-accounts")
+            page.route("**/api/auth/list-accounts", lambda r: r.fulfill(json=[]))
+            page.unroute("**/v1/meta")
+            page.route("**/v1/meta", lambda r: r.fulfill(json={**META, "ssoDomains": ["noovoleum.example"]}))
+            page.reload()
+            expect(page.get_by_role("button", name="Set up authenticator", exact=True)).to_be_enabled()
+            expect(page.get_by_role("button", name="Link", exact=True)).to_have_count(0)  # the only Link here was the SSO row's
+            expect(sso_row).to_have_count(0)
+            # A link that already exists stays listed there, whatever the domains say now, so it can be unlinked.
+            page.unroute("**/api/auth/list-accounts")
+            page.route("**/api/auth/list-accounts", lambda r: r.fulfill(json=[{"id": "acc-sso", "providerId": "authentik"}]))
+            page.reload()
+            expect(sso_row.get_by_role("button", name="Unlink SSO", exact=True)).to_be_visible()
+            expect(sso_row.get_by_role("button", name="Link", exact=True)).to_have_count(0)
+            shot("account-security-sso-linked-outside-domain")
+            page.unroute("**/v1/meta")
+            page.route("**/v1/meta", lambda r: r.fulfill(json=META))
+            page.unroute("**/api/auth/list-accounts")  # the enrolment below again sees an account that answers nothing
+            page.unroute("**/api/auth/link-social")
+            page.goto(origin + "/account/security")
             # This fixture account has no local password (/api/auth/list-accounts answers nothing): none is asked.
             expect(page.get_by_label("Your password", exact=True)).to_have_count(0)
             # It proves the enrolment with a code mailed to this session instead (x-auth-enroll-code on both steps).

@@ -17,6 +17,10 @@ process.env.MICROSOFT_CLIENT_ID = clientId
 process.env.MICROSOFT_CLIENT_SECRET = "test-only"
 process.env.GOOGLE_CLIENT_ID = "google-fixture"
 process.env.GOOGLE_CLIENT_SECRET = "test-only"
+// The staff IdP as well: the SSO cases below read its genericOAuth configuration.
+process.env.AUTHENTIK_ISSUER = "https://idp.noovoleum.test"
+process.env.AUTHENTIK_CLIENT_ID = "staff-fixture"
+process.env.AUTHENTIK_CLIENT_SECRET = "test-only"
 mock.module("better-auth", () => ({ betterAuth: (options: any) => ({ options }) }))
 const { auth } = await import("../server/auth.ts")
 const { pool } = await import("../server/db.ts")
@@ -28,7 +32,9 @@ function fixture(local = user) {
   const accounts = [{ ...account, providerId: "old-provider", accountId: "old-sub", userId: user.id }]
   const calls: string[] = []
   const context = {
-    options: auth.options, trustedProviders: [], socialProviders: [],
+    // Mirrors the server: account.accountLinking.trustedProviders is not configured, so Better Auth's getTrustedProviders
+    // returns an empty list and nothing here is a trusted provider.
+    options: auth.options, trustedProviders: (auth.options.account?.accountLinking?.trustedProviders ?? []) as never[], socialProviders: [],
     logger: { error() {}, warn() {} },
     internalAdapter: {
       async findAccountOwnerByKey(key: typeof account) {
@@ -36,6 +42,7 @@ function fixture(local = user) {
         return owned ? { kind: "owned", user, account: owned } : null
       },
       async findUserByEmail(email: string) { return email === local.email ? { user: local, accounts } : null },
+      async findUserById(id: string) { return id === local.id ? local : null }, // Better Auth's own reads; the hook must not need it
       async findAccountByKey(key: typeof account) { return accounts.find(a => a.providerId === key.providerId && a.accountId === key.accountId) },
       async updateAccount() { calls.push("update"); return accounts.at(-1) },
       async linkAccount(a: typeof accounts[number]) { calls.push("link"); accounts.push(a); return a },
@@ -52,6 +59,97 @@ test("staff SSO cannot implicitly link an existing account", async () => {
     .rejects.toMatchObject({ body: { code: "account_not_linked" } })
   expect(f.accounts).toEqual(before)
   expect(f.calls).toEqual([])
+})
+
+test("a signed-in user links the staff SSO identity explicitly, and only with a provider-verified address", async () => {
+  const f = fixture(), link = { userId: user.id, email: user.email }
+  const previous = structuredClone(f.accounts[0])
+  const staff = { providerId: "authentik", accountId: "staff-sub" }
+  f.ctx.body = { callbackURL: "/account/security" }
+  f.ctx.setSignedCookie = async () => {}
+  Object.assign(f.ctx.context, {
+    oauthConfig: { storeStateStrategy: "database" }, secret: "fixture-only",
+    createAuthCookie: () => ({ name: "state", attributes: {} }),
+  })
+  f.ctx.context.internalAdapter.createVerificationValue = async (value: unknown) => value
+  await runWithRequestState(new WeakMap(), async () => {
+    await generateState(f.ctx, { link })
+    // An address the IdP has not verified links nothing: nothing is a trusted provider here (`account.accountLinking.
+    // trustedProviders` is not configured, so Better Auth's getTrustedProviders returns an empty list, as the fixture does).
+    const unverified = await linkOAuth(f.ctx, { link, userInfo: { ...user, emailVerified: false }, account: staff, profile: {} })
+    expect(unverified.linked).toBe(false)
+    expect(unverified).toMatchObject({ error: { code: "unable_to_link_account" } })
+    expect(f.accounts).toEqual([previous])
+    expect(f.calls).toEqual([])
+    expect(await linkOAuth(f.ctx, { link, userInfo: user, account: staff, profile: {} })).toEqual({ linked: true })
+  })
+  expect(f.accounts).toEqual([previous, expect.objectContaining({ ...staff, userId: user.id })])
+  expect(f.calls).toEqual(["create"])
+})
+
+test("an explicit link makes no write of its own on the account, for the staff IdP and for Google, even when the address is not verified here yet", async () => {
+  // A rule in the database verifies the address with the staff IdP's link row itself (engine-store.ts, noov_sso_link_verifies);
+  // the proof against a real server covers it. The hook must not: a write here would hold for a link Better Auth refuses.
+  const f = fixture({ ...user, emailVerified: false }), link = { userId: user.id, email: user.email }
+  const updates: unknown[] = []
+  f.ctx.context.internalAdapter.updateUser = async (id: string, data: unknown) => { updates.push([id, data]); return user }
+  f.ctx.body = { callbackURL: "/account/security" }
+  f.ctx.setSignedCookie = async () => {}
+  Object.assign(f.ctx.context, {
+    oauthConfig: { storeStateStrategy: "database" }, secret: "fixture-only",
+    createAuthCookie: () => ({ name: "state", attributes: {} }),
+  })
+  f.ctx.context.internalAdapter.createVerificationValue = async (value: unknown) => value
+  // Another address, or one the IdP does not assert as verified: Better Auth refuses, and nothing is written, neither a row
+  // nor any call on the adapter.
+  const refused = async (account: { providerId: string; accountId: string }, userInfo: typeof user) => {
+    const calls = f.calls.length, rows = structuredClone(f.accounts)
+    expect((await linkOAuth(f.ctx, { link, userInfo, account, profile: {} })).linked).toBe(false)
+    expect(f.calls).toHaveLength(calls)
+    expect(f.accounts).toEqual(rows)
+  }
+  await runWithRequestState(new WeakMap(), async () => {
+    await generateState(f.ctx, { link })
+    for (const providerId of ["authentik", "google"]) {
+      const account = { providerId, accountId: `${providerId}-sub` }
+      expect(await linkOAuth(f.ctx, { link, userInfo: { ...user, id: `${providerId}-upstream-id` }, account, profile: {} })).toEqual({ linked: true })
+      await refused(account, { ...user, email: "other@noovoleum.test" })
+      await refused(account, { ...user, emailVerified: false })
+    }
+  })
+  // The link's own row, twice, and nothing on the user.
+  expect(f.calls).toEqual(["create", "create"])
+  expect(updates).toEqual([])
+})
+
+test("a first login through the staff IdP creates an account only for an address the IdP asserts as verified", async () => {
+  const validate = auth.options.user!.validateUserInfo!
+  const firstLogin = (emailVerified: boolean, providerId: string) =>
+    validate({ user: { ...user, emailVerified }, source: { action: "create-user", method: "oauth", oauth: { providerId } } } as never, fixture().ctx as never)
+  // Refused before any row is written, with the code Better Auth uses for the same refusal after it has written them.
+  expect(await firstLogin(false, "authentik")).toEqual({ error: "email_not_verified" })
+  expect(await firstLogin(true, "authentik")).toBeUndefined()
+  expect(await firstLogin(false, "google")).toBeUndefined() // not this rule's provider
+})
+
+test("a linked staff-SSO sign-in rewrites nothing on the account, even when the IdP now says another address", async () => {
+  // The plugin keeps the options it was created with: { config: [...] }.
+  const staff = ((auth.options.plugins as unknown as { id?: string; options?: { config?: { providerId?: string; overrideUserInfo?: boolean }[] } }[])
+    .find((p) => p.id === "generic-oauth"))?.options?.config?.[0]
+  expect(staff?.providerId).toBe("authentik") // found: the next line cannot pass by reading nothing
+  expect(staff?.overrideUserInfo ?? false).toBe(false)
+  const f = fixture()
+  f.accounts.push({ providerId: "authentik", accountId: "staff-sub", userId: user.id })
+  const updates: unknown[] = []
+  f.ctx.context.internalAdapter.updateUser = async (id: string, data: unknown) => { updates.push([id, data]); return user }
+  const signedIn = await handleOAuthUserInfo(f.ctx, {
+    userInfo: { ...user, email: "renamed@noovoleum.test", name: "Renamed upstream" },
+    account: { providerId: "authentik", accountId: "staff-sub" },
+    overrideUserInfo: staff?.overrideUserInfo,
+  })
+  expect(signedIn.data?.session.userId).toBe(user.id)
+  expect(f.calls).toEqual(["update", "session"])
+  expect(updates).toEqual([])
 })
 
 test("explicit link preserves previous provider; different email and foreign subject refuse without writes", async () => {

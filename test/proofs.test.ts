@@ -5791,6 +5791,144 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       coded(await viaSso(await loginQuery(authorizeQs(nexus, pkce().challenge)))) // control: the same callback completes a plain request
     } finally { reqBase = BASE; sso.kill(); up.stop(true) }
   })
+
+  test("an existing account links the staff IdP through /link-social, another account cannot take that identity, and the first linked sign-in of a locally unverified account succeeds without rewriting the account", async () => {
+    const UP = await freePort(), port = await freePort(), base = `http://127.0.0.1:${port}`, upstream = `http://127.0.0.1:${UP}`
+    const sub = `sso-link-${randomBytes(4).toString("hex")}`
+    const holder = await mkUser("sso-link-a"), rival = await mkUser("sso-link-b")
+    // Both stay unverified here, as invited accounts are until they sign in by email.
+    // What the IdP says about its one user; each step below changes it.
+    const profile = { email: holder.email, name: "Upstream name", verified: true, sub }
+    const up = Bun.serve({ port: UP, hostname: "127.0.0.1", fetch: (r) => {
+      const p = new URL(r.url).pathname
+      if (p === "/.well-known/openid-configuration") return Response.json({ issuer: upstream, authorization_endpoint: `${upstream}/authorize`,
+        token_endpoint: `${upstream}/token`, userinfo_endpoint: `${upstream}/userinfo` })
+      if (p === "/token") return Response.json({ access_token: "sso-link-at", token_type: "Bearer", expires_in: 300 })
+      if (p === "/userinfo") return Response.json({ id: profile.sub, sub: profile.sub, email: profile.email, email_verified: profile.verified, name: profile.name })
+      return new Response("not found", { status: 404 })
+    } })
+    const sso = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(),
+      RUN_MIGRATIONS: "0", PORT: String(port), AUTHENTIK_ISSUER: upstream, AUTHENTIK_CLIENT_ID: "sso-link", AUTHENTIK_CLIENT_SECRET: "sso-link-secret" },
+      stdout: "ignore", stderr: "inherit" })
+    try {
+      for (let n = 0; ; n++) {
+        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
+        if (n > 120 || sso.exitCode !== null) throw new Error("SSO server did not start")
+        await Bun.sleep(100)
+      }
+      reqBase = base
+      /** The browser's return from the IdP: the answer is the Navigate response's Location. */
+      const back = async (jar: Jar, authz: URL) => {
+        const cb = await req(A_HOST, `/api/auth/callback/authentik?code=sso-link-code&state=${encodeURIComponent(authz.searchParams.get("state")!)}`,
+          { jar, headers: { accept: "text/html", "sec-fetch-mode": "navigate" } })
+        expect(cb.status).toBe(302)
+        return new URL(cb.headers.get("location")!, `http://${A_HOST}`)
+      }
+      const ownerOf = () => q<{ userId: string }>(`select "userId" from account where "providerId"='authentik' and "accountId"=$1`, [sub])
+      const accountRow = (id = holder.id) => q<{ email: string; name: string; emailVerified: boolean }>(`select email, name, "emailVerified" from "user" where id=$1`, [id])
+      const verified = async (id: string) => (await q<{ emailVerified: boolean }>(`select "emailVerified" from "user" where id=$1`, [id]))[0]?.emailVerified
+      /** Rows in the three tables a sign-in can write; equal before and after a refusal that writes nothing. */
+      const rows = async () => (await q<{ n: number }>(`select ((select count(*) from "user") + (select count(*) from account) + (select count(*) from session))::int as n`))[0]?.n
+      expect(await verified(holder.id)).toBe(false)
+
+      // 1. Account security's Link: signed in, the IdP asserts this account's address as verified. The link row verifies the
+      //    address, in the same commit (a rule in the database). Better Auth alone would do it one sign-in later, after
+      //    refusing that sign-in.
+      const jar = await signIn(A_HOST, holder.email)
+      const start = await post("/link-social", { provider: "authentik", callbackURL: "/account/security", errorCallbackURL: "/account/security" }, jar)
+      expect(start.status).toBe(200)
+      const authz = new URL((await start.json()).url)
+      expect(`${authz.origin}${authz.pathname}`).toBe(`${upstream}/authorize`)
+      const linked = await back(jar, authz)
+      expect([linked.pathname, linked.search]).toEqual(["/account/security", ""])
+      expect(await ownerOf()).toEqual([{ userId: holder.id }])
+      expect(await accountRow()).toEqual([{ email: holder.email, name: "P24 sso-link-a", emailVerified: true }])
+      const listed = await req(A_HOST, "/api/auth/list-accounts", { jar })
+      expect((await listed.json() as { providerId: string }[]).map((a) => a.providerId).sort()).toEqual(["authentik", "credential"])
+
+      // 2. Another signed-in account, the same IdP identity: refused, and the link does not move. A refused link verifies
+      //    nothing: the rival's address is as unverified as before.
+      profile.email = rival.email
+      const rivalJar = await signIn(A_HOST, rival.email)
+      const rivalStart = await post("/link-social", { provider: "authentik", callbackURL: "/account/security", errorCallbackURL: "/account/security" }, rivalJar)
+      const taken = await back(rivalJar, new URL((await rivalStart.json()).url))
+      expect([taken.pathname, taken.searchParams.get("error")]).toEqual(["/account/security", "account_already_linked_to_different_user"])
+      expect(await ownerOf()).toEqual([{ userId: holder.id }])
+      expect(await verified(rival.id)).toBe(false)
+
+      // 3. The first sign-in through the IdP, a new browser, which now says another address and name: a session for the same
+      //    account on the first attempt, nothing rewritten.
+      Object.assign(profile, { email: `renamed-${randomBytes(3).toString("hex")}@agrinas.test`, name: "Renamed upstream" })
+      const fresh: Jar = {}
+      const signInStart = await post("/sign-in/social", { provider: "authentik", callbackURL: "/" }, fresh)
+      expect(signInStart.status).toBe(200)
+      const signedIn = await back(fresh, new URL((await signInStart.json()).url))
+      expect([signedIn.pathname, signedIn.search]).toEqual(["/", ""])
+      // The cookie the browser was given works on the next request.
+      expect(((await (await req(A_HOST, "/v1/me", { jar: fresh })).json()) as { user: { email: string } }).user.email).toBe(holder.email)
+      // Two sessions for the account now: the password one, and this one, which the first IdP return issued.
+      expect(await sessions(holder.id)).toHaveLength(2)
+      expect((await sessions(holder.id))[0]?.authMethod).toBeNull()
+      expect(await accountRow()).toEqual([{ email: holder.email, name: "P24 sso-link-a", emailVerified: true }])
+
+      // 4. The rule is the staff IdP's alone: its trigger names the two ids the server may use, and a link row of another
+      //    provider verifies nothing.
+      const rule = (await q<{ def: string }>(`select pg_get_triggerdef(oid) def from pg_trigger where tgname='noov_sso_link_verifies'`))[0]?.def ?? ""
+      expect(rule).toContain("'authentik'")
+      expect(rule).toContain("'zitadel'")
+      const other = await mkUser("sso-link-c")
+      await qa(`insert into account (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") values ($1, $2, 'google', $3, now(), now())`,
+        [randomBytes(8).toString("hex"), "sso-link-google", other.id])
+      expect(await verified(other.id)).toBe(false)
+
+      // 5. A first login whose address the IdP does not assert as verified: refused with the code the page already knows, and
+      //    nothing is written. Better Auth alone writes the user and the link row first, and the rule above would then verify
+      //    the address.
+      const freshAddress = `sso-first-${randomBytes(3).toString("hex")}@agrinas.test`
+      Object.assign(profile, { sub: "sso-first-login", email: freshAddress, verified: false, name: "First login name" })
+      const before = await rows()
+      const refusedJar: Jar = {}
+      const refusedStart = await post("/sign-in/social", { provider: "authentik", callbackURL: "/", errorCallbackURL: "/sign-in" }, refusedJar)
+      const refused = await back(refusedJar, new URL((await refusedStart.json()).url))
+      expect([refused.pathname, refused.searchParams.get("error")]).toEqual(["/sign-in", "email_not_verified"])
+      expect(await q(`select id from "user" where email=$1`, [freshAddress])).toEqual([])
+      expect(await rows()).toBe(before)
+      // 6. The same identity, its address now asserted as verified: the first login creates the account with the IdP's own
+      //    name and address, verified, and a session.
+      profile.verified = true
+      const firstJar: Jar = {}
+      const firstStart = await post("/sign-in/social", { provider: "authentik", callbackURL: "/" }, firstJar)
+      const first = await back(firstJar, new URL((await firstStart.json()).url))
+      expect([first.pathname, first.search]).toEqual(["/", ""])
+      expect(await q(`select name, "emailVerified" from "user" where email=$1`, [freshAddress])).toEqual([{ name: "First login name", emailVerified: true }])
+      expect(await sessions((await q<{ id: string }>(`select id from "user" where email=$1`, [freshAddress]))[0]!.id)).toHaveLength(1)
+
+      // 7. Pinned, not fixed: a staff link that predates the database rule, on an account whose address is not verified here.
+      //    The rule fires when the link row is written, so it does not apply to that row. Better Auth stores the verified flag
+      //    on the next sign-in at which the IdP asserts the address, and checks the copy it loaded before
+      //    (oauth2/link-account.mjs:277, :365): that sign-in is refused and the one after it signs in. The rows are not
+      //    backfilled; a link row alone does not show that the IdP asserted the address.
+      const old = await mkUser("sso-link-old")
+      await qa(`update "user" set "emailVerified" = true where id = $1`, [old.id])
+      await qa(`insert into account (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") values ($1, $2, 'authentik', $3, now(), now())`,
+        [randomBytes(8).toString("hex"), "sso-link-old", old.id])
+      await qa(`update "user" set "emailVerified" = false where id = $1`, [old.id])
+      expect(await verified(old.id)).toBe(false)
+      Object.assign(profile, { sub: "sso-link-old", email: old.email, verified: true, name: "Upstream name" })
+      const onceJar: Jar = {}
+      const onceStart = await post("/sign-in/social", { provider: "authentik", callbackURL: "/", errorCallbackURL: "/sign-in" }, onceJar)
+      const once = await back(onceJar, new URL((await onceStart.json()).url))
+      expect([once.pathname, once.searchParams.get("error")]).toEqual(["/sign-in", "email_not_verified"])
+      expect(await verified(old.id)).toBe(true)
+      expect(await sessions(old.id)).toHaveLength(0)
+      const againJar: Jar = {}
+      const againStart = await post("/sign-in/social", { provider: "authentik", callbackURL: "/" }, againJar)
+      const again = await back(againJar, new URL((await againStart.json()).url))
+      expect([again.pathname, again.search]).toEqual(["/", ""])
+      expect(await sessions(old.id)).toHaveLength(1)
+      expect(await accountRow(old.id)).toEqual([{ email: old.email, name: "P24 sso-link-old", emailVerified: true }])
+    } finally { reqBase = BASE; sso.kill(); up.stop(true) }
+  })
 })
 
 describe("F2A owner invariant", () => {

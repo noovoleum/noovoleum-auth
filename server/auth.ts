@@ -33,6 +33,7 @@ export async function seedResources() {
 
 export const accessTokenTtl = Number(env.ACCESS_TOKEN_TTL ?? 300)
 export const refreshTokenTtl = Number(env.REFRESH_TOKEN_TTL ?? 30 * 24 * 3600)
+// The database rule noov_sso_link_verifies (engine-store.ts) names both ids: a new one needs both places.
 export const ssoProvider = env.ZITADEL_ISSUER ? "zitadel" : "authentik"
 export const ssoEnabled = !!(env.ZITADEL_ISSUER || env.AUTHENTIK_ISSUER)
 /** OIDC claims_supported. The provider also bounds signed `claims.userinfo` names by it; the consent page maps them. */
@@ -197,7 +198,8 @@ const federation = ssoEnabled
       scopes: ["openid", "email", "profile"],
       pkce: true,
       requireEmailVerification: true,
-      overrideUserInfo: true,
+      // overrideUserInfo stays off: a linked sign-in must not rewrite the account's own name or address, which
+      // invitations and email sign-in depend on. A first login still creates the account with the IdP's values.
     }] })]
   : []
 
@@ -215,8 +217,17 @@ export const auth = betterAuth({
   // allowUnlinkingAll: its last-account rule only counts accounts; server/signin-lock.ts counts passkeys and the email code in the delete's own transaction.
   account: { accountLinking: { requireLocalEmailVerified: true, allowUnlinkingAll: true } },
   user: { async validateUserInfo({ user, source }) {
+    if (source.action === "create-user") {
+      // A first login through the staff IdP creates the account only for an address the IdP asserts as verified. Better Auth
+      // writes the user and the link row before it refuses an unverified address (oauth2/link-account.mjs:317-370), and the
+      // database's link rule would then verify it. A refusal here writes nothing.
+      if (source.oauth?.providerId === ssoProvider && user.emailVerified !== true) return { error: "email_not_verified" }
+      return
+    }
     if (source.action !== "link-account") return
-    // Explicit links already require authentication and Better Auth's same-email check.
+    // Explicit links already require authentication and Better Auth's same-email check. The hook writes nothing: a link to
+    // the staff IdP verifies an address that is not verified here yet by a rule in the database, with the link row itself
+    // (engine-store.ts, noov_sso_link_verifies).
     if ((await getOAuthState())?.link) return
     const provider = source.oauth?.providerId
     if (!provider || !socialSignIn.includes(provider) || user.emailVerified !== true) return { error: "account_not_linked" }

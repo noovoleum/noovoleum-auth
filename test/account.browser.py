@@ -203,10 +203,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state["accounts"] = [{"id": "acc-ghost", "providerId": "ghost"}]
                 load()
                 expect(page.get_by_role("button", name="Remove YubiKey")).to_be_disabled()
-                # An SSO-only account is told so by name (SSO links are not listed as rows).
+                # An SSO-only account is told so by name, and its row is here with an Unlink that stays disabled.
                 state.update(sso=True, accounts=[{"id": "acc-sso", "providerId": "authentik"}], passkeys=[])
                 load()
                 expect(page.get_by_text("Noovoleum SSO is your only way to sign in, so it can't be removed.", exact=False)).to_be_visible()
+                expect(page.get_by_role("button", name="Unlink SSO")).to_be_disabled()
+                state["passkeys"] = [{"id": "pk-only", "name": "YubiKey", "createdAt": "2026-10-04T08:00:00Z"}]
+                load()
+                expect(page.get_by_role("button", name="Unlink SSO")).to_be_enabled()  # a passkey next to it frees the row, like any provider
                 state.update(accounts=[], passkeys=[{"id": "pk-only", "name": "YubiKey", "createdAt": "2026-10-04T08:00:00Z"}])
                 state.update(sso=False)
                 load()

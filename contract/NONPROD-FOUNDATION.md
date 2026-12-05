@@ -54,6 +54,11 @@ Pinned source traced: Better Auth **1.7.15**, `dist/api/routes/account.mjs`,
   `overrideUserInfoOnSignIn`; `handleOAuthUserInfo` updates local email from the
   linked provider even when its subject is already bound. Different providers
   could oscillate canonical email. This behavior is reported, not changed here.
+- 2026-12-04, PR #82: the first proposal below is done for the staff IdP.
+  `overrideUserInfo` is left at its default (`false`), so a linked sign-in
+  rewrites neither name nor address (`test/federation.test.ts`, and a PostgreSQL
+  proof that links through `/link-social`). The privileged-link gate below is
+  still not built.
 
 Safest minimal proposal for separate approval: preserve canonical local email
 (`overrideUserInfo=false`), keep cross-email linking off, and hold privileged

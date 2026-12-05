@@ -25,6 +25,7 @@ shots = os.environ.get("AUTH_SCREENSHOTS")
 assert (web / "index.html").is_file(), "Build the Auth web bundle first"
 META = {"issuer": "ISSUER", "sso": True, "ssoProvider": "authentik", "emailCode": True, "ssoDomains": ["noovoleum.com"], "social": ["google", "microsoft"],
         "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 3600}
+REFUSAL = "That sign-in method isn't linked to this account yet. Sign in another way. If SSO is available under Account security, link it there; if it is not, ask your administrator."
 
 with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
     Thread(target=server.serve_forever, daemon=True).start()
@@ -176,6 +177,27 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                                         "errorCallbackURL": "/sign-in?" + query, "loginHint": "raisal.wardana@noovoleum.com", "oauth_query": query}, request.value.post_data_json
                 expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
                 assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
+                # The provider refused this account: it exists here but is not linked to SSO. The page says so and where to
+                # link; only for that refusal and only in the tab that started SSO (the hint is taken when it is read).
+                page.goto(origin + "/sign-in?" + query + "&error=account_not_linked")
+                refusal = page.get_by_role("alert").filter(has_text="That sign-in method")
+                expect(refusal).to_have_text(REFUSAL)
+                expect(page.get_by_text("You can link Google or Microsoft", exact=False)).to_have_count(0)
+                expect(page).to_have_url(origin + "/sign-in?" + query)
+                shot("sso-not-linked")
+                # Without a mail sender the same refusal promises no method. The hint is one-use, so SSO starts again first.
+                meta["emailCode"] = False
+                page.goto(origin + "/sign-in?" + query)
+                email.fill("raisal.wardana@noovoleum.com")
+                with page.expect_request("**/api/auth/sign-in/social"):
+                    sso.click()
+                expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
+                page.goto(origin + "/sign-in?" + query + "&error=account_not_linked")
+                expect(page.get_by_text("Email codes are unavailable right now.", exact=True)).to_be_visible()  # the no-mail page is loaded
+                expect(refusal).to_have_text(REFUSAL)
+                meta["emailCode"] = True
+                page.goto(origin + "/sign-in?" + query + "&error=account_not_linked")  # the hint is gone: the ordinary message
+                expect(page.get_by_text("That sign-in method isn't available.", exact=False)).to_be_visible()
                 email.fill("devi@nusantara-energi.co.id")
                 expect(sso).to_have_count(0)
 

@@ -2,13 +2,13 @@ import { useState, type FormEvent } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
-import { Fingerprint, Monitor, Smartphone } from "lucide-react"
+import { Building2, Fingerprint, Monitor, Smartphone } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ConfirmButton } from "../confirm"
 import { PageHeader, useMe } from "../shell"
 import { meAtom, metaAtom } from "../data"
-import { Code, SOCIAL, passkeyCredential, passkeySupported } from "../sign-in"
+import { Code, SOCIAL, passkeyCredential, passkeySupported, ssoDomain } from "../sign-in"
 import { MailedCodePrompt, useMailedCode } from "./access"
 
 const call = async <A,>(path: string, body?: unknown): Promise<A> => {
@@ -67,11 +67,12 @@ function Profile() {
   </form>
 }
 
-/** Sign-in methods: link or unlink Google / Microsoft (same email, signed in), add or remove passkeys. Linked methods are
- *  the only way those providers can sign in; they never create an account. The last way to sign in cannot be removed (the
- *  server refuses it too: signin-lock.ts keepSignIn). */
-function SignInMethods() {
-  const meta = useAtomValue(metaAtom)
+/** Sign-in methods: link or unlink SSO, Google or Microsoft (same email, signed in), add or remove passkeys. Linked methods
+ *  are the only way Google and Microsoft can sign in; they never create an account. SSO also creates one on a first login, and
+ *  an account that already exists links it here. A new SSO link is offered where the sign-in page offers the button, on this
+ *  installation's SSO domains; a link that already exists stays listed, so it can be removed. The last way to sign in cannot
+ *  be removed (the server refuses it too: signin-lock.ts keepSignIn). */
+function SignInMethods({ email }: { email: string }) {  const meta = useAtomValue(metaAtom)
   const social = AsyncResult.isSuccess(meta) ? meta.value.social ?? [] : []
   const accounts = useQuery(linkedAccounts)
   const passkeys = useQuery({ queryKey: ["passkeys"], queryFn: () => call<{ id: string; name?: string | null; createdAt?: string }[]>("/passkey/list-user-passkeys").then((a) => (Array.isArray(a) ? a : [])) })
@@ -79,7 +80,9 @@ function SignInMethods() {
   const { busy, done, error, run } = useAction((() => {
     const code = new URLSearchParams(location.search).get("error")
     if (!code) return ""
-    return code === "account_already_linked_to_different_user"
+    return code === "unable_to_link_account"
+      ? "Linking didn't finish: your organization's sign-in provider didn't confirm your email address as verified, or your sign-in here had changed. Start again, and ask your administrator if it keeps failing."
+      : code === "account_already_linked_to_different_user"
       ? "That account is already linked to another Noovoleum user. Link a different account here, or sign in as that user instead."
       : "Linking didn't finish. Use an account with the same email address, then try again."
   })())
@@ -88,6 +91,12 @@ function SignInMethods() {
   // here (Google / Microsoft from /v1/meta, the SSO provider), passkeys, and the email code where this installation sends one.
   const info = AsyncResult.isSuccess(meta) ? meta.value : undefined
   const emailCode = !!info?.emailCode
+  // SSO first, then the social providers: one row template for every provider that can be linked here.
+  const providers = [
+    // Offered on the SSO domains. A link that already exists stays listed whatever the domains say now, so it can be unlinked.
+    ...(info?.sso && (ssoDomain(info, email) || linked.has(info.ssoProvider)) ? [{ id: info.ssoProvider, label: "SSO", Mark: Building2 }] : []),
+    ...social.filter((id) => SOCIAL[id]).map((id) => ({ id, ...SOCIAL[id]! })),
+  ]
   const configured = (providerId: string) => providerId === "credential" || social.includes(providerId) || (!!info?.sso && providerId === info.ssoProvider)
   const live = (accounts.data ?? []).filter((a) => configured(a.providerId))
   const ways = live.length + (passkeys.data?.length ?? 0) + (emailCode ? 1 : 0)
@@ -101,8 +110,7 @@ function SignInMethods() {
     <h2 className="font-semibold">Sign-in methods</h2>
     <p className="text-sm text-muted-foreground">{emailCode && "Your email code always works. "}Linked accounts must use the same email address as this account.</p>
     <ul className="divide-y rounded-md border">
-      {social.filter((id) => SOCIAL[id]).map((id) => {
-        const { label, Mark } = SOCIAL[id]!
+      {providers.map(({ id, label, Mark }) => {
         const accountId = linked.get(id)
         return <li key={id} className="flex flex-wrap items-center gap-3 p-3 text-sm [&_svg]:size-4">
           <Mark /><span className="flex-1">{label}</span>
@@ -292,7 +300,7 @@ export function AccountSecurity() {
   }
   return <><PageHeader title="Account security" description="How you sign in, and the authenticator app for sensitive changes." />
     <Profile />
-    <SignInMethods />
+    <SignInMethods email={me.user.email} />
     <Sessions />
     {confirmed ? <section className="space-y-3 rounded-lg border p-4">
       <p role="status">Authenticator enabled. Keep these single-use backup codes somewhere safe. They cannot authorize System changes.</p>
