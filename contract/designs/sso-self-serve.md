@@ -53,7 +53,7 @@ an account.
 |---|---|
 | this PR | [`server/auth.ts:192–203`](../../server/auth.ts#L192-L203): the staff IdP is one `genericOAuth` provider chosen by env, PKCE, `requireEmailVerification`, `overrideUserInfo` off. [`:121`](../../server/auth.ts#L121): `SSO_EMAIL_DOMAINS` decides which addresses are offered the SSO button; it authorizes nothing. [`web/src/console/sign-in.tsx:233`](../../web/src/console/sign-in.tsx#L233): the button appears for a configured domain, and for every address while none are configured, and [`:271`](../../web/src/console/sign-in.tsx#L271) is `startSso`, which posts `/sign-in/social`. |
 | this PR | [`web/src/console/pages/account-security.tsx`](../../web/src/console/pages/account-security.tsx): Account security links a provider through `/link-social` (signed in, same email) and unlinks it through `/unlink-account`. [`server/guards.ts:135`](../../server/guards.ts#L135): only email code and passkey sign-ins, a password sign-in without an enrolled second factor, and the second-factor verification of a sign-in count as local; every federation callback stays non-local, so SSO cannot satisfy a freshness requirement. |
-| `main` `9a60971` | Invitations, the capability catalog, the ACL lock with provenance GUCs, step-up and audit triggers exist and are reused unchanged ([contract/CONTRACT.md §11.4–11.5](../CONTRACT.md)). Account self-service exists: [`signin-lock.ts:29`](../../server/signin-lock.ts#L29) `keepSignIn` refuses the removal of the last way to sign in, inside the removal's own transaction, and a platform owner never unlinks with a session alone (`:31`). |
+| `main` `9a60971` | Invitations, the capability catalog, the ACL lock with provenance GUCs, step-up and audit triggers exist and are reused, the audit triggers with one guard each that section 5 states ([contract/CONTRACT.md §11.4–11.5](../CONTRACT.md)). Account self-service exists: [`signin-lock.ts:29`](../../server/signin-lock.ts#L29) `keepSignIn` refuses the removal of the last way to sign in, inside the removal's own transaction, and a platform owner never unlinks with a session alone (`:31`). |
 
 **Provider source pin.** Package citations are under `package/dist/` of the registry tarballs `better-auth-1.7.29.tgz`
 (the `bun.lock` pin, with `better-call` 1.4.6) and `@better-auth/sso-1.7.29.tgz` (not a dependency today). They were
@@ -85,15 +85,18 @@ read for this design; no runtime behaviour of the SSO plugin has been executed.
 - The staff IdP stays exactly as configured. Its provider id is reserved for connections.
 - `handleOAuthUserInfo` stays the one account path for every connection. `validateUserInfo` changes: it reads the
   connection from `source.sso.providerId` as well as `source.oauth.providerId`.
-- Invitations, the capability catalog and ceiling, the ACL lock with `asActor`, step-up, the audit triggers and the
-  error-redirect rules are used as they are. No new lock, audit sink or session kind.
+- Invitations, the capability catalog and ceiling, the ACL lock with `asActor`, step-up and the error-redirect rules
+  are used as they are. The audit triggers are used as they are with one guard each, for the connection table only,
+  which section 5 states. No new lock, audit sink or session kind.
 
 ### 2. Model
 
 A connection is one `ssoProvider` row with a required `organizationId`: provider id (`[a-z0-9-]`, unique, not
 reserved), one domain, `issuer`, and either an OIDC configuration (discovery URL, client id, secret, PKCE) or a SAML
 configuration (IdP metadata XML or entity id, entry point, signing certificates). The table joins the audited set and
-the ACL lock like `acl_app`. An organization has at most one connection; a domain belongs to at most one connection.
+the ACL lock like `acl_app`: its writes are `privileged`, so one that changes a column has to be attributed
+([server/acl.ts:183–190](../../server/acl.ts#L183-L190)). An organization has at most one connection; a domain
+belongs to at most one connection.
 
 - A domain in `SSO_EMAIL_DOMAINS` cannot be claimed: the staff IdP owns it.
 - A domain is claimed only after its TXT record is seen. Until then the connection can be edited and deleted, and
@@ -265,11 +268,17 @@ owns. Our own endpoints and our own link flow keep the same rules, each with a p
   `acl_revision` first ([server/engine-store.ts:91–92](../../server/engine-store.ts#L91-L92)), so the first
   statement that writes the table takes `acl_revision` before any row of it is locked. The callbacks' lock is such a
   statement, an update by row id and provider id (`lockSSOProviderRow`, `index.mjs:2036–2049`); they read the row
-  again and call `resolveUser` after it. That update sets one column to the value it already holds (`:2044–2048`), so
-  it is a lock and not a change of authority. The trigger that audits the set
-  ([server/engine-store.ts:237–238](../../server/engine-store.ts#L237-L238)) therefore writes no change row for an
-  update that leaves the row as it was, as it writes none for a session keepalive
-  ([server/engine-store.ts:97–99](../../server/engine-store.ts#L97-L99)). The engine's `transaction` helper takes
+  again and call `resolveUser` after it. That update sets one column to the value it already holds (`:2044–2048`) and
+  adds no other: no layer on its path does (`@better-auth/core` `db/adapter/factory.mjs:116`,
+  `@better-auth/kysely-adapter` `index.mjs:645–651`). It is a lock, but both audit triggers would take it for a
+  write. The one that records changes does not compare the row with itself, and skips session keepalives only
+  ([server/engine-store.ts:93–112](../../server/engine-store.ts#L93-L112)). The one that records actors inserts a row
+  for every row written, and refuses an unattributed write to a `privileged` table
+  ([server/acl.ts:198–205](../../server/acl.ts#L198-L205)); a sign-in callback is unattributed until it has a session
+  ([server/main.ts:346](../../server/main.ts#L346), [server/db.ts:66–68](../../server/db.ts#L66-L68)). So each of the
+  two learns one guard, for the connection table only: an update that leaves the row exactly as it was is a lock. It
+  writes no change row and no audit row, and it is not refused. An update that changes a column of a connection is
+  attributed and recorded as before. The engine's `transaction` helper takes
   `acl_revision` first ([server/engine.ts:88–92](../../server/engine.ts#L88-L92)), the order a sign-in takes, and so
   does every account, passkey and authenticator write, through the trigger on its own table
   ([server/engine-store.ts:213–215](../../server/engine-store.ts#L213-L215)). Our endpoints and the signed-in link
@@ -321,19 +330,18 @@ owns. Our own endpoints and our own link flow keep the same rules, each with a p
   not promised. Without a sender, an account whose only way was a link to that connection cannot sign in again.
   Whether that is allowed is the owner's decision 6 under *Decisions for the owner*, and until the owner answers, a
   deletion that would leave an account with no way to sign in is refused. Both answers change the deletion, and both
-  have a proof below. To refuse it, the deletion stops with the names of those accounts. Its final check has to be
-  serialized against a password, passkey or link removal that is taking the last other way, and a removal takes the
-  account's sign-in lock before it writes a row
-  ([server/signin-lock.ts:70](../../server/signin-lock.ts#L70), then the trigger on that write,
-  [server/engine-store.ts:213–215](../../server/engine-store.ts#L213-L215)). So the deletion takes those locks
-  first. It reads the accounts linked to the connection, takes `signin:<user id>` for each in ascending order of
-  user id, and only then writes the connection row, which takes `acl_revision`. Under those locks it reads the
-  linked accounts again. An account linked in the meantime has no lock, so the transaction rolls back and the
-  request starts again with the longer list, up to three times; after that it is refused as busy. It then names
-  the accounts that would be left without a way in, and stops. To permit it, the confirmation names those accounts
-  before the organization name is typed, and each one is notified at its own address before the deletion where a
-  sender is configured; without a sender nothing is sent, and the operator is told to reach those accounts another
-  way.
+  have a proof below. To refuse it, the deletion stops with the names of those accounts. Its final check reads the
+  accounts linked to the connection and what each would keep, under the connection's lock, which is `acl_revision`:
+  while it holds that, no link can be written and no connection row can change. A removal of an account's own way
+  has to be serialized against it by the same lock, and today it is not: the removal checks what would remain and
+  takes the fence only at its first write ([server/signin-lock.ts:98–101](../../server/signin-lock.ts#L98-L101),
+  then the trigger on that write, [server/engine-store.ts:213–215](../../server/engine-store.ts#L213-L215)). So
+  the removal path takes `acl_revision` right after the account's sign-in lock and before its check. That is the
+  second change this design asks of that file, after counting a link as a way in. The deletion itself takes no lock
+  of any account's, however many are linked, and a removal and the deletion started together end one after the
+  other, each check seeing what the other committed. To permit it, the confirmation names those accounts before the
+  organization name is typed, and each one is notified at its own address before the deletion where a sender is
+  configured; without a sender nothing is sent, and the operator is told to reach those accounts another way.
 
 ### 6. Delivery
 
@@ -359,7 +367,8 @@ Each phase lands with a failing baseline on the previous revision:
 - SAML: an unsigned response with an unsigned assertion, a wrong audience, a replayed response and a response without
   `InResponseTo` are each refused; the ID token for OIDC is verified against the discovery JWKS.
 - A connection sign-in is non-local: it does not satisfy `noov_local`.
-- The runtime role cannot write `ssoProvider` outside the attributed path; the audit row carries actor and operation.
+- The runtime role cannot change a `ssoProvider` row outside the attributed path; the audit row of an attributed
+  change carries actor and operation.
 - These proofs run against the actual endpoints, with a member who holds `sso:connection:manage` and a satisfied
   step-up, so that a refusal is the rule's and not a missing permission or a malformed body. Each one compares the
   whole connection row and its links before and after, and reads the audit row.
@@ -379,9 +388,11 @@ Each phase lands with a failing baseline on the previous revision:
   neither writes an `account` row or a session.
 - The connection table carries the statement-level ACL lock. While another transaction holds `acl_revision`, a
   statement that writes the table waits; once it is free, the statement holds `acl_revision` before it holds a row
-  of the table. No writer of a link is ever seen holding the connection row without it. A sign-in through a
-  connection leaves no `acl_change` row of kind `ssoProvider` behind: the lock is not a change of authority
-  ([server/engine-store.ts:106–107](../../server/engine-store.ts#L106-L107)).
+  of the table. No writer of a link is ever seen holding the connection row without it.
+- A sign-in through a connection leaves no row behind in either audit sink: no `acl_change` row of kind
+  `ssoProvider` and no `audit_event` row for it. An unattributed update that changes a column of a connection is
+  refused as `unattributed write to ssoProvider` ([server/acl.ts:201](../../server/acl.ts#L201)), and an attributed
+  one is recorded with its actor and operation (`:202–203`).
 - An identity-changing update, a deletion and a link write are raced in pairs, each pair started together in both
   orders, and every order ends without a deadlock and with exactly one outcome here. Update and link write: with the
   link first the update is refused (`index.mjs:2376–2427`) and the row and the link are as they were; with the update
@@ -405,8 +416,7 @@ Each phase lands with a failing baseline on the previous revision:
 - The lockout refusal is serialized against removals. The deletion and a removal of the account's last other way,
   a passkey, started together in both orders, end one after the other: with the removal first the deletion is
   refused and names the account; with the deletion first the removal is refused as the last method and the passkey
-  stays. A link made for another account while the deletion waits for those locks is found by the second read, the
-  first attempt rolls back, and the second takes that account's lock too.
+  stays. With the fence held by another transaction, the removal waits for it before it has read what would remain.
 - A provider id is registered again only with no `account` row under it, even where no connection row is, and never
   with the id of a configured provider that is disabled at the time. A proof pending for the deleted connection is
   not accepted, and the same subject at the new connection does not sign in as the old owner. The new connection
