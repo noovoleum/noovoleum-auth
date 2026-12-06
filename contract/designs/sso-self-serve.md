@@ -258,15 +258,22 @@ owns. Our own endpoints and our own link flow keep the same rules, each with a p
   transaction that writes the `account` row and the session.
   Our endpoints and that flow run on one physical transaction, as `server/signin-lock.ts:45–85` builds one: one
   connection, with an adapter whose `transaction` runs inside it, so the library's own writes join
-  (`@better-auth/core` `context/transaction.mjs:74`). One lock order serves every writer that holds both rows: the
-  connection row, then `acl_revision`. The callbacks lock the connection first and call `resolveUser` after it. The
-  engine's `transaction` helper takes `acl_revision` first
-  ([server/engine.ts:88–92](../../server/engine.ts#L88-L92)), and so does every account, passkey and authenticator
-  write, through the trigger `noov_invalidation_lock`
-  ([server/engine-store.ts:90–92](../../server/engine-store.ts#L90-L92),
-  [210–215](../../server/engine-store.ts#L210-L215)). An endpoint for connections that ran on that helper would take
-  the two rows the other way round to a sign-in, so these endpoints lock the connection row first and take
-  `acl_revision` after it, inside their own transaction.
+  (`@better-auth/core` `context/transaction.mjs:74`). One lock order serves every writer that holds both rows:
+  `acl_revision`, then the connection row. No writer chooses that order. Section 2 puts the connection table under
+  the statement-level trigger that `acl_app` carries
+  ([server/engine-store.ts:234–238](../../server/engine-store.ts#L234-L238)), and `noov_invalidation_lock` takes
+  `acl_revision` first ([server/engine-store.ts:91–92](../../server/engine-store.ts#L91-L92)), so the first
+  statement that writes the table takes `acl_revision` before any row of it is locked. The callbacks' lock is such a
+  statement, an update by row id and provider id (`lockSSOProviderRow`, `index.mjs:2036–2049`); they read the row
+  again and call `resolveUser` after it. The engine's `transaction` helper takes `acl_revision` first
+  ([server/engine.ts:88–92](../../server/engine.ts#L88-L92)), the order a sign-in takes, and so does every account,
+  passkey and authenticator write, through the trigger on its own table
+  ([server/engine-store.ts:213–215](../../server/engine-store.ts#L213-L215)). Our endpoints and the signed-in link
+  flow take the connection row only by a statement that writes it, never by a `SELECT … FOR UPDATE` sent before one:
+  with the row in hand such a writer would wait for `acl_revision` while a sign-in holds `acl_revision` and waits
+  for the row. They still build their own transaction, as `server/signin-lock.ts:45–85` builds one, because the
+  engine helper hands its callback a SQL reader only, and the lock, the library's writes and the audit row have to
+  share one connection.
   That the library's `runWithTransaction` is a database transaction is a property of the adapter, not of the call:
   the adapter factory's default is none (`@better-auth/core` `db/adapter/factory.mjs:18`, `:425–430`), and the plugin
   asserts the adapter has one only where the resolver or the guard is configured (`index.mjs:1598–1604`, `:2080–2090`).
@@ -310,12 +317,19 @@ owns. Our own endpoints and our own link flow keep the same rules, each with a p
   not promised. Without a sender, an account whose only way was a link to that connection cannot sign in again.
   Whether that is allowed is the owner's decision 6 under *Decisions for the owner*, and until the owner answers, a
   deletion that would leave an account with no way to sign in is refused. Both answers change the deletion, and both
-  have a proof below. To refuse it, the deletion stops with the names of those accounts, and its final check runs
-  under the account's sign-in lock
-  ([server/signin-lock.ts:45–70](../../server/signin-lock.ts#L45-L70)), so it cannot race a password, passkey or
-  link removal that is taking the last other way. To permit it, the confirmation names those accounts before the
-  organization name is typed, and each one is sent a recovery message at its own address before the deletion,
-  where a sender is configured.
+  have a proof below. To refuse it, the deletion stops with the names of those accounts. Its final check has to be
+  serialized against a password, passkey or link removal that is taking the last other way, and a removal takes the
+  account's sign-in lock before it writes a row
+  ([server/signin-lock.ts:70](../../server/signin-lock.ts#L70), then the trigger on that write,
+  [server/engine-store.ts:213–215](../../server/engine-store.ts#L213-L215)). So the deletion takes those locks
+  first. It reads the accounts linked to the connection, takes `signin:<user id>` for each in ascending order of
+  user id, and only then writes the connection row, which takes `acl_revision`. Under those locks it reads the
+  linked accounts again. An account linked in the meantime has no lock, so the transaction rolls back and the
+  request starts again with the longer list, up to three times; after that it is refused as busy. It then names
+  the accounts that would be left without a way in, and stops. To permit it, the confirmation names those accounts
+  before the organization name is typed, and each one is notified at its own address before the deletion where a
+  sender is configured; without a sender nothing is sent, and the operator is told to reach those accounts another
+  way.
 
 ### 6. Delivery
 
@@ -358,11 +372,20 @@ Each phase lands with a failing baseline on the previous revision:
   the capability, or together with a change of identity fields under links, is refused and changes nothing.
 - Every link is written under the connection's lock. A callback and a signed-in link are each refused after their
   connection was deleted and registered again, and after an identity change on a connection that had no links;
-  neither writes an `account` row or a session. An identity-changing update, a deletion and a link write, started
-  together, end one after the other with no deadlock, in either order: the link written first is deleted with its
-  connection, and the one that comes second is refused. An update that links allow, such as a rotation or a change
-  of domain, is not refused when it comes second; a sign-in that was open across it starts again
-  (`index.mjs:2916–2919`).
+  neither writes an `account` row or a session.
+- The connection table carries the statement-level ACL lock. While another transaction holds `acl_revision`, a
+  statement that writes the table waits; once it is free, the statement holds `acl_revision` before it holds a row
+  of the table. No writer of a link is ever seen holding the connection row without it.
+- An identity-changing update, a deletion and a link write are raced in pairs, each pair started together in both
+  orders, and every order ends without a deadlock and with exactly one outcome here. Update and link write: with the
+  link first the update is refused (`index.mjs:2376–2427`) and the row and the link are as they were; with the update
+  first the link write is refused (`:2091–2105`) and writes nothing. Deletion and link write: with the link first it
+  is deleted with its connection; with the deletion first the link write is refused and writes nothing. Update and
+  deletion: with the update first its change goes with the row, and with the deletion first the update is refused as
+  not found (`:2374`). All three at once end in one of those outcomes. An update that links allow, such as a
+  rotation or a change of domain, is not refused when it comes second. A sign-in that was open across it is refused
+  with `sso_provider_changed_during_authentication` and has to be started again (`:2916–2920`, `:3827`); after a
+  change of domain it fails until the new domain is proved (`:2379–2382`, `:2834`, `:3828`).
 - A deletion is one transaction: with a failure injected after the links are deleted, the connection and its links
   both remain. A successful one writes an audit row that names exactly the links it deleted.
 - Deleting a connection removes exactly its links, and no user; links of an unrelated provider stay. Separately from
@@ -371,8 +394,13 @@ Each phase lands with a failing baseline on the previous revision:
 - An account whose only way in is a link to the connection: without a mail sender the deletion is refused, and it
   names the account. With a sender it proceeds, and the account then signs in by email, at its own address, in a
   clean browser session, as an ordinary affected user. If the owner permits lockout, the refusal becomes a
-  confirmation that names the account, and the recovery message is sent first. An account that keeps another way is
-  the control.
+  confirmation that names the account, and nothing is sent, with no sender there. An account that keeps another way
+  is the control.
+- The lockout refusal is serialized against removals. The deletion and a removal of the account's last other way,
+  a passkey, started together in both orders, end one after the other: with the removal first the deletion is
+  refused and names the account; with the deletion first the removal is refused as the last method and the passkey
+  stays. A link made for another account while the deletion waits for those locks is found by the second read, the
+  first attempt rolls back, and the second takes that account's lock too.
 - A provider id is registered again only with no `account` row under it, even where no connection row is, and never
   with the id of a configured provider that is disabled at the time. A proof pending for the deleted connection is
   not accepted, and the same subject at the new connection does not sign in as the old owner. The new connection
@@ -388,5 +416,6 @@ Each phase lands with a failing baseline on the previous revision:
 4. **Domains.** One exact domain per connection, or subdomains included.
 5. **Staff IdP.** Keep it env-configured, or move it onto a connection later.
 6. **Lockout on deletion.** Deleting a connection can leave an account with no way to sign in when no mail sender is
-   configured. Permit it, with those accounts named and sent a recovery message before the deletion, or keep refusing
-   the deletion until each of them has another way? Until you answer, it is refused.
+   configured, and without a sender no message can reach it either. Permit it, with those accounts named in the
+   confirmation and the operator told to reach them another way, or keep refusing the deletion until each of them
+   has another way? Until you answer, it is refused.
