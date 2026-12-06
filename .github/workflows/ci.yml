@@ -105,7 +105,7 @@ jobs:
       - name: Validate approvals draft documentation
         run: timeout 30 bun test test/approvals-docs.test.ts
   server-proofs:
-    # draft PRs skip CI; the sleeping step-up shard runs on main (deploy-dev) only
+    # draft PRs skip CI; the sleeping step-up shard runs outside pull requests only (main deploys and tag publishes)
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     name: server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})
     runs-on: ubuntu-24.04
@@ -117,10 +117,15 @@ jobs:
         postgres: ['18']
         # The step-up proof waits out real TOTP windows and the real step-up deadline (~220 s of
         # sleeps); it runs in its own job so the rest of the suite is not serialized behind it.
-        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["rest"]' || '["step-up","rest"]') }}
+        # The platform staff group is the same kind: eight proofs, four of which wait for a fresh
+        # 30-second authenticator window (158 s on 2026-12-05, a third of `rest`).
+        # `rest` is the catch-all: its filter excludes exactly what the named shards include, so no
+        # proof runs twice and none is left out wherever the list holds every named shard. Pull
+        # requests leave out `step-up` on purpose. A filter that matches no test fails its job.
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["platform-staff","rest"]' || '["step-up","platform-staff","rest"]') }}
     env:
       PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}
-      PROOFS_FILTER: ${{ matrix.shard == 'step-up' && '^v3 privileged user changes require fresh password' || '^(?!v3 privileged user changes require fresh password)' }}
+      PROOFS_FILTER: ${{ matrix.shard == 'step-up' && '^v3 privileged user changes require fresh password' || matrix.shard == 'platform-staff' && '^F3B platform staff' || '^(?!v3 privileged user changes require fresh password)(?!F3B platform staff)' }}
       TMPDIR: /home/runner/work/_temp
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

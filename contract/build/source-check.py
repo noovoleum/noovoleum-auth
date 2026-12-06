@@ -36,6 +36,16 @@ def check_workflows(ci, dev, prod):
     assert job_ids(ci) == ['consumers:', 'server-web:', 'server-proofs:', 'container:', 'hygiene:']
     assert "        postgres: ['18']" in ci and 'fail-fast: false' in ci
     assert 'PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}' in ci
+    # server-proofs shards partition the suite by test name. `rest` is the catch-all, so it must exclude exactly the
+    # named shards' patterns. Each event's list is checked on its own: a shard missing from one list skips its proofs
+    # on that event, because `rest` no longer runs them. Pull requests leave out `step-up` on purpose; nothing else differs.
+    named = re.findall(r"matrix\.shard == '([a-z-]+)' && '(\^[^']+)'", ci)
+    lists = re.search(r"shard: \$\{\{ fromJSON\(github\.event_name == 'pull_request' && '(\[\"[^]]*\])' \|\| '(\[\"[^]]*\])'\) \}\}", ci)
+    required = {n for n, _ in named} | {'rest'}
+    assert lists and sorted(re.findall(r'"([a-z-]+)"', lists.group(2))) == sorted(required), 'the non-pull-request shard list must hold every named shard and rest, once each'
+    assert sorted(re.findall(r'"([a-z-]+)"', lists.group(1))) == sorted(required - {'step-up'}), 'the pull request shard list must hold every named shard but step-up, and rest, once each'
+    rest = re.search(r"\|\| '(\^\(\?![^']+)' \}\}", ci)
+    assert rest and rest.group(1) == '^' + ''.join(f'(?!{p[1:]})' for _, p in named), 'rest must exclude exactly the named shards'
     assert "${{ github.workflow }}-gate-${{ github.event.pull_request.number || github.sha }}" in ci
     assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in ci
     assert ci.index('generated.py snapshot') < ci.index('bun install')
@@ -149,6 +159,12 @@ def main():
     reject(check_workflows, ci.replace('  hygiene:\n', '  hygiene:\n    permissions:\n      packages: write\n', 1), dev, prod)
     reject(check_workflows, ci.replace('          bun contract/build/routes.ts\n          git ls-files --error-unmatch contract/routes.json\n          git diff --exit-code contract/routes.json\n', '', 1), dev, prod)
     reject(check_workflows, ci.replace('          git diff --exit-code contract/routes.json\n', '', 1), dev, prod)
+    # server-proofs shards: a pattern `rest` does not exclude runs its proofs twice; a list without a shard skips its
+    # proofs on that event (each list is checked on its own); a pattern edited in one place only does one or the other.
+    reject(check_workflows, ci.replace("(?!v3 privileged user changes require fresh password)(?!F3B platform staff)", "(?!v3 privileged user changes require fresh password)", 1), dev, prod)
+    reject(check_workflows, ci.replace("'[\"platform-staff\",\"rest\"]'", "'[\"platform-staff\"]'", 1), dev, prod)
+    reject(check_workflows, ci.replace("'[\"step-up\",\"platform-staff\",\"rest\"]'", "'[\"step-up\",\"rest\"]'", 1), dev, prod)
+    reject(check_workflows, ci.replace("&& '^F3B platform staff'", "&& '^F3B platform xyz'", 1), dev, prod)
     gate = ci[ci.index('      - name: Route inventory is current\n'):ci.index('      - name: Build full server and web\n')]
     moved = ci.replace(gate, '', 1)
     reject(check_workflows, moved.replace('\n  container:\n', '\n' + gate.rstrip('\n') + '\n  container:\n', 1), dev, prod)
