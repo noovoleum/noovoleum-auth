@@ -106,7 +106,7 @@ the ACL lock like `acl_app`. An organization has at most one connection; a domai
 | Action at sign-in | Default | When a connection is allowed more |
 |---|---|---|
 | Sign in an account already linked to this connection | allowed | — |
-| Sign in an account with the same, locally verified email that is not linked | **refused** (`account_not_linked`); the user links it from Account security. For the staff IdP that is `/link-social` today. The SSO plugin has no signed-in link flow for a connection, so phase 2 has to build one: it binds the IdP identity to the signed-in session and requires the verified address to equal the account's | implicit link, per connection: only with a verified domain and an address whose `email_verified` claim our own code has read; a platform owner's account is never linked implicitly |
+| Sign in an account with the same, locally verified email that is not linked | **refused** (`account_not_linked`); the user links it from Account security. For the staff IdP that is `/link-social` today. The SSO plugin has no signed-in link flow for a connection, so phase 2 has to build one: it binds the IdP identity to the signed-in session and requires the verified address to equal the account's, under the connection's lock (section 5) | implicit link, per connection: only with a verified domain and an address whose `email_verified` claim our own code has read; a platform owner's account is never linked implicitly |
 | First sign-in of an unknown address | **refused**; accounts still come from an invitation | JIT, per connection, only for a verified address at the verified domain; the new account gets no membership |
 | Add the user to the organization, or map IdP groups to roles | **not built** | not planned: memberships come from invitations and the role engine |
 | Replace the local name or email from the IdP profile | off; the link changes neither the account's name nor its address. It stores its own row and marks the address as verified when the IdP asserts it as verified | never for the email |
@@ -204,25 +204,77 @@ given to an organization role through the existing role editor, inside the organ
 refused in the before-hook by endpoint pattern, because `disabledPaths` compares literal paths. `/sign-in/sso`,
 `/sso/callback/:providerId`, `/sso/saml2/sp/acs/:providerId` and `/sso/saml2/sp/metadata` stay public.
 
-**What becomes of the links.** A link holds a provider id and a subject, not an issuer, so the question is whether a
-provider id can come to mean another IdP while its links stand. The pinned plugin answers it in two of the routes
-refused above, so the endpoint that replaces each one keeps its rule, with a proof:
+**What becomes of the links.** A link holds a provider id and a subject, not an issuer, and a sign-in is resolved by
+that pair before any address is compared (`oauth2/link-account.mjs:111–137`). So the question is whether a provider
+id can come to mean another IdP while its links stand, and it has to be answered for every writer of a link, not
+only for the two management routes refused above. The pinned plugin answers it for the routes and the callbacks it
+owns. Our own endpoints and our own link flow keep the same rules, each with a proof:
 
-- The IdP's identity does not change under a connection that has links. `/sso/update-provider` answers `CONFLICT`
-  when the issuer changes, or an OIDC endpoint or the client id, or for SAML the audience, the IdP's entity id and
-  sign-on services, the SP entity ID, the name ID format, the SP's assertion consumer services or
-  `wantAssertionsSigned`, while an `account` row of that provider id exists (`index.mjs:2376–2427`; the compared
-  fields at `:1948–1955` and `:1994–2012`). Moving a connection to another IdP is therefore a deletion and a new
-  registration: no link is carried over. A connection does not change organization either: an update takes the
-  issuer, the domain and the protocol configurations only (`:1931–1939`). A SAML signing certificate may rotate
-  under the same links. That is a change of trust anchors, which the plugin passes to `guardProviderMutation`
-  instead of refusing (`:2397–2398`, `:2415–2418`).
-- Deleting a connection deletes its links first, in the same transaction (`index.mjs:2476–2492`). Its provider id can
-  be registered again, because registration refuses an id that exists, not one that was deleted (`:3372`), and it
-  then has no links. Nothing holds a deletion back for an account's last way to sign in: `keepSignIn` guards the
-  account's own password removal and unlink ([server/signin-lock.ts:29](../../server/signin-lock.ts#L29)), not
-  this. So the confirmation states how many links go with the connection, and an account left with no other way has
-  the email code where a mail sender is configured (section 4), and nothing else.
+- **The IdP's identity does not change under a connection that has links.** `/sso/update-provider` answers `CONFLICT`
+  when the issuer changes, or for OIDC an endpoint, the discovery URL or the client id (`index.mjs:1948–1955`), or for
+  SAML the audience, the IdP's entity id and sign-on services, the SP entity ID, the name ID format, the SP's
+  assertion consumer services or `wantAssertionsSigned` (`:1994–2012`), while an `account` row of that provider id
+  exists (`:2376–2427`). The comparison reads the stored configuration, so it covers only what is stored. A
+  configuration stored without its endpoints is completed at sign-in from discovery (`:750–753`, `:3832`), and
+  discovery checks the issuer string, not that the endpoints are the same (`:638–646`). Our create and update
+  endpoints therefore store a complete, validated OIDC configuration: the authorization, token and JWKS endpoints,
+  and the discovery URL and the user-info endpoint where the IdP publishes them. Discovery may complete a
+  registration, and what it found is what gets stored (`:3381–3393`, `:3417–3427`); nothing is discovered at sign-in
+  while links stand. An IdP that moves its endpoints is an update, which answers `CONFLICT` under links. Moving a
+  connection that has links to another IdP is therefore a deletion and a new registration: no link is carried over.
+- **A connection does not change its organization or its provider id.** An update's own fields are the issuer, the
+  domain and the protocol configurations, but its request also takes `providerId` as the selector and whatever
+  schema extensions are configured (`:1940–1945`, `:2362–2364`, `:2375`). Our update endpoint refuses both in the
+  body by its own rule, not by the base schema, and a refused reassignment leaves the row and its links as they were.
+  A connection without links may change its identity inside its protocol: that is a valid edit, because there is
+  nothing to carry over. Another protocol or another organization is a deletion and a new registration; an update
+  does not add a protocol configuration the connection did not have (`:2283–2292`).
+- **A SAML signing certificate may rotate under the same links.** It changes who may sign, so the plugin hands it to
+  `guardProviderMutation` as a change of trust anchors, after its own validation, instead of refusing it
+  (`:2396–2399`, `:2415–2418`). That is a trusted change at the same IdP, not evidence that its identities are
+  unchanged. The rule rests on one assumption, which is what a connection means: an IdP still trusted, at the approved
+  endpoints and with the approved keys, does not give a subject to another person.
+- **Every link is written under the connection's lock.** The SAML and OIDC callbacks write their link in a transaction
+  that first updates the connection row, by row id and provider id, to lock it, reads it again and answers `CONFLICT`
+  when it is gone or its authentication configuration differs from the one the sign-in started with
+  (`lockSSOProviderForAccountLink`, `index.mjs:2091–2105`; called at `:3002–3008` and `:3973–3979`). The signed-in
+  link flow of section 3 is our own code and sits outside that fence. An address and session check alone lets a link
+  land after its connection was deleted and registered again, or after an identity change that saw no links. That
+  flow, and any implicit or JIT path added later, takes the same lock and makes the same comparison against the
+  connection the link was prepared for, in the transaction that writes the `account` row. One lock order serves every
+  writer that holds more than one: the connection row, then `acl_revision`, then the account fence row. The callbacks
+  lock the connection first and call `resolveUser` after it; the engine's `transaction` helper locks `acl_revision`
+  first ([server/engine.ts:88–92](../../server/engine.ts#L88-L92)), and every account write takes the fence row
+  through its trigger ([server/engine-store.ts:210–215](../../server/engine-store.ts#L210-L215)). An endpoint for
+  connections that ran on that helper would take the first two the other way round, so these endpoints do not: they
+  take the locks in the order above, in one transaction of their own.
+- **Deleting a connection deletes its links first, in the same transaction** (`index.mjs:2465–2493`): lock the row,
+  run the guard, delete the `account` rows of that provider id, delete the row. Two things it does not do. It touches
+  no `session` row, so a session created through a link stays valid until it expires (`link-account.mjs:373`; a
+  session is read by its token, `db/internal-adapter.mjs:416–427`). And it deletes no user. The confirmation says
+  that the links stop working for new sign-ins, and does not say that anyone is signed out; revoking sessions is not
+  part of this design. The account writes also pass the deferred owner invariant
+  ([server/engine-store.ts:192–193](../../server/engine-store.ts#L192-L193)), so the deletion commits only when it
+  holds.
+- **A provider id can be registered again, and then it has to be empty.** Registration refuses an id that exists in
+  `ssoProvider` and looks nowhere else (`index.mjs:3364–3373`). A deletion leaves no links only because every writer
+  kept the lock rule above; one stale or legacy `account` row under a registered-again id would sign its old owner in.
+  Our create endpoint refuses a provider id that has any `account` row, and keeps every reserved id, not only the
+  staff IdP's (`:3354–3363`). A registered-again id is a new connection: a new row, a new domain proof and no
+  allowance carried over. A pending domain proof is kept by provider id (`:2518–2520`, `:2585`) and a deletion does
+  not remove it, so our endpoints keep the proof with the row, or delete it with the connection. No link is
+  inherited; a link made afterwards follows section 3.
+- **A deletion can leave an account with no way to sign in.** The repository refuses a self-service removal that
+  would do that: `keepSignIn` guards an account's own passkey deletion and `/unlink-account`
+  ([server/signin-lock.ts:29–40](../../server/signin-lock.ts#L29-L40)). A connection's deletion is not that path, and
+  counts nobody's other ways. With a mail sender configured the email sign-in remains, by link or by code
+  ([server/auth.ts:148–160](../../server/auth.ts#L148-L160)); whether a mail arrives is not promised. Without one, an
+  account whose only way was a link to that connection cannot sign in again. Whether that is allowed is the owner's
+  decision 6 under *Decisions for the owner*. Both answers change the deletion, and both have a proof below. To
+  permit it, the confirmation names the accounts that would be left with no way, before the organization name is
+  typed. To refuse it, the deletion stops with those names, and its final check runs under the account's sign-in lock
+  ([server/signin-lock.ts:45–70](../../server/signin-lock.ts#L45-L70)), so it cannot race a password, passkey or link
+  removal that is taking the last other way.
 
 ### 6. Delivery
 
@@ -249,10 +301,24 @@ Each phase lands with a failing baseline on the previous revision:
   `InResponseTo` are each refused; the ID token for OIDC is verified against the discovery JWKS.
 - A connection sign-in is non-local: it does not satisfy `noov_local`.
 - The runtime role cannot write `ssoProvider` outside the attributed path; the audit row carries actor and operation.
-- Changing the identity of a connection that has links is refused and changes nothing. A connection without links may
-  change its identity, and a SAML signing certificate may rotate under existing links.
-- Deleting a connection removes exactly its links, in the same transaction, even where that is an account's last way
-  to sign in; its provider id can then be registered again, and starts with no links.
+- The identity of a connection that has links does not change: an update of its issuer, an OIDC endpoint or its client
+  id is refused with `CONFLICT`, and the row and its links are as they were. A connection without links may change its
+  identity inside its protocol. `organizationId` and `providerId` in an update body are refused and change nothing, and
+  so is a protocol the connection did not have. A SAML signing certificate rotates under existing links, and a linked
+  sign-in succeeds after the rotation.
+- Nothing is discovered at sign-in: a connection whose discovery document now returns other endpoints than the stored
+  ones is refused as an update while it has links, and its sign-in uses the stored endpoints.
+- Every link is written under the connection's lock. A callback and a signed-in link are each refused after their
+  connection was deleted and registered again, and after an identity change on a connection that had no links; neither
+  writes an `account` row. A connection update and a sign-in's link write, started together, end one after the other
+  with no deadlock, and the one that comes second is refused.
+- A deletion is one transaction: with its second write forced to fail, the connection and its links both remain.
+- Deleting a connection removes exactly its links, and no user. A session created through a removed link stays valid
+  until it expires. An account left with no other way is treated as decision 6 chose, with a mail sender configured
+  and without; an account that keeps another way is the control.
+- A provider id is registered again only with no `account` row under it, even where no connection row is. A proof
+  pending for the deleted connection is not accepted, and the same subject at the new connection does not sign in as
+  the old owner. The new connection starts with no links and no allowance.
 - Browser: the organization SSO page in both themes at desktop and phone width, each refusal shown in plain words.
 
 ## Decisions for the owner
@@ -263,3 +329,6 @@ Each phase lands with a failing baseline on the previous revision:
 3. **Allowances.** Whether JIT and implicit link may ever be turned on per connection, or stay off for everyone.
 4. **Domains.** One exact domain per connection, or subdomains included.
 5. **Staff IdP.** Keep it env-configured, or move it onto a connection later.
+6. **Lockout on deletion.** Deleting a connection can leave an account with no way to sign in when no mail sender is
+   configured. Permit it, with those accounts named before the confirmation, or refuse the deletion until each of them
+   has another way?
