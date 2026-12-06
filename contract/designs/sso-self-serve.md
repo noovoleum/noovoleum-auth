@@ -358,9 +358,11 @@ Each phase lands with a failing baseline on the previous revision:
   the capability, or together with a change of identity fields under links, is refused and changes nothing.
 - Every link is written under the connection's lock. A callback and a signed-in link are each refused after their
   connection was deleted and registered again, and after an identity change on a connection that had no links;
-  neither writes an `account` row or a session. A connection update, a deletion and a link write, started together,
-  end one after the other with no deadlock, in either order: the link written first is deleted with its connection,
-  the one that comes second is refused, and no link remains under a deleted id.
+  neither writes an `account` row or a session. An identity-changing update, a deletion and a link write, started
+  together, end one after the other with no deadlock, in either order: the link written first is deleted with its
+  connection, and the one that comes second is refused. An update that links allow, such as a rotation or a change
+  of domain, is not refused when it comes second; a sign-in that was open across it starts again
+  (`index.mjs:2916–2919`).
 - A deletion is one transaction: with a failure injected after the links are deleted, the connection and its links
   both remain. A successful one writes an audit row that names exactly the links it deleted.
 - Deleting a connection removes exactly its links, and no user; links of an unrelated provider stay. Separately from
