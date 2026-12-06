@@ -17,8 +17,9 @@ disabled placeholder until a production target exists. SDK/UI publish workflows
 reuse CI. No source dev branch or promotion is authorized.
 
 Check names on pull requests (workflow `CI`, no prefix): `consumers`, `server-web`,
-`server-proofs (18, step-up)`, `server-proofs (18, rest)`, `container (arm64)`, `hygiene`.
-`Deploy dev` jobs: `ci / <job>` for each of those, then `publish`, `sync-nonprod`.
+`server-proofs (18, platform-staff)`, `server-proofs (18, rest)`, `container (arm64)`, `hygiene`.
+The `server-proofs (18, step-up)` shard runs on `main` only. `Deploy dev` jobs: `ci / <job>`
+for each of those and of `server-proofs (18, step-up)`, then `publish`, `sync-nonprod`.
 
 On main, `Deploy dev` runs CI before `publish` and `sync-nonprod`.
 
