@@ -105,7 +105,7 @@ jobs:
       - name: Validate approvals draft documentation
         run: timeout 30 bun test test/approvals-docs.test.ts
   server-proofs:
-    # draft PRs skip CI; the sleeping step-up shard runs on main (deploy-dev) only
+    # Draft PRs skip CI. Keep one proof job on PRs; release gates parallelize the slow groups.
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     name: server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})
     runs-on: ubuntu-24.04
@@ -115,12 +115,15 @@ jobs:
       fail-fast: false
       matrix:
         postgres: ['18']
-        # The step-up proof waits out real TOTP windows and the real step-up deadline (~220 s of
-        # sleeps); it runs in its own job so the rest of the suite is not serialized behind it.
-        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["rest"]' || '["step-up","rest"]') }}
+        # Both slow groups wait for real TOTP windows. Keep the same PR coverage and job count.
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["rest"]' || '["step-up","platform-staff","rest"]') }}
     env:
       PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}
-      PROOFS_FILTER: ${{ matrix.shard == 'step-up' && '^v3 privileged user changes require fresh password' || '^(?!v3 privileged user changes require fresh password)' }}
+      PROOFS_FILTER: >-
+        ${{ matrix.shard == 'step-up' && '^v3 privileged user changes require fresh password'
+            || matrix.shard == 'platform-staff' && '^F3B platform staff:'
+            || github.event_name == 'pull_request' && '^(?!v3 privileged user changes require fresh password)'
+            || '^(?!v3 privileged user changes require fresh password|F3B platform staff:)' }}
       TMPDIR: /home/runner/work/_temp
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
