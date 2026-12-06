@@ -53,7 +53,7 @@ an account.
 |---|---|
 | this PR | [`server/auth.ts:192–203`](../../server/auth.ts#L192-L203): the staff IdP is one `genericOAuth` provider chosen by env, PKCE, `requireEmailVerification`, `overrideUserInfo` off. [`:121`](../../server/auth.ts#L121): `SSO_EMAIL_DOMAINS` decides which addresses are offered the SSO button; it authorizes nothing. [`web/src/console/sign-in.tsx:233`](../../web/src/console/sign-in.tsx#L233): the button appears for a configured domain, and for every address while none are configured, and [`:271`](../../web/src/console/sign-in.tsx#L271) is `startSso`, which posts `/sign-in/social`. |
 | this PR | [`web/src/console/pages/account-security.tsx`](../../web/src/console/pages/account-security.tsx): Account security links a provider through `/link-social` (signed in, same email) and unlinks it through `/unlink-account`. [`server/guards.ts:135`](../../server/guards.ts#L135): only email code and passkey sign-ins, a password sign-in without an enrolled second factor, and the second-factor verification of a sign-in count as local; every federation callback stays non-local, so SSO cannot satisfy a freshness requirement. |
-| `main` `9a60971` | Invitations, the capability catalog, the ACL lock with provenance GUCs, step-up and audit triggers exist and are reused, the audit triggers with one guard each that section 5 states ([contract/CONTRACT.md §11.4–11.5](../CONTRACT.md)). Account self-service exists: [`signin-lock.ts:29`](../../server/signin-lock.ts#L29) `keepSignIn` refuses the removal of the last way to sign in, inside the removal's own transaction, and a platform owner never unlinks with a session alone (`:31`). |
+| `main` `9a60971` | Invitations, the capability catalog, the ACL lock with provenance GUCs, step-up and audit triggers exist and are reused ([contract/CONTRACT.md §11.4–11.5](../CONTRACT.md)); the audit triggers get one guard each, as section 5 states. Account self-service exists: [`signin-lock.ts:29`](../../server/signin-lock.ts#L29) `keepSignIn` refuses the removal of the last way to sign in, inside the removal's own transaction, and a platform owner never unlinks with a session alone (`:31`). |
 
 **Provider source pin.** Package citations are under `package/dist/` of the registry tarballs `better-auth-1.7.29.tgz`
 (the `bun.lock` pin, with `better-call` 1.4.6) and `@better-auth/sso-1.7.29.tgz` (not a dependency today). They were
@@ -389,10 +389,13 @@ Each phase lands with a failing baseline on the previous revision:
 - The connection table carries the statement-level ACL lock. While another transaction holds `acl_revision`, a
   statement that writes the table waits; once it is free, the statement holds `acl_revision` before it holds a row
   of the table. No writer of a link is ever seen holding the connection row without it.
-- A sign-in through a connection leaves no row behind in either audit sink: no `acl_change` row of kind
-  `ssoProvider` and no `audit_event` row for it. An unattributed update that changes a column of a connection is
-  refused as `unattributed write to ssoProvider` ([server/acl.ts:201](../../server/acl.ts#L201)), and an attributed
-  one is recorded with its actor and operation (`:202–203`).
+- A sign-in through a connection writes no `acl_change` row of kind `ssoProvider` and no `audit_event` row for
+  `ssoProvider`; the session and link rows it creates are audited as before. The proof runs where an application has
+  a client, since `acl_change` takes a row only for those
+  ([server/engine-store.ts:106–107](../../server/engine-store.ts#L106-L107)). An unattributed update that changes a
+  column of a connection is refused as `unattributed write to ssoProvider`
+  ([server/acl.ts:201](../../server/acl.ts#L201)), and an attributed one is recorded with its actor and operation
+  (`:202–203`).
 - An identity-changing update, a deletion and a link write are raced in pairs, each pair started together in both
   orders, and every order ends without a deadlock and with exactly one outcome here. Update and link write: with the
   link first the update is refused (`index.mjs:2376–2427`) and the row and the link are as they were; with the update
