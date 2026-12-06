@@ -265,9 +265,13 @@ owns. Our own endpoints and our own link flow keep the same rules, each with a p
   `acl_revision` first ([server/engine-store.ts:91–92](../../server/engine-store.ts#L91-L92)), so the first
   statement that writes the table takes `acl_revision` before any row of it is locked. The callbacks' lock is such a
   statement, an update by row id and provider id (`lockSSOProviderRow`, `index.mjs:2036–2049`); they read the row
-  again and call `resolveUser` after it. The engine's `transaction` helper takes `acl_revision` first
-  ([server/engine.ts:88–92](../../server/engine.ts#L88-L92)), the order a sign-in takes, and so does every account,
-  passkey and authenticator write, through the trigger on its own table
+  again and call `resolveUser` after it. That update sets one column to the value it already holds (`:2044–2048`), so
+  it is a lock and not a change of authority. The trigger that audits the set
+  ([server/engine-store.ts:237–238](../../server/engine-store.ts#L237-L238)) therefore writes no change row for an
+  update that leaves the row as it was, as it writes none for a session keepalive
+  ([server/engine-store.ts:97–99](../../server/engine-store.ts#L97-L99)). The engine's `transaction` helper takes
+  `acl_revision` first ([server/engine.ts:88–92](../../server/engine.ts#L88-L92)), the order a sign-in takes, and so
+  does every account, passkey and authenticator write, through the trigger on its own table
   ([server/engine-store.ts:213–215](../../server/engine-store.ts#L213-L215)). Our endpoints and the signed-in link
   flow take the connection row only by a statement that writes it, never by a `SELECT … FOR UPDATE` sent before one:
   with the row in hand such a writer would wait for `acl_revision` while a sign-in holds `acl_revision` and waits
@@ -375,7 +379,9 @@ Each phase lands with a failing baseline on the previous revision:
   neither writes an `account` row or a session.
 - The connection table carries the statement-level ACL lock. While another transaction holds `acl_revision`, a
   statement that writes the table waits; once it is free, the statement holds `acl_revision` before it holds a row
-  of the table. No writer of a link is ever seen holding the connection row without it.
+  of the table. No writer of a link is ever seen holding the connection row without it. A sign-in through a
+  connection leaves no `acl_change` row of kind `ssoProvider` behind: the lock is not a change of authority
+  ([server/engine-store.ts:106–107](../../server/engine-store.ts#L106-L107)).
 - An identity-changing update, a deletion and a link write are raced in pairs, each pair started together in both
   orders, and every order ends without a deadlock and with exactly one outcome here. Update and link write: with the
   link first the update is refused (`index.mjs:2376–2427`) and the row and the link are as they were; with the update
