@@ -18,7 +18,9 @@ reuse CI. No source dev branch or promotion is authorized.
 
 Check names on pull requests (workflow `CI`, no prefix): `consumers`, `server-web`,
 `server-proofs (18, platform-staff)`, `server-proofs (18, rest)`, `container (arm64)`, `hygiene`.
-The `server-proofs (18, step-up)` shard runs on `main` only. `Deploy dev` jobs: `ci / <job>`
+The `server-proofs (18, step-up)` shard does not run on pull requests. It runs wherever `CI` is
+called outside one: `Deploy dev` on `main`, and the SDK and UI tag publishes (`publish.yml`,
+`publish-ui.yml`, whose `npm` jobs wait on that verification). `Deploy dev` jobs: `ci / <job>`
 for each of those and of `server-proofs (18, step-up)`, then `publish`, `sync-nonprod`.
 
 On main, `Deploy dev` runs CI before `publish` and `sync-nonprod`.
