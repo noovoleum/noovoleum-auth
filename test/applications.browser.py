@@ -237,7 +237,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             far_org = {"id": "sunda-offsite", "name": "Sunda Offsite", "slug": "sunda-offsite", "kind": "unit", "status": "active"}
             user = {"id": "user-1", "name": "Nara Putri", "email": "nara@willow.example", "suspended": False, "memberships": [{**tenant, "role": "admin"}], "apps": [], "sessions": []}
             mode = {"v": "ok"}  # ok | fail (one 500) | stall (page 2 keeps answering the same cursor)
+            served = [0]  # org-list requests the mock answered
             def org_list(route):
+                served[0] += 1
                 query = parse_qs(urlsplit(route.request.url).query)
                 if mode["v"] == "fail":
                     mode["v"] = "stall"
@@ -269,8 +271,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             continue_button = page.get_by_role("button", name="Continue", exact=True)
             expect(continue_button).to_be_disabled()
             shot("reparent-load-failed")
-            page.get_by_role("button", name="Retry", exact=True).click()
-            # A cursor that keeps answering itself is a failed load, not an endless fetch.
+            # A cursor that keeps answering itself is a failed load, not an endless fetch: the stalled page is
+            # answered once and never asked for again, and the alert stays until the operator retries.
+            before = served[0]
+            with page.expect_response(lambda response: "after=page-2" in response.url):
+                page.get_by_role("button", name="Retry", exact=True).click()
+            page.wait_for_timeout(500)
+            assert served[0] == before + 2, served[0] - before  # page 1, the stalled page 2, nothing more
             expect(page.get_by_text("Could not load organizations", exact=False)).to_be_visible()
             expect(continue_button).to_be_disabled()
             mode["v"] = "ok"
