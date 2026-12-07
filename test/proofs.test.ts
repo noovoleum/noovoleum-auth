@@ -10122,3 +10122,210 @@ describe("f4b-2 audit PII erasure follow-ups", () => {
     expect((await q(`select has_table_privilege($1,'acl_audit_pii','TRUNCATE') t`, [APP_ROLE]))[0]).toEqual({ t: false })
   }, 120_000)
 })
+
+describe("app audience edit", () => {
+  test("updates audience and bindings, enforces token target rules, rejects invalid edits, and no-ops on same value", async () => {
+    const host = new URL(ORIGIN).host
+    const tag = randomBytes(4).toString("hex")
+    const app = `audedit${tag}`
+    const otherApp = `audother${tag}`
+    const oldAud = `https://old-${tag}.noovoleum.test/api`
+    const newAud = `https://new-${tag}.noovoleum.test/api`
+    const reusedAud = `https://reused-${tag}.noovoleum.test/api`
+    const otherAud = `https://other-${tag}.noovoleum.test/api`
+    const disabledAud = `https://disabled-${tag}.noovoleum.test/api`
+    const redirect = `https://${app}.noovoleum.test/cb`
+    const viewerEmail = `sari-${tag}@noovoleum.test`
+    const memberEmail = `budi-${tag}@bangchak.test`
+    const orgSlug = `bangchak-${tag}`
+
+    const pin = await ORG("noovoleum")
+    const [ownerMember] = await q<{ id: string; role: string }>(
+      `select m.id, m.role from member m where m."organizationId"=$1 and m."userId"=$2`,
+      [pin, ids["owner@noov.test"]],
+    )
+    const savedCeiling = JSON.stringify(
+      Object.fromEntries(
+        Object.entries(
+          Object.groupBy(
+            await q<{ resource: string; action: string }>(`select resource, action from acl_org_ceiling where org_id=$1`, [pin]),
+            (r) => r.resource,
+          ),
+        ).map(([resource, rows]) => [resource, rows!.map((r) => r.action)]),
+      ),
+    )
+
+    const patchApp = (jar: Jar, body: unknown, target = app) =>
+      req(host, `/v1/engine/apps/${target}`, {
+        jar, method: "PATCH", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body),
+      })
+
+    try {
+      await qa(`update member set role='platform_owner' where id=$1`, [ownerMember!.id])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+
+      await cli("user", viewerEmail, "Sari Viewer")
+      await cli("member", "noovoleum", viewerEmail, "member")
+      await qa(
+        `update member m set role='platform_auditor' from "user" u where u.id=m."userId" and u.email=$1 and m."organizationId"=$2`,
+        [viewerEmail, pin],
+      )
+      await cli("user", memberEmail, "Budi Operator")
+      await cli("org", orgSlug, "Bangchak", memberEmail)
+
+      const admin = await signIn(host, "owner@noov.test")
+      const viewer = await signIn(host, viewerEmail)
+      const memberJar = await signIn(host, memberEmail)
+
+      const created = JSON.parse(await cli("app", "create", app, "--audience", oldAud, "--redirect", redirect)) as {
+        app: string; audience: string; client_id: string; client_secret: string
+      }
+      await cli("app", "create", otherApp, "--audience", otherAud)
+
+      const clientFor = (aud: string): Client => ({ id: created.client_id, secret: created.client_secret, redirect, aud })
+      const regTok = await token(clientFor(oldAud), {
+        grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps`,
+      })
+      expect(regTok.status).toBe(200)
+      expect((await register(app, regTok.body.access_token, { box: ["read"] })).status).toBe(200)
+      await cli("ceiling", orgSlug, JSON.stringify({ [`${app}:box`]: ["read"] }))
+
+      // Provision an agent client bound to the old audience, and mint an access token before the edit.
+      const agentRes = await req(host, `/v1/engine/apps/${app}/agent-clients`, {
+        jar: admin, method: "POST", headers: { ...json(0), origin: ORIGIN },
+        body: JSON.stringify({ name: "Bangchak CLI", redirects: ["http://127.0.0.1/callback"] }),
+      })
+      expect(agentRes.status).toBe(201)
+      const agent = (await agentRes.json()) as { client_id: string }
+      expect(await q<{ resourceId: string }>(
+        `select "resourceId" from "oauthClientResource" where "clientId"=$1 order by 1`, [agent.client_id],
+      )).toEqual([{ resourceId: oldAud }])
+
+      const audList = (tok: string) => {
+        const aud = decodeJwt(tok).aud
+        return Array.isArray(aud) ? aud : [aud]
+      }
+      const preTok = await login(memberJar, clientFor(oldAud), host)
+      expect(audList(preTok.access_token)).toContain(oldAud)
+
+      await qa(
+        `insert into "oauthResource"(id,identifier,name,disabled,"dpopBoundAccessTokensRequired","policyVersion","createdAt","updatedAt")
+         values($1,$2,$3,true,false,1,now(),now())`,
+        [randomUUID(), disabledAud, "disabled-target"],
+      )
+      await qa(
+        `insert into "oauthResource"(id,identifier,name,disabled,"dpopBoundAccessTokensRequired","policyVersion","createdAt","updatedAt")
+         values($1,$2,$3,false,false,1,now()-interval '1 hour',now()-interval '1 hour')`,
+        [randomUUID(), reusedAud, "reused-target"],
+      )
+
+      // (a) PATCH with the new audience updates acl_app, re-points client binding, drops agent binding, writes audit + change row.
+      const revBefore = BigInt((await q<{ r: string }>(`select coalesce(max(revision),0)::text r from acl_change where app=$1`, [app]))[0]!.r)
+      const auditsBefore = (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='app.audience' and detail->>'app'=$1`, [app]))[0]!.n
+
+      const edited = await patchApp(admin, { audience: newAud })
+      const editedBody = await edited.json()
+      expect([edited.status, editedBody]).toEqual([200, { ok: true }])
+
+      expect((await q<{ audience: string }>(`select audience from acl_app where app=$1`, [app]))[0]).toEqual({ audience: newAud })
+      expect((await q<{ resourceId: string }>(
+        `select "resourceId" from "oauthClientResource" where "clientId"=$1 order by 1`, [created.client_id],
+      )).map((r) => r.resourceId)).toEqual([`${ORIGIN}/v1/apps`, `${ORIGIN}/v1/decisions`, newAud].sort())
+      expect(await q<{ clientId: string; resourceId: string }>(
+        `select "clientId", "resourceId" from "oauthClientResource" where "clientId" = any($1::text[]) and "resourceId"=$2`,
+        [[created.client_id, agent.client_id], oldAud],
+      )).toEqual([])
+      // Old oauthResource row is preserved (other clients may reference it); new one is present and enabled.
+      expect(await q<{ identifier: string; disabled: boolean }>(
+        `select identifier, coalesce(disabled,false) disabled from "oauthResource" where identifier = any($1::text[]) order by 1`,
+        [[oldAud, newAud]],
+      )).toEqual([{ identifier: newAud, disabled: false }, { identifier: oldAud, disabled: false }].sort((a, b) => a.identifier.localeCompare(b.identifier)))
+
+      const auditsAfter = await q<{ actor: string; detail: Record<string, unknown> }>(
+        `select actor, detail from acl_audit where what='app.audience' and detail->>'app'=$1 order by id`, [app],
+      )
+      expect(auditsAfter.length).toBe(auditsBefore + 1)
+      expect(auditsAfter.at(-1)).toEqual({ actor: `user:${ids["owner@noov.test"]}`, detail: { app, before: oldAud, after: newAud } })
+      const changeRows = await q<{ revision: string; kind: string }>(
+        `select revision::text, kind from acl_change where app=$1 and revision > $2 and kind='acl_app'`, [app, revBefore.toString()],
+      )
+      expect(changeRows.length).toBe(1)
+
+      // (b) Token behaviour: resource=<old> fails with invalid_target; resource=<new> yields aud=<new>;
+      // already-minted old access token stays verifiable until expiry; machine audiences still work.
+      const ccOld = await token(clientFor(oldAud), { grant_type: "client_credentials", resource: oldAud })
+      expect([ccOld.status, ccOld.body.error]).toEqual([400, "invalid_target"])
+
+      const newChallenge = pkce()
+      const authOld = await req(host, `/api/auth/oauth2/authorize?${authorizeQs(clientFor(oldAud), newChallenge.challenge)}`, {
+        jar: memberJar, headers: { accept: "application/json" },
+      })
+      expect(authOld.status).toBe(400)
+
+      const authNew = await authorize(host, memberJar, clientFor(newAud), newChallenge.challenge)
+      const swapCode = authNew.searchParams.get("code")!
+      expect(swapCode).toBeTruthy()
+      const swapOld = await token(clientFor(newAud), {
+        grant_type: "authorization_code", code: swapCode, redirect_uri: redirect, code_verifier: newChallenge.verifier, resource: oldAud,
+      })
+      expect([swapOld.status, swapOld.body.error]).toEqual([400, "invalid_target"])
+
+      const postTok = await login(memberJar, clientFor(newAud), host)
+      expect(audList(postTok.access_token)).toContain(newAud)
+      expect(audList(postTok.access_token)).not.toContain(oldAud)
+
+      const jwks = createLocalJWKSet(await (await req(host, "/api/auth/jwks")).json())
+      const verifiedOld = await jwtVerify(preTok.access_token, jwks, { issuer: ISSUER, audience: oldAud })
+      expect(Array.isArray(verifiedOld.payload.aud) ? verifiedOld.payload.aud : [verifiedOld.payload.aud]).toContain(oldAud)
+      expect((await token(clientFor(newAud), { grant_type: "client_credentials", scope: "decisions", resource: `${ORIGIN}/v1/decisions` })).status).toBe(200)
+
+      // (c) Negatives: non-HTTPS, issuer origin, another app's audience, disabled target, read-only caller, and same-value no-op.
+      for (const bad of ["http://plain.noovoleum.test/api", "https://user:pass@bad.noovoleum.test/api", "https://bad.noovoleum.test/api#frag", "", null, 123]) {
+        const res = await patchApp(admin, { audience: bad })
+        expect([res.status, (await res.json()).code]).toEqual([400, "invalid_url"])
+      }
+      for (const sameOrigin of [`${ORIGIN}/api`, `${ORIGIN}/v1/apps`, `${ORIGIN}/v1/decisions`]) {
+        const res = await patchApp(admin, { audience: sameOrigin })
+        expect([res.status, (await res.json()).code]).toEqual([400, "invalid_audience"])
+      }
+      const conflict = await patchApp(admin, { audience: otherAud })
+      expect([conflict.status, (await conflict.json()).code]).toEqual([409, "conflict"])
+
+      const disabledRes = await patchApp(admin, { audience: disabledAud })
+      expect([disabledRes.status, (await disabledRes.json()).code]).toEqual([409, "resource_disabled"])
+      expect((await q<{ disabled: boolean }>(`select disabled from "oauthResource" where identifier=$1`, [disabledAud]))[0]?.disabled).toBe(true)
+
+      const forbidden = await patchApp(viewer, { audience: reusedAud })
+      expect([forbidden.status, (await forbidden.json()).code]).toEqual([403, "forbidden"])
+
+      // Same-value PATCH is a complete no-op: no acl_revision bump, no acl_change, no acl_audit, no audit_event, no updatedAt touch.
+      const beforeNoop = {
+        rev: (await q<{ revision: string }>(`select revision::text from acl_revision where one`))[0]!.revision,
+        changes: (await q<{ n: number }>(`select count(*)::int n from acl_change where app=$1`, [app]))[0]!.n,
+        audits: (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='app.audience' and detail->>'app'=$1`, [app]))[0]!.n,
+        events: (await q<{ n: number }>(`select count(*)::int n from audit_event where tbl in ('acl_app','oauthClientResource','oauthResource')`))[0]!.n,
+        updatedAt: (await q<{ u: string }>(`select "updatedAt"::text u from "oauthResource" where identifier=$1`, [newAud]))[0]!.u,
+      }
+      const noop = await patchApp(admin, { audience: newAud })
+      expect([noop.status, await noop.json()]).toEqual([200, { ok: true }])
+      expect({
+        rev: (await q<{ revision: string }>(`select revision::text from acl_revision where one`))[0]!.revision,
+        changes: (await q<{ n: number }>(`select count(*)::int n from acl_change where app=$1`, [app]))[0]!.n,
+        audits: (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='app.audience' and detail->>'app'=$1`, [app]))[0]!.n,
+        events: (await q<{ n: number }>(`select count(*)::int n from audit_event where tbl in ('acl_app','oauthClientResource','oauthResource')`))[0]!.n,
+        updatedAt: (await q<{ u: string }>(`select "updatedAt"::text u from "oauthResource" where identifier=$1`, [newAud]))[0]!.u,
+      }).toEqual(beforeNoop)
+
+      // Pre-existing enabled oauthResource is adopted and its updatedAt refreshed.
+      const beforeReuseTs = new Date((await q<{ u: Date }>(`select "updatedAt" u from "oauthResource" where identifier=$1`, [reusedAud]))[0]!.u).getTime()
+      const reused = await patchApp(admin, { audience: reusedAud })
+      expect([reused.status, await reused.json()]).toEqual([200, { ok: true }])
+      const afterReuseTs = new Date((await q<{ u: Date }>(`select "updatedAt" u from "oauthResource" where identifier=$1`, [reusedAud]))[0]!.u).getTime()
+      expect(afterReuseTs).toBeGreaterThan(beforeReuseTs)
+      expect((await q<{ audience: string }>(`select audience from acl_app where app=$1`, [app]))[0]).toEqual({ audience: reusedAud })
+    } finally {
+      if (ownerMember) await qa(`update member set role=$2 where id=$1`, [ownerMember.id, ownerMember.role]).catch(() => {})
+      await cli("ceiling", "noovoleum", savedCeiling).catch(() => {})
+    }
+  }, 60_000)
+})
