@@ -165,3 +165,26 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
     JSON.stringify({ scope: "unlinked_email", auditIds: ["12"], rows: 1 }),
   ]])
 })
+
+test("app.audience keeps HTTPS URLs with @ in path and drops emails or userinfo URLs", async () => {
+  const calls: unknown[][] = []
+  const db: Reader = { query: async (_sql, values = []) => { calls.push(values); return { rows: [], rowCount: 0 } } }
+  await writeAudit(db, "user:one", "app.audience", {
+    app: "partner-portal",
+    before: "https://api.example/v1/users/@me",
+    after: "https://api.example/v2/users/@me",
+  })
+  await writeAudit(db, "user:one", "app.audience", {
+    app: "partner-portal",
+    before: "devi@example.com",
+    after: "https://devi@example.com/api",
+  })
+  expect(calls).toEqual([
+    ["[]", "user:one", "app.audience", JSON.stringify({
+      app: "partner-portal",
+      before: "https://api.example/v1/users/@me",
+      after: "https://api.example/v2/users/@me",
+    })],
+    ["[]", "user:one", "app.audience", JSON.stringify({ app: "partner-portal" })],
+  ])
+})

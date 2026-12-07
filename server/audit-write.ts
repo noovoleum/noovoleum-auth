@@ -21,7 +21,7 @@ const count = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0 ? v 
 const instant = (v: unknown) => text(v) && /^\d{4}-\d{2}-\d{2}T\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(v) ? v : undefined
 const status = (v: unknown) => v === "active" || v === "suspended" || v === "pending" || v === "removed" ? v : undefined
 const url = (v: unknown) => {
-  if (!text(v) || v.length > 2048 || v.includes("@")) return undefined
+  if (!text(v) || v.length > 2048 || v.includes("#")) return undefined
   try {
     const u = new URL(v)
     return u.protocol === "https:" && !u.username && !u.password && !u.hash ? v : undefined
@@ -94,7 +94,8 @@ function prepareAudit(what: string, input: unknown, legacy = false) {
   const detail = Object.fromEntries(Object.entries(known ? fields[what as AuditEvent] : { orgId: id, userId: id }).flatMap(([key, check]) => {
     const value = source[key]
     // Never re-emit addresses submitted as an identifier (e.g. a role name or an actor filter).
-    if (text(value) && address(value)) return []
+    // URL fields enforce https: without userinfo via the URL parser, so path segments like /@me stay valid while emails fail.
+    if (check !== url && text(value) && address(value)) return []
     const safe = check(value)
     return safe === undefined ? [] : [[key, safe]]
   }))
