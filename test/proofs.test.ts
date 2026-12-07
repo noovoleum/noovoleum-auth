@@ -2643,7 +2643,7 @@ describe("P16 engine vertical slices", () => {
         await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [platform, h.id]).catch(() => {})
       }
     }
-  },60000)
+  },120000) // three step-up enrolments and up to eight codes: the 60 s default no longer fits
 })
 
 describe("P19 console R5: org audit log and registry refetch contract", () => {

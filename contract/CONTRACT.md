@@ -405,7 +405,7 @@ the issuer is identical everywhere.
    register app B. Tokens carrying `orgs` or `sid` are rejected.
 2. **Audience.** A platform admin sets `audience` when the app is created and may later change it
    on the Applications page (re-pointing the app's client binding and dropping old-audience bindings
-   for its agent clients; already-minted access tokens stay valid until they expire (default 5 min)). The
+   for its agent clients; already-minted access tokens stay valid until they expire (default 5 min). The
    audience is not part of the PUT body.
    Creating or changing a client/app binding MUST validate that the app's audience is exactly the
    client's linked OAuth resource and that the binding is unique; mismatches fail before activation.

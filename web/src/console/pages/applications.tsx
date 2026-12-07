@@ -330,7 +330,7 @@ function OverviewEditForm({ client, locked, save, setError }: {
       setError("Enter a valid HTTPS API audience without credentials or a fragment.")
       return
     }
-    const body: Record<string, unknown> = { display_name: nextDisplayName }
+    const body: Record<string, unknown> = nextDisplayName !== (client.display_name ?? null) ? { display_name: nextDisplayName } : {}
     if (nextLaunchUrl !== currentLaunchUrl) body.launch_url = nextLaunchUrl
     if (audienceEdited) body.audience = nextAudience
     const name = client.display_name ?? client.app
