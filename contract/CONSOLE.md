@@ -223,21 +223,28 @@ Auth, oauth-provider or `/v1` route has no mapping.
   down, as long as database free space remains above the soft floor (§4.4).
 
 ### 4.3 Tamper evidence (C08)
-- **Append-only (amended by `APPROVALS.md` §8.1):** the app role has no UPDATE/DELETE grant, and a
-  reject-mutation trigger backs that up. On `audit_event` and `acl_audit`, the trigger raises for every
-  role on UPDATE, DELETE, or TRUNCATE. On `event_outbox`, a dedicated row-level trigger
-  (`noov_outbox_immutable`) admits only: (1) `BEFORE UPDATE` from the sequencer's database role setting
-  `seq` from NULL to a non-null value with every other column unchanged; and (2) `BEFORE DELETE` from
-  the separate archive role (for verified-archive hot-spool and retention purge). TRUNCATE and every
-  other UPDATE or DELETE raise, and sink cursors, holds, counters, and storage reservations live in
-  their own separate tables.
+- **Append-only (amended by `APPROVALS.md` §8.1):** the app role (`APP_DB_ROLE`, never a member of
+  the migration/owner role, with no `SET ROLE` and no second/third login role in A1) has no
+  UPDATE/DELETE grant, and a reject-mutation trigger backs that up. On `audit_event` and `acl_audit`,
+  the trigger raises for every role on UPDATE, DELETE, or TRUNCATE. On `event_outbox`, a dedicated
+  row-level trigger (`noov_outbox_immutable`) enforces four arms: (1) `BEFORE INSERT` raises unless
+  `NEW.seq IS NULL`; (2) `BEFORE UPDATE` admits only when `current_user` is the table owner (true by
+  construction inside the migration-owned `SECURITY DEFINER` function `noov_outbox_assign_seq`, with
+  `set search_path = pg_catalog, public, pg_temp`, `EXECUTE` revoked from `PUBLIC` and granted to
+  `APP_DB_ROLE`), setting `seq` from NULL to a non-null value with every other column unchanged;
+  (3) `BEFORE DELETE` admits only when `current_user` is the table owner (for verified-archive
+  hot-spool and retention purge, either when run under the migration/owner role per §4.4's Sinks
+  separate-role rule or via `noov_outbox_purge` using the same `SECURITY DEFINER` pattern); and (4) `BEFORE TRUNCATE` raises for every role. Every
+  other INSERT, UPDATE, or DELETE raises, and sink cursors, holds, counters, and storage reservations
+  live in their own separate tables (`revoke all` from `APP_DB_ROLE`, with `SELECT` only where a read
+  is named, and all mutations through migration-owned `SECURITY DEFINER` functions).
 - **Sequence (N13, amended by `APPROVALS.md` §8.1).** Producers insert into `event_outbox` with `seq`
-  null in the same transaction as the change (database identity `id` gaps are allowed). A single
-  commit-safe sequencer running on the writable primary (under its dedicated sequencer database role)
-  takes a transaction-level advisory lock, reads committed unsequenced rows with a fresh snapshot
-  (bounded batches ordered by `at, event_id`), and assigns consecutive `seq` values from
-  `outbox_counter` (never `nextval`). Consumers rely on `seq` order only (`at` is not monotonic in
-  `seq`). Gaps in `seq` are therefore real, and they alert.
+  null in the same transaction as the change (`event_outbox` has `event_id` and no `id`). A single
+  commit-safe sequencer running on the writable primary calls the migration-owned `SECURITY DEFINER`
+  function `noov_outbox_assign_seq`, which takes a transaction-level advisory lock, reads committed
+  unsequenced rows with a fresh snapshot (bounded batches ordered by `at, event_id`), and assigns
+  consecutive `seq` values from `outbox_counter` (never `nextval`). Consumers rely on `seq` order only
+  (`at` is not monotonic in `seq`). Gaps in `seq` are therefore real, and they alert.
 - **Row digest:** SHA-256 over the RFC 8785 (JCS) canonical JSON of the full row, so anyone can
   recompute it.
 - **Hourly checkpoint:** `(epoch, seq range, row digest root)` plus count. It is signed by a signer

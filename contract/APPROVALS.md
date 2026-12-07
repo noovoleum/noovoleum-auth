@@ -108,10 +108,12 @@ to that activation (§7):
      the change is refused.
    - `commit {change id, outbox seq}`, appended by the sequencer **only after the sequencer's SQL
      transaction commits** (never before `COMMIT`, so a rolled-back sequencer transaction never
-     publishes a `seq` that was not committed). That proves both the policy change and its `seq`
-     assignment committed. If the sequencer crashes between its SQL commit and the R2 append, the
-     `prepare` remains without a `commit`, leaving the action gated and alerting the operator until
-     retried idempotently by `change id` or reconciled.
+     publishes a `seq` that was not committed). Each activation and deactivation outbox row carries
+     `change_id` in `data` (in the §8.2 `approval`-class allowlist), so the sequencer reads the
+     change id directly from the sequenced row without a side channel. That proves both the policy
+     change and its `seq` assignment committed. If the sequencer crashes between its SQL commit and
+     the R2 append, the `prepare` remains without a `commit`, leaving the action gated and alerting
+     the operator until retried idempotently by `change id` or reconciled.
    Reading the ledger fails closed. Every activation gets a fresh **activation id**, and every
    deactivation names the exact activation id it supersedes; under `acl_revision` the deactivation
    checks that this activation is still the current one, otherwise it is refused. On replay:
@@ -317,7 +319,8 @@ only one does at a time.
   column (`expires_at` where pending or approved, `consumed_at` where consumed, `purge_after` on
   previews). A `pg_notify` on insert or generation bump, or a 5-minute recovery scan, also wakes it.
   With nothing due, a wake-up costs one indexed lookup and makes no row transitions.
-- **Each pass** takes at most 100 rows by `(due_at, id)` from those indexes. It moves them with
+- **Each pass** runs inside `asActor({ actor: "system:approvals-deadline", op: "approvals.deadline.<transition>" })`
+  (§8.4) and takes at most 100 rows by `(due_at, id)` from those indexes. It moves them with
   compare-and-set under the §5.2 lock order:
   - pending or approved → `expired`;
   - stale generation or epoch → `invalidated`;
@@ -442,30 +445,64 @@ may rely on `seq` order only; `at` is not monotonic in `seq` (for example when a
 transaction commits after a shorter one). Rollbacks publish nothing; a sequencer crash leaves rows
 unsequenced until the next run. Delivery IDs (`event_id`) stay stable across retries.
 
-**Append-only enforcement on `event_outbox`.** `main`'s `noov_audit_immutable` trigger
-([server/acl.ts:218–223](../server/acl.ts#L218-L223)) raises for every role on `UPDATE`, `DELETE`, or
-`TRUNCATE` and stays unchanged on `audit_event` and `acl_audit`. A blind copy of that trigger on
-`event_outbox` would block both the sequencer and the archiver's purge, so `event_outbox` uses a
-dedicated row-level trigger (`noov_outbox_immutable`) instead of an insert-only sequence side table:
-keeping `seq` on `event_outbox` is the smaller correct option because it avoids an extra table, extra
-index maintenance, and a join on every consumer batch and hourly archive scan while preserving a single
-`seq`-indexed read path:
-- `BEFORE UPDATE` (`FOR EACH ROW`) admits **only** when `current_user` is the dedicated sequencer
-  database role, `OLD.seq IS NULL`, `NEW.seq IS NOT NULL`, and every other column is unchanged
-  (`(to_jsonb(NEW) - 'seq') = (to_jsonb(OLD) - 'seq')`). Every other `UPDATE` — modifying any column
-  other than `seq`, rewriting an already-assigned `seq`, or updating from `APP_DB_ROLE` or any other
-  role — raises.
-- `BEFORE DELETE` (`FOR EACH ROW`) admits **only** when `current_user` is the dedicated archive
-  database role (for §8.3 verified-archive purge and CONSOLE §4.4 retention purge); every other
-  `DELETE` raises.
+**Append-only enforcement on `event_outbox` (single runtime role, `SECURITY DEFINER` writes).**
+`main`'s `noov_audit_immutable` trigger ([server/acl.ts:218–223](../server/acl.ts#L218-L223)) raises
+for every role on `UPDATE`, `DELETE`, or `TRUNCATE` and stays unchanged on `audit_event` and
+`acl_audit`. A blind copy of that trigger on `event_outbox` would block both the sequencer and archive
+purges, so `event_outbox` uses a dedicated row-level trigger (`noov_outbox_immutable`) instead of an
+insert-only sequence side table: keeping `seq` on `event_outbox` is the smaller correct option because
+it avoids an extra table, extra index maintenance, and a join on every consumer batch and hourly
+archive scan while preserving a single `seq`-indexed read path.
+
+A1 adds **no second or third database login role, credential, or role membership**: the service runs
+as one database role (`APP_DB_ROLE`, `grantRuntime` at
+[server/acl.ts:231–242](../server/acl.ts#L231-L242)). `APP_DB_ROLE` is never a member of the
+migration/owner role and nothing uses `SET ROLE`. Every privileged outbox write that is not a plain
+producer `INSERT` goes through a `SECURITY DEFINER` function owned by the migration role — the pattern
+this repo already uses (`noov_count_platform_owners` at
+[server/engine-store.ts:135–148](../server/engine-store.ts#L135-L148) and
+`noov_assert_platform_owners` at
+[server/engine-store.ts:149–150](../server/engine-store.ts#L149-L150)) — with `EXECUTE` revoked from
+`PUBLIC`, granted to `APP_DB_ROLE`, and `set search_path = pg_catalog, public, pg_temp`. Inside such a
+function `current_user` is the migration/owner role (resolved from `pg_catalog.pg_class` by `TG_RELID`
+with a pinned `search_path`, as in `noov_key_identity` at
+[server/acl.ts:140–144](../server/acl.ts#L140-L144)), so `noov_outbox_immutable`'s
+`current_user`/owner check is true by construction inside those functions and false for direct DML from
+`APP_DB_ROLE`:
+- `BEFORE INSERT` (`FOR EACH ROW`) raises unless `NEW.seq IS NULL`, preventing any producer or runtime
+  writer from pre-claiming or forging a `seq`.
+- `BEFORE UPDATE` (`FOR EACH ROW`) admits **only** when `current_user` is the table owner (true by
+  construction inside `noov_outbox_assign_seq`), `OLD.seq IS NULL`, `NEW.seq IS NOT NULL`, and every
+  other column is unchanged (`(to_jsonb(NEW) - 'seq') = (to_jsonb(OLD) - 'seq')`). Every other
+  `UPDATE` — modifying any column other than `seq`, rewriting an already-assigned `seq`, or updating
+  directly from `APP_DB_ROLE` or any non-owner role — raises.
+- `BEFORE DELETE` (`FOR EACH ROW`) admits **only** when `current_user` is the table owner (for §8.3
+  verified-archive purge and CONSOLE §4.4 retention purge); every other `DELETE` raises.
 - `BEFORE TRUNCATE` (`FOR EACH STATEMENT`) always raises for every role.
+
+The migration-owned `SECURITY DEFINER` functions are:
+- `noov_outbox_assign_seq` — takes the transaction-level advisory lock, advances `outbox_counter`, and
+  assigns consecutive `seq` values on `event_outbox`;
+- `noov_outbox_purge` — deletes verified-archived, non-held `event_outbox` rows. CONSOLE §4.4's
+  **Sinks** sentence ("archiving/purging runs under a separate role") already covers running the
+  archiver/purger outside `APP_DB_ROLE` under the existing migration/owner role (with no new A1 login
+  role); where archive purge instead runs inside the single-role service, it follows this same
+  migration-owned `SECURITY DEFINER` mechanism (`noov_outbox_purge`, `EXECUTE` revoked from `PUBLIC`
+  and granted to `APP_DB_ROLE`, verifying recorded archive-readback and no-hold preconditions);
+- operational-table mutations: `noov_outbox_advance_cursor` (`outbox_cursor` lease-fenced CAS cursor
+  advance, lease updates, retry state, and dead-letter counts), `noov_outbox_record_hold` and
+  `noov_outbox_reconcile_hold` (`outbox_sink_hold`), and `noov_outbox_reserve_storage` and
+  `noov_outbox_release_storage` (`outbox_storage_reserve`). `outbox_counter` is mutated only inside
+  `noov_outbox_assign_seq` (and offline reseed during §8.1 step-3 recovery).
+
 Every other planned write lives in its own separate table and never mutates `event_outbox`:
 `outbox_counter` (sequencer counter), `outbox_cursor` (per-sink/recipient lease-fenced `(epoch, seq)`
-cursors), `outbox_sink_hold` (OTLP partial/permanent rejection hold rows, §8.3), and
-`outbox_storage_reserve` (emergency-allowance reservation counter, §8.3). Clearing divergent post-prefix
-`seq` values during §8.1 step-3 restore recovery runs offline under the migration role (which owns the
-schema and triggers and logs operations outside the database per CONSOLE §4.3) after saving the
-provenance map.
+cursors, leases, retry state, and dead-letter counts), `outbox_sink_hold` (OTLP partial/permanent
+rejection hold rows, §8.3), and `outbox_storage_reserve` (emergency-allowance reservation counter,
+§8.3). For §8.1 step-3 offline restore recovery (clearing or replacing divergent post-prefix rows and
+reseeding `outbox_counter`), the migration/owner role disables `noov_outbox_immutable` for that offline
+step, runs the recovery writes after saving the provenance map, re-enables `noov_outbox_immutable`, and
+records the disable/re-enable step outside the database (CONSOLE §4.3).
 
 **This `seq` is the CONSOLE §4.3 sequence.** CONSOLE §4.3 is amended: the age-based rule ("rows older than
 5 minutes, in id order") is replaced by this commit-safe sequencer with the `noov_outbox_immutable`
@@ -506,10 +543,13 @@ database history.
      either match the restored rows of its `seq` range by count and digest root, or, if those rows were
      already purged under §8.3, be an authenticated archive object that chains to the previous one. No
      gap is allowed. The last checkpoint where this holds, with every earlier one holding too, ends the
-     verified prefix. Restored rows after that point that carry a `seq` are divergent. Before their `seq`
-     is cleared, their `(old epoch, seq) ↔ event_id` mapping is saved to the archive, so provenance
-     survives. They are then re-sequenced as new rows, and the counter is reseeded to one past the
-     verified prefix. If a gate-ledger `commit` record (§2.1) names an `outbox seq` that no longer maps
+     verified prefix. Restored rows after that point that carry a `seq` are divergent. Before touching
+     them, their `(old epoch, seq) ↔ event_id` mapping is saved to the archive, so provenance survives.
+     For this offline restore step, the migration/owner role disables `noov_outbox_immutable`, clears
+     or replaces the divergent rows so they can be re-sequenced as new rows and reseeds
+     `outbox_counter` to one past the verified prefix, then re-enables `noov_outbox_immutable` and
+     records the disable/re-enable step outside the database (CONSOLE §4.3). If a gate-ledger `commit`
+     record (§2.1) names an `outbox seq` that no longer maps
      to its change in the restored history (for example, a divergent row re-sequenced with a new `seq`),
      recovery resolves that `commit` through the archived `(old epoch, seq) ↔ event_id` provenance map
      or the archived event itself; if the `seq` cannot be traced to a committed change in the verified
@@ -535,7 +575,7 @@ database history.
 | Class | Recipients | Rule |
 |---|---|---|
 | `contract` (CONTRACT §9 types) | App webhook endpoints | CONTRACT §9 unchanged: signing, `schema`, `subject_version`, the org/app projection, and recipients re-checked at delivery time. |
-| `approval` | The submitting app's endpoint; the target org's approved notification bridge | Allowlisted data only: `{approval_id, org_id, app, permission, risk, status, expires_at, url}`. Never preview, digest, reason or token. Signed and bounded like CONTRACT §9 (±5 min window, retries stop after 72 h). At **delivery** time the recipient must still be authorized: an app endpoint must still be bound to that app; a bridge must still be approved **for that target org**; the org must still be opted in and still on the event's path. Otherwise the event is dropped for that recipient and audited. |
+| `approval` | The submitting app's endpoint; the target org's approved notification bridge | Allowlisted data only: `{approval_id, change_id, org_id, app, permission, risk, status, expires_at, url}` (activation and deactivation rows carry the §2.1 gate-ledger `change_id` in `data` so `commit {change id, outbox seq}` is readable from the sequenced row). Never preview, digest, reason or token. Signed and bounded like CONTRACT §9 (±5 min window, retries stop after 72 h). At **delivery** time the recipient must still be authorized: an app endpoint must still be bound to that app; a bridge must still be approved **for that target org**; the org must still be opted in and still on the event's path. Otherwise the event is dropped for that recipient and audited. |
 | `audit` | Audit sinks only | Ids, codes and write-time `org_path`. PII lives in a separate erasable table, joined only for authorized viewers (CONSOLE §4.4). |
 Each recipient (app endpoint, bridge, sink) has its own checkpoint, lease and retry state. A dropped or
 exhausted delivery advances only that recipient's contiguous checkpoint, with an audit record. It never
@@ -647,7 +687,7 @@ hours is deferred until there is data to define "usual hours".
 | `approval_stepup_challenge` (§7) | `privileged` | yes (lock only) | yes |
 | `event_outbox` | none | no | yes |
 | `outbox_counter` | none | no | yes |
-| `outbox_cursor` (sink/recipient cursors and leases) | none | no | yes |
+| `outbox_cursor` (sink/recipient cursors, leases, retry state, and dead-letter counts) | none | no | yes |
 | `outbox_sink_hold` (OTLP hold rows, §8.3) | none | no | yes |
 | `outbox_storage_reserve` (emergency-allowance counter, §8.3) | none | no | yes |
 
@@ -655,7 +695,30 @@ Rules enforced by this table:
 - **Fail-closed attribution on approval tables:** every approval table is `privileged` in `AUDITED`, so
   an unattributed write is refused by `noov_audit` (`raise exception 'unattributed write to %'`) the same
   way it is for `member`. `noov_audit` records `(tbl, op, actor, operation, row_id)` only and never
-  copies `approval_preview` text or vote reasons into `audit_event` or `event_outbox`.
+  copies `approval_preview` text or vote reasons into `audit_event` or `event_outbox`; `noov_audit`'s
+  `row_id` expression ([server/acl.ts:202–203](../server/acl.ts#L202-L203)) gains `j->>'approval_id'`
+  and `j->>'subject'` (`coalesce(j->>'id', j->>'approval_id', j->>'subject', j->>'org_id', j->>'app',
+  j->>'kid')`) so `approval_preview`, `approval_vote`, and `approval_stepup_challenge` always carry a
+  non-null `row_id` ("row id only" holds). Every pool that writes `privileged` tables (the §5.2
+  approvals pool and any sequencer/sink pool writing audited tables) attaches the same `asActor` /
+  transaction-local `set_config('noov.actor', …, true)` + `set_config('noov.op', …, true)` hook as
+  `pool` ([server/db.ts:10](../server/db.ts#L10), [server/db.ts:66–69](../server/db.ts#L66-L69)), and
+  every writer supplies an explicit actor and `noov.op`:
+  - **Approvals API writes:** inside `asActor` with the authenticated requester or voter
+    (`actor: "user:<id>"`, `op: "approvals.submit" | "approvals.cancel" | "approvals.consume" |
+    "approvals.vote" | "approvals.stepup" | "approvals.activate" | "approvals.deactivate" |
+    "approvals.relax_policy" | "approvals.opt_in" | "approvals.opt_out" | "approvals.enable_app"`,
+    and `actor: "client:<client_id>"` with `op: "approvals.outcome" | "approvals.restore_uncertain"`
+    for client-only outcome/annotation calls, matching
+    [server/main.ts:263](../server/main.ts#L263));
+  - **§5.3 deadline worker:** each pass inside `asActor({ actor: "system:approvals-deadline", op:
+    "approvals.deadline.<transition>" })` (`expire`, `invalidate`, `outcome_unknown`, `purge_preview`);
+  - **Sequencer and sink pool:** `asActor({ actor: "system:outbox-sequencer", op:
+    "outbox.sequencer.<op>" })` and `asActor({ actor: "system:outbox-sink", op: "outbox.sink.<op>" })`
+    wherever they write audited tables (following the `system:cli` and `system:owner-invariant`
+    precedent at [server/engine-store.ts:178](../server/engine-store.ts#L178) and CONSOLE §4.2).
+  Because `noov.actor` and `noov.op` are transaction-local GUCs settable by `APP_DB_ROLE`, this rule
+  defends against a missing context, not a hostile one.
 - **Consistent lock order:** every writer of an audited approval table takes `acl_revision` first through
   the statement-level `noov_invalidation_lock` trigger, then its own rows (preserving §5.2's
   `acl_revision → request → votes` order). Only `acl_gated_permission` also attaches `noov_invalidate`,
@@ -671,12 +734,34 @@ Rules enforced by this table:
   `noov_outbox_immutable` trigger and the sequencer (§8.1).
 - **External gate ledger:** the §2.1 gate ledger lives in write-once R2 object-lock storage outside
   PostgreSQL, so it has no database triggers or `requireRestrictedRole` entry.
-- **Role grants (`grantRuntime`, [server/acl.ts:231–242](../server/acl.ts#L231-L242)):** `APP_DB_ROLE`
-  gets `INSERT`/`SELECT` only on `audit_event`, `acl_audit`, `approval_vote`, and `event_outbox` (no
-  `UPDATE`, `DELETE`, or `TRUNCATE`). The dedicated sequencer role gets `SELECT` and column-scoped
-  `UPDATE (seq)` on `event_outbox` plus `SELECT`/`UPDATE` on `outbox_counter`; the dedicated archive role
-  gets `SELECT`/`DELETE` on `event_outbox` (§8.1); the sink/delivery worker role gets the scoped DML it
-  needs on `outbox_cursor` and `outbox_sink_hold` (never `UPDATE` on `event_outbox`).
+- **CONTRACT §3.5 org-access revocation record:** owned by its own ticket (not introduced in §5.1, §7,
+  or §8); because §5.2 already names it an eligibility writer, its table inherits `AUDITED` class
+  `privileged`, `noov_invalidation_lock` (the invalidation-lock list), and `requireRestrictedRole`.
+- **Role grants (`grantRuntime`, [server/acl.ts:231–242](../server/acl.ts#L231-L242)):** A1 runs the
+  service under one runtime role (`APP_DB_ROLE`, never a member of the migration/owner role, nothing
+  uses `SET ROLE`; no second or third login role or credential). Because `grantRuntime` begins with a
+  blanket `grant select, insert, update, delete on all tables in schema public`, every new table's
+  revokes are explicit and exhaustive:
+  - `audit_event`, `acl_audit`, `approval_vote`, `event_outbox`: `revoke update, delete, truncate …
+    from APP_DB_ROLE` (`INSERT`/`SELECT` only);
+  - `outbox_counter`, `outbox_cursor`, `outbox_sink_hold`, `outbox_storage_reserve`: `revoke all …
+    from APP_DB_ROLE` (the `acl_revision` explicit-revoke shape at
+    [server/acl.ts:240](../server/acl.ts#L240)), with `SELECT` granted back **only** where a read is
+    named (`outbox_counter` for the gap detector and `/system` status; `outbox_cursor` for sink
+    polling, lag checks, and `/system` status; `outbox_sink_hold` for hold checks and `/system` status;
+    `outbox_storage_reserve` for storage-headroom checks and `/system` status). All mutations on these
+    four tables — as well as `event_outbox.seq` assignment and (unless run under the separate
+    owner/archive role already covered by CONSOLE §4.4's **Sinks** sentence) verified-archive purge —
+    go exclusively through the migration-owned `SECURITY DEFINER` functions of §8.1
+    (`noov_outbox_assign_seq`, `noov_outbox_purge`, `noov_outbox_advance_cursor`,
+    `noov_outbox_record_hold`, `noov_outbox_reconcile_hold`, `noov_outbox_reserve_storage`,
+    `noov_outbox_release_storage`), each with `set search_path = pg_catalog, public, pg_temp`,
+    `EXECUTE` revoked from `PUBLIC` and granted to `APP_DB_ROLE`;
+  - `approval_request`, `approval_generation`, `approval_optin`: `revoke delete, truncate … from
+    APP_DB_ROLE` (`SELECT`/`INSERT`/`UPDATE` only);
+  - `approval_preview`, `acl_gated_permission`, `approval_stepup_challenge`: `revoke truncate … from
+    APP_DB_ROLE` (`SELECT`/`INSERT`/`UPDATE`/`DELETE` for §5.3 preview purge, §2.1 deactivation, and
+    challenge cleanup; all writes are `AUDITED` `privileged` and guarded by `noov_invalidation_lock`).
 
 ### 8.5 A1 cost budget
 - Per audited write: one extra `event_outbox` insert in the same transaction.
@@ -768,8 +853,8 @@ Control ids below use the `A-C1`–`A-C12` namespace so they never collide with 
 | A-C5 | Single-use live consume with generation, voter and requester rechecks | consume | Parallel consume on 2 replicas → exactly one 200 |
 | A-C6 | App applies in one transaction with applied-approvals, version and handler-revision check; refuses without consume | app + conformance kit | Conformance kit run on the **actual deployed app revision** (§2.1): direct grant in token/cache still refused, crash points, stale version, lost consume response, lost commit ACK, an app snapshot taken between consume and commit, app transaction timeout under 10 minutes, app clock within 1 minute, a rotated client annotating its predecessor's row, a cut window older than retention → `cut_incomplete`, a restore point uncertain by more than 4 minutes → action stays off |
 | A-C7 | Every decision-relevant change (tighten or loosen, scope change, activation, opt-out) invalidates pending and approved; no revival; flag-off and older binaries never reopen an active action | generation pair, catalog move | Raise risk while approved; `both → org` while approved; disable while pending and approved; loosening without a bound proof refused; flag off and old binary after activation |
-| A-C8 | State change + audit + outbox in one transaction; votes append-only; approval tables fail closed on unattributed writes | DB triggers, grants | Rollback proof; runtime role cannot UPDATE votes or audit; unattributed write to any `privileged` approval table (§8.4) is refused |
-| A-C9a (A1) | Outbox commit-ordered; append-only with sequencer/archiver trigger carve-out; ack only a contiguous prefix; lease-fenced cursors; old history fenced; contiguous-prefix recovery | sequencer, `noov_outbox_immutable`, recovery mode | Inverted-XID test on PG 18, two writers, sequencer death before/after commit, stale lease holder. Negative trigger proofs on `event_outbox`: an `UPDATE` of any column other than `seq`, an `UPDATE` overwriting an already-assigned `seq`, an `UPDATE` from `APP_DB_ROLE`, any `TRUNCATE`, and a `DELETE` outside the archive role are all refused. An actual restore: an old pod left running is fenced; divergent `seq` rows re-sequenced with provenance saved; archive-only suffix replayed; a lost primary with **no** surviving watermark still records `audit.possible_loss` |
+| A-C8 | State change + audit + outbox in one transaction (A1); votes append-only and approval tables fail closed on unattributed writes (A2) | DB triggers, grants | A1: rollback proof and runtime role cannot UPDATE audit or outbox; A2: runtime role cannot UPDATE votes and unattributed write to any `privileged` approval table (§8.4) is refused |
+| A-C9a (A1) | Outbox commit-ordered; append-only with `SECURITY DEFINER` owner carve-out; ack only a contiguous prefix; lease-fenced cursors; old history fenced; contiguous-prefix recovery | sequencer (`noov_outbox_assign_seq`), `noov_outbox_immutable`, recovery mode | Inverted-XID test on PG 18, two writers, sequencer death before/after commit, stale lease holder. Negative trigger/grant proofs on `event_outbox` and operational tables: an `INSERT` with a non-null `seq`, an `UPDATE` of any column other than `seq`, an `UPDATE` overwriting an already-assigned `seq`, a direct `UPDATE` or `DELETE` from `APP_DB_ROLE` outside the migration-owned `SECURITY DEFINER` functions, any `TRUNCATE`, direct DML from `APP_DB_ROLE` on `outbox_counter`/`outbox_cursor`/`outbox_sink_hold`/`outbox_storage_reserve`, and `SET ROLE` to the owner role are all refused (`APP_DB_ROLE` is not a member of the owner role). An actual restore: an old pod left running is fenced; the migration/owner role disables `noov_outbox_immutable` for the offline step, saves provenance, clears/replaces and re-sequences divergent `seq` rows and reseeds `outbox_counter`, re-enables `noov_outbox_immutable` (recording the step), and subsequent mutations are refused again; archive-only suffix replayed; a lost primary with **no** surviving watermark still records `audit.possible_loss` |
 | A-C9b (A2) | Restore never reopens a gate or an approval | gate ledger, epoch | Restored pending/approved/consumed rows all refused; a restore from **before an activation** re-gates from the ledger before any token is issued; a deactivation with `prepare` but no `commit` stays gated and raises an alert; a gate-ledger `commit` whose `outbox seq` diverges across a restore resolves through the §8.1 step-3 provenance map or fails closed with an alert; an unreadable ledger keeps recovery mode on for every app, and a still-valid pre-restore access token gets 503 from `/v1/me/orgs`, `/v1/orgs/{id}`, `/v1/decisions` and `/v1/engine/authorization`; deactivate A, reactivate as B, restore between them with A's `commit` arriving after B's `prepare` → B stays gated and all ordinary projections for the permission stay closed; combined auth + app restore keeps the action off. (A3 keeps MCP's own restore gate.) |
 | A-C10 | Outbox carries allowlisted fields only | producers | Schema test: no preview, digest, reason or token in any class |
 | A-C11 | Bounded approval transactions never starve sign-in | admission control, timeouts | §5.2 pass bounds under sustained approvals + a conflicting writer on a second replica (500 ms `transaction_timeout` bound measured first in A1) |
@@ -788,8 +873,8 @@ archive checkpoint `(epoch, seq range)` · gate-ledger `commit.outbox seq` ↔ a
 | Phase | Scope | Release-blocking evidence |
 |---|---|---|
 | A0 | Client-IP rate limit (**shipped**: PR #32 + infra #45; live probe showed the external bucket at 429 while an in-cluster call still got 401, which proves separate buckets, not spoof resistance). Owner `platform_owner` + platform ceiling on QA. | Live `/v1/me` `platformAdmin: true`; `/v1/audit` 200 |
-| A1 | Outbox + sequencer, `stdout`/`otlp` sinks, semantic events, Audit page, detections. Normative CONSOLE §4.3/§4.4 patch lands first. | A-C8–A-C10 (A-C9a) and A-C12 on real PG with 2 auth replicas; §8.5 thresholds (with §5.2's 500 ms transaction bound measured first); `acl_audit` migration verification; sink outage, partial OTLP and restart replay. **Ingress check before any IP-based detection:** the auth Service has no external exposure (ClusterIP only, no LoadBalancer or NodePort, no other Ingress), a request with a forged `cf-connecting-ip` sent from inside the cluster to the Service is keyed as `no-trusted-ip`, and one sent through the tunnel is keyed by Cloudflare's value |
-| A2 | Approvals for `user` requesters: manifest field (all replicas first), tables, API, passkey step-up, console inbox/detail, activation flow, machine credential linking, SDK digest helpers + TS/Go vectors, consume conformance kit, reference app | Mockups approved by the owner; A-C1–A-C7, A-C9b and A-C11 runtime proofs on pinned SHA; normative CONTRACT/CONSOLE patch + route inventory diff; off-by-default and rollback tested |
+| A1 | Outbox + sequencer, `stdout`/`otlp` sinks, semantic events, Audit page, detections. Normative CONSOLE §4.3/§4.4 patch lands first. | A-C8 (outbox half only), A-C9a, A-C10 and A-C12 on real PG with 2 auth replicas; §8.5 thresholds (with §5.2's 500 ms transaction bound measured first); `acl_audit` migration verification; sink outage, partial OTLP and restart replay. **Ingress check before any IP-based detection:** the auth Service has no external exposure (ClusterIP only, no LoadBalancer or NodePort, no other Ingress), a request with a forged `cf-connecting-ip` sent from inside the cluster to the Service is keyed as `no-trusted-ip`, and one sent through the tunnel is keyed by Cloudflare's value |
+| A2 | Approvals for `user` requesters: manifest field (all replicas first), tables, API, passkey step-up, console inbox/detail, activation flow, machine credential linking, SDK digest helpers + TS/Go vectors, consume conformance kit, reference app | Mockups approved by the owner; A-C1–A-C7, A-C8 (approval-table half), A-C9b and A-C11 runtime proofs on pinned SHA; normative CONTRACT/CONSOLE patch + route inventory diff; off-by-default and rollback tested |
 | A3 | `agent` requesters via MCP (§9) | MCP.md §9 gates |
 All runtime gates stay open until evidence exists for the exact SHA.
 
