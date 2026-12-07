@@ -645,7 +645,7 @@ The audit page is CONSOLE page 9 (`GET /v1/audit` [server/main.ts:154–167](../
 `GET /v1/orgs/:orgId/audit` [server/main.ts:168–184](../server/main.ts#L168-L184), CSV export at
 [server/main.ts:602–645](../server/main.ts#L602-L645)). On `main`, the CONSOLE §4.4 PII split and
 allowlist normalization of `acl_audit` already shipped in place via `acl_audit_pii` and the sole
-audit writer ([server/audit-write.ts:105–173](../server/audit-write.ts#L105-L173)), with server-side
+audit writer ([server/audit-write.ts:107–175](../server/audit-write.ts#L107-L175)), with server-side
 PII masking and CSV export in [server/audit-log.ts:167–292](../server/audit-log.ts#L167-L292);
 `audit_event` ([server/acl.ts:192–225](../server/acl.ts#L192-L225)) runs alongside it with `xact`
 grouping and row triggers on `AUDITED` tables ([server/acl.ts:183–190](../server/acl.ts#L183-L190)).
