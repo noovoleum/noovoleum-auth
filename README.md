@@ -1,6 +1,6 @@
 # PR #96 ([X1] AUTH-26): console empty states — before and after
 
-Before: `cffea0abe22f49b336b4d3addbdc2b6a76907e12` (the merge-base with `origin/main`). After: `ea776070bcd7928532d5dd8c378ce9537eb26949`. Every frame is the built SPA answering with synthetic fixture data (org Nusantara Energi, user Raisal Wardana; no live accounts or secrets). One script captured all 96 frames (12 states × 4 viewports/themes) on both trees.
+Before: `cffea0abe22f49b336b4d3addbdc2b6a76907e12` (the merge-base with `origin/main`). After: `6b5f61b04f61d525a8a8ffd03a663ac36857168b`. Every frame is the built SPA answering with synthetic fixture data (org Nusantara Energi, user Raisal Wardana; no live accounts or secrets). One script captured all 96 frames (12 states × 4 viewports/themes) on both trees.
 
 ## What changed
 
