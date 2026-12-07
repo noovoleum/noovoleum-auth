@@ -234,11 +234,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("my-apps")
             tenant = {"id": "willow", "name": "Willow Services", "slug": "willow", "kind": "partner", "status": "active", "eligible": True, "members": [{"id": "user-1", "member_id": "member-1", "name": "Nara Putri", "email": "nara@willow.example", "role": "admin"}], "roles": ["dispatcher"]}
             deleted_org = {"id": "nusantara-retired", "name": "Nusantara Retired", "slug": "nusantara-retired", "kind": "unit", "status": "active", "deleted_at": "2026-12-02T08:00:00Z"}
+            far_org = {"id": "sunda-offsite", "name": "Sunda Offsite", "slug": "sunda-offsite", "kind": "unit", "status": "active"}
             user = {"id": "user-1", "name": "Nara Putri", "email": "nara@willow.example", "suspended": False, "memberships": [{**tenant, "role": "admin"}], "apps": [], "sessions": []}
             def org_list(route):
                 query = parse_qs(urlsplit(route.request.url).query)
+                if query.get("after") == ["page-2"]:
+                    route.fulfill(json={"items": [far_org], "next": None})
+                    return
                 items = [tenant] + ([deleted_org] if query.get("deleted") == ["true"] else [])
-                route.fulfill(json={"items": items, "next": None})
+                # Two pages: a parent beyond the first page must still be selectable when re-parenting.
+                route.fulfill(json={"items": items, "next": None if query.get("deleted") else "page-2"})
             page.route("**/v1/engine/orgs?*", org_list)
             page.route("**/v1/engine/orgs/willow", lambda r: r.fulfill(json=tenant))
             page.route("**/v1/engine/users?*", lambda r: r.fulfill(json={"items": [user], "next": None}))
@@ -258,7 +263,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Operator view · not a member of this organization", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Delete organization", exact=True)).to_be_visible()
             expect(page.get_by_role("heading", name="Re-parent organization", exact=True)).to_be_visible()
-            expect(page.get_by_label("New parent organization", exact=True)).to_be_visible()
+            parent_select = page.get_by_label("New parent organization", exact=True)
+            expect(parent_select).to_be_visible()
+            expect(parent_select.locator("option", has_text="Sunda Offsite")).to_have_count(1)
             page.go_back()
             expect(system_scope).to_be_visible()
             page.go_forward()
