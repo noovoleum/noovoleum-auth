@@ -745,7 +745,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="No applications registered yet", exact=True)).to_be_visible()
             register_empty = page.get_by_role("link", name="Register application", exact=True)
             expect(register_empty).to_be_visible()
-            expect(register_empty).to_have_attribute("href", "/applications/register")
+            expect(register_empty).to_have_attribute("href", "/applications/register?q=")
             if width < 800:
                 assert register_empty.bounding_box()["height"] >= 44
             page.unroute("**/v1/engine/apps", empty_apps)
