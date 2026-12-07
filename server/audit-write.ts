@@ -24,7 +24,7 @@ const url = (v: unknown) => {
   if (!text(v) || v.length > 2048 || v.includes("#")) return undefined
   try {
     const u = new URL(v)
-    return u.protocol === "https:" && !u.username && !u.password && !u.hash ? v : undefined
+    return u.protocol === "https:" && !u.username && !u.password && !u.hash && !u.search.includes("@") ? v : undefined
   } catch { return undefined }
 }
 

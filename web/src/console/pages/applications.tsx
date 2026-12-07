@@ -754,10 +754,8 @@ function Redirects({ client, canEdit, patchApp }: { client: Client; canEdit: boo
     setSaving(true)
     setError("")
     const onRedirectError = (e: unknown) => setError(detailError(e, "Could not confirm the update. Check the saved redirect URIs before trying again."))
-    const onRedirectSaved = () => {
-      cache.setQueryData([...registryKey, client.app], { ...client, redirects: [...new Set(redirects)] })
-      setDraft(null)
-    }
+    // ConfirmUserAction refreshes the detail before calling this: do not overwrite fresh data with the captured client.
+    const onRedirectSaved = () => setDraft(null)
     try {
       const applied = await patchApp({ redirects }, {
         title: `Update redirect URIs for ${client.display_name ?? client.app}`,
@@ -766,6 +764,8 @@ function Redirects({ client, canEdit, patchApp }: { client: Client; canEdit: boo
         onError: onRedirectError,
       })
       if (applied) {
+        // Direct success (no dialog) has no refresh: update the cache from the captured client here only.
+        cache.setQueryData([...registryKey, client.app], { ...client, redirects: [...new Set(redirects)] })
         onRedirectSaved()
         void cache.invalidateQueries({ queryKey: registryKey })
       }
