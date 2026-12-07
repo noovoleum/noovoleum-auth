@@ -292,17 +292,24 @@ Auth, oauth-provider or `/v1` route has no mapping.
   (fix and redeploy), or restore the database from the pre-migration backup together with the old image.
   Take that backup before deploying it. The rewrite is dated by one `audit.split` receipt. Sidecar rows can
   be changed or removed only by the migration role; a trigger enforces this, so an older image's grant
-  sweep cannot reopen them to the runtime role. An unknown event name throws (and its change rolls back)
-  unless `NODE_ENV=production`, where it is written as `audit.unknown` with no detail.
+  sweep cannot reopen them to the runtime role. An unknown event name throws (and, for writes in the
+  caller's transaction, its change rolls back) unless `NODE_ENV=production`, where it is written as
+  `audit.unknown` with no detail.
 - To erase a subject's console audit PII, run `cli audit erase --user <id>` with the migration database role,
   not the runtime role. The command is idempotent; it retains the evidence and marks the corresponding PII
-  slots erased. Any slot on legal hold blocks the entire request. The operator records holds on the matching
-  `acl_audit_pii` slots (`legal_hold`) before authorizing erasure. Erasure covers slots linked to the user ID
-  and unlinked slots holding the user's current email address (for example an invitation sent before they
-  had an account); a hold on either blocks it. An address the user no longer has, or an invitee who never
-  became a user, is outside this command: an operator clears it with owner SQL on the matching unlinked
-  slots, checking `legal_hold` first and recording the reason. This command does not erase account data,
-  earlier backups, or external copies.
+  slots erased, writing an ids-only `audit.pii_erased` receipt (`system:cli`) when any slot changes. Any
+  slot on legal hold blocks the entire request. The operator records holds on the matching `acl_audit_pii`
+  slots (`legal_hold`) before authorizing erasure. `--user <id>` covers slots linked to the user ID and
+  unlinked slots holding the user's current email address (for example an invitation sent before they had an
+  account); a hold on either blocks it. If an email address is later reused by another account, any earlier
+  unlinked invitation slot for that address is erased with the current holder's `--user` request. To clear
+  residual unlinked slots for an address a user no longer has or an invitee who never became a user, run
+  `cli audit erase --email <addr>` with the migration database role: it enforces the same legal-hold check
+  (any held slot carrying that address, or belonging to a user who currently holds it, blocks the request),
+  erases only matching unlinked slots, and writes an ids-only `audit.pii_erased` receipt (`system:cli`,
+  carrying the erased `auditIds` and slot count, never the address; above 1000 distinct ids it carries the
+  1000 lowest and adds `truncated: true`). Neither form erases account data, earlier backups, or external
+  copies.
 
 ## 5. Route inventory (R3-m9)
 The repo keeps one version-pinned file, `contract/routes.json`, generated from the pinned Better Auth
