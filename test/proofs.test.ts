@@ -2566,6 +2566,13 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
   const post = (jar: Jar, path: string, body: unknown) =>
     req(host(), `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
   const orgAudit = (jar: Jar, org: string) => req(host(), `/v1/orgs/${org}/audit?limit=200`, { jar, headers: { accept: "application/json" } })
+  const inOrgSubtree = async (rows: { detail: { orgId?: string } }[], org: string) => {
+    const subtree = new Set((await q<{ id: string }>(`with recursive down as (
+      select id from organization where id=$1
+      union all select o.id from down d join organization o on o."parentId"=d.id
+    ) select id from down`, [org])).map((row) => row.id))
+    return rows.every((row) => !!row.detail.orgId && subtree.has(row.detail.orgId))
+  }
   const ceilingOf = async (org: string) => {
     const rows = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [org])
     const map: Record<string, string[]> = {}
@@ -2573,7 +2580,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     return JSON.stringify(map)
   }
 
-  test("org audit: tenant admins read only their org; members without management get 403; platform audit readers read any org", async () => {
+  test("org audit: tenant admins read only their org subtree; members without management get 403; platform audit readers read any org", async () => {
     const agr = await ORG("agrinas"), platform = await ORG("noovoleum")
     const owner = await signIn(host(), "owner@agrinas.test"), staff = await signIn(host(), "staff@agrinas.test"), admin = await signIn(host(), "admin@noov.test")
     const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
@@ -2585,7 +2592,8 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       expect(own.status).toBe(200)
       const rows = (await own.json() as { items: { at: string; detail: { orgId?: string } }[] }).items
       expect(rows.length).toBeGreaterThan(0)
-      expect(rows.every((r) => r.detail.orgId === agr)).toBe(true)
+      expect(await inOrgSubtree(rows, agr)).toBe(true)
+      expect(rows.some((r) => r.detail.orgId === platform)).toBe(false)
       expect(rows.map((r) => r.at)).toEqual([...rows.map((r) => r.at)].sort().reverse())
       // Owner of one tenant, nothing else: another org, the platform org and an unknown id all fail closed.
       for (const other of [platform, "no-such-org"]) expect((await orgAudit(owner, other)).status).toBe(403)
@@ -2601,7 +2609,8 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       for (const org of [agr, platform]) {
         const r = await orgAudit(admin, org)
         expect(r.status).toBe(200)
-        expect((await r.json() as { items: { detail: { orgId?: string } }[] }).items.every((x) => x.detail.orgId === org)).toBe(true)
+        const items = (await r.json() as { items: { detail: { orgId?: string } }[] }).items
+        expect(await inOrgSubtree(items, org)).toBe(true)
       }
     } finally {
       if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
@@ -9827,7 +9836,7 @@ describe("f6 soft delete and re-parent", () => {
     expect(verified.status).toBe(200)
     return secret
   }
-  let operatorJar: Jar, operatorTwoJar: Jar, operatorSecret = "", operatorTwoSecret = "", operatorId = "", operatorTwoId = "", pin = "", savedCeiling: {resource:string;action:string}[] = []
+  let operatorJar: Jar, operatorTwoJar: Jar, operatorSecret = "", operatorTwoSecret = "", operatorId = "", operatorTwoId = "", keeperId = "", pin = "", savedCeiling: {resource:string;action:string}[] = []
   const ceilingJson = (rows: {resource:string;action:string}[]) => JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.resource)).map(([resource, rs]) => [resource, rs!.map((r) => r.action)])))
   const act = (path: string, body: Record<string, unknown>, jar: Jar = operatorJar) => req(host(), path, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
   const step = async (extra: Record<string, unknown> = {}) => ({ method: "totp", code: await fresh(operatorSecret), ...extra })
@@ -9847,7 +9856,7 @@ describe("f6 soft delete and re-parent", () => {
     operatorId = await cli("user", emails.operator, "Raisal Wardana")
     await cli("user", emails.oldAdmin, "Raisal Nusantara")
     await cli("user", emails.newAdmin, "Budi Bangchak")
-    const keeperId = await cli("user", emails.keeper, "Sari Keeper")
+    keeperId = await cli("user", emails.keeper, "Sari Keeper")
     await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), keeperId, randomUUID()])
     await cli("member", "noovoleum", emails.keeper, "platform_owner")
     operatorTwoId = await cli("user", emails.operatorTwo, "Budi Operator")
@@ -9873,12 +9882,8 @@ describe("f6 soft delete and re-parent", () => {
     expect(await outcome(await act(del, {}))).toEqual([403, "step_up_required"])
 
     // Cheap target refusals happen before the proof is spent: the same code remains usable for a valid control.
-    const ownerEmail = `f6-owner-${hex}@noovoleum.test`
-    const ownerId = await cli("user", ownerEmail, "Raisal Owner")
-    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), ownerId, randomUUID()])
-    await cli("member", "noovoleum", ownerEmail, "platform_owner")
     const ownerCode = await fresh(operatorSecret)
-    expect(await outcome(await act(`/v1/engine/users/${ownerId}/delete`, { method: "totp", code: ownerCode }))).toEqual([409, "owner_invariant"])
+    expect(await outcome(await act(`/v1/engine/users/${keeperId}/delete`, { method: "totp", code: ownerCode }))).toEqual([409, "owner_invariant"])
     const valid = await act(`/v1/engine/users/${targetId}/delete`, { method: "totp", code: ownerCode })
     expect(valid.status).toBe(200)
 
@@ -9904,8 +9909,9 @@ describe("f6 soft delete and re-parent", () => {
     expect(await stale.json()).toBeNull()
     const retry = await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email: emails.spare, password: PW }) })
     expect(retry.status).not.toBe(200)
-    expect((await list("users")).some((row) => row.id === targetId)).toBe(false)
-    expect((await list("users", "deleted=true")).some((row) => row.id === targetId && row.deleted_at)).toBe(true)
+    const targetSearch = `q=${encodeURIComponent(emails.spare)}`
+    expect((await list("users", targetSearch)).some((row) => row.id === targetId)).toBe(false)
+    expect((await list("users", `deleted=true&${targetSearch}`)).some((row) => row.id === targetId && row.deleted_at)).toBe(true)
     expect((await act(`/v1/engine/users/${targetId}/restore`, await step())).status).toBe(200)
     expect((await user(targetId)).deleted_at).toBeNull()
     const rows = await q<{what:string;actor:string;detail:Record<string,unknown>}>(`select what,actor,detail from acl_audit where what in ('user.deleted','user.restored') and detail->>'userId'=$1 order by id`, [targetId])
