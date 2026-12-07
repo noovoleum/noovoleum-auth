@@ -2484,7 +2484,8 @@ describe("P16 engine vertical slices", () => {
     expect((await m2m()).status).toBe(401)
     creds.secret=rotated.client_secret
     expect((await m2m()).status).toBe(200)
-    expect((await call(admin,"/apps/engineapp","PATCH",{audience:"https://changed.test"})).status).toBe(400)
+    // The audience is editable since AUTH-42 ("app audience edit" proves the valid path); an issuer-origin one stays refused.
+    expect((await call(admin,"/apps/engineapp","PATCH",{audience:ORIGIN})).status).toBe(400)
     expect((await call(admin,"/apps/engineapp","PATCH",{registry_url:"https://169.254.169.254/.well-known/permissions.json"})).status).toBe(400)
     await sdk.administer(headers(admin),"/apps/engineapp","PATCH",{disabled:true})
     expect((await m2m()).status).toBe(401)
