@@ -1,11 +1,12 @@
 import { useAtomValue } from "@effect/atom-react"
 import { useInfiniteQuery } from "@tanstack/react-query"
 import { AsyncResult } from "effect/reactivity"
-import { ChevronDown, Download, Eraser, FileClock, Search, ShieldCheck } from "lucide-react"
+import { ChevronDown, Download, Eraser, FileClock, Search, SearchX, ShieldCheck } from "lucide-react"
 import { useMemo, useState, type ChangeEvent } from "react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -152,12 +153,24 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
     {query.isError && rows.length === 0 && <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm">
       <span>Couldn’t load audit activity. {query.error.message}</span><Button variant="outline" size="sm" className="pointer-coarse:h-11" onClick={() => void query.refetch()}>Retry</Button></div>}
     {query.isPending && <div className="space-y-2 rounded-lg border p-4" aria-label="Loading audit activity">{Array.from({ length: 8 }, (_, i) => <Skeleton key={i} className="h-8 w-full" />)}</div>}
-    {query.isSuccess && rows.length === 0 && <div className="rounded-lg border px-4 py-8 text-center">
-      <FileClock className="mx-auto size-6 text-muted-foreground" />
-      <h2 className="mt-2 font-medium">{shownFilters.length ? "No matching audit events" : "No audit events yet"}</h2>
-      <p className="mt-1 text-sm text-muted-foreground">{shownFilters.length ? "Try widening the dates or clearing part of the filter." : orgId ? "Access-control changes for this organization will appear here." : "Access-control changes will appear here."}</p>
-      {shownFilters.length > 0 && <Button className="mt-4 pointer-coarse:h-11" variant="secondary" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}>Clear filters</Button>}
-    </div>}
+    {query.isSuccess && rows.length === 0 && (shownFilters.length > 0 ? (
+      <EmptyState
+        tone="no-results"
+        icon={SearchX}
+        title="No matching audit events"
+        description="No audit events match the active filters — adjust or clear the filters to see recent activity."
+        action={<Button variant="outline" className="pointer-coarse:h-11" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}>Clear filters</Button>}
+      />
+    ) : (
+      <EmptyState
+        icon={FileClock}
+        title="No audit events yet"
+        description={orgId
+          ? "Access-control changes for this organization will appear here as members and roles are updated."
+          : "Access-control changes across the identity provider will appear here as activity is recorded."}
+        action={<Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
+      />
+    ))}
     {(query.isSuccess || rows.length > 0) && rows.length > 0 && <>
       <div className="space-y-3 sm:hidden">
         {rows.map((row, i) => {

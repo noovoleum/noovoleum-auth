@@ -1,12 +1,14 @@
 import { useState } from "react"
+import { Link } from "@tanstack/react-router"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Effect } from "effect"
-import { Plus } from "lucide-react"
+import { KeyRound, Plus } from "lucide-react"
 import { toast } from "@/components/ui/toast"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -28,10 +30,12 @@ export function Roles({ orgId }: { orgId: string }) {
   const known = new Set(appList.flatMap((a) => a.permissions))
   const allowed = (p: string) => !AsyncResult.isSuccess(ceiling) || ceiling.value.everything || ceiling.value.permissions.includes(p)
 
+  const isEmpty = AsyncResult.isSuccess(roles) && roles.value.length === 0
+
   return (
     <>
       <PageHeader title="Roles" description="Each organisation defines its own roles. Changes reach members within 5 minutes, at their next token refresh."
-        actions={canEdit && <Button onClick={() => setEditing("new")}><Plus /> New role</Button>} />
+        actions={canEdit && !isEmpty && <Button className="pointer-coarse:h-11" onClick={() => setEditing("new")}><Plus aria-hidden /> New role</Button>} />
       <div className="grid gap-4 xl:grid-cols-2">
         <Card className="gap-3">
           <CardHeader><CardTitle>Built-in roles</CardTitle><CardDescription>In every organisation, not editable.</CardDescription></CardHeader>
@@ -45,7 +49,16 @@ export function Roles({ orgId }: { orgId: string }) {
           .onInitial(() => <Card className="animate-pulse" />)
           .onError((e) => <Card><CardContent className="text-destructive">{e.message}</CardContent></Card>)
           .onSuccess((rs) => rs.length === 0
-            ? <Card><CardContent className="text-sm text-muted-foreground">No custom roles yet.</CardContent></Card>
+            ? (
+              <EmptyState
+                icon={KeyRound}
+                title="No custom roles yet"
+                description="Custom roles bundle app permissions so members receive only the access their work requires."
+                action={canEdit
+                  ? <Button className="pointer-coarse:h-11" onClick={() => setEditing("new")}><Plus aria-hidden />New role</Button>
+                  : <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/orgs/$orgId/ceiling" params={{ orgId }}>View allowed permissions</Link></Button>}
+              />
+            )
             : rs.map((r) => {
                 const perms = fromMap(r.permission as Record<string, string[]>).filter((p) => !BUILTIN.has(p.split(":")[0]!)).sort()
                 return (

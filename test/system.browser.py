@@ -201,8 +201,26 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     request.fulfill(status=503, content_type="application/problem+json", body=json.dumps({"code": "unavailable", "detail": "unavailable"}))
                     expect(page.get_by_role("alert").filter(has_text="Could not load system state.")).to_be_visible()
                     expect(page.get_by_text("Eligible now", exact=True)).to_have_count(0)
+            # 4c. Empty signing keys: explains what is missing and offers Refresh; the only rotate-named control is the
+            # request (step-up, audited), never a button that rotates a key itself.
+            prev_keys = system["keys"]
+            system["keys"] = []
+            page.reload()
+            expect(page.get_by_role("heading", name="No signing keys stored", exact=True)).to_be_visible()
+            shot("keys-empty")
+            rotate_named = page.get_by_role("button", name=re.compile("rotat", re.I))
+            expect(rotate_named).to_have_count(1)
+            expect(rotate_named).to_have_text("Request rotation")
+            refresh_empty = page.get_by_role("button", name="Refresh", exact=True)
+            expect(refresh_empty).to_be_visible()
+            if phone:
+                assert refresh_empty.bounding_box()["height"] >= 44
+            system["keys"] = prev_keys
+            refresh_empty.click()
+            expect(page.get_by_text(RSA_KID, exact=True)).to_be_visible()
 
-            # 5. Read without manage: the inventory and request state stay visible, without the write control.
+            # 5. Read without manage: the inventory and request state stay visible, without the CLI note and without the write
+            # control; no read capability says so instead of exposing data.
             me["systemManage"] = False
             page.reload()
             expect(key_inventory.get_by_text(RSA_KID, exact=True)).to_be_visible()

@@ -6,6 +6,7 @@ import {
   TrendingDown, TrendingUp, Undo2, UserPlus, Users, X,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { EmptyState } from "@/components/ui/empty-state"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -480,15 +481,18 @@ export function EmptyStatesPage() {
       composes={["Button", "Input", "Card", "Badge"]}>
       <div className="grid gap-4 lg:grid-cols-3">
         <Spec level="molecule" title="First run — nothing yet">
-          <div className="flex h-64 flex-col items-center justify-center gap-2 rounded-lg border border-dashed p-6 text-center">
-            <div className="grid size-11 place-items-center rounded-full bg-primary/10 text-primary"><Users className="size-5" /></div>
-            <p className="text-sm font-medium">No members in Nusantara yet</p>
-            <p className="max-w-56 text-xs text-muted-foreground">Invite an admin first — they can invite the rest of the station crew.</p>
-            <div className="mt-2 flex gap-2">
-              <Button size="sm"><UserPlus className="size-4" /> Invite admin</Button>
-              <Button size="sm" variant="ghost">Import CSV</Button>
-            </div>
-          </div>
+          <EmptyState
+            icon={Users}
+            title="No members in Nusantara yet"
+            description="Invite an admin first — they can invite the rest of the station crew."
+            className="h-64 min-h-0 p-6"
+            action={
+              <div className="flex gap-2">
+                <Button size="sm"><UserPlus className="size-4" /> Invite admin</Button>
+                <Button size="sm" variant="ghost">Import CSV</Button>
+              </div>
+            }
+          />
         </Spec>
 
         <Spec level="molecule" title="No results — filter excluded everything">
@@ -506,12 +510,14 @@ export function EmptyStatesPage() {
                 ))}
               </div>
             ) : (
-              <div className="flex flex-1 flex-col items-center justify-center gap-2 p-4 text-center">
-                <SearchX className="size-7 text-muted-foreground" />
-                <p className="text-sm font-medium">No station matches “{q}”</p>
-                <p className="text-xs text-muted-foreground">Try SW-JK- or clear the filter.</p>
-                <Button size="sm" variant="outline" onClick={() => setQ("")}>Clear filter</Button>
-              </div>
+              <EmptyState
+                tone="no-results"
+                icon={SearchX}
+                title={<>No station matches “{q}”</>}
+                description="Try SW-JK- or clear the filter."
+                className="min-h-0 flex-1 border-0 bg-transparent p-4"
+                action={<Button size="sm" variant="outline" onClick={() => setQ("")}>Clear filter</Button>}
+              />
             )}
           </div>
         </Spec>
