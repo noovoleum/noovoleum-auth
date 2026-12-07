@@ -269,6 +269,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Could not load organizations", exact=False)).to_be_visible()
             continue_button = page.get_by_role("button", name="Continue", exact=True)
             expect(continue_button).to_be_disabled()
+            shot("reparent-load-failed")
             page.get_by_role("button", name="Retry", exact=True).click()
             expect(page.get_by_text("Could not load organizations", exact=False)).to_have_count(0)
             expect(continue_button).to_be_enabled()
