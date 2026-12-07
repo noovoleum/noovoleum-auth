@@ -1,17 +1,17 @@
 [
   {
     "method": "GET",
-    "path": "/*",
-    "class": "public-canonical"
-  },
-  {
-    "method": "GET",
     "path": "/.well-known/oauth-authorization-server/api/auth",
     "class": "public-canonical"
   },
   {
     "method": "GET",
     "path": "/.well-known/openid-configuration",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/*",
     "class": "public-canonical"
   },
   {
