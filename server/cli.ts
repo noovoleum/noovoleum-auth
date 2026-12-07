@@ -5,7 +5,7 @@
 //   ADMIN_EMAIL=... PASSWORD=... cli app rotate-secret <app>   -> {"client_secret"}; old secret stays valid until `app revoke-old <app>`
 //   cli org <slug> <name> <owner-email> [--platform | --parent <slug>] [--kind <kind>] | cli member <org-slug> <email> <role>
 //   cli ceiling <org-slug> <json> | cli role-scope <org-slug> <role> org|subtree
-//   cli audit erase --user <id>         (owner DB role; legal holds block erasure)
+//   cli audit erase --user <id> | --email <addr>   (owner DB role; legal holds block erasure)
 //   cli key rotate [--alg ES256|RS256] [delaySeconds>=86400 | --force <n>]
 import { once } from "node:events"
 import { randomUUID } from "node:crypto"
@@ -15,7 +15,7 @@ import { generateRandomString } from "better-auth/crypto"
 import { auth, seedResources } from "./auth.ts"
 import { asActor, pool } from "./db.ts"
 import { migrate, loadCatalog, setCeiling, setPlatformOrg, requireRestrictedRole, ORG_KINDS, assertPlatformOwners, platformOrgId, roleTokens } from "./acl.ts"
-import { eraseAuditPii, writeAudit } from "./audit-write.ts"
+import { eraseAuditPii, eraseAuditPiiByEmail, writeAudit } from "./audit-write.ts"
 import { addKey, migrateKeys, origin } from "./keys.ts"
 import { hashSecret } from "./guards.ts"
 import { provisionAppFromCLI } from "./engine.ts"
@@ -181,11 +181,12 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
     await setCeiling(await orgId(a[0]!), JSON.parse(a[1]!), "cli")
     console.log("ok")
   } else if (cmd === "audit") {
-    if (a.length !== 3 || a[0] !== "erase" || a[1] !== "--user" || !a[2]) throw new Error("usage: cli audit erase --user <id>")
+    if (a.length !== 3 || a[0] !== "erase" || (a[1] !== "--user" && a[1] !== "--email") || !a[2])
+      throw new Error("usage: cli audit erase --user <id> | --email <addr>")
     const c = await pool.connect()
     try {
       await c.query("begin")
-      const erased = await eraseAuditPii(c, a[2])
+      const erased = a[1] === "--user" ? await eraseAuditPii(c, a[2]) : await eraseAuditPiiByEmail(c, a[2])
       await c.query("commit")
       console.log(`Erased ${erased} audit PII slots.`)
     } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
@@ -200,6 +201,6 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
     if (pid !== id) throw new Error(`platform org already pinned: ${pid}`)
     console.log(pid) // idempotent for the same org
   } else {
-    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling | audit erase --user <id>")
+    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling | audit erase --user <id> | audit erase --email <addr>")
   }
 }).finally(() => pool.end())

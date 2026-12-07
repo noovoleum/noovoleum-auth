@@ -7,7 +7,9 @@ const text = (v: unknown): v is string => typeof v === "string" && v.length > 0 
 const address = (v: string) => v.includes("@") ? "email" : isIP(v) ? "ip" : undefined
 const identifier = (v: unknown) => text(v) && v.length <= 128 && /^[A-Za-z0-9._:*,-]+$/.test(v) && isAuditIdentifier(v) ? v : undefined
 const id = (v: unknown) => text(v) && /^[A-Za-z0-9_-]+$/.test(v) ? v : undefined
+const emailAddress = (v: unknown) => text(v) && /^[^\s@]+@[^\s@]+$/.test(v) ? v : undefined
 const list = (v: unknown) => Array.isArray(v) ? v.flatMap((x) => identifier(x) ?? []) : undefined
+const idList = (v: unknown) => Array.isArray(v) ? v.flatMap((x) => id(x) ?? []) : undefined
 const map = (v: unknown, project: (x: unknown) => unknown) => object(v)
   ? Object.fromEntries(Object.entries(v).flatMap(([k, x]) => identifier(k) ? [[k, project(x)]] : []).filter(([, x]) => x !== undefined)) : undefined
 const permissions = (v: unknown) => map(v, list)
@@ -50,7 +52,7 @@ const fields = {
   "registry.pull_error": { app: id, error: identifier },
   "registry.apply": { ...catalog, ...registry, unchanged: bool },
   "audit.exported": { scope: (v: unknown) => v === "org" || v === "system" ? v : undefined, orgId: id, from: instant, to: instant, actionSet: bool, actorSet: bool, qSet: bool, rows: count },
-  "audit.pii_erased": { userId: id },
+  "audit.pii_erased": { userId: id, scope: (v: unknown) => v === "unlinked_email" ? v : undefined, auditIds: idList, rows: count, truncated: bool },
   "audit.split": { rows: count },
 } satisfies Record<string, Record<string, Field>>
 export type AuditEvent = keyof typeof fields
@@ -172,6 +174,8 @@ export async function migrateAudit(c: Reader, backfill: boolean) {
   await c.query(`alter table acl_audit enable trigger noov_audit_immutable`)
 }
 
+const MAX_ERASE_RECEIPT_IDS = 1000
+
 /** Operator DB role only. Tombstone the sidecar, not the immutable row; refuse all erasure if any slot is held. */
 export async function eraseAuditPii(c: Reader, userId: string) {
   if (!id(userId)) throw new Error("usage: cli audit erase --user <id>")
@@ -180,12 +184,41 @@ export async function eraseAuditPii(c: Reader, userId: string) {
   await c.query(`lock table acl_audit in row exclusive mode`)
   await c.query(`lock table acl_audit_pii in share row exclusive mode`)
   // Linked slots, plus unlinked ones carrying this user's current address: an invitation to someone who was not yet a
-  // user is stored unlinked (R-pr85 M1). An address the user no longer has, or an invitee who never joined, is outside
-  // this command (see CONSOLE §4.4).
+  // user is stored unlinked (R-pr85 M1). Residual unlinked slots for a former address or an invitee who never joined
+  // are handled by eraseAuditPiiByEmail (`cli audit erase --email <addr>`, see CONSOLE §4.4).
   const subjectSlots = `(user_id=$1 or (user_id is null and lower(pii->>'email')=(select lower(email) from "user" where id=$1)))`
   if ((await c.query(`select 1 from acl_audit_pii where ${subjectSlots} and legal_hold and pii is not null limit 1`, [userId])).rowCount)
     throw new Error("Audit PII is under legal hold")
   const updated = await c.query(`update acl_audit_pii set pii=null where ${subjectSlots} and pii is not null`, [userId])
   if (updated.rowCount) await writeAudit(c, "system:cli", "audit.pii_erased", { userId })
   return updated.rowCount ?? 0
+}
+
+/** Operator DB role only. Erase residual unlinked sidecar slots holding an address (former address or non-user invitee). */
+export async function eraseAuditPiiByEmail(c: Reader, email: string) {
+  if (!emailAddress(email)) throw new Error("usage: cli audit erase --email <addr>")
+  await c.query(`lock table acl_audit in row exclusive mode`)
+  await c.query(`lock table acl_audit_pii in share row exclusive mode`)
+  // Fail closed on any held slot carrying this address, or belonging to a user who currently holds it.
+  if ((await c.query(
+    `select 1 from acl_audit_pii where (lower(pii->>'email')=lower($1) or user_id in (select id from "user" where lower(email)=lower($1))) and legal_hold and pii is not null limit 1`,
+    [email],
+  )).rowCount) throw new Error("Audit PII is under legal hold")
+  const updated = await c.query<{ audit_id: string }>(
+    `update acl_audit_pii set pii=null where user_id is null and lower(pii->>'email')=lower($1) and pii is not null returning audit_id::text`,
+    [email],
+  )
+  const rows = updated.rowCount ?? updated.rows.length
+  if (rows) {
+    const uniqueIds = [...new Set(updated.rows.map((r) => r.audit_id))]
+      .sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0))
+    const truncated = uniqueIds.length > MAX_ERASE_RECEIPT_IDS
+    await writeAudit(c, "system:cli", "audit.pii_erased", {
+      scope: "unlinked_email",
+      auditIds: truncated ? uniqueIds.slice(0, MAX_ERASE_RECEIPT_IDS) : uniqueIds,
+      rows,
+      ...(truncated && { truncated: true }),
+    })
+  }
+  return rows
 }
