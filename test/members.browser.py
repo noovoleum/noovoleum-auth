@@ -65,9 +65,8 @@ LARGE_MEMBERS = [
 
 BUILTIN_DESCRIPTIONS = {
     "owner": "Full organization access up to the permission ceiling",
-    "admin": "Manages organization members, roles, and invitations",
+    "admin": "Manages members, roles and invitations; all app permissions within the ceiling",
     "member": "Organization member; no app permissions on its own",
-    "platform_auditor": "Read-only across platform pages; no audit PII or secrets",
 }
 
 with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
@@ -190,7 +189,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("option", name="admin", exact=True)).to_contain_text(BUILTIN_DESCRIPTIONS["admin"])
             expect(page.get_by_role("option", name="member", exact=True)).to_contain_text(BUILTIN_DESCRIPTIONS["member"])
             expect(page.get_by_role("option", name="dispatcher", exact=True)).to_contain_text("1 permission")
-            expect(page.get_by_role("option", name="platform_auditor", exact=True)).to_contain_text(BUILTIN_DESCRIPTIONS["platform_auditor"])
             page.keyboard.press("Escape")
 
             sari = page.get_by_role("row").filter(has_text="Sari Wulandari")

@@ -58,17 +58,11 @@ function requestMessage(error: unknown, action: "add" | "remove") {
 const memberName = (m: Member) => m.user.name || m.user.email || "Unnamed user"
 const touch = "max-md:min-h-11 max-md:h-11 pointer-coarse:min-h-11 pointer-coarse:h-11"
 
-// Built-in tenant (CONSOLE §0.2, CONTRACT §3.6) and platform (CONSOLE §0 table) role descriptions.
+// Tenant roles only. Platform roles are never offered here (CONTRACT §3.6).
 const BUILTIN_ROLE_DESCRIPTIONS: Record<string, string> = {
   owner: "Full organization access up to the permission ceiling",
-  admin: "Manages organization members, roles, and invitations",
+  admin: "Manages members, roles and invitations; all app permissions within the ceiling",
   member: "Organization member; no app permissions on its own",
-  platform_owner: "All platform permissions within the ceiling",
-  platform_admin: "Manages orgs, users, apps, ceilings, and sessions; reads audit",
-  platform_security: "Manages security settings, system, and sessions; exports audit",
-  platform_auditor: "Read-only across platform pages; no audit PII or secrets",
-  platform_support: "Reads users and orgs; resends invitations and revokes sessions",
-  platform_developer: "Reads developer docs and design system",
 }
 
 function customRoleCounts(roles: OrgRole[]) {
@@ -82,7 +76,7 @@ function customRoleCounts(roles: OrgRole[]) {
 }
 
 function describeRole(role: string, counts: ReadonlyMap<string, number>): string | undefined {
-  if (role in BUILTIN_ROLE_DESCRIPTIONS) return BUILTIN_ROLE_DESCRIPTIONS[role]
+  if (Object.hasOwn(BUILTIN_ROLE_DESCRIPTIONS, role)) return BUILTIN_ROLE_DESCRIPTIONS[role]
   const count = counts.get(role)
   if (count === undefined) return undefined
   return count === 1 ? "1 permission" : `${count} permissions`
@@ -214,7 +208,7 @@ function MemberRow({ orgId, member, roleNames, roleCounts, canEdit, self, mobile
           <div className="min-w-0 space-y-2">
             <div className="min-w-0">
               <div className="font-medium [overflow-wrap:anywhere]">{memberName(member)}{self && <span className="text-muted-foreground"> (you)</span>}</div>
-              {member.user.email && member.user.name && <div className="truncate text-xs text-muted-foreground" title={member.user.email}>{member.user.email}</div>}
+              {member.user.email && member.user.name && <div className="min-w-0 break-all sm:truncate text-xs text-muted-foreground" title={member.user.email}>{member.user.email}</div>}
             </div>
             <div>{roleControl}</div>
             {canEdit && removeButton && <div className="-ml-3">{removeButton}</div>}
