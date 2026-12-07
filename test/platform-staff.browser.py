@@ -35,7 +35,7 @@ CODE = "481207"
 ORG = {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "platform_owner", "permissions": []}
 ROLE_DESCRIPTIONS = [
     ("Owner", "Everything within the pinned ceiling; the only role that can change owners."),
-    ("Admin", "Organizations, users, apps, the org ceiling, sessions and the audit log; not owners, security settings or signing keys."),
+    ("Admin", "Organizations, users, apps, the org ceiling, sessions and the audit log; not owners, security settings, signing keys or the audit export."),
     ("Security", "Security settings, the System page, sessions and the audit log with PII; not creating orgs or users, and no granting roles."),
     ("Auditor", "Every read except audit PII and secret or recovery material; no write, test or retry action."),
     ("Support", "Reads users and orgs, resends invitations, ends sessions; no role, ceiling, client or settings changes."),
@@ -162,9 +162,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 for role_name, role_desc in ROLE_DESCRIPTIONS:
                     box = form.get_by_role("checkbox", name=role_name, exact=True)
                     expect(box).to_be_visible()
-                    expect(form.get_by_text(role_desc, exact=True)).to_be_visible()
+                    desc = form.get_by_text(role_desc, exact=True)
+                    expect(desc).to_be_visible()
+                    # the description is the checkbox's accessible description; the name stays the role label
+                    expect(box).to_have_attribute("aria-describedby", desc.get_attribute("id"))
                 if phone:
                     for label in form.locator("label").all():
+                        assert "pointer-coarse:min-h-11" in (label.get_attribute("class") or ""), ("staff-roles", label.inner_text())
                         assert label.bounding_box()["height"] >= 44, ("staff-roles", label.inner_text(), label.bounding_box())
                 shot("staff-roles")
                 expect(form.get_by_text("Owner and Security can’t be held together while there are two or more owners.", exact=False)).to_be_visible()

@@ -19,9 +19,9 @@ type Staff = { items: Member[]; more: boolean; owners: number; usable_owners: nu
 /** The roles this page assigns, in the server's order. Developer access has its own toggle on the user page. */
 const ROLES = [["platform_owner", "Owner"], ["platform_admin", "Admin"], ["platform_security", "Security"], ["platform_auditor", "Auditor"], ["platform_support", "Support"]] as const
 /** Plain-language role summaries from CONSOLE §0 (table at :33-40); Developer has its own toggle on the user page. */
-const DESCRIPTION: Record<string, string> = {
+const DESCRIPTION: Record<(typeof ROLES)[number][0], string> = {
   platform_owner: "Everything within the pinned ceiling; the only role that can change owners.",
-  platform_admin: "Organizations, users, apps, the org ceiling, sessions and the audit log; not owners, security settings or signing keys.",
+  platform_admin: "Organizations, users, apps, the org ceiling, sessions and the audit log; not owners, security settings, signing keys or the audit export.",
   platform_security: "Security settings, the System page, sessions and the audit log with PII; not creating orgs or users, and no granting roles.",
   platform_auditor: "Every read except audit PII and secret or recovery material; no write, test or retry action.",
   platform_support: "Reads users and orgs, resends invitations, ends sessions; no role, ceiling, client or settings changes.",
