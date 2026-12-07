@@ -130,7 +130,7 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
     if (a.includes("--requests")) {
       if (a.length !== 2 || a[1] !== "--requests") throw new Error("usage: cli key rotate --requests")
       const served = await serveOldestKeyRotationRequest()
-      console.log(served.served ? served.kid : "no pending requests")
+      console.log(!served.served ? "no pending requests" : served.state === "done" ? served.kid : served.error)
     } else {
       // §4.2: publish now, sign from not_before (default 24 h). OIDC-PARITY §2.1: --alg ES256 (default) | RS256.
       const force = a.includes("--force"), alg = a.includes("--alg") ? flag("--alg")[0] : "ES256"

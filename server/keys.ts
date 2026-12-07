@@ -14,6 +14,16 @@ export const origin = new URL(issuer).origin
 const secret = () => process.env.KEY_ENCRYPTION_SECRET ?? process.env.BETTER_AUTH_SECRET!
 export type Alg = "ES256" | "RS256"
 const TABLE = { ES256: "signing_key", RS256: "signing_key_rsa" } as const
+export const keyTable = (alg: Alg) => {
+  if (!(alg in TABLE)) throw new Error(`unsupported alg ${alg}`)
+  return TABLE[alg]
+}
+export type PreparedKey = {
+  alg: Alg
+  kid: string
+  pub: JWK
+  priv: string
+}
 /** One mode for ID and logout tokens (§2.1). Anything but ES256/RS256 refuses to load. */
 export const ID_TOKEN_ALG: Alg = (() => {
   const v = process.env.ID_TOKEN_ALG ?? "ES256"
@@ -34,15 +44,23 @@ export async function migrateKeys() {
   if (!(await pool.query(`select 1 from signing_key_rsa limit 1`)).rowCount) await addKey(86400, "RS256")
 }
 
-/** Publish a new key of `alg`, eligible for signing `delaySeconds` from now ("rotate key" = 24 h). Returns its kid. */
-export async function addKey(delaySeconds: number, alg: Alg = "ES256", client?: Reader) {
-  if (!Number.isFinite(delaySeconds) || delaySeconds < 0) throw new Error("delay must be >= 0 seconds")
+/** Generate and encrypt key material without touching the database, so callers never hold a DB lock while generating keys. */
+export async function prepareKey(alg: Alg = "ES256"): Promise<PreparedKey> {
   if (!(alg in TABLE)) throw new Error(`unsupported alg ${alg}`)
   const { publicKey, privateKey } = await generateKeyPair(alg, { extractable: true, ...(alg === "RS256" && { modulusLength: 2048 }) })
   const kid = randomUUID()
   const pub = { ...(await exportJWK(publicKey)), kid, alg, use: "sig" }
   const priv = await symmetricEncrypt({ key: secret(), data: JSON.stringify(await exportJWK(privateKey)) })
-  const insert = () => (client ?? pool).query(`insert into ${TABLE[alg]} (kid, public_jwk, private_jwk, not_before) values ($1, $2, $3, now() + make_interval(secs => $4))`,
+  return { alg, kid, pub, priv }
+}
+
+/** Publish a new key of `alg`, eligible for signing `delaySeconds` from publication ("rotate key" = 24 h). Returns its kid. */
+export async function addKey(delaySeconds: number, alg: Alg = "ES256", client?: Reader, prepared?: PreparedKey) {
+  if (!Number.isFinite(delaySeconds) || delaySeconds < 0) throw new Error("delay must be >= 0 seconds")
+  if (!(alg in TABLE)) throw new Error(`unsupported alg ${alg}`)
+  if (prepared && prepared.alg !== alg) throw new Error(`prepared key alg ${prepared.alg} does not match ${alg}`)
+  const { kid, pub, priv } = prepared ?? await prepareKey(alg)
+  const insert = () => (client ?? pool).query(`insert into ${TABLE[alg]} (kid, public_jwk, private_jwk, not_before) values ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))`,
     [kid, pub, priv, delaySeconds])
   // C10 event map: the RSA insert carries its own event name; the caller's actor stays (none -> trigger refuses).
   await (alg === "RS256" ? asActor({ actor: "", ...actorCtx.getStore(), op: "keys.rsa.created" }, insert) : insert())
