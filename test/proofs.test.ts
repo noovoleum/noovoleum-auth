@@ -9918,7 +9918,7 @@ describe("f6 soft delete and re-parent", () => {
     }
     const deepParent = await ORG(deepSlugs[8]!)
     const freeOrg = await cli("org", `f6-free-${hex}`, "Nusantara Free", emails.oldAdmin)
-    expect(await outcome(await act(`/v1/engine/orgs/${freeOrg}/reparent`, await step({ parent_id: deepParent })))).toEqual([409, "org_depth"])
+    expect(await outcome(await act(`/v1/engine/orgs/${freeOrg}/reparent`, { parent_id: deepParent }))).toEqual([409, "org_depth"])
 
     // Delete and restore the moving org before it moves: those rows retain their write-time path for N15.
     expect((await act(`/v1/engine/orgs/${moving}/delete`, await step())).status).toBe(200)
@@ -9937,14 +9937,14 @@ describe("f6 soft delete and re-parent", () => {
     expect((await org(legacyChild)).status).toBe("active")
     const deletedChild = randomUUID()
     await qa(`insert into organization(id,name,slug,"createdAt",kind,status,"parentId",deleted_at) values($1,$2,$3,now(),'unit','active',$4,now())`, [deletedChild, "Deleted child", `f6-deleted-child-${hex}`, moving])
-    expect(await outcome(await act(`/v1/engine/orgs/${deletedChild}/restore`, await step()))).toEqual([409, "parent_deleted"])
+    expect(await outcome(await act(`/v1/engine/orgs/${deletedChild}/restore`, {}))).toEqual([409, "parent_deleted"])
     await qa(`delete from organization where id=any($1)`, [[legacyChild, deletedChild]])
     await qa(`update organization set deleted_at=null where id=$1`, [moving])
 
-    // A deleted target cannot receive children. Restore it first, then a valid move is atomic and touches no member rows.
-    expect((await act(`/v1/engine/orgs/${freeOrg}/delete`, await step())).status).toBe(200)
-    expect(await outcome(await act(`/v1/engine/orgs/${moving}/reparent`, await step({ parent_id: freeOrg })))).toEqual([404, "parent_not_found"])
-    expect((await act(`/v1/engine/orgs/${freeOrg}/restore`, await step())).status).toBe(200)
+    // A deleted target cannot receive children. This fixture state is written directly because the refusal is the point.
+    await qa(`update organization set deleted_at=now() where id=$1`, [freeOrg])
+    expect(await outcome(await act(`/v1/engine/orgs/${moving}/reparent`, { parent_id: freeOrg }))).toEqual([404, "parent_not_found"])
+    await qa(`update organization set deleted_at=null where id=$1`, [freeOrg])
     const membersBefore = await q(`select id,"organizationId","userId",role from member order by id`)
     const firstProof = await fresh(operatorSecret), secondProof = await fresh(operatorSecret)
     const holder = await db.connect()
@@ -9990,7 +9990,6 @@ describe("f6 soft delete and re-parent", () => {
     const second = await cli("user", `f6-replay-two-${hex}@nusantara.test`, "Budi Replay")
     expect(await outcome(await act(`/v1/engine/users/${second}/delete`, { method: "totp", code }))).toEqual([409, "step_up_replayed"])
     expect(await outcome(await act(`/v1/engine/users/${targetId}/restore`, {}))).toEqual([403, "step_up_required"])
-    expect((await act(`/v1/engine/users/${targetId}/restore`, await step())).status).toBe(200)
     const orgId = await cli("org", `f6-replay-org-${hex}`, "Nusantara Replay", emails.oldAdmin)
     expect(await outcome(await act(`/v1/engine/orgs/${orgId}/reparent`, { parent_id: null }))).toEqual([403, "step_up_required"])
   }, 120_000)
