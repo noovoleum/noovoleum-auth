@@ -101,6 +101,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 page.goto(origin + "/system/users")
                 expect(page.get_by_role("heading", name="Users", exact=True)).to_be_visible()
+                expect(page.get_by_role("heading", name="No users yet", exact=True)).to_be_visible()
+                search = page.get_by_role("searchbox", name="Search users")
+                search.fill("nobody")
+                expect(page.get_by_role("heading", name="No matching users", exact=True)).to_be_visible()
+                clear_search = page.get_by_role("button", name="Clear search", exact=True)
+                expect(clear_search).to_be_visible()
+                if phone:
+                    assert clear_search.bounding_box()["height"] >= 44
+                clear_search.click()
+                expect(page.get_by_role("heading", name="No users yet", exact=True)).to_be_visible()
                 shot("users-add-entry")
                 page.get_by_role("button", name="Add user", exact=True).click()
                 form = page.get_by_role("dialog", name="Add user")

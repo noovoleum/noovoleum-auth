@@ -266,6 +266,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("button", name="Change roles")).to_have_count(0)
                 assert patches[-1] == {"roles": [], "method": "totp", "code": CODE}, patches
 
+                # 4d. Empty staff list: explains what is missing and focuses the add-staff search input.
+                saved_staff = state["staff"]
+                state["manage"] = True
+                state["staff"] = []
+                page.goto(origin + "/system/staff")
+                expect(page.get_by_role("heading", name="No platform staff yet", exact=True)).to_be_visible()
+                find_user = page.get_by_role("button", name="Find a user", exact=True)
+                expect(find_user).to_be_visible()
+                if phone:
+                    assert find_user.bounding_box()["height"] >= 44
+                find_user.click()
+                expect(page.get_by_label("Find a user to add as staff")).to_be_focused()
+                state["staff"] = saved_staff
+
                 # 5. A reader without staff management: the list, no write controls, and a sentence saying why.
                 state["manage"] = False
                 count = len(patches)

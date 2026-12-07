@@ -77,7 +77,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
             errors = []
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
-            state = {"pii": False, "ended": False}
+            state = {"pii": False, "ended": False, "empty": False}
             posts = []
 
             def fixture(pattern, body, status=200):
@@ -93,6 +93,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def sessions(r):
                 method, parsed = r.request.method, urlsplit(r.request.url)
                 if method == "GET" and parsed.path == "/v1/engine/sessions":
+                    if state["empty"]:
+                        return r.fulfill(json={"items": [], "next": None, "pii": state["pii"]})
                     first, second = rows(state["pii"], state["ended"])
                     after = parse_qs(parsed.query).get("after", [""])[0]
                     return r.fulfill(json={"items": second if after == "cursor-2" else first, "next": None if after == "cursor-2" else "cursor-2", "pii": state["pii"]})
@@ -187,6 +189,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Raisal Wardana", exact=True)).to_be_visible()
             assert posts == [{"expected": ["grant-nexus", "grant-partner"], "method": "totp", "code": "123456"}], posts
             shot("sessions-ended")
+
+            state["empty"] = True
+            page.reload()
+            expect(page.get_by_role("heading", name="No live sessions", exact=True)).to_be_visible()
+            refresh_empty = page.get_by_role("button", name="Refresh", exact=True)
+            expect(refresh_empty).to_be_visible()
+            if phone:
+                assert refresh_empty.bounding_box()["height"] >= 44
+            state["empty"] = False
+            refresh_empty.click()
+            expect(page.get_by_text("Raisal Wardana", exact=True)).to_be_visible()
 
             ME.pop("sessionRead")
             ME.pop("sessionRevoke")

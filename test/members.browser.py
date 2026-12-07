@@ -173,6 +173,43 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
             shot("platform-org")
 
+            # Empty states for org workspace pages: members, roles, and allowed permissions (ceiling).
+            members[:] = []
+            page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_role("heading", name="No members yet", exact=True)).to_be_visible()
+            expect(page.get_by_role("table")).to_have_count(0)
+            add_empty = page.get_by_role("button", name="Add member", exact=True)
+            expect(add_empty).to_be_visible()
+            if phone:
+                assert add_empty.bounding_box()["height"] >= 44
+            add_empty.click()
+            expect(page.get_by_role("dialog", name="Add member")).to_be_visible()
+            page.get_by_role("dialog", name="Add member").get_by_role("button", name="Cancel", exact=True).click()
+            expect(page.get_by_role("dialog", name="Add member")).to_have_count(0)
+
+            fixture("**/api/auth/organization/list-roles?*", [])
+            fixture("**/v1/apps", [])
+            fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": []})
+            page.goto(origin + "/orgs/nusantara/roles")
+            expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
+            new_role = page.get_by_role("button", name="New role", exact=True)
+            expect(new_role).to_be_visible()
+            if phone:
+                assert new_role.bounding_box()["height"] >= 44
+            new_role.click()
+            expect(page.get_by_role("dialog", name="New role")).to_be_visible()
+            page.get_by_role("dialog", name="New role").get_by_role("button", name="Cancel", exact=True).click()
+            expect(page.get_by_role("dialog", name="New role")).to_have_count(0)
+
+            page.goto(origin + "/orgs/nusantara/ceiling")
+            expect(page.get_by_role("heading", name="No app permissions registered yet", exact=True)).to_be_visible()
+            view_roles = page.get_by_role("link", name="View roles", exact=True)
+            expect(view_roles).to_be_visible()
+            if phone:
+                assert view_roles.bounding_box()["height"] >= 44
+            view_roles.click()
+            expect(page).to_have_url(origin + "/orgs/nusantara/roles")
+
             assert not errors, errors
             context.close()
             print(f"PASS members {width}px {theme}: add refusal, add success, hold remove, touch targets")
