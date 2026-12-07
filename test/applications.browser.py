@@ -840,7 +840,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("design-playground")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (19 if theme == "light" else 18), writes  # +1: the add-only redirect save; +4: add-only/restore-only registry pull/apply pairs; +1: stale-base pull; +5: agent register/edit/disable with its fixture 503 and 409 retries
+            assert len(writes) == (20 if theme == "light" else 19), writes  # +1: audience edit; +1: the add-only redirect save; +4: add-only/restore-only registry pull/apply pairs; +1: stale-base pull; +5: agent register/edit/disable with its fixture 503 and 409 retries
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")
