@@ -2500,7 +2500,7 @@ describe("P16 engine vertical slices", () => {
     const listValue = (v: any) => typeof v === "string" ? JSON.parse(v) : v
     for (const redirects of [[], ["https://new-engine.test/cb"], ["https://engine-app.test/cb"]]) {
       const op = await nextPatchActor()
-      await sdk.updateApp(headers(op.jar),"engineapp",{redirects,...op.proof} as any)
+      await sdk.updateApp(headers(op.jar),"engineapp",{redirects,...op.proof})
       const shape = await clientShape()
       expect(listValue(shape.redirectUris)).toEqual(redirects)
       expect(listValue(shape.grantTypes)).toEqual(["client_credentials",...(redirects.length?["authorization_code","refresh_token"]:[])])

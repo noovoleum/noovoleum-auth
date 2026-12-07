@@ -492,8 +492,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(step_up).to_have_count(0)
             expect(page.get_by_text("https://api.partner-portal.noovoleum.example", exact=True)).to_be_visible()
-            assert writes[-2] == ("PATCH", "partner-portal", {"display_name": None, "audience": "https://api.partner-portal.noovoleum.example"}), writes[-2]
-            assert writes[-1] == ("PATCH", "partner-portal", {"display_name": None, "audience": "https://api.partner-portal.noovoleum.example", "method": "totp", "code": "000000"}), writes[-1]
+            assert writes[-2] == ("PATCH", "partner-portal", {"audience": "https://api.partner-portal.noovoleum.example"}), writes[-2]
+            assert writes[-1] == ("PATCH", "partner-portal", {"audience": "https://api.partner-portal.noovoleum.example", "method": "totp", "code": "000000"}), writes[-1]
             dismiss_toasts()
             shot("app-audience")
             # Editing another overview field (launch URL) keeps plain click (no hold), omits untouched audience (M1), and still steps up (B1).
@@ -503,8 +503,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(launch_step_up).to_be_visible()
             launch_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(launch_step_up).to_have_count(0)
-            assert writes[-2] == ("PATCH", "partner-portal", {"display_name": None, "launch_url": "https://portal.partner.example"}), writes[-2]
-            assert writes[-1] == ("PATCH", "partner-portal", {"display_name": None, "launch_url": "https://portal.partner.example", "method": "totp", "code": "000000"}), writes[-1]
+            assert writes[-2] == ("PATCH", "partner-portal", {"launch_url": "https://portal.partner.example"}), writes[-2]
+            assert writes[-1] == ("PATCH", "partner-portal", {"launch_url": "https://portal.partner.example", "method": "totp", "code": "000000"}), writes[-1]
             dismiss_toasts()
             page.get_by_role("button", name="Upload icon", exact=True).scroll_into_view_if_needed()
             shot("client-branding")
