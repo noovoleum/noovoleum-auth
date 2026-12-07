@@ -2,7 +2,7 @@ import { queryOptions } from "@tanstack/react-query"
 import type { PersonalApp } from "../../../shared/api.ts"
 
 type App = typeof PersonalApp.Type
-export type Row = { id: string; name: string; email?: string; slug?: string; kind?: string; status?: string; suspended?: boolean; parent_id?: string | null }
+export type Row = { id: string; name: string; email?: string; slug?: string; kind?: string; status?: string; suspended?: boolean; parent_id?: string | null; deleted_at?: string | null }
 export type Detail = Row & { protected_user?: boolean; developer?: boolean; developer_editable?: boolean; pinned?: boolean; eligible?: boolean; memberships?: (Row & {role: string})[]; members?: (Row & {member_id: string; role: string})[];
   more_members?: boolean; more_memberships?: boolean; roles?: string[]; apps?: App[]; sessions?: {id: string; created_at: string; expires_at: string}[] | null }
 export class ApiError extends Error {
@@ -28,6 +28,15 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "step_up_send_budget") throw fail("Too many codes were sent to this address in 15 minutes. Try again later.")
     if (code === "sessions_remain") throw fail("Retry suspension to end the remaining sessions before reactivating.")
     if (code === "owner_invariant") throw fail("Keep at least one active owner with two-step verification and no more than three owners in total.")
+    if (code === "pinned_org") throw fail("The platform organization cannot be deleted or moved.")
+    if (code === "org_has_children") throw fail("Move or delete this organization’s children first.")
+    if (code === "parent_deleted") throw fail("Restore the parent organization first.")
+    if (code === "parent_not_found") throw fail("The new parent organization is missing or deleted.")
+    if (code === "reparent_cycle") throw fail("An organization cannot move inside itself.")
+    if (code === "org_depth") throw fail("That move would make the organization tree deeper than eight levels.")
+    if (code === "already_parent") throw fail("That organization is already there.")
+    if (code === "already_deleted") throw fail("This row is already deleted.")
+    if (code === "not_deleted") throw fail("This row is not deleted.")
     if (code === "email_taken") throw fail("A user with this email already exists.")
     if (code === "invalid_email") throw fail("Enter a valid email address (up to 254 characters).")
     if (code === "invalid_name") throw fail("Enter a name of 1 to 120 characters.")

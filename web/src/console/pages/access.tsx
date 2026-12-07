@@ -70,14 +70,15 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
   const org = kind==="orgs", title = org ? "Organizations" : "Users"
   const [q,setQ] = useState(""), [after,setAfter] = useState("")
   const [creating,setCreating] = useState(false), [adding,setAdding] = useState<false | { draft?: Draft; error?: string }>(false)
+  const [showDeleted,setShowDeleted] = useState(false)
   const [action,setAction] = useState<UserAction>()
   const canRead = org ? me.orgRead : me.userRead
   // Known on, known off, or not known yet (loading, refreshing, failed, field missing): only a settled, explicit
   // value counts; anything else keeps Add user disabled without claiming email sign-in is off (R-pr66-r3 R1).
   const meta = useAtomValue(metaAtom), settled = AsyncResult.isSuccess(meta) && !meta.waiting ? meta.value.emailCode : undefined
   const emailSignIn = settled === true, emailSignInOff = settled === false
-  const query = useQuery({ queryKey: ["directory",kind,me.user.id,q,after], enabled: !!canRead, retry: false,
-    queryFn: ({signal}) => json<{items: Row[]; next: string | null}>(`${path(kind)}?${new URLSearchParams({q,after})}`,{signal}) })
+  const query = useQuery({ queryKey: ["directory",kind,me.user.id,q,after,showDeleted], enabled: !!canRead, retry: false,
+    queryFn: ({signal}) => json<{items: Row[]; next: string | null}>(`${path(kind)}?${new URLSearchParams({q,after,...(showDeleted ? {deleted:"true"} : {})})}`,{signal}) })
   return <><PageHeader title={title} description={org ? "Search and manage organizations across the system." : "Find users, memberships, apps and active sessions."}
     actions={org && me.orgManage && !creating ? <Button onClick={() => setCreating(true)}>Create organization</Button> :
       !org && me.userManage && !adding ? <div className="flex flex-col items-end gap-1">
@@ -99,11 +100,12 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
     }} />}
     {action && <ConfirmUserAction action={action} close={() => setAction(undefined)} refresh={() => cache.invalidateQueries({queryKey:["directory"]})} />}
     {!canRead ? <p role="alert">You don’t have access to this directory.</p> : <>
-      <Input type="search" aria-label={`Search ${title.toLowerCase()}`} placeholder={org ? "Search name or slug" : "Search name or email"} value={q} maxLength={100} onChange={(e) => { setQ(e.target.value); setAfter("") }} className="max-w-xs" />
+      <div className="flex flex-wrap items-center gap-3"><Input type="search" aria-label={`Search ${title.toLowerCase()}`} placeholder={org ? "Search name or slug" : "Search name or email"} value={q} maxLength={100} onChange={(e) => { setQ(e.target.value); setAfter("") }} className="max-w-xs" />
+        <Button type="button" variant="outline" size="sm" aria-pressed={showDeleted} onClick={() => { setShowDeleted(!showDeleted); setAfter("") }}>Show deleted</Button></div>
       {query.isPending ? <p role="status">Loading…</p> : query.isError ? <p role="alert">{query.error.message}</p> : query.data.items.length ? <ul className="divide-y rounded-lg border">
         {query.data.items.map((r) => <li key={r.id}><Link to={org ? "/system/organizations/$id" : "/system/users/$id"} params={{id:r.id}} className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 px-4 py-2 hover:bg-muted">
           <span className="min-w-0 font-semibold [overflow-wrap:anywhere]">{r.name} <span className="text-sm font-normal text-muted-foreground">{r.email ?? r.slug}</span></span>
-          <span className="text-xs capitalize text-muted-foreground">{r.status ?? (r.suspended ? "Suspended" : "Active")}</span>
+          <span className="text-xs capitalize text-muted-foreground">{r.deleted_at ? "Deleted" : r.status ?? (r.suspended ? "Suspended" : "Active")}</span>
         </Link></li>)}
       </ul> : <p className="text-sm text-muted-foreground">No matches.</p>}
       <div className="flex gap-2">{after && <Button variant="outline" onClick={() => setAfter("")}>First page</Button>}{query.data?.next && <Button variant="outline" onClick={() => setAfter(query.data!.next!)}>Next page</Button>}</div>
@@ -271,6 +273,21 @@ export function ConfirmUserAction({ action, close, refresh, refreshConflict, blo
     <Link to="/account/security" className="text-sm underline">Account security</Link>
   </DialogContent></Dialog>
 }
+function ReparentOrg({ item, begin }: { item: Detail; begin: (parentId: string | null) => void }) {
+  const [parent, setParent] = useState("")
+  const options = useQuery({ queryKey: ["directory","orgs","reparent-options"], retry: false,
+    queryFn: ({ signal }) => json<{items: Row[]; next: string | null}>(`${path("orgs")}?${new URLSearchParams({q:"",after:""})}`, { signal }) })
+  return <form className="space-y-2 rounded-lg border p-4" onSubmit={(event) => { event.preventDefault(); begin(parent || null) }}>
+    <h2 className="font-semibold">Re-parent organization</h2>
+    <label className="block text-sm font-medium">New parent<select aria-label="New parent organization" className="mt-1 block max-w-full rounded border bg-background p-2" value={parent} onChange={(event) => setParent(event.target.value)}>
+      <option value="">No parent (root)</option>
+      {(options.data?.items ?? []).filter((org) => org.id !== item.id && !org.deleted_at).map((org) => <option key={org.id} value={org.id}>{org.name} · {org.slug}</option>)}
+    </select></label>
+    <p className="text-sm text-muted-foreground">The whole descendant tree moves. Memberships do not change.</p>
+    <Button size="sm" variant="outline">Continue</Button>
+  </form>
+}
+
 export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
   const me = useMe(), org = kind==="orgs"
   const [editing,setEditing] = useState(false)
@@ -284,13 +301,18 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
   const item=query.data
   return <>
     <Link className="text-sm text-muted-foreground underline-offset-4 hover:underline" to={org ? "/system/organizations" : "/system/users"}>{org ? "Organizations" : "Users"}</Link>
-    <PageHeader title={item.name} description={org ? `${item.kind} · ${item.status}${!item.eligible && item.status === "active" ? " · Access blocked by ancestry" : ""}` : `${item.email} · ${item.suspended ? "Suspended" : "Active"}`}
+    <PageHeader title={item.name} description={org ? `${item.kind} · ${item.deleted_at ? "Deleted" : item.status}${!item.eligible && item.status === "active" ? " · Access blocked by ancestry" : ""}` : `${item.email} · ${item.deleted_at ? "Deleted" : item.suspended ? "Suspended" : "Active"}`}
       actions={org && me.orgManage && !item.pinned && !editing ? <Button variant="outline" onClick={()=>setEditing(true)}>Edit organization</Button> : null} />
     {action && <ConfirmUserAction action={action} close={()=>setAction(undefined)} refresh={()=>Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])} />}
+    {org && me.orgManage && !item.pinned && <div className="flex flex-wrap gap-2">
+      <Button variant={item.deleted_at ? "outline" : "destructive"} onClick={()=>setAction({title:`${item.deleted_at ? "Restore" : "Delete"} ${item.name}`,url:`${path(kind,id)}/${item.deleted_at ? "restore" : "delete"}`,method:"POST",description:item.deleted_at ? "Restores this organization. Its descendants become usable only when their own stored state and ancestry allow it." : "Soft-deletes this organization. Its stored status is kept, but the organization and its descendants no longer contribute access. This does not remove members."})}>{item.deleted_at ? "Restore organization" : "Delete organization"}</Button>
+    </div>}
+    {org && me.orgManage && !item.pinned && !item.deleted_at && <ReparentOrg item={item} begin={(parentId) => setAction({title:`Re-parent ${item.name}`,url:`${path(kind,id)}/reparent`,method:"POST",fields:{parent_id:parentId},description:"Moves this organization and its descendants under the chosen parent. Memberships do not change."})} />}
     {!org && <div className="flex flex-wrap gap-2">
       {me.userManage && !item.protected_user && <>
         {(item.suspended || me.sessionRevoke) && <Button variant="outline" onClick={()=>setAction({title:item.suspended ? `Reactivate ${item.name}` : `Suspend ${item.name}`,url:path(kind,id),method:"PATCH",fields:{suspended:!item.suspended},description:item.suspended ? "The user can sign in again. Previous sessions will not be restored." : "Blocks sign-in and ends Auth sessions. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire."})}>{item.suspended ? "Reactivate user" : "Suspend user"}</Button>}
         {item.suspended && me.sessionRevoke && <Button variant="outline" onClick={()=>setAction({title:`End remaining sessions for ${item.name}`,url:path(kind,id),method:"PATCH",fields:{suspended:true},description:"Keep this user suspended and retry ending any remaining Auth sessions."})}>End remaining sessions</Button>}
+        <Button variant={item.deleted_at ? "outline" : "destructive"} onClick={()=>setAction({title:`${item.deleted_at ? "Restore" : "Delete"} ${item.name}`,url:`${path(kind,id)}/${item.deleted_at ? "restore" : "delete"}`,method:"POST",description:item.deleted_at ? "Restores the account. Sessions ended by deletion are not restored." : "Soft-deletes the account and ends every Auth session in the same change. The user cannot sign in while deleted."})}>{item.deleted_at ? "Restore user" : "Delete user"}</Button>
       </>}
       {me.staffManage && item.developer_editable && <Button variant="outline" onClick={()=>setAction({title:`${item.developer ? "Remove" : "Grant"} Developer access for ${item.name}`,url:`${path(kind,id)}/developer`,method:"PATCH",fields:{enabled:!item.developer},description:"Only changes Developer access allowed by the platform permission ceiling. Does not grant System administration."})}>{item.developer ? "Remove Developer access" : "Grant Developer access"}</Button>}
     </div>}
