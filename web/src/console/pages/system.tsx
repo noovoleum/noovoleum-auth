@@ -151,7 +151,7 @@ export function SystemPage() {
     </>}
     {requesting && <ConfirmUserAction
       action={{ title: `Request ${requesting} key rotation`, url: "/v1/engine/system/key-rotation-requests", method: "POST", fields: { alg: requesting },
-        description: `Create an audited pending request to publish a new ${requesting} signing key 24 hours after the operator CLI processes it.`,
+        description: "Create an audited request. The operator CLI publishes the key when it processes the request. The key can sign 24 hours after publication.",
         onSuccess: () => toast.success("Rotation request added") }}
       close={() => setRequesting(null)} refresh={refreshSystem} />}
   </>
