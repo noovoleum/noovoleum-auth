@@ -233,18 +233,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("No launch link", exact=True)).to_be_visible()
             shot("my-apps")
             tenant = {"id": "willow", "name": "Willow Services", "slug": "willow", "kind": "partner", "status": "active", "eligible": True, "members": [{"id": "user-1", "member_id": "member-1", "name": "Nara Putri", "email": "nara@willow.example", "role": "admin"}], "roles": ["dispatcher"]}
+            deleted_org = {"id": "nusantara-retired", "name": "Nusantara Retired", "slug": "nusantara-retired", "kind": "unit", "status": "active", "deleted_at": "2026-12-02T08:00:00Z"}
             user = {"id": "user-1", "name": "Nara Putri", "email": "nara@willow.example", "suspended": False, "memberships": [{**tenant, "role": "admin"}], "apps": [], "sessions": []}
-            page.route("**/v1/engine/orgs?*", lambda r: r.fulfill(json={"items": [tenant], "next": None}))
+            def org_list(route):
+                query = parse_qs(urlsplit(route.request.url).query)
+                items = [tenant] + ([deleted_org] if query.get("deleted") == ["true"] else [])
+                route.fulfill(json={"items": items, "next": None})
+            page.route("**/v1/engine/orgs?*", org_list)
             page.route("**/v1/engine/orgs/willow", lambda r: r.fulfill(json=tenant))
             page.route("**/v1/engine/users?*", lambda r: r.fulfill(json={"items": [user], "next": None}))
             page.route("**/v1/engine/users/user-1", lambda r: r.fulfill(json=user))
             page.goto(origin + "/system/organizations")
+            expect(page.get_by_text("Nusantara Retired", exact=True)).to_have_count(0)
+            page.get_by_role("button", name="Show deleted", exact=True).click()
+            expect(page.get_by_text("Nusantara Retired", exact=True)).to_be_visible()
+            expect(page.get_by_text("Deleted", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Show deleted", exact=True).click()
+            expect(page.get_by_text("Nusantara Retired", exact=True)).to_have_count(0)
             system_scope = page.get_by_title("System · all organizations", exact=True)
             tenant_scope = page.get_by_title("Organization · Willow Services", exact=True)
             expect(system_scope).to_be_visible()
             page.get_by_role("link", name="Willow Services willow active").click()
             expect(tenant_scope).to_be_visible()
             expect(page.get_by_text("Operator view · not a member of this organization", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Delete organization", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Re-parent organization", exact=True)).to_be_visible()
+            expect(page.get_by_label("New parent organization", exact=True)).to_be_visible()
             page.go_back()
             expect(system_scope).to_be_visible()
             page.go_forward()
@@ -312,6 +326,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(confirm).to_have_count(0)
             expect(page.get_by_role("button", name="Reactivate user", exact=True)).to_be_visible()
+            delete_calls = []
+            def delete_user(route):
+                delete_calls.append(route.request.post_data_json)
+                user["deleted_at"] = "2026-12-02T09:00:00Z"
+                route.fulfill(json={"ok": True})
+            page.route("**/v1/engine/users/user-1/delete", delete_user)
+            page.get_by_role("button", name="Delete user", exact=True).click()
+            delete_confirm = page.get_by_role("dialog", name="Delete Nara Putri")
+            expect(delete_confirm.get_by_text("ends every Auth session", exact=False)).to_be_visible()
+            delete_confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(delete_confirm).to_have_count(0)
+            assert delete_calls == [{"method": "totp", "code": "000000"}], delete_calls
+            expect(page.get_by_role("button", name="Restore user", exact=True)).to_be_visible()
             authority["mfaEnabled"] = False  # the enrolment form below needs an account without an authenticator
             # A failed Google/Microsoft link lands back here with ?error=…; the page says so.
             page.goto(origin + "/account/security?error=account_already_linked_to_different_user")

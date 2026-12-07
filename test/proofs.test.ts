@@ -9804,10 +9804,14 @@ describe("f6 soft delete and re-parent", () => {
     return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
   }
   const spent = new Set<string>()
-  const fresh = (encoded: string) => {
-    for (const offset of [0, 1]) {
-      const code = totp(encoded, Math.floor(Date.now() / 30_000) + offset)
-      if (!spent.has(code)) { spent.add(code); return code }
+  const fresh = async (encoded: string) => {
+    for (let tries = 0; tries < 3; tries++) {
+      const now = Date.now()
+      for (const offset of [0, 1, -1]) {
+        const code = totp(encoded, Math.floor(now / 30_000) + offset)
+        if (!spent.has(code)) { spent.add(code); return code }
+      }
+      await Bun.sleep(30_000 - (now % 30_000) + 250)
     }
     throw new Error("no unspent TOTP code")
   }
@@ -9825,7 +9829,7 @@ describe("f6 soft delete and re-parent", () => {
   let operatorJar: Jar, operatorSecret = "", operatorId = "", pin = "", savedCeiling: {resource:string;action:string}[] = []
   const ceilingJson = (rows: {resource:string;action:string}[]) => JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.resource)).map(([resource, rs]) => [resource, rs!.map((r) => r.action)])))
   const act = (path: string, body: Record<string, unknown>, jar: Jar = operatorJar) => req(host(), path, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
-  const step = (extra: Record<string, unknown> = {}) => ({ method: "totp", code: fresh(operatorSecret), ...extra })
+  const step = async (extra: Record<string, unknown> = {}) => ({ method: "totp", code: await fresh(operatorSecret), ...extra })
   const outcome = async (r: Response) => [r.status, (await r.json()).code]
   const org = (id: string) => q<any>(`select id,status,"parentId" parent_id,deleted_at from organization where id=$1`, [id]).then((r) => r[0])
   const user = (id: string) => q<any>(`select id,banned,deleted_at from "user" where id=$1`, [id]).then((r) => r[0])
@@ -9839,8 +9843,10 @@ describe("f6 soft delete and re-parent", () => {
     pin = await ORG("noovoleum")
     savedCeiling = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
     operatorId = await cli("user", emails.operator, "Raisal Wardana")
+    await cli("user", emails.oldAdmin, "Raisal Nusantara")
+    await cli("user", emails.newAdmin, "Budi Bangchak")
     const keeperId = await cli("user", emails.keeper, "Sari Keeper")
-    await qa(`insert into passkey(id,"userId",name,"publicKey","credentialID",counter,"deviceType","backedUp","createdAt") values($1,$2,'Keeper key','x','f6-'||$2,0,'platform',false,now()) on conflict do nothing`, [randomUUID(), keeperId])
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), keeperId, randomUUID()])
     await cli("member", "noovoleum", emails.keeper, "platform_owner")
     await cli("member", "noovoleum", emails.operator, "platform_admin")
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["read", "manage"], "auth:user": ["read", "manage"], "auth:session": ["read", "revoke"], "auth:platform": ["read"] }))
@@ -9857,15 +9863,15 @@ describe("f6 soft delete and re-parent", () => {
     const incapable = await signIn(A_HOST, "staff@agrinas.test")
     const del = `/v1/engine/users/${targetId}/delete`
     expect((await req(host(), del, { method: "POST", headers: { ...json(0), origin: ORIGIN }, body: "{}" })).status).toBe(401)
-    expect(await outcome(await act(del, step(), incapable))).toEqual([403, "forbidden"])
+    expect(await outcome(await act(del, await step(), incapable))).toEqual([403, "forbidden"])
     expect(await outcome(await act(del, {}))).toEqual([403, "step_up_required"])
 
     // Cheap target refusals happen before the proof is spent: the same code remains usable for a valid control.
     const ownerEmail = `f6-owner-${hex}@noovoleum.test`
     const ownerId = await cli("user", ownerEmail, "Raisal Owner")
-    await qa(`insert into passkey(id,"userId",name,"publicKey","credentialID",counter,"deviceType","backedUp","createdAt") values($1,$2,'Owner key','x','f6o-'||$2,0,'platform',false,now()) on conflict do nothing`, [randomUUID(), ownerId])
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), ownerId, randomUUID()])
     await cli("member", "noovoleum", ownerEmail, "platform_owner")
-    const ownerCode = fresh(operatorSecret)
+    const ownerCode = await fresh(operatorSecret)
     expect(await outcome(await act(`/v1/engine/users/${ownerId}/delete`, { method: "totp", code: ownerCode }))).toEqual([409, "owner_invariant"])
     const valid = await act(`/v1/engine/users/${targetId}/delete`, { method: "totp", code: ownerCode })
     expect(valid.status).toBe(200)
@@ -9884,7 +9890,7 @@ describe("f6 soft delete and re-parent", () => {
     const first = await signIn(A_HOST, emails.spare)
     await signIn(B_HOST, emails.spare)
     expect((await q(`select id from session where "userId"=$1`, [targetId])).length).toBeGreaterThan(0)
-    expect((await act(`/v1/engine/users/${targetId}/delete`, step())).status).toBe(200)
+    expect((await act(`/v1/engine/users/${targetId}/delete`, await step())).status).toBe(200)
     expect((await user(targetId)).deleted_at).not.toBeNull()
     expect(await q(`select id from session where "userId"=$1`, [targetId])).toEqual([])
     expect((await req(A_HOST, "/api/auth/get-session", { jar: first })).status).not.toBe(200)
@@ -9892,7 +9898,7 @@ describe("f6 soft delete and re-parent", () => {
     expect(retry.status).not.toBe(200)
     expect((await list("users")).some((row) => row.id === targetId)).toBe(false)
     expect((await list("users", "deleted=true")).some((row) => row.id === targetId && row.deleted_at)).toBe(true)
-    expect((await act(`/v1/engine/users/${targetId}/restore`, step())).status).toBe(200)
+    expect((await act(`/v1/engine/users/${targetId}/restore`, await step())).status).toBe(200)
     expect((await user(targetId)).deleted_at).toBeNull()
     const rows = await q<{what:string;actor:string;detail:Record<string,unknown>}>(`select what,actor,detail from acl_audit where what in ('user.deleted','user.restored') and detail->>'userId'=$1 order by id`, [targetId])
     expect(rows.map((row) => [row.what, row.actor])).toEqual([["user.deleted", `user:${operatorId}`], ["user.restored", `user:${operatorId}`]])
@@ -9912,12 +9918,12 @@ describe("f6 soft delete and re-parent", () => {
     }
     const deepParent = await ORG(deepSlugs[8]!)
     const freeOrg = await cli("org", `f6-free-${hex}`, "Nusantara Free", emails.oldAdmin)
-    expect(await outcome(await act(`/v1/engine/orgs/${freeOrg}/reparent`, step({ parent_id: deepParent })))).toEqual([409, "org_depth"])
+    expect(await outcome(await act(`/v1/engine/orgs/${freeOrg}/reparent`, await step({ parent_id: deepParent })))).toEqual([409, "org_depth"])
 
     // Delete and restore the moving org before it moves: those rows retain their write-time path for N15.
-    expect((await act(`/v1/engine/orgs/${moving}/delete`, step())).status).toBe(200)
+    expect((await act(`/v1/engine/orgs/${moving}/delete`, await step())).status).toBe(200)
     expect((await org(moving)).deleted_at).not.toBeNull()
-    expect((await act(`/v1/engine/orgs/${moving}/restore`, step())).status).toBe(200)
+    expect((await act(`/v1/engine/orgs/${moving}/restore`, await step())).status).toBe(200)
 
     // Direct fixture-only legacy state: the route refuses to create it, but eligibility must still treat any deleted ancestor as suspension.
     const legacyChild = randomUUID()
@@ -9931,16 +9937,16 @@ describe("f6 soft delete and re-parent", () => {
     expect((await org(legacyChild)).status).toBe("active")
     const deletedChild = randomUUID()
     await qa(`insert into organization(id,name,slug,"createdAt",kind,status,"parentId",deleted_at) values($1,$2,$3,now(),'unit','active',$4,now())`, [deletedChild, "Deleted child", `f6-deleted-child-${hex}`, moving])
-    expect(await outcome(await act(`/v1/engine/orgs/${deletedChild}/restore`, step()))).toEqual([409, "parent_deleted"])
+    expect(await outcome(await act(`/v1/engine/orgs/${deletedChild}/restore`, await step()))).toEqual([409, "parent_deleted"])
     await qa(`delete from organization where id=any($1)`, [[legacyChild, deletedChild]])
     await qa(`update organization set deleted_at=null where id=$1`, [moving])
 
     // A deleted target cannot receive children. Restore it first, then a valid move is atomic and touches no member rows.
-    expect((await act(`/v1/engine/orgs/${freeOrg}/delete`, step())).status).toBe(200)
-    expect(await outcome(await act(`/v1/engine/orgs/${moving}/reparent`, step({ parent_id: freeOrg })))).toEqual([404, "parent_not_found"])
-    expect((await act(`/v1/engine/orgs/${freeOrg}/restore`, step())).status).toBe(200)
+    expect((await act(`/v1/engine/orgs/${freeOrg}/delete`, await step())).status).toBe(200)
+    expect(await outcome(await act(`/v1/engine/orgs/${moving}/reparent`, await step({ parent_id: freeOrg })))).toEqual([404, "parent_not_found"])
+    expect((await act(`/v1/engine/orgs/${freeOrg}/restore`, await step())).status).toBe(200)
     const membersBefore = await q(`select id,"organizationId","userId",role from member order by id`)
-    const firstProof = fresh(operatorSecret), secondProof = fresh(operatorSecret)
+    const firstProof = await fresh(operatorSecret), secondProof = await fresh(operatorSecret)
     const holder = await db.connect()
     await holder.query("begin")
     await holder.query(`select revision from acl_revision where one for update`)
@@ -9951,7 +9957,8 @@ describe("f6 soft delete and re-parent", () => {
     holder.release()
     const [r1, r2] = await Promise.all([one, two])
     expect([r1.status, r2.status].sort()).toEqual([200, 409])
-    expect([(await r1.json()).code, (await r2.json()).code].sort()).toEqual([undefined, "already_parent"].sort())
+    const loser = r1.status === 409 ? await r1.json() : await r2.json()
+    expect(loser.code).toBe("already_parent")
     expect((await org(moving)).parent_id).toBe(newRoot)
     expect(await q(`select id,"organizationId","userId",role from member order by id`)).toEqual(membersBefore)
 
@@ -9978,12 +9985,12 @@ describe("f6 soft delete and re-parent", () => {
   test("f6 soft delete and re-parent: replayed proof is refused and restore/re-parent require step-up too", async () => {
     const email = `f6-replay-${hex}@nusantara.test`
     const targetId = await cli("user", email, "Devi Replay")
-    const code = fresh(operatorSecret)
+    const code = await fresh(operatorSecret)
     expect((await act(`/v1/engine/users/${targetId}/delete`, { method: "totp", code })).status).toBe(200)
     const second = await cli("user", `f6-replay-two-${hex}@nusantara.test`, "Budi Replay")
     expect(await outcome(await act(`/v1/engine/users/${second}/delete`, { method: "totp", code }))).toEqual([409, "step_up_replayed"])
     expect(await outcome(await act(`/v1/engine/users/${targetId}/restore`, {}))).toEqual([403, "step_up_required"])
-    expect((await act(`/v1/engine/users/${targetId}/restore`, step())).status).toBe(200)
+    expect((await act(`/v1/engine/users/${targetId}/restore`, await step())).status).toBe(200)
     const orgId = await cli("org", `f6-replay-org-${hex}`, "Nusantara Replay", emails.oldAdmin)
     expect(await outcome(await act(`/v1/engine/orgs/${orgId}/reparent`, { parent_id: null }))).toEqual([403, "step_up_required"])
   }, 120_000)
