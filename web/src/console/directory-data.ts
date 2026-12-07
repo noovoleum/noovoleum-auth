@@ -29,7 +29,7 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "sessions_remain") throw fail("Retry suspension to end the remaining sessions before reactivating.")
     if (code === "owner_invariant") throw fail("Keep at least one active owner with two-step verification and no more than three owners in total.")
     if (code === "pinned_org") throw fail("The platform organization cannot be deleted or moved.")
-    if (code === "org_has_children") throw fail("Move or delete this organization’s children first.")
+    if (code === "org_has_children") throw fail("Move this organization’s children elsewhere first, including deleted ones.")
     if (code === "parent_deleted") throw fail("Restore the parent organization first.")
     if (code === "parent_not_found") throw fail("The new parent organization is missing or deleted.")
     if (code === "reparent_cycle") throw fail("An organization cannot move inside itself.")

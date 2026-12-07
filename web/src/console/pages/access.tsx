@@ -328,7 +328,16 @@ export function ConfirmUserAction({ action, close, refresh, refreshConflict, blo
 function ReparentOrg({ item, begin }: { item: Detail; begin: (parentId: string | null) => void }) {
   const [parent, setParent] = useState("")
   const options = useQuery({ queryKey: ["directory","orgs","reparent-options"], retry: false,
-    queryFn: ({ signal }) => json<{items: Row[]; next: string | null}>(`${path("orgs")}?${new URLSearchParams({q:"",after:""})}`, { signal }) })
+    queryFn: async ({ signal }) => {
+      // Follow every page: a valid parent must be selectable however many organizations exist.
+      const items: Row[] = []
+      for (let after = ""; ; ) {
+        const page = await json<{items: Row[]; next: string | null}>(`${path("orgs")}?${new URLSearchParams({q:"",after})}`, { signal })
+        items.push(...page.items)
+        if (!page.next) return { items }
+        after = page.next
+      }
+    } })
   return <form className="space-y-2 rounded-lg border p-4" onSubmit={(event) => { event.preventDefault(); begin(parent || null) }}>
     <h2 className="font-semibold">Re-parent organization</h2>
     <label className="block text-sm font-medium">New parent<select aria-label="New parent organization" className="mt-1 block max-w-full rounded border bg-background p-2" value={parent} onChange={(event) => setParent(event.target.value)}>
