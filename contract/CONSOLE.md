@@ -277,8 +277,9 @@ Auth, oauth-provider or `/v1` route has no mapping.
   `cli audit erase --email <addr>` with the migration database role: it enforces the same legal-hold check
   (any held slot carrying that address, or belonging to a user who currently holds it, blocks the request),
   erases only matching unlinked slots, and writes an ids-only `audit.pii_erased` receipt (`system:cli`,
-  carrying only the erased `auditIds` and slot count, never the address). Neither form erases account data,
-  earlier backups, or external copies.
+  carrying the erased `auditIds` and slot count, never the address; above 1000 distinct ids it carries the
+  1000 lowest and adds `truncated: true`). Neither form erases account data, earlier backups, or external
+  copies.
 
 ## 5. Route inventory (R3-m9)
 The repo keeps one version-pinned file, `contract/routes.json`, generated from the pinned Better Auth
