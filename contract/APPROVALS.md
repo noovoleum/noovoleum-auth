@@ -106,15 +106,19 @@ to that activation (§7):
    - `prepare {change id, app, permission, op, policy generation, actor, proof id}`, appended
      **before** the eligibility lock is taken (no remote I/O under the lock, §5.2). If the append fails,
      the change is refused.
-   - `commit {change id, outbox seq}`, appended by the sequencer once the change's own outbox row is
-     sequenced, which proves the SQL transaction committed.
+   - `commit {change id, outbox seq}`, appended by the sequencer **only after the sequencer's SQL
+     transaction commits** (never before `COMMIT`, so a rolled-back sequencer transaction never
+     publishes a `seq` that was not committed). That proves both the policy change and its `seq`
+     assignment committed. If the sequencer crashes between its SQL commit and the R2 append, the
+     `prepare` remains without a `commit`, leaving the action gated and alerting the operator until
+     retried idempotently by `change id` or reconciled.
    Reading the ledger fails closed. Every activation gets a fresh **activation id**, and every
    deactivation names the exact activation id it supersedes; under `acl_revision` the deactivation
    checks that this activation is still the current one, otherwise it is refused. On replay:
    - an activation counts as **active** from its `prepare` record;
    - a deactivation clears **only the activation it names**, and only once its own `commit` record
      exists. It never clears a later activation, whatever order the records arrived in;
-   - a `prepare` without a `commit` therefore leaves the action gated.
+   - a `prepare` without a `commit` therefore leaves the action gated and raises an operator alert.
    This ledger, not the restored database, is the authority on which actions
    are gated (§8.1 step 1b).
    **App revisions:** every app revision that serves the action must be covered by a recorded
@@ -240,7 +244,7 @@ approval_request(id, kind, app, client_id, audience, org_id, org_path, permissio
   unique(client_id, requester_id, org_id, request_key)
 approval_preview(approval_id, title, preview, reason_texts, purge_after)   -- erasable; purged by the worker, never copied
 approval_vote(approval_id, voter_id, bucket, decision, digest, revision, stepup_id, at)
-  unique(approval_id, voter_id)   -- append-only trigger (as audit_event)
+  unique(approval_id, voter_id)   -- append-only trigger (as audit_event) + AUDITED privileged (§8.4)
 approval_generation(app, permission, org_id, generation)   -- policy; org_id '*' = the app-wide row
 approval_optin(app, org_id, enabled, optin_generation)    -- per (app, org), shared by all its actions
 acl_gated_permission(app, resource, action, activated_at, evidence)   -- activated actions; a trigger keeps them out of acl_permission
@@ -248,7 +252,9 @@ acl_gated_permission(app, resource, action, activated_at, evidence)   -- activat
 Status: `pending → approved | denied | expired | cancelled | invalidated`;
 `approved → consumed | expired | invalidated`; `consumed → applied | not_applied | outcome_unknown`.
 `outcome_unknown` is set when no report arrives within 24 h of consume. `org_path` is stored at write
-time for audit scoping. Vote reasons live in `approval_preview`, so they are erasable.
+time for audit scoping. Vote reasons live in `approval_preview`, so they are erasable. Trigger
+membership (`AUDITED`, `noov_invalidation_lock`, and `requireRestrictedRole`) for every new table in
+§5.1, §7, and §8 is specified in §8.4.
 
 ### 5.2 One lock order, live rechecks
 Every write that can change eligibility already takes `acl_revision` via statement-level
@@ -290,14 +296,17 @@ PG 16 proof matrix leg has been removed).
   advisory-lock semaphore.
 - **Wait bound:** `lock_timeout = 200ms`, so an approval waits at most 200 ms for `acl_revision`.
 - **Total bound:** `transaction_timeout = 500ms` covers wait and hold together. The hold is therefore at
-  most 500 ms, and in practice the work under the lock is a handful of indexed reads.
+  most 500 ms, and in practice the work under the lock is a handful of indexed reads. Because this
+  500 ms transaction bound covering wait, lock acquisition, and up to 5 eligibility evaluations is the
+  tightest number in the design, measuring it under load on real PostgreSQL 18 is the first A1
+  measurement (carried forward into the A2 A-C11 gate).
 - **Statement bound:** `statement_timeout = 250ms`.
 - On any timeout or error the transaction is rolled back **explicitly**, the connection is discarded
   from the approvals pool rather than reused, and the request gets 503.
 - Quorum is capped at 4 votes, so a quorum recheck is at most 5 eligibility evaluations.
 - Connections: approvals use their own pool of 2. The main pool stays reserved for login and the
   authorization feed.
-- **C11 pass bounds:** `acl_revision` held by approval transactions p99 < 50 ms and max < 500 ms;
+- **A-C11 pass bounds:** `acl_revision` held by approval transactions p99 < 50 ms and max < 500 ms;
   session writers' wait on `acl_revision` p99 < 100 ms under approval load; revocation-to-feed delay
   p95 < 2 s; sign-in and token p95 within 10 % of the disabled baseline.
 
@@ -428,13 +437,39 @@ transaction as the change. The **sequencer** runs on the writable primary. In on
 3. assigns consecutive `seq` values from `outbox_counter` (never `nextval`, so a gap always means loss);
 4. commits.
 Consumers read `seq > cursor` and advance the cursor with compare-and-set on **both** the previous value
-and their lease token, so a stale lease holder is refused. They ack only a contiguous prefix. Rollbacks
-publish nothing; a sequencer crash leaves rows unsequenced until the next run. Delivery IDs (`event_id`)
-stay stable across retries.
+and their lease token, so a stale lease holder is refused. They ack only a contiguous prefix. Consumers
+may rely on `seq` order only; `at` is not monotonic in `seq` (for example when a longer producer
+transaction commits after a shorter one). Rollbacks publish nothing; a sequencer crash leaves rows
+unsequenced until the next run. Delivery IDs (`event_id`) stay stable across retries.
+
+**Append-only enforcement on `event_outbox`.** `main`'s `noov_audit_immutable` trigger
+([server/acl.ts:218–223](../server/acl.ts#L218-L223)) raises for every role on `UPDATE`, `DELETE`, or
+`TRUNCATE` and stays unchanged on `audit_event` and `acl_audit`. A blind copy of that trigger on
+`event_outbox` would block both the sequencer and the archiver's purge, so `event_outbox` uses a
+dedicated row-level trigger (`noov_outbox_immutable`) instead of an insert-only sequence side table:
+keeping `seq` on `event_outbox` is the smaller correct option because it avoids an extra table, extra
+index maintenance, and a join on every consumer batch and hourly archive scan while preserving a single
+`seq`-indexed read path:
+- `BEFORE UPDATE` (`FOR EACH ROW`) admits **only** when `current_user` is the dedicated sequencer
+  database role, `OLD.seq IS NULL`, `NEW.seq IS NOT NULL`, and every other column is unchanged
+  (`(to_jsonb(NEW) - 'seq') = (to_jsonb(OLD) - 'seq')`). Every other `UPDATE` — modifying any column
+  other than `seq`, rewriting an already-assigned `seq`, or updating from `APP_DB_ROLE` or any other
+  role — raises.
+- `BEFORE DELETE` (`FOR EACH ROW`) admits **only** when `current_user` is the dedicated archive
+  database role (for §8.3 verified-archive purge and CONSOLE §4.4 retention purge); every other
+  `DELETE` raises.
+- `BEFORE TRUNCATE` (`FOR EACH STATEMENT`) always raises for every role.
+Every other planned write lives in its own separate table and never mutates `event_outbox`:
+`outbox_counter` (sequencer counter), `outbox_cursor` (per-sink/recipient lease-fenced `(epoch, seq)`
+cursors), `outbox_sink_hold` (OTLP partial/permanent rejection hold rows, §8.3), and
+`outbox_storage_reserve` (emergency-allowance reservation counter, §8.3). Clearing divergent post-prefix
+`seq` values during §8.1 step-3 restore recovery runs offline under the migration role (which owns the
+schema and triggers and logs operations outside the database per CONSOLE §4.3) after saving the
+provenance map.
 
 **This `seq` is the CONSOLE §4.3 sequence.** CONSOLE §4.3 is amended: the age-based rule ("rows older than
-5 minutes, in id order") is replaced by this commit-safe sequencer, and the hourly checkpoint covers
-`(epoch, seq range, row digest root)`.
+5 minutes, in id order") is replaced by this commit-safe sequencer with the `noov_outbox_immutable`
+trigger carve-out above, and the hourly checkpoint covers `(epoch, seq range, row digest root)`.
 
 **Database history boundary.** Ordering and the single-use consume (§5.2) are only as durable as the
 database history.
@@ -474,7 +509,12 @@ database history.
      verified prefix. Restored rows after that point that carry a `seq` are divergent. Before their `seq`
      is cleared, their `(old epoch, seq) ↔ event_id` mapping is saved to the archive, so provenance
      survives. They are then re-sequenced as new rows, and the counter is reseeded to one past the
-     verified prefix.
+     verified prefix. If a gate-ledger `commit` record (§2.1) names an `outbox seq` that no longer maps
+     to its change in the restored history (for example, a divergent row re-sequenced with a new `seq`),
+     recovery resolves that `commit` through the archived `(old epoch, seq) ↔ event_id` provenance map
+     or the archived event itself; if the `seq` cannot be traced to a committed change in the verified
+     prefix or archive, the `commit` is treated as unverified (fail-closed: activation stays active,
+     deactivation does not clear it) and an operator alert is raised.
   4. **Account for the suffix, honestly.** Events after the prefix that exist in the archive but not in
      the restore are replayed to sinks from the archive, marked as replay. For what cannot be seen:
      - if a surviving watermark exists (the old primary's last `seq`, or the highest `seq` any sink
@@ -543,7 +583,7 @@ earlier one.
     Logout and revocation still succeed, because they only reduce access. They draw on an **emergency
     allowance** that is metered conservatively, against one shared reservation counter in the database
     that both replicas use. Before writing, each admitted write reserves its worst-case physical size:
-    a per-route bound measured in the C12 load test (audit row, state rows, every refresh grant the
+    a per-route bound measured in the A-C12 load test (audit row, state rows, every refresh grant the
     session links to, their indexes and WAL), with a 2× safety factor. It releases the reservation once
     it has committed. A write is admitted only if its reservation fits under the smaller of:
     - what is left of the 1 GiB emergency allowance;
@@ -583,19 +623,70 @@ named source:
 | Approval abuse: request volume per requester, resubmission after deny | Approval submit path |
 | Sink lag / stopped | Watchdog |
 Each detection is a bounded indexed query run once a minute, with deduplicated `security.alert` events.
-People are notified through email and Discord. Detecting decisions made outside a voter's usual hours
-is deferred until there is data to define "usual hours". New tables join the `requireRestrictedRole`
-ownership check ([server/acl.ts:68–75](../server/acl.ts#L68-L75), which already covers `AUDITED`,
-`audit_event`, `acl_audit` and `acl_audit_pii`). The runtime role (`grantRuntime`,
-[server/acl.ts:231–242](../server/acl.ts#L231-L242)) gets INSERT/SELECT only on audit, vote and outbox
-tables; UPDATE is granted only on the exact columns the sequencer and cursors write.
+People are notified through Microsoft Teams and email only (no Discord or Telegram; break-glass recovery
+keeps CONSOLE §1's out-of-band SMS/pager plus email). Detecting decisions made outside a voter's usual
+hours is deferred until there is data to define "usual hours".
+
+**Trigger membership and runtime grants for new tables.** Every new table joins `requireRestrictedRole`
+([server/acl.ts:68–75](../server/acl.ts#L68-L75), alongside `AUDITED`, `audit_event`, `acl_audit` and
+`acl_audit_pii`) so `APP_DB_ROLE` cannot own them or drop their triggers. Their membership in `AUDITED`
+([server/acl.ts:183–190](../server/acl.ts#L183-L190), enforced by `noov_audit` at
+[server/acl.ts:198–205](../server/acl.ts#L198-L205)) and `noov_invalidation_lock`
+([server/engine-store.ts:91–92](../server/engine-store.ts#L91-L92),
+[server/engine-store.ts:213–215](../server/engine-store.ts#L213-L215),
+[server/engine-store.ts:234–238](../server/engine-store.ts#L234-L238)) is fixed as follows:
+
+| New table | `AUDITED` class | `noov_invalidation_lock` | `requireRestrictedRole` |
+|---|---|---|---|
+| `approval_request` | `privileged` | yes (lock only) | yes |
+| `approval_preview` | `privileged` (row id only; preview/reason text never copied) | yes (lock only) | yes |
+| `approval_vote` | `privileged` | yes (lock only) | yes |
+| `approval_generation` | `privileged` | yes (lock only) | yes |
+| `approval_optin` | `privileged` | yes (lock only) | yes |
+| `acl_gated_permission` | `privileged` | yes (lock + `noov_invalidate`) | yes |
+| `approval_stepup_challenge` (§7) | `privileged` | yes (lock only) | yes |
+| `event_outbox` | none | no | yes |
+| `outbox_counter` | none | no | yes |
+| `outbox_cursor` (sink/recipient cursors and leases) | none | no | yes |
+| `outbox_sink_hold` (OTLP hold rows, §8.3) | none | no | yes |
+| `outbox_storage_reserve` (emergency-allowance counter, §8.3) | none | no | yes |
+
+Rules enforced by this table:
+- **Fail-closed attribution on approval tables:** every approval table is `privileged` in `AUDITED`, so
+  an unattributed write is refused by `noov_audit` (`raise exception 'unattributed write to %'`) the same
+  way it is for `member`. `noov_audit` records `(tbl, op, actor, operation, row_id)` only and never
+  copies `approval_preview` text or vote reasons into `audit_event` or `event_outbox`.
+- **Consistent lock order:** every writer of an audited approval table takes `acl_revision` first through
+  the statement-level `noov_invalidation_lock` trigger, then its own rows (preserving §5.2's
+  `acl_revision → request → votes` order). Only `acl_gated_permission` also attaches `noov_invalidate`,
+  because only activation/deactivation changes the ordinary catalog projection; the other approval tables
+  attach `noov_invalidation_lock` alone (as `passkey`, `twoFactor` and `account` do at
+  [server/engine-store.ts:213–215](../server/engine-store.ts#L213-L215)) so ordinary approval traffic
+  never triggers authorization-feed invalidation.
+- **No recursion and no `acl_revision` hold on the outbox:** `event_outbox` (and its internal operational
+  tables `outbox_counter`, `outbox_cursor`, `outbox_sink_hold`, `outbox_storage_reserve`) is in neither
+  `AUDITED` nor `noov_invalidation_lock`: `noov_audit` itself inserts into `event_outbox` (putting it in
+  `AUDITED` would recurse, and auditing cursor/reserve ticks would self-amplify), and a sequencer batch
+  or sink poll must never hold `acl_revision` (§8.5, A-C11). `event_outbox` integrity comes from the
+  `noov_outbox_immutable` trigger and the sequencer (§8.1).
+- **External gate ledger:** the §2.1 gate ledger lives in write-once R2 object-lock storage outside
+  PostgreSQL, so it has no database triggers or `requireRestrictedRole` entry.
+- **Role grants (`grantRuntime`, [server/acl.ts:231–242](../server/acl.ts#L231-L242)):** `APP_DB_ROLE`
+  gets `INSERT`/`SELECT` only on `audit_event`, `acl_audit`, `approval_vote`, and `event_outbox` (no
+  `UPDATE`, `DELETE`, or `TRUNCATE`). The dedicated sequencer role gets `SELECT` and column-scoped
+  `UPDATE (seq)` on `event_outbox` plus `SELECT`/`UPDATE` on `outbox_counter`; the dedicated archive role
+  gets `SELECT`/`DELETE` on `event_outbox` (§8.1); the sink/delivery worker role gets the scoped DML it
+  needs on `outbox_cursor` and `outbox_sink_hold` (never `UPDATE` on `event_outbox`).
 
 ### 8.5 A1 cost budget
 - Per audited write: one extra `event_outbox` insert in the same transaction.
-- Sequencer: one transaction per second while rows are waiting, otherwise idle.
+- Sequencer: one transaction per second while rows are waiting, otherwise idle (at most 1000 rows per
+  batch, which sets an A1 throughput ceiling of about 1000 events per second; if sustained event rate
+  approaches that ceiling, adjust cadence or batch size before scaling past it).
 - Each durable sink: one HTTP batch per second while there is lag.
 - `stdout`: one log line per event.
-Release thresholds, measured before A1 is enabled on QA:
+Release thresholds, measured before A1 is enabled on QA (with §5.2's 500 ms `transaction_timeout` bound
+measured first on real PostgreSQL 18):
 - p95 sign-in and token latency within 10 % of the disabled baseline;
 - `/v1/decisions` p95 unchanged;
 - no pool waits at 10 sign-ins per second with the sequencer running.
@@ -666,36 +757,39 @@ flowchart LR
   Store --> Outbox
   Sinks --> SIEM[Maple / SIEM]
 ```
-| # | Control | Enforced at | Proof (A2 gate) |
+Control ids below use the `A-C1`–`A-C12` namespace so they never collide with `CONSOLE.md`'s `C01`–`C15` review finding ids.
+
+| # | Control | Enforced at | Proof (A1/A2 gate) |
 |---|---|---|---|
-| C1 | Active gated permissions absent from every ordinary projection (tokens, facts, decisions, feed) | one ordinary projection function | Old TS/Go SDKs, retained JWTs, stale caches, subtree facts, mixed auth versions, an all-gated user through authorize/exchange/refresh |
-| C2 | Requester holds the permission now; consume presents a token for the stored `sid` | submit, consume | Logout, revoked membership, ceiling, session or client negatives; different-session token refused |
-| C3 | Distinct humans; requester/delegate excluded; bucket provenance | vote, quorum | Self-vote, dual-bucket, ownership-only negatives |
-| C4 | Passkey assertion bound to approval/digest/revision/session | vote | Replay, stale, wrong-session, impersonation negatives |
-| C5 | Single-use live consume with generation, voter and requester rechecks | consume | Parallel consume on 2 replicas → exactly one 200 |
-| C6 | App applies in one transaction with applied-approvals, version and handler-revision check; refuses without consume | app + conformance kit | Conformance kit run on the **actual deployed app revision** (§2.1): direct grant in token/cache still refused, crash points, stale version, lost consume response, lost commit ACK, an app snapshot taken between consume and commit, app transaction timeout under 10 minutes, app clock within 1 minute, a rotated client annotating its predecessor's row, a cut window older than retention → `cut_incomplete`, a restore point uncertain by more than 4 minutes → action stays off |
-| C7 | Every decision-relevant change (tighten or loosen, scope change, activation, opt-out) invalidates pending and approved; no revival; flag-off and older binaries never reopen an active action | generation pair, catalog move | Raise risk while approved; `both → org` while approved; disable while pending and approved; loosening without a bound proof refused; flag off and old binary after activation |
-| C8 | State change + audit + outbox in one transaction; votes append-only | DB triggers, grants | Rollback proof; runtime role cannot UPDATE votes or audit |
-| C9a (A1) | Outbox commit-ordered; ack only a contiguous prefix; lease-fenced cursors; old history fenced; contiguous-prefix recovery | sequencer, recovery mode | Inverted-XID test on PG 18, two writers, sequencer death before/after commit, stale lease holder. An actual restore: an old pod left running is fenced; divergent `seq` rows re-sequenced with provenance saved; archive-only suffix replayed; a lost primary with **no** surviving watermark still records `audit.possible_loss` |
-| C9b (A2) | Restore never reopens a gate or an approval | gate ledger, epoch | Restored pending/approved/consumed rows all refused; a restore from **before an activation** re-gates from the ledger before any token is issued; a deactivation with `prepare` but no `commit` stays gated; an unreadable ledger keeps recovery mode on for every app, and a still-valid pre-restore access token gets 503 from `/v1/me/orgs`, `/v1/orgs/{id}`, `/v1/decisions` and `/v1/engine/authorization`; deactivate A, reactivate as B, restore between them with A's `commit` arriving after B's `prepare` → B stays gated and all ordinary projections for the permission stay closed; combined auth + app restore keeps the action off. (A3 keeps MCP's own restore gate.) |
-| C10 | Outbox carries allowlisted fields only | producers | Schema test: no preview, digest, reason or token in any class |
-| C11 | Bounded approval transactions never starve sign-in | admission control, timeouts | §5.2 pass bounds under sustained approvals + a conflicting writer on a second replica |
-| C12 | Bounded hot retention; a stalled sink, failed archive or hold degrades in a fixed order and never exhausts storage; no cached allow after revocation | hourly archive, budget, high-water mark, floors | Stalled sink past the budget: verified-archive purge with `sink.lagging_range`, later archive replay. Run twice, (a) archive failing and (b) healthy archive plus a hold, each with sustained sign-in, refresh and logout traffic: shedding at 4 GiB, evidence-producing writes 503 at the soft floor, logout/revocation until the 1 GiB allowance is spent, then all writes refused before the hard minimum, including with both replicas writing concurrently, a stale free-space sample, and a fresh sample just above the hard minimum with writes in flight; a logout of a session with many refresh grants stays within its measured bound. Negative: a request allowed before the soft floor, then a successful revocation, never gets `allow` afterwards, even when the live read then fails |
+| A-C1 | Active gated permissions absent from every ordinary projection (tokens, facts, decisions, feed) | one ordinary projection function | Old TS/Go SDKs, retained JWTs, stale caches, subtree facts, mixed auth versions, an all-gated user through authorize/exchange/refresh |
+| A-C2 | Requester holds the permission now; consume presents a token for the stored `sid` | submit, consume | Logout, revoked membership, ceiling, session or client negatives; different-session token refused |
+| A-C3 | Distinct humans; requester/delegate excluded; bucket provenance | vote, quorum | Self-vote, dual-bucket, ownership-only negatives |
+| A-C4 | Passkey assertion bound to approval/digest/revision/session | vote | Replay, stale, wrong-session, impersonation negatives |
+| A-C5 | Single-use live consume with generation, voter and requester rechecks | consume | Parallel consume on 2 replicas → exactly one 200 |
+| A-C6 | App applies in one transaction with applied-approvals, version and handler-revision check; refuses without consume | app + conformance kit | Conformance kit run on the **actual deployed app revision** (§2.1): direct grant in token/cache still refused, crash points, stale version, lost consume response, lost commit ACK, an app snapshot taken between consume and commit, app transaction timeout under 10 minutes, app clock within 1 minute, a rotated client annotating its predecessor's row, a cut window older than retention → `cut_incomplete`, a restore point uncertain by more than 4 minutes → action stays off |
+| A-C7 | Every decision-relevant change (tighten or loosen, scope change, activation, opt-out) invalidates pending and approved; no revival; flag-off and older binaries never reopen an active action | generation pair, catalog move | Raise risk while approved; `both → org` while approved; disable while pending and approved; loosening without a bound proof refused; flag off and old binary after activation |
+| A-C8 | State change + audit + outbox in one transaction; votes append-only; approval tables fail closed on unattributed writes | DB triggers, grants | Rollback proof; runtime role cannot UPDATE votes or audit; unattributed write to any `privileged` approval table (§8.4) is refused |
+| A-C9a (A1) | Outbox commit-ordered; append-only with sequencer/archiver trigger carve-out; ack only a contiguous prefix; lease-fenced cursors; old history fenced; contiguous-prefix recovery | sequencer, `noov_outbox_immutable`, recovery mode | Inverted-XID test on PG 18, two writers, sequencer death before/after commit, stale lease holder. Negative trigger proofs on `event_outbox`: an `UPDATE` of any column other than `seq`, an `UPDATE` overwriting an already-assigned `seq`, an `UPDATE` from `APP_DB_ROLE`, any `TRUNCATE`, and a `DELETE` outside the archive role are all refused. An actual restore: an old pod left running is fenced; divergent `seq` rows re-sequenced with provenance saved; archive-only suffix replayed; a lost primary with **no** surviving watermark still records `audit.possible_loss` |
+| A-C9b (A2) | Restore never reopens a gate or an approval | gate ledger, epoch | Restored pending/approved/consumed rows all refused; a restore from **before an activation** re-gates from the ledger before any token is issued; a deactivation with `prepare` but no `commit` stays gated and raises an alert; a gate-ledger `commit` whose `outbox seq` diverges across a restore resolves through the §8.1 step-3 provenance map or fails closed with an alert; an unreadable ledger keeps recovery mode on for every app, and a still-valid pre-restore access token gets 503 from `/v1/me/orgs`, `/v1/orgs/{id}`, `/v1/decisions` and `/v1/engine/authorization`; deactivate A, reactivate as B, restore between them with A's `commit` arriving after B's `prepare` → B stays gated and all ordinary projections for the permission stay closed; combined auth + app restore keeps the action off. (A3 keeps MCP's own restore gate.) |
+| A-C10 | Outbox carries allowlisted fields only | producers | Schema test: no preview, digest, reason or token in any class |
+| A-C11 | Bounded approval transactions never starve sign-in | admission control, timeouts | §5.2 pass bounds under sustained approvals + a conflicting writer on a second replica (500 ms `transaction_timeout` bound measured first in A1) |
+| A-C12 | Bounded hot retention; a stalled sink, failed archive or hold degrades in a fixed order and never exhausts storage; no cached allow after revocation | hourly archive, budget, high-water mark, floors | Stalled sink past the budget: verified-archive purge with `sink.lagging_range`, later archive replay. Run twice, (a) archive failing and (b) healthy archive plus a hold, each with sustained sign-in, refresh and logout traffic: shedding at 4 GiB, evidence-producing writes 503 at the soft floor, logout/revocation until the 1 GiB allowance is spent, then all writes refused before the hard minimum, including with both replicas writing concurrently, a stale free-space sample, and a fresh sample just above the hard minimum with writes in flight; a logout of a session with many refresh grants stays within its measured bound. Negative: a request allowed before the soft floor, then a successful revocation, never gets `allow` afterwards, even when the live read then fails |
 
 Join map: `approval_request.id` ↔ `approval_vote.approval_id` ↔ `event_outbox.subject = approval:{id}` ↔
 `audit_event.row_id` · `approval_request.(client_id, requester_id, org_id, request_key)` ↔ the app's
 intent record ↔ the app's applied-approvals `(issuer, approval_id)` · `approval_vote.stepup_id` ↔ the
 challenge row `(purpose, subject)` · `approval_request.(org_generation, app_generation)` ↔
 `approval_generation` · `approval_request.epoch` ↔ OpenBao epoch ↔ sink cursor `(epoch, seq)` ↔
-archive checkpoint `(epoch, seq range)` · `mcp_call_id` ↔ `mcp_call.id` (MCP.md) · activation ↔
-`acl_gated_permission.evidence` (conformance run + app revision SHA).
+archive checkpoint `(epoch, seq range)` · gate-ledger `commit.outbox seq` ↔ archive checkpoint (or
+§8.1 step-3 `(old epoch, seq) ↔ event_id` provenance map across restores) · `mcp_call_id` ↔ `mcp_call.id`
+(MCP.md) · activation ↔ `acl_gated_permission.evidence` (conformance run + app revision SHA).
 
 ## 12. Delivery plan and gates
 | Phase | Scope | Release-blocking evidence |
 |---|---|---|
 | A0 | Client-IP rate limit (**shipped**: PR #32 + infra #45; live probe showed the external bucket at 429 while an in-cluster call still got 401, which proves separate buckets, not spoof resistance). Owner `platform_owner` + platform ceiling on QA. | Live `/v1/me` `platformAdmin: true`; `/v1/audit` 200 |
-| A1 | Outbox + sequencer, `stdout`/`otlp` sinks, semantic events, Audit page, detections. Normative CONSOLE §4.3/§4.4 patch lands first. | C8–C10 (C9a) and C12 on real PG with 2 auth replicas; §8.5 thresholds; `acl_audit` migration verification; sink outage, partial OTLP and restart replay. **Ingress check before any IP-based detection:** the auth Service has no external exposure (ClusterIP only, no LoadBalancer or NodePort, no other Ingress), a request with a forged `cf-connecting-ip` sent from inside the cluster to the Service is keyed as `no-trusted-ip`, and one sent through the tunnel is keyed by Cloudflare's value |
-| A2 | Approvals for `user` requesters: manifest field (all replicas first), tables, API, passkey step-up, console inbox/detail, activation flow, machine credential linking, SDK digest helpers + TS/Go vectors, consume conformance kit, reference app | Mockups approved by the owner; C1–C7, C9b and C11 runtime proofs on pinned SHA; normative CONTRACT/CONSOLE patch + route inventory diff; off-by-default and rollback tested |
+| A1 | Outbox + sequencer, `stdout`/`otlp` sinks, semantic events, Audit page, detections. Normative CONSOLE §4.3/§4.4 patch lands first. | A-C8–A-C10 (A-C9a) and A-C12 on real PG with 2 auth replicas; §8.5 thresholds (with §5.2's 500 ms transaction bound measured first); `acl_audit` migration verification; sink outage, partial OTLP and restart replay. **Ingress check before any IP-based detection:** the auth Service has no external exposure (ClusterIP only, no LoadBalancer or NodePort, no other Ingress), a request with a forged `cf-connecting-ip` sent from inside the cluster to the Service is keyed as `no-trusted-ip`, and one sent through the tunnel is keyed by Cloudflare's value |
+| A2 | Approvals for `user` requesters: manifest field (all replicas first), tables, API, passkey step-up, console inbox/detail, activation flow, machine credential linking, SDK digest helpers + TS/Go vectors, consume conformance kit, reference app | Mockups approved by the owner; A-C1–A-C7, A-C9b and A-C11 runtime proofs on pinned SHA; normative CONTRACT/CONSOLE patch + route inventory diff; off-by-default and rollback tested |
 | A3 | `agent` requesters via MCP (§9) | MCP.md §9 gates |
 All runtime gates stay open until evidence exists for the exact SHA.
 
@@ -715,33 +809,33 @@ systems, no user-defined rules).
 ## Changelog R7 → R7.1 (review disposition)
 | # | Finding | Disposition |
 |---|---|---|
-| D1 | Allowance not bounded by physical free space; 4× not a proven bound | Admit only under min(remaining allowance, free − hard minimum − growth − outstanding reservations); per-route bounds measured in C12 ×2; check starts 2 GiB above the soft floor; unknown bound → refuse; C12 near-hard-sample case (§8.3) |
+| D1 | Allowance not bounded by physical free space; 4× not a proven bound | Admit only under min(remaining allowance, free − hard minimum − growth − outstanding reservations); per-route bounds measured in A-C12 ×2; check starts 2 GiB above the soft floor; unknown bound → refuse; A-C12 near-hard-sample case (§8.3) |
 
 ## Changelog R6 → R7 (review disposition)
 | # | Finding | Disposition |
 |---|---|---|
-| N1 | Recovery fence omitted facts and engine authorization | Recovery closes every §0 ordinary projection, incl. `/v1/me/orgs`, `/v1/orgs/{id}`, `/v1/engine/authorization`, even for pre-restore tokens; C9b checks them (§8.1) |
-| H1 | Delayed deactivation receipt clears a later activation | Activation ids; deactivation names and rechecks its predecessor under `acl_revision`; replay clears only the named activation; C9b interleaving (§2.1) |
-| R0-7 | Restore-point uncertainty | > 4 min uncertainty → stays off; C6 case (§4.3) |
-| D1 | Meter vs physical space | Shared DB counter, worst-case physical charge, sample-age deduction, refuse if headroom unknown; C12 case (§8.3) |
+| N1 | Recovery fence omitted facts and engine authorization | Recovery closes every §0 ordinary projection, incl. `/v1/me/orgs`, `/v1/orgs/{id}`, `/v1/engine/authorization`, even for pre-restore tokens; A-C9b checks them (§8.1) |
+| H1 | Delayed deactivation receipt clears a later activation | Activation ids; deactivation names and rechecks its predecessor under `acl_revision`; replay clears only the named activation; A-C9b interleaving (§2.1) |
+| R0-7 | Restore-point uncertainty | > 4 min uncertainty → stays off; A-C6 case (§4.3) |
+| D1 | Meter vs physical space | Shared DB counter, worst-case physical charge, sample-age deduction, refuse if headroom unknown; A-C12 case (§8.3) |
 
 ## Changelog R5 → R6 (review disposition)
 | # | Finding | Disposition |
 |---|---|---|
-| N1 | Ledger append before an uncertain commit | Two-phase ledger: `prepare` outside the lock, `commit` by the sequencer; activation counts from `prepare`, deactivation only from `commit`; recovery reads the whole ledger before serving any app; C9b cases (§2.1, §8.1 1b) |
-| R0-7 | Rotated client can't annotate; cut bounds | Current client may annotate any row of its app (annotation only); 15-min margin incl. clock/snapshot; `cut_incomplete` 409; C6 cases (§4.2, §4.3) |
-| D1 | Hold with healthy archive; allowance unbounded | Trigger = space not reclaimable in time (failure or hold); soft floor + 1 GiB metered allowance + hard minimum, all writes refused before it; C12 runs both cases (§8.3) |
+| N1 | Ledger append before an uncertain commit | Two-phase ledger: `prepare` outside the lock, `commit` by the sequencer; activation counts from `prepare`, deactivation only from `commit`; recovery reads the whole ledger before serving any app; A-C9b cases (§2.1, §8.1 1b) |
+| R0-7 | Rotated client can't annotate; cut bounds | Current client may annotate any row of its app (annotation only); 15-min margin incl. clock/snapshot; `cut_incomplete` 409; A-C6 cases (§4.2, §4.3) |
+| D1 | Hold with healthy archive; allowance unbounded | Trigger = space not reclaimable in time (failure or hold); soft floor + 1 GiB metered allowance + hard minimum, all writes refused before it; A-C12 runs both cases (§8.3) |
 | F1 | Marker written after use | OpenBao state machine `open → issued → completed`, positively initialized at install; credential inactive until CAS succeeds; ambiguity → split custody (§7) |
-| G1 | Cached allow after revocation | No cached allow: live read or deny/503; C12 negative (§8.3) |
-| G2 | C9 straddles phases | Split into C9a (A1) and C9b (A2); A3 keeps MCP's gate (§11, §12) |
+| G1 | Cached allow after revocation | No cached allow: live read or deny/503; A-C12 negative (§8.3) |
+| G2 | A-C9 straddles phases | Split into A-C9a (A1) and A-C9b (A2); A3 keeps MCP's gate (§11, §12) |
 
 ## Changelog R4 → R5 (review disposition)
 | # | Finding | Disposition |
 |---|---|---|
-| N1 | Restore from before activation reissues ordinary authority | Write-once gate ledger in R2, appended before commit; recovery re-gates from it before serving tokens/decisions; unreadable ledger keeps projections closed; C9 case (§2.1, §8.1 step 1b) |
-| N8 | Read-only isn't a fence; unobserved tail | Old primary stopped or network-isolated + backends terminated + proof no old session commits; archived prefix accepted after purge; provenance saved before clearing `seq`; watermark range when one survives, `audit.possible_loss` of unknown size always; C9 case with no watermark (§8.1) |
-| R0-7 | Restore window incomplete | Quiesce first; window starts 10 min before restore point (kit-checked app transaction timeout); all clients ever bound; 90-day stable cut; auth+app restore or unknown point → stays off; C6/C9 cases (§4.2, §4.3) |
-| D1 | Producers continue at high water | Free-space floor max(5 GiB, 10 %); at the floor evidence-producing writes fail closed, logout/revocation/read-only stay; C12 sustained-traffic pass (§8.3) |
+| N1 | Restore from before activation reissues ordinary authority | Write-once gate ledger in R2, appended before commit; recovery re-gates from it before serving tokens/decisions; unreadable ledger keeps projections closed; A-C9 case (§2.1, §8.1 step 1b) |
+| N8 | Read-only isn't a fence; unobserved tail | Old primary stopped or network-isolated + backends terminated + proof no old session commits; archived prefix accepted after purge; provenance saved before clearing `seq`; watermark range when one survives, `audit.possible_loss` of unknown size always; A-C9 case with no watermark (§8.1) |
+| R0-7 | Restore window incomplete | Quiesce first; window starts 10 min before restore point (kit-checked app transaction timeout); all clients ever bound; 90-day stable cut; auth+app restore or unknown point → stays off; A-C6/A-C9 cases (§4.2, §4.3) |
+| D1 | Producers continue at high water | Free-space floor max(5 GiB, 10 %); at the floor evidence-producing writes fail closed, logout/revocation/read-only stay; A-C12 sustained-traffic pass (§8.3) |
 | F1 | Zero-passkey count is not a one-time fence | `bootstrap_completed` in OpenBao, restore-independent; CLI refuses after it or if unreadable; rehearsal covers restore before first key (§7) |
 
 ## Changelog R3 → R4 (review disposition)
@@ -750,22 +844,22 @@ systems, no user-defined rules).
 | N1 | Old writers could re-register; app rollback | DB trigger keeps activated permissions out of `acl_permission` for every writer; §2 "ignore" corrected to "refuse"; every serving app revision covered or its entry points off (§2, §2.1) |
 | N4 | `transaction_timeout` on PG 16; wait vs hold | A2 requires PG 17+ with a boot check; explicit wait/total/statement bounds; explicit rollback + connection discard; writer-wait pass bound (§5.2) |
 | N6 | App enablement proof | `enable_app` purpose bound to app, client and binding revision; CLI path removed (§2.3, §7) |
-| N8 | Old history not fenced; prefix | Old pods scaled down, old primary stopped, DB password rotated before reopen; contiguous-prefix walk, divergent `seq` cleared, archive replay, `audit.unrecoverable` ranges; C9 cases (§8.1) |
+| N8 | Old history not fenced; prefix | Old pods scaled down, old primary stopped, DB password rotated before reopen; contiguous-prefix walk, divergent `seq` cleared, archive replay, `audit.unrecoverable` ranges; A-C9 cases (§8.1) |
 | N9 | WAL conflation; holds vs archive | Default "hop accepted"; "durable collector ingest" only for a tested persistent queue, never final delivery; holds survive archive replay (§8.3) |
 | R0-3 | Opt-out fence; quorum wording | `optin_generation(app, org)` shared by all actions; loosening wording explicit (§2, §2.2, §5.1) |
 | R0-7 | App restore | Dedup kept for backup retention; auth's consumed list is authoritative; `restore_uncertain` annotation never overwrites; action stays off until reconciled (§4.3) |
 | R0-8 | Server-only vs public | Machine routes are server-only, checked by the route diff (§2.3) |
 | R0-10 | Body / key bounds; "no work" | 16 KiB body cap before parsing, `request_key` ≤ 128; idle wake = one indexed lookup (§4.2, §5.3) |
-| D1 | Purge is not a bound | Hourly verified hot archive; 4 GiB high-water shedding order with named surviving operations; C12 headroom pass (§8.3) |
+| D1 | Purge is not a bound | Hourly verified hot archive; 4 GiB high-water shedding order with named surviving operations; A-C12 headroom pass (§8.3) |
 | E1 | No recovery after last passkey | Split-custody recovery issues one bound `recovery_enrol` code; bootstrap CLI only before any passkey exists; A2 off until rehearsed (§7) |
 | E2 | Outcome before consume | Pre-consume incompatibility rolls back and is recorded locally; the request expires or is cancelled (§4.3) |
 
 ## Changelog R2 → R3 (review disposition)
 | # | Finding | Disposition |
 |---|---|---|
-| N1 | Cutover enforcement | Conformance kit on the deployed app revision recorded as activation evidence; preconditions rechecked under the fence; activation **moves** the permission out of the ordinary catalog, so flag-off and older binaries deny; deactivation is a separate stepped-up change (§1, §2.1, C6, C7) |
+| N1 | Cutover enforcement | Conformance kit on the deployed app revision recorded as activation evidence; preconditions rechecked under the fence; activation **moves** the permission out of the ordinary catalog, so flag-off and older binaries deny; deactivation is a separate stepped-up change (§1, §2.1, A-C6, A-C7) |
 | N3 | Single generation vs two rows; handler revision | Generation pair stored and compared; scope relaxations count; handler revision checked at apply (§2, §4.3, §5.1, §5.2) |
-| N4 | Lock hold time | `statement_timeout`/`transaction_timeout`, quorum cap 4, single-row bumps with batch invalidation, C11 pass bounds (§5.2) |
+| N4 | Lock hold time | `statement_timeout`/`transaction_timeout`, quorum cap 4, single-row bumps with batch invalidation, A-C11 pass bounds (§5.2) |
 | N6 | Config proofs not bound | Purpose table binding subject, payload digest and revision; every privileged write spends its own proof (§7) |
 | N7 note | CLI grandfathering | `cli member` refuses `platform_approver` (§6) |
 | N8 | Restore fences too little | Recovery mode fences every pending/approved/consumed row, common-prefix seeding, archive replay, app reconciliation (§8.1) |
@@ -780,16 +874,16 @@ systems, no user-defined rules).
 | R0-12 | Sources; archive sequence | Pre-dispatch failures deferred; normalized/sanitized migration with scan; CONSOLE §4.3 amended to this `seq` (§8.1, §8.4) |
 | R0-13 | MCP floor, opt-in off, collection | Platform votes only in addition to MCP's org quorum; blocked when opt-in off; collection/status mapping kept (§9) |
 | R0-14 | Ingress; A1 normative patch | Ingress check before IP detections; CONSOLE patch before A1 (§12) |
-| D1 | Unbounded hot retention | 7 d / 2 GiB budget; verified-archive purge with `sink.lagging_range` and archive replay; C12 (§8.3) |
+| D1 | Unbounded hot retention | 7 d / 2 GiB budget; verified-archive purge with `sink.lagging_range` and archive replay; A-C12 (§8.3) |
 | D2 | Mermaid semicolon | Replaced with commas (§11) |
 
 ## Changelog R1 → R2 (review disposition)
 | # | Finding | Disposition |
 |---|---|---|
-| N1 | Manifest gating changed legacy behaviour; not atomic | Declarations are inert; platform activation per action with preview, §11.2 refusal, attestation, revision bump, ≤ 300 s token drain and rollback (§0, §2.1); one ordinary projection incl. facts/`pathCeiling` (§0, C1) |
+| N1 | Manifest gating changed legacy behaviour; not atomic | Declarations are inert; platform activation per action with preview, §11.2 refusal, attestation, revision bump, ≤ 300 s token drain and rollback (§0, §2.1); one ordinary projection incl. facts/`pathCeiling` (§0, A-C1) |
 | N2 | Consume lacked the requester session | Stored `(sub, sid, client, audience)` binding; consume requires a current token for the same `sid` (§4.2, §5.2) |
 | N3 | Tightening did not invalidate | Every decision-relevant change bumps app-wide generation; consume checks current policy quorum (§2, §5.2) |
-| N4 | Lock contention | Expensive work outside the lock; admission caps, `lock_timeout`, separate pool; C11 gate (§5.2) |
+| N4 | Lock contention | Expensive work outside the lock; admission caps, `lock_timeout`, separate pool; A-C11 gate (§5.2) |
 | N5 | Vote drift and approved expiry | Lost counted voter → `invalidated`; votes immutable; `approved → expired/invalidated`; worker covers approved rows (§5.1–5.3) |
 | N6 | Passkey plugin is not step-up | Custom WebAuthn ceremony via `@simplewebauthn/server`, decision-bound challenge row, plugin used for credential storage only, native sign-in disabled, enrolment rule (§7) |
 | N7 | Approver role vs catalog seed | Separate `PLATFORM_VOTING` set; catalog seeded from all code permissions; CONSOLE §0 / CONTRACT §3.6 amended (§6) |

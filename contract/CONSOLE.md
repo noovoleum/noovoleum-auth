@@ -220,16 +220,24 @@ Auth, oauth-provider or `/v1` route has no mapping.
 - Attempts that are denied or fail are separate event types and never imply a change happened. One
   `operation_id` ties an attempt to its result.
 - If the audit write fails, the privileged change fails. Sign-in still works while the external sink is
-  down (§4.4).
+  down, as long as database free space remains above the soft floor (§4.4).
 
 ### 4.3 Tamper evidence (C08)
-- **Append-only:** the app role has no UPDATE/DELETE grant, and a reject-mutation trigger backs that up.
+- **Append-only (amended by `APPROVALS.md` §8.1):** the app role has no UPDATE/DELETE grant, and a
+  reject-mutation trigger backs that up. On `audit_event` and `acl_audit`, the trigger raises for every
+  role on UPDATE, DELETE, or TRUNCATE. On `event_outbox`, a dedicated row-level trigger
+  (`noov_outbox_immutable`) admits only: (1) `BEFORE UPDATE` from the sequencer's database role setting
+  `seq` from NULL to a non-null value with every other column unchanged; and (2) `BEFORE DELETE` from
+  the separate archive role (for verified-archive hot-spool and retention purge). TRUNCATE and every
+  other UPDATE or DELETE raise, and sink cursors, holds, counters, and storage reservations live in
+  their own separate tables.
 - **Sequence (N13, amended by `APPROVALS.md` §8.1).** Producers insert into `event_outbox` with `seq`
   null in the same transaction as the change (database identity `id` gaps are allowed). A single
-  commit-safe sequencer running on the writable primary takes a transaction-level advisory lock, reads
-  committed unsequenced rows with a fresh snapshot (bounded batches ordered by `at, event_id`), and
-  assigns consecutive `seq` values from `outbox_counter` (never `nextval`). Gaps in `seq` are therefore
-  real, and they alert.
+  commit-safe sequencer running on the writable primary (under its dedicated sequencer database role)
+  takes a transaction-level advisory lock, reads committed unsequenced rows with a fresh snapshot
+  (bounded batches ordered by `at, event_id`), and assigns consecutive `seq` values from
+  `outbox_counter` (never `nextval`). Consumers rely on `seq` order only (`at` is not monotonic in
+  `seq`). Gaps in `seq` are therefore real, and they alert.
 - **Row digest:** SHA-256 over the RFC 8785 (JCS) canonical JSON of the full row, so anyone can
   recompute it.
 - **Hourly checkpoint:** `(epoch, seq range, row digest root)` plus count. It is signed by a signer

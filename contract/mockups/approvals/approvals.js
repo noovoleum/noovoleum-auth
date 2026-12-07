@@ -1,5 +1,5 @@
 "use strict";
-// Static mockup for noovoleum-auth approvals + audit (contract/APPROVALS.md R7.1). Synthetic data only, no network.
+// Static mockup for noovoleum-auth approvals + audit (contract/APPROVALS.md R7.2). Synthetic data only, no network.
 // Every screen state is a URL: <page>.html?state=<name>[&id=|as=|ev=|act=|decision=][&theme=dark].
 const HAS_DOM = typeof document !== "undefined";
 const params = new URLSearchParams(HAS_DOM ? location.search : "");
@@ -50,6 +50,7 @@ const PREVIEWS = {
 };
 // Keep "Rp 4.200" and station ids on one line: a no-break space and non-breaking hyphens.
 const nb = t => typeof t === "string" ? t.replace(/Rp /g, "Rp\u00a0").replace(/\b(NS-[A-Z]{2})-(\d{5})/g, "$1\u2011$2").replace(/NS-([A-Z]{2})\b/g, "NS\u2011$1").replace(/PB-(\d{4})-(\d{2})-(\d{4})/g, "PB\u2011$1\u2011$2\u2011$3") : t;
+// R7.2 (M2, §4.2, §5.1): submit carries title (1-120 chars plain text, app-derived from the frozen intent, labelled app-provided, purged with preview).
 const R = o => ({ votes: [], restore: false, ...o, title: nb(o.title || ""), preview: o.preview && o.preview.map(([k, v]) => [k, nb(v)]) });
 const REQUESTS = [
   R({ id: "apr_7q2k9m", perm: "appadmin:pricing:update", org: "nusantara", by: "agus", title: "Collection price at NS-JK-01042: Rp 4.200 to Rp 4.500", preview: PREVIEWS.price("NS-JK-01042 (Cilincing)", "4.200", "4.500", 312), at: "10:39", exp: 47, status: "pending", digest: "9c1f4e2b7a30d58e" }),
@@ -91,11 +92,11 @@ const EVENTS = [
   { seq: 1482391, at: "10:41:08", type: "approval.voted", cls: "approval", actor: "devi", org: "nusantara", subject: "approval:apr_2k7p4w", note: "Approve, platform bucket, step-up stp_71c0" },
   { seq: 1482388, at: "10:39:55", type: "approval.requested", cls: "approval", actor: "agus", org: "nusantara", subject: "approval:apr_7q2k9m", note: "appadmin:pricing:update, change, 1 platform vote" },
   { seq: 1482371, at: "10:31:20", type: "auth.login.failed", cls: "auth", actor: "", org: "bangchak", subject: "user:usr_4kq9", note: "Wrong password, 6th in 5 min for this account", pii: true },
-  { seq: 1482372, at: "10:31:21", type: "security.alert", cls: "security", actor: "", org: "bangchak", subject: "detection:failed_signin_burst", note: "Failed sign-in burst: 6 in 5 min for one account. Email and Discord notified" },
+  { seq: 1482372, at: "10:31:21", type: "security.alert", cls: "security", actor: "", org: "bangchak", subject: "detection:failed_signin_burst", note: "Failed sign-in burst: 6 in 5 min for one account. Email and Microsoft Teams notified" },
   { seq: 1482350, at: "10:22:47", type: "platform.staff_changed", cls: "platform", actor: "raisal", org: "noovoleum", subject: "member:fajar", note: "Granted platform_approver to Fajar Ramadhan, step-up stp_6a2e" },
-  { seq: 1482351, at: "10:22:48", type: "security.alert", cls: "security", actor: "", org: "noovoleum", subject: "detection:platform_role_grant", note: "Platform role granted: platform_approver. Email and Discord notified" },
+  { seq: 1482351, at: "10:22:48", type: "security.alert", cls: "security", actor: "", org: "noovoleum", subject: "detection:platform_role_grant", note: "Platform role granted: platform_approver. Email and Microsoft Teams notified" },
   { seq: 1482319, at: "10:05:02", type: "org.ceiling.updated", cls: "platform", actor: "raisal", org: "bangchak", subject: "org:bangchak", note: "Ceiling widened: +2 actions (warden:route:read, warden:offtake:schedule)" },
-  { seq: 1482320, at: "10:05:03", type: "security.alert", cls: "security", actor: "", org: "bangchak", subject: "detection:ceiling_widened", note: "Ceiling widened for Bangchak by 2 actions. Email and Discord notified" },
+  { seq: 1482320, at: "10:05:03", type: "security.alert", cls: "security", actor: "", org: "bangchak", subject: "detection:ceiling_widened", note: "Ceiling widened for Bangchak by 2 actions. Email and Microsoft Teams notified" },
   { seq: 1482297, at: "09:58:14", type: "approval.outcome", cls: "approval", actor: "", org: "nusantara", subject: "approval:apr_1c5e7h", note: "Applied, reported by ucollect AppAdmin client" },
   { seq: 1482296, at: "09:58:13", type: "approval.consumed", cls: "approval", actor: "", org: "nusantara", subject: "approval:apr_1c5e7h", note: "Single-use consume by ucollect AppAdmin client, live rechecks passed" },
   { seq: 1482240, at: "09:41:30", type: "approval.voted", cls: "approval", actor: "sari", org: "nusantara", subject: "approval:apr_3h8v1c", note: "Approve, org bucket, step-up stp_5d19" },
@@ -459,7 +460,7 @@ function auditSummary(s) {
   const healthy = s === "sink-held" ? 3 : s === "archive-failing" || s === "floor" || s === "recovery" ? 0 : 4;
   return `<section class="summary four" aria-label="Summary">${metric("Events, last 24 h", s === "recovery" ? "17 960" : "18 342", s === "recovery" ? "restored" : "", s === "recovery" ? "<b>Unverified</b> until the prefix walk ends" : s === "possible-loss" ? "<b>1 known gap</b> of 14, plus a window of unknown size" : "<b>0 gaps</b> in seq. Last checkpoint verified 10:00 WIB", s === "recovery" || s === "possible-loss" ? "warn" : "")}`
     + metric("Sinks delivering", healthy, "of 4", healthy === 4 ? "<b>Max lag 6 s</b>. Watchdog alerts at 10 min" : s === "sink-held" ? "<b>ClickStack held</b>, lag 9 min 12 s" : s === "recovery" ? "<b>Paused</b> by recovery mode" : "<b>Paused</b> by shedding stage 2", healthy === 4 ? "" : "warn")
-    + metric("Security alerts today", 3, "", "<b>Email and Discord</b>. 0 unacknowledged", "warn")
+    + metric("Security alerts today", 3, "", "<b>Email and Microsoft Teams</b>. 0 unacknowledged", "warn")
     + metric("Outbox", `${pct(stor, STORAGE.budget)}%`, "of 2 GiB budget", `<b>${gib(stor)}</b>. Purge from 2 GiB, shed at 4 GiB`, stor > STORAGE.high ? "danger" : stor > STORAGE.budget / 2 ? "warn" : "") + `</section>`;
 }
 function sinksPanel(s) {
@@ -475,7 +476,7 @@ function sinksPanel(s) {
 function detectionsPanel() {
   return `<section class="panel"><div class="panel-head"><h2>Detections</h2><p>One bounded query per minute each</p></div><ul class="rows">${DETECTIONS.map(([n, src, last, tone]) => `<li><span><b>${n}</b><span class="sub">${src}</span></span>${st(tone, last)}</li>`).join("")}</ul>`
     + `<div class="rows-head"><span>Recent security.alert</span><span>3</span></div><ul class="rows">${EVENTS.filter(e => e.type === "security.alert").map(e => `<li><span>${e.note.split(".")[0]}<span class="sub">${e.at} WIB · ${ORGS[e.org].name}</span></span><a class="link-button" href="${url("audit.html", { ev: e.seq })}">Open</a></li>`).join("")}</ul>`
-    + `<div class="panel-foot"><span>Channels: ${st("positive", "Email")} security@noovoleum.example · ${st("positive", "Discord")} auth-alerts</span></div></section>`;
+    + `<div class="panel-foot"><span>Channels: ${st("positive", "Email")} security@noovoleum.example · ${st("positive", "Teams")} auth-alerts</span></div></section>`;
 }
 function storagePanel(s) {
   const o = { "": 785, "sink-held": 801, "archive-failing": 4403, floor: 4710, recovery: 760, "possible-loss": 770 }[s];
