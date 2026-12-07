@@ -1,8 +1,10 @@
 import { type ReactNode } from "react"
 import { useQuery } from "@tanstack/react-query"
+import { KeyRound } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
+import { EmptyState } from "@/components/ui/empty-state"
 import { Skeleton } from "@/components/ui/skeleton"
 import { PageHeader, useMe } from "../shell"
 import { json } from "../directory-data"
@@ -84,20 +86,26 @@ export function SystemPage() {
             {refreshing && <p role="status" className="text-sm text-muted-foreground">Refreshing… eligibility shows once the current read settles.</p>}
             {me.systemManage && <p className="text-sm text-muted-foreground">Signing-key rotation runs from the operator CLI: <code className="whitespace-nowrap">cli key rotate</code></p>}
           </div>
-          <Card className="gap-0 py-0">
+          {query.data.keys.length ? <Card className="gap-0 py-0">
             <div className="hidden grid-cols-[5rem_minmax(14rem,1fr)_10rem_5rem_11rem] gap-3 border-b px-4 py-2 text-xs font-medium text-muted-foreground xl:grid">
               <span>Algorithm</span><span>Key ID</span><span>Not before</span><span>Age</span><span>Eligibility</span>
             </div>
             <ul aria-label="Signing keys" className="divide-y">
-              {query.data.keys.length ? query.data.keys.map((key) => <li key={key.kid} className="grid gap-3 px-4 py-3 text-sm xl:grid-cols-[5rem_minmax(14rem,1fr)_10rem_5rem_11rem] xl:items-center">
+              {query.data.keys.map((key) => <li key={key.kid} className="grid gap-3 px-4 py-3 text-sm xl:grid-cols-[5rem_minmax(14rem,1fr)_10rem_5rem_11rem] xl:items-center">
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Algorithm</span><span className="font-medium">{key.alg}</span></div>
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Key ID</span><span className="block font-mono text-xs [overflow-wrap:anywhere] xl:truncate">{key.kid}</span></div>
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Not before</span><span className="text-xs text-muted-foreground">{when(key.not_before)}</span></div>
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Age</span><span className="text-xs text-muted-foreground">{age(key.age_seconds)}</span></div>
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Eligibility</span>{refreshing ? <span className="text-muted-foreground">Checking…</span> : key.eligible === true ? <Badge variant="secondary">Eligible now</Badge> : key.eligible === false ? <Badge variant="outline">Published · not eligible yet</Badge> : unknown(null)}</div>
-              </li>) : <li className="px-4 py-3 text-sm text-muted-foreground">No signing keys are stored.</li>}
+              </li>)}
             </ul>
-          </Card>
+          </Card> : <EmptyState
+            headingLevel={3}
+            icon={KeyRound}
+            title="No signing keys stored"
+            description="Tokens cannot be signed until a platform operator provisions a signing key."
+            action={<Button variant="outline" className="pointer-coarse:h-11" disabled={refreshing} onClick={() => void query.refetch()}>{refreshing ? "Refreshing…" : "Refresh"}</Button>}
+          />}
         </section>
       </>}
     </>}

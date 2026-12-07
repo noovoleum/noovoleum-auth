@@ -182,6 +182,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(page.get_by_role("alert").filter(has_text="Could not load system state.")).to_be_visible()
                     expect(page.get_by_text("Eligible now", exact=True)).to_have_count(0)
 
+            # 4c. Empty signing keys: explains what is missing and offers Refresh (never a rotate button).
+            prev_keys = system["keys"]
+            system["keys"] = []
+            page.reload()
+            expect(page.get_by_role("heading", name="No signing keys stored", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name=re.compile("rotat", re.I))).to_have_count(0)
+            refresh_empty = page.get_by_role("button", name="Refresh", exact=True)
+            expect(refresh_empty).to_be_visible()
+            if phone:
+                assert refresh_empty.bounding_box()["height"] >= 44
+            system["keys"] = prev_keys
+            refresh_empty.click()
+            expect(page.get_by_text(RSA_KID, exact=True)).to_be_visible()
+
             # 5. Read without manage: the inventory without the CLI note; no read capability says so instead of exposing data.
             me["systemManage"] = False
             page.reload()

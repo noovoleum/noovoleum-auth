@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react"
 import { Link } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { MonitorSmartphone } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { EmptyState } from "@/components/ui/empty-state"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { toast } from "@/components/ui/toast"
 import { useIsMobile } from "@/hooks/use-mobile"
@@ -157,7 +159,17 @@ export function SessionsPage() {
     {ending && <EndSessionDialog initial={ending} close={() => setEnding(undefined)} />}
     {query.isPending ? <Card className="p-4 text-sm text-muted-foreground">Loading sessions…</Card>
       : query.isError ? <Card className="p-4 text-sm text-destructive">{query.error.message}</Card>
-      : !rows.length ? <Card className="p-4 text-sm text-muted-foreground">No live sessions.</Card>
+      : !rows.length ? <EmptyState
+        tone={after ? "no-results" : "empty"}
+        icon={MonitorSmartphone}
+        title={after ? "No more live sessions" : "No live sessions"}
+        description={after
+          ? "No active sessions remain on this page — return to the first page to review live sign-ins."
+          : "Active browser sessions and their OAuth app grants will appear here once people sign in."}
+        action={after
+          ? <Button variant="outline" className="pointer-coarse:h-11" onClick={() => setAfter("")}>First page</Button>
+          : <Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
+      />
       : mobile ? <div className="space-y-3">
         {rows.map((row) => <SessionCard key={row.id} row={row} pii={pii} canRevoke={!!me.sessionRevoke} userLink={!!me.userRead} onEnd={() => setEnding(row)} />)}
       </div> : <Card className="py-0">
@@ -185,7 +197,7 @@ export function SessionsPage() {
         </Table>
       </Card>}
     <div className="flex gap-2">
-      {after && <Button variant="outline" className="pointer-coarse:h-11" onClick={() => setAfter("")}>First page</Button>}
+      {after && !(query.isSuccess && !rows.length) && <Button variant="outline" className="pointer-coarse:h-11" onClick={() => setAfter("")}>First page</Button>}
       {query.data?.next && <Button variant="outline" className="pointer-coarse:h-11" onClick={() => setAfter(query.data!.next!)}>Next page</Button>}
     </div>
   </>
