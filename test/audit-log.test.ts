@@ -188,3 +188,10 @@ test("app.audience keeps HTTPS URLs with @ in path and drops emails or userinfo 
     ["[]", "user:one", "app.audience", JSON.stringify({ app: "partner-portal" })],
   ])
 })
+
+test("audit url fields refuse an address in the query string and an empty fragment", async () => {
+  const calls: unknown[][] = []
+  const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
+  await writeAudit(db, "user:one", "app.audience", { app: "partner-portal", before: "https://api.example/x?contact=devi@example.com", after: "https://api.example/api#" })
+  expect(calls[0]![3]).toBe(JSON.stringify({ app: "partner-portal" }))
+})
