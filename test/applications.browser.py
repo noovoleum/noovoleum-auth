@@ -121,7 +121,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             assert payload == {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"]}
                             apps["partner-portal"]["agent_clients"][0].update(payload)
                             return r.fulfill(json={"ok": True})
-                        apps[app].update(payload)
+                        apps[app].update({k: v for k, v in payload.items() if k != "display_name"})
+                        if "display_name" in payload:
+                            apps[app]["display_name_override"] = payload["display_name"]
+                            apps[app]["display_name"] = payload["display_name"] or ("Partner Portal" if app == "partner-portal" else app)
                         if "scopes" in payload:
                             apps[app]["scopes"] = ["openid", "offline_access", *payload["scopes"]]
                         return r.fulfill(json={"ok": True})
@@ -440,6 +443,31 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Client secret", exact=True)).to_have_count(0)
             expect(page.get_by_role("heading", name="Branding", exact=True)).to_be_visible()
             shot("client-management")
+            aud_input = page.get_by_label("API audience", exact=True)
+            expect(aud_input).to_have_value("https://api.partner-portal.example")
+            expect(page.get_by_text("Changing it breaks tokens and agent clients issued for the old audience; re-provision agent clients after.", exact=False)).to_be_visible()
+            expect(page.get_by_text("5 min", exact=False)).to_be_visible()
+            save_changes = page.get_by_role("button", name="Save changes", exact=True)
+            if width < 800:
+                assert aud_input.bounding_box()["height"] >= 44
+                assert save_changes.bounding_box()["height"] >= 44
+            aud_input.fill("https://api.partner-portal.noovoleum.example")
+            save_changes = page.get_by_role("button", name="Save changes", exact=True)
+            n = len(writes)
+            aud_btn_before = save_changes.bounding_box()
+            save_changes.click()  # changing the audience requires a full hold
+            expect(page.get_by_role("status").filter(has_text="Hold to confirm")).to_be_visible()
+            assert save_changes.bounding_box() == aud_btn_before, (save_changes.bounding_box(), aud_btn_before)
+            page.wait_for_timeout(1400)
+            assert len(writes) == n, writes[n:]
+            aud_input.press("Enter")
+            page.wait_for_timeout(150)
+            assert len(writes) == n, writes[n:]
+            hold(save_changes)
+            expect(page.get_by_text("https://api.partner-portal.noovoleum.example", exact=True)).to_be_visible()
+            assert writes[-1] == ("PATCH", "partner-portal", {"display_name": None, "launch_url": None, "audience": "https://api.partner-portal.noovoleum.example"}), writes[-1]
+            dismiss_toasts()
+            shot("app-audience")
             page.get_by_role("button", name="Upload icon", exact=True).scroll_into_view_if_needed()
             shot("client-branding")
             icon_input = page.get_by_label("App icon", exact=True)
@@ -773,6 +801,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("link", name="Register application", exact=True)).to_have_count(0)
             expect(page.get_by_text("Platform owner", exact=True)).to_have_count(0)
             shot("applications-viewer")
+            page.goto(origin + "/applications/clients/partner-portal")
+            expect(page.get_by_text("https://api.partner-portal.noovoleum.example", exact=True)).to_be_visible()
+            expect(page.get_by_label("API audience", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Save changes", exact=True)).to_have_count(0)
             page.goto(origin + "/applications/clients/partner-portal/oauth")
             expect(credentials.get_by_text("Two secrets are currently valid.", exact=False)).to_be_visible()
             for label in ("Rotate secret", "Revoke previous secret", "Copy secret"):

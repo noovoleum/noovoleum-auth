@@ -707,7 +707,7 @@ export async function engine(r: Request) {
         }
         return transaction(async (c) => {
           if (!await platform(s.userId,c,r.method==="GET")) return err(403,"forbidden")
-          const a = (await c.query(`select client_id from acl_app where app=$1 for update`,[app])).rows[0]
+          const a = (await c.query<{ client_id: string | null; audience: string }>(`select client_id,audience from acl_app where app=$1 for update`,[app])).rows[0]
           if (r.method === "POST" && !p[2]) {
             if (a) return err(409,"conflict")
             return reply(await provisionApp(c,s.userId,app,b),201)
@@ -723,7 +723,29 @@ export async function engine(r: Request) {
             return reply(secret ? { client_secret:secret } : { ok:true })
           }
           if (r.method === "PATCH" && !p[2]) {
-            if (Object.keys(b).some((k) => !["disabled","redirects","registry_url","launch_url","display_name","scopes"].includes(k))) return err(400,"invalid_request")
+            if (Object.keys(b).some((k) => !["disabled","redirects","registry_url","launch_url","display_name","scopes","audience"].includes(k))) return err(400,"invalid_request")
+            if ("audience" in b) {
+              if (!a.client_id) return err(404,"not_found")
+              const aud = safeURL(b.audience)
+              if (new URL(aud).origin === new URL(issuer).origin) return err(400,"invalid_audience")
+              if (aud !== a.audience) {
+                if ((await c.query(`select 1 from acl_app where audience=$1 and app<>$2`,[aud,app])).rowCount) return err(409,"conflict")
+                const resource = (await c.query<{ disabled: boolean | null }>(`select disabled from "oauthResource" where identifier=$1 for update`,[aud])).rows[0]
+                // Reuse explicitly configured application resources, never silently adopt a disabled resource.
+                if (resource?.disabled) return err(409,"resource_disabled")
+                await c.query(`insert into "oauthResource"(id,identifier,name,disabled,"dpopBoundAccessTokensRequired","policyVersion","createdAt","updatedAt") values($1,$2,$3,false,false,1,now(),now()) on conflict(identifier) do update set "updatedAt"=now() where not coalesce("oauthResource".disabled,false)`,[randomUUID(),aud,app])
+                const linked = !!(await c.query(`select 1 from "oauthClientResource" where "clientId"=$1 and "resourceId"=$2`,[a.client_id,aud])).rowCount
+                if (linked) {
+                  await c.query(`delete from "oauthClientResource" where "clientId"=$1 and "resourceId"=$2`,[a.client_id,a.audience])
+                } else {
+                  const repointed = await c.query(`update "oauthClientResource" set "resourceId"=$3 where "clientId"=$1 and "resourceId"=$2`,[a.client_id,a.audience,aud])
+                  if (!repointed.rowCount) await c.query(`insert into "oauthClientResource"(id,"clientId","resourceId","createdAt") values($1,$2,$3,now())`,[randomUUID(),a.client_id,aud])
+                }
+                await c.query(`delete from "oauthClientResource" l using "oauthClient" cl where l."clientId"=cl."clientId" and cl.metadata->>'noovAgentClient'=$1 and l."resourceId"=$2`,[app,a.audience])
+                await c.query(`update acl_app set audience=$2,updated_at=now() where app=$1`,[app,aud])
+                await writeAudit(c,`user:${s.userId}`,"app.audience",{ app, before: a.audience, after: aud })
+              }
+            }
             if ("display_name" in b) {
               const name: unknown = b.display_name
               if (name !== null && (typeof name !== "string" || !name.trim() || name.length>100 || /[\u0000-\u001f\u007f]/.test(name))) return err(400,"invalid_display_name")

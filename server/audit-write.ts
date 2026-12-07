@@ -20,6 +20,13 @@ const bool = (v: unknown) => typeof v === "boolean" ? v : undefined
 const count = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0 ? v : undefined
 const instant = (v: unknown) => text(v) && /^\d{4}-\d{2}-\d{2}T\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(v) ? v : undefined
 const status = (v: unknown) => v === "active" || v === "suspended" || v === "pending" || v === "removed" ? v : undefined
+const url = (v: unknown) => {
+  if (!text(v) || v.length > 2048 || v.includes("@")) return undefined
+  try {
+    const u = new URL(v)
+    return u.protocol === "https:" && !u.username && !u.password && !u.hash ? v : undefined
+  } catch { return undefined }
+}
 
 type Field = (v: unknown) => unknown
 const member = { orgId: id, userId: id, role: identifier, via: (v: unknown) => v === "invitation" || v === "leave" ? v : undefined }
@@ -48,6 +55,7 @@ const fields = {
   "session.end_failed": session,
   "settings.updated": { key: (v: unknown) => v === "signin.sso_email_domains" ? v : undefined, before: list, after: list },
   register: catalog,
+  "app.audience": { app: id, before: url, after: url },
   "app.custom_permissions": { ...catalog, custom_permissions: custom },
   "registry.pull": registry,
   "registry.pull_error": { app: id, error: identifier },

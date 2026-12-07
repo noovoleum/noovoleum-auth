@@ -89,7 +89,7 @@ Ground rules:
 | 4 | **Users**: search, memberships, last sign-in, MFA, status | `auth:user:read` | invite, send reset link (never set a password), ban/unban, soft-delete / restore (`auth:user:manage`) | platform only |
 | 5 | **User detail**: memberships, sessions, linked IdPs, that user's audit | `auth:user:read` | revoke sessions, remove from org, change role per org | platform only |
 | 6 | **Platform staff**: members, platform roles, owners, pending approvals | `auth:platform:read` | add/remove staff, change role (`auth:platform.staff:manage`); owner changes (`platform_owner` only) | platform only |
-| 7 | **Apps & clients**: catalog + which roles use each permission, tombstones, OAuth clients (redirect URIs, registration policy, first-party, contract majors, last used) | `auth:app:read` | create/disable client, rotate secret (shown once), edit redirect URIs, set registration policy (`auth:app:manage`) | platform only |
+| 7 | **Apps & clients**: catalog + which roles use each permission, tombstones, OAuth clients (redirect URIs, API audience, registration policy, first-party, contract majors, last used) | `auth:app:read` | create/disable client, rotate secret (shown once), edit redirect URIs, edit API audience (breaks tokens and agent clients issued for the old audience; already-minted access tokens stay valid until expiry, ≤ 5 min; re-provision agent clients after), set registration policy (`auth:app:manage`) | platform only |
 | 8 | **Sessions**: browser sessions + the OAuth grants (apps) hanging off each, residual token lifetime, back-channel delivery state (C14) | `auth:session:read` | Platform only: end session (ends all its app grants; the affected apps are shown before confirming), revoke one shared app grant (`auth:session:revoke`) | platform: all. Org admin: "revoke this org's app access" for a member, which writes a per-user/org/app revocation record that issuance, refresh, overflow and decisions all honour. It never touches the shared refresh token or session, and shows the remaining token lifetime (≤ 300 s). No IP/UA without `auth:audit.pii:read` (N15, R3-M4) |
 | 9 | **Audit log**: filters on time, actor, org (+ descendants), app, action, outcome, IP | `auth:audit:read` | export (`auth:audit:export`, step-up; exports are audited) | platform: all. Org admin: only events whose `org_path` **as stored at write time** is within their current subtree; never user-level events; a re-parent never reveals events from before the move (N15). IP/email masked unless `auth:audit.pii:read` |
 | 10 | **Security settings**: password + MFA policy (platform / per org), lifetimes, email domains, rate limits, IdP connections, impersonation switch | `auth:settings:read` | edit (`auth:settings:manage`, step-up, before/after audited) | platform only |
@@ -104,7 +104,7 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
   end and bulk revoke, delete/restore org or user, re-parent, ceilings on pool orgs,
   ceilings on partner orgs, setting or clearing `pending_review`, registration-policy changes,
   security settings, signing-key rotation requests, sink changes, audit export, client creation and secret rotation, redirect-URI
-  edits, impersonation start, recovery.
+  and API-audience edits, impersonation start, recovery.
 - **What step-up means:** an authenticator code or an emailed code, entered in the action itself and bound to the
   session. No password, and no step-up token that outlives the request.
   - Refreshing the session does not reset the clock, and neither does impersonation or a "remember this
@@ -192,7 +192,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 | Users | `user.created\|updated\|banned\|unbanned\|deleted\|restored` |
 | Orgs | `org.created\|renamed\|reparented\|status_changed\|deleted\|restored`, `org.ceiling.updated` |
 | Members / roles | `member.added\|removed\|role_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
-| Apps / clients | `app.registered\|permission_removed\|permission_restored`, `client.created\|updated\|secret_rotated\|disabled` |
+| Apps / clients | `app.registered\|audience\|permission_removed\|permission_restored`, `client.created\|updated\|secret_rotated\|disabled` |
 | Platform | `platform.staff_changed`, `platform.owner_change_requested\|approved`, `recovery.enabled\|used`, `settings.updated`, `key.rotated`, `key_rotation.requested`, `key_rotation.completed`, `key_rotation.failed`, `impersonation.enabled\|started\|ended` |
 | Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed`, `audit.pii_erased`, `audit.split` (the one-way PII split of historical rows, `{ rows }`), `audit.unknown` (an unknown event name in production) |
 

@@ -79,6 +79,21 @@ const appError = (e: unknown, fallback: string) => e instanceof AppRequestError 
   ? "You no longer have permission for this action."
   : fallback
 
+const detailError = (e: unknown, fallback: string) => {
+  if (e instanceof AppRequestError) {
+    if (e.code === "invalid_audience") return "Use an API audience on a different origin from the issuer."
+    if (e.code === "invalid_url") return "Enter a valid HTTPS URL without credentials or a fragment."
+    if (e.code === "resource_disabled") return "This API resource is disabled."
+    if (e.code === "conflict") return "Another application already uses this API audience."
+  }
+  return appError(e, fallback)
+}
+
+const httpsUrl = (value: string) => {
+  try { const url = new URL(value); return value.length <= 2048 && url.protocol === "https:" && !url.username && !url.password && !value.includes("#") && !/\s|\\/.test(value) }
+  catch { return false }
+}
+
 function LoadFailure({ error, message, retry }: { error: unknown; message: string; retry: () => void }) {
   if (error instanceof AppRequestError) {
     if (error.status === 401 || error.status === 403) return <p role="alert" className="text-sm">You don’t have permission to view applications.</p>
@@ -221,6 +236,61 @@ function ProviderEndpoints() {
   </dl>
 }
 
+function OverviewEditForm({ client, locked, save, setError }: {
+  client: Client; locked: boolean; save: (body: unknown) => Promise<void>; setError: (message: string) => void
+}) {
+  const id = useId()
+  const formRef = useRef<HTMLFormElement>(null)
+  const [audience, setAudience] = useState(client.audience)
+  const trimmedAudience = audience.trim()
+  const audienceChanged = trimmedAudience !== client.audience
+  function submit() {
+    const form = formRef.current
+    if (!form) return
+    const data = new FormData(form)
+    const nextAudience = String(data.get("audience") ?? "").trim()
+    if (!httpsUrl(nextAudience)) {
+      setError("Enter a valid HTTPS API audience without credentials or a fragment.")
+      return
+    }
+    return save({
+      display_name: String(data.get("display_name") ?? "").trim() || null,
+      launch_url: String(data.get("launch_url") ?? "").trim() || null,
+      audience: nextAudience,
+    })
+  }
+  function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (audienceChanged) return // changing API audience goes through the hold button only
+    void submit()
+  }
+  return <form ref={formRef} className="space-y-3" onSubmit={onSubmit} onChange={() => setError("")}>
+    <fieldset disabled={locked} className="space-y-3">
+      <div className="space-y-1">
+        <Label htmlFor={`${id}-display-name`}>Display name</Label>
+        <Input id={`${id}-display-name`} name="display_name" maxLength={100} className={touch} defaultValue={client.display_name_override ?? ""} placeholder={client.display_name ?? client.app} />
+      </div>
+      <div className="space-y-1">
+        <Label htmlFor={`${id}-launch-url`}>Launch URL</Label>
+        <Input id={`${id}-launch-url`} name="launch_url" type="url" maxLength={2048} className={touch} defaultValue={client.launch_url ?? ""} placeholder="https://app.example" />
+        <p className="text-xs text-muted-foreground">Leave the name blank for the manifest name. A launch link does not grant access.</p>
+      </div>
+      <div className="space-y-1">
+        <Label htmlFor={`${id}-audience`}>API audience</Label>
+        <Input id={`${id}-audience`} name="audience" type="url" required maxLength={2048} className={touch} value={audience} onChange={(e) => { setAudience(e.target.value); setError("") }} aria-describedby={`${id}-audience-help`} />
+        <p id={`${id}-audience-help`} className="text-xs text-muted-foreground">Changing it breaks tokens and agent clients issued for the old audience; re-provision agent clients after. Access tokens already minted for the old audience stay valid until they expire (5 min).</p>
+      </div>
+      <div className={audienceChanged ? "pb-5" : undefined}>
+        {audienceChanged
+          ? <ConfirmButton key={JSON.stringify([client.audience, trimmedAudience])} mode="hold" destructive size="sm" className={touch} disabled={locked} label="Save changes"
+              description="Changing the API audience breaks tokens and agent clients issued for the old audience; re-provision agent clients after."
+              onConfirm={submit} />
+          : <Button size="sm" className={touch}>Save changes</Button>}
+      </div>
+    </fieldset>
+  </form>
+}
+
 function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { section: "overview" | "oauth"; client: Client; canEdit: boolean; stale: boolean; pauseDetail: (paused: boolean) => void }) {
   const cache = useQueryClient()
   const id = useId()
@@ -245,7 +315,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { se
       await Promise.all([cache.invalidateQueries({ queryKey: registryKey }), cache.invalidateQueries({ queryKey: ["app-overview"] })])
     } catch (e) {
       pauseDetail(false)
-      setError(appError(e, "Could not confirm the change. Check the current client details before trying again."))
+      setError(detailError(e, "Could not confirm the change. Check the current client details before trying again."))
       void cache.invalidateQueries({ queryKey: registryKey })
     } finally { pending.current = false; setBusy(false) }
   }
@@ -284,15 +354,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { se
     {section === "overview" && <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-branding`}>
       <h2 id={`${id}-branding`} className="font-semibold">Branding</h2>
       <div className="flex min-w-0 items-center gap-3">{client.has_icon ? <img src={`${engineUrl(client.app)}/icon${iconRevision ? `?v=${iconRevision}` : ""}`} alt="" className="size-10 rounded object-contain" /> : <AppIcon appId={client.app} className="size-10" />}<span className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{client.display_name ?? client.app}</span></div>
-      {canEdit ? <><form key={`${client.display_name_override}:${client.launch_url}`} className="space-y-3" onSubmit={(e) => {
-        e.preventDefault(); const data = new FormData(e.currentTarget)
-        void save({display_name: String(data.get("display_name")).trim() || null, launch_url: String(data.get("launch_url")).trim() || null})
-      }}><fieldset disabled={locked} className="space-y-3">
-        <label className="block text-sm font-medium">Display name<Input name="display_name" maxLength={100} defaultValue={client.display_name_override ?? ""} placeholder={client.display_name ?? client.app} /></label>
-        <label className="block text-sm font-medium">Launch URL<Input name="launch_url" type="url" maxLength={2048} defaultValue={client.launch_url ?? ""} placeholder="https://app.example" /></label>
-        <p className="text-xs text-muted-foreground">Leave the name blank for the manifest name. A launch link does not grant access.</p>
-        <Button size="sm" className={touch}>Save branding</Button>
-      </fieldset></form>
+      {canEdit ? <><OverviewEditForm key={`${client.display_name_override}:${client.launch_url}:${client.audience}`} client={client} locked={locked} save={save} setError={setError} />
       <form className="space-y-2 border-t pt-3" onSubmit={(e) => {
         e.preventDefault(); const file = new FormData(e.currentTarget).get("icon")
         if (!(file instanceof File) || !file.size || file.size > 256*1024) { setError("Choose a PNG of at most 256 KiB."); return }
@@ -321,10 +383,6 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { se
 }
 
 const redirectLines = (field: FormDataEntryValue | null) => String(field ?? "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
-const httpsUrl = (value: string) => {
-  try { const url = new URL(value); return value.length <= 2048 && url.protocol === "https:" && !url.username && !url.password && !value.includes("#") && !/\s|\\/.test(value) }
-  catch { return false }
-}
 const checkRedirects = (uris: string[]) => uris.length > 32 ? "Enter at most 32 redirect URIs." : uris.some((uri) => !httpsUrl(uri))
   ? "Use exact HTTPS URLs without credentials or fragments, one per line." : undefined
 
