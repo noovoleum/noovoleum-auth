@@ -388,7 +388,7 @@ the issuer is identical everywhere.
    machine scopes `apps:register` and `decisions`. The secret is shown once. A platform admin may
    change the API audience later from the Applications page (under step-up); changing it re-points
    the app's client binding, drops old-audience bindings for its agent clients (which must be
-   re-provisioned), and leaves already-minted access tokens valid until they expire (≤ 5 min).
+   re-provisioned), and leaves already-minted access tokens valid until they expire (default 5 min).
 2. The app's operator stores the credential as deployment secrets (§8.6). Nothing else is configured
    by hand: the app pushes its own permission list on deploy.
 3. Secret rotation: a client can hold two active secrets, so the new one is deployed before the old one
@@ -405,7 +405,7 @@ the issuer is identical everywhere.
    register app B. Tokens carrying `orgs` or `sid` are rejected.
 2. **Audience.** A platform admin sets `audience` when the app is created and may later change it
    on the Applications page (re-pointing the app's client binding and dropping old-audience bindings
-   for its agent clients; already-minted access tokens stay valid until expiry, ≤ 5 min). The
+   for its agent clients; already-minted access tokens stay valid until they expire (default 5 min)). The
    audience is not part of the PUT body.
    Creating or changing a client/app binding MUST validate that the app's audience is exactly the
    client's linked OAuth resource and that the binding is unique; mismatches fail before activation.
