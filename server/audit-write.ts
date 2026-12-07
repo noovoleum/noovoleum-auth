@@ -6,6 +6,7 @@ const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v ===
 const text = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 4096 && !/[\p{Cc}\p{Cs}]/u.test(v)
 const address = (v: string) => v.includes("@") ? "email" : isIP(v) ? "ip" : undefined
 const identifier = (v: unknown) => text(v) && v.length <= 128 && /^[A-Za-z0-9._:*,-]+$/.test(v) && isAuditIdentifier(v) ? v : undefined
+export const auditIdentifier = (v: unknown) => text(v) && !address(v) ? identifier(v) : undefined
 const id = (v: unknown) => text(v) && /^[A-Za-z0-9_-]+$/.test(v) ? v : undefined
 const emailAddress = (v: unknown) => text(v) && /^[^\s@]+@[^\s@]+$/.test(v) ? v : undefined
 const list = (v: unknown) => Array.isArray(v) ? v.flatMap((x) => identifier(x) ?? []) : undefined
@@ -52,6 +53,9 @@ const fields = {
   "registry.pull_error": { app: id, error: identifier },
   "registry.apply": { ...catalog, ...registry, unchanged: bool },
   "audit.exported": { scope: (v: unknown) => v === "org" || v === "system" ? v : undefined, orgId: id, from: instant, to: instant, actionSet: bool, actorSet: bool, qSet: bool, rows: count },
+  "key_rotation.requested": { requestId: id, alg: identifier },
+  "key_rotation.completed": { requestId: id, alg: identifier, kid: id },
+  "key_rotation.failed": { requestId: id, alg: identifier, error: identifier },
   "audit.pii_erased": { userId: id, scope: (v: unknown) => v === "unlinked_email" ? v : undefined, auditIds: idList, rows: count, truncated: bool },
   "audit.split": { rows: count },
 } satisfies Record<string, Record<string, Field>>

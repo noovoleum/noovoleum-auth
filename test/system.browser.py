@@ -2,7 +2,7 @@
 
 Deep-links /system/system at desktop and phone widths, light and dark. Covers capability gating, public-only
 key metadata, fail-closed unknown state (missing fields, failed and held reads), the manage-only CLI rotation note,
-and the 1024 px layout with the sidebar expanded. Screenshots are synthetic-fixture renders.
+rotation-request states, and the 1024 px layout with the sidebar expanded. Screenshots are synthetic-fixture renders.
 """
 import json
 import os
@@ -57,7 +57,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             me = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": True}, "orgs": [],
                   "platformOwner": True, "systemRead": True, "systemManage": True, "mfaEnabled": True, "authenticator": True}
             system = {"image_sha": IMAGE, "migration_version": 1, "checked_at": "2026-12-02T12:00:00Z",
-                      "keys": [key("ES256", ES_KID, True, 90000), key("RS256", RSA_KID, False, 3600)]}
+                      "keys": [key("ES256", ES_KID, True, 90000), key("RS256", RSA_KID, False, 3600)],
+                      "rotation_requests": [
+                          {"id": "req-pending", "requester": "user-pending", "alg": "ES256", "created_at": "2026-12-02T11:00:00Z",
+                           "state": "pending", "done_at": None, "failed_at": None, "error": None, "kid": None},
+                          {"id": "req-done", "requester": "user-done", "alg": "RS256", "created_at": "2026-12-01T10:00:00Z",
+                           "state": "done", "done_at": "2026-12-01T10:05:00Z", "failed_at": None, "error": None, "kid": RSA_KID},
+                          {"id": "req-failed", "requester": "user-failed", "alg": "ES256", "created_at": "2026-11-30T09:00:00Z",
+                           "state": "failed", "done_at": None, "failed_at": "2026-11-30T09:05:00Z", "error": "Error", "kid": None},
+                      ]}
             mode = {"next": "ok"}  # ok | fail | hold
             held = []
 
@@ -109,13 +117,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("noov_schema_version table", exact=True)).to_be_visible()
             expect(page.get_by_text(IMAGE, exact=True)).to_be_visible()
             expect(page.get_by_text("Private key material never leaves the server.", exact=False)).to_be_visible()
-            for text in ("ES256", "RS256", ES_KID, RSA_KID, "Eligible now", "Published · not eligible yet", "25 hours", "1 hour"):
+            key_inventory = page.get_by_role("list", name="Signing keys")
+            for text in ("ES256", "RS256"):
+                expect(key_inventory.get_by_text(text, exact=True).first).to_be_visible()
+            expect(key_inventory.get_by_text(RSA_KID, exact=True)).to_be_visible()
+            for text in (ES_KID, "Eligible now", "Published · not eligible yet", "25 hours", "1 hour"):
                 expect(page.get_by_text(text, exact=True).first).to_be_visible()
             assert "private_jwk" not in page.locator("body").inner_text()
-            # Read-only page: no write control anywhere; the manage-capable operator is pointed at the CLI instead.
-            expect(page.get_by_role("button", name=re.compile("rotat", re.I))).to_have_count(0)
-            expect(page.get_by_text("Signing-key rotation runs from the operator CLI:", exact=False)).to_be_visible()
-            expect(page.get_by_text("cli key rotate", exact=True)).to_be_visible()
+            # Manage capability: choose an algorithm and open the step-up dialog; requests never write a key directly.
+            expect(page.get_by_label("Requested algorithm")).to_be_visible()
+            expect(page.get_by_role("button", name="Request rotation", exact=True)).to_be_visible()
+            expect(page.get_by_text("cli key rotate --requests", exact=True)).to_be_visible()
+            for text in ("Rotation requests", "Pending", "Done", "Failed", "Waiting for operator", "user-pending", "user-done", "user-failed"):
+                expect(page.get_by_text(text, exact=True).first).to_be_visible()
+            page.get_by_role("button", name="Request rotation", exact=True).click()
+            expect(page.get_by_role("heading", name="Request ES256 key rotation", exact=True)).to_be_visible()
+            expect(page.get_by_text("Create an audited request. The operator CLI publishes the key when it processes the request. The key can sign 24 hours after publication.", exact=True)).to_be_visible()
+            expect(page.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Cancel", exact=True).click()
+            expect(page.get_by_role("heading", name="Request ES256 key rotation", exact=True)).to_have_count(0)
             if width == 1024:
                 expect(page.locator("[data-slot=sidebar]").first).to_have_attribute("data-state", "expanded")
             shot("system-page")
@@ -144,7 +164,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert retry.bounding_box()["height"] >= 44, retry.bounding_box()
             shot("system-error")
             retry.click()
-            expect(page.get_by_text(RSA_KID, exact=True)).to_be_visible()
+            expect(key_inventory.get_by_text(RSA_KID, exact=True)).to_be_visible()
             expect(alert).to_have_count(0)
 
             # 4. Loading: a skeleton and zero key rows while the read is held.
@@ -181,13 +201,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     request.fulfill(status=503, content_type="application/problem+json", body=json.dumps({"code": "unavailable", "detail": "unavailable"}))
                     expect(page.get_by_role("alert").filter(has_text="Could not load system state.")).to_be_visible()
                     expect(page.get_by_text("Eligible now", exact=True)).to_have_count(0)
-
-            # 4c. Empty signing keys: explains what is missing and offers Refresh (never a rotate button).
+            # 4c. Empty signing keys: explains what is missing and offers Refresh; the only rotate-named control is the
+            # request (step-up, audited), never a button that rotates a key itself.
             prev_keys = system["keys"]
             system["keys"] = []
             page.reload()
             expect(page.get_by_role("heading", name="No signing keys stored", exact=True)).to_be_visible()
-            expect(page.get_by_role("button", name=re.compile("rotat", re.I))).to_have_count(0)
+            shot("keys-empty")
+            rotate_named = page.get_by_role("button", name=re.compile("rotat", re.I))
+            expect(rotate_named).to_have_count(1)
+            expect(rotate_named).to_have_text("Request rotation")
             refresh_empty = page.get_by_role("button", name="Refresh", exact=True)
             expect(refresh_empty).to_be_visible()
             if phone:
@@ -196,11 +219,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             refresh_empty.click()
             expect(page.get_by_text(RSA_KID, exact=True)).to_be_visible()
 
-            # 5. Read without manage: the inventory without the CLI note; no read capability says so instead of exposing data.
+            # 5. Read without manage: the inventory and request state stay visible, without the CLI note and without the write
+            # control; no read capability says so instead of exposing data.
             me["systemManage"] = False
             page.reload()
-            expect(page.get_by_text(RSA_KID, exact=True)).to_be_visible()
-            expect(page.get_by_text("Signing-key rotation runs from the operator CLI:", exact=False)).to_have_count(0)
+            expect(key_inventory.get_by_text(RSA_KID, exact=True)).to_be_visible()
+            expect(page.get_by_text("Pending", exact=True).first).to_be_visible()
+            expect(page.get_by_role("button", name="Request rotation", exact=True)).to_have_count(0)
+            expect(page.get_by_text("cli key rotate --requests", exact=True)).to_be_visible()
             me["systemRead"] = False
             page.reload()
             expect(page.get_by_role("alert").filter(has_text="You don’t have permission to view system state.")).to_be_visible()

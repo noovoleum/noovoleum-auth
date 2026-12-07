@@ -93,7 +93,7 @@ Ground rules:
 | 8 | **Sessions**: browser sessions + the OAuth grants (apps) hanging off each, residual token lifetime, back-channel delivery state (C14) | `auth:session:read` | Platform only: end session (ends all its app grants; the affected apps are shown before confirming), revoke one shared app grant (`auth:session:revoke`) | platform: all. Org admin: "revoke this org's app access" for a member, which writes a per-user/org/app revocation record that issuance, refresh, overflow and decisions all honour. It never touches the shared refresh token or session, and shows the remaining token lifetime (≤ 300 s). No IP/UA without `auth:audit.pii:read` (N15, R3-M4) |
 | 9 | **Audit log**: filters on time, actor, org (+ descendants), app, action, outcome, IP | `auth:audit:read` | export (`auth:audit:export`, step-up; exports are audited) | platform: all. Org admin: only events whose `org_path` **as stored at write time** is within their current subtree; never user-level events; a re-parent never reveals events from before the move (N15). IP/email masked unless `auth:audit.pii:read` |
 | 10 | **Security settings**: password + MFA policy (platform / per org), lifetimes, email domains, rate limits, IdP connections, impersonation switch | `auth:settings:read` | edit (`auth:settings:manage`, step-up, before/after audited) | platform only |
-| 11 | **System**: signing keys (`not_before`, age, next rotation), version/migrations, webhook endpoints + delivery log, audit sink and archive status, last checkpoint verification | `auth:system:read` | schedule key rotation (`not_before = now + 24 h`, contract §4.2), retry webhook, test sink (`auth:system:manage`, step-up). Key rotation is deferred: it runs from the operator CLI (`cli key rotate`) as the owner role, because the runtime role must not write signing keys (JWKS publishes every stored row). Console rotation needs an owner-materialised design (an audited request that `cli`/migrate turns into a key) in a follow-up | platform only |
+| 11 | **System**: signing keys (`not_before`, age, next rotation), version/migrations, webhook endpoints + delivery log, audit sink and archive status, last checkpoint verification | `auth:system:read` | request key rotation (`not_before = now + 24 h`, contract §4.2), retry webhook, test sink (`auth:system:manage`, step-up). A console rotation request writes only an audited pending row; it never writes a signing key. An operator runs `cli key rotate --requests` as the owner/migration role to publish the key and mark the row done or failed, because the runtime role must not write signing keys (JWKS publishes every stored row). The System page lists pending, done and failed requests. A scheduled owner job is not part of this flow | platform only |
 
 Every page shows where each value comes from and when it was last checked (database, sink cursor,
 checkpoint job, key adapter). A page shows "unknown", never green, when its source is unreachable (C15).
@@ -102,8 +102,8 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
 
 - **Step-up actions:** owner changes, adding/removing staff and staff role changes, ban/unban, session
   end and bulk revoke, delete/restore org or user, re-parent, ceilings on pool orgs,
-  ceilings on partner orgs, setting or clearing `pending_review`, registration-policy changes, signing keys,
-  security settings, sink changes, audit export, client creation and secret rotation, redirect-URI
+  ceilings on partner orgs, setting or clearing `pending_review`, registration-policy changes,
+  security settings, signing-key rotation requests, sink changes, audit export, client creation and secret rotation, redirect-URI
   edits, impersonation start, recovery.
 - **What step-up means:** an authenticator code or an emailed code, entered in the action itself and bound to the
   session. No password, and no step-up token that outlives the request.
@@ -193,7 +193,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 | Orgs | `org.created\|renamed\|reparented\|status_changed\|deleted\|restored`, `org.ceiling.updated` |
 | Members / roles | `member.added\|removed\|role_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
 | Apps / clients | `app.registered\|permission_removed\|permission_restored`, `client.created\|updated\|secret_rotated\|disabled` |
-| Platform | `platform.staff_changed`, `platform.owner_change_requested\|approved`, `recovery.enabled\|used`, `settings.updated`, `key.rotated`, `impersonation.enabled\|started\|ended` |
+| Platform | `platform.staff_changed`, `platform.owner_change_requested\|approved`, `recovery.enabled\|used`, `settings.updated`, `key.rotated`, `key_rotation.requested`, `key_rotation.completed`, `key_rotation.failed`, `impersonation.enabled\|started\|ended` |
 | Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed`, `audit.pii_erased`, `audit.split` (the one-way PII split of historical rows, `{ rows }`), `audit.unknown` (an unknown event name in production) |
 
 ### 4.2 Correctness (C07, N11)

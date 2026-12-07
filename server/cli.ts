@@ -6,7 +6,7 @@
 //   cli org <slug> <name> <owner-email> [--platform | --parent <slug>] [--kind <kind>] | cli member <org-slug> <email> <role>
 //   cli ceiling <org-slug> <json> | cli role-scope <org-slug> <role> org|subtree
 //   cli audit erase --user <id> | --email <addr>   (owner DB role; legal holds block erasure)
-//   cli key rotate [--alg ES256|RS256] [delaySeconds>=86400 | --force <n>]
+//   cli key rotate [--alg ES256|RS256] [delaySeconds>=86400 | --force <n>] | cli key rotate --requests
 import { once } from "node:events"
 import { randomUUID } from "node:crypto"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
@@ -17,6 +17,7 @@ import { asActor, pool } from "./db.ts"
 import { migrate, loadCatalog, setCeiling, setPlatformOrg, requireRestrictedRole, ORG_KINDS, assertPlatformOwners, platformOrgId, roleTokens } from "./acl.ts"
 import { eraseAuditPii, eraseAuditPiiByEmail, writeAudit } from "./audit-write.ts"
 import { addKey, migrateKeys, origin } from "./keys.ts"
+import { serveOldestKeyRotationRequest } from "./key-rotation-requests.ts"
 import { hashSecret } from "./guards.ts"
 import { provisionAppFromCLI } from "./engine.ts"
 import { prepareInstallation, sendOwnerInvite, SetupError } from "./bootstrap-owner.ts"
@@ -126,12 +127,18 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
       console.log(secret ? JSON.stringify({client_secret:secret}) : "ok")
     } catch(e) { await c.query("rollback"); throw e } finally { c.release() }
   } else if (cmd === "key" && a[0] === "rotate") {
-    // §4.2: publish now, sign from not_before (default 24 h). OIDC-PARITY §2.1: --alg ES256 (default) | RS256.
-    const force = a.includes("--force"), alg = a.includes("--alg") ? flag("--alg")[0] : "ES256"
-    if (alg !== "ES256" && alg !== "RS256") throw new Error("key rotate: --alg must be ES256 or RS256")
-    const n = Number(a.filter((x, i) => x !== "--force" && x !== "--alg" && a[i - 1] !== "--alg")[1] ?? 86400)
-    if (n < 86400 && !force) throw new Error("key rotate: delay < 86400 s breaks 'published >= 24 h before first use'; pass --force")
-    console.log(await addKey(n, alg))
+    if (a.includes("--requests")) {
+      if (a.length !== 2 || a[1] !== "--requests") throw new Error("usage: cli key rotate --requests")
+      const served = await serveOldestKeyRotationRequest()
+      console.log(!served.served ? "no pending requests" : served.state === "done" ? served.kid : served.error)
+    } else {
+      // §4.2: publish now, sign from not_before (default 24 h). OIDC-PARITY §2.1: --alg ES256 (default) | RS256.
+      const force = a.includes("--force"), alg = a.includes("--alg") ? flag("--alg")[0] : "ES256"
+      if (alg !== "ES256" && alg !== "RS256") throw new Error("key rotate: --alg must be ES256 or RS256")
+      const n = Number(a.filter((x, i) => x !== "--force" && x !== "--alg" && a[i - 1] !== "--alg")[1] ?? 86400)
+      if (n < 86400 && !force) throw new Error("key rotate: delay < 86400 s breaks 'published >= 24 h before first use'; pass --force")
+      console.log(await addKey(n, alg))
+    }
   } else if (cmd === "org") {
     // §3.1/§3.4: kind + parent are platform-path writes (input: false). Default kind: platform org = platform, else partner.
     const platform = a.includes("--platform"), parentSlug = flag("--parent")[0], kind = flag("--kind")[0] ?? (platform ? "platform" : "partner")
@@ -201,6 +208,6 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
     if (pid !== id) throw new Error(`platform org already pinned: ${pid}`)
     console.log(pid) // idempotent for the same org
   } else {
-    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling | audit erase --user <id> | audit erase --email <addr>")
+    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | key rotate | key rotate --requests | org | member | ceiling | audit erase --user <id> | audit erase --email <addr>")
   }
 }).finally(() => pool.end())
