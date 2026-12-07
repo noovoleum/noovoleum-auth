@@ -1,0 +1,196 @@
+"""System page against the built SPA with synthetic HTTP fixtures (no live accounts or secrets).
+
+Deep-links /system/system at desktop and phone widths, light and dark. Covers capability gating, public-only
+key metadata, fail-closed unknown state (missing fields, failed and held reads), the manage-only CLI rotation note,
+and the 1024 px layout with the sidebar expanded. Screenshots are synthetic-fixture renders.
+"""
+import json
+import os
+import re
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+
+class Site(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if not Path(urlsplit(self.path).path).suffix:
+            self.path = "/index.html"
+        return super().do_GET()
+
+    def log_message(self, *_):
+        pass
+
+
+web = Path(os.environ.get("AUTH_WEB", "dist/web")).resolve()
+assert (web / "index.html").is_file(), "Build the Auth web bundle first"
+screenshots = os.environ.get("AUTH_SCREENSHOTS")
+if screenshots:
+    Path(screenshots).mkdir(parents=True, exist_ok=True)
+
+ISSUER = "https://auth.noovoleum.example/api/auth"
+IMAGE = "sha256:" + "f3e5" * 16
+ES_KID = "2b7f1516-1b2a-4c9d-9e8f-001122334455"
+RSA_KID = "6f9619ff-8b86-d011-b42d-00cf4fc964ff"
+
+
+def key(alg, kid, eligible, age_seconds):
+    return {"alg": alg, "kid": kid, "not_before": "2026-12-01T12:00:00Z" if eligible else "2026-12-03T12:00:00Z",
+            "created_at": "2026-11-30T12:00:00Z", "age_seconds": age_seconds, "eligible": eligible}
+
+
+with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
+    Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    with sync_playwright() as pw, pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH")) as browser:
+        for width, theme in [(1440, "light"), (1440, "dark"), (1024, "light"), (1024, "dark"), (390, "light"), (390, "dark")]:
+            phone = width < 800
+            context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
+            page = context.new_page()
+            page.set_default_timeout(5000)
+            page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
+            errors = []
+            page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
+            me = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": True}, "orgs": [],
+                  "platformOwner": True, "systemRead": True, "systemManage": True, "mfaEnabled": True, "authenticator": True}
+            system = {"image_sha": IMAGE, "migration_version": 1, "checked_at": "2026-12-02T12:00:00Z",
+                      "keys": [key("ES256", ES_KID, True, 90000), key("RS256", RSA_KID, False, 3600)]}
+            mode = {"next": "ok"}  # ok | fail | hold
+            held = []
+
+            def fixture(pattern, body, status=200):
+                page.route(pattern, lambda r: r.fulfill(status=status, json=body))
+
+            fixture("**/api/auth/**", None)
+            page.route("**/v1/me", lambda r: r.fulfill(json=me))
+            fixture("**/v1/me/apps", [])
+            fixture("**/v1/me/apps/overview", [])
+            fixture("**/v1/meta", {"issuer": ISSUER, "sso": False, "ssoProvider": "authentik", "emailCode": True,
+                                    "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
+            fixture("**/v1/setup", {"code": "not_found"}, 404)
+
+            def engine_system(r):
+                if mode["next"] == "fail":
+                    mode["next"] = "ok"
+                    return r.fulfill(status=503, content_type="application/problem+json", body=json.dumps({"code": "unavailable", "detail": "unavailable"}))
+                if mode["next"] == "hold":
+                    return held.append(r)
+                return r.fulfill(json=system)
+
+            page.route("**/v1/engine/system", engine_system)
+            page.route("**/v1/engine/system/**", lambda r: r.fulfill(status=404, json={"code": "not_found"}))
+
+            def shot(name):
+                page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
+                # F11: every key row's content stays inside the card at every width.
+                spill = page.evaluate("""() => { const card = document.querySelector('ul[aria-label="Signing keys"]')?.parentElement
+                    if (!card) return []; const edge = card.getBoundingClientRect().right
+                    return [...card.querySelectorAll('li *')].map(e => e.getBoundingClientRect().right - edge).filter(d => d > 0.5) }""")
+                assert not spill, f"{name}: key row overflows its card by {max(spill)}px"
+                if screenshots:
+                    # Full height without full_page=True: that resets the mobile emulation and drops pointer: coarse.
+                    page.set_viewport_size({"width": width, "height": max(900, page.evaluate("document.documentElement.scrollHeight"))})
+                    page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled")
+                    page.set_viewport_size({"width": width, "height": 900})
+                    assert page.evaluate("matchMedia('(pointer: coarse)').matches") == phone, f"{name}: pointer emulation changed"
+
+            page.clock.install()  # time flows; lets case 4b make the read stale and refetch it on reconnect
+            if phone:
+                assert page.evaluate("matchMedia('(pointer: coarse)').matches"), "phone run must emulate a coarse pointer"
+
+            # 1. Read state: algorithm, kid, not-before, age and eligibility are visible; build facts name their sources.
+            page.goto(origin + "/system/system")
+            expect(page.get_by_role("heading", name="System", exact=True)).to_be_visible()
+            expect(page.get_by_text("IMAGE_SHA, GIT_SHA or SOURCE_SHA environment", exact=True)).to_be_visible()
+            expect(page.get_by_text("noov_schema_version table", exact=True)).to_be_visible()
+            expect(page.get_by_text(IMAGE, exact=True)).to_be_visible()
+            expect(page.get_by_text("Private key material never leaves the server.", exact=False)).to_be_visible()
+            for text in ("ES256", "RS256", ES_KID, RSA_KID, "Eligible now", "Published · not eligible yet", "25 hours", "1 hour"):
+                expect(page.get_by_text(text, exact=True).first).to_be_visible()
+            assert "private_jwk" not in page.locator("body").inner_text()
+            # Read-only page: no write control anywhere; the manage-capable operator is pointed at the CLI instead.
+            expect(page.get_by_role("button", name=re.compile("rotat", re.I))).to_have_count(0)
+            expect(page.get_by_text("Signing-key rotation runs from the operator CLI:", exact=False)).to_be_visible()
+            expect(page.get_by_text("cli key rotate", exact=True)).to_be_visible()
+            if width == 1024:
+                expect(page.locator("[data-slot=sidebar]").first).to_have_attribute("data-state", "expanded")
+            shot("system-page")
+
+            # 2. Missing fields read Unknown, never "NaN days", a blank or an eligibility claim.
+            system["image_sha"] = None
+            del system["migration_version"]
+            system["keys"] = [{k: v for k, v in key("ES256", ES_KID, True, 90000).items() if k not in ("age_seconds", "eligible", "not_before")}]
+            page.reload()
+            expect(page.get_by_text(ES_KID, exact=True)).to_be_visible()
+            text = page.locator("main").inner_text()
+            assert "NaN" not in text and "Eligible now" not in text and "not eligible yet" not in text, text
+            assert "Invalid Date" not in text, text
+            expect(page.get_by_text("Unknown", exact=True)).to_have_count(5)  # image SHA, migration version, not before, age, eligibility
+            shot("system-unknown")
+
+            # 3. Failed read: the error and Retry only (44 px on phone); Retry recovers.
+            system.update({"image_sha": IMAGE, "migration_version": 1, "keys": [key("ES256", ES_KID, True, 90000), key("RS256", RSA_KID, False, 3600)]})
+            mode["next"] = "fail"
+            page.reload()
+            alert = page.get_by_role("alert").filter(has_text="Could not load system state.")
+            expect(alert).to_be_visible()
+            expect(page.get_by_text(ES_KID, exact=True)).to_have_count(0)
+            retry = alert.get_by_role("button", name="Retry", exact=True)
+            if phone:
+                assert retry.bounding_box()["height"] >= 44, retry.bounding_box()
+            shot("system-error")
+            retry.click()
+            expect(page.get_by_text(RSA_KID, exact=True)).to_be_visible()
+            expect(alert).to_have_count(0)
+
+            # 4. Loading: a skeleton and zero key rows while the read is held.
+            mode["next"] = "hold"
+            page.reload()
+            expect(page.get_by_label("Loading system state")).to_be_visible()
+            expect(page.get_by_role("list", name="Signing keys")).to_have_count(0)
+            expect(page.get_by_text(ES_KID, exact=True)).to_have_count(0)
+            mode["next"] = "ok"
+            for r in held:
+                r.fulfill(json=system)
+            expect(page.get_by_text(ES_KID, exact=True)).to_be_visible()
+
+            # 4b. A background refresh of a settled read claims no eligibility until it settles; a failed one shows the error.
+            expect(page.get_by_text("Eligible now", exact=True)).to_be_visible()
+            for outcome in ("ok", "fail"):
+                mode["next"] = "hold"
+                page.clock.fast_forward("00:31")  # past the 30 s staleTime; reconnecting refetches stale reads
+                context.set_offline(True)
+                context.set_offline(False)
+                expect(page.get_by_role("status").filter(has_text="Refreshing")).to_be_visible()
+                expect(page.get_by_text(ES_KID, exact=True)).to_be_visible()
+                expect(page.get_by_text("Eligible now", exact=True)).to_have_count(0)
+                expect(page.get_by_text("Published · not eligible yet", exact=True)).to_have_count(0)
+                if outcome == "ok":
+                    shot("system-refreshing")
+                mode["next"] = "ok"
+                request = held.pop()
+                if outcome == "ok":
+                    request.fulfill(json=system)
+                    expect(page.get_by_text("Eligible now", exact=True)).to_be_visible()
+                    expect(page.get_by_role("status").filter(has_text="Refreshing")).to_have_count(0)
+                else:
+                    request.fulfill(status=503, content_type="application/problem+json", body=json.dumps({"code": "unavailable", "detail": "unavailable"}))
+                    expect(page.get_by_role("alert").filter(has_text="Could not load system state.")).to_be_visible()
+                    expect(page.get_by_text("Eligible now", exact=True)).to_have_count(0)
+
+            # 5. Read without manage: the inventory without the CLI note; no read capability says so instead of exposing data.
+            me["systemManage"] = False
+            page.reload()
+            expect(page.get_by_text(RSA_KID, exact=True)).to_be_visible()
+            expect(page.get_by_text("Signing-key rotation runs from the operator CLI:", exact=False)).to_have_count(0)
+            me["systemRead"] = False
+            page.reload()
+            expect(page.get_by_role("alert").filter(has_text="You don’t have permission to view system state.")).to_be_visible()
+            expect(page.get_by_text(RSA_KID, exact=True)).to_have_count(0)
+
+            assert not errors, errors
+            context.close()

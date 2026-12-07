@@ -1,0 +1,108 @@
+/* Sign-in v2 mockup. Cardless, Cloudflare-style single column on base.css tokens. Static, no network. */
+.page{min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:40px 24px}
+.col{width:100%;max-width:368px;display:flex;flex-direction:column;gap:16px}
+.mark{width:28px;height:36px;align-self:center;fill:var(--primary)}
+.title{text-align:center;display:flex;flex-direction:column;gap:6px;margin-bottom:8px}
+.title h1{font-size:22px;line-height:30px;font-weight:600;letter-spacing:-.01em}
+.title p{font-size:14px;color:var(--muted-foreground);text-wrap:balance}
+.btn{height:42px;font-weight:500;font-size:14px;border-color:color-mix(in oklab,var(--muted-foreground) 60%,transparent)}
+.btn.primary{height:42px;font-weight:600}
+.btn svg{width:18px;height:18px;flex:none}
+.btn .st{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.social{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+.social .btn{padding:0 8px}
+.or{display:flex;align-items:center;gap:14px;font-size:13px;color:var(--muted-foreground);margin:4px 0}
+.or:before,.or:after{content:"";flex:1;border-top:1px solid color-mix(in oklab,var(--muted-foreground) 35%,transparent)}
+.field{gap:8px}
+.input{height:42px;padding:0 12px;border-color:color-mix(in oklab,var(--muted-foreground) 60%,transparent)}
+.input.focus{border-color:var(--ring);box-shadow:0 0 0 3px color-mix(in oklab,var(--ring) 25%,transparent)}
+.pw{position:relative}.pw .input{padding-right:40px}
+.pw .eye{position:absolute;right:6px;top:6px;width:30px;height:30px;display:grid;place-items:center;border:0;background:none;border-radius:6px;color:var(--muted-foreground);cursor:pointer}
+.pw .eye:focus-visible{outline:2px solid var(--ring,var(--primary));outline-offset:1px}
+.pw .eye svg{width:18px;height:18px}
+.cb{width:16px;height:16px;margin:0;accent-color:var(--primary)}
+.label-row{display:flex;justify-content:space-between;align-items:baseline}
+.label-row a{font-size:13px;color:var(--muted-foreground)}
+.check{font-size:14px;align-items:flex-start;margin:2px 0}.check .cb{margin-top:2px;flex:none}
+.check .box{margin:0}
+.links{display:flex;flex-direction:column;align-items:center;gap:10px;font-size:14px;margin-top:8px}
+.links a{color:var(--muted-foreground);text-align:center}
+.links .strong{color:var(--foreground);font-weight:600;text-decoration:none}
+.legal{text-align:center;font-size:12px;color:var(--muted-foreground);margin-top:20px;text-wrap:balance}
+.note{display:flex;gap:10px;padding:12px;border-radius:var(--radius);background:var(--muted);font-size:13px;line-height:1.5}
+.note svg{width:16px;height:16px;margin-top:2px;flex:none;color:var(--muted-foreground)}
+.note.warn{background:color-mix(in oklab,var(--tone-warning) 10%,transparent)}
+.note.warn svg{color:var(--tone-warning)}
+.note.err{background:color-mix(in oklab,var(--destructive) 10%,transparent)}
+.note.err svg{color:var(--destructive)}
+.note.ok svg{color:var(--primary)}
+.note b{font-weight:600}
+.profile{display:flex;align-items:center;gap:12px;padding:12px 14px;border:1px solid var(--border);border-radius:var(--radius);text-align:left;background:transparent;color:inherit;font:inherit;width:100%;cursor:pointer}
+.profile:hover{background:var(--accent)}
+.profile .av{width:40px;height:40px;border-radius:999px;display:grid;place-items:center;font-weight:600;font-size:14px;flex:none;background:color-mix(in oklab,var(--primary) 18%,var(--muted));color:var(--foreground)}
+.profile .who{border:0;padding:0;min-width:0;flex:1;display:block}
+.profile .who b{display:block;font-weight:600}
+.profile .who span{display:block;font-size:13px;color:var(--muted-foreground);overflow-wrap:anywhere}
+.chip{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 8px;border-radius:999px;background:var(--muted);font-size:12px;color:var(--muted-foreground);white-space:nowrap}
+.chip svg{width:13px;height:13px}
+.chev{width:18px;height:18px;color:var(--muted-foreground);flex:none}
+.ident{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:var(--radius);background:var(--muted)}
+.ident .av{width:36px;height:36px;border-radius:999px;display:grid;place-items:center;font-weight:600;font-size:13px;flex:none;background:color-mix(in oklab,var(--primary) 18%,var(--card))}
+.ident .who{border:0;padding:0;flex:1;min-width:0;display:block}
+.ident .who b{display:block;font-weight:600}
+.ident .who span{display:block;font-size:13px;color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ident a{font-size:13px;white-space:nowrap}
+.profile[aria-disabled=true]{cursor:default}
+.profile[aria-disabled=true] .chip{opacity:.8}
+.me{display:flex;align-items:center;gap:10px;justify-content:center;font-size:14px}
+.me .av{width:28px;height:28px;font-size:12px}
+.code{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
+.code .input{text-align:center;font:600 18px/1 ui-monospace,SFMono-Regular,Menlo,monospace;padding:0}
+.spin{width:28px;height:28px;border-radius:999px;border:3px solid var(--border);border-top-color:var(--primary);align-self:center}
+.center{text-align:center}
+.small-btn{height:36px;font-size:13px}
+@media (max-width:420px){.page{padding:28px 16px;justify-content:flex-start}.social .btn{font-size:13px;gap:6px}.social .btn svg{width:16px;height:16px}}
+
+/* r6: email-OTP layout, segmented Email|Phone, OTP slots, Cloudflare-style saved row */
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+.seg{display:grid;grid-template-columns:1fr 1fr;padding:3px;border-radius:calc(var(--radius) - 1px);background:var(--muted);gap:3px}
+.seg button{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:34px;border:0;border-radius:calc(var(--radius) - 3px);background:transparent;color:var(--muted-foreground);font:500 14px/1 inherit;cursor:pointer}
+.seg button svg{width:15px;height:15px}
+.seg button[aria-selected=true]{background:var(--card);color:var(--foreground);box-shadow:0 1px 2px rgb(0 0 0/.12),0 0 0 1px var(--border)}
+.tel{display:grid;grid-template-columns:104px 1fr;gap:8px}
+.btn.sso{border-color:color-mix(in oklab,var(--primary) 55%,transparent)}
+.foot{display:flex;flex-direction:column;align-items:center;gap:10px;font-size:14px;margin-top:6px;text-align:center;text-wrap:balance}
+.foot a{color:var(--muted-foreground)}
+.foot .strong{color:var(--foreground);font-weight:600;text-decoration:none}
+.setup{text-align:center;font-size:13px;margin-top:8px;padding-top:14px;border-top:1px solid var(--border)}
+.setup a{color:var(--primary);font-weight:600;text-decoration:none}
+.otp{display:flex;align-items:center;justify-content:center;gap:10px}
+.otp .grp{display:flex}
+.otp .slot{width:52px;height:56px;display:grid;place-items:center;border:1px solid color-mix(in oklab,var(--muted-foreground) 55%,transparent);margin-left:-1px;font:600 22px/1 ui-monospace,SFMono-Regular,Menlo,monospace;position:relative;background:var(--background)}
+.otp .grp .slot:first-child{border-radius:calc(var(--radius) - 2px) 0 0 calc(var(--radius) - 2px);margin-left:0}
+.otp .grp .slot:last-child{border-radius:0 calc(var(--radius) - 2px) calc(var(--radius) - 2px) 0}
+.otp .slot.active{z-index:1;border-color:var(--ring);box-shadow:0 0 0 3px color-mix(in oklab,var(--ring) 25%,transparent)}
+.otp .caret{width:1.5px;height:24px;background:var(--foreground)}
+.otp .dash{width:10px;height:2px;border-radius:2px;background:var(--muted-foreground)}
+.row{display:flex;align-items:center;gap:10px;width:100%;height:46px;padding:0 14px 0 16px;border:1px solid color-mix(in oklab,var(--muted-foreground) 40%,transparent);border-radius:calc(var(--radius) - 2px);background:transparent;color:inherit;font:500 14px/1 inherit;cursor:pointer;text-align:left}
+.row:hover{background:var(--accent)}
+.row.tall{height:auto;padding:12px 14px}
+.row .ic{width:16px;height:16px;flex:none;color:var(--muted-foreground)}
+.row .em{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .go{width:16px;height:16px;flex:none;color:var(--muted-foreground)}
+.row .av{width:36px;height:36px;border-radius:999px;display:grid;place-items:center;font:600 13px/1 inherit;flex:none;background:color-mix(in oklab,var(--primary) 18%,var(--muted))}
+.row .who{flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:4px;border:0;padding:0;text-align:left}
+.row .who b{font-weight:600}
+.row .who span{font-size:13px;font-weight:400;color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.badge{margin-left:auto;display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 9px;border-radius:999px;font:500 12px/1 inherit;white-space:nowrap;flex:none;background:color-mix(in oklab,var(--primary) 14%,transparent);color:var(--primary)}
+.badge svg{width:12px;height:12px}
+.plain{display:flex;align-items:center;justify-content:center;height:42px;border-radius:calc(var(--radius) - 2px);font-weight:600;font-size:14px;color:var(--foreground);text-decoration:none}.plain:hover{background:var(--accent)}
+.list{display:flex;flex-direction:column;gap:8px}
+.btn.ghost.danger-text{color:var(--destructive);height:38px}
+.btn.ghost.danger-text svg{width:15px;height:15px}
+@media (max-width:420px){.otp .slot{width:42px;height:50px}}
+.otp .slot.active{z-index:2}
+.nowrap{white-space:nowrap}
+.wait{color:var(--muted-foreground);text-decoration:none;cursor:default;opacity:.7}
+.dark .seg button[aria-selected=true]{background:color-mix(in oklab,var(--foreground) 14%,var(--muted))}
+.row .go{color:var(--foreground)}

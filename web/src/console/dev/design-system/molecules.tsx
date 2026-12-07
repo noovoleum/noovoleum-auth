@@ -1,6 +1,6 @@
 import { useState } from "react"
 import type { FormEvent, MouseEvent as ReactMouseEvent } from "react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import {
   Building2, Fuel, Inbox, Loader2, Minus, Plus, Search, SearchX, ServerCrash, ShieldCheck, Trash2,
   TrendingDown, TrendingUp, Undo2, UserPlus, Users, X,
@@ -31,6 +31,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
 } from "@/components/ui/alert-dialog"
 import { cn } from "@/lib/utils"
+import { ConfirmButton } from "../../confirm"
 import { Kbd, MEMBERS, Page, Spec, STATIONS, StatusBadge } from "./shared"
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
@@ -186,7 +187,7 @@ function InviteForm() {
           <FieldLabel htmlFor="inv-email">Email</FieldLabel>
           <Input id="inv-email" type="email" placeholder="budi@nusantara.test" value={email} aria-invalid={!!errors.email}
             onChange={(e) => setEmail(e.target.value)} />
-          {errors.email ? <FieldError>{errors.email}</FieldError> : <FieldDescription>Try raisal@noovoleum.com to see the duplicate check.</FieldDescription>}
+          {errors.email ? <FieldError>{errors.email}</FieldError> : <FieldDescription>Try ari@staff.example to see the duplicate check.</FieldDescription>}
         </Field>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field data-invalid={!!errors.org}>
@@ -241,7 +242,7 @@ function LoginForm() {
       <FieldGroup className="gap-4">
         <Field>
           <FieldLabel htmlFor="lf-email">Email</FieldLabel>
-          <Input id="lf-email" name="email" type="email" defaultValue="devi@noovoleum.com" required />
+          <Input id="lf-email" name="email" type="email" defaultValue="dina@staff.example" required />
         </Field>
         <Field>
           <div className="flex items-center justify-between">
@@ -578,7 +579,7 @@ export function ToastRecipesPage() {
       title: "Undo action", when: "Reversible change — prefer over confirm",
       run: () => toast("Station unassigned", {
         description: "SW-JK-00419 removed from Devi's route.",
-        action: { label: "Undo", onClick: () => toast.success("Route restored", { description: "SW-JK-00419 is back on Devi's route R-07." }) },
+        action: { label: "Undo", onAction: () => toast.success("Route restored", { description: "SW-JK-00419 is back on Devi's route R-07." }) },
       }),
     },
     {
@@ -587,17 +588,15 @@ export function ToastRecipesPage() {
         loading: "Creating OAuth client…",
         success: (id) => `Created ${id}`,
         error: "Client creation failed",
-        description: "Warden · Noovoleum · scopes openid nexus:box",
-      }),
+      }, { description: "Warden · Noovoleum · scopes openid nexus:box" }),
     },
     {
       title: "Failure with retry", when: "Background job failed, user can retry",
       run: () => {
         const retry = () => toast.promise(wait(1000), {
           loading: "Retrying sync…", success: "Telemetry synced", error: "Still failing",
-          description: "SW-BK-00207 · Bangchak",
-        })
-        toast.error("Telemetry sync failed", { description: "SW-BK-00207 timed out after 30s.", action: { label: "Retry", onClick: retry } })
+        }, { description: "SW-BK-00207 · Bangchak" })
+        toast.error("Telemetry sync failed", { description: "SW-BK-00207 timed out after 30s.", action: { label: "Retry", onAction: retry } })
       },
     },
     {
@@ -605,7 +604,7 @@ export function ToastRecipesPage() {
       run: () => toast.warning("Signing key expires in 7 days", {
         description: "Raisal must run the owner rotation.",
         duration: Infinity,
-        cancel: { label: "Dismiss", onClick: () => undefined },
+        cancel: { label: "Dismiss", onCancel: () => undefined },
       }),
     },
     {
@@ -618,13 +617,13 @@ export function ToastRecipesPage() {
     },
     {
       title: "Batched result", when: "Bulk action with partial failure",
-      run: () => toast.warning("4 of 6 invites sent", { description: "2 skipped: raisal@noovoleum.com, devi@noovoleum.com already members." }),
+      run: () => toast.warning("4 of 6 invites sent", { description: "2 skipped: ari@staff.example, dina@staff.example already members." }),
     },
   ]
   const fireAll = () => TOAST_TYPES.forEach((t, i) => setTimeout(t.fire, i * 160))
   return (
     <Page title="Toast recipes" description="Toasts report what just happened. Never put a form error, a permanent state, or the only copy of an id in a toast."
-      composes={["sonner toast()", "Button", "Card"]}>
+      composes={["ui-sdk toast()", "Button", "Card"]}>
       <div className="space-y-6">
         <Spec level="molecule" title="Types — tinted surface, 4px accent edge, tinted icon (toggle the theme and compare)">
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -681,7 +680,7 @@ function pageWindow(page: number, total: number): (number | "…")[] {
 }
 
 const AUDIT_ROWS = Array.from({ length: 137 }, (_, i) => {
-  const who = ["Raisal Wardana", "Devi Anggraini", "Budi Santoso", "Sari Wulandari"][i % 4]!
+  const who = ["Ari Pratama", "Dina Kurnia", "Budi Santoso", "Sari Wulandari"][i % 4]!
   const org = ["Noovoleum", "Noovoleum", "Nusantara", "Bangchak"][i % 4]!
   const what = ["member.invite", "station.assign", "token.revoke", "pickup.complete", "org.update"][i % 5]!
   return { id: `evt_${String(1370 - i * 10).padStart(5, "0")}`, who, org, what, at: `2026-11-${String(17 - Math.floor(i / 12)).padStart(2, "0")} ${String(9 + (i % 9)).padStart(2, "0")}:${String((i * 7) % 60).padStart(2, "0")}` }
@@ -822,6 +821,48 @@ export function PaginationPage() {
             </div>
           </Spec>
         </div>
+      </div>
+    </Page>
+  )
+}
+
+// ---------- confirm button (molecule) ----------
+
+export function ConfirmButtonPage() {
+  const [log, setLog] = useState<string[]>([])
+  const note = (what: string) => setLog((l) => [what, ...l].slice(0, 5))
+  return (
+    <Page title="ConfirmButton" description="Console component for confirm-level actions — match the gesture to blast radius: type the name (irreversible), press and hold 1.2 s (removals that can be redone), double-click within 3 s (small reversible rows). Hold works with Space/Enter; releasing early cancels."
+      composes={["Button", "AlertDialog", "Input"]}>
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Spec level="molecule" title='mode="type" — retype the name, for irreversible deletes'>
+          <div className="space-y-3 rounded-md border p-3">
+            <ConfirmButton mode="type" destructive label="Delete demo workspace" confirmText="demo-workspace"
+              description="Removes the workspace, its members and every client. Audited, not reversible."
+              onConfirm={() => note("workspace deleted")} />
+            <p className="text-xs text-muted-foreground">Confirm stays disabled until the exact text is typed. The action runs only when the dialog resolves.</p>
+          </div>
+        </Spec>
+        <Spec level="molecule" title='mode="hold" — press and hold 1.2 s, for redoable removals'>
+          {/* space-y-8: room for the floating "Hold to confirm" hint, so it never covers the note below */}
+          <div className="space-y-8 rounded-md border p-3">
+            <ConfirmButton mode="hold" label="Remove demo member" description="Removes the demo member from the workspace."
+              onConfirm={() => note("member removed")} />
+            <p className="text-xs text-muted-foreground">A progress fill sweeps the button while held. Release early — pointer, Space/Enter or window blur — cancels.</p>
+          </div>
+        </Spec>
+        <Spec level="molecule" title='mode="double" — two clicks within 3 s, for small reversible rows'>
+          <div className="space-y-3 rounded-md border p-3">
+            <ConfirmButton mode="double" variant="outline" label="Remove demo redirect" aria-label="Remove demo redirect" onConfirm={() => note("redirect removed")} />
+            <p className="text-xs text-muted-foreground">First click arms (“Click again to confirm”); the arm resets after 3 s or after firing.</p>
+          </div>
+        </Spec>
+        <Spec level="molecule" title="Fired actions (live)">
+          <ul role="log" aria-label="Fired actions" className="min-h-24 space-y-1 rounded-md border p-2 font-mono text-xs">
+            {log.length ? log.map((entry, i) => <li key={`${entry}-${i}`} className={cn(i > 0 && "text-muted-foreground")}>{entry}</li>)
+              : <li className="text-muted-foreground">Nothing fired yet — make a gesture above.</li>}
+          </ul>
+        </Spec>
       </div>
     </Page>
   )

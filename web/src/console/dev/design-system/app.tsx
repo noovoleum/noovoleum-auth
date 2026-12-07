@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import type { ReactNode } from "react"
 import {
-  Activity, AppWindow, Bell, Compass, FileCode2, FlaskConical, Gauge, Inbox, Keyboard, LayoutDashboard, LogIn,
+  Activity, AppWindow, Bell, Compass, FileCode2, FlaskConical, Gauge, Hourglass, Inbox, Keyboard, LayoutDashboard, LogIn,
   MousePointerClick, Palette, PanelLeft, Search, Settings2, Shapes, ShieldAlert, Table, Tag, TextCursor,
   TextCursorInput, TrendingUp, Type, Megaphone, ClipboardList, ChartSpline,
   CircleDot, CommandIcon, IdCard, ListOrdered, LoaderCircle, MapPinned, TextQuote, ToggleRight, PanelTop,
@@ -22,7 +22,7 @@ import {
 import { QueryBoundaryPage } from "./patterns"
 import { InputGroupsPage, KbdTooltipsPage, MetersPage } from "./atoms"
 import {
-  ConfirmRecipesPage, EmptyStatesPage, FormPatternsPage, PaginationPage, StatCardsPage, ToastRecipesPage,
+  ConfirmButtonPage, ConfirmRecipesPage, EmptyStatesPage, FormPatternsPage, PaginationPage, StatCardsPage, ToastRecipesPage,
 } from "./molecules"
 import {
   CommandMenuPage, HoverCardPage, ProgressPage, RadioGroupPage, TextareaPage, ToggleGroupPage,
@@ -80,11 +80,12 @@ const PAGES: DsPage[] = [
   { id: "stat-cards", title: "Stat cards", group: "Molecules", icon: TrendingUp, keywords: ["kpi", "metric", "trend", "sparkline", "delta", "dashboard", "molecule"], render: () => <StatCardsPage /> },
   { id: "overlays", title: "Overlays", group: "Molecules", icon: AppWindow, keywords: ["dialog", "modal", "confirm", "sheet", "popover", "dropdown", "menu", "molecule"], render: () => <OverlaysPage /> },
   { id: "navigation", title: "Navigation", group: "Molecules", icon: Compass, keywords: ["tabs", "breadcrumb", "collapsible", "command", "scroll", "palette", "molecule"], render: () => <NavigationPage /> },
-  { id: "feedback", title: "Alerts & toasts", group: "Molecules", icon: Bell, keywords: ["sonner", "toast", "notification", "alert", "promise", "molecule"], render: () => <FeedbackPage /> },
+  { id: "feedback", title: "Alerts & toasts", group: "Molecules", icon: Bell, keywords: ["toast", "notification", "alert", "promise", "molecule"], render: () => <FeedbackPage /> },
   { id: "form-patterns", title: "Form patterns", group: "Molecules", icon: ClipboardList, keywords: ["login", "invite", "validation", "filter", "toolbar", "search", "form", "molecule"], render: () => <FormPatternsPage /> },
   { id: "confirm-recipes", title: "Confirmation recipes", group: "Molecules", icon: ShieldAlert, keywords: ["confirm", "destructive", "delete", "popover", "undo", "type to confirm", "danger", "molecule"], render: () => <ConfirmRecipesPage /> },
+  { id: "confirm-button", title: "Confirm button", group: "Molecules", icon: Hourglass, keywords: ["confirm", "hold", "press and hold", "double click", "type to confirm", "destructive", "gesture", "molecule"], render: () => <ConfirmButtonPage /> },
   { id: "empty-states", title: "Empty states", group: "Molecules", icon: Inbox, keywords: ["empty", "zero", "first run", "no results", "blank", "molecule"], render: () => <EmptyStatesPage /> },
-  { id: "toast-recipes", title: "Toast recipes", group: "Molecules", icon: Megaphone, keywords: ["toast", "sonner", "undo", "retry", "promise", "sticky", "loading", "molecule"], render: () => <ToastRecipesPage /> },
+  { id: "toast-recipes", title: "Toast recipes", group: "Molecules", icon: Megaphone, keywords: ["toast", "undo", "retry", "promise", "sticky", "loading", "molecule"], render: () => <ToastRecipesPage /> },
   { id: "pagination", title: "Pagination", group: "Molecules", icon: ListOrdered, keywords: ["pagination", "pager", "page", "next", "previous", "load more", "cursor", "rows per page", "molecule"], render: () => <PaginationPage /> },
   // Organisms
   { id: "app-shell", title: "App shell (@noovoleum/ui)", group: "Organisms", icon: PanelTop, keywords: ["top bar", "header", "app switcher", "launcher", "app selector", "shell", "noovoleum/ui", "package", "shared", "organism"], render: () => <AppShellPage /> },

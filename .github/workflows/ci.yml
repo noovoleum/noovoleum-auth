@@ -1,0 +1,188 @@
+name: CI
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-gate-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+defaults:
+  run:
+    shell: bash
+jobs:
+  consumers:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    name: consumers
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: bash contract/build/ci-tools.sh bun go
+      # Baseline precedes installs and every generator, including mutation-gate setup.
+      - run: python3 contract/build/generated.py snapshot "$RUNNER_TEMP/generated.json"
+      - name: Release script failure propagation
+        run: python3 contract/build/gate-check.py
+      - name: Install TS package
+        run: cd clients/ts && bun install --frozen-lockfile
+      - name: TS full package suite
+        shell: bash
+        run: set -euo pipefail; cd clients/ts; timeout 180 bun test 2>&1 | tee ../../ts-results.log
+      - name: Build publishable TS package
+        run: cd clients/ts && timeout 120 bun run build
+      - name: Go full package suite
+        shell: bash
+        run: set -euo pipefail; cd clients/go; timeout 180 go test -count=1 -v ./... 2>&1 | tee ../../go-results.log
+      - name: Go race suite
+        run: cd clients/go && timeout 180 go test -race -count=1 -v ./...
+      - name: Go static checks
+        run: cd clients/go && test -z "$(gofmt -l .)" && timeout 120 go vet ./...
+      - name: Behavioral mutation gate
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          mkdir -p contract/review/clients-logs
+          timeout 240 python3 contract/build/mutations.py
+      - name: Shared manifest and suite coverage
+        run: python3 contract/vectors/check.py ts-results.log go-results.log
+      - name: Deterministic generated artifacts
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          bun contract/vectors/gen.ts
+          python3 contract/schema/gen.py
+          python3 contract/build/generated.py verify "$RUNNER_TEMP/generated.json"
+          git diff --exit-code -- contract/schema contract/vectors
+  server-web:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: server-web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: bash contract/build/ci-tools.sh bun node
+      - name: Install full repository
+        run: timeout 180 bun install --frozen-lockfile
+      # CONSOLE §5: contract/routes.json is generated from the pinned provider's route table and our own; a new,
+      # removed or reclassified route fails here until the file is regenerated and reviewed.
+      - name: Route inventory is current
+        run: |
+          set -euo pipefail
+          bun contract/build/routes.ts
+          git ls-files --error-unmatch contract/routes.json
+          git diff --exit-code contract/routes.json
+      - name: Typecheck full server and web
+        run: timeout 180 bun run typecheck
+      - name: Build full server and web
+        run: timeout 180 bun run build
+      - name: Build publishable @noovoleum/ui package
+        run: |
+          set -euo pipefail
+          cd packages/ui
+          rm -rf dist
+          timeout 120 ../../node_modules/.bin/tsc -p tsconfig.json
+          cp src/styles.css dist/styles.css
+          # Check the tarball consumers install: every manifest entry point (types + exports) must be packed.
+          rm -rf "$RUNNER_TEMP/ui-pack" && mkdir -p "$RUNNER_TEMP/ui-pack"
+          timeout 60 bun pm pack --destination "$RUNNER_TEMP/ui-pack"
+          tar -tzf "$RUNNER_TEMP"/ui-pack/*.tgz > "$RUNNER_TEMP/ui-pack/files.txt"
+          node -e 'const p=require("./package.json");const t=new Set([p.types]);for(const v of Object.values(p.exports))typeof v==="string"?t.add(v):Object.values(v).forEach((x)=>t.add(x));for(const f of t)console.log(f.replace(/^\.\//,""))' \
+            | while read -r f; do grep -qx "package/$f" "$RUNNER_TEMP/ui-pack/files.txt" || { echo "::error::$f missing from packed tarball"; exit 1; }; done
+      - name: Isolated server unit suites
+        run: |
+          set -euo pipefail
+          for file in test/db-config.test.ts test/federation.test.ts test/registry.test.ts test/routes-method.test.ts test/wakeup.test.ts test/ui-app-icon.test.tsx test/audit-log.test.ts; do
+            timeout 120 bun test "$file"
+          done
+      - name: Validate approvals draft documentation
+        run: timeout 30 bun test test/approvals-docs.test.ts
+  server-proofs:
+    # draft PRs skip CI; the sleeping step-up shard runs outside pull requests only (main deploys and tag publishes)
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    name: server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    # Job budget = setup (60-140 s, 200 s on a slow runner) + the proofs step's own limit below.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['18']
+        # The step-up proof waits out real TOTP windows and the real step-up deadline (~220 s of
+        # sleeps); it runs in its own job so the rest of the suite is not serialized behind it.
+        # The platform staff group is the same kind: eight proofs, four of which wait for a fresh
+        # 30-second authenticator window (158 s on 2026-12-05, a third of `rest`).
+        # `rest` is the catch-all: its filter excludes exactly what the named shards include, so no
+        # proof runs twice and none is left out wherever the list holds every named shard. Pull
+        # requests leave out `step-up` on purpose. A filter that matches no test fails its job.
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["platform-staff","rest"]' || '["step-up","platform-staff","rest"]') }}
+    env:
+      PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}
+      PROOFS_FILTER: ${{ matrix.shard == 'step-up' && '^v3 privileged user changes require fresh password' || matrix.shard == 'platform-staff' && '^F3B platform staff' || '^(?!v3 privileged user changes require fresh password)(?!F3B platform staff)' }}
+      TMPDIR: /home/runner/work/_temp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: bash contract/build/ci-tools.sh bun node go
+      - run: timeout 180 bun install --frozen-lockfile
+      - name: Precompile shipping Go SDK before live-case deadlines
+        run: cd clients/go && timeout 180 go test -run '^$' ./...
+      - run: docker pull -q "$PROOFS_PG_IMAGE"
+      - name: Full server and shipping SDK proofs
+        # The limit stops a hung run; it must not fail a slow, healthy one. Measured on 2026-12-05: the rest shard
+        # takes 503 s at the median and 596 s at most among runs that finished; six runs were cut at the earlier
+        # 600 s limit, four of them pushes to main, where a red gate publishes nothing. 900 s is 1.5x that slowest
+        # finished run. When a shard's slowest finished run passes 600 s, split it, as the step-up proof was split,
+        # instead of raising this.
+        run: timeout 900 bun run proofs --test-name-pattern "$PROOFS_FILTER"
+  container:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: container (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Native build and image-only migration/runtime check
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker buildx build --platform "linux/$ARCH" --provenance=false --sbom=false \
+            --build-arg "SOURCE_SHA=$GITHUB_SHA" --build-arg "CREATED=$(git show -s --format=%cI HEAD)" \
+            --load -t auth-ci .
+          timeout 180 python3 contract/build/container-check.py auth-ci "linux/$ARCH"
+  hygiene:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: bash contract/build/ci-tools.sh actionlint gitleaks
+      - name: Workflow and current-tree secret checks
+        run: |
+          set -euo pipefail
+          actionlint .github/workflows/*.yml
+          gitleaks dir --redact --no-banner .
+          python3 contract/build/source-check.py

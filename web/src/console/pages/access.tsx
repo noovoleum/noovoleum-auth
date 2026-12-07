@@ -1,0 +1,319 @@
+import { useEffect, useState, type FormEvent } from "react"
+import { Link, useNavigate } from "@tanstack/react-router"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useAtomValue } from "@effect/atom-react"
+import { AsyncResult } from "effect/reactivity"
+import { AppIcon } from "@noovoleum/ui"
+import { ArrowUpRight, Mail } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { toast } from "@/components/ui/toast"
+import { Input } from "@/components/ui/input"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { PageHeader, useMe } from "../shell"
+import { ConfirmButton } from "../confirm"
+import { metaAtom } from "../data"
+import { Code } from "../sign-in"
+import { ApiError, directoryDetailQuery, json, path, type Detail, type Row } from "../directory-data"
+import type { PersonalApp } from "../../../../shared/api.ts"
+
+type App = typeof PersonalApp.Type
+
+function AccessIcon({ app }: { app: App }) {
+  const [failed, setFailed] = useState(false)
+  return app.icon && !failed ? <img src={app.icon} alt="" className="size-9 shrink-0 rounded-md object-contain" onError={() => setFailed(true)} />
+    : <AppIcon appId={app.id} className="size-9 shrink-0" />
+}
+
+export function AppAccessList({ apps }: { apps: readonly App[] }) {
+  return apps.length ? <ul aria-label="Accessible apps" className="divide-y rounded-lg border">
+    {apps.map((app) => <li key={app.id} className="flex min-w-0 flex-wrap items-center gap-3 px-4 py-3">
+      <AccessIcon key={app.icon ?? ""} app={app} />
+      <div className="min-w-0 flex-1"><p className="font-semibold [overflow-wrap:anywhere]">{app.title}</p><p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{app.organizations.map((o) => o.name).join(", ")}</p></div>
+      {app.href ? <Button asChild variant="outline" size="sm"><a href={app.href} referrerPolicy="no-referrer">Open app <ArrowUpRight aria-hidden /></a></Button> : <span className="text-xs text-muted-foreground">No launch link</span>}
+    </li>)}
+  </ul> : <p className="rounded-lg border p-4 text-sm text-muted-foreground">No accessible apps.</p>
+}
+export function MyApps() {
+  const me = useMe()
+  const [search, setSearch] = useState("")
+  const query = useQuery({ queryKey: ["app-overview", me.user.id], queryFn: ({signal}) => json<App[]>("/v1/me/apps/overview", {signal}), staleTime: 0 })
+  return <><PageHeader title="My apps" description="Applications you can access across your organizations." />
+    <Input type="search" aria-label="Search my apps" placeholder="Search apps" maxLength={100} value={search} onChange={(e) => setSearch(e.target.value)} className="sm:max-w-xs" />
+    {query.isPending ? <p role="status">Loading apps…</p> : query.isError ? <p role="alert">{query.error.message}</p> : <AppAccessList apps={query.data.filter((a) => `${a.title} ${a.id}`.toLowerCase().includes(search.trim().toLowerCase()))} />}
+  </>
+}
+type Draft = { email: string; name: string }
+function AddUserDialog({ close, review, draft, error }: { close: () => void; review: (draft: Draft) => void; draft?: Draft; error?: string }) {
+  return <Dialog open onOpenChange={(open) => { if (!open) close() }}><DialogContent>
+    <DialogHeader><DialogTitle>Add user</DialogTitle><DialogDescription>Create a passwordless account. The person signs in with a code emailed to this address.</DialogDescription></DialogHeader>
+    <form className="space-y-3" onSubmit={(event) => {
+      event.preventDefault()
+      const form = event.currentTarget, fields = new FormData(form), name = form.elements.namedItem("name") as HTMLInputElement
+      const draft = { email: String(fields.get("email") ?? "").trim().toLowerCase(), name: String(fields.get("name") ?? "").trim() }
+      // The server refuses a blank or control-character name; catch it here, while the draft is still editable.
+      name.setCustomValidity(!draft.name || /[\u0000-\u001f\u007f]/.test(draft.name) ? "Enter a name." : "")
+      if (!form.reportValidity()) return
+      review(draft)
+    }}>
+      <label className="block text-sm font-medium">Email<Input name="email" type="email" required maxLength={254} autoComplete="off" autoFocus defaultValue={draft?.email} className="pointer-coarse:h-11" /></label>
+      <label className="block text-sm font-medium">Name<Input name="name" required maxLength={120} autoComplete="off" defaultValue={draft?.name} className="pointer-coarse:h-11" onInput={(e) => e.currentTarget.setCustomValidity("")} /></label>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11">Continue</Button></div>
+    </form>
+  </DialogContent></Dialog>
+}
+
+export function Directory({ kind }: { kind: "orgs" | "users" }) {
+  const me = useMe()
+  const navigate = useNavigate(), cache = useQueryClient()
+  const org = kind==="orgs", title = org ? "Organizations" : "Users"
+  const [q,setQ] = useState(""), [after,setAfter] = useState("")
+  const [creating,setCreating] = useState(false), [adding,setAdding] = useState<false | { draft?: Draft; error?: string }>(false)
+  const [action,setAction] = useState<UserAction>()
+  const canRead = org ? me.orgRead : me.userRead
+  // Known on, known off, or not known yet (loading, refreshing, failed, field missing): only a settled, explicit
+  // value counts; anything else keeps Add user disabled without claiming email sign-in is off (R-pr66-r3 R1).
+  const meta = useAtomValue(metaAtom), settled = AsyncResult.isSuccess(meta) && !meta.waiting ? meta.value.emailCode : undefined
+  const emailSignIn = settled === true, emailSignInOff = settled === false
+  const query = useQuery({ queryKey: ["directory",kind,me.user.id,q,after], enabled: !!canRead, retry: false,
+    queryFn: ({signal}) => json<{items: Row[]; next: string | null}>(`${path(kind)}?${new URLSearchParams({q,after})}`,{signal}) })
+  return <><PageHeader title={title} description={org ? "Search and manage organizations across the system." : "Find users, memberships, apps and active sessions."}
+    actions={org && me.orgManage && !creating ? <Button onClick={() => setCreating(true)}>Create organization</Button> :
+      !org && me.userManage && !adding ? <div className="flex flex-col items-end gap-1">
+        {emailSignInOff && <p id="add-user-off" className="order-last text-right text-sm text-muted-foreground">Adding users needs email sign-in, which is off here.</p>}
+        <Button className="pointer-coarse:h-11" disabled={!emailSignIn} aria-describedby={emailSignInOff ? "add-user-off" : undefined} onClick={() => setAdding({})}>Add user</Button>
+      </div> : null} />
+    {creating && org && me.orgManage && <OrgEdit onDone={() => setCreating(false)} />}
+    {!org && adding && <AddUserDialog draft={adding.draft} error={adding.error} close={() => setAdding(false)} review={(draft) => {
+      setAdding(false)
+      setAction({ title: "Add user", url: path(kind), method: "POST", fields: draft,
+        // R-pr66 N1: a refusal about the draft itself goes back to the editable form, draft intact.
+        back: (e) => FIELD_ERRORS.includes(e.code ?? "") ? (setAdding({ draft, error: e.message }), true) : false,
+        description: `Create a passwordless account for ${draft.email}. They can sign in with an email code as soon as it is created.`,
+        onSuccess: ({ id }) => {
+          if (!id) return
+          toast.success(`${draft.email} can now sign in with an email code.`)
+          if (me.userRead) void navigate({ to: "/system/users/$id", params: { id } }) // R-pr66 N2: manage alone cannot read detail
+        } })
+    }} />}
+    {action && <ConfirmUserAction action={action} close={() => setAction(undefined)} refresh={() => cache.invalidateQueries({queryKey:["directory"]})} />}
+    {!canRead ? <p role="alert">You don’t have access to this directory.</p> : <>
+      <Input type="search" aria-label={`Search ${title.toLowerCase()}`} placeholder={org ? "Search name or slug" : "Search name or email"} value={q} maxLength={100} onChange={(e) => { setQ(e.target.value); setAfter("") }} className="max-w-xs" />
+      {query.isPending ? <p role="status">Loading…</p> : query.isError ? <p role="alert">{query.error.message}</p> : query.data.items.length ? <ul className="divide-y rounded-lg border">
+        {query.data.items.map((r) => <li key={r.id}><Link to={org ? "/system/organizations/$id" : "/system/users/$id"} params={{id:r.id}} className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 px-4 py-2 hover:bg-muted">
+          <span className="min-w-0 font-semibold [overflow-wrap:anywhere]">{r.name} <span className="text-sm font-normal text-muted-foreground">{r.email ?? r.slug}</span></span>
+          <span className="text-xs capitalize text-muted-foreground">{r.status ?? (r.suspended ? "Suspended" : "Active")}</span>
+        </Link></li>)}
+      </ul> : <p className="text-sm text-muted-foreground">No matches.</p>}
+      <div className="flex gap-2">{after && <Button variant="outline" onClick={() => setAfter("")}>First page</Button>}{query.data?.next && <Button variant="outline" onClick={() => setAfter(query.data!.next!)}>Next page</Button>}</div>
+    </>}
+  </>
+}
+function OrgEdit({ item, onDone }: { item?: Detail; onDone: () => void }) {
+  const cache = useQueryClient()
+  const [busy,setBusy] = useState(false), [error,setError] = useState("")
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (busy) return
+    const fields = new FormData(event.currentTarget)
+    const status = fields.get("status")
+    const name = String(fields.get("name")), slug = fields.get("slug")
+    setBusy(true);setError("")
+    try {
+      await json(path("orgs",item?.id), { method: item ? "PATCH" : "POST", body: JSON.stringify(item ? {name, ...(status && {status})} : {name,slug}) })
+      await Promise.all([cache.invalidateQueries({queryKey:["directory","orgs"]}), cache.invalidateQueries({queryKey:["app-overview"]})])
+      onDone()
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not save organization.") }
+    finally {setBusy(false)}
+  }
+  return <form onSubmit={save} className="space-y-3 rounded-lg border p-4">
+    <fieldset disabled={busy} className="space-y-3">
+      <label className="block text-sm font-medium">Organization name<Input name="name" required maxLength={100} defaultValue={item?.name} /></label>
+      {!item ? <label className="block text-sm font-medium">Slug<Input name="slug" required minLength={2} maxLength={63} pattern={String.raw`[a-z0-9][a-z0-9\-]{1,62}`} /></label> :
+        ["active","suspended"].includes(item.status ?? "") && <label className="flex flex-wrap items-center gap-2 text-sm">Status<select name="status" className="rounded border bg-background p-2" defaultValue={item.status}><option value="active">Active</option><option value="suspended">Suspended</option></select><span className="text-muted-foreground">Suspending also blocks access through descendants.</span></label>}
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="flex gap-2"><Button variant="outline" type="button" onClick={onDone}>Cancel</Button><Button>{busy ? "Saving…" : item ? "Save organization" : "Create organization"}</Button></div>
+    </fieldset>
+  </form>
+}
+function MemberRole({ org, member, roles }: { org: string; member: NonNullable<Detail["members"]>[number]; roles: string[] }) {
+  const cache = useQueryClient()
+  const [busy,setBusy] = useState(false), [error,setError] = useState("")
+  const options = [...new Set([member.role,"admin","member",...roles.filter((r) => r !== "owner" && !r.startsWith("platform_"))])]
+  return <form className="space-y-1" key={member.role} onSubmit={async (event) => {
+    event.preventDefault()
+    if (busy) return
+    const role = new FormData(event.currentTarget).get("role")
+    setBusy(true); setError("")
+    try {
+      await json(`${path("orgs",org)}/members/${encodeURIComponent(member.member_id)}`, {method:"PATCH",body:JSON.stringify({role})})
+      await Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not update the role.") }
+    finally { setBusy(false) }
+  }}>
+    <fieldset disabled={busy} className="flex flex-wrap items-center gap-2">
+      <select name="role" aria-label={`Role for ${member.name}`} className="max-w-full rounded border bg-background p-2" defaultValue={member.role}>
+        {options.map((role) => <option key={role}>{role}</option>)}
+      </select>
+      <Button size="sm" variant="outline">{busy ? "Saving…" : "Save role"}</Button>
+      <ConfirmButton size="sm" variant="ghost" mode="hold" label="Remove member" description="This does not delete their account."
+        onConfirm={async () => {
+          if (busy) return
+          setBusy(true); setError("")
+          try {
+            await json(`${path("orgs",org)}/members/${encodeURIComponent(member.member_id)}`, {method:"DELETE"})
+            await Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])
+          } catch (e) { setError(e instanceof Error ? e.message : "Could not remove the member.") }
+          finally { setBusy(false) }
+        }} />
+    </fieldset>
+    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+  </form>
+}
+export type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: React.ReactNode; session?: boolean
+  onSuccess?: (result: { id?: string }) => void
+  /** Takes over a refusal (returns true): the confirmation closes without showing it. */
+  back?: (error: Error & { code?: string }) => boolean }
+const FIELD_ERRORS = ["invalid_email", "invalid_name", "email_taken"]
+type Method = "totp" | "email"
+/** The code that POST /v1/step-up/email-code mails to the signed-in user: to confirm one critical action, or (`enroll`)
+ *  to add an authenticator on an account with no password. Send, then a 30 s countdown before Resend. */
+export function useMailedCode(purpose: "confirm" | "enroll") {
+  const [sent, setSent] = useState(false), [wait, setWait] = useState(0)
+  useEffect(() => {
+    if (wait <= 0) return
+    const t = setTimeout(() => setWait(wait - 1), 1000)
+    return () => clearTimeout(t)
+  }, [wait])
+  const send = async () => {
+    await json("/v1/step-up/email-code", { method: "POST", ...(purpose === "enroll" && { body: JSON.stringify({ purpose }) }) })
+    setSent(true); setWait(30)
+  }
+  return { sent, wait, send }
+}
+/** Where the mailed code goes and how to ask for it; the same words in the step-up dialog and Account security. */
+export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail: ReturnType<typeof useMailedCode>; onSend: () => void }) {
+  return <div className="space-y-2 text-sm">
+    <p>{mail.sent ? <>We emailed a 6-digit code to <b className="font-medium text-foreground">{email}</b>.</>
+      : <>We’ll email a 6-digit code to <b className="font-medium text-foreground">{email}</b>.</>} It expires in 5 minutes; three wrong tries and you’ll need a new one.</p>
+    {mail.sent && mail.wait > 0 ? <span aria-live="polite" className="inline-block text-muted-foreground">Resend code in {Math.floor(mail.wait / 60)}:{String(mail.wait % 60).padStart(2, "0")}</span>
+      : <Button type="button" variant="outline" size="sm" className="pointer-coarse:h-11" onClick={onSend}>{mail.sent ? "Resend code" : <><Mail aria-hidden /> Send code</>}</Button>}
+  </div>
+}
+/** Critical actions (CONSOLE §3): the operator proves it is them with an authenticator code or a code mailed to their
+ *  own address, carried in the action request itself. There is no password. */
+/** `blocked`: the caller's data is refreshing, so its authority is unknown; the code can't be confirmed until it settles. */
+export function ConfirmUserAction({ action, close, refresh, refreshConflict, blocked = false }: { action: UserAction; close: () => void; refresh: () => Promise<unknown>; refreshConflict?: () => Promise<unknown>; blocked?: boolean }) {
+  const me = useMe()
+  const meta = useAtomValue(metaAtom)
+  const email = AsyncResult.isSuccess(meta) && !!meta.value.emailCode
+  const methods = ([["totp", !!me.mfaEnabled], ["email", email]] as const).filter(([, on]) => on).map(([m]) => m)
+  const [chosen, setChosen] = useState<Method>(methods[0]!)
+  // The list can grow once /v1/meta answers; never keep a method that isn't available.
+  const method = methods.includes(chosen) ? chosen : methods[0]
+  const mail = useMailedCode("confirm")
+  const [attempt, setAttempt] = useState(0)
+  const [busy, setBusy] = useState(false), [error, setError] = useState("")
+  const run = async (fallback: string, f: () => Promise<void>) => {
+    if (busy) return
+    setBusy(true); setError("")
+    try { await f() } catch (e) {
+      if (action.session && e instanceof ApiError) {
+        const terminal = e.status === 404 ? "This session already ended"
+          : e.code === "current" ? "You can’t end the session you’re using here."
+          : e.code === "protected_user" ? "This session belongs to a protected user."
+          : ""
+        if (terminal) {
+          toast.info(terminal)
+          await refresh().catch(() => {})
+          close()
+          return
+        }
+        if (e.code === "session_changed") {
+          await (refreshConflict?.() ?? refresh()).catch(() => {})
+          setError("The affected apps changed. Review them, then try again.")
+          setAttempt((n) => n + 1)
+          return
+        }
+      }
+      setError(e instanceof Error ? e.message : fallback); setAttempt((n) => n + 1)
+    }
+    finally { setBusy(false) }
+  }
+  const send = () => run("Could not send the code.", mail.send)
+  const confirm = (code: string) => blocked ? undefined : run("Could not complete the action.", async () => {
+    const result = await json<{ok: boolean; failed?: number; id?: string}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, method, code })})
+      .catch((e: Error & { code?: string }) => { if (action.back?.(e)) { close(); return null } throw e })
+    if (!result) return
+    await refresh()
+    if (!result.ok) setError("Some sessions could not be ended. Check the current state before retrying.")
+    else { close(); action.onSuccess?.(result) }
+  })
+  return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
+    <DialogHeader><DialogTitle>{action.title}</DialogTitle><DialogDescription>{action.description}</DialogDescription></DialogHeader>
+    {!method ? <p className="text-sm">This action needs an authenticator code or an emailed code, and neither is available for your account.</p> : <form onSubmit={(event) => {
+      event.preventDefault()
+      confirm(String(new FormData(event.currentTarget).get("code") ?? ""))
+    }}><fieldset disabled={busy} className="space-y-3">
+      <h3 className="text-sm font-semibold">Confirm it’s you</h3>
+      {blocked && <p role="status" className="text-sm text-muted-foreground">Checking the current state before you can confirm…</p>}
+      {methods.length > 1 && <ToggleGroup type="single" variant="outline" size="sm" value={method} aria-label="Confirm with"
+        onValueChange={(next) => { if (next) setChosen(next as Method); setError(""); setAttempt((n) => n + 1) }}>
+        <ToggleGroupItem value="totp" className="pointer-coarse:h-11">Authenticator app</ToggleGroupItem>
+        <ToggleGroupItem value="email" className="pointer-coarse:h-11">Email me a code</ToggleGroupItem>
+      </ToggleGroup>}
+      {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p> : <MailedCodePrompt email={me.user.email} mail={mail} onSend={send} />}
+      <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy || blocked} onCommit={confirm} />
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11" disabled={blocked}>{busy ? "Verifying…" : "Verify and confirm"}</Button></div>
+    </fieldset></form>}
+    <Link to="/account/security" className="text-sm underline">Account security</Link>
+  </DialogContent></Dialog>
+}
+export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
+  const me = useMe(), org = kind==="orgs"
+  const [editing,setEditing] = useState(false)
+  const [action,setAction] = useState<UserAction>()
+  const cache = useQueryClient()
+  const canRead = org ? me.orgRead : me.userRead
+  const query = useQuery({...directoryDetailQuery(kind, me.user.id, id), enabled: !!canRead})
+  if (!canRead) return <p role="alert">You don’t have access to this directory.</p>
+  if (query.isPending) return <p role="status">Loading…</p>
+  if (query.isError) return <p role="alert">{query.error.message}</p>
+  const item=query.data
+  return <>
+    <Link className="text-sm text-muted-foreground underline-offset-4 hover:underline" to={org ? "/system/organizations" : "/system/users"}>{org ? "Organizations" : "Users"}</Link>
+    <PageHeader title={item.name} description={org ? `${item.kind} · ${item.status}${!item.eligible && item.status === "active" ? " · Access blocked by ancestry" : ""}` : `${item.email} · ${item.suspended ? "Suspended" : "Active"}`}
+      actions={org && me.orgManage && !item.pinned && !editing ? <Button variant="outline" onClick={()=>setEditing(true)}>Edit organization</Button> : null} />
+    {action && <ConfirmUserAction action={action} close={()=>setAction(undefined)} refresh={()=>Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])} />}
+    {!org && <div className="flex flex-wrap gap-2">
+      {me.userManage && !item.protected_user && <>
+        {(item.suspended || me.sessionRevoke) && <Button variant="outline" onClick={()=>setAction({title:item.suspended ? `Reactivate ${item.name}` : `Suspend ${item.name}`,url:path(kind,id),method:"PATCH",fields:{suspended:!item.suspended},description:item.suspended ? "The user can sign in again. Previous sessions will not be restored." : "Blocks sign-in and ends Auth sessions. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire."})}>{item.suspended ? "Reactivate user" : "Suspend user"}</Button>}
+        {item.suspended && me.sessionRevoke && <Button variant="outline" onClick={()=>setAction({title:`End remaining sessions for ${item.name}`,url:path(kind,id),method:"PATCH",fields:{suspended:true},description:"Keep this user suspended and retry ending any remaining Auth sessions."})}>End remaining sessions</Button>}
+      </>}
+      {me.staffManage && item.developer_editable && <Button variant="outline" onClick={()=>setAction({title:`${item.developer ? "Remove" : "Grant"} Developer access for ${item.name}`,url:`${path(kind,id)}/developer`,method:"PATCH",fields:{enabled:!item.developer},description:"Only changes Developer access allowed by the platform permission ceiling. Does not grant System administration."})}>{item.developer ? "Remove Developer access" : "Grant Developer access"}</Button>}
+    </div>}
+    {editing && org && me.orgManage && <OrgEdit item={item} onDone={()=>setEditing(false)} />}
+    {org && item.parent_id && <Link to="/system/organizations/$id" params={{id:item.parent_id}} className="text-sm underline">Parent organization</Link>}
+    {org && !me.orgs.some((o) => o.id === id) && <p className="text-sm text-muted-foreground">Operator view · not a member of this organization</p>}
+    {org && me.orgs.some((o) => o.id === id) && <Link to="/orgs/$orgId/members" params={{orgId:id}} className="text-sm underline">Open member and role workspace</Link>}
+    <section className="space-y-2"><h2 className="font-semibold">{org ? "Members" : "Memberships"}</h2>
+      <ul className="divide-y rounded-lg border">{org ? item.members?.map((m) => <li key={m.member_id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm">
+        <span className="[overflow-wrap:anywhere]">{m.name} · {m.email}</span>
+        {me.orgManage && item.eligible && !item.pinned && m.id !== me.user.id && !m.role.split(",").some((r) => r === "owner" || r.toLowerCase().startsWith("platform_"))
+          ? <MemberRole org={id} member={m} roles={item.roles ?? []} /> : <span className="text-muted-foreground">{m.role}</span>}
+      </li>) : item.memberships?.map((m) => <li key={m.id} className="flex flex-wrap justify-between gap-2 px-4 py-2 text-sm">
+        {me.orgRead ? <Link to="/system/organizations/$id" params={{id:m.id}} className="underline">{m.name}</Link> : <span>{m.name}</span>}
+        <span className="text-muted-foreground">{m.role}</span>
+      </li>)}</ul>
+      {!(org ? item.members : item.memberships)?.length && <p className="text-sm text-muted-foreground">None.</p>}
+      {(item.more_members || item.more_memberships) && <p className="text-sm text-muted-foreground">Showing the first 100.</p>}
+    </section>
+    {org ? <section><h2 className="font-semibold">Custom roles</h2><p className="text-sm text-muted-foreground">{item.roles?.join(", ") || "None."}</p></section> : <>
+      <section className="space-y-2"><h2 className="font-semibold">App access</h2><AppAccessList apps={item.apps ?? []} /></section>
+      {me.sessionRead && item.sessions && <section className="space-y-2"><h2 className="font-semibold">Active sessions</h2>{item.sessions.length ? <ul className="divide-y rounded-lg border">{item.sessions.map((s)=><li key={s.id} className="px-4 py-2 text-sm"><span>Started {new Date(s.created_at).toLocaleString()}</span><span className="block text-xs text-muted-foreground">Expires {new Date(s.expires_at).toLocaleString()}</span>
+        {me.sessionRevoke && !item.protected_user && <Button size="sm" variant="outline" className="mt-2" onClick={()=>setAction({title:`End session for ${item.name}`,url:`${path(kind,id)}/sessions/${encodeURIComponent(s.id)}`,method:"POST",description:"Ends this Auth session. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire.",session:true})}>End session</Button>}</li>)}</ul> : <p className="text-sm text-muted-foreground">None.</p>}</section>}
+    </>}
+  </>
+}

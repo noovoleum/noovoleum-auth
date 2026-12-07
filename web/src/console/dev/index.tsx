@@ -1,3 +1,6 @@
+import { useAtomValue } from "@effect/atom-react"
+import { AsyncResult } from "effect/reactivity"
+import { meAtom } from "../data"
 import { Link } from "@tanstack/react-router"
 import { FileCode2, BookOpen, Palette } from "lucide-react"
 const CARDS = [
@@ -10,28 +13,33 @@ const CARDS = [
   {
     to: "/dev/docs",
     icon: BookOpen,
-    title: "Docs",
-    note: "Repo markdown, loaded live from the checkout: README, contract, clients.",
+    title: "Internal docs",
+    note: "Engineering and operations documentation.",
+  },
+  {
+    to: "/dev/integration", icon: BookOpen, title: "Integration guides", note: "Public wire contract and SDK guides.",
   },
   {
     to: "/dev/api",
     icon: FileCode2,
     title: "API reference",
-    note: "Scalar rendering /v1/openapi.json + the Better Auth schema, embedded in the console. /docs redirects here.",
+    note: "Search sign-in, OAuth, app registration, and the approvals draft in one API reference.",
   },
-]
+] as const
 
 export function DevIndex() {
+  const me = useAtomValue(meAtom)
+  const profile = AsyncResult.isSuccess(me) ? me.value : undefined
   return (
     <div className="space-y-6">
       <header>
         <h1 className="text-2xl font-semibold tracking-tight">Dev</h1>
         <p className="text-sm text-muted-foreground">
-          Developer surfaces for noovoleum-auth. This section ships in dev builds only — production bundles redirect to the console.
+          API reference and integration guides. Internal tools are shown when you have access.
         </p>
       </header>
       <div className="grid gap-3 sm:grid-cols-2">
-        {CARDS.map((c) => (
+        {CARDS.filter((c) => c.to === "/dev/docs" ? profile?.devDocsRead : c.to === "/dev/design-system" ? profile?.devDesignRead : true).map((c) => (
           <Link key={c.title} to={c.to} className="flex flex-col gap-1 rounded-lg border p-4 transition-colors hover:bg-accent">
             <c.icon className="size-4 text-primary" />
             <p className="font-medium">{c.title}</p>

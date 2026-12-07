@@ -1,32 +1,38 @@
-// Admin bootstrap. Secrets via env only, never argv.
+// Admin CLI. Secrets via env only, never argv.
 //   PASSWORD=... cli user <email> <name> [admin]
 //   ADMIN_EMAIL=... PASSWORD=... RESOURCE=<audience> cli client <name> <redirect_uri>...   -> {"client_id","client_secret"}
 //   ADMIN_EMAIL=... PASSWORD=... cli app create <app> --audience <url> [--redirect <uri>]...  -> {"app","client_id","client_secret"}
 //   ADMIN_EMAIL=... PASSWORD=... cli app rotate-secret <app>   -> {"client_secret"}; old secret stays valid until `app revoke-old <app>`
 //   cli org <slug> <name> <owner-email> [--platform | --parent <slug>] [--kind <kind>] | cli member <org-slug> <email> <role>
 //   cli ceiling <org-slug> <json> | cli role-scope <org-slug> <role> org|subtree
-//   cli key rotate [delaySeconds>=86400 | --force <n>]
+//   cli audit erase --user <id>         (owner DB role; legal holds block erasure)
+//   cli key rotate [--alg ES256|RS256] [delaySeconds>=86400 | --force <n>]
+import { once } from "node:events"
+import { randomUUID } from "node:crypto"
+import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { getMigrations } from "better-auth/db/migration"
 import { generateRandomString } from "better-auth/crypto"
 import { auth, seedResources } from "./auth.ts"
 import { asActor, pool } from "./db.ts"
-import { migrate, loadCatalog, setCeiling, setPlatformOrg, grantRuntime, ORG_KINDS } from "./acl.ts"
+import { migrate, loadCatalog, setCeiling, setPlatformOrg, requireRestrictedRole, ORG_KINDS, assertPlatformOwners, platformOrgId, roleTokens } from "./acl.ts"
+import { eraseAuditPii, writeAudit } from "./audit-write.ts"
 import { addKey, migrateKeys, origin } from "./keys.ts"
 import { hashSecret } from "./guards.ts"
 import { provisionAppFromCLI } from "./engine.ts"
+import { prepareInstallation, sendOwnerInvite, SetupError } from "./bootstrap-owner.ts"
 
 const [cmd, ...a] = process.argv.slice(2)
 const env = process.env
 const flag = (name: string) => a.flatMap((v, i) => (v === name && a[i + 1] ? [a[i + 1]!] : []))
 
 // CLI writes are attributed (CONSOLE §4.2) and count as platform-admin actions.
-await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a[0] ?? ""}`.trim(), system: true }, async () => {
-  if (env.RUN_MIGRATIONS !== "0") { // `cli migrate` = only this block (run as the owner/migration role, M6)
+await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "key"].includes(cmd ?? "") ? ` ${a[0] ?? ""}` : ""}`.trim(), system: true }, async () => {
+  if (cmd !== "setup-email" && cmd !== "audit" && env.RUN_MIGRATIONS !== "0") { // `cli migrate` = only this block (run as the owner/migration role, M6)
     await (await getMigrations(auth.options)).runMigrations()
-    await migrate()
+    await migrate(cmd === "migrate")
+    if (cmd === "migrate") await prepareInstallation()
     await migrateKeys()
     await seedResources()
-    await grantRuntime()
   }
   await loadCatalog()
   const one = async (sql: string, v: string) => (await pool.query<{ id: string }>(sql, [v])).rows[0]?.id ?? (() => { throw new Error(`not found: ${v}`) })()
@@ -36,10 +42,50 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
   const adminHeaders = async () => {
     const res = await auth.api.signInEmail({ body: { email: env.ADMIN_EMAIL!, password: env.PASSWORD! }, asResponse: true })
     if (!res.ok) throw new Error(`admin sign-in failed: ${res.status}`)
+    if ((await res.json() as { twoFactorRedirect?: boolean }).twoFactorRedirect)
+      throw new Error("This account requires MFA. " + (cmd === "app"
+        ? "Register app-bound clients in Applications instead."
+        : "Generic CLI client registration does not support MFA; Applications is not an equivalent replacement."))
     return new Headers({ cookie: res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ") })
   }
 
-  if (cmd === "user") {
+  if (cmd === "setup-email") {
+    if (a.length) throw new Error("setup-email takes no arguments; configure BOOTSTRAP_EMAIL and AWS_REGION in the environment.")
+    let ses: SESv2Client | undefined
+    try {
+      await requireRestrictedRole(false).catch(() => { throw new SetupError(400, "Use the restricted Auth runtime DB role to send setup email.") })
+      // Give the one-shot client resolved values so credential refresh cannot hold the ACL lock.
+      const resolver = new SESv2Client({ maxAttempts: 1 })
+      const [credentials, region] = await Promise.all([resolver.config.credentials(), resolver.config.region()])
+        .catch(() => { throw new SetupError(503, "Check the AWS role and SES region for setup email.") })
+        .finally(() => resolver.destroy())
+      const sender = ses = new SESv2Client({ credentials, region, maxAttempts: 1 })
+      await sendOwnerInvite(async (email, link) => {
+        const signal = AbortSignal.timeout(4000)
+        try {
+          const command = new SendEmailCommand({
+            FromEmailAddress: "noreply@auth.noovoleum.dev",
+            Destination: { ToAddresses: [email] },
+            Content: { Simple: {
+              Subject: { Data: "Set up your Noovoleum Auth owner account" },
+              Body: { Text: { Data: `Open this link to create the first Noovoleum Auth platform owner. It expires in 30 minutes. Do not forward it.\n\n${link}` } },
+            } },
+          })
+          await Promise.race([
+            sender.send(command, { abortSignal: signal }),
+            once(signal, "abort").then(() => { throw signal.reason }),
+          ])
+        } catch {
+          throw new SetupError(503, "Could not send setup email. Check SES identity, region, and permissions.")
+        }
+      })
+      console.log("Setup email sent.")
+    } catch (error) {
+      // Don't log raw DB/SDK errors that might contain connection details or the invite.
+      console.error(error instanceof SetupError ? error.message : "Could not issue setup email.")
+      process.exitCode = 1
+    } finally { ses?.destroy() }
+  } else if (cmd === "user") {
     if (!env.PASSWORD) throw new Error("set PASSWORD env")
     const { user } = await auth.api.createUser({ body: { email: a[0]!, name: a[1]!, password: env.PASSWORD, role: (a[2] ?? "user") as "user" } })
     console.log(user.id)
@@ -80,10 +126,12 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
       console.log(secret ? JSON.stringify({client_secret:secret}) : "ok")
     } catch(e) { await c.query("rollback"); throw e } finally { c.release() }
   } else if (cmd === "key" && a[0] === "rotate") {
-    // §4.2: publish now, sign from not_before (default 24 h).
-    const force = a.includes("--force"), n = Number(a.filter((x) => x !== "--force")[1] ?? 86400)
+    // §4.2: publish now, sign from not_before (default 24 h). OIDC-PARITY §2.1: --alg ES256 (default) | RS256.
+    const force = a.includes("--force"), alg = a.includes("--alg") ? flag("--alg")[0] : "ES256"
+    if (alg !== "ES256" && alg !== "RS256") throw new Error("key rotate: --alg must be ES256 or RS256")
+    const n = Number(a.filter((x, i) => x !== "--force" && x !== "--alg" && a[i - 1] !== "--alg")[1] ?? 86400)
     if (n < 86400 && !force) throw new Error("key rotate: delay < 86400 s breaks 'published >= 24 h before first use'; pass --force")
-    console.log(await addKey(n))
+    console.log(await addKey(n, alg))
   } else if (cmd === "org") {
     // §3.1/§3.4: kind + parent are platform-path writes (input: false). Default kind: platform org = platform, else partner.
     const platform = a.includes("--platform"), parentSlug = flag("--parent")[0], kind = flag("--kind")[0] ?? (platform ? "platform" : "partner")
@@ -110,10 +158,37 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     if (!rowCount) throw new Error(`not found: role ${a[1]}`)
     console.log("ok")
   } else if (cmd === "member") {
-    console.log((await auth.api.addMember({ body: { organizationId: await orgId(a[0]!), userId: await userId(a[1]!), role: a[2]! as "member" } }))?.id)
+    const org = await orgId(a[0]!), user = await userId(a[1]!), role = a[2]!
+    const ownerRole = roleTokens(role).some((r) => r === "platform_owner")
+    if (!ownerRole || org !== await platformOrgId()) {
+      console.log((await auth.api.addMember({ body: { organizationId: org, userId: user, role: role as "member" } }))?.id)
+    } else {
+      // Platform-owner additions are one serialized transaction with the invariant and their audit row; the native
+      // endpoint would validate first and write afterwards, outside this transaction boundary.
+      const c = await pool.connect(), id = randomUUID()
+      try {
+        await c.query("begin")
+        await c.query(`select revision from acl_revision where one for update`)
+        if ((await c.query(`select 1 from member where "organizationId"=$1 and "userId"=$2`, [org, user])).rowCount) throw new Error("user is already a member of this organization")
+        await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [id, org, user, role])
+        await assertPlatformOwners(c)
+        await writeAudit(c, "system:cli", "member.add", { orgId: org, userId: user, role, email: a[1] })
+        await c.query("commit")
+        console.log(id)
+      } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
+    }
   } else if (cmd === "ceiling") {
     await setCeiling(await orgId(a[0]!), JSON.parse(a[1]!), "cli")
     console.log("ok")
+  } else if (cmd === "audit") {
+    if (a.length !== 3 || a[0] !== "erase" || a[1] !== "--user" || !a[2]) throw new Error("usage: cli audit erase --user <id>")
+    const c = await pool.connect()
+    try {
+      await c.query("begin")
+      const erased = await eraseAuditPii(c, a[2])
+      await c.query("commit")
+      console.log(`Erased ${erased} audit PII slots.`)
+    } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
   } else if (cmd === "migrate") {
     // m9 backfill: user-flow clients with no explicit scope inherit the global list (machine scopes included).
     await pool.query(`update "oauthClient" set scopes = '["openid","profile","email","offline_access"]' where scopes is null`)
@@ -125,7 +200,6 @@ await asActor({ actor: `cli:${env.USER ?? "unknown"}`, op: `cli ${cmd ?? ""} ${a
     if (pid !== id) throw new Error(`platform org already pinned: ${pid}`)
     console.log(pid) // idempotent for the same org
   } else {
-    console.log("commands: migrate | user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling")
+    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | key rotate | org | member | ceiling | audit erase --user <id>")
   }
-})
-await pool.end()
+}).finally(() => pool.end())

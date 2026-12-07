@@ -3,8 +3,10 @@ import react from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 import { fileURLToPath } from "node:url"
 
-// Two pages, one build: the auth console (index.html) and the mock services (apps.html).
-export default defineConfig({
+export default defineConfig(({ mode }) => {
+  const design = mode === "private-design"
+  return {
+  ...(design && { base: "./", publicDir: false }),
   root: "web",
   plugins: [react(), tailwindcss()],
   resolve: { alias: {
@@ -13,9 +15,10 @@ export default defineConfig({
     "@noovoleum/ui": fileURLToPath(new URL("./packages/ui/src/index.tsx", import.meta.url)),
   } },
   build: {
-    outDir: "../dist/web",
+    outDir: design ? "../dist/developer/design" : "../dist/web",
+    ...(design && { rolldownOptions: { input: "web/design.html" } }),
     emptyOutDir: true,
-    rollupOptions: { input: { console: "web/index.html", apps: "web/apps.html" } },
   },
   server: { proxy: { "/api": "http://127.0.0.1:3998", "/v1": "http://127.0.0.1:3998", "/docs": "http://127.0.0.1:3998" } },
+}
 })

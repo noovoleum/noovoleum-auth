@@ -1,0 +1,780 @@
+"""Exercise the built console with synthetic HTTP fixtures; no live accounts or secrets."""
+import base64
+import hashlib
+import json
+import os
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import parse_qs, urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+
+class Site(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if not Path(urlsplit(self.path).path).suffix:
+            self.path = "/index.html"
+        return super().do_GET()
+
+    def log_message(self, *_):
+        pass
+
+
+web = Path(os.environ.get("AUTH_WEB", "dist/web")).resolve()
+assert (web / "index.html").is_file(), "Build the Auth web bundle first"
+screenshots = os.environ.get("AUTH_SCREENSHOTS")
+if screenshots:
+    Path(screenshots).mkdir(exist_ok=True)
+with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
+    Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    with sync_playwright() as pw, pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH")) as browser:
+        for width, theme in [(1440, "light"), (1440, "dark"), (390, "light"), (390, "dark")]:
+            page = browser.new_page(viewport={"width": width, "height": 900}, color_scheme=theme)
+            page.set_default_timeout(4000)
+            page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
+            errors = []
+            page.on("pageerror", lambda error: errors.append(type(error).__name__))
+            authority = {"platformOwner": True, "appRead": True, "appManage": True, "settingsRead": True, "auditRead": True, "orgRead": True, "orgManage": True, "userRead": True, "sessionRead": True}
+            org = {"id": "cedar", "slug": "cedar", "name": "Cedar Logistics", "role": "admin", "permissions": []}
+            page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "actor", "name": "Ayu Nara", "email": "ayu@cedar.example", "platformAdmin": False}, "orgs": [org], **authority}))
+            page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
+            META = {"issuer": "https://auth.noovoleum.example", "sso": True, "ssoProvider": "authentik", "emailCode": True, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}
+            page.route("**/v1/meta", lambda r: r.fulfill(json=META))
+            settings_rows = [
+                {"key": "issuer", "label": "Issuer", "type": "text", "configured": "https://auth.noovoleum.example/api/auth", "effective": "https://auth.noovoleum.example/api/auth",
+                 "applies": "restart", "editable": False, "pending": False, "source": "environment",
+                 "note": "The issuer is part of every issued token and is read when the authorization server starts."},
+                {"key": "signin.sso_email_domains", "label": "SSO email domains", "type": "domains", "configured": ["cedar.example"], "effective": ["cedar.example"],
+                 "applies": "live", "editable": True, "pending": False, "source": "environment",
+                 "note": "A mailbox domain on this list is offered the federated sign-in."},
+            ]
+            page.route("**/v1/engine/settings", lambda r: r.fulfill(json={"items": settings_rows, "readAt": "2025-01-01T00:00:00Z"}))
+            # An account with no password proves an authenticator enrolment with a code mailed to its session (step-up v2).
+            def send_enrol_code(route):
+                # The enrolment asks for its own code: a POST whose whole body is that purpose, nothing else.
+                assert route.request.method == "POST" and route.request.post_data_json == {"purpose": "enroll"}, "enrolment code request"
+                route.fulfill(json={"ok": True})
+
+            page.route("**/v1/step-up/email-code", send_enrol_code)
+            page.route("**/api/auth/organization/get-full-organization?*", lambda r: r.fulfill(json={**org, "members": []}))
+            page.route("**/api/auth/organization/list-roles?*", lambda r: r.fulfill(json=[]))
+            apps = {name: {"app": name, "client_id": f"54f636a{i}-a98d-4255-93e6-b46fe36cb892", "audience": f"https://api.{name}.example", "disabled": name == "reporting-export", "scopes": ["openid", "offline_access", "profile", "email"], "machine_scopes": ["apps:register", "decisions"], "grant_types": ["authorization_code", "refresh_token", "client_credentials"], "token_auth_method": "client_secret_basic", "require_pkce": True, "skip_consent": True, "redirects": ["https://partner.example/auth/callback", "https://partner.example/integrations/identity/oidc/callback/long-path"]}
+                    for i, name in enumerate(("dispatch-console", "inventory-sync", "partner-portal", "reporting-export"))}
+            writes = []
+            pending_registration = []
+            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409]}
+            rotation_refreshes = []
+            registry_pulls = []
+            rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
+            for item in apps.values():
+                item["agent_clients"] = []
+            apps["partner-portal"].update(display_name="Partner Portal", has_icon=True, agent_clients=[
+                {"client_id": "fixture-agent-active", "name": "Fixture CLI", "redirects": ["http://127.0.0.1/callback"], "disabled": False, "created_at": "2026-11-12T10:00:00Z", "updated_at": "2026-11-12T10:00:00Z", "registered_by": "Raisal Wardana"},
+                {"client_id": "fixture-agent-old", "name": "Old editor plugin", "redirects": ["http://127.0.0.1/legacy"], "disabled": True, "created_at": "2026-11-01T10:00:00Z", "updated_at": "2026-11-24T10:00:00Z", "registered_by": None},
+            ])
+            apps["partner-portal"].update(display_name="Partner Portal", has_icon=True,
+                registry_url="https://registry.partner.example/.well-known/permissions.json", registry_hash="a" * 64,
+                registry_fetched_at="2026-12-02T08:00:00.000Z", registry_error=None, registry_stale=False, registry_diff=None,
+                manifest_permissions={"box": {"actions": ["read", "write"], "description": "Operate the box"}})
+            apps["inventory-sync"].update(registry_url="https://registry.inventory.example/.well-known/permissions.json",
+                registry_hash="c" * 64, registry_fetched_at="2026-12-01T08:00:00.000Z", registry_error="registry_timeout", registry_stale=True, registry_diff=None)
+            icon_gets = []
+            png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNw0AAAAASUVORK5CYII=")
+            placeholder = "DEMO ONLY — NOT A CREDENTIAL"
+            rotated_placeholder = "ROTATED DEMO — NOT A CREDENTIAL"
+            page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
+
+            def verify_copy(button, value):
+                page.evaluate("navigator.clipboard.writeText('')")
+                button.click()
+                page.wait_for_function("async value => (await navigator.clipboard.readText()) === value", arg=value)
+                page.evaluate("navigator.clipboard.writeText('')")
+                assert page.evaluate("value => ![location.href, JSON.stringify(history.state), JSON.stringify(localStorage), JSON.stringify(sessionStorage)].some(s => s?.includes(value))", value)
+
+            def hold(button, ms=1600):
+                # ConfirmButton fires after a 1.2 s press-and-hold; releasing early cancels.
+                button.scroll_into_view_if_needed()
+                box = button.bounding_box()
+                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                page.mouse.down()
+                page.wait_for_timeout(ms)
+                page.mouse.up()
+
+            def engine(r):
+                method = r.request.method
+                app = urlsplit(r.request.url).path.split("/apps", 1)[1].strip("/")
+                if app == "partner-portal/icon" and method == "GET":
+                    icon_gets.append(r.request.url)
+                    return r.fulfill(body=png, content_type="image/png", headers={"cache-control": "private, no-store"})
+                if app == "partner-portal/icon" and method == "PUT":
+                    assert authority["appManage"]
+                    writes.append((method, app, None))
+                    return r.fulfill(json={"ok": True})
+                if method != "GET":
+                    assert authority["appManage"], "Read-only UI dispatched a write"
+                    payload = r.request.post_data_json
+                    writes.append((method, app, payload))
+                    if method == "PATCH":
+                        if app == "partner-portal/agent-clients/fixture-agent-created":
+                            assert payload == {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"]}
+                            apps["partner-portal"]["agent_clients"][0].update(payload)
+                            return r.fulfill(json={"ok": True})
+                        apps[app].update(payload)
+                        if "scopes" in payload:
+                            apps[app]["scopes"] = ["openid", "offline_access", *payload["scopes"]]
+                        return r.fulfill(json={"ok": True})
+                    if app == "partner-portal/agent-clients":
+                        assert method == "POST" and set(payload) == {"name", "redirects"}
+                        assert payload["name"] == "Noovoleum test CLI"
+                        assert payload["redirects"] == ["http://127.0.0.1/callback", "http://[::1]:4545/oauth/callback"]
+                        created = {"client_id": "fixture-agent-created", "name": payload["name"], "redirects": payload["redirects"], "disabled": False, "created_at": "2026-11-25T10:00:00Z", "updated_at": "2026-11-25T10:00:00Z", "registered_by": "Raisal Wardana"}
+                        apps["partner-portal"]["agent_clients"].insert(0, created)
+                        return r.fulfill(status=201, json={"client_id": created["client_id"], "name": created["name"], "redirects": created["redirects"]})
+                    if app == "partner-portal/agent-clients/fixture-agent-created/disable":
+                        assert method == "POST" and payload == {}
+                        if flags["disable_replies"]:
+                            status = flags["disable_replies"].pop(0)
+                            return r.fulfill(status=status, json={"error": "already_disabled" if status == 409 else "unavailable"})
+                        apps["partner-portal"]["agent_clients"][0]["disabled"] = True
+                        return r.fulfill(json={"ok": True})
+                    if app == "partner-portal/rotate-secret":
+                        assert method == "POST" and payload == {} and not apps["partner-portal"].get("rotation_pending")
+                        apps["partner-portal"]["rotation_pending"] = True
+                        flags["rotation_refresh_status"] = rotation_failure
+                        return r.fulfill(json={"client_secret": rotated_placeholder})
+                    if app == "partner-portal/pull":
+                        assert method == "POST" and payload == {}
+                        registry_pulls.append(payload)
+                        n = len(registry_pulls)
+                        if n == 1:
+                            diff = {"current_version": 1, "candidate_version": 2, "base_etag": "base-1", "display_name_changed": False, "stale": False,
+                                "added": ["partner-portal:box:export"], "changed": ["partner-portal:box:read"],
+                                "changed_descriptions": [{"permission": "partner-portal:box:read", "current": "Operate the box", "candidate": "Read boxes differently"}],
+                                "removed": ["partner-portal:box:write"], "restores": []}
+                            digest = "b" * 64
+                        elif n == 2:
+                            diff = {"current_version": 2, "candidate_version": 3, "base_etag": "base-2", "display_name_changed": False, "stale": False,
+                                "added": ["partner-portal:box:scan"], "changed": [], "removed": [], "restores": []}
+                            digest = "d" * 64
+                        elif n == 3:
+                            diff = {"current_version": 3, "candidate_version": 4, "base_etag": "base-3", "display_name_changed": False, "stale": False,
+                                "added": ["partner-portal:box:write"], "changed": [], "removed": [], "restores": ["partner-portal:box:write"]}
+                            digest = "e" * 64
+                        else:
+                            # A direct manifest write landed after staging: the server reports the review as stale.
+                            diff = {"current_version": 5, "candidate_version": 5, "base_etag": "base-5", "display_name_changed": True, "candidate_display_name": "Partner Portal Next", "stale": True,
+                                "added": [], "changed": [], "removed": ["partner-portal:box:scan"], "restores": []}
+                            digest = "f" * 64
+                        apps["partner-portal"].update(registry_hash=digest, registry_error=None, registry_stale=False, registry_diff=diff)
+                        return r.fulfill(json={"ok": True})
+                    if app == "partner-portal/pull/apply":
+                        assert method == "POST"
+                        if payload["candidate_hash"] == "b" * 64:
+                            assert payload == {"candidate_hash": "b" * 64, "confirm_removals": ["partner-portal:box:write"], "base_etag": "base-1"}
+                            apps["partner-portal"].update(registry_diff=None,
+                                manifest_permissions={"box": {"actions": ["read", "export"], "description": "Read boxes differently"}})
+                        elif payload["candidate_hash"] == "d" * 64:
+                            assert payload == {"candidate_hash": "d" * 64, "base_etag": "base-2"}
+                            apps["partner-portal"].update(registry_diff=None,
+                                manifest_permissions={"box": {"actions": ["read", "export", "scan"], "description": "Read boxes differently"}})
+                        else:
+                            assert payload == {"candidate_hash": "e" * 64, "confirm_restores": ["partner-portal:box:write"], "base_etag": "base-3"}
+                            apps["partner-portal"].update(registry_diff=None,
+                                manifest_permissions={"box": {"actions": ["read", "export", "scan", "write"], "description": "Read boxes differently"}})
+                        return r.fulfill(json={"etag": "fixture-etag"})
+                    if flags["uncertain"]:
+                        return r.fulfill(status=503, json={"error": "fixture_unavailable"})
+                    apps[app] = {"app": app, "client_id": "fixture-client-id", "disabled": False, **payload}
+                    result = {"app": app, "audience": payload["audience"], "client_id": "fixture-client-id", "client_secret": placeholder}
+                    pending_registration.append((r, result))
+                    return
+                if not authority["appRead"]:
+                    return r.fulfill(status=403, json={"error": "forbidden"})
+                if app == "partner-portal" and (status := flags["rotation_refresh_status"]):
+                    rotation_refreshes.append(status)
+                    return r.fulfill(status=status, json={"error": "fixture_refresh_failure"})
+                if flags["load_error"]:
+                    return r.fulfill(status=503, json={"error": "fixture_unavailable"})
+                if not app:
+                    return r.fulfill(json={"items": list(apps.values())})
+                return r.fulfill(json=apps[app]) if app in apps else r.fulfill(status=404, json={"error": "not_found"})
+
+            def permission_catalog(r):
+                items = []
+                for app in apps.values():
+                    permissions = []
+                    for source in ("manifest_permissions", "custom_permissions"):
+                        for resource, spec in (app.get(source) or {}).items():
+                            permissions.extend(f"{app['app']}:{resource}:{action}" for action in spec["actions"])
+                    items.append({"app": app["app"], "audience": app["audience"], "permissions": sorted(permissions), "updatedAt": "2026-12-02T08:00:00Z"})
+                return r.fulfill(json=items)
+
+            page.route("**/v1/apps", permission_catalog)
+            page.route("**/v1/engine/apps**", engine)
+
+            def dismiss_toasts():
+                # Toasts pause while hovered, so close them instead of waiting; on phones they cover the Credentials buttons.
+                # Stacked toasts sit behind each other, so press Close programmatically rather than with the pointer.
+                page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
+                expect(page.locator("[data-slot=toast]")).to_have_count(0)
+
+            def shot(name, full=False, allow_animations=False):
+                # animations="disabled" finishes running transitions but cannot finish one ui-sdk has not started yet.
+                page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]')")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                if screenshots:
+                    page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="allow" if allow_animations else "disabled", full_page=full)
+
+            page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[{"id": "partner-portal", "title": "Partner Portal", "href": None, "icon": None, "organizations": [{"id": "cedar", "name": "Cedar Logistics"}]}]))
+            page.goto(origin + "/")
+            expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
+            expect(page.get_by_text("No launch link", exact=True)).to_be_visible()
+            shot("my-apps")
+            tenant = {"id": "willow", "name": "Willow Services", "slug": "willow", "kind": "partner", "status": "active", "eligible": True, "members": [{"id": "user-1", "member_id": "member-1", "name": "Nara Putri", "email": "nara@willow.example", "role": "admin"}], "roles": ["dispatcher"]}
+            user = {"id": "user-1", "name": "Nara Putri", "email": "nara@willow.example", "suspended": False, "memberships": [{**tenant, "role": "admin"}], "apps": [], "sessions": []}
+            page.route("**/v1/engine/orgs?*", lambda r: r.fulfill(json={"items": [tenant], "next": None}))
+            page.route("**/v1/engine/orgs/willow", lambda r: r.fulfill(json=tenant))
+            page.route("**/v1/engine/users?*", lambda r: r.fulfill(json={"items": [user], "next": None}))
+            page.route("**/v1/engine/users/user-1", lambda r: r.fulfill(json=user))
+            page.goto(origin + "/system/organizations")
+            system_scope = page.get_by_title("System · all organizations", exact=True)
+            tenant_scope = page.get_by_title("Organization · Willow Services", exact=True)
+            expect(system_scope).to_be_visible()
+            page.get_by_role("link", name="Willow Services willow active").click()
+            expect(tenant_scope).to_be_visible()
+            expect(page.get_by_text("Operator view · not a member of this organization", exact=True)).to_be_visible()
+            page.go_back()
+            expect(system_scope).to_be_visible()
+            page.go_forward()
+            expect(tenant_scope).to_be_visible()
+            def save_role(route):
+                if route.request.method == "DELETE":
+                    tenant["members"].clear()
+                else:
+                    assert route.request.method == "PATCH" and route.request.post_data_json == {"role": "dispatcher"}
+                    tenant["members"][0]["role"] = "dispatcher"
+                route.fulfill(json={"ok": True})
+            page.route("**/v1/engine/orgs/willow/members/member-1", save_role)
+            role_select = page.get_by_role("combobox", name="Role for Nara Putri")
+            role_select.select_option("dispatcher")
+            with page.expect_response("**/v1/engine/orgs/willow/members/member-1") as saved:
+                page.get_by_role("button", name="Save role", exact=True).click()
+            assert saved.value.ok
+            expect(role_select).to_have_value("dispatcher")
+            shot("organization-detail")
+            remove = page.get_by_role("button", name="Remove member", exact=True)
+            before = remove.bounding_box()
+            remove.click()  # a click is not a hold
+            expect(page.get_by_role("status").filter(has_text="Hold to confirm")).to_be_visible()
+            assert remove.bounding_box() == before, (remove.bounding_box(), before)  # the hint never moves the target
+            page.mouse.move(before["x"] + before["width"] / 2, before["y"] + before["height"] / 2)
+            page.mouse.down()  # retry: pressing again clears the hint; still the same target
+            expect(page.get_by_role("status").filter(has_text="Hold to confirm")).to_have_count(0)
+            assert remove.bounding_box() == before, (remove.bounding_box(), before)
+            page.mouse.up()
+            page.wait_for_timeout(1400)
+            expect(role_select).to_have_count(1)
+            hold(page.get_by_role("button", name="Remove member", exact=True))
+            expect(role_select).to_have_count(0)
+            user["apps"] = [{"id": "dispatch-console", "title": "Dispatch Console", "href": None, "icon": "/fixture-missing.png", "organizations": []}]
+            page.route("**/fixture-missing.png", lambda r: r.fulfill(status=403))
+            page.goto(origin + "/system/users")
+            page.get_by_role("link", name="Nara Putri nara@willow.example Active").click()
+            expect(page.get_by_role("heading", name="Active sessions", exact=True)).to_be_visible()
+            app_row = page.get_by_role("list", name="Accessible apps").get_by_role("listitem")
+            expect(app_row.locator("svg[aria-hidden=true]")).to_be_visible()
+            expect(app_row.locator("img")).to_have_count(0)
+            shot("user-detail")
+            def change_status(route):
+                if route.request.method == "PATCH":
+                    body = route.request.post_data_json
+                    assert body == {"suspended": True, "method": "totp", "code": "000000"}
+                    user["suspended"] = True
+                    route.fulfill(json={"ok": True, "failed": 0})
+                else:
+                    route.fulfill(json=user)
+            page.route("**/v1/engine/users/user-1", change_status)
+            authority.update(userManage=True, sessionRevoke=False, mfaEnabled=True)
+            page.reload()
+            expect(page.get_by_role("heading", name="Nara Putri", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Suspend user", exact=True)).to_have_count(0)
+            authority["sessionRevoke"] = True
+            page.reload()
+            page.get_by_role("button", name="Suspend user", exact=True).click()
+            confirm = page.get_by_role("dialog", name="Suspend Nara Putri")
+            expect(confirm.get_by_text("Blocks sign-in", exact=False)).to_be_visible()
+            expect(confirm.get_by_label("Your password")).to_have_count(0)  # step-up is a code, never a password
+            expect(confirm.get_by_role("button", name="Verify and confirm", exact=True)).to_be_visible()
+            shot("suspend-confirmation")
+            # The sixth digit submits the action.
+            confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(confirm).to_have_count(0)
+            expect(page.get_by_role("button", name="Reactivate user", exact=True)).to_be_visible()
+            authority["mfaEnabled"] = False  # the enrolment form below needs an account without an authenticator
+            # A failed Google/Microsoft link lands back here with ?error=…; the page says so.
+            page.goto(origin + "/account/security?error=account_already_linked_to_different_user")
+            expect(page.get_by_text("already linked to another Noovoleum user", exact=False)).to_be_visible()
+            page.goto(origin + "/account/security?error=email_does_not_match")
+            expect(page.get_by_text("Linking didn't finish", exact=False)).to_be_visible()
+            page.goto(origin + "/account/security?error=unable_to_link_account")
+            expect(page.get_by_text("didn't confirm your email address as verified", exact=False)).to_be_visible()
+            expect(page.get_by_text("Use an account with the same email address", exact=False)).to_have_count(0)
+            page.goto(origin + "/account/security")
+            expect(page.get_by_role("heading", name="Account security", exact=True)).to_be_visible()
+            expect(page.get_by_text("Linking didn't finish", exact=False)).to_have_count(0)
+            setup = page.get_by_role("button", name="Set up authenticator", exact=True)
+            expect(setup).to_be_enabled()
+            # SSO is linked from here too: one row for the configured staff IdP, here on an explicit match of this account's
+            # own domain, not only on the open list. Link goes to that provider with this page as the way back, and the row
+            # reads Linked once the account holds the provider.
+            page.route("**/v1/meta", lambda r: r.fulfill(json={**META, "ssoDomains": ["cedar.example"]}))
+            page.reload()  # the page reads the domains when it loads
+            expect(setup).to_be_enabled()
+            links = []
+            page.route("**/api/auth/link-social", lambda r: (links.append(r.request.post_data_json), r.fulfill(json={"url": origin + "/provider/sso"})))
+            page.route("**/provider/sso", lambda r: r.fulfill(body="<title>At the provider</title>", content_type="text/html"))
+            sso_row = page.get_by_role("listitem").filter(has=page.get_by_text("SSO", exact=True))
+            shot("account-security-sso")
+            sso_row.get_by_role("button", name="Link", exact=True).click()
+            expect(page).to_have_url(origin + "/provider/sso")
+            assert links == [{"provider": "authentik", "callbackURL": "/account/security", "errorCallbackURL": "/account/security"}], links
+            page.route("**/api/auth/list-accounts", lambda r: r.fulfill(json=[{"id": "acc-sso", "providerId": "authentik"}]))  # the row needs the account's id to offer Unlink
+            page.goto(origin + "/account/security")
+            expect(sso_row.get_by_text("Linked", exact=True)).to_be_visible()
+            expect(sso_row.get_by_role("button", name="Link", exact=True)).to_have_count(0)
+            expect(sso_row.get_by_role("button", name="Unlink SSO", exact=True)).to_be_visible()  # the same row template as Google and Microsoft
+            shot("account-security-sso-linked")
+            # The row follows the sign-in button's rule: an address outside the configured SSO domains is not offered a link.
+            page.unroute("**/api/auth/list-accounts")
+            page.route("**/api/auth/list-accounts", lambda r: r.fulfill(json=[]))
+            page.unroute("**/v1/meta")
+            page.route("**/v1/meta", lambda r: r.fulfill(json={**META, "ssoDomains": ["noovoleum.example"]}))
+            page.reload()
+            expect(page.get_by_role("button", name="Set up authenticator", exact=True)).to_be_enabled()
+            expect(page.get_by_role("button", name="Link", exact=True)).to_have_count(0)  # the only Link here was the SSO row's
+            expect(sso_row).to_have_count(0)
+            # A link that already exists stays listed there, whatever the domains say now, so it can be unlinked.
+            page.unroute("**/api/auth/list-accounts")
+            page.route("**/api/auth/list-accounts", lambda r: r.fulfill(json=[{"id": "acc-sso", "providerId": "authentik"}]))
+            page.reload()
+            expect(sso_row.get_by_role("button", name="Unlink SSO", exact=True)).to_be_visible()
+            expect(sso_row.get_by_role("button", name="Link", exact=True)).to_have_count(0)
+            shot("account-security-sso-linked-outside-domain")
+            page.unroute("**/v1/meta")
+            page.route("**/v1/meta", lambda r: r.fulfill(json=META))
+            page.unroute("**/api/auth/list-accounts")  # the enrolment below again sees an account that answers nothing
+            page.unroute("**/api/auth/link-social")
+            page.goto(origin + "/account/security")
+            # This fixture account has no local password (/api/auth/list-accounts answers nothing): none is asked.
+            expect(page.get_by_label("Your password", exact=True)).to_have_count(0)
+            # It proves the enrolment with a code mailed to this session instead (x-auth-enroll-code on both steps).
+            expect(page.get_by_text("We’ll email a 6-digit code to ayu@cedar.example.", exact=False)).to_be_visible()
+            shot("account-security")
+            page.get_by_role("button", name="Send code", exact=True).click()
+            expect(page.get_by_text("We emailed a 6-digit code to ayu@cedar.example.", exact=False)).to_be_visible()
+            fixture_codes = ["DEMO RECOVERY CODE — NOT A CREDENTIAL"]
+            binding = hashlib.sha256(json.dumps(fixture_codes, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+            enables = []
+            mailed_code = "530918"
+
+            def enable(route):
+                enables.append((route.request.post_data_json, route.request.headers.get("x-auth-enroll-code")))
+                route.fulfill(json={"method": "totp", "totpURI": "otpauth://totp/Fixture?secret=NOT-A-CREDENTIAL", "backupCodes": fixture_codes})
+
+            page.route("**/api/auth/two-factor/enable", enable)
+            for status, confirmed in [(409, False), (200, False), (200, True)]:
+                def verify_enrollment(route):
+                    assert route.request.headers.get("x-auth-enrollment") == binding, "Enrollment binding missing or incorrect"
+                    assert route.request.headers.get("x-auth-enroll-code") == mailed_code, "Emailed enrolment code missing on the confirm step"
+                    route.fulfill(status=status, json={}, headers={"x-auth-enrollment-confirmed": "true"} if confirmed else {})
+                page.route("**/api/auth/two-factor/verify-totp", verify_enrollment)
+                expect(setup).to_be_enabled()
+                # The mailed code is entered again for each attempt: the server spends it on the step that confirms the
+                # enrolment, before the authenticator is written. The sixth digit submits.
+                page.get_by_label("Email code", exact=True).press_sequentially(mailed_code)
+                expect(page.get_by_label("Setup key", exact=True)).to_have_value("NOT-A-CREDENTIAL")
+                page.get_by_label("Authenticator code", exact=True).fill("000000")
+                expect(page.get_by_text(fixture_codes[0], exact=True)).to_have_count(0)
+                page.get_by_role("button", name="Verify setup", exact=True).click()
+                if confirmed:
+                    expect(page.get_by_text(fixture_codes[0], exact=True)).to_be_visible()
+                    shot("account-security-confirmed")
+                    page.get_by_role("button", name="Done", exact=True).click()
+                    expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
+                    expect(page.get_by_text(fixture_codes[0], exact=True)).to_have_count(0)
+                else:
+                    expect(page.get_by_role("alert").filter(has_text="Could not confirm these backup codes")).to_be_visible()
+                    expect(page.get_by_text(fixture_codes[0], exact=True)).to_have_count(0)
+                    shot("account-security-unconfirmed")
+                page.unroute("**/api/auth/two-factor/verify-totp", verify_enrollment)
+            assert enables == [({}, mailed_code)] * 3, enables  # an account with no local password enrols with the mailed code
+            page.goto(origin + "/applications")
+            expect(page.get_by_role("heading", name="Applications", exact=True)).to_be_visible()
+            expect(page.get_by_title("System · all organizations", exact=True)).to_be_visible()
+            partner = page.get_by_role("link", name="Partner Portal", exact=True)
+            expect(partner).to_be_visible()
+            expect(page.get_by_text("Disabled", exact=True)).to_have_count(1)
+            expect(page.get_by_text("Registry error", exact=True)).to_have_count(1)
+            expect(page.get_by_text("Registry stale", exact=True)).to_have_count(1)
+            page.get_by_role("button", name="Account menu", exact=True).click()
+            expect(page.get_by_role("menu").get_by_text("Platform owner", exact=True)).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(page.get_by_role("menu")).to_have_count(0)
+            shot("applications")
+            search = page.get_by_role("searchbox", name="Search by app ID or client ID")
+            search.fill("absent")
+            expect(page.get_by_text("No matching applications.")).to_be_visible()
+            search.fill("54f636a2")
+            expect(partner).to_be_visible()
+            expect(page.get_by_role("link", name="inventory-sync", exact=True)).to_have_count(0)
+            partner.click()
+            expect(page.get_by_role("heading", name="Partner Portal", exact=True)).to_be_visible()
+            expect(page.get_by_text("Client secret", exact=True)).to_have_count(0)
+            expect(page.get_by_role("heading", name="Branding", exact=True)).to_be_visible()
+            shot("client-management")
+            page.get_by_role("button", name="Upload icon", exact=True).scroll_into_view_if_needed()
+            shot("client-branding")
+            icon_input = page.get_by_label("App icon", exact=True)
+            icon = page.get_by_role("region", name="Branding").locator("img")
+            old_src = icon.get_attribute("src")
+            icon_input.set_input_files({"name": "fixture.png", "mimeType": "image/png", "buffer": png})
+            page.get_by_role("button", name="Upload icon", exact=True).click()
+            expect(icon).not_to_have_attribute("src", old_src)
+            page.wait_for_function("src => [...document.images].some(img => img.getAttribute('src') !== src && img.getAttribute('src')?.startsWith(src) && img.complete && img.naturalWidth > 0)", arg=old_src)
+            assert len(set(icon_gets)) == 2
+            # Scopes and credentials live on the OAuth tab.
+            page.get_by_role("navigation", name="Application sections").get_by_role("link", name="OAuth", exact=True).click()
+            expect(page.get_by_role("heading", name="OAuth / OIDC", exact=True)).to_be_visible()
+            page.get_by_role("checkbox", name="email", exact=True).uncheck()
+            page.get_by_role("button", name="Save scopes", exact=True).click()
+            expect(page.get_by_text("openid, offline_access, profile", exact=True)).to_be_visible()
+            assert writes[-1] == ("PATCH", "partner-portal", {"scopes": ["profile"]})
+            # On phones the "Application updated" toast sits over Credentials, now right below the scopes form.
+            dismiss_toasts()
+            credentials = page.get_by_role("region", name="Credentials")
+            credentials.get_by_role("button", name="Rotate secret", exact=True).click()
+            confirmation = credentials.get_by_role("group", name="Confirm credential change")
+            expect(confirmation.get_by_text("The previous secret stays active", exact=False)).to_be_visible()
+            detail_url = origin + "/v1/engine/apps/partner-portal"
+            held_reads = []
+
+            def hold_detail(route):
+                held_reads.append(route)
+
+            reconnect = """async () => {
+              dispatchEvent(new Event('offline'))
+              dispatchEvent(new Event('online'))
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+            }"""
+            page.route(detail_url, hold_detail)
+            with page.expect_request(detail_url):
+                page.evaluate(reconnect)
+            assert len(held_reads) == 1, "Reconnect must start an independent detail read before rotation"
+            hold(credentials.get_by_role("button", name="Confirm", exact=True))
+            expect(credentials.get_by_text(rotated_placeholder, exact=True)).to_be_visible()
+            assert writes[-1] == ("POST", "partner-portal/rotate-secret", {})
+            held_reads[0].fulfill(status=403, json={"error": "fixture_late_read"})
+            page.evaluate(reconnect)
+            assert len(held_reads) == 1, "Reconnect started a detail read during the secret handoff"
+            page.unroute(detail_url, hold_detail)
+            verify_copy(credentials.get_by_role("button", name="Copy secret", exact=True), rotated_placeholder)
+            expect(page.get_by_role("button", name="Save scopes", exact=True)).to_be_disabled()
+            credentials.scroll_into_view_if_needed()
+            shot("rotation-copy")
+            assert not rotation_refreshes, "Client detail refreshed before Copy/Done finished"
+            dismiss_toasts()
+            credentials.get_by_role("button", name="Done", exact=True).click()
+            expect(page.get_by_text(rotated_placeholder, exact=True)).to_have_count(0)
+            assert [action for _, action, _ in writes if action.endswith(('/rotate-secret', '/revoke-old'))] == ["partner-portal/rotate-secret"]
+            if rotation_failure == 503:
+                warning = page.get_by_role("alert").filter(has_text="Could not refresh this application.")
+                expect(warning).to_be_visible()
+                expect(credentials.get_by_text("Rotation status could not be refreshed.", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name="Save scopes", exact=True)).to_be_disabled()
+                flags["rotation_refresh_status"] = 0
+                warning.get_by_role("button", name="Retry", exact=True).click()
+                expect(warning).to_have_count(0)
+            else:
+                message = "Application not found." if rotation_failure == 404 else "You don’t have permission to view applications."
+                expect(page.get_by_role("alert").filter(has_text=message)).to_be_visible()
+                expect(credentials).to_have_count(0)
+                flags["rotation_refresh_status"] = 0
+                page.reload()
+            assert rotation_refreshes == [rotation_failure]
+            expect(credentials.get_by_role("button", name="Revoke previous secret", exact=True)).to_be_visible()
+            page.get_by_role("link", name="Redirect URIs", exact=True).click()
+            edit = page.get_by_role("button", name="Edit redirect URIs", exact=True)
+            expect(edit).to_be_visible()
+            if width < 800:
+                assert edit.bounding_box()["height"] >= 44
+            shot("redirects")
+            edit.click()
+            # Adding only: a plain click saves.
+            page.get_by_label("Redirect URIs", exact=True).fill("https://partner.example/auth/callback\nhttps://partner.example/integrations/identity/oidc/callback/long-path\nhttps://partner.example/extra")
+            page.get_by_role("button", name="Save redirects", exact=True).click()
+            expect(page.get_by_text("https://partner.example/extra", exact=True)).to_be_visible()
+            assert writes[-1][2]["redirects"][-1] == "https://partner.example/extra", writes[-1]
+            edit.click()
+            # Replacing drops saved URIs: a click does nothing (the form refuses a plain submit too); only a full hold saves.
+            n = len(writes)
+            page.get_by_label("Redirect URIs", exact=True).fill("https://partner.example/new/callback")
+            page.get_by_role("button", name="Save redirects", exact=True).click()
+            page.wait_for_timeout(1400)
+            assert len(writes) == n, writes[n:]
+            hold(page.get_by_role("button", name="Save redirects", exact=True))
+            expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
+            assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/new/callback"]})
+            page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
+            expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
+            fetch_permissions = page.get_by_role("button", name="Fetch permissions", exact=True)
+            expect(fetch_permissions).to_be_visible()
+            fetch_permissions.click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 1 → 2", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Added", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Changed", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Removed", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:export", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:read", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:write", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Operate the box →", exact=False)).to_be_visible()
+            expect(staged.get_by_text("Read boxes differently", exact=True)).to_be_visible()
+            dismiss_toasts()
+            shot("registry-staged-diff", full=True)
+            apply_update = staged.get_by_role("button", name="Remove and apply", exact=True)
+            write_count = len(writes)
+            apply_update.click()  # a click is not the removal confirmation
+            page.wait_for_timeout(1400)
+            assert len(writes) == write_count, writes[write_count:]
+            hold(apply_update)
+            expect(staged).to_have_count(0)
+            expect(page.get_by_role("list", name="Registered permissions").get_by_text("box:export", exact=True)).to_be_visible()
+            assert writes[-1] == ("POST", "partner-portal/pull/apply", {"candidate_hash": "b" * 64, "confirm_removals": ["partner-portal:box:write"], "base_etag": "base-1"})
+            dismiss_toasts()
+            shot("registry-applied", full=True)
+
+            # Add-only apply is a plain click and needs no removal/restore confirmation.
+            fetch_permissions.click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 2 → 3", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:scan", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Removed", exact=True)).to_have_count(0)
+            staged.get_by_role("button", name="Apply update", exact=True).click()
+            expect(staged).to_have_count(0)
+            expect(page.get_by_role("list", name="Registered permissions").get_by_text("box:scan", exact=True)).to_be_visible()
+            assert writes[-1] == ("POST", "partner-portal/pull/apply", {"candidate_hash": "d" * 64, "base_etag": "base-2"})
+            dismiss_toasts()
+
+            # Restore-only apply is explicit but not destructive; it sends the reviewed restore list.
+            fetch_permissions.click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 3 → 4", exact=True)).to_be_visible()
+            expect(staged.get_by_text("Restores previously removed permissions")).to_be_visible()
+            staged.get_by_role("button", name="Restore and apply", exact=True).click()
+            expect(staged).to_have_count(0)
+            expect(page.get_by_role("list", name="Registered permissions").get_by_text("box:write", exact=True)).to_be_visible()
+            assert writes[-1] == ("POST", "partner-portal/pull/apply", {"candidate_hash": "e" * 64, "confirm_restores": ["partner-portal:box:write"], "base_etag": "base-3"})
+            dismiss_toasts()
+
+            # A stale staging base hides every apply control and says to pull again.
+            fetch_permissions.click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("The live permissions changed since this update was fetched. Pull again to review it.", exact=True)).to_be_visible()
+            expect(staged.get_by_text("The app display name changes to “Partner Portal Next” when applied.", exact=True)).to_be_visible()
+            for label in ("Apply update", "Remove and apply", "Restore and apply"):
+                expect(staged.get_by_role("button", name=label, exact=True)).to_have_count(0)
+            dismiss_toasts()
+            shot("registry-stale-base", full=True)
+            # r3 R4: a version-only candidate (no permission or name change) is still a reviewable update with Apply.
+            apps["partner-portal"]["registry_diff"] = {"current_version": 4, "candidate_version": 5, "base_etag": "base-4", "display_name_changed": False, "stale": False,
+                "added": [], "changed": [], "removed": [], "restores": []}
+            page.reload()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 4 → 5", exact=True)).to_be_visible()
+            expect(staged.get_by_role("button", name="Apply update", exact=True)).to_be_visible()
+            shot("registry-version-only", full=True)
+            # Reset to a reviewable diff for the read-only checks below.
+            apps["partner-portal"]["registry_diff"] = {"current_version": 4, "candidate_version": 5, "base_etag": "base-4", "display_name_changed": False, "stale": False,
+                "added": ["partner-portal:box:audit"], "changed": [], "removed": ["partner-portal:box:scan"], "restores": []}
+            page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Agents", exact=True).click()
+            expect(page.get_by_role("heading", name="Agent clients", exact=True)).to_be_visible()
+            page.wait_for_function("() => { const el = document.querySelector('nav[aria-label=\"Application sections\"] [aria-current=page]'); if (!el) return false; const r = el.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth }")
+            expect(page.get_by_text("Public client, PKCE required, no secret", exact=False)).to_be_visible()
+            expect(page.get_by_text("No machine scopes or sensitive-action approval", exact=False)).to_be_visible()
+            # #76: "by <display name>"; a registrant who is gone (null) shows no "by".
+            expect(page.get_by_text("by Raisal Wardana", exact=False).first).to_be_visible()
+            expect(page.get_by_text("Old editor plugin", exact=True).locator("xpath=..")).not_to_contain_text(" by ")
+            shot("agent-clients")
+            page.get_by_role("button", name="Register agent client", exact=True).click()
+            page.get_by_label("Name", exact=True).fill("Noovoleum test CLI")
+            page.get_by_label("Redirect URIs", exact=True).fill("http://127.0.0.1/callback\nhttp://[::1]:4545/oauth/callback")
+            expect(page.get_by_text("any port is allowed and everything else must match exactly", exact=False)).to_be_visible()
+            shot("agent-register")
+            page.get_by_role("button", name="Register agent client", exact=True).click()
+            expect(page.get_by_role("heading", name="Agent client registered", exact=True)).to_be_visible()
+            expect(page.get_by_text("There is no secret to copy.", exact=False)).to_be_visible()
+            verify_copy(page.get_by_role("button", name="Copy agent client ID", exact=True), "fixture-agent-created")
+            shot("agent-registered")
+            page.get_by_role("button", name="Done", exact=True).click()
+            created_row = page.get_by_role("list", name="Agent clients").get_by_role("listitem").filter(has_text="Noovoleum test CLI")
+            expect(created_row.get_by_text("Enabled", exact=True)).to_be_visible()
+            expect(created_row.get_by_text("by Raisal Wardana", exact=False)).to_be_visible()
+            created_row.get_by_role("button", name="Edit", exact=True).click()
+            expect(page.get_by_role("heading", name="Edit Noovoleum test CLI", exact=True)).to_be_visible()
+            page.get_by_label("Redirect URIs", exact=True).fill("http://[::1]:4545/oauth/callback")
+            shot("agent-edit")
+            n = len(writes)
+            save_agent = page.get_by_role("button", name="Save agent client", exact=True)
+            save_agent.click()
+            page.wait_for_timeout(1400)
+            assert len(writes) == n, writes[n:]
+            page.get_by_label("Name", exact=True).press("Enter")
+            page.wait_for_timeout(150)
+            assert len(writes) == n, writes[n:]
+            hold(save_agent)
+            expect(page.get_by_role("heading", name="Edit Noovoleum test CLI", exact=True)).to_have_count(0)
+            expect(created_row.get_by_text("1 redirect", exact=False)).to_be_visible()
+            created_row.get_by_role("button", name="Disable…", exact=True).click()
+            disable_dialog = page.locator('[role="alertdialog"], [role="dialog"]').filter(has_text="within 5 minutes")
+            expect(disable_dialog.get_by_text("within 5 minutes", exact=False)).to_be_visible()
+            expect(disable_dialog.get_by_text("can't be undone", exact=False)).to_be_visible()
+            page.wait_for_function("el => parseFloat(getComputedStyle(el).opacity) > 0.99 && !el.getAnimations({subtree: true}).some(a => a.playState === 'running')", arg=disable_dialog.element_handle())
+            box = disable_dialog.bounding_box()
+            assert box and box["y"] >= 0 and box["y"] + box["height"] <= 900
+            shot("agent-disable-dialog", allow_animations=True)
+            confirm = disable_dialog.get_by_role("button", name="Confirm", exact=True)
+            expect(confirm).to_be_disabled()
+            n = len(writes)
+            confirm.evaluate("button => button.click()")
+            page.wait_for_timeout(150)
+            assert len(writes) == n, writes[n:]
+            expect(disable_dialog.get_by_role("heading", name="Disable Noovoleum test CLI permanently?", exact=True)).to_be_visible()
+            if width < 800:
+                for control in [disable_dialog.locator("input"), confirm, disable_dialog.get_by_role("button", name="Cancel", exact=True)]:
+                    assert control.bounding_box()["height"] >= 44, control
+            disable_dialog.locator("input").fill("Noovoleum test CLI")
+            confirm.click()
+            # A 503 keeps the dialog open with the error inside it, and Cancel stays usable.
+            expect(disable_dialog.get_by_role("alert")).to_contain_text("Could not disable this agent client")
+            expect(disable_dialog.get_by_role("button", name="Cancel", exact=True)).to_be_enabled()
+            shot("agent-disable-error")
+            confirm.click()
+            # The fixture's next 409 means the row is already disabled/gone server-side: the UI refetches and closes instead of sticking.
+            expect(disable_dialog).to_have_count(0)
+            expect(created_row.get_by_text("Enabled", exact=True)).to_be_visible()
+            created_row.get_by_role("button", name="Disable…", exact=True).click()
+            disable_dialog = page.locator('[role="alertdialog"], [role="dialog"]').filter(has_text="within 5 minutes")
+            disable_dialog.locator("input").fill("Noovoleum test CLI")
+            disable_dialog.get_by_role("button", name="Confirm", exact=True).click()
+            expect(created_row.get_by_text("Disabled", exact=True)).to_be_visible()
+            assert writes[-5:] == [("POST", "partner-portal/agent-clients", {"name": "Noovoleum test CLI", "redirects": ["http://127.0.0.1/callback", "http://[::1]:4545/oauth/callback"]}), ("PATCH", "partner-portal/agent-clients/fixture-agent-created", {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"]}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {})]
+            shot("agent-disabled")
+            page.get_by_role("main").get_by_role("link", name="Applications", exact=True).click()
+            expect(search).to_have_value("54f636a2")
+            page.get_by_role("link", name="Register application", exact=True).click()
+            expect(page.get_by_role("heading", name="Register application", exact=True)).to_be_visible()
+            page.get_by_label("App ID", exact=True).fill("sample-oauth")
+            page.get_by_label("API audience", exact=True).fill("https://api.onboarding.example")
+            page.get_by_label("Redirect URIs (optional)", exact=True).fill("https://sample.example/callback")
+            shot("register")
+            register = page.get_by_role("button", name="Register application", exact=True)
+            with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/apps/sample-oauth")):
+                register.click()
+            expect(page.get_by_role("button", name="Registering…", exact=True)).to_be_disabled()
+            registration_url = page.url
+            page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Applications", exact=True).click()
+            expect(page).to_have_url(registration_url)
+            expect(page.get_by_text("Wait for registration to finish so you can copy the client secret.")).to_be_visible()
+            assert page.evaluate("!window.dispatchEvent(new Event('beforeunload', { cancelable: true }))")
+            route, result = pending_registration.pop()
+            route.fulfill(status=201, json=result)
+            expect(page.get_by_text("It won’t be shown again.", exact=True)).to_be_visible()
+            expect(page.get_by_text(placeholder, exact=True)).to_be_visible()
+            assert writes[-1] == ("POST", "sample-oauth", {"audience": "https://api.onboarding.example", "redirects": ["https://sample.example/callback"]})
+            verify_copy(page.get_by_role("button", name="Copy client secret", exact=True), placeholder)
+            shot("registered")
+            page.get_by_role("link", name="Open client", exact=True).click()
+            expect(page.get_by_role("heading", name="sample-oauth", exact=True)).to_be_visible()
+            expect(page.get_by_text(placeholder, exact=True)).to_have_count(0)
+            page.goto(origin + "/orgs/cedar/members")
+            expect(page.get_by_title("Organization · Cedar Logistics", exact=True)).to_be_visible()
+            expect(page.get_by_text("Your organization role: Admin", exact=True)).to_be_visible()
+            shot("members")
+            page.keyboard.press("Control+k")
+            page.get_by_placeholder("Jump to an organisation or page…").fill("Allowed permissions")
+            page.get_by_role("option", name="Allowed permissions", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/cedar/ceiling")
+            page.goto(origin + "/system/settings")
+            expect(page.get_by_role("heading", name="Security settings", exact=True)).to_be_visible()
+            # The issuer row is visible in this viewport's layout only: configured + effective, not the hidden layout's copies.
+            expect(page.get_by_text("https://auth.noovoleum.example/api/auth", exact=True).filter(visible=True)).to_have_count(2)
+            shot("settings")
+            if theme == "light":
+                page.goto(origin + "/applications/register")
+                page.get_by_label("App ID", exact=True).fill("uncertain-app")
+                page.get_by_label("API audience", exact=True).fill("https://api.uncertain.example")
+                flags["uncertain"] = True
+                page.get_by_role("button", name="Register application", exact=True).click()
+                expect(page.get_by_text("Could not confirm registration.", exact=False)).to_be_visible()
+                expect(page.get_by_role("button", name="Register application", exact=True)).to_be_disabled()
+                page.get_by_role("link", name="Check Applications", exact=True).click()
+                assert parse_qs(urlsplit(page.url).query) == {"q": ["uncertain-app"]}
+                flags["load_error"] = True
+                page.goto(origin + "/applications")
+                expect(page.get_by_text("Could not load applications.", exact=True)).to_be_visible()
+                flags["load_error"] = False
+                page.get_by_role("button", name="Retry", exact=True).click()
+                expect(partner).to_be_visible()
+                if width > 800:
+                    page.get_by_title("System · all organizations", exact=True).click()
+                    page.get_by_role("option", name="Cedar Logistics admin", exact=True).click()
+                    expect(page.get_by_title("Organization · Cedar Logistics", exact=True)).to_be_visible()
+                    page.go_back()
+                    expect(page.get_by_title("System · all organizations", exact=True)).to_be_visible()
+            authority.update(platformOwner=False, appManage=False)
+            page.goto(origin + "/applications")
+            expect(partner).to_be_visible()
+            expect(page.get_by_role("link", name="Register application", exact=True)).to_have_count(0)
+            expect(page.get_by_text("Platform owner", exact=True)).to_have_count(0)
+            shot("applications-viewer")
+            page.goto(origin + "/applications/clients/partner-portal/oauth")
+            expect(credentials.get_by_text("Two secrets are currently valid.", exact=False)).to_be_visible()
+            for label in ("Rotate secret", "Revoke previous secret", "Copy secret"):
+                expect(credentials.get_by_role("button", name=label, exact=True)).to_have_count(0)
+            expect(credentials.get_by_text(rotated_placeholder, exact=True)).to_have_count(0)
+            page.get_by_role("link", name="Redirect URIs", exact=True).click()
+            expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
+            expect(edit).to_have_count(0)
+            # A reader sees the staged diff but no fetch or apply controls.
+            page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
+            staged = page.get_by_role("group", name="Staged registry update")
+            expect(staged.get_by_text("Version 4 → 5", exact=True)).to_be_visible()
+            expect(staged.get_by_text("box:audit", exact=True)).to_be_visible()
+            for label in ("Apply update", "Remove and apply", "Restore and apply"):
+                expect(page.get_by_role("button", name=label, exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Fetch permissions", exact=True)).to_have_count(0)
+            shot("registry-reader", full=True)
+            page.goto(origin + "/applications/register")
+            expect(page.get_by_text("You don’t have permission to register applications.")).to_be_visible()
+            authority.update(appRead=False, settingsRead=False, userRead=False, orgRead=False, orgManage=False, auditRead=False, devDesignRead=True)
+            page.route("**/v1/developer/design/**", lambda r: r.fulfill(path=web.parent / "developer/design" / ("design.html" if urlsplit(r.request.url).path.endswith("/index.html") else urlsplit(r.request.url).path.split("/design/", 1)[1])))
+            page.goto(origin + "/dev/design-system#query-boundary")
+            board = page.frame_locator('iframe[title="Design playground"]')
+            expect(board.get_by_text("With TanStack Query — useQuery", exact=True)).to_be_visible()
+            query_table = board.get_by_role("table").first
+            expect(query_table.get_by_role("row").nth(1)).to_be_visible()
+            assert board.locator("html").evaluate("el => el.scrollWidth <= innerWidth"), "Playground controls overflow the iframe"
+            board.get_by_role("button", name="empty", exact=True).first.click()
+            expect(board.get_by_text("No members yet", exact=True)).to_be_visible()
+            board.get_by_role("button", name="success", exact=True).first.click()
+            expect(query_table.get_by_role("row").nth(1)).to_be_visible()
+            expect(page.get_by_role("link", name="Internal docs", exact=True)).to_have_count(0)
+            shot("design-playground")
+            page.goto(origin + "/applications/clients/partner-portal")
+            expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
+            assert len(writes) == (19 if theme == "light" else 18), writes  # +1: the add-only redirect save; +4: add-only/restore-only registry pull/apply pairs; +1: stale-base pull; +5: agent register/edit/disable with its fixture 503 and 409 retries
+            assert not errors, errors
+            page.close()
+            print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

@@ -32,7 +32,8 @@ Ground rules:
 
    | Role | `auth:` permissions (summary) | Can never |
    |---|---|---|
-   | `platform_owner` | everything | — |
+   | `platform_owner` | everything within the pinned ceiling | — |
+   | `platform_developer` | `auth:developer.docs:read`, `auth:developer.design:read` (independently gated) | System administration and API execution |
    | `platform_admin` | `auth:org:*`, `auth:user:*`, `auth:app:*`, `auth:org.ceiling:manage`, `auth:session:*`, `auth:audit:read` | change owners, security settings, signing keys, audit export |
    | `platform_security` | `auth:settings:*`, `auth:system:*`, `auth:session:*`, `auth:audit:read`, `auth:audit:export`, `auth:audit.pii:read` | create orgs/users, grant roles |
    | `platform_auditor` | every `…:read` except `auth:audit.pii:read` and secret/recovery material; PII needs a separate grant | any write, test or retry action |
@@ -43,7 +44,9 @@ Ground rules:
    catalog against the grammar (N2). Tenant `owner`/`admin` are different roles and remain tenant-only.
 
 3. **Separation of duties.** `platform_owner` and `platform_security` cannot be held by the same
-   person while there are ≥ 2 owners. Nobody can grant a role to themselves.
+   person while there are ≥ 2 owners. Nobody can grant a role to themselves. Removing one's own role (a
+   strict subset of the roles held) is allowed, with step-up and the owner invariant, so a sole owner who
+   also holds `platform_security` drops it before adding a second owner.
 4. **No flag in tokens.** Platform powers never appear as a token flag (contract §4.3.4, C03). Every
    `/v1/admin/*` request recomputes the caller's current permissions from the database. A missing
    membership, catalog entry or ceiling, or a lookup error, means deny.
@@ -54,14 +57,16 @@ Ground rules:
 
 - **Owner count.** There must be 1–3 *usable* owners: active, not banned, with MFA satisfied, either
   by a local second factor (Better Auth `twoFactor`/passkey plugins, which must be enabled) or by an
-  IdP assertion whose `amr` includes `mfa` (N14). Bootstrap: the CLI seeds the first owner, and the
+  IdP assertion whose `amr` includes `mfa` (N14). The installation-key protected browser setup creates the first owner, and the
   invariant is enforced from that owner's first MFA enrolment onward. Every
   path that could drop below 1 is rejected in the same database transaction as the change (row lock
   on the platform-org owner set). This covers role change, leave, removal, ban, deletion and IdP
   unlink.
 - **Adding an owner or transferring ownership** needs the approval of a second owner, when one exists.
   With exactly 1 owner, the owner can add a second owner alone (step-up + external alert). It can
-  never deadlock.
+  never deadlock. The alert is an email to every owner, the new one included, sent after commit; the
+  `staff.roles` audit row is the durable record (a failed send is not retried). With no mail sender
+  configured (`AUTH_EMAIL_FROM` unset) the add still succeeds and the server logs that the alert was skipped.
 - **Break-glass recovery,** for when every owner is lost (N14). It needs **two people**:
   - a sealed recovery credential held by security in the vault, under split custody;
   - plus host-CLI enablement (`cli recovery enable --ticket …`) by a second person, which records the
@@ -88,7 +93,7 @@ Ground rules:
 | 8 | **Sessions**: browser sessions + the OAuth grants (apps) hanging off each, residual token lifetime, back-channel delivery state (C14) | `auth:session:read` | Platform only: end session (ends all its app grants; the affected apps are shown before confirming), revoke one shared app grant (`auth:session:revoke`) | platform: all. Org admin: "revoke this org's app access" for a member, which writes a per-user/org/app revocation record that issuance, refresh, overflow and decisions all honour. It never touches the shared refresh token or session, and shows the remaining token lifetime (≤ 300 s). No IP/UA without `auth:audit.pii:read` (N15, R3-M4) |
 | 9 | **Audit log**: filters on time, actor, org (+ descendants), app, action, outcome, IP | `auth:audit:read` | export (`auth:audit:export`, step-up; exports are audited) | platform: all. Org admin: only events whose `org_path` **as stored at write time** is within their current subtree; never user-level events; a re-parent never reveals events from before the move (N15). IP/email masked unless `auth:audit.pii:read` |
 | 10 | **Security settings**: password + MFA policy (platform / per org), lifetimes, email domains, rate limits, IdP connections, impersonation switch | `auth:settings:read` | edit (`auth:settings:manage`, step-up, before/after audited) | platform only |
-| 11 | **System**: signing keys (`not_before`, age, next rotation), version/migrations, webhook endpoints + delivery log, audit sink and archive status, last checkpoint verification | `auth:system:read` | schedule key rotation (`not_before = now + 24 h`, contract §4.2), retry webhook, test sink (`auth:system:manage`, step-up) | platform only |
+| 11 | **System**: signing keys (`not_before`, age, next rotation), version/migrations, webhook endpoints + delivery log, audit sink and archive status, last checkpoint verification | `auth:system:read` | schedule key rotation (`not_before = now + 24 h`, contract §4.2), retry webhook, test sink (`auth:system:manage`, step-up). Key rotation is deferred: it runs from the operator CLI (`cli key rotate`) as the owner role, because the runtime role must not write signing keys (JWKS publishes every stored row). Console rotation needs an owner-materialised design (an audited request that `cli`/migrate turns into a key) in a follow-up | platform only |
 
 Every page shows where each value comes from and when it was last checked (database, sink cursor,
 checkpoint job, key adapter). A page shows "unknown", never green, when its source is unreachable (C15).
@@ -100,12 +105,61 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
   ceilings on partner orgs, setting or clearing `pending_review`, registration-policy changes, signing keys,
   security settings, sink changes, audit export, client creation and secret rotation, redirect-URI
   edits, impersonation start, recovery.
-- **What step-up means:** a fresh password + MFA (or a passkey) within the last 5 minutes, bound to the
-  session.
+- **What step-up means:** an authenticator code or an emailed code, entered in the action itself and bound to the
+  session. No password, and no step-up token that outlives the request.
   - Refreshing the session does not reset the clock, and neither does impersonation or a "remember this
     device" cookie.
   - Permission and target revision are rechecked when the action executes.
   - Unknown assurance means deny.
+  - The Users console sends the code in the action request itself (`method` + `code`). The server rechecks the
+    session, the code and the capability before committing, shares attempt limits across replicas and rejects reuse
+    of the same code for another action. An authenticator code is checked against the account's one enrolled
+    authenticator: an account with none, or with more than one, cannot step up with an authenticator code. An emailed
+    code is requested per session (`POST /v1/step-up/email-code`), at most five per user in 15 minutes; it lives five
+    minutes, accepts three wrong tries and is spent by the one action that commits with it. Codes are stored hashed and
+    are never sign-in codes. These checks never renew or end the session they look at. SSO freshness and backup codes do
+    not authorize these writes. Staff/owner suspension and session termination remain protected.
+  - Adding an authenticator (Account security): accounts with a password send `{password}` to `/api/auth/two-factor/enable`.
+    Accounts without one send `{}` and an `x-auth-enroll-code` header with a code mailed to that session (`purpose: "enroll"`).
+    Both confirm with `{code}` (the authenticator code) at `/api/auth/two-factor/verify-totp`; the console sends an
+    `x-auth-enrollment` acknowledgement of the setup it received. Passwordless accounts also resend the same mailed
+    code in `x-auth-enroll-code`; password accounts do not resend the password.
+    Confirm checks exactly one pending setup and, when required, verifies and spends the mailed code in the same
+    transaction as the enrolment. A rollback leaves those changes unwritten; a wrong code can commit an attempt
+    increment. A retry with the same mailed code requires the issuance to still be live and unlocked.
+    After the live-session lookup, an instance refuses a concurrent enrolment for the same account before taking a pool
+    slot (`503 enroll_busy`). A nonblocking PostgreSQL advisory lock covers other instances once they have a slot. The
+    slot is held through lock admission, transaction and cleanup; the five-second lock timeout and ten-second statement
+    timeout apply inside the transaction. Queued post-commit work (revoking the ended session's tokens) uses its own
+    checkout. While a setup is pending, wrong authenticator codes
+    are limited per account. Account security starts the setup once more by itself when the one it showed no
+    longer matches (a password account is asked for its password again); a refusal that repeats, or an enabled
+    flag with no usable authenticator, is a state the page cannot repair, so it says to contact support and
+    deletes or replaces nothing. Repairing such an account is an operator's database action, not a route: with the
+    account holder present and the audit actor set, remove its pending setups and clear the flag, or keep the one
+    verified factor the holder proves with a code and remove the other.
+    `GET /v1/me` carries an optional `authenticator` boolean for the signed-in user: true when the account has
+    exactly one verified authenticator, which is what an authenticator step-up needs besides `mfaEnabled`. It is
+    its own member, so an older console ignores it, and it counts rows only: it does not certify that the stored
+    secret still decrypts or produces a valid code.
+    The password sign-in of an account cannot be unlinked, and an account that already has an authenticator cannot
+    verify a code through that route again.
+    Account security also lets a person rename themselves (`/update-user`, 1–120 characters, email read-only), remove
+    passkeys, unlink Google/Microsoft, list their sessions and sign out one or all others. `/unlink-account` and
+    `/passkey/delete-passkey` refuse (`403 last_sign_in_method`) when nothing else would let the account sign in: another
+    linked account, a passkey, a password, or the email code (only where `/v1/meta` `emailCode` is true). A linked account counts only while its provider
+    is configured on this installation. Without a mail sender, recovery for an account left with no way to sign in is an
+    operator action. Self-service removals need a live session; only `/unlink-account` and `/list-sessions` need a fresh
+    one (signed in within 24 hours). Removals by one account run one at a time, check and delete in one transaction; one
+    that cannot start within the five-second lock timeout (ten-second statement timeout) answers a retryable
+    `503 sign_in_change_busy` and removes nothing.
+    Suspension and retrying session cleanup require both user management and session revocation;
+    reactivation does not require session revocation. Auth session termination does not confirm delivery
+    of logout notifications to connected apps. Operators with MFA can register app-bound clients in
+    Applications. The password-only CLI refuses MFA accounts; Applications does not replace generic
+    `cli client` registration, including its resource and consent options.
+  - Developer grants are changed separately from other staff roles. General invite and recovery email
+    remain unavailable without an approved delivery flow; first-owner bootstrap is not that flow.
 - **CSRF and rate limits:** every cookie-authenticated mutation (including `/v1/*`) checks `Origin` /
   `Sec-Fetch-Site`. Step-up challenges are rate-limited.
 - **Impersonation** is off by default.
@@ -134,13 +188,13 @@ Auth, oauth-provider or `/v1` route has no mapping.
 |---|---|
 | Sign-in | `auth.signup`, `auth.login.succeeded\|failed`, `auth.mfa.challenged\|failed`, `auth.password.reset_requested\|reset`, `auth.email.verified`, `auth.logout`, `auth.stepup` |
 | OAuth | `oauth.consent`, `oauth.code.issued`, `oauth.refresh.reuse_detected`, `oauth.refresh.failed`, `oauth.token.revoked`, `oauth.denied.no_app_access` (all unsampled). Token issuance counts are **metrics**, not audit events, and carry an explicit route-inventory exemption |
-| Sessions | `session.ended`, `session.grant_revoked` |
+| Sessions | `session.end_requested` (with the step-up spend), then `session.ended` or `session.end_failed`; `session.grant_revoked` |
 | Users | `user.created\|updated\|banned\|unbanned\|deleted\|restored` |
 | Orgs | `org.created\|renamed\|reparented\|status_changed\|deleted\|restored`, `org.ceiling.updated` |
 | Members / roles | `member.added\|removed\|role_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
 | Apps / clients | `app.registered\|permission_removed\|permission_restored`, `client.created\|updated\|secret_rotated\|disabled` |
 | Platform | `platform.staff_changed`, `platform.owner_change_requested\|approved`, `recovery.enabled\|used`, `settings.updated`, `key.rotated`, `impersonation.enabled\|started\|ended` |
-| Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed` |
+| Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed`, `audit.pii_erased`, `audit.split` (the one-way PII split of historical rows, `{ rows }`), `audit.unknown` (an unknown event name in production) |
 
 ### 4.2 Correctness (C07, N11)
 - A change and its audit row are written **in the same transaction, by construction**. Security-state
@@ -157,7 +211,10 @@ Auth, oauth-provider or `/v1` route has no mapping.
   transaction on the acquired connection: it first runs `set_config('noov.actor', …, true)` and
   `set_config('noov.op', …, true)`, then the mutation, on that same connection, so pooled connections
   can never leak context between requests. This covers base-adapter and transaction-adapter writes and
-  deletes, the CLI and jobs. Privileged writes without context fail closed. `actor_type: unknown` is
+  deletes, the CLI and jobs. Privileged writes without context fail closed. CLI writes are attributed to
+  the constant `system:cli` (database triggers see `cli:operator`): an OS user name inside a container is
+  neither meaningful nor pseudonymous, so the person is identified by the cluster or database access record
+  of the job that ran the command. `actor_type: unknown` is
   allowed only for operations classified as anonymous or system (sign-up, sign-in), never for admin
   paths. Vector: concurrent, differently attributed requests reusing pooled connections.
 - Attempts that are denied or fail are separate event types and never imply a change happened. One
@@ -197,7 +254,25 @@ Auth, oauth-provider or `/v1` route has no mapping.
   drill is part of the release gate.
 - **Exports:** filters are frozen to the caller's authorized scope, the export is audited, and CSV cells
   are escaped against formula injection.
-- The v0 `acl_audit` table is migrated once, then dropped.
+- The console evidence stays in `acl_audit`; `acl_audit_pii` holds erasable actor and subject snapshots.
+  The migration moves existing structured email/name/IP fields, drops free-form detail outside the allowlist,
+  and keeps the original row ID and timestamp. Run the owner-role migration before starting new pods; old
+  restricted pods cannot write the pre-split format after migration. Roll back only to a split-aware build.
+  No earlier build is split-aware, so after this migration an image rollback crash-loops: recover forward
+  (fix and redeploy), or restore the database from the pre-migration backup together with the old image.
+  Take that backup before deploying it. The rewrite is dated by one `audit.split` receipt. Sidecar rows can
+  be changed or removed only by the migration role; a trigger enforces this, so an older image's grant
+  sweep cannot reopen them to the runtime role. An unknown event name throws (and its change rolls back)
+  unless `NODE_ENV=production`, where it is written as `audit.unknown` with no detail.
+- To erase a subject's console audit PII, run `cli audit erase --user <id>` with the migration database role,
+  not the runtime role. The command is idempotent; it retains the evidence and marks the corresponding PII
+  slots erased. Any slot on legal hold blocks the entire request. The operator records holds on the matching
+  `acl_audit_pii` slots (`legal_hold`) before authorizing erasure. Erasure covers slots linked to the user ID
+  and unlinked slots holding the user's current email address (for example an invitation sent before they
+  had an account); a hold on either blocks it. An address the user no longer has, or an invitee who never
+  became a user, is outside this command: an operator clears it with owner SQL on the matching unlinked
+  slots, checking `legal_hold` first and recording the reason. This command does not erase account data,
+  earlier backups, or external copies.
 
 ## 5. Route inventory (R3-m9)
 The repo keeps one version-pinned file, `contract/routes.json`, generated from the pinned Better Auth
@@ -205,9 +280,14 @@ and oauth-provider route table. CI regenerates it and fails on any diff. It clas
 exactly one of:
 - `public-canonical`: served on `auth.noovoleum.com` only (token, userinfo, discovery, JWKS,
   back-channel/end-session, revoke, introspect);
-- `public-alias`: also served under `{service}/auth/*` (template pages under `/auth/ui/*`, sign-in,
-  sign-up, factor steps, password reset, email verification, OAuth authorize/consent/continue and their
-  callbacks, sign-out, get-session);
+- `public-alias`: also served under `{service}/auth/*` on explicitly allowed hosts (template pages under
+  `/auth/ui/*`, sign-in, sign-up, password reset, email verification, OAuth authorize/consent/continue
+  and their callbacks, sign-out, get-session). Enrolled password sign-in may complete MFA with
+  `POST /auth/two-factor/verify-totp` or `POST /auth/two-factor/verify-backup-code`. Email-code sign-in
+  may request its code with `POST /auth/email-otp/send-verification-otp`, sign-in codes only: the shared
+  before-hook refuses any other `type` before the plugin runs, sign-up is off, and the email verification,
+  password reset and email change OTP routes are disabled. No other factor
+  routes are exposed under the alias; factor enrollment stays on the Auth console.
 - `server-only`: reachable only from the cluster network (`/v1/decisions`, `/v1/sessions/{sid}/end`,
   `PUT /v1/apps/*`);
 - `public-v1`: bearer- or cookie-authenticated `/v1` routes on the canonical host (`/v1/me*`,

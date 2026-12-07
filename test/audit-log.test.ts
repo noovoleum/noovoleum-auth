@@ -1,0 +1,119 @@
+import { expect, test } from "bun:test"
+import { auditCsv, maskPii } from "../server/audit-log.ts"
+import { writeAudit, type AuditEvent } from "../server/audit-write.ts"
+import type { Reader } from "../server/db.ts"
+
+test("audit writer drops unknown fields and fails closed on unknown event names", async () => {
+  const calls: unknown[][] = []
+  const db: Reader = { query: async (_sql, values = []) => { calls.push(values); return { rows: [], rowCount: 0 } } }
+  const env = process.env.NODE_ENV
+  try {
+    process.env.NODE_ENV = "test"
+    await writeAudit(db, "user:one", "member.role", {
+      userId: "two", orgId: "nusantara", role: "owner", previousRole: "member", email: "devi@nusantara.test",
+      password: "never-store-this", token: "never-store-this", name: "not-an-allowed-field-for-this-event",
+    })
+    expect(calls).toEqual([[
+      JSON.stringify([{ slot: "detail", pii: { email: "devi@nusantara.test" }, user_id: "two" }]),
+      "user:one", "member.role", JSON.stringify({ orgId: "nusantara", userId: "two", role: "owner", previousRole: "member" }),
+    ]])
+    const unknown = "unknown-devi@nusantara.test" as AuditEvent
+    await expect(writeAudit(db, "user:one", unknown, { email: "devi@nusantara.test" })).rejects.toThrow("Unknown audit event")
+    expect(calls).toHaveLength(1)
+    process.env.NODE_ENV = "production"
+    await writeAudit(db, "user:one", unknown, { email: "devi@nusantara.test" })
+    expect(calls[1]).toEqual(["[]", "user:one", "audit.unknown", "{}"])
+  } finally {
+    if (env === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = env
+  }
+})
+
+const forms: Array<[string, string]> = [
+  ["zone fe80::1%eth0", "zone fe80:x%eth0"],
+  ["mapped ::ffff:1.2.3.4", "mapped :x"],
+  ["compact ip:2001:db8::1", "compact ip:2001:x"],
+  ["bracket [2001:db8::abcd]:443", "bracket [2001:x]:443"],
+  ["sentence from fe80::1.", "sentence from fe80:x."],
+  ["addr:::1", "addr:x"],
+  ["prefixed ip:fe80::1", "prefixed ip:fe80:x"],
+  ["trailing peer:2001:db8:::", "trailing peer:2001:x"],
+  ["v4 (10.0.0.1)", "v4 (10.0.0.x)"],
+  ["port peer_203.0.113.45:443", "port peer_203.0.113.x:443"],
+  ["glued ip1.2.3.4", "glued ip1.2.3.x"],
+  ["many a@x.io,b@y.io", "many a***@x.io,b***@y.io"],
+  ["angle Name <a@x.io>", "angle Name <a***@x.io>"],
+  ["literal john@[192.0.2.7]", "literal j***@[192.0.2.x]"],
+  ['quoted "devi+test"@nusantara.example', 'quoted "***@nusantara.example'],
+  ["star alice*smith@example.com", "star a***@example.com"],
+  ["star-only *@example.com", "star-only ****@example.com"],
+  ["stars ***@example.com", "stars ****@example.com"],
+  ["lookalike b***@example.com", "lookalike b***@example.com"],
+  // A quote left open in a local part: the address cannot be bounded, so nothing of the value is shown.
+  ['quoted-space "john doe"@x.io', "[redacted]"],
+  ["single-quoted-space 'john doe'@x.io", "[redacted]"],
+  ['quoted-at "john doe@support"@example.com', "[redacted]"],
+  ["apostrophe alice.family'lastname@example.com", "[redacted]"],
+  ['escaped-quote "john doe\\"x"@example.com', "[redacted]"],
+  ["unicode user@münchen.de", "unicode u***@münchen.de"],
+  ["combining user@mu\u0308nchen.de", "combining u***@mu\u0308nchen.de"],
+  ["zero-width user@ex\u200bample.com", "zero-width u***@ex\u200bample.com"],
+  ["sentence mail devi@x.io.", "sentence mail d***@x.io."],
+  ["unicode-local ä.b@x.io", "unicode-local ä***@x.io"],
+  ["overlap 1.2.3.4.25", "overlap 1.2.3.x"],
+  ["chain 1.2.3.4.5.6.7.8", "chain 1.2.3.x"],
+  ["glued-mail alice@x.io:owner=bob@y.io", "[redacted]"],
+  ["bom user@ex\ufeffample.com", "bom u***@ex\ufeffample.com"],
+  ["ideographic user@example\u3002com", "ideographic u***@example\u3002com"],
+  ["dotless ops@localhost", "dotless o***@localhost"],
+  ["long " + "a".repeat(16_384), "[redacted]"],
+  // No masked form is itself an address: a kept group plus "::" would be one (R-pr70-r5).
+  ["compressed 2001::", "compressed 2001:x"],
+  ["bare ::", "bare :x"],
+  ["loopback ::1", "loopback :x"],
+  ["hash 3f2a9c0d1e", "hash 3f2a9c0d1e"],
+  // Every @ must be consumed by a masked address, or nothing of the value is shown.
+  ["dangling alice@", "[redacted]"],
+  ["bracketed-at x a@[b@c.d]", "[redacted]"],
+]
+
+test("audit PII masker covers IP and email forms in values, arrays and keys", () => {
+  for (const [raw, masked] of forms) {
+    expect(maskPii(raw)).toBe(masked)
+    expect(maskPii({ nested: [raw] })).toEqual({ nested: [masked] })
+    expect(maskPii({ [raw]: "x" })).toEqual({ [masked]: "x" })
+  }
+})
+
+test("audit PII masker does not overwrite colliding masked object keys", () => {
+  expect(maskPii({ "devi@nusantara.example": 1, "dana@nusantara.example": 2 })).toEqual({
+    "d***@nusantara.example": 1,
+    "d***@nusantara.example#2": 2,
+  })
+  expect(maskPii({
+    "a***@x.io": 0,
+    "alpha@x.io": 1,
+    "atwo@x.io": 2,
+    "a***@x.io#2": 3,
+  })).toEqual({
+    "a***@x.io": 0,
+    "a***@x.io#2": 1,
+    "a***@x.io#3": 2,
+    "a***@x.io#4": 3,
+  })
+})
+
+test("CSV export uses the same masker", () => {
+  const csv = auditCsv([{ id: "1", at: "2026-10-15T10:00:00.000000Z", actor: "user:raisal", what: "member.role", detail: { note: "ip:2001:db8::1" } }], false)
+  expect(csv).toContain("ip:2001:x")
+  expect(csv).not.toContain("2001:db8")
+})
+
+test("one response shares one masking budget: once spent, later values are redacted unread", () => {
+  const row = (id: number) => ({ id: String(id), at: "2026-10-15T10:00:00.000000Z", actor: "user:x", what: "member.role", detail: { n: "1:".repeat(1000) } })
+  const lines = auditCsv(Array.from({ length: 400 }, (_, i) => row(i)), false).trim().split("\n").slice(1)
+  expect(lines[0]).not.toContain("[redacted]")
+  expect(lines.at(-1)).toContain("[redacted]")
+  // A fresh response starts with a fresh budget.
+  expect(auditCsv([row(0)], false)).not.toContain("[redacted]")
+})

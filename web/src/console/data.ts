@@ -46,9 +46,10 @@ export type FullOrg = { id: string; name: string; slug: string; members: Member[
 export type OrgRole = { id: string; role: string; permission: Record<string, string[]> | string; createdAt: string }
 
 export const meAtom = AuthApi.query("console", "me", { reactivityKeys: ["me"] })
+export const myAppsAtom = AuthApi.query("console", "myApps", {})
 export const appsAtom = AuthApi.query("console", "apps", { reactivityKeys: ["apps"] })
 export const metaAtom = AuthApi.query("meta", "meta", {})
-export const auditAtom = AuthApi.query("console", "audit", { reactivityKeys: ["audit"] })
+export const overviewAtom = AuthApi.query("console", "overview", { reactivityKeys: ["overview"] })
 export const ceilingAtom = Atom.family((orgId: string) => AuthApi.query("console", "ceiling", { params: { orgId }, reactivityKeys: [`ceiling:${orgId}`] }))
 export const setCeiling = AuthApi.mutation("console", "setCeiling")
 

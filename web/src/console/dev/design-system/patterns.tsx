@@ -210,12 +210,12 @@ export function QueryBoundaryPage() {
     <Page title="Query states & error boundary" description="Every fetched surface renders one of four states. Crashes are contained per-widget by PlaygroundErrorBoundary — one broken card never takes down the page. · organism"
       composes={["useQuery", "Table", "Avatar", "Badge", "Skeleton", "Button"]}>
       <div className="space-y-6">
-        <div className="grid gap-6 2xl:grid-cols-2">
+        <div className="grid grid-cols-1 gap-6 2xl:grid-cols-2">
           <TanStackQueryDemo />
           <FakeHarnessDemo />
         </div>
 
-        <div className="grid gap-4 lg:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div>
             <Sub>Crash boundary (per-widget)</Sub>
             <div className="mt-2 rounded-lg border p-4">

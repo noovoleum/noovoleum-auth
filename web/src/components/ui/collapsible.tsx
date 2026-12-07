@@ -1,31 +1,11 @@
-import { Collapsible as CollapsiblePrimitive } from "radix-ui"
+import * as React from "react"
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger as SdkCollapsibleTrigger } from "@ui-sdk/react/collapsible"
+import { asChildProps } from "./as-child"
 
-function Collapsible({
-  ...props
-}: React.ComponentProps<typeof CollapsiblePrimitive.Root>) {
-  return <CollapsiblePrimitive.Root data-slot="collapsible" {...props} />
+function CollapsibleTrigger({ asChild, children, ...props }: React.ComponentProps<typeof SdkCollapsibleTrigger> & { asChild?: boolean }) {
+  return <SdkCollapsibleTrigger {...props} {...asChildProps(asChild, children as React.ReactNode)} />
 }
 
-function CollapsibleTrigger({
-  ...props
-}: React.ComponentProps<typeof CollapsiblePrimitive.CollapsibleTrigger>) {
-  return (
-    <CollapsiblePrimitive.CollapsibleTrigger
-      data-slot="collapsible-trigger"
-      {...props}
-    />
-  )
-}
-
-function CollapsibleContent({
-  ...props
-}: React.ComponentProps<typeof CollapsiblePrimitive.CollapsibleContent>) {
-  return (
-    <CollapsiblePrimitive.CollapsibleContent
-      data-slot="collapsible-content"
-      {...props}
-    />
-  )
-}
+const CollapsibleContent = CollapsiblePanel
 
 export { Collapsible, CollapsibleTrigger, CollapsibleContent }

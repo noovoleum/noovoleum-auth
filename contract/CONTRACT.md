@@ -128,13 +128,19 @@ Lifetime is 300 s. Consumers use `exp`, never a constant.
   stay published ≥ max token lifetime + 24 h. Implementation (no fork):
   - **Publication:** our own route serves `{issuer}/jwks` from our key table: every retained public
     key, including ones not yet in use. The jwt plugin's `jwks.remoteUrl` points at this route (which
-    disables the built-in JWKS endpoint), and `keyPairConfig.alg = "ES256"`. The provider verifies its
+    disables the built-in JWKS endpoint), and `keyPairConfig.alg = ID_TOKEN_ALG` (default `"ES256"`). The provider verifies its
     own tokens and logout hints against the same URL.
   - **Signing:** the custom signer (`jwt.jwt.sign`, BA plugins/jwt/sign.mjs:24–25; it requires
     `remoteUrl`) picks the newest key with `not_before ≤ now`, keeps `typ`, issuer and payload
     unchanged, and fails closed if no key is eligible.
   - Automatic rotation and fallback minting are disabled; bootstrap provisions one eligible key.
     "Rotate key" schedules a new key with `not_before = now + 24 h`.
+  - **Per-profile signing (OIDC-PARITY §2.1):** the signer picks the alg from the token profile, never from a
+    caller hint. Access (`at+jwt`) and invalidation tokens always use the newest eligible ES256 key; ID and
+    logout tokens use the newest eligible key of `ID_TOKEN_ALG` (`ES256` default, or `RS256`), which is also
+    `keyPairConfig.alg`. No eligible key of the required alg fails closed; another alg is never substituted.
+    RSA keys live in `signing_key_rsa`, JWKS serves both tables, `cli key rotate --alg RS256` rotates them, and
+    bootstrap publishes one RSA key 24 h ahead. `ID_TOKEN_ALG=RS256` refuses to boot without an eligible RSA key.
   - Spike-proven before freeze (§15).
 
 ### 4.3 Claims
@@ -299,6 +305,31 @@ the issuer is identical everywhere.
 - Because the login page sits on the same domain, the user never leaves it.
 - Template steps: password, TOTP, passkey, email OTP, password reset, staff SSO (one button →
   `idp=authentik`, or the configured staff IdP, e.g. `zitadel` in dev), and consent. First-party clients skip consent.
+- **Forced re-authentication** (OIDC-PARITY §2.2). `prompt=login`, `max_age=0`, or a `max_age` the current
+  session does not satisfy needs a fresh **local** sign-in made after the request: an email code, a user-verified
+  passkey, or a password with a second factor when enrolled (a trusted device does not count). Federated sign-in
+  (Google, Microsoft, or staff SSO) cannot satisfy it: the request returns `error=login_required` and no code, as does
+  `prompt=none` when a sign-in would be needed. A positive `max_age` is
+  rechecked when consent is accepted and when the code is issued, so a session that ages past it on the consent page
+  also gets `login_required` and stores no consent. (Residual: the Accept check and the provider's consent write are not
+  atomic; a bound that runs out in the milliseconds between them stores the consent, and the code is still refused.)
+  `auth_time` is the local session's creation time. Authorize
+  refuses a repeated `client_id`, `redirect_uri`, `state` or `code_challenge` (`invalid_request`), any
+  `response_mode` other than `query`, and a POST body that is not `application/x-www-form-urlencoded` (HTTP 400 at
+  Auth). The sign-in page's **Back to the app** (`GET /v1/sign-in/cancel?<signed request>`) returns
+  `error=login_required` to the registered callback only for a valid signed request.
+- **Consent page (OIDC-PARITY §2.5).** When a client needs consent, the provider redirects to `/consent?<signed offer>`.
+  The page reads `GET /v1/consent-context?<signed offer>`: the server verifies the offer's signature and expiry and
+  needs a live session (401 without one, problem+json 400 for an expired, tampered or unsigned offer). It returns only
+  server-held facts: the client name, the exact redirect host, the requested scopes in fixed plain words (signed
+  `claims.userinfo` names map onto the same rows), the target app's display name, the signed-in user and an account
+  `binding`. An offer that is no longer eligible (callback removed, client disabled, no app access) gets no facts. Allow
+  and Deny POST `{accept, oauth_query}` to `/api/auth/oauth2/consent` with `x-noov-consent-user: <binding>` (a switched
+  account gets 409 `account_changed` and the page reloads; native callers that omit the header keep the provider's
+  contract, still bound to the session and the signed offer) and follow the returned `url`. Stored consent is reused;
+  `prompt=consent` always shows the page. Accept is audited as
+  `oauth.consent` on the `oauthConsent` row; deny writes one `oauth.consent.denied` attempt row. P1 serves the context
+  on the canonical host only; the alias-host page moves with the `/auth/ui/*` template.
 - The template is themed per client (logo, product name, accent) from client metadata, and is served
   only on allow-listed Noovoleum hosts.
 
@@ -516,8 +547,21 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
    consuming app against its own data, not by noovoleum-auth. Plans will later arrive as an additive
    org attribute and plan-specific pool ceilings; `pending_review` stays available for platform
    admins to apply manually.
-7. Staff SSO (the configured staff IdP: Authentik, or Zitadel in dev) creates the account on first login, with no memberships.
-8. `GET /v1/me/apps` lists the apps the user can open (for a launcher).
+7. Staff SSO (the configured staff IdP: Authentik, or Zitadel in dev) creates the account on first login, with no memberships,
+   and only for an address the IdP asserts as verified; another is refused and creates nothing.
+   An account that already exists is not merged by an email match: that user links SSO once from Account security, signed
+   in, with the same address asserted as verified by the IdP. A rule in the database marks an address which is not
+   verified here yet as verified when that link's row is written, in the same commit and for the staff IdP only. The
+   link changes neither the account's name nor its address. A staff link that predates that rule, on an account whose
+   address is not verified here, is refused on the first sign-in at which the IdP asserts the account's own address as
+   verified, and signs in on the next: the library writes the flag on the first attempt, for that address only, and
+   checks the copy it loaded before (`oauth2/link-account.mjs:277`, `:365`). While the IdP asserts another address,
+   each attempt is refused. Those rows are not backfilled: a link row alone does not show that the IdP asserted the
+   address. A later sign-in through the IdP leaves the account's name and address its own; on the account row it
+   updates the link's stored tokens. The row is offered for the configured SSO email domains, and a link that already
+   exists stays listed there whatever the domains say, so it can be removed like any other provider, never as the last
+   way to sign in.
+8. `GET /v1/me/apps` returns `{id, title, href}[]` for the signed-in session. It lists active registered apps with an explicit HTTPS launch URL and at least one current effective permission for the user. No match returns `[]`. The launch URL is platform-managed (`auth:app:manage`) in Registered apps, separate from the OAuth audience, callback URLs and permission manifest. Clearing the URL hides the app from the launcher without changing app access. Each destination still enforces its own access.
 9. Account self-deletion (required by UU PDP) must exist before the public self-serve launch; it is
    designed separately.
 
