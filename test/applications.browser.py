@@ -335,9 +335,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Delete user", exact=True).click()
             delete_confirm = page.get_by_role("dialog", name="Delete Nara Putri")
             expect(delete_confirm.get_by_text("ends every Auth session", exact=False)).to_be_visible()
-            delete_confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            delete_confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000001")
             expect(delete_confirm).to_have_count(0)
-            assert delete_calls == [{"method": "totp", "code": "000000"}], delete_calls
+            assert delete_calls == [{"method": "totp", "code": "000001"}], delete_calls
             expect(page.get_by_role("button", name="Restore user", exact=True)).to_be_visible()
             authority["mfaEnabled"] = False  # the enrolment form below needs an account without an authenticator
             # A failed Google/Microsoft link lands back here with ?error=…; the page says so.
