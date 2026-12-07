@@ -335,6 +335,8 @@ function ReparentOrg({ item, begin }: { item: Detail; begin: (parentId: string |
         const page = await json<{items: Row[]; next: string | null}>(`${path("orgs")}?${new URLSearchParams({q:"",after})}`, { signal })
         items.push(...page.items)
         if (!page.next) return { items }
+        // ponytail: sequential page fetch; a searchable picker if the organization count makes it slow.
+        if (page.next <= after) throw new Error("cursor did not advance")
         after = page.next
       }
     } })

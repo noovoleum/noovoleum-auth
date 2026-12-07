@@ -494,7 +494,7 @@ export async function roleGuard(ctx: any) {
 
 /** Tenant owner/admin of an eligible, non-platform org. Platform-org authority is platform_* roles only. */
 export async function tenantAdmin(userId: string, orgId: string, c: Reader) {
-  if (orgId === await platformOrgId(c) || !(await chains([orgId], c)).get(orgId)?.eligible) return false
+  if (orgId === await platformOrgId(c) || !(await chains([orgId], c)).get(orgId)?.eligible || !(await activeUser(userId, c))) return false
   const m = (await c.query<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [orgId, userId])).rows[0]
   return !!m && roleTokens(m.role).some((r) => r === "owner" || r === "admin")
 }

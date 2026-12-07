@@ -497,7 +497,7 @@ async function consumer(r: Request, parts: string[], u: URL) {
       join "oauthClient" cl on cl."clientId"=$3 and not coalesce(cl.disabled,false)
       join "oauthClientResource" link on link."clientId"=cl."clientId" and link."resourceId"=$4
       join "oauthResource" resource on resource.identifier=link."resourceId" and not coalesce(resource.disabled,false)
-      where s.id=$1 and s."userId"=$2 and s."expiresAt">now()
+      where s.id=$1 and s."userId"=$2 and s."expiresAt">now() and u.deleted_at is null
       and (not coalesce(u.banned,false) or u."banExpires"<=now())`, [t.payload.sid,t.payload.sub,client,t.audience])).rowCount
     if (!valid) return err(401, "unauthorized")
     const target = (await chains([b.org], c)).get(b.org)

@@ -108,7 +108,7 @@ async function transact<A>(context: AuthContext, f: (tx: Reader, adapter: DBTran
 async function fresh(tx: Reader, active: ReturnType<typeof live>) {
   const { rows: [s] } = await tx.query<{ expiresAt: Date; twoFactorEnabled: boolean }>(`select s."expiresAt",u."twoFactorEnabled"
     from session s join "user" u on u.id=s."userId"
-    where s.id=$1 and s.token=$2 and u.id=$3 and u.email=$4 and s."expiresAt">clock_timestamp()
+    where s.id=$1 and s.token=$2 and u.id=$3 and u.email=$4 and s."expiresAt">clock_timestamp() and u.deleted_at is null
       and (not coalesce(u.banned,false) or u."banExpires"<=clock_timestamp())`,
   [active.session.id, active.session.token, active.user.id, active.user.email])
   if (!s) throw unauthorized()

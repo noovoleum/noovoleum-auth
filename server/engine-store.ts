@@ -50,6 +50,7 @@ export async function migrateEngine(c: Reader = pool) {
     alter table organization add column if not exists deleted_at timestamptz;
     alter table "user" add column if not exists deleted_at timestamptz;
     alter table acl_audit add column if not exists org_path text[];
+    create index if not exists acl_audit_org_path_idx on acl_audit using gin (org_path);
     alter table acl_app add column if not exists launch_url text;
     alter table acl_app add column if not exists registry_url text;
     alter table acl_app add column if not exists registry_hash text;
