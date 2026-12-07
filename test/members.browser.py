@@ -126,7 +126,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/engine/orgs/nusantara/members**", engine_members)
 
             def hold(button, ms=1600):
-                button.scroll_into_view_if_needed()
+                button.evaluate("e => e.scrollIntoView({ block: 'center' })")
                 box = button.bounding_box()
                 page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
                 page.mouse.down()
