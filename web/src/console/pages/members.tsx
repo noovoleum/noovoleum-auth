@@ -14,7 +14,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Skeleton } from "@/components/ui/skeleton"
 import { toast } from "@/components/ui/toast"
 import { useIsMobile } from "@/hooks/use-mobile"
-import { orgAtom, rolesAtom, ba } from "../data"
+import { BUILTIN, ba, fromMap, orgAtom, rolesAtom, type OrgRole } from "../data"
 import { ConfirmButton } from "../confirm"
 import { isOrgAdmin, PageHeader, useMe } from "../shell"
 
@@ -56,10 +56,59 @@ function requestMessage(error: unknown, action: "add" | "remove") {
 }
 
 const memberName = (m: Member) => m.user.name || m.user.email || "Unnamed user"
-const touch = "max-md:h-11 pointer-coarse:h-11"
+const touch = "max-md:min-h-11 max-md:h-11 pointer-coarse:min-h-11 pointer-coarse:h-11"
 
-function AddMemberDialog({ orgId, roles, close, added }: { orgId: string; roles: string[]; close: () => void; added: () => void }) {
-  const emailId = useId(), roleId = useId(), helpId = useId()
+// Tenant roles only. Platform roles are never offered here (CONTRACT §3.6).
+const BUILTIN_ROLE_DESCRIPTIONS: Record<string, string> = {
+  owner: "Full organization access up to the permission ceiling",
+  admin: "Manages members, roles and invitations; all app permissions within the ceiling",
+  member: "Organization member; no app permissions on its own",
+}
+
+function customRoleCounts(roles: OrgRole[]) {
+  const counts = new Map<string, number>()
+  for (const r of roles) {
+    const map = r.permission && typeof r.permission === "object" ? r.permission : {}
+    const count = fromMap(map).filter((p) => !BUILTIN.has(p.split(":")[0]!)).length
+    counts.set(r.role, count)
+  }
+  return counts
+}
+
+function describeRole(role: string, counts: ReadonlyMap<string, number>): string | undefined {
+  if (Object.hasOwn(BUILTIN_ROLE_DESCRIPTIONS, role)) return BUILTIN_ROLE_DESCRIPTIONS[role]
+  const count = counts.get(role)
+  if (count === undefined) return undefined
+  return count === 1 ? "1 permission" : `${count} permissions`
+}
+
+// Returned directly inside SelectContent so @ui-sdk's label scanner reads value/label before the popup opens.
+function roleOption(role: string, description: string | undefined, descId: string) {
+  return (
+    <SelectItem
+      key={role}
+      value={role}
+      label={role}
+      aria-label={role}
+      aria-describedby={description ? descId : undefined}
+      className="items-start py-2"
+    >
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-left">
+        <span className="truncate font-medium" title={role}>{role}</span>
+        {description && (
+          <span id={descId} className="text-xs leading-snug font-normal whitespace-normal text-muted-foreground">
+            {description}
+          </span>
+        )}
+      </span>
+    </SelectItem>
+  )
+}
+
+function AddMemberDialog({ orgId, roles, roleCounts, close, added }: {
+  orgId: string; roles: string[]; roleCounts: ReadonlyMap<string, number>; close: () => void; added: () => void
+}) {
+  const emailId = useId(), roleId = useId(), helpId = useId(), roleListId = useId()
   const [email, setEmail] = useState("")
   const [role, setRole] = useState("member")
   const [busy, setBusy] = useState(false)
@@ -98,9 +147,9 @@ function AddMemberDialog({ orgId, roles, close, added }: { orgId: string; roles:
       <div className="grid gap-2">
         <Label htmlFor={roleId}>Role</Label>
         <Select value={role} onValueChange={setRole}>
-          <SelectTrigger id={roleId} className={`w-full ${touch}`}><SelectValue /></SelectTrigger>
-          <SelectContent>
-            {choices.map((r) => <SelectItem key={r} value={r}>{r}</SelectItem>)}
+          <SelectTrigger id={roleId} title={role} className={`w-full min-w-0 ${touch}`}><SelectValue className="block min-w-0 truncate" /></SelectTrigger>
+          <SelectContent className="w-(--anchor-width) max-w-[calc(100vw-2rem)]">
+            {choices.map((r, i) => roleOption(r, describeRole(r, roleCounts), `${roleListId}-${i}`))}
           </SelectContent>
         </Select>
       </div>
@@ -113,9 +162,10 @@ function AddMemberDialog({ orgId, roles, close, added }: { orgId: string; roles:
   </DialogContent>
 }
 
-function MemberRow({ orgId, member, roleNames, canEdit, self, mobile, refresh }: {
-  orgId: string; member: Member; roleNames: string[]; canEdit: boolean; self: boolean; mobile: boolean; refresh: () => void
+function MemberRow({ orgId, member, roleNames, roleCounts, canEdit, self, mobile, refresh }: {
+  orgId: string; member: Member; roleNames: string[]; roleCounts: ReadonlyMap<string, number>; canEdit: boolean; self: boolean; mobile: boolean; refresh: () => void
 }) {
+  const roleListId = useId()
   const [removeError, setRemoveError] = useState<string | null>(null)
   const roles = [...new Set([member.role, ...roleNames])]
   const setRole = async (role: string) => {
@@ -141,33 +191,48 @@ function MemberRow({ orgId, member, roleNames, canEdit, self, mobile, refresh }:
   const removeButton = !self && <ConfirmButton mode="hold" label="Remove" variant="ghost" size="sm"
     description={`Remove ${memberName(member)} from this organization. This does not delete their account.`}
     className={touch} aria-label={`Remove ${memberName(member)}`} onConfirm={remove} />
+  const roleControl = canEdit
+    ? <Select value={member.role} onValueChange={setRole}>
+        <SelectTrigger className={`w-full min-w-0 ${touch}`} title={member.role} aria-label={`Role of ${member.user.email ?? memberName(member)}`} disabled={!canEdit || self}>
+          <SelectValue className="block min-w-0 truncate" />
+        </SelectTrigger>
+        <SelectContent className="w-80 max-w-[calc(100vw-2rem)]">
+          {roles.map((r, i) => roleOption(r, describeRole(r, roleCounts), `${roleListId}-${i}`))}
+        </SelectContent>
+      </Select>
+    : <span className={mobile ? "block text-sm text-muted-foreground [overflow-wrap:anywhere]" : "block truncate"} title={member.role}>{member.role}</span>
   return <>
-    <TableRow>
-      <TableCell className="px-4 whitespace-normal">
-        <div className="flex min-w-0 items-center gap-3">
-          <Avatar className="size-8 shrink-0 max-md:hidden"><AvatarFallback className="bg-accent text-xs text-accent-foreground">{memberName(member).slice(0, 2).toUpperCase()}</AvatarFallback></Avatar>
-          <div className="min-w-0">
-            <div className="truncate font-medium max-md:whitespace-normal max-md:break-words">{memberName(member)}{self && <span className="text-muted-foreground"> (you)</span>}</div>
-            {member.user.email && member.user.name && <div className="truncate text-xs text-muted-foreground max-md:hidden">{member.user.email}</div>}
-            {mobile && canEdit && removeButton && <div className="mt-2">{removeButton}</div>}
+    {mobile ? (
+      <TableRow>
+        <TableCell className="px-4 py-3 whitespace-normal">
+          <div className="min-w-0 space-y-2">
+            <div className="min-w-0">
+              <div className="font-medium [overflow-wrap:anywhere]">{memberName(member)}{self && <span className="text-muted-foreground"> (you)</span>}</div>
+              {member.user.email && member.user.name && <div className="min-w-0 break-all sm:truncate text-xs text-muted-foreground" title={member.user.email}>{member.user.email}</div>}
+            </div>
+            <div>{roleControl}</div>
+            {canEdit && removeButton && <div className="-ml-3">{removeButton}</div>}
           </div>
-        </div>
-      </TableCell>
-      <TableCell>
-        {canEdit
-          ? <Select value={member.role} onValueChange={setRole}>
-              <SelectTrigger className={`w-full max-w-40 ${touch}`} aria-label={`Role of ${member.user.email ?? memberName(member)}`} disabled={!canEdit || self}><SelectValue /></SelectTrigger>
-              <SelectContent>
-                {roles.map((r) => <SelectItem key={r} value={r}>{r}</SelectItem>)}
-              </SelectContent>
-            </Select>
-          : member.role}
-      </TableCell>
-      <TableCell className="max-md:hidden text-muted-foreground">{new Date(member.createdAt).toLocaleDateString()}</TableCell>
-      {canEdit && !mobile && <TableCell className="pr-4 text-right">{removeButton}</TableCell>}
-    </TableRow>
+        </TableCell>
+      </TableRow>
+    ) : (
+      <TableRow>
+        <TableCell className="px-4 whitespace-normal">
+          <div className="flex min-w-0 items-center gap-3">
+            <Avatar className="size-8 shrink-0"><AvatarFallback className="bg-accent text-xs text-accent-foreground">{memberName(member).slice(0, 2).toUpperCase()}</AvatarFallback></Avatar>
+            <div className="min-w-0 flex-1">
+              <div className="truncate font-medium" title={memberName(member)}>{memberName(member)}{self && <span className="text-muted-foreground"> (you)</span>}</div>
+              {member.user.email && member.user.name && <div className="truncate text-xs text-muted-foreground" title={member.user.email}>{member.user.email}</div>}
+            </div>
+          </div>
+        </TableCell>
+        <TableCell>{roleControl}</TableCell>
+        <TableCell className="max-lg:hidden text-muted-foreground">{new Date(member.createdAt).toLocaleDateString()}</TableCell>
+        {canEdit && <TableCell className="pr-4 text-right">{removeButton}</TableCell>}
+      </TableRow>
+    )}
     {removeError && <TableRow>
-      <TableCell colSpan={canEdit ? 4 : 3} className="px-4 pt-0 whitespace-normal">
+      <TableCell colSpan={mobile ? 1 : canEdit ? 4 : 3} className="px-4 pt-0 whitespace-normal">
         <p role="alert" className="text-sm text-destructive">{removeError}</p>
       </TableCell>
     </TableRow>}
@@ -192,7 +257,9 @@ export function Members({ orgId }: { orgId: string }) {
     </div>
   }
   const org = orgResult.value as { members?: Member[] }
-  const roleNames = [...new Set(["owner", "admin", "member", ...(rolesResult.value as { role: string }[]).map((r) => r.role)])]
+  const customRoles = rolesResult.value as OrgRole[]
+  const roleCounts = customRoleCounts(customRoles)
+  const roleNames = [...new Set(["owner", "admin", "member", ...customRoles.map((r) => r.role)])]
   const members = org.members ?? []
   const myRole = me.orgs.find((o) => o.id === orgId)?.role ?? ""
   const pinned = me.orgs.find((o) => o.id === orgId)?.pinned === true
@@ -202,7 +269,7 @@ export function Members({ orgId }: { orgId: string }) {
       <PageHeader title="Members" description="People in this organization and their roles." actions={canEdit && (
         <Dialog open={addOpen} onOpenChange={(open) => setAddOpen(open)}>
           <DialogTrigger asChild><Button className={touch}><Plus aria-hidden />Add member</Button></DialogTrigger>
-          <AddMemberDialog orgId={orgId} roles={roleNames} close={() => setAddOpen(false)} added={refresh} />
+          <AddMemberDialog orgId={orgId} roles={roleNames} roleCounts={roleCounts} close={() => setAddOpen(false)} added={refresh} />
         </Dialog>
       )} />
       {myRole && <p className="text-sm text-muted-foreground">Your organization role: <span className="capitalize">{myRole.split(",").map((role) => role.replaceAll("_", " ")).map((role) => role.charAt(0).toUpperCase() + role.slice(1)).join(", ")}</span></p>}
@@ -211,14 +278,20 @@ export function Members({ orgId }: { orgId: string }) {
           <Table className="table-fixed">
             <TableHeader>
               <TableRow>
-                <TableHead className="w-1/2 px-4 md:w-[42%]">Member</TableHead>
-                <TableHead className="w-1/2 md:w-[24%]">Role</TableHead>
-                <TableHead className="max-md:hidden">Since</TableHead>
-                {canEdit && !mobile && <TableHead className="w-28 pr-4 text-right"><span className="sr-only">Actions</span></TableHead>}
+                {mobile ? (
+                  <TableHead className="px-4">Member</TableHead>
+                ) : (
+                  <>
+                    <TableHead className="px-4">Member</TableHead>
+                    <TableHead className="w-44 lg:w-52">Role</TableHead>
+                    <TableHead className="max-lg:hidden lg:w-28">Since</TableHead>
+                    {canEdit && <TableHead className="w-28 pr-4 text-right"><span className="sr-only">Actions</span></TableHead>}
+                  </>
+                )}
               </TableRow>
             </TableHeader>
             <TableBody>
-              {members.map((m) => <MemberRow key={m.id} orgId={orgId} member={m} roleNames={roleNames} canEdit={canEdit} self={m.user.id === user?.id} mobile={mobile} refresh={refresh} />)}
+              {members.map((m) => <MemberRow key={m.id} orgId={orgId} member={m} roleNames={roleNames} roleCounts={roleCounts} canEdit={canEdit} self={m.user.id === user?.id} mobile={mobile} refresh={refresh} />)}
             </TableBody>
           </Table>
         </CardContent>
