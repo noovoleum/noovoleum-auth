@@ -1,11 +1,11 @@
 # AUTH-27 [X2]: Members role descriptions & 390px phone layout — before and after
 
-Before: `cffea0abe22f49b336b4d3addbdc2b6a76907e12` (merge-base on `main`). After: `2cf59a303761e800a3acf9f50e1b70c96c89b4bb`. Every frame is the built SPA rendered with synthetic HTTP fixtures (50 Nusantara Energi members including long names, long unbroken emails, and 31–32 char custom role names; no live accounts or secrets). One script captured all 24 frames (12 before, 12 after) across 1440px and 390px in light and dark themes.
+Before: `cffea0abe22f49b336b4d3addbdc2b6a76907e12` (merge-base on `main`). After: `a9600de86cafa510892961f005e8426f9abd7aa6`. Every frame is the built SPA rendered with synthetic HTTP fixtures (50 Nusantara Energi members including long names, long unbroken emails, and 31–32 char custom role names; no live accounts or secrets). One script captured all 24 frames (12 before, 12 after) across 1440px and 390px in light and dark themes.
 
 ## What changed
 
 1. **Members list (50-member realistic fixture).**
-   - **Phone (390px):** Replaces the cramped 50/50 2-column table split (where long role triggers hard-clipped at 160px and measured 36px high) with a stacked single-column row inside `<TableRow>`: full-width wrapped name, truncated email with `title`, full-width 44px-tall (`min-h-11`) role `Select` showing the entire 32-char role name without clipping, and flush-left 44px-tall `Remove` button.
+   - **Phone (390px):** Replaces the cramped 50/50 2-column table split (where long role triggers hard-clipped at 160px and measured 36px high) with a stacked single-column row inside `<TableRow>`: full-width wrapped name, wrapped email (`break-all sm:truncate`) with `title`, full-width 44px-tall (`min-h-11`) role `Select` showing the entire 32-char role name without clipping, and flush-left 44px-tall `Remove` button.
    - **Desktop (1440px) & breakpoint (768px):** Widens the Role column (`w-44 lg:w-52`), hides `Since` until `lg:` (`max-lg:hidden`) so `Since` dates never collide with `Remove` at 768px, adds proper ellipsis truncation (`block min-w-0 truncate`) to `SelectValue`, and adds `title` tooltips to truncated names, emails, and role triggers.
 2. **Row role `Select` open.**
    - **Before:** Raw role strings only (`regional_station_operations_lead`, `owner`, `admin`, `member`, `dispatcher`, `station_observer_readonly_audit`).
