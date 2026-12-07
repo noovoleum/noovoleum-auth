@@ -93,7 +93,7 @@ Ground rules:
 | 8 | **Sessions**: browser sessions + the OAuth grants (apps) hanging off each, residual token lifetime, back-channel delivery state (C14) | `auth:session:read` | Platform only: end session (ends all its app grants; the affected apps are shown before confirming), revoke one shared app grant (`auth:session:revoke`) | platform: all. Org admin: "revoke this org's app access" for a member, which writes a per-user/org/app revocation record that issuance, refresh, overflow and decisions all honour. It never touches the shared refresh token or session, and shows the remaining token lifetime (≤ 300 s). No IP/UA without `auth:audit.pii:read` (N15, R3-M4) |
 | 9 | **Audit log**: filters on time, actor, org (+ descendants), app, action, outcome, IP | `auth:audit:read` | export (`auth:audit:export`, step-up; exports are audited) | platform: all. Org admin: only events whose `org_path` **as stored at write time** is within their current subtree; never user-level events; a re-parent never reveals events from before the move (N15). IP/email masked unless `auth:audit.pii:read` |
 | 10 | **Security settings**: password + MFA policy (platform / per org), lifetimes, email domains, rate limits, IdP connections, impersonation switch | `auth:settings:read` | edit (`auth:settings:manage`, step-up, before/after audited) | platform only |
-| 11 | **System**: signing keys (`not_before`, age, next rotation), version/migrations, webhook endpoints + delivery log, audit sink and archive status, last checkpoint verification | `auth:system:read` | schedule key rotation (`not_before = now + 24 h`, contract §4.2), retry webhook, test sink (`auth:system:manage`, step-up). Key rotation is deferred: it runs from the operator CLI (`cli key rotate`) as the owner role, because the runtime role must not write signing keys (JWKS publishes every stored row). Console rotation needs an owner-materialised design (an audited request that `cli`/migrate turns into a key) in a follow-up | platform only |
+| 11 | **System**: signing keys (`not_before`, age, next rotation), version/migrations, webhook endpoints + delivery log, audit sink and archive status, last checkpoint verification | `auth:system:read` | request key rotation (`not_before = now + 24 h`, contract §4.2), retry webhook, test sink (`auth:system:manage`, step-up). A console rotation request writes only an audited pending row; it never writes a signing key. An operator runs `cli key rotate --requests` as the owner/migration role to publish the key and mark the row done or failed, because the runtime role must not write signing keys (JWKS publishes every stored row). The System page lists pending, done and failed requests. A scheduled owner job is not part of this flow | platform only |
 
 Every page shows where each value comes from and when it was last checked (database, sink cursor,
 checkpoint job, key adapter). A page shows "unknown", never green, when its source is unreachable (C15).
@@ -102,8 +102,8 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
 
 - **Step-up actions:** owner changes, adding/removing staff and staff role changes, ban/unban, session
   end and bulk revoke, delete/restore org or user, re-parent, ceilings on pool orgs,
-  ceilings on partner orgs, setting or clearing `pending_review`, registration-policy changes, signing keys,
-  security settings, sink changes, audit export, client creation and secret rotation, redirect-URI
+  ceilings on partner orgs, setting or clearing `pending_review`, registration-policy changes,
+  security settings, signing-key rotation requests, sink changes, audit export, client creation and secret rotation, redirect-URI
   edits, impersonation start, recovery.
 - **What step-up means:** an authenticator code or an emailed code, entered in the action itself and bound to the
   session. No password, and no step-up token that outlives the request.
@@ -193,7 +193,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 | Orgs | `org.created\|renamed\|reparented\|status_changed\|deleted\|restored`, `org.ceiling.updated` |
 | Members / roles | `member.added\|removed\|role_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
 | Apps / clients | `app.registered\|permission_removed\|permission_restored`, `client.created\|updated\|secret_rotated\|disabled` |
-| Platform | `platform.staff_changed`, `platform.owner_change_requested\|approved`, `recovery.enabled\|used`, `settings.updated`, `key.rotated`, `impersonation.enabled\|started\|ended` |
+| Platform | `platform.staff_changed`, `platform.owner_change_requested\|approved`, `recovery.enabled\|used`, `settings.updated`, `key.rotated`, `key_rotation.requested`, `key_rotation.completed`, `key_rotation.failed`, `impersonation.enabled\|started\|ended` |
 | Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed`, `audit.pii_erased`, `audit.split` (the one-way PII split of historical rows, `{ rows }`), `audit.unknown` (an unknown event name in production) |
 
 ### 4.2 Correctness (C07, N11)
@@ -220,38 +220,68 @@ Auth, oauth-provider or `/v1` route has no mapping.
 - Attempts that are denied or fail are separate event types and never imply a change happened. One
   `operation_id` ties an attempt to its result.
 - If the audit write fails, the privileged change fails. Sign-in still works while the external sink is
-  down (§4.4).
+  down, as long as database free space remains above the soft floor (§4.4).
 
 ### 4.3 Tamper evidence (C08)
-- **Append-only:** the app role has no UPDATE/DELETE grant, and a reject-mutation trigger backs that up.
-- **Sequence (N13).** Rows get a database identity `id`; gaps there are allowed. A single sequencer
-  job, the only writer, assigns a dense `seq` after commit, in `id` order, and only to rows older than
-  the longest allowed transaction (5 min). Gaps in `seq` are therefore real, and they alert.
+- **Append-only (amended by `APPROVALS.md` §8.1):** the app role (`APP_DB_ROLE`, never a member of
+  the migration/owner role, with no `SET ROLE` and no second/third login role in A1) has no
+  UPDATE/DELETE grant, and a reject-mutation trigger backs that up. On `audit_event` and `acl_audit`,
+  the trigger raises for every role on UPDATE, DELETE, or TRUNCATE. On `event_outbox`, a dedicated
+  row-level trigger (`noov_outbox_immutable`) enforces four arms: (1) `BEFORE INSERT` raises unless
+  `NEW.seq IS NULL`; (2) `BEFORE UPDATE` admits only when `current_user` is the table owner (true by
+  construction inside the migration-owned `SECURITY DEFINER` function `noov_outbox_assign_seq`, with
+  `set search_path = pg_catalog, public, pg_temp`, `EXECUTE` revoked from `PUBLIC` and granted to
+  `APP_DB_ROLE`), setting `seq` from NULL to a non-null value with every other column unchanged;
+  (3) `BEFORE DELETE` admits only when `current_user` is the table owner (for verified-archive
+  hot-spool and retention purge, either when run under the migration/owner role per §4.4's Sinks
+  separate-role rule or via `noov_outbox_purge` using the same `SECURITY DEFINER` pattern); and (4) `BEFORE TRUNCATE` raises for every role. Every
+  other INSERT, UPDATE, or DELETE raises, and sink cursors, holds, counters, and storage reservations
+  live in their own separate tables (`revoke all` from `APP_DB_ROLE`, with `SELECT` only where a read
+  is named, and all mutations through migration-owned `SECURITY DEFINER` functions).
+- **Sequence (N13, amended by `APPROVALS.md` §8.1).** Producers insert into `event_outbox` with `seq`
+  null in the same transaction as the change (`event_outbox` has `event_id` and no `id`). A single
+  commit-safe sequencer running on the writable primary calls the migration-owned `SECURITY DEFINER`
+  function `noov_outbox_assign_seq`, which takes a transaction-level advisory lock, reads committed
+  unsequenced rows with a fresh snapshot (bounded batches ordered by `at, event_id`), and assigns
+  consecutive `seq` values from `outbox_counter` (never `nextval`). Consumers rely on `seq` order only
+  (`at` is not monotonic in `seq`). Gaps in `seq` are therefore real, and they alert.
 - **Row digest:** SHA-256 over the RFC 8785 (JCS) canonical JSON of the full row, so anyone can
   recompute it.
-- **Hourly checkpoint:** the root (or ordered hash) of the row digests, plus count and `seq` range. It is
-  signed by a signer running under a separate identity (separate role and host, KMS-held key) and
-  written to the R2 archive bucket with object lock.
+- **Hourly checkpoint:** `(epoch, seq range, row digest root)` plus count. It is signed by a signer
+  running under a separate identity (separate role and host, KMS-held key) and written to the R2
+  archive bucket with object lock.
 - **Daily verification:** runs outside the app identity, checks continuity against the checkpoints, and
   alerts on any gap or mismatch.
 - **Schema changes:** who can alter the triggers or schema is limited to the migration role, and every
   migration is itself logged outside the database.
 
 ### 4.4 Streaming and retention (C09, C10)
-- **Delivery to the security-log system (SIEM):** an outbox table feeds a shipper. It sends OTLP logs to
-  Maple and the SIEM, with no sampling for audit records. Sink acknowledgements advance a cursor, and
-  lag over 10 minutes or a stopped shipper triggers an out-of-band alert.
-- **Retention:** 400 days in the database. Monthly NDJSON archives go to R2 (object lock, 5 years),
-  with a checksum verified before rows are purged. If archiving fails, nothing is purged. Legal hold
-  blocks purge, and retention changes cannot bypass existing holds.
+- **Delivery to the security-log system (SIEM) (`APPROVALS.md` §8.1–§8.3):** `event_outbox` feeds
+  pluggable sinks configured by `AUDIT_SINKS` (`stdout` best-effort default, `otlp` for Maple/SIEM
+  collectors, `webhook` for CONTRACT §9-signed SIEM webhooks), with no sampling for audit records.
+  Consumers read `seq > cursor`, ack only a contiguous prefix, and advance their `(epoch, seq)` cursor
+  with compare-and-set on both previous cursor and lease token. OTLP partial or permanent rejections
+  persist a hold row until an operator records an audited `sink.reconciled` event; collector ACKs are
+  labelled `hop accepted` unless the pipeline is tested for `durable collector ingest`. Lag over
+  10 minutes or a stopped sink triggers an out-of-band watchdog alert.
+- **Retention (`APPROVALS.md` §8.3):** 400 days in the database for audit evidence, with monthly NDJSON
+  archives to R2 (object lock, 5 years), checksum-verified before purge. In addition, an hourly archiver
+  writes newly sequenced `event_outbox` rows to R2 (object lock) and verifies readback; hot outbox spool
+  retention is bounded at 7 days or 2 GiB (whichever comes first), purging only rows covered by a verified
+  hourly archive with no legal hold and an audited `sink.lagging_range` event so lagging sinks replay from
+  the archive. If archiving fails or a hold blocks purge, auth sheds load at 4 GiB and enforces soft/hard
+  storage floors with a metered 1 GiB emergency allowance for logout and revocation (`APPROVALS.md` §8.3).
+  Evidence is never deleted to make room; legal hold blocks purge, and retention changes cannot bypass
+  existing holds.
 - **Personal data (PII):** audit rows are pseudonymous **from creation**: they hold ids only, and email,
   name and IP live in a separate erasable table joined at read time. `detail` uses per-event field
   allowlists, never secrets, tokens or passwords. IP and email are masked without
   `auth:audit.pii:read`. Erasure removes the joined PII; legal hold still applies, and no erasure
   guarantee is claimed beyond the retention policy.
-- **Sinks:** each sink keeps its own acknowledged cursor, an external watchdog checks lag, and
-  archiving/purging runs under a separate role. Every archive is read back before purge, and a restore
-  drill is part of the release gate.
+- **Sinks:** each sink keeps its own lease-fenced `(epoch, seq)` acknowledged cursor, an external
+  watchdog checks lag, and archiving/purging runs under a separate role. Every archive is read back
+  before purge, and a restore drill (with old-primary fencing and epoch rotation per `APPROVALS.md` §8.1)
+  is part of the release gate.
 - **Exports:** filters are frozen to the caller's authorized scope, the export is audited, and CSV cells
   are escaped against formula injection.
 - The console evidence stays in `acl_audit`; `acl_audit_pii` holds erasable actor and subject snapshots.

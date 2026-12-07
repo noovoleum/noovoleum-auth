@@ -1000,6 +1000,11 @@
     "class": "public-v1"
   },
   {
+    "method": "POST",
+    "path": "/v1/engine/system/key-rotation-requests",
+    "class": "public-v1"
+  },
+  {
     "method": "GET",
     "path": "/v1/engine/users",
     "class": "public-v1"

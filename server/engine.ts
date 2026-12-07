@@ -7,6 +7,7 @@ import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, assertPlatformOwners, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { cleanRedirect, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
+import { insertKeyRotationRequest, listKeyRotationRequests } from "./key-rotation-requests.ts"
 import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
@@ -102,7 +103,7 @@ const pinnedRole = async (c: Reader, user: string) => {
 // One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
 // POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
 // step-up token or a trusted-device cookie.
-const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage"]
+const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage"]
 export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown) {
   const permissions = Array.isArray(required) ? required : [required]
   const authorized = async (c: Reader) => {
@@ -149,7 +150,7 @@ export async function stepUp(actor: string, sid: string, required: string | stri
   })
   if ("refused" in checked) return err(checked.refused==="step_up_rate_limit" ? 429 : 403, checked.refused)
   const started = Date.now(), replay = `noov:step-up-used:${actor}:${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}`
-  return async (c: Reader) => {
+  return Object.assign(async (c: Reader) => {
     const [row, extra] = await factor(c,true)
     if (!row || extra || checked.proof!==row.proof || !await authorized(c)) return err(403,"step_up_required")
     const fresh = async () => {
@@ -174,7 +175,7 @@ export async function stepUp(actor: string, sid: string, required: string | stri
       await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'used',clock_timestamp()+interval '3 minutes',now(),now())`,[randomUUID(),replay])
     }
     await c.query(`delete from verification where identifier=$1`,[attempt])
-  }
+  }, { proof: method === "email" ? `email:${checked.proof}` : `totp:${replay}` })
 }
 
 /** POST /v1/step-up/email-code: mail a code to the signed-in user: to confirm one critical action, or (`purpose:`
@@ -516,6 +517,7 @@ const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((meth
   || (p[0] === "sessions" && method === "POST" && p.length === 3 && p[2] === "end")
   || (p[0] === "settings" && method === "PATCH" && p.length === 1)
   || (p[0] === "staff" && method === "PATCH" && p.length === 2)
+  || (p[0] === "system" && method === "POST" && p.length === 2 && p[1] === "key-rotation-requests")
 
 
 type TreeRow = { id: string; parent: string | null; deleted_at: Date | null }
@@ -645,6 +647,19 @@ export async function engine(r: Request) {
       }
       const b = r.method === "GET" || r.method === "DELETE" ? {} : await data(r)
       if (p[0] === "system") {
+        if (p.length === 2 && p[1] === "key-rotation-requests" && r.method === "POST") {
+          if (Object.keys(b).some((k) => !["alg", "method", "code"].includes(k))) return err(400, "invalid_request")
+          if (b.alg !== "ES256" && b.alg !== "RS256") return err(400, "invalid_request")
+          if (!await platformCapability(s.userId, "auth:system:manage")) return err(403, "forbidden")
+          const verify = await stepUp(s.userId, s.id, "auth:system:manage", b.method, b.code)
+          return transaction(async (c) => {
+            await verify(c)
+            const id = randomUUID()
+            await insertKeyRotationRequest(c, { id, requester: s.userId, alg: b.alg, proof: verify.proof })
+            await writeAudit(c, `user:${s.userId}`, "key_rotation.requested", { requestId: id, alg: b.alg })
+            return reply({ ok: true, id }, 201)
+          })
+        }
         if (!(p.length === 1 && r.method === "GET")) return err(404, "not_found")
         return readSnapshot(async (c) => {
           if (!await platformCapability(s.userId, "auth:system:read", c)) return err(403, "forbidden")
@@ -653,11 +668,13 @@ export async function engine(r: Request) {
             `select to_regclass('public.noov_schema_version') is not null present, now() checked_at`)).rows[0]!
           const version = present ? (await c.query<{ version: number }>(`select version from noov_schema_version where one`)).rows[0]?.version ?? null : null
           const keys = (await listKeys(c)).map(({ public_jwk: _publicJwk, ...key }) => key)
+          const rotation_requests = (await listKeyRotationRequests(c)).map(({ step_up_proof: _proof, ...row }) => row)
           return reply({
             image_sha: [process.env.IMAGE_SHA, process.env.GIT_SHA, process.env.SOURCE_SHA].find((v) => v?.trim())?.trim() ?? null,
             migration_version: version,
             checked_at,
             keys,
+            rotation_requests,
           })
         })
       }

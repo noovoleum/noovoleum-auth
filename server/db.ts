@@ -40,12 +40,14 @@ const connect = pool.connect.bind(pool) as (cb?: (...a: unknown[]) => void) => u
 
 // Every physical mutation runs in a transaction that first runs set_config('noov.actor'/'noov.op', …, true) on the
 // SAME connection, so the trigger-written audit row sees this request's actor and a pooled connection can never carry
-// it into another request. Explicit transactions (Better Auth/kysely, our own begin/commit) get it right after BEGIN.
+// it into another request. Explicit transactions (Better Auth/kysely, our own begin/commit) get it right after BEGIN,
+// and re-apply it whenever a nested asActor changes the active actor or operation inside an open transaction.
 // ponytail: string queries only; pg QueryConfig objects pass through unattributed (nothing here writes with them).
 // One checked-out client is single-flight (pg's own rule); `inTx` is per connection on that basis.
 const LEAD = /^(?:\s+|--[^\n]*\n|\/\*[\s\S]*?\*\/)*/ // m3: leading whitespace and comments
 const head = (s: string) => s.replace(LEAD, "")
 const BEGIN = /^(begin|start transaction)\b/i, END = /^(commit|rollback|end|abort)\b/i
+const ROLLBACK_TO = /^rollback\s+to\b/i
 const MUTATION = /^(insert|update|delete|with|merge|truncate|copy|call)\b/i
 const MULTI = /;\s*\S/ // a second statement after the first (string literals stripped before testing)
 const multi = (s: string) => MULTI.test(s.replace(/'(?:[^']|'')*'/g, "''"))
@@ -62,11 +64,14 @@ pool.on("connect", (client) => {
   client.on("error", lost)
   const raw = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>
   let inTx = false
+  let txCtx: { actor: string; op: string } | null = null
   const lit = (v: string) => (client as unknown as { escapeLiteral: (s: string) => string }).escapeLiteral(v)
-  const ctxSql = () => {
+  const currentCtx = () => {
     const a = actorCtx.getStore()
-    return `select set_config('noov.actor', ${lit(a?.actor ?? "")}, true), set_config('noov.op', ${lit(a?.op ?? "")}, true)`
+    return { actor: a?.actor ?? "", op: a?.op ?? "" }
   }
+  const ctxSql = (c = currentCtx()) =>
+    `select set_config('noov.actor', ${lit(c.actor)}, true), set_config('noov.op', ${lit(c.op)}, true)`
   const ownerError = (e: unknown) => {
     if ((e as { code?: string })?.code !== "NO001") return e
     const api = new APIError("CONFLICT", { code: "owner_invariant", message: "owner_invariant", cause: e }) as APIError & { code: string }
@@ -78,15 +83,31 @@ pool.on("connect", (client) => {
     if (BEGIN.test(h)) {
       if (multi(text)) throw new Error("db: multi-statement text starting a transaction is not allowed")
       const r = await raw(text, ...rest)
+      const c = currentCtx()
       inTx = true
-      await raw(ctxSql())
+      await raw(ctxSql(c))
+      txCtx = c
       return r
     }
-    if (END.test(h)) {
+    if (END.test(h) && !ROLLBACK_TO.test(h)) {
       inTx = false
+      txCtx = null
       return raw(text, ...rest)
     }
-    if (inTx || !MUTATION.test(h)) return raw(text, ...rest)
+    if (inTx) {
+      if (ROLLBACK_TO.test(h)) {
+        const r = await raw(text, ...rest)
+        txCtx = null
+        return r
+      }
+      const c = currentCtx()
+      if (!txCtx || c.actor !== txCtx.actor || c.op !== txCtx.op) {
+        await raw(ctxSql(c))
+        txCtx = c
+      }
+      return raw(text, ...rest)
+    }
+    if (!MUTATION.test(h)) return raw(text, ...rest)
     if (multi(text)) throw new Error("db: multi-statement mutation text is not allowed")
     await raw(`begin; ${ctxSql()}`) // one round trip for begin + context
     try {

@@ -1,11 +1,16 @@
-import { type ReactNode } from "react"
-import { useQuery } from "@tanstack/react-query"
+import { useState, type ReactNode } from "react"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { KeyRound } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
+import { EmptyState } from "@/components/ui/empty-state"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { toast } from "@/components/ui/toast"
 import { PageHeader, useMe } from "../shell"
 import { json } from "../directory-data"
+import { ConfirmUserAction } from "./access"
 
 type SigningKey = {
   alg: "ES256" | "RS256"
@@ -15,11 +20,23 @@ type SigningKey = {
   age_seconds?: number | null
   eligible?: boolean | null
 }
+type RotationRequest = {
+  id: string
+  requester: string
+  alg: "ES256" | "RS256"
+  created_at: string
+  state: "pending" | "done" | "failed"
+  done_at: string | null
+  failed_at: string | null
+  error: string | null
+  kid: string | null
+}
 type SystemInfo = {
   image_sha: string | null
   migration_version?: number | null
   checked_at: string
   keys: SigningKey[]
+  rotation_requests?: RotationRequest[]
 }
 
 const systemQuery = (userId: string) => ({
@@ -57,7 +74,11 @@ function Fact({ label, value, source }: { label: string; value: ReactNode; sourc
 
 export function SystemPage() {
   const me = useMe()
+  const cache = useQueryClient()
+  const [requestAlg, setRequestAlg] = useState<"ES256" | "RS256">("ES256")
+  const [requesting, setRequesting] = useState<"ES256" | "RS256" | null>(null)
   const query = useQuery({ ...systemQuery(me.user.id), enabled: !!me.systemRead })
+  const refreshSystem = () => cache.invalidateQueries({ queryKey: ["system", me.user.id] })
   // While a background refresh runs, retained data may be out of date: claim no eligibility until it settles.
   const refreshing = query.isFetching || query.isPaused
   return <>
@@ -82,24 +103,63 @@ export function SystemPage() {
             <h2 className="text-[17px] font-semibold">Signing keys</h2>
             <p className="text-sm text-muted-foreground">Public metadata from the signing_key and signing_key_rsa tables. Private key material never leaves the server. A new key is published at once but cannot sign until its not-before time.</p>
             {refreshing && <p role="status" className="text-sm text-muted-foreground">Refreshing… eligibility shows once the current read settles.</p>}
-            {me.systemManage && <p className="text-sm text-muted-foreground">Signing-key rotation runs from the operator CLI: <code className="whitespace-nowrap">cli key rotate</code></p>}
+            <p className="text-sm text-muted-foreground">Requests wait here until an operator runs <code className="whitespace-nowrap">cli key rotate --requests</code>.</p>
+            {me.systemManage && <div className="flex flex-wrap items-center gap-2">
+              <Select value={requestAlg} onValueChange={(value) => setRequestAlg(value as "ES256" | "RS256")}>
+                <SelectTrigger aria-label="Requested algorithm"><SelectValue /></SelectTrigger>
+                <SelectContent><SelectItem value="ES256">ES256</SelectItem><SelectItem value="RS256">RS256</SelectItem></SelectContent>
+              </Select>
+              <Button className="pointer-coarse:h-11" onClick={() => setRequesting(requestAlg)}>Request rotation</Button>
+            </div>}
           </div>
-          <Card className="gap-0 py-0">
+          {query.data.keys.length ? <Card className="gap-0 py-0">
             <div className="hidden grid-cols-[5rem_minmax(14rem,1fr)_10rem_5rem_11rem] gap-3 border-b px-4 py-2 text-xs font-medium text-muted-foreground xl:grid">
               <span>Algorithm</span><span>Key ID</span><span>Not before</span><span>Age</span><span>Eligibility</span>
             </div>
             <ul aria-label="Signing keys" className="divide-y">
-              {query.data.keys.length ? query.data.keys.map((key) => <li key={key.kid} className="grid gap-3 px-4 py-3 text-sm xl:grid-cols-[5rem_minmax(14rem,1fr)_10rem_5rem_11rem] xl:items-center">
+              {query.data.keys.map((key) => <li key={key.kid} className="grid gap-3 px-4 py-3 text-sm xl:grid-cols-[5rem_minmax(14rem,1fr)_10rem_5rem_11rem] xl:items-center">
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Algorithm</span><span className="font-medium">{key.alg}</span></div>
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Key ID</span><span className="block font-mono text-xs [overflow-wrap:anywhere] xl:truncate">{key.kid}</span></div>
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Not before</span><span className="text-xs text-muted-foreground">{when(key.not_before)}</span></div>
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Age</span><span className="text-xs text-muted-foreground">{age(key.age_seconds)}</span></div>
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Eligibility</span>{refreshing ? <span className="text-muted-foreground">Checking…</span> : key.eligible === true ? <Badge variant="secondary">Eligible now</Badge> : key.eligible === false ? <Badge variant="outline">Published · not eligible yet</Badge> : unknown(null)}</div>
-              </li>) : <li className="px-4 py-3 text-sm text-muted-foreground">No signing keys are stored.</li>}
-            </ul>
-          </Card>
+              </li>)}
+            </ul>          </Card> : <EmptyState
+            headingLevel={3}
+            icon={KeyRound}
+            title="No signing keys stored"
+            description="Tokens cannot be signed until a platform operator provisions a signing key."
+            action={<Button variant="outline" className="pointer-coarse:h-11" disabled={refreshing} onClick={() => void query.refetch()}>{refreshing ? "Refreshing…" : "Refresh"}</Button>}
+          />}
+          <section aria-labelledby="rotation-requests" className="space-y-3">
+            <div>
+              <h3 id="rotation-requests" className="text-[15px] font-semibold">Rotation requests</h3>
+              <p className="text-sm text-muted-foreground">Newest console requests first. Pending rows have not yet been processed by the operator CLI.</p>
+            </div>
+            <Card className="gap-0 py-0">
+              <div className="hidden grid-cols-[7rem_5rem_minmax(10rem,1fr)_10rem_minmax(10rem,1fr)] gap-3 border-b px-4 py-2 text-xs font-medium text-muted-foreground xl:grid">
+                <span>State</span><span>Algorithm</span><span>Requester</span><span>Requested</span><span>Result</span>
+              </div>
+              <ul aria-label="Rotation requests" className="divide-y">
+                {(query.data.rotation_requests ?? []).length ? (query.data.rotation_requests ?? []).map((request) => <li key={request.id} className="grid gap-3 px-4 py-3 text-sm xl:grid-cols-[7rem_5rem_minmax(10rem,1fr)_10rem_minmax(10rem,1fr)] xl:items-center">
+                  <div><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">State</span>{request.state === "pending" ? <Badge variant="outline">Pending</Badge> : request.state === "done" ? <Badge variant="secondary">Done</Badge> : <Badge variant="destructive">Failed</Badge>}</div>
+                  <div><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Algorithm</span><span className="font-medium">{request.alg}</span></div>
+                  <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Requester</span><span className="block font-mono text-xs [overflow-wrap:anywhere] xl:truncate">{request.requester}</span></div>
+                  <div><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Requested</span><span className="text-xs text-muted-foreground">{when(request.created_at)}</span></div>
+                  <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Result</span><span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                    {request.state === "pending" ? "Waiting for operator" : request.state === "done" ? <>Key <span className="font-mono">{request.kid}</span> published {when(request.done_at)}</> : <>Failed {when(request.failed_at)}{request.error ? <> · <span className="font-mono">{request.error}</span></> : null}</>}
+                  </span></div>
+                </li>) : <li className="px-4 py-3 text-sm text-muted-foreground">No rotation requests.</li>}
+              </ul>
+            </Card>
+          </section>
         </section>
       </>}
     </>}
+    {requesting && <ConfirmUserAction
+      action={{ title: `Request ${requesting} key rotation`, url: "/v1/engine/system/key-rotation-requests", method: "POST", fields: { alg: requesting },
+        description: "Create an audited request. The operator CLI publishes the key when it processes the request. The key can sign 24 hours after publication.",
+        onSuccess: () => toast.success("Rotation request added") }}
+      close={() => setRequesting(null)} refresh={refreshSystem} />}
   </>
 }

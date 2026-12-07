@@ -240,5 +240,7 @@ export async function migrateEngine(c: Reader = pool) {
       create trigger noov_invalidation_lock before insert or update or delete on "${t}" for each statement execute function noov_invalidation_lock();
       drop trigger if exists noov_invalidate on "${t}";
       create trigger noov_invalidate after insert or update or delete on "${t}" for each row execute function noov_invalidate();`).join("\n")}
+    drop trigger if exists noov_invalidation_lock on key_rotation_request;
+    create trigger noov_invalidation_lock before insert or update or delete on key_rotation_request for each statement execute function noov_invalidation_lock();
   `)
 }
