@@ -340,12 +340,15 @@ function ReparentOrg({ item, begin }: { item: Detail; begin: (parentId: string |
     } })
   return <form className="space-y-2 rounded-lg border p-4" onSubmit={(event) => { event.preventDefault(); begin(parent || null) }}>
     <h2 className="font-semibold">Re-parent organization</h2>
-    <label className="block text-sm font-medium">New parent<select aria-label="New parent organization" className="mt-1 block max-w-full rounded border bg-background p-2" value={parent} onChange={(event) => setParent(event.target.value)}>
+    {options.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading organizations…</p>
+      : options.isError ? <p role="alert" className="text-sm text-destructive">Could not load organizations. <Button type="button" size="sm" variant="outline" className="pointer-coarse:min-h-11 align-middle" onClick={() => void options.refetch()}>Retry</Button></p>
+      : null}
+    <label className="block text-sm font-medium">New parent<select aria-label="New parent organization" className="mt-1 block max-w-full rounded border bg-background p-2" value={parent} disabled={options.isPending || options.isError} onChange={(event) => setParent(event.target.value)}>
       <option value="">No parent (root)</option>
       {(options.data?.items ?? []).filter((org) => org.id !== item.id && !org.deleted_at).map((org) => <option key={org.id} value={org.id}>{org.name} · {org.slug}</option>)}
     </select></label>
     <p className="text-sm text-muted-foreground">The whole descendant tree moves. Memberships do not change.</p>
-    <Button size="sm" variant="outline">Continue</Button>
+    <Button size="sm" variant="outline" disabled={options.isPending || options.isError}>Continue</Button>
   </form>
 }
 

@@ -27,7 +27,9 @@ const role = { orgId: id, role: identifier, permission: permissions }
 const session = { sessionId: id, userId: id, apps: list }
 const organization = { orgId: id, previousStatus: status, status }
 const orgLifecycle = { orgId: id }
-const reparent = { orgId: id, previousParentId: id, parentId: id, affects_descendants: bool }
+// A null parent is the root move: keep the null so the receipt says where the organization went.
+const nullableId = (v: unknown) => (v === null ? null : id(v))
+const reparent = { orgId: id, previousParentId: nullableId, parentId: nullableId, affects_descendants: bool }
 const registry = { app: id, hash: identifier }
 const catalog = { app: id, removed: list, restored: list }
 const fields = {
