@@ -3184,6 +3184,106 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
   })
 })
 
+describe("f3e-2 key rotation request: owner-materialised console rotation", () => {
+  const host = new URL(ORIGIN).host
+  let operatorEmail = "", operatorId = "", jar: Jar = {}
+  let ceiling: { resource: string; action: string }[] = []
+  let otp: (period?: number) => string = () => "000000"
+  beforeAll(async () => {
+    operatorEmail = `f3e2-${randomBytes(4).toString("hex")}@noov.test`
+    operatorId = await cli("user", operatorEmail, "F3E2 Rotation Operator")
+    const pin = await ORG("noovoleum")
+    ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_security',now())`, [randomUUID(), pin, operatorId])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:system": ["read", "manage"] }))
+    jar = await signIn(host, operatorEmail)
+    const enrolled = await req(host, "/api/auth/two-factor/enable", { jar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ password: PW }) })
+    expect(enrolled.status).toBe(200)
+    const enrollment = await enrolled.json() as { totpURI: string; backupCodes: string[] }
+    const encoded = new URL(enrollment.totpURI).searchParams.get("secret")!
+    const key = Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
+    otp = (period = Math.floor(Date.now() / 30_000)) => {
+      const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+      const digest = createHmac("sha1", key).update(counter).digest()
+      return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+    }
+    const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+    const verified = await req(host, "/api/auth/two-factor/verify-totp", { jar, method: "POST", headers: { ...json(0), origin: `http://${host}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code: otp() }) })
+    expect(verified.status).toBe(200)
+  }, 120_000)
+  afterAll(async () => {
+    const pin = await ORG("noovoleum")
+    await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)]))))
+    await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, operatorId])
+    await qa(`update "user" set "twoFactorEnabled"=false where id=$1`, [operatorId])
+    await q(`delete from "twoFactor" where "userId"=$1`, [operatorId])
+    await q(`delete from verification where identifier=$1 or starts_with(identifier,$2)`, [`noov:step-up-attempt:${operatorId}`, `noov:step-up-used:${operatorId}:`])
+  })
+
+  test("f3e-2 key rotation request: runtime authority cannot write keys or execute a key writer", async () => {
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try {
+      for (const t of ["signing_key", "signing_key_rsa"]) {
+        await expect(app.query(`insert into ${t} (kid, public_jwk, private_jwk, not_before) values ('f3e2-evil', '{}', 'x', now())`)).rejects.toThrow(/permission denied|only the migration role/)
+        await expect(app.query(`update ${t} set not_before=now()`)).rejects.toThrow(/permission denied|only the migration role/)
+      }
+      expect((await q(`select has_table_privilege($1,'key_rotation_request','INSERT') ins,
+        has_table_privilege($1,'key_rotation_request','SELECT') sel,
+        has_table_privilege($1,'key_rotation_request','UPDATE') upd,
+        has_table_privilege($1,'key_rotation_request','DELETE') del`, [APP_ROLE]))[0]).toEqual({ ins: true, sel: true, upd: false, del: false })
+      const writers = await q<{ proname: string }>(`select p.proname from pg_proc p join pg_namespace n on n.oid=p.pronamespace
+        where n.nspname='public' and p.prorettype<>'trigger'::regtype and has_function_privilege($1,p.oid,'EXECUTE')
+        and (p.prosrc ~* '\\m(insert|update|delete|truncate)\\M[^;]*(signing_key|signing_key_rsa)' or p.proname ~ '(^|_)write_.*signing_key')`, [APP_ROLE])
+      expect(writers).toEqual([])
+    } finally { await app.end() }
+  })
+
+  test("f3e-2 key rotation request: an unattributed request insert is refused", async () => {
+    await expect(db.query(`insert into key_rotation_request(id,requester,alg,step_up_proof) values('f3e2-unattributed','user:anonymous','ES256','proof')`)).rejects.toThrow(/unattributed write/)
+    expect(await q(`select 1 from key_rotation_request where id='f3e2-unattributed'`)).toEqual([])
+  })
+
+  test("f3e-2 key rotation request: step-up, audit, CLI exactly once, and system state", async () => {
+    const request = (body: unknown) => req(host, "/v1/engine/system/key-rotation-requests", { jar, method: "POST", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+    const rowsFor = (id: string) => q<{ id: string; requester: string; alg: string; state: string; step_up_proof: string; done_at: string | null; failed_at: string | null; error: string | null; kid: string | null }>(`select * from key_rotation_request where id=$1`, [id])
+    const missing = await request({ alg: "ES256" })
+    expect([missing.status, (await missing.json()).code]).toEqual([403, "step_up_required"])
+    const good = otp()
+    const wrong = good === "000000" ? "111111" : "000000"
+    const failed = await request({ alg: "ES256", method: "totp", code: wrong })
+    expect([failed.status, (await failed.json()).code]).toEqual([403, "step_up_failed"])
+    expect(await q(`select 1 from key_rotation_request where requester=$1`, [operatorId])).toEqual([])
+
+    const created = await request({ alg: "ES256", method: "totp", code: good })
+    expect(created.status).toBe(201)
+    const { id } = await created.json() as { id: string }
+    const [pending] = await rowsFor(id)
+    expect(pending).toMatchObject({ requester: operatorId, alg: "ES256", state: "pending", done_at: null, failed_at: null, error: null, kid: null })
+    expect(pending.step_up_proof).toMatch(/^totp:/)
+    const requested = await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='key_rotation.requested' and detail->>'requestId'=$1`, [id])
+    expect(requested).toEqual([{ actor: `user:${operatorId}`, detail: { requestId: id, alg: "ES256" } }])
+    const before = await req(host, "/v1/engine/system", { jar })
+    expect(before.status).toBe(200)
+    expect((await before.json()).rotation_requests.find((r: any) => r.id === id)).toMatchObject({ state: "pending", alg: "ES256", requester: operatorId })
+
+    const keyCount = async () => Number((await q(`select count(*)::int n from signing_key`))[0].n)
+    const beforeKeys = await keyCount()
+    const kid = await cli("key", "rotate", "--requests")
+    expect(await keyCount()).toBe(beforeKeys + 1)
+    const [done] = await rowsFor(id)
+    expect(done).toMatchObject({ state: "done", kid, error: null, failed_at: null })
+    expect(done.done_at).not.toBeNull()
+    expect(await q(`select kid from signing_key where kid=$1`, [kid])).toEqual([{ kid }])
+    const completed = await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='key_rotation.completed' and detail->>'requestId'=$1`, [id])
+    expect(completed).toEqual([{ actor: "system:cli", detail: { requestId: id, alg: "ES256", kid } }])
+    expect(await cli("key", "rotate", "--requests")).toBe("no pending requests")
+    expect(await keyCount()).toBe(beforeKeys + 1)
+    expect((await rowsFor(id)).map(({ state, kid: doneKid }) => ({ state, kid: doneKid }))).toEqual([{ state: "done", kid }])
+    const after = await req(host, "/v1/engine/system", { jar })
+    expect((await after.json()).rotation_requests.find((r: any) => r.id === id)).toMatchObject({ state: "done", kid })
+  }, 120_000)
+})
+
 describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () => {
   let port = 0, base = ""
   const mail: { to: string; text: string; html?: string }[] = []
@@ -9174,7 +9274,7 @@ describe("F3E system keys", () => {
     })
   })
 
-  test("the console has no key-rotation route: auth:system:manage gets 404 and no key is added", async () => {
+  test("the console has no direct key-write route: an unregistered system key path gets 404 and no key is added", async () => {
     await onBase(async () => {
       const before = await keyCount()
       for (const body of [{ alg: "ES256", method: "totp", code: "000000" }, { alg: "RS256" }]) {
