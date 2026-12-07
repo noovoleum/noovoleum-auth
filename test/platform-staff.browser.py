@@ -33,6 +33,13 @@ if screenshots:
 EMAIL = "raisal@noovoleum.example"
 CODE = "481207"
 ORG = {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "platform_owner", "permissions": []}
+ROLE_DESCRIPTIONS = [
+    ("Owner", "Everything within the pinned ceiling; the only role that can change owners."),
+    ("Admin", "Organizations, users, apps, the org ceiling, sessions and the audit log; not owners, security settings or signing keys."),
+    ("Security", "Security settings, the System page, sessions and the audit log with PII; not creating orgs or users, and no granting roles."),
+    ("Auditor", "Every read except audit PII and secret or recovery material; no write, test or retry action."),
+    ("Support", "Reads users and orgs, resends invitations, ends sessions; no role, ceiling, client or settings changes."),
+]
 
 
 def problem(code, status):
@@ -151,6 +158,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 2. A refusal about the change itself returns to the form with the draft, and asks for no code.
                 row("Devi Lestari").get_by_role("button", name="Change roles").click()
                 form = row("Devi Lestari")
+                expect(form.get_by_role("checkbox")).to_have_count(len(ROLE_DESCRIPTIONS))
+                for role_name, role_desc in ROLE_DESCRIPTIONS:
+                    box = form.get_by_role("checkbox", name=role_name, exact=True)
+                    expect(box).to_be_visible()
+                    expect(form.get_by_text(role_desc, exact=True)).to_be_visible()
+                if phone:
+                    for label in form.locator("label").all():
+                        assert label.bounding_box()["height"] >= 44, ("staff-roles", label.inner_text(), label.bounding_box())
+                shot("staff-roles")
                 expect(form.get_by_text("Owner and Security can’t be held together while there are two or more owners.", exact=False)).to_be_visible()
                 form.get_by_role("checkbox", name="Security").click()
                 state["refuse"] = problem("separation_of_duties", 409)
