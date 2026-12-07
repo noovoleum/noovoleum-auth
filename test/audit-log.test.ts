@@ -165,3 +165,16 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
     JSON.stringify({ scope: "unlinked_email", auditIds: ["12"], rows: 1 }), null,
   ]])
 })
+
+test("org.reparented keeps a null parent: moving to or from root is visible in the receipt", async () => {
+  const calls: unknown[][] = []
+  const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
+  await writeAudit(db, "user:one", "org.reparented", { orgId: "nusantara", previousParentId: "hq", parentId: null, affects_descendants: true })
+  await writeAudit(db, "user:one", "org.reparented", { orgId: "nusantara", previousParentId: null, parentId: "hq", affects_descendants: true })
+  await writeAudit(db, "user:one", "org.reparented", { orgId: "nusantara", previousParentId: "not an id!", parentId: "hq", affects_descendants: true })
+  expect(calls.map((c) => c[3])).toEqual([
+    JSON.stringify({ orgId: "nusantara", previousParentId: "hq", parentId: null, affects_descendants: true }),
+    JSON.stringify({ orgId: "nusantara", previousParentId: null, parentId: "hq", affects_descendants: true }),
+    JSON.stringify({ orgId: "nusantara", parentId: "hq", affects_descendants: true }),
+  ])
+})

@@ -120,7 +120,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("link", name="Budi Santoso")).to_have_count(0)
                 page.get_by_role("button", name="Show deleted", exact=True).click()
                 expect(page.get_by_role("link", name="Budi Santoso")).to_be_visible()
-                expect(page.locator("text=Deleted").first).to_be_visible()
+                expect(page.get_by_role("link", name="Budi Santoso").locator("xpath=ancestor::li[1]").get_by_text("Deleted", exact=True)).to_be_visible()
                 page.get_by_role("button", name="Show deleted", exact=True).click()
                 expect(page.get_by_role("link", name="Budi Santoso")).to_have_count(0)
                 shot("users-add-entry")

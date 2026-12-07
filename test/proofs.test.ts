@@ -10281,12 +10281,11 @@ describe("f6 soft delete and re-parent", () => {
     const legacyChild = randomUUID()
     await qa(`update organization set deleted_at=now() where id=$1`, [moving])
     await qa(`insert into organization(id,name,slug,"createdAt",kind,status,"parentId") values($1,$2,$3,now(),'unit','active',$4)`, [legacyChild, "Legacy child", `f6-legacy-${hex}`, moving])
-    const chain = await q<{eligible:boolean}>(`with recursive up as (
-      select o.id leaf,o.id,o."parentId" parent,o.status,o.deleted_at,0 d from organization o where o.id=$1
-      union all select up.leaf,p.id,p."parentId",p.status,p.deleted_at,up.d+1 from up join organization p on p.id=up.parent where up.d<8)
-      select bool_and(status is not distinct from 'active' and deleted_at is null) and bool_or(parent is null) eligible from up group by leaf`, [legacyChild])
-    expect(chain[0]!.eligible).toBe(false)
-    expect((await org(legacyChild)).status).toBe("active")
+    // Asserted through the server's own eligibility (the detail route answers `eligible` from the production
+    // chain predicate), not a copy of its SQL.
+    const legacy = await (await req(host(), `/v1/engine/orgs/${legacyChild}`, { jar: operatorJar })).json()
+    expect(legacy.status).toBe("active")
+    expect(legacy.eligible).toBe(false)
     const deletedChild = randomUUID()
     await qa(`insert into organization(id,name,slug,"createdAt",kind,status,"parentId",deleted_at) values($1,$2,$3,now(),'unit','active',$4,now())`, [deletedChild, "Deleted child", `f6-deleted-child-${hex}`, moving])
     expect(await outcome(await act(`/v1/engine/orgs/${deletedChild}/restore`, {}))).toEqual([409, "parent_deleted"])

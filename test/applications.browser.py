@@ -236,8 +236,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             deleted_org = {"id": "nusantara-retired", "name": "Nusantara Retired", "slug": "nusantara-retired", "kind": "unit", "status": "active", "deleted_at": "2026-12-02T08:00:00Z"}
             far_org = {"id": "sunda-offsite", "name": "Sunda Offsite", "slug": "sunda-offsite", "kind": "unit", "status": "active"}
             user = {"id": "user-1", "name": "Nara Putri", "email": "nara@willow.example", "suspended": False, "memberships": [{**tenant, "role": "admin"}], "apps": [], "sessions": []}
+            fail_next = {"on": False}
             def org_list(route):
                 query = parse_qs(urlsplit(route.request.url).query)
+                if fail_next["on"]:
+                    fail_next["on"] = False
+                    route.fulfill(status=500, json={"code": "internal"})
+                    return
                 if query.get("after") == ["page-2"]:
                     route.fulfill(json={"items": [far_org], "next": None})
                     return
@@ -258,8 +263,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             system_scope = page.get_by_title("System · all organizations", exact=True)
             tenant_scope = page.get_by_title("Organization · Willow Services", exact=True)
             expect(system_scope).to_be_visible()
+            fail_next["on"] = True  # the detail page's first parent-options load fails
             page.get_by_role("link", name="Willow Services willow active").click()
             expect(tenant_scope).to_be_visible()
+            expect(page.get_by_text("Could not load organizations", exact=False)).to_be_visible()
+            continue_button = page.get_by_role("button", name="Continue", exact=True)
+            expect(continue_button).to_be_disabled()
+            page.get_by_role("button", name="Retry", exact=True).click()
+            expect(page.get_by_text("Could not load organizations", exact=False)).to_have_count(0)
+            expect(continue_button).to_be_enabled()
             expect(page.get_by_text("Operator view · not a member of this organization", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Delete organization", exact=True)).to_be_visible()
             expect(page.get_by_role("heading", name="Re-parent organization", exact=True)).to_be_visible()
