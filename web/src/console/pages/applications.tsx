@@ -151,9 +151,7 @@ export function ApplicationsPage({ q }: { q: string }) {
             description="Register an OAuth client so an application can sign users in and receive organization permissions."
             action={appManage
               ? <Button asChild className={touch}><Link to="/applications/register" search={{ q: "" }}><Plus aria-hidden />Register application</Link></Button>
-              : needle
-                ? <Button variant="outline" className={touch} onClick={() => void navigate({ search: { q: "" }, replace: true, resetScroll: false })}>Clear search</Button>
-                : <Button variant="outline" className={touch} disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
+              : <Button variant="outline" className={touch} disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
           />
         )}
     </>}

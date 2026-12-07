@@ -103,9 +103,7 @@ export function SystemPage() {
             headingLevel={3}
             icon={KeyRound}
             title="No signing keys stored"
-            description={me.systemManage
-              ? "Tokens cannot be signed until an operator provisions a signing key from the CLI (cli key rotate)."
-              : "Tokens cannot be signed until a platform operator provisions a signing key."}
+            description="Tokens cannot be signed until a platform operator provisions a signing key."
             action={<Button variant="outline" className="pointer-coarse:h-11" disabled={refreshing} onClick={() => void query.refetch()}>{refreshing ? "Refreshing…" : "Refresh"}</Button>}
           />}
         </section>

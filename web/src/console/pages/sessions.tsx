@@ -160,6 +160,7 @@ export function SessionsPage() {
     {query.isPending ? <Card className="p-4 text-sm text-muted-foreground">Loading sessions…</Card>
       : query.isError ? <Card className="p-4 text-sm text-destructive">{query.error.message}</Card>
       : !rows.length ? <EmptyState
+        tone={after ? "no-results" : "empty"}
         icon={MonitorSmartphone}
         title={after ? "No more live sessions" : "No live sessions"}
         description={after

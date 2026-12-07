@@ -56,7 +56,7 @@ export function MyApps() {
       : <EmptyState
           icon={LayoutGrid}
           title="No accessible apps yet"
-          description="Apps granted through your organization memberships will appear here once an administrator assigns you a role."
+          description="Apps you can open appear here once your role in an organization includes app permissions."
           action={firstOrg
             ? <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/orgs/$orgId/overview" params={{ orgId: firstOrg.id }}>View organization</Link></Button>
             : me.appManage
@@ -104,7 +104,7 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
   const trulyEmpty = query.isSuccess && !query.data.items.length && !trimmed && !after
   const addUserAction = (align: "end" | "center") => <div className={`flex flex-col gap-1 ${align === "end" ? "items-end" : "items-center"}`}>
     {emailSignInOff && <p id="add-user-off" className={`order-last text-sm text-muted-foreground ${align === "end" ? "text-right" : "text-center"}`}>Adding users needs email sign-in, which is off here.</p>}
-    <Button className="pointer-coarse:h-11" disabled={!emailSignIn} aria-describedby={emailSignInOff ? "add-user-off" : undefined} onClick={() => setAdding({})}>Add user</Button>
+    <Button className="pointer-coarse:h-11" disabled={!emailSignIn} aria-describedby={emailSignInOff ? "add-user-off" : undefined} onClick={() => setAdding({})}><Plus aria-hidden />Add user</Button>
   </div>
   return <><PageHeader title={title} description={org ? "Search and manage organizations across the system." : "Find users, memberships, apps and active sessions."}
     actions={org && me.orgManage && !creating && !trulyEmpty ? <Button className="pointer-coarse:h-11" onClick={() => setCreating(true)}>Create organization</Button> :
@@ -139,6 +139,7 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
           : `No user matches “${trimmed}” — clear the search to see all users.`}
         action={<Button variant="outline" className="pointer-coarse:h-11" onClick={() => { setQ(""); setAfter("") }}>Clear search</Button>}
       /> : after ? <EmptyState
+        tone="no-results"
         icon={org ? Building2 : Users}
         title={org ? "No more organizations" : "No more users"}
         description="No entries remain on this page — return to the first page."

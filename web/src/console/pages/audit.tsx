@@ -158,7 +158,7 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
         tone="no-results"
         icon={SearchX}
         title="No matching audit events"
-        description="No audit events match the active filters — widen the date range or clear filters to see recent activity."
+        description="No audit events match the active filters — adjust or clear the filters to see recent activity."
         action={<Button variant="outline" className="pointer-coarse:h-11" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}>Clear filters</Button>}
       />
     ) : (

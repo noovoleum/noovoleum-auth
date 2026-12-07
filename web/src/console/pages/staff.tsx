@@ -58,7 +58,7 @@ export function PlatformStaff() {
         </ul> : <EmptyState
           icon={UserCog}
           title="No platform staff yet"
-          description="Assign a platform role to a user so they can administer organizations, security settings, and system health."
+          description="Assign a platform role to a user; the role decides what they can view or change."
           action={canWrite && me.userRead && !query.data.more
             ? <Button className="pointer-coarse:h-11" onClick={() => searchRef.current?.focus()}>Find a user</Button>
             : <Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}

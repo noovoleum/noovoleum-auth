@@ -218,7 +218,7 @@ export function Members({ orgId }: { orgId: string }) {
           action={canEdit
             ? <Button className={touch} onClick={() => setAddOpen(true)}><Plus aria-hidden />Add member</Button>
             : pinned && me.platformRead
-              ? <Button asChild variant="outline" className={touch}><Link to="/system/staff">Manage platform staff</Link></Button>
+              ? <Button asChild variant="outline" className={touch}><Link to="/system/staff">{me.staffManage === true ? "Manage platform staff" : "View platform staff"}</Link></Button>
               : undefined}
         />
       ) : (
