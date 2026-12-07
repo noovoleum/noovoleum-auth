@@ -56,7 +56,7 @@ function requestMessage(error: unknown, action: "add" | "remove") {
 }
 
 const memberName = (m: Member) => m.user.name || m.user.email || "Unnamed user"
-const touch = "max-md:h-11 pointer-coarse:h-11"
+const touch = "max-md:min-h-11 max-md:h-11 pointer-coarse:min-h-11 pointer-coarse:h-11"
 
 // Built-in tenant (CONSOLE §0.2, CONTRACT §3.6) and platform (CONSOLE §0 table) role descriptions.
 const BUILTIN_ROLE_DESCRIPTIONS: Record<string, string> = {
@@ -217,7 +217,7 @@ function MemberRow({ orgId, member, roleNames, roleCounts, canEdit, self, mobile
               {member.user.email && member.user.name && <div className="truncate text-xs text-muted-foreground" title={member.user.email}>{member.user.email}</div>}
             </div>
             <div>{roleControl}</div>
-            {canEdit && removeButton && <div className="-ml-2.5">{removeButton}</div>}
+            {canEdit && removeButton && <div className="-ml-3">{removeButton}</div>}
           </div>
         </TableCell>
       </TableRow>
