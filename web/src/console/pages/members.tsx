@@ -1,13 +1,15 @@
 import { useId, useState, type FormEvent } from "react"
+import { Link } from "@tanstack/react-router"
 import { AsyncResult } from "effect/reactivity"
 import { Effect } from "effect"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
-import { Plus } from "lucide-react"
+import { Plus, Users } from "lucide-react"
 import { Card, CardContent } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
@@ -199,30 +201,45 @@ export function Members({ orgId }: { orgId: string }) {
   const canEdit = !pinned && (me.orgManage === true || isOrgAdmin(myRole))
   return (
     <div className="grid gap-4">
-      <PageHeader title="Members" description="People in this organization and their roles." actions={canEdit && (
-        <Dialog open={addOpen} onOpenChange={(open) => setAddOpen(open)}>
-          <DialogTrigger asChild><Button className={touch}><Plus aria-hidden />Add member</Button></DialogTrigger>
+      <PageHeader title="Members" description="People in this organization and their roles." actions={canEdit && members.length > 0 && (
+        <Button className={touch} onClick={() => setAddOpen(true)}><Plus aria-hidden />Add member</Button>
+      )} />
+      {canEdit && addOpen && (
+        <Dialog open onOpenChange={(open) => { if (!open) setAddOpen(false) }}>
           <AddMemberDialog orgId={orgId} roles={roleNames} close={() => setAddOpen(false)} added={refresh} />
         </Dialog>
-      )} />
+      )}
       {myRole && <p className="text-sm text-muted-foreground">Your organization role: <span className="capitalize">{myRole.split(",").map((role) => role.replaceAll("_", " ")).map((role) => role.charAt(0).toUpperCase() + role.slice(1)).join(", ")}</span></p>}
-      <Card className="py-0">
-        <CardContent className="px-0">
-          <Table className="table-fixed">
-            <TableHeader>
-              <TableRow>
-                <TableHead className="w-1/2 px-4 md:w-[42%]">Member</TableHead>
-                <TableHead className="w-1/2 md:w-[24%]">Role</TableHead>
-                <TableHead className="max-md:hidden">Since</TableHead>
-                {canEdit && !mobile && <TableHead className="w-28 pr-4 text-right"><span className="sr-only">Actions</span></TableHead>}
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {members.map((m) => <MemberRow key={m.id} orgId={orgId} member={m} roleNames={roleNames} canEdit={canEdit} self={m.user.id === user?.id} mobile={mobile} refresh={refresh} />)}
-            </TableBody>
-          </Table>
-        </CardContent>
-      </Card>
+      {members.length === 0 ? (
+        <EmptyState
+          icon={Users}
+          title="No members yet"
+          description="Add someone with an existing account so their sign-in tokens include this organization's roles and permissions."
+          action={canEdit
+            ? <Button className={touch} onClick={() => setAddOpen(true)}><Plus aria-hidden />Add member</Button>
+            : pinned && me.platformRead
+              ? <Button asChild variant="outline" className={touch}><Link to="/system/staff">Manage platform staff</Link></Button>
+              : undefined}
+        />
+      ) : (
+        <Card className="py-0">
+          <CardContent className="px-0">
+            <Table className="table-fixed">
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-1/2 px-4 md:w-[42%]">Member</TableHead>
+                  <TableHead className="w-1/2 md:w-[24%]">Role</TableHead>
+                  <TableHead className="max-md:hidden">Since</TableHead>
+                  {canEdit && !mobile && <TableHead className="w-28 pr-4 text-right"><span className="sr-only">Actions</span></TableHead>}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {members.map((m) => <MemberRow key={m.id} orgId={orgId} member={m} roleNames={roleNames} canEdit={canEdit} self={m.user.id === user?.id} mobile={mobile} refresh={refresh} />)}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
+      )}
     </div>
   )
 }

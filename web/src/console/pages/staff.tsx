@@ -1,11 +1,13 @@
 // CONSOLE §2 page 6: platform staff and their platform roles. Role changes take a step-up code (§3) and are checked
 // against separation of duties (§0.3) and the owner invariant (§1) by the server; this page only explains them.
-import { useId, useState, type FormEvent } from "react"
+import { useId, useRef, useState, type FormEvent, type RefObject } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAtomRefresh } from "@effect/atom-react"
+import { UserCog } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
+import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { PageHeader, useMe } from "../shell"
 import { meAtom } from "../data"
@@ -32,6 +34,7 @@ const DRAFT_REFUSALS = ["self_grant", "separation_of_duties", "owner_approval_re
 export function PlatformStaff() {
   const me = useMe()
   const [adding, setAdding] = useState<Row>()
+  const searchRef = useRef<HTMLInputElement>(null)
   const query = useQuery({ queryKey: ["staff", me.user.id], enabled: me.platformRead === true, retry: false,
     queryFn: ({ signal }) => json<Staff>("/v1/engine/staff", { signal }) })
   // Write controls only on a settled, successful read: loading, refreshing or failed state is unknown, never "allowed".
@@ -45,14 +48,21 @@ export function PlatformStaff() {
           <div className="flex gap-1.5"><dt>Active owners with two-step verification</dt><dd className="font-medium text-foreground">{query.data.usable_owners}</dd></div>
         </dl>
         {me.staffManage !== true && <p className="text-sm text-muted-foreground">You can view staff. Changing roles needs the staff management permission.</p>}
-        {canWrite && (me.userRead ? <AddStaff staff={query.data.items} truncated={query.data.more} onPick={setAdding} />
+        {canWrite && (me.userRead ? <AddStaff staff={query.data.items} truncated={query.data.more} inputRef={searchRef} onPick={setAdding} />
           : <p className="text-sm text-muted-foreground">Adding staff needs access to Users.</p>)}
         {/* Kept through a refresh with its draft; RoleForm disables saving until the read settles. */}
         {adding && me.staffManage === true && <div className="rounded-lg border p-4"><p className="font-semibold [overflow-wrap:anywhere]">{adding.name}</p><p className="mb-2 text-sm text-muted-foreground [overflow-wrap:anywhere]">{adding.email}</p>
           <RoleForm key={adding.id} member={{ id: adding.id, name: adding.name, email: adding.email ?? "", roles: [], suspended: !!adding.suspended }} owners={query.data.owners} canWrite={canWrite} onDone={() => setAdding(undefined)} /></div>}
         {query.data.items.length ? <ul aria-label="Platform staff" className="divide-y rounded-lg border">
           {query.data.items.map((m) => <StaffRow key={m.id} member={m} owners={query.data.owners} canWrite={canWrite} self={m.id === me.user.id} />)}
-        </ul> : <p className="text-sm text-muted-foreground">No platform staff.</p>}
+        </ul> : <EmptyState
+          icon={UserCog}
+          title="No platform staff yet"
+          description="Assign a platform role to a user so they can administer organizations, security settings, and system health."
+          action={canWrite && me.userRead && !query.data.more
+            ? <Button className="pointer-coarse:h-11" onClick={() => searchRef.current?.focus()}>Find a user</Button>
+            : <Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
+        />}
         {query.data.more && <p className="text-sm text-muted-foreground">Showing the first 200.</p>}
       </>}
   </>
@@ -137,7 +147,7 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
   </form></>
 }
 
-function AddStaff({ staff, truncated, onPick }: { staff: Member[]; truncated: boolean; onPick: (row: Row) => void }) {
+function AddStaff({ staff, truncated, inputRef, onPick }: { staff: Member[]; truncated: boolean; inputRef: RefObject<HTMLInputElement | null>; onPick: (row: Row) => void }) {
   const [q, setQ] = useState("")
   const hint = useId()
   const term = q.trim()
@@ -150,7 +160,7 @@ function AddStaff({ staff, truncated, onPick }: { staff: Member[]; truncated: bo
   </section>
   const found = (query.data?.items ?? []).filter((u) => !staff.some((m) => m.id === u.id)).slice(0, 5)
   return <section className="space-y-2">
-    <Input type="search" aria-label="Find a user to add as staff" placeholder="Add staff: search name or email" maxLength={100} value={q} onChange={(e) => setQ(e.target.value)} className="sm:max-w-xs pointer-coarse:h-11" />
+    <Input ref={inputRef} type="search" aria-label="Find a user to add as staff" placeholder="Add staff: search name or email" maxLength={100} value={q} onChange={(e) => setQ(e.target.value)} className="sm:max-w-xs pointer-coarse:h-11" />
     {term.length >= 2 && (query.isPending ? <p role="status" className="text-sm">Searching…</p> : query.isError ? <p role="alert" className="text-sm">{query.error.message}</p>
       : found.length ? <ul aria-label="Users to add" className="divide-y rounded-lg border">{found.map((u) => <li key={u.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm">
         <span className="min-w-0 [overflow-wrap:anywhere]">{u.name} <span className="text-muted-foreground">{u.email}</span></span>

@@ -4,8 +4,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { AppIcon } from "@noovoleum/ui"
-import { ArrowUpRight, Mail } from "lucide-react"
+import { ArrowUpRight, Building2, LayoutGrid, Mail, Plus, SearchX, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { EmptyState } from "@/components/ui/empty-state"
 import { toast } from "@/components/ui/toast"
 import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -38,9 +39,30 @@ export function MyApps() {
   const me = useMe()
   const [search, setSearch] = useState("")
   const query = useQuery({ queryKey: ["app-overview", me.user.id], queryFn: ({signal}) => json<App[]>("/v1/me/apps/overview", {signal}), staleTime: 0 })
+  const needle = search.trim().toLowerCase()
+  const filtered = query.data?.filter((a) => `${a.title} ${a.id}`.toLowerCase().includes(needle)) ?? []
+  const firstOrg = me.orgs[0]
   return <><PageHeader title="My apps" description="Applications you can access across your organizations." />
     <Input type="search" aria-label="Search my apps" placeholder="Search apps" maxLength={100} value={search} onChange={(e) => setSearch(e.target.value)} className="sm:max-w-xs" />
-    {query.isPending ? <p role="status">Loading apps…</p> : query.isError ? <p role="alert">{query.error.message}</p> : <AppAccessList apps={query.data.filter((a) => `${a.title} ${a.id}`.toLowerCase().includes(search.trim().toLowerCase()))} />}
+    {query.isPending ? <p role="status">Loading apps…</p> : query.isError ? <p role="alert">{query.error.message}</p>
+      : filtered.length ? <AppAccessList apps={filtered} />
+      : query.data.length > 0 ? <EmptyState
+          tone="no-results"
+          icon={SearchX}
+          title="No matching apps"
+          description={`No accessible app matches “${search.trim()}” — clear the search to see all of your apps.`}
+          action={<Button variant="outline" className="pointer-coarse:h-11" onClick={() => setSearch("")}>Clear search</Button>}
+        />
+      : <EmptyState
+          icon={LayoutGrid}
+          title="No accessible apps yet"
+          description="Apps granted through your organization memberships will appear here once an administrator assigns you a role."
+          action={firstOrg
+            ? <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/orgs/$orgId/overview" params={{ orgId: firstOrg.id }}>View organization</Link></Button>
+            : me.appManage
+              ? <Button asChild className="pointer-coarse:h-11"><Link to="/applications/register" search={{ q: "" }}><Plus aria-hidden />Register application</Link></Button>
+              : <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/account/security">Account security</Link></Button>}
+        />}
   </>
 }
 type Draft = { email: string; name: string }
@@ -78,12 +100,15 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
   const emailSignIn = settled === true, emailSignInOff = settled === false
   const query = useQuery({ queryKey: ["directory",kind,me.user.id,q,after], enabled: !!canRead, retry: false,
     queryFn: ({signal}) => json<{items: Row[]; next: string | null}>(`${path(kind)}?${new URLSearchParams({q,after})}`,{signal}) })
+  const trimmed = q.trim()
+  const trulyEmpty = query.isSuccess && !query.data.items.length && !trimmed && !after
+  const addUserAction = (align: "end" | "center") => <div className={`flex flex-col gap-1 ${align === "end" ? "items-end" : "items-center"}`}>
+    {emailSignInOff && <p id="add-user-off" className={`order-last text-sm text-muted-foreground ${align === "end" ? "text-right" : "text-center"}`}>Adding users needs email sign-in, which is off here.</p>}
+    <Button className="pointer-coarse:h-11" disabled={!emailSignIn} aria-describedby={emailSignInOff ? "add-user-off" : undefined} onClick={() => setAdding({})}>Add user</Button>
+  </div>
   return <><PageHeader title={title} description={org ? "Search and manage organizations across the system." : "Find users, memberships, apps and active sessions."}
-    actions={org && me.orgManage && !creating ? <Button onClick={() => setCreating(true)}>Create organization</Button> :
-      !org && me.userManage && !adding ? <div className="flex flex-col items-end gap-1">
-        {emailSignInOff && <p id="add-user-off" className="order-last text-right text-sm text-muted-foreground">Adding users needs email sign-in, which is off here.</p>}
-        <Button className="pointer-coarse:h-11" disabled={!emailSignIn} aria-describedby={emailSignInOff ? "add-user-off" : undefined} onClick={() => setAdding({})}>Add user</Button>
-      </div> : null} />
+    actions={org && me.orgManage && !creating && !trulyEmpty ? <Button className="pointer-coarse:h-11" onClick={() => setCreating(true)}>Create organization</Button> :
+      !org && me.userManage && !adding && !trulyEmpty ? addUserAction("end") : null} />
     {creating && org && me.orgManage && <OrgEdit onDone={() => setCreating(false)} />}
     {!org && adding && <AddUserDialog draft={adding.draft} error={adding.error} close={() => setAdding(false)} review={(draft) => {
       setAdding(false)
@@ -105,8 +130,34 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
           <span className="min-w-0 font-semibold [overflow-wrap:anywhere]">{r.name} <span className="text-sm font-normal text-muted-foreground">{r.email ?? r.slug}</span></span>
           <span className="text-xs capitalize text-muted-foreground">{r.status ?? (r.suspended ? "Suspended" : "Active")}</span>
         </Link></li>)}
-      </ul> : <p className="text-sm text-muted-foreground">No matches.</p>}
-      <div className="flex gap-2">{after && <Button variant="outline" onClick={() => setAfter("")}>First page</Button>}{query.data?.next && <Button variant="outline" onClick={() => setAfter(query.data!.next!)}>Next page</Button>}</div>
+      </ul> : trimmed ? <EmptyState
+        tone="no-results"
+        icon={SearchX}
+        title={org ? "No matching organizations" : "No matching users"}
+        description={org
+          ? `No organization matches “${trimmed}” — clear the search to see all organizations.`
+          : `No user matches “${trimmed}” — clear the search to see all users.`}
+        action={<Button variant="outline" className="pointer-coarse:h-11" onClick={() => { setQ(""); setAfter("") }}>Clear search</Button>}
+      /> : after ? <EmptyState
+        icon={org ? Building2 : Users}
+        title={org ? "No more organizations" : "No more users"}
+        description="No entries remain on this page — return to the first page."
+        action={<Button variant="outline" className="pointer-coarse:h-11" onClick={() => setAfter("")}>First page</Button>}
+      /> : <EmptyState
+        icon={org ? Building2 : Users}
+        title={org ? "No organizations yet" : "No users yet"}
+        description={org
+          ? "Create an organization to group members, define custom roles, and scope app permissions."
+          : "Add a passwordless user account so they can sign in with an emailed code and be assigned to organizations."}
+        action={org
+          ? (me.orgManage && !creating
+              ? <Button className="pointer-coarse:h-11" onClick={() => setCreating(true)}><Plus aria-hidden />Create organization</Button>
+              : <Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>)
+          : (me.userManage && !adding
+              ? addUserAction("center")
+              : <Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>)}
+      />}
+      <div className="flex gap-2">{after && !(query.isSuccess && !query.data.items.length && !trimmed) && <Button variant="outline" onClick={() => setAfter("")}>First page</Button>}{query.data?.next && <Button variant="outline" onClick={() => setAfter(query.data!.next!)}>Next page</Button>}</div>
     </>}
   </>
 }

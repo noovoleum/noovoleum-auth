@@ -5,10 +5,11 @@ import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Schema } from "effect"
 import { AppIcon } from "@noovoleum/ui"
-import { ChevronRight, Plus, RefreshCw, Search } from "lucide-react"
+import { ChevronRight, LayoutGrid, Plus, RefreshCw, Search, SearchX } from "lucide-react"
 import { toast } from "@/components/ui/toast"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -97,11 +98,13 @@ export function ApplicationsPage({ q }: { q: string }) {
   const navigate = useNavigate({ from: "/applications" })
   const query = useQuery({ queryKey: registryKey, queryFn: ({ signal }) => request(Clients, undefined, { signal }), enabled: appRead === true, retry: false, staleTime: 0 })
   const needle = q.trim().toLowerCase()
+  const hasAny = (query.data?.items.length ?? 0) > 0
+  const trulyEmpty = query.isSuccess && !hasAny
   // ponytail: the existing API returns the whole registry; move filtering to the server if it becomes paged.
   const items = query.data?.items.filter((a) => `${a.app} ${a.display_name ?? ""} ${a.client_id}`.toLowerCase().includes(needle))
   return <>
     <PageHeader title="Applications" description="Find and manage OAuth clients."
-      actions={appManage ? <Button asChild className={`${touch} max-md:w-full`}><Link to="/applications/register" search={{ q }}><Plus /> Register application</Link></Button> : null} />
+      actions={appManage && !trulyEmpty ? <Button asChild className={`${touch} max-md:w-full`}><Link to="/applications/register" search={{ q }}><Plus /> Register application</Link></Button> : null} />
     {!appRead ? <p className="text-sm text-muted-foreground">You don’t have permission to view applications.</p> : <>
       <div className="relative w-full md:w-[292px]">
         <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
@@ -133,7 +136,26 @@ export function ApplicationsPage({ q }: { q: string }) {
               </Link>
             </li>)}
           </ul>
-        </div> : <p className="rounded-lg border px-4 py-6 text-sm text-muted-foreground">{query.data?.items.length ? "No matching applications." : "No applications registered yet."}</p>}
+        </div> : hasAny ? (
+          <EmptyState
+            tone="no-results"
+            icon={SearchX}
+            title="No matching applications"
+            description={`No registered application matches “${q.trim()}” — clear the search to see all applications.`}
+            action={<Button variant="outline" className={touch} onClick={() => void navigate({ search: { q: "" }, replace: true, resetScroll: false })}>Clear search</Button>}
+          />
+        ) : (
+          <EmptyState
+            icon={LayoutGrid}
+            title="No applications registered yet"
+            description="Register an OAuth client so an application can sign users in and receive organization permissions."
+            action={appManage
+              ? <Button asChild className={touch}><Link to="/applications/register" search={{ q: "" }}><Plus aria-hidden />Register application</Link></Button>
+              : needle
+                ? <Button variant="outline" className={touch} onClick={() => void navigate({ search: { q: "" }, replace: true, resetScroll: false })}>Clear search</Button>
+                : <Button variant="outline" className={touch} disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
+          />
+        )}
     </>}
   </>
 }
