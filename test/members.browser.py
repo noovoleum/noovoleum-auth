@@ -1,7 +1,8 @@
 """Members workspace against the built SPA with synthetic HTTP fixtures (no live accounts or secrets).
 
-Covers adding an existing user, refusal draft preservation, hold-to-remove, desktop/phone layouts,
-light/dark themes, and phone touch targets. Screenshots are synthetic-fixture renders.
+Covers adding an existing user, refusal draft preservation, hold-to-remove, role descriptions and
+custom-role permission counts, 50-member long-name/long-role layout at desktop/breakpoint/phone
+widths, light/dark themes, and phone touch targets. Screenshots are synthetic-fixture renders.
 """
 import json
 import os
@@ -37,6 +38,37 @@ ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovol
       "orgManage": False, "userRead": False, "sessionRead": False}
 MEMBERS = [{"id": f"m{i}", "role": role, "createdAt": "2026-10-01T03:00:00Z", "user": {"id": u, "name": n, "email": f"{u}@nusantara.example"}}
            for i, (u, n, role) in enumerate([("raisal", "Raisal Wardana", "owner"), ("devi", "Devi Lestari", "admin"), ("budi", "Budi Santoso", "dispatcher"), ("sari", "Sari Wulandari", "member")])]
+
+LARGE_ROLES = [
+    {"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"},
+    {"id": "r2", "role": "regional_station_operations_lead", "permission": {"nexus:box": ["read", "write", "dispatch"], "nexus:route": ["read", "assign"]}, "createdAt": "2026-11-22T11:30:00Z"},
+    {"id": "r3", "role": "station_observer_readonly_audit", "permission": {}, "createdAt": "2026-11-22T11:30:00Z"},
+]
+
+_FIRST = ["Agung", "Hendra", "Kartika", "Nugroho", "Putri", "Rachmawati", "Setiawan", "Suryadi", "Wahyuni", "Wijaya"]
+_LAST = ["Darmawan", "Kusuma", "Lestari", "Pratama", "Prawiranegara", "Santoso", "Suryaningtyas", "Wardana", "Wulandari", "Yulianto"]
+_CYCLE = ["member", "dispatcher", "regional_station_operations_lead", "admin", "station_observer_readonly_audit"]
+LARGE_MEMBERS = [
+    {"id": "lm0", "role": "owner", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@nusantara.example"}},
+    {"id": "lm1", "role": "regional_station_operations_lead", "createdAt": "2026-10-02T03:00:00Z", "user": {"id": "raditya", "name": "Muhammad Raditya Kusumawijaya Prawiranegara", "email": "muhammad.raditya.kusumawijaya.prawiranegara@operations.nusantara.example"}},
+    {"id": "lm2", "role": "dispatcher", "createdAt": "2026-10-03T03:00:00Z", "user": {"id": "hub0412", "name": "", "email": "jakarta.selatan.collection.hub.supervisor.0412@nusantara.example"}},
+    {"id": "lm3", "role": "admin", "createdAt": "2026-10-04T03:00:00Z", "user": {"id": "devi", "name": "Devi Lestari-Suryaningtyas", "email": "devi.lestari-suryaningtyas@nusantara.example"}},
+    {"id": "lm4", "role": "station_observer_readonly_audit", "createdAt": "2026-10-05T03:00:00Z", "user": {"id": "budi", "name": "Budi Santoso", "email": "budi@nusantara.example"}},
+    {"id": "lm5", "role": "member", "createdAt": "2026-10-06T03:00:00Z", "user": {"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example"}},
+    *[
+        {"id": f"lm{i}", "role": _CYCLE[i % len(_CYCLE)], "createdAt": f"2026-10-{(i % 28) + 1:02d}T03:00:00Z",
+         "user": {"id": f"lu{i}", "name": f"{_FIRST[i % len(_FIRST)]} {_LAST[(i // len(_FIRST)) % len(_LAST)]}" + (f" SW-JK-{10000 + i}" if i % 7 == 0 else ""),
+                  "email": f"{_FIRST[i % len(_FIRST)].lower()}.{_LAST[(i // len(_FIRST)) % len(_LAST)].lower()}.{i}@nusantara.example"}}
+        for i in range(6, 50)
+    ],
+]
+
+BUILTIN_DESCRIPTIONS = {
+    "owner": "Full organization access up to the permission ceiling",
+    "admin": "Manages organization members, roles, and invitations",
+    "member": "Organization member; no app permissions on its own",
+    "platform_auditor": "Read-only across platform pages; no audit PII or secrets",
+}
 
 with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
     Thread(target=server.serve_forever, daemon=True).start()
@@ -134,15 +166,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             dialog.get_by_label("Role", exact=True).click()
             expect(page.get_by_role("option", name="owner", exact=True)).to_have_count(0)
             expect(page.get_by_role("option", name="platform_auditor", exact=True)).to_have_count(0)
+            admin_opt = page.get_by_role("option", name="admin", exact=True)
+            member_opt = page.get_by_role("option", name="member", exact=True)
+            dispatcher_opt = page.get_by_role("option", name="dispatcher", exact=True)
             if phone:
-                assert page.get_by_role("option", name="admin", exact=True).evaluate("e => parseFloat(getComputedStyle(e).height)") >= 44
-            expect(page.get_by_role("option", name="dispatcher", exact=True)).to_be_visible()
-            page.get_by_role("option", name="admin", exact=True).click()
+                assert admin_opt.evaluate("e => parseFloat(getComputedStyle(e).height)") >= 44
+            expect(admin_opt).to_contain_text(BUILTIN_DESCRIPTIONS["admin"])
+            expect(member_opt).to_contain_text(BUILTIN_DESCRIPTIONS["member"])
+            expect(dispatcher_opt).to_be_visible()
+            expect(dispatcher_opt).to_contain_text("1 permission")
+            admin_opt.click()
+            expect(dialog.get_by_label("Role", exact=True)).to_have_text("admin")
             dialog.get_by_role("button", name="Add member", exact=True).click()
             expect(dialog).to_have_count(0)
             expect(page.get_by_text("Putri Ayu", exact=True)).to_be_visible()
             assert posts[-1] == {"email": "putri@nusantara.example", "role": "admin"}, posts
             shot("added")
+
+            devi_role = page.get_by_role("combobox", name="Role of devi@nusantara.example", exact=True)
+            expect(devi_role).to_have_text("admin")
+            devi_role.click()
+            expect(page.get_by_role("option", name="owner", exact=True)).to_contain_text(BUILTIN_DESCRIPTIONS["owner"])
+            expect(page.get_by_role("option", name="admin", exact=True)).to_contain_text(BUILTIN_DESCRIPTIONS["admin"])
+            expect(page.get_by_role("option", name="member", exact=True)).to_contain_text(BUILTIN_DESCRIPTIONS["member"])
+            expect(page.get_by_role("option", name="dispatcher", exact=True)).to_contain_text("1 permission")
+            expect(page.get_by_role("option", name="platform_auditor", exact=True)).to_contain_text(BUILTIN_DESCRIPTIONS["platform_auditor"])
+            page.keyboard.press("Escape")
 
             sari = page.get_by_role("row").filter(has_text="Sari Wulandari")
             sari_remove = sari.get_by_role("button", name="Remove Sari Wulandari", exact=True)
@@ -175,4 +224,98 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             assert not errors, errors
             context.close()
-            print(f"PASS members {width}px {theme}: add refusal, add success, hold remove, touch targets")
+            print(f"PASS members {width}px {theme}: add refusal, add success, role descriptions, hold remove, touch targets")
+
+        # 50-member realistic fixture with long names, long emails, and long custom role names at desktop, breakpoint, and phone widths.
+        for width, theme in [(1440, "light"), (1440, "dark"), (768, "light"), (390, "light"), (390, "dark")]:
+            phone = width < 768
+            context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
+            page = context.new_page()
+            page.set_default_timeout(5000)
+            page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
+            errors = []
+            page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
+
+            def lfixture(pattern, body, status=200):
+                page.route(pattern, lambda r: r.fulfill(status=status, json=body))
+
+            lfixture("**/api/auth/**", None)
+            lfixture("**/v1/me", ME)
+            lfixture("**/v1/me/apps", [])
+            lfixture("**/v1/me/apps/overview", [])
+            lfixture("**/v1/meta", {"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
+            lfixture("**/v1/setup", {"code": "not_found"}, 404)
+            lfixture("**/api/auth/organization/get-full-organization?*", {**ORGS[0], "members": LARGE_MEMBERS})
+            lfixture("**/api/auth/organization/list-roles?*", LARGE_ROLES)
+
+            page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_role("heading", name="Members", exact=True)).to_be_visible()
+            expect(page.locator("tbody tr")).to_have_count(50)
+            page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")
+
+            overflow = page.evaluate("""() => {
+                const issues = [];
+                if (document.documentElement.scrollWidth > innerWidth) {
+                    issues.push(`page scrollWidth ${document.documentElement.scrollWidth} > innerWidth ${innerWidth}`);
+                }
+                const card = document.querySelector('[data-slot="card"]');
+                const tc = document.querySelector('[data-slot="table-container"]');
+                const cardRect = card?.getBoundingClientRect();
+                if (tc && tc.scrollWidth > tc.clientWidth + 1) {
+                    issues.push(`table-container scrollWidth ${tc.scrollWidth} > clientWidth ${tc.clientWidth}`);
+                }
+                document.querySelectorAll('tbody tr').forEach((tr, idx) => {
+                    const trRect = tr.getBoundingClientRect();
+                    if (cardRect && trRect.right > cardRect.right + 1) {
+                        issues.push(`row ${idx} right ${trRect.right} > card right ${cardRect.right}`);
+                    }
+                    tr.querySelectorAll('td').forEach((td, ci) => {
+                        if (td.scrollWidth > td.clientWidth + 1) {
+                            issues.push(`row ${idx} col ${ci} td scrollWidth ${td.scrollWidth} > clientWidth ${td.clientWidth}`);
+                        }
+                        td.querySelectorAll('button').forEach((btn) => {
+                            const br = btn.getBoundingClientRect();
+                            if (cardRect && br.right > cardRect.right + 1) {
+                                issues.push(`row ${idx} col ${ci} button right ${br.right} > card right ${cardRect.right}`);
+                            }
+                        });
+                    });
+                });
+                return issues;
+            }""")
+            assert not overflow, f"large {width}px {theme} layout overflow: {overflow[:5]}"
+
+            long_role_trigger = page.get_by_role("combobox", name="Role of muhammad.raditya.kusumawijaya.prawiranegara@operations.nusantara.example", exact=True)
+            expect(long_role_trigger).to_have_attribute("title", "regional_station_operations_lead")
+            expect(long_role_trigger).to_have_text("regional_station_operations_lead")
+            val_style = long_role_trigger.locator("span").first.evaluate("e => ({ overflow: getComputedStyle(e).overflow, textOverflow: getComputedStyle(e).textOverflow })")
+            assert val_style["overflow"] == "hidden" and val_style["textOverflow"] == "ellipsis", val_style
+            if phone:
+                assert long_role_trigger.bounding_box()["height"] >= 44
+                assert page.get_by_role("button", name="Remove Muhammad Raditya Kusumawijaya Prawiranegara", exact=True).bounding_box()["height"] >= 44
+
+            if screenshots and width in (1440, 390):
+                page.screenshot(path=f"{screenshots}/members-large-{width}-{theme}.png", animations="disabled")
+
+            long_role_trigger.click()
+            page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")
+            expect(page.get_by_role("option", name="regional_station_operations_lead", exact=True)).to_contain_text("5 permissions")
+            expect(page.get_by_role("option", name="dispatcher", exact=True)).to_contain_text("1 permission")
+            expect(page.get_by_role("option", name="station_observer_readonly_audit", exact=True)).to_contain_text("0 permissions")
+            expect(page.get_by_role("option", name="owner", exact=True)).to_contain_text(BUILTIN_DESCRIPTIONS["owner"])
+            popup_box = page.evaluate("""() => {
+                const lb = [...document.querySelectorAll('[role="listbox"]')].find(e => e.getBoundingClientRect().width > 0);
+                if (!lb) return null;
+                const r = lb.getBoundingClientRect();
+                return { left: r.left, right: r.right, width: r.width, sw: lb.scrollWidth, cw: lb.clientWidth, innerWidth };
+            }""")
+            assert popup_box and popup_box["left"] >= 0 and popup_box["right"] <= width + 1 and popup_box["sw"] <= popup_box["cw"] + 1, f"large {width}px {theme} popup overflow: {popup_box}"
+            if phone:
+                assert page.get_by_role("option", name="regional_station_operations_lead", exact=True).evaluate("e => parseFloat(getComputedStyle(e).height)") >= 44
+            if screenshots and width in (1440, 390):
+                page.screenshot(path=f"{screenshots}/members-large-select-{width}-{theme}.png", animations="disabled")
+            page.keyboard.press("Escape")
+
+            assert not errors, errors
+            context.close()
+            print(f"PASS members-large {width}px {theme}: 50 rows, long names/roles, zero overflow, role descriptions")
