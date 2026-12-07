@@ -453,6 +453,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert save_changes.bounding_box()["height"] >= 44
             aud_input.fill("https://api.partner-portal.noovoleum.example")
             save_changes = page.get_by_role("button", name="Save changes", exact=True)
+            save_changes.scroll_into_view_if_needed()
             n = len(writes)
             aud_btn_before = save_changes.bounding_box()
             save_changes.click()  # changing the audience requires a full hold
