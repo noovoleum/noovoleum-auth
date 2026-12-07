@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { auditCsv, maskPii } from "../server/audit-log.ts"
-import { writeAudit, type AuditEvent } from "../server/audit-write.ts"
+import { eraseAuditPiiByEmail, writeAudit, type AuditEvent } from "../server/audit-write.ts"
 import type { Reader } from "../server/db.ts"
 
 test("audit writer drops unknown fields and fails closed on unknown event names", async () => {
@@ -116,4 +116,52 @@ test("one response shares one masking budget: once spent, later values are redac
   expect(lines.at(-1)).toContain("[redacted]")
   // A fresh response starts with a fresh budget.
   expect(auditCsv([row(0)], false)).not.toContain("[redacted]")
+})
+
+test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds numerically, caps receipts, and never stores the address", async () => {
+  for (const bad of ["", "not-an-email", "@", "a@", "@b", "a b@example.test", "a@b.test\n"]) {
+    const db: Reader = { query: async () => { throw new Error("should not query") } }
+    await expect(eraseAuditPiiByEmail(db, bad)).rejects.toThrow("usage: cli audit erase --email <addr>")
+  }
+  const calls: unknown[][] = []
+  const db: Reader = {
+    query: async (sql, values = []) => {
+      if (sql.includes("returning audit_id::text")) return { rows: [{ audit_id: "100" }, { audit_id: "9" }, { audit_id: "100" }, { audit_id: "42" }], rowCount: 4 } as any
+      if (sql.includes("insert into acl_audit")) calls.push(values)
+      return { rows: [], rowCount: 0 }
+    },
+  }
+  expect(await eraseAuditPiiByEmail(db, "devi@bangchak.test")).toBe(4)
+  expect(calls).toEqual([[
+    "[]", "system:cli", "audit.pii_erased",
+    JSON.stringify({ scope: "unlinked_email", auditIds: ["9", "42", "100"], rows: 4 }),
+  ]])
+  // Capping: more than 1000 distinct audit IDs sets truncated: true and bounds auditIds.
+  const cappedCalls: unknown[][] = []
+  const manyRows = Array.from({ length: 1005 }, (_, i) => ({ audit_id: String(2000 - i) }))
+  const bigDb: Reader = {
+    query: async (sql, values = []) => {
+      if (sql.includes("returning audit_id::text")) return { rows: manyRows, rowCount: manyRows.length } as any
+      if (sql.includes("insert into acl_audit")) cappedCalls.push(values)
+      return { rows: [], rowCount: 0 }
+    },
+  }
+  expect(await eraseAuditPiiByEmail(bigDb, "devi@bangchak.test")).toBe(1005)
+  const detail = JSON.parse(cappedCalls[0]![3] as string)
+  expect(detail.scope).toBe("unlinked_email")
+  expect(detail.rows).toBe(1005)
+  expect(detail.truncated).toBe(true)
+  expect(detail.auditIds).toHaveLength(1000)
+  expect(detail.auditIds[0]).toBe("996")
+  expect(detail.auditIds.at(-1)).toBe("1995")
+  // Even if an address is passed directly to audit.pii_erased, it is stripped from both detail and sidecar.
+  const stripCalls: unknown[][] = []
+  const stripDb: Reader = { query: async (_sql, values = []) => { stripCalls.push(values); return { rows: [], rowCount: 0 } } }
+  await writeAudit(stripDb, "system:cli", "audit.pii_erased", {
+    email: "devi@bangchak.test", scope: "unlinked_email", auditIds: ["12", "devi@bangchak.test"], rows: 1,
+  })
+  expect(stripCalls).toEqual([[
+    "[]", "system:cli", "audit.pii_erased",
+    JSON.stringify({ scope: "unlinked_email", auditIds: ["12"], rows: 1 }),
+  ]])
 })

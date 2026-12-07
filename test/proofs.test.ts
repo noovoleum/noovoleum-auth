@@ -9332,7 +9332,7 @@ describe("F4B audit pseudonymous", () => {
   const ceilingJson = (rows: { resource: string; action: string }[]) =>
     JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.resource)).map(([r, rs]) => [r, rs!.map((x) => x.action)])))
   const receipt = async (what: string, key: "orgId" | "userId", id: string) => (await q<{ id: string; actor: string; detail: Record<string, unknown> }>(
-    `select id::text,actor,detail from acl_audit where what=$1 and detail->>$2=$3 order by id desc limit 1`, [what, key, id]))[0]!
+    `select id::text,actor,detail from acl_audit where what=$1 and detail->>$2=$3 order by acl_audit.id desc limit 1`, [what, key, id]))[0]!
 
   const enrollTotp = async (jar: Jar) => {
     const headers = { ...json(0), origin: `http://${host}` }
@@ -9531,7 +9531,7 @@ describe("F4B audit pseudonymous", () => {
       const csv = await exported.text()
       for (const redacted of ["f***@bangchak.test", "203.0.113.x", "[redacted]"]) expect(csv).toContain(redacted)
       for (const hidden of [email, subjectEmail, ip, name]) expect(csv.includes(hidden)).toBe(false)
-      const [exportReceipt] = await q(`select id::text,detail from acl_audit where actor=$1 and what='audit.exported' order by id desc limit 1`, [`user:${actorId}`])
+      const [exportReceipt] = await q(`select id::text,detail from acl_audit where actor=$1 and what='audit.exported' order by acl_audit.id desc limit 1`, [`user:${actorId}`])
       expect(exportReceipt.detail).toEqual({ scope: "system", rows: 1, actionSet: true, actorSet: true, qSet: false })
       expect(await q(`select 1 from acl_audit_pii where audit_id=$1`, [exportReceipt.id])).toEqual([])
 
@@ -9559,7 +9559,7 @@ describe("F4B audit pseudonymous", () => {
       [JSON.stringify({ orgId, role: "member", email: invitee })]))[0]!.id
     const held = await invite(), free = await invite()
     await cli("migrate")
-    const slots = () => q(`select audit_id::text,user_id,pii from acl_audit_pii where audit_id=any($1) order by audit_id`, [[held, free]])
+    const slots = () => q(`select audit_id::text,user_id,pii from acl_audit_pii where audit_id=any($1) order by acl_audit_pii.audit_id`, [[held, free]])
     expect(await slots()).toEqual([held, free].map((audit_id) => ({ audit_id, user_id: null, pii: { email: invitee } })))
     const userId = await cli("user", invitee.toLowerCase(), "Wulan")
     await qa(`update acl_audit_pii set legal_hold=true where audit_id=$1`, [held])
@@ -9780,4 +9780,107 @@ describe("F5C last sign-in lock: one transaction per user", () => {
       await dropUser(user.id)
     }
   }, 45_000)
+})
+
+describe("f4b-2 audit PII erasure follow-ups", () => {
+  const fixture = () => randomBytes(6).toString("hex")
+
+  test("cli audit erase --email clears unlinked slots with legal-hold check, ids-only receipt, and runtime-role refusal", async () => {
+    const tag = fixture(), orgId = await ORG("noovoleum")
+    const invitee = `f4b2-Sari-${tag}@Bangchak.test`
+    const oldEmail = `f4b2-budi-old-${tag}@noovoleum.test`, newEmail = `f4b2-budi-new-${tag}@noovoleum.test`
+    const invite = async (email: string) => (await qa<{ id: string }>(
+      `insert into acl_audit(actor,what,detail) values('system:cli','invitation.create',$1) returning id::text`,
+      [JSON.stringify({ orgId, role: "member", email })],
+    ))[0]!.id
+    // Two unlinked invitation slots for an invitee who never joined, plus one for a user whose address later changed.
+    const heldInvite = await invite(invitee), freeInvite = await invite(invitee), oldUnlinked = await invite(oldEmail)
+    await cli("migrate")
+    const userId = await cli("user", oldEmail, "Budi")
+    await cli("member", "noovoleum", oldEmail, "platform_auditor")
+    const [linked] = await q<{ id: string }>(
+      `select id::text from acl_audit where what='member.add' and detail->>'userId'=$1 order by acl_audit.id desc limit 1`, [userId])
+    await qa(`update "user" set email=$2 where id=$1`, [userId, newEmail])
+    const allIds = [heldInvite, freeInvite, oldUnlinked, linked!.id]
+    const slots = (ids: string[]) => q<{ audit_id: string; user_id: string | null; pii: Record<string, string> | null }>(
+      `select audit_id::text,user_id,pii from acl_audit_pii where audit_id=any($1) order by acl_audit_pii.audit_id`, [ids])
+    const eraseReceipts = () => q<{ id: string; actor: string; detail: Record<string, unknown> }>(
+      `select id::text,actor,detail from acl_audit where what='audit.pii_erased' and detail->>'scope'='unlinked_email' order by acl_audit.id`)
+    try {
+      // Legal hold on an unlinked slot blocks erasure of every slot for that address.
+      await qa(`update acl_audit_pii set legal_hold=true where audit_id=$1`, [heldInvite])
+      await expect(cli("audit", "erase", "--email", invitee.toLowerCase())).rejects.toThrow("legal hold")
+      expect(await slots([heldInvite, freeInvite])).toEqual([
+        { audit_id: heldInvite, user_id: null, pii: { email: invitee } },
+        { audit_id: freeInvite, user_id: null, pii: { email: invitee } },
+      ])
+      await qa(`update acl_audit_pii set legal_hold=false where audit_id=$1`, [heldInvite])
+
+      // Legal hold on a linked slot carrying the user's previous address also blocks --email for both their old and current addresses.
+      await qa(`update acl_audit_pii set legal_hold=true where audit_id=$1`, [linked!.id])
+      await expect(cli("audit", "erase", "--email", oldEmail)).rejects.toThrow("legal hold")
+      await expect(cli("audit", "erase", "--email", newEmail)).rejects.toThrow("legal hold")
+      expect(await slots([oldUnlinked])).toEqual([{ audit_id: oldUnlinked, user_id: null, pii: { email: oldEmail } }])
+      await qa(`update acl_audit_pii set legal_hold=false where audit_id=$1`, [linked!.id])
+
+      // Clearing the hold lets --email erase the unlinked slots and leave one ids-only audit.pii_erased receipt.
+      const before = (await eraseReceipts()).length
+      expect(await cli("audit", "erase", "--email", invitee.toLowerCase())).toBe("Erased 2 audit PII slots.")
+      expect(await slots([heldInvite, freeInvite])).toEqual([
+        { audit_id: heldInvite, user_id: null, pii: null },
+        { audit_id: freeInvite, user_id: null, pii: null },
+      ])
+      const afterInvitee = await eraseReceipts()
+      expect(afterInvitee.length).toBe(before + 1)
+      const inviteReceipt = afterInvitee.at(-1)!
+      expect(inviteReceipt.actor).toBe("system:cli")
+      expect(inviteReceipt.detail).toEqual({ scope: "unlinked_email", auditIds: [heldInvite, freeInvite], rows: 2 })
+      expect(JSON.stringify(inviteReceipt.detail).toLowerCase()).not.toContain(invitee.toLowerCase())
+      expect(await q(`select 1 from acl_audit_pii where audit_id=$1`, [inviteReceipt.id])).toEqual([])
+
+      // Idempotent repeat erases nothing and writes no duplicate receipt.
+      expect(await cli("audit", "erase", "--email", invitee.toLowerCase())).toBe("Erased 0 audit PII slots.")
+      expect((await eraseReceipts()).length).toBe(afterInvitee.length)
+
+      // For a user who changed addresses, --email erases only the unlinked slot and leaves linked slots to --user.
+      expect(await cli("audit", "erase", "--email", oldEmail)).toBe("Erased 1 audit PII slots.")
+      expect(await slots([oldUnlinked, linked!.id])).toEqual([
+        { audit_id: oldUnlinked, user_id: null, pii: null },
+        { audit_id: linked!.id, user_id: userId, pii: { email: oldEmail } },
+      ])
+      const oldReceipt = (await eraseReceipts()).at(-1)!
+      expect(oldReceipt.actor).toBe("system:cli")
+      expect(oldReceipt.detail).toEqual({ scope: "unlinked_email", auditIds: [oldUnlinked], rows: 1 })
+      expect(await q(`select 1 from acl_audit_pii where audit_id=$1`, [oldReceipt.id])).toEqual([])
+
+      // Runtime DB role and malformed addresses are refused.
+      await expect(sh([NODE, "dist/server/server/cli.js", "audit", "erase", "--email", invitee], { DATABASE_URL: appUrl() }))
+        .rejects.toThrow(/permission denied|only the migration role/)
+      await expect(cli("audit", "erase", "--email", "not-an-email")).rejects.toThrow("usage: cli audit erase --email <addr>")
+    } finally {
+      await qa(`update acl_audit_pii set legal_hold=false where audit_id=any($1)`, [allIds]).catch(() => {})
+    }
+  }, 120_000)
+
+  test("TRUNCATE on acl_audit_pii is refused as the runtime role even after a grant sweep includes TRUNCATE", async () => {
+    // R1-4: dropping only noov_audit_pii_truncate must fail the suite.
+    const tag = fixture(), email = `f4b2-devi-${tag}@noovoleum.test`
+    const userId = await cli("user", email, "Devi")
+    await cli("member", "noovoleum", email, "platform_auditor")
+    const [row] = await q<{ id: string }>(
+      `select id::text from acl_audit where what='member.add' and detail->>'userId'=$1 order by acl_audit.id desc limit 1`, [userId])
+    await qa(`update acl_audit_pii set legal_hold=true where audit_id=$1`, [row!.id])
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try {
+      await db.query(`grant select, insert, update, delete, truncate on all tables in schema public to ${APP_ROLE}`)
+      expect((await q(`select has_table_privilege($1,'acl_audit_pii','TRUNCATE') t`, [APP_ROLE]))[0]).toEqual({ t: true })
+      await expect(app.query(`truncate table acl_audit_pii`)).rejects.toThrow("only the migration role may change acl_audit_pii")
+      expect(await q(`select legal_hold,pii from acl_audit_pii where audit_id=$1`, [row!.id])).toEqual([{ legal_hold: true, pii: { email } }])
+    } finally {
+      await app.end()
+      await cli("migrate")
+      await qa(`update acl_audit_pii set legal_hold=false where audit_id=$1`, [row!.id])
+    }
+    expect((await q(`select has_table_privilege($1,'acl_audit_pii','TRUNCATE') t`, [APP_ROLE]))[0]).toEqual({ t: false })
+  }, 120_000)
 })
