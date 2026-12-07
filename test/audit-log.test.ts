@@ -5,7 +5,7 @@ import type { Reader } from "../server/db.ts"
 
 test("audit writer drops unknown fields and fails closed on unknown event names", async () => {
   const calls: unknown[][] = []
-  const db: Reader = { query: async (_sql, values = []) => { calls.push(values); return { rows: [], rowCount: 0 } } }
+  const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
   const env = process.env.NODE_ENV
   try {
     process.env.NODE_ENV = "test"
@@ -15,7 +15,7 @@ test("audit writer drops unknown fields and fails closed on unknown event names"
     })
     expect(calls).toEqual([[
       JSON.stringify([{ slot: "detail", pii: { email: "devi@nusantara.test" }, user_id: "two" }]),
-      "user:one", "member.role", JSON.stringify({ orgId: "nusantara", userId: "two", role: "owner", previousRole: "member" }),
+      "user:one", "member.role", JSON.stringify({ orgId: "nusantara", userId: "two", role: "owner", previousRole: "member" }), null,
     ]])
     const unknown = "unknown-devi@nusantara.test" as AuditEvent
     await expect(writeAudit(db, "user:one", unknown, { email: "devi@nusantara.test" })).rejects.toThrow("Unknown audit event")
