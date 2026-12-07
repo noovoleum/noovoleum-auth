@@ -224,34 +224,49 @@ Auth, oauth-provider or `/v1` route has no mapping.
 
 ### 4.3 Tamper evidence (C08)
 - **Append-only:** the app role has no UPDATE/DELETE grant, and a reject-mutation trigger backs that up.
-- **Sequence (N13).** Rows get a database identity `id`; gaps there are allowed. A single sequencer
-  job, the only writer, assigns a dense `seq` after commit, in `id` order, and only to rows older than
-  the longest allowed transaction (5 min). Gaps in `seq` are therefore real, and they alert.
+- **Sequence (N13, amended by `APPROVALS.md` §8.1).** Producers insert into `event_outbox` with `seq`
+  null in the same transaction as the change (database identity `id` gaps are allowed). A single
+  commit-safe sequencer running on the writable primary takes a transaction-level advisory lock, reads
+  committed unsequenced rows with a fresh snapshot (bounded batches ordered by `at, event_id`), and
+  assigns consecutive `seq` values from `outbox_counter` (never `nextval`). Gaps in `seq` are therefore
+  real, and they alert.
 - **Row digest:** SHA-256 over the RFC 8785 (JCS) canonical JSON of the full row, so anyone can
   recompute it.
-- **Hourly checkpoint:** the root (or ordered hash) of the row digests, plus count and `seq` range. It is
-  signed by a signer running under a separate identity (separate role and host, KMS-held key) and
-  written to the R2 archive bucket with object lock.
+- **Hourly checkpoint:** `(epoch, seq range, row digest root)` plus count. It is signed by a signer
+  running under a separate identity (separate role and host, KMS-held key) and written to the R2
+  archive bucket with object lock.
 - **Daily verification:** runs outside the app identity, checks continuity against the checkpoints, and
   alerts on any gap or mismatch.
 - **Schema changes:** who can alter the triggers or schema is limited to the migration role, and every
   migration is itself logged outside the database.
 
 ### 4.4 Streaming and retention (C09, C10)
-- **Delivery to the security-log system (SIEM):** an outbox table feeds a shipper. It sends OTLP logs to
-  Maple and the SIEM, with no sampling for audit records. Sink acknowledgements advance a cursor, and
-  lag over 10 minutes or a stopped shipper triggers an out-of-band alert.
-- **Retention:** 400 days in the database. Monthly NDJSON archives go to R2 (object lock, 5 years),
-  with a checksum verified before rows are purged. If archiving fails, nothing is purged. Legal hold
-  blocks purge, and retention changes cannot bypass existing holds.
+- **Delivery to the security-log system (SIEM) (`APPROVALS.md` §8.1–§8.3):** `event_outbox` feeds
+  pluggable sinks configured by `AUDIT_SINKS` (`stdout` best-effort default, `otlp` for Maple/SIEM
+  collectors, `webhook` for CONTRACT §9-signed SIEM webhooks), with no sampling for audit records.
+  Consumers read `seq > cursor`, ack only a contiguous prefix, and advance their `(epoch, seq)` cursor
+  with compare-and-set on both previous cursor and lease token. OTLP partial or permanent rejections
+  persist a hold row until an operator records an audited `sink.reconciled` event; collector ACKs are
+  labelled `hop accepted` unless the pipeline is tested for `durable collector ingest`. Lag over
+  10 minutes or a stopped sink triggers an out-of-band watchdog alert.
+- **Retention (`APPROVALS.md` §8.3):** 400 days in the database for audit evidence, with monthly NDJSON
+  archives to R2 (object lock, 5 years), checksum-verified before purge. In addition, an hourly archiver
+  writes newly sequenced `event_outbox` rows to R2 (object lock) and verifies readback; hot outbox spool
+  retention is bounded at 7 days or 2 GiB (whichever comes first), purging only rows covered by a verified
+  hourly archive with no legal hold and an audited `sink.lagging_range` event so lagging sinks replay from
+  the archive. If archiving fails or a hold blocks purge, auth sheds load at 4 GiB and enforces soft/hard
+  storage floors with a metered 1 GiB emergency allowance for logout and revocation (`APPROVALS.md` §8.3).
+  Evidence is never deleted to make room; legal hold blocks purge, and retention changes cannot bypass
+  existing holds.
 - **Personal data (PII):** audit rows are pseudonymous **from creation**: they hold ids only, and email,
   name and IP live in a separate erasable table joined at read time. `detail` uses per-event field
   allowlists, never secrets, tokens or passwords. IP and email are masked without
   `auth:audit.pii:read`. Erasure removes the joined PII; legal hold still applies, and no erasure
   guarantee is claimed beyond the retention policy.
-- **Sinks:** each sink keeps its own acknowledged cursor, an external watchdog checks lag, and
-  archiving/purging runs under a separate role. Every archive is read back before purge, and a restore
-  drill is part of the release gate.
+- **Sinks:** each sink keeps its own lease-fenced `(epoch, seq)` acknowledged cursor, an external
+  watchdog checks lag, and archiving/purging runs under a separate role. Every archive is read back
+  before purge, and a restore drill (with old-primary fencing and epoch rotation per `APPROVALS.md` §8.1)
+  is part of the release gate.
 - **Exports:** filters are frozen to the caller's authorized scope, the export is audited, and CSV cells
   are escaped against formula injection.
 - The console evidence stays in `acl_audit`; `acl_audit_pii` holds erasable actor and subject snapshots.
