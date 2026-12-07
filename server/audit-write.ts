@@ -50,6 +50,9 @@ const fields = {
   "registry.pull_error": { app: id, error: identifier },
   "registry.apply": { ...catalog, ...registry, unchanged: bool },
   "audit.exported": { scope: (v: unknown) => v === "org" || v === "system" ? v : undefined, orgId: id, from: instant, to: instant, actionSet: bool, actorSet: bool, qSet: bool, rows: count },
+  "key_rotation.requested": { requestId: id, alg: identifier },
+  "key_rotation.completed": { requestId: id, alg: identifier, kid: id },
+  "key_rotation.failed": { requestId: id, alg: identifier, error: identifier },
   "audit.pii_erased": { userId: id },
   "audit.split": { rows: count },
 } satisfies Record<string, Record<string, Field>>

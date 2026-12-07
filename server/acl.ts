@@ -8,10 +8,11 @@ import { activeUser, actorCtx, asActor, pool, readSnapshot, type Reader } from "
 import { migrateEngine } from "./engine-store.ts"
 import { ManifestError } from "./manifest-error.ts"
 import { migrateAudit, writeAudit, type AuditEvent } from "./audit-write.ts"
+import { migrateKeyRotationRequests } from "./key-rotation-requests.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 2
+export const MIGRATION_VERSION = 3
 /** Deferred application approval workflows: no tenant role/template implicitly enables these writes. */
 export const approvalOwnedWrite = (p: string) => /:(?:[^:]*\.)?(?:stations?|pric(?:e|es|ing))(?:\.[^:]*)?:/.test(p) && !/:(read|list|view)$/.test(p)
 
@@ -158,6 +159,7 @@ export async function migrate(backfillAudit = false) {
     create trigger noov_key_truncate before truncate on signing_key_rsa for each statement execute function noov_key_identity();
     -- Review B1: no runtime-executable key writer. Drop the one an earlier build of this release line created.
     drop function if exists public.noov_write_signing_key(text,text,jsonb,text,integer);`)
+    await migrateKeyRotationRequests(client)
     await asActor({ actor: "system:migration", op: "db.migrate" }, () => migrateEngine(client))
     await client.query(AUDIT_TRIGGERS)
     await migrateAudit(client, backfillAudit)
@@ -183,7 +185,7 @@ export async function migrate(backfillAudit = false) {
 const AUDITED: Record<string, "privileged" | "open"> = {
   user: "open", session: "open", account: "open", organization: "privileged", member: "privileged", invitation: "privileged",
   organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthResource: "privileged",
-  oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", noov_platform: "privileged",
+  oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", key_rotation_request: "privileged", noov_platform: "privileged",
   acl_template: "privileged", acl_attachment: "privileged", auth_settings: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged", acl_registry: "privileged",
   passkey: "open",
@@ -238,6 +240,7 @@ export async function grantRuntime(c: Reader = pool) {
     grant usage, select on all sequences in schema public to ${role};
     revoke update, delete, truncate on audit_event, acl_audit, acl_audit_pii, acl_change from ${role};
     revoke insert, delete, truncate on acl_revision from ${role};
+    revoke update, delete, truncate on key_rotation_request from ${role};
     revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa, noov_schema_version from ${role};`)
 }
 

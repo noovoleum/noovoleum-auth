@@ -117,7 +117,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("noov_schema_version table", exact=True)).to_be_visible()
             expect(page.get_by_text(IMAGE, exact=True)).to_be_visible()
             expect(page.get_by_text("Private key material never leaves the server.", exact=False)).to_be_visible()
-            for text in ("ES256", "RS256", ES_KID, RSA_KID, "Eligible now", "Published · not eligible yet", "25 hours", "1 hour"):
+            key_inventory = page.get_by_role("list", name="Signing keys")
+            for text in ("ES256", "RS256"):
+                expect(key_inventory.get_by_text(text, exact=True).first).to_be_visible()
+            expect(key_inventory.get_by_text(RSA_KID, exact=True)).to_be_visible()
+            for text in (ES_KID, "Eligible now", "Published · not eligible yet", "25 hours", "1 hour"):
                 expect(page.get_by_text(text, exact=True).first).to_be_visible()
             assert "private_jwk" not in page.locator("body").inner_text()
             # Manage capability: choose an algorithm and open the step-up dialog; requests never write a key directly.
@@ -159,7 +163,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert retry.bounding_box()["height"] >= 44, retry.bounding_box()
             shot("system-error")
             retry.click()
-            expect(page.get_by_text(RSA_KID, exact=True)).to_be_visible()
+            expect(key_inventory.get_by_text(RSA_KID, exact=True)).to_be_visible()
             expect(alert).to_have_count(0)
 
             # 4. Loading: a skeleton and zero key rows while the read is held.
@@ -200,7 +204,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 5. Read without manage: the inventory and request state stay visible, without the write control.
             me["systemManage"] = False
             page.reload()
-            expect(page.get_by_text(RSA_KID, exact=True)).to_be_visible()
+            expect(key_inventory.get_by_text(RSA_KID, exact=True)).to_be_visible()
             expect(page.get_by_text("Pending", exact=True).first).to_be_visible()
             expect(page.get_by_role("button", name="Request rotation", exact=True)).to_have_count(0)
             expect(page.get_by_text("cli key rotate --requests", exact=True)).to_be_visible()

@@ -35,14 +35,14 @@ export async function migrateKeys() {
 }
 
 /** Publish a new key of `alg`, eligible for signing `delaySeconds` from now ("rotate key" = 24 h). Returns its kid. */
-export async function addKey(delaySeconds: number, alg: Alg = "ES256") {
+export async function addKey(delaySeconds: number, alg: Alg = "ES256", client?: Reader) {
   if (!Number.isFinite(delaySeconds) || delaySeconds < 0) throw new Error("delay must be >= 0 seconds")
   if (!(alg in TABLE)) throw new Error(`unsupported alg ${alg}`)
   const { publicKey, privateKey } = await generateKeyPair(alg, { extractable: true, ...(alg === "RS256" && { modulusLength: 2048 }) })
   const kid = randomUUID()
   const pub = { ...(await exportJWK(publicKey)), kid, alg, use: "sig" }
   const priv = await symmetricEncrypt({ key: secret(), data: JSON.stringify(await exportJWK(privateKey)) })
-  const insert = () => pool.query(`insert into ${TABLE[alg]} (kid, public_jwk, private_jwk, not_before) values ($1, $2, $3, now() + make_interval(secs => $4))`,
+  const insert = () => (client ?? pool).query(`insert into ${TABLE[alg]} (kid, public_jwk, private_jwk, not_before) values ($1, $2, $3, now() + make_interval(secs => $4))`,
     [kid, pub, priv, delaySeconds])
   // C10 event map: the RSA insert carries its own event name; the caller's actor stays (none -> trigger refuses).
   await (alg === "RS256" ? asActor({ actor: "", ...actorCtx.getStore(), op: "keys.rsa.created" }, insert) : insert())

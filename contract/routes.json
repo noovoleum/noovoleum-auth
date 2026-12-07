@@ -1,17 +1,17 @@
 [
   {
     "method": "GET",
+    "path": "/*",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
     "path": "/.well-known/oauth-authorization-server/api/auth",
     "class": "public-canonical"
   },
   {
     "method": "GET",
     "path": "/.well-known/openid-configuration",
-    "class": "public-canonical"
-  },
-  {
-    "method": "GET",
-    "path": "/*",
     "class": "public-canonical"
   },
   {
@@ -982,6 +982,11 @@
   {
     "method": "GET",
     "path": "/v1/engine/system",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/system/key-rotation-requests",
     "class": "public-v1"
   },
   {
