@@ -4,10 +4,11 @@ Status: design, not implemented. Builds on CONTRACT.md R1.8 and CONSOLE.md R1.4.
 existing permissions, tokens, `/v1/decisions` answers or SDK checks **until a platform admin activates
 a gated action** (§2.1), and activation is a deliberate, reviewed migration of that one action.
 `contract/MCP.md` (branch `design/mcp`) keeps its gateway, encryption, claim and execution rules for
-agent tool calls; §9 fixes how MCP approvals share this store. Reviews: `contract/review/R-approvals-r0.md`
-(BLOCK 6/8/1), `R-approvals-r1.md` (BLOCK, 5/4/1 new), `R-approvals-r2.md` (BLOCK, 16 partial, 0/1/1
-new), `R-approvals-r3.md` (BLOCK, 10 partial, 0/1/1 new), `R-approvals-r4.md` (BLOCK, 4 partial, 0/1/0
-new), `R-approvals-r5.md` (BLOCK, 4 partial, 1/0/1 new), `R-approvals-r6.md` (BLOCK, 3 partial, 1/0/0 new), `R-approvals-r7.md` (**SHIP**, D1 Minor fixed in R7.1); disposition in the changelogs.
+agent tool calls; §9 fixes how MCP approvals share this store. Reviewed through rounds R0–R7
+(R0 BLOCK 6/8/1, R1 BLOCK 5/4/1, R2 BLOCK 16 partial 0/1/1, R3 BLOCK 10 partial 0/1/1, R4 BLOCK
+4 partial 0/1/0, R5 BLOCK 4 partial 1/0/1, R6 BLOCK 3 partial 1/0/0, R7 **SHIP** with D1 Minor
+fixed in R7.1; review reports archived out of tree, dispositions in the changelogs below). Code
+citations below are checked against `main` (`cffea0ab`).
 
 Owner decisions (2026-11-19, binding):
 - **O1.** One approvals inbox for application business changes **and** agent tool calls. An agent is
@@ -18,9 +19,18 @@ Owner decisions (2026-11-19, binding):
 
 ## 0. The model in one paragraph
 A gated action is an app permission that needs approval. **An active gated permission never appears in
-any ordinary projection**: access-token `orgs`, `/v1/me/orgs`, `/v1/orgs/{id}` facts (`pathCeiling`
-included), `/v1/decisions` allows or the authorization feed. All of these share one ordinary projection
-function, so they cannot disagree. The legacy `approvalOwnedWrite` regex stays as a permanent floor (as
+any ordinary projection**: access-token `orgs` ([server/auth.ts:48–49](../server/auth.ts#L48-L49)),
+`/v1/me/orgs` ([server/main.ts:405–422](../server/main.ts#L405-L422)), `/v1/me/apps`
+([server/main.ts:233–251](../server/main.ts#L233-L251)), `/v1/orgs/{id}` facts (`pathCeiling`
+included, [server/main.ts:426–439](../server/main.ts#L426-L439),
+[server/acl.ts:517–521](../server/acl.ts#L517-L521)), `/v1/decisions` allows
+([server/main.ts:443–466](../server/main.ts#L443-L466),
+[server/guards.ts:620–629](../server/guards.ts#L620-L629)), or `/v1/engine/authorization` and the
+authorization feed ([server/engine.ts:487–509](../server/engine.ts#L487-L509)). All of these share one
+ordinary projection function (`orgAccess`, [server/acl.ts:527–583](../server/acl.ts#L527-L583)), so
+they cannot disagree. The legacy `approvalOwnedWrite` regex
+([server/acl.ts:16](../server/acl.ts#L16), enforced in [server/acl.ts:577](../server/acl.ts#L577) and
+templates at [server/engine.ts:1057](../server/engine.ts#L1057)) stays as a permanent floor (as
 today). An app may *declare* more gated actions in its manifest, but a declaration does nothing to the
 ordinary projection until a platform admin **activates** it (§2.1). Only the approvals endpoints
 evaluate gated permissions, in an **approval-eligibility** projection kept separately. The app freezes
@@ -49,7 +59,8 @@ always-on cost, budgeted separately in §8.5.
   quorum, never lower it.
 - `approver`: `org`, `platform` or `both` (§6).
 - **A declaration is inert, and old auth pods refuse it.** Old pods reject a manifest that contains the
-  `approval` field (`normalizeManifest` only allows known keys), so an app must not send it until every
+  `approval` field (`normalizeManifest` / `normalizePermissions` only allow known keys,
+  [server/acl.ts:272–288](../server/acl.ts#L272-L288)), so an app must not send it until every
   replica supports it. A declared action keeps its current behaviour until it is activated.
 - **Every decision-relevant change bumps the generation.** That means any change to risk, approver
   scope (for example `both → org`), quorum, retire/restore or activation of a gated action, tightening
@@ -78,9 +89,11 @@ to that activation (§7):
    and the operator's attestation that no other effect path exists. Auth cannot see inside the app; this
    is the strongest evidence it can require (§10).
 4. **Cutover.** Under `acl_revision`, auth re-evaluates steps 1–3, moves the permission from
-   `acl_permission` (the ordinary catalog) into `acl_gated_permission`, and bumps the revision so the
+   `acl_permission` ([server/acl.ts:108](../server/acl.ts#L108), the ordinary catalog) into
+   `acl_gated_permission`, and bumps the revision so the
    authorization feed invalidates SDK caches. Role grants of the permission stay stored but inert.
-   Existing access tokens keep it until they expire, at most `ACCESS_TOKEN_TTL` (300 s); the evidenced
+   Existing access tokens keep it until they expire, at most `ACCESS_TOKEN_TTL` (300 s,
+   [server/auth.ts:34](../server/auth.ts#L34)); the evidenced
    app revision already refuses the direct path during that window.
    **Database invariant, independent of any binary:** a migration-owned trigger on `acl_permission`
    refuses an insert of any `(resource, action)` present in `acl_gated_permission`. Every writer of the
@@ -126,17 +139,20 @@ holds activation (§2.1) and org opt-in (§2.2); owner decision 2026-11-19) link
 the resource `{origin}/v1/approvals` with the `client_credentials` scope `approvals`. It requires a
 platform admin with a step-up proof (purpose `enable_app`, bound to the app, its client and the current
 client-binding revision), spent in the same transaction. There is no CLI path. Default deny: no other
-client gets it, and user-flow grants never include it (added to the guards' audience exclusion list).
+client gets it, and user-flow grants never include it (added to `MACHINE_AUDIENCES`,
+[server/guards.ts:47](../server/guards.ts#L47), alongside `configuredResources` / `scopes` in
+[server/auth.ts:25](../server/auth.ts#L25), [server/auth.ts:305](../server/auth.ts#L305)).
 Every approvals machine route checks, live, that the token's client is still enabled, still linked to
 that resource and scope, and still the client bound to the app. The machine routes are **server-only**
-(CONSOLE §5 class): the ingress does not route them publicly, exactly like `/v1/sessions/:sid/end`, and
-the route-inventory diff checks that classification. The TS and Go SDKs request this audience and scope
+(CONSOLE §5 class): the ingress does not route them publicly, exactly like `/v1/sessions/:sid/end`
+([server/main.ts:683](../server/main.ts#L683)), and the route-inventory diff checks that
+classification ([contract/build/routes.ts:108–111](../contract/build/routes.ts#L108-L111)). The TS and Go SDKs request this audience and scope
 for approvals calls only.
 
 ## 3. Requesters (O1)
 | Kind | Phase | Submit credentials | Identity recorded |
 |---|---|---|---|
-| `user` | A2 | The app's machine token (aud `{origin}/v1/approvals`, scope `approvals`) **and** the user's current access token issued to that same client, with a live `sid` (same checks as `/v1/decisions`, `server/main.ts`). | `user_id` from the verified user token. |
+| `user` | A2 | The app's machine token (aud `{origin}/v1/approvals`, scope `approvals`) **and** the user's current access token issued to that same client, with a live `sid` (same checks as `/v1/decisions`, [server/main.ts:443–466](../server/main.ts#L443-L466)). | `user_id` from the verified user token. |
 | `agent` | A3 | Through the MCP gateway only (MCP.md §3.1). | Derived principal and delegated human from the verified consent/actor chain. |
 | `service` | Later | Not in this revision. It needs a separate job identity with explicit default-deny `(client, org, permission)` grants. | — |
 A missing or invalid user token is refused. It never falls back to a service request.
@@ -235,9 +251,16 @@ Status: `pending → approved | denied | expired | cancelled | invalidated`;
 time for audit scoping. Vote reasons live in `approval_preview`, so they are erasable.
 
 ### 5.2 One lock order, live rechecks
-Every write that can change eligibility already takes `acl_revision` (`server/engine-store.ts`). Each
-new eligibility writer joins that list: activation, opt-in, generation bumps, platform role
-assignments, and the CONTRACT §3.5 org-access revocation record (which the approval-eligibility
+Every write that can change eligibility already takes `acl_revision` via statement-level
+`noov_invalidation_lock` triggers ([server/engine-store.ts:91–92](../server/engine-store.ts#L91-L92),
+[server/engine-store.ts:213–215](../server/engine-store.ts#L213-L215),
+[server/engine-store.ts:234–238](../server/engine-store.ts#L234-L238)), alongside the deferred
+`noov_owner_invariant` ([server/engine-store.ts:149–193](../server/engine-store.ts#L149-L193)) and
+`noov_tenant_owner` ([server/engine-store.ts:217–233](../server/engine-store.ts#L217-L233)) triggers
+and the engine/CLI transaction wrappers ([server/engine.ts:88–92](../server/engine.ts#L88-L92),
+[server/cli.ts:170–176](../server/cli.ts#L170-L176)). Platform role assignments (`member`) are
+already on that lock; each new eligibility writer joins that list: activation, opt-in, generation
+bumps, and the CONTRACT §3.5 org-access revocation record (which the approval-eligibility
 evaluator reads). The approval paths take the **same lock, in this order: `acl_revision` → request
 row → votes**, then read `clock_timestamp()` after acquiring them for every deadline check. Signature
 verification and other expensive work happen **before** taking the lock; only mutable state is
@@ -261,8 +284,8 @@ bounded batches. Re-enabling never revives them. Revocation before consume wins.
 not undo an effect already in flight; this is the residual boundary.
 
 **Admission control and lock budget.** A2 requires **PostgreSQL 17 or later**: auth refuses to enable
-approvals at boot on an older server (QA runs 18.3). The PG 16 leg of the proof matrix keeps running
-everything except A2.
+approvals at boot on an older server (QA runs 18.3; CI on `main` now runs PostgreSQL 18 only, and the
+PG 16 proof matrix leg has been removed).
 - Concurrency: approval transactions are capped at 4 per pod and 16 cluster-wide, using an
   advisory-lock semaphore.
 - **Wait bound:** `lock_timeout = 200ms`, so an approval waits at most 200 ms for `acl_revision`.
@@ -302,20 +325,34 @@ only one does at a time.
 |---|---|
 | Enable approvals for (app, org) | Platform: `auth:approvals:manage` (platform_owner / platform_security), step-up. |
 | Submit | The user, through the app (§3), holding the gated permission in approval-eligibility mode. |
-| Vote, bucket `org` | An active human with a live, non-impersonated session who is a **direct member** of the target org with builtin role `owner` or `admin` (checked on `member`, not inferred from ACL output). They must also hold the gated permission there in approval-eligibility mode. Templates and delegated roles do not count. |
-| Vote, bucket `platform` | Directly assigned platform-org role **`platform_approver`** (permission `auth:approvals:decide`), plus the platform org's live ceiling allowing it, a human non-impersonated session, and step-up. **Owners do not inherit it.** In code: `PLATFORM_ROLES` gains a separate `PLATFORM_VOTING` set excluded from the `platform_owner` union. The **catalog seed** is the union of *all* code-defined permissions (`PLATFORM_ROLES` ∪ `PLATFORM_VOTING`), not the owner list, so the permission exists and can be ceilinged. Assignment needs `auth:platform.staff:manage` + a step-up proof bound to that assignment (§7) and no self-assignment, with no exception for the host CLI (`cli member` refuses `platform_approver`); CONSOLE §0 and CONTRACT §3.6 are amended: "owner has every management permission; named voting roles are assigned, not inherited". |
+| Vote, bucket `org` | An active human with a live, non-impersonated session who is a **direct member** of the target org with builtin role `owner` or `admin` (checked on `member`, as `tenantAdmin` does at [server/acl.ts:493–497](../server/acl.ts#L493-L497), not inferred from ACL output). They must also hold the gated permission there in approval-eligibility mode. Templates and delegated roles do not count. |
+| Vote, bucket `platform` | Directly assigned platform-org role **`platform_approver`** (permission `auth:approvals:decide`), plus the platform org's live ceiling allowing it, a human non-impersonated session, and step-up. **Owners do not inherit it.** In code: `PLATFORM_ROLES` ([server/acl.ts:36–44](../server/acl.ts#L36-L44), which also holds `platform_developer`) gains a separate `PLATFORM_VOTING` set excluded from the `platform_owner` union. The **catalog seed** ([server/acl.ts:166](../server/acl.ts#L166)) is the union of *all* code-defined permissions (`PLATFORM_ROLES` ∪ `PLATFORM_VOTING`), not the owner list, so the permission exists and can be ceilinged. Assignment needs `auth:platform.staff:manage` + a step-up proof bound to that assignment (§7) and no self-assignment, with no exception for the host CLI (`cli member` at [server/cli.ts:160–179](../server/cli.ts#L160-L179) refuses `platform_approver`); CONSOLE §0 and CONTRACT §3.6 are amended: "owner has every management permission; named voting roles are assigned, not inherited". |
 | `both` | At least two distinct people, one counted in each bucket; `destructive` needs 2 in each. One person never fills two slots. |
 | Never votes | The requester, the delegated human, or the agent's owner on their own agent's request. |
 | See queue and detail | Eligible voters for that request (current path); the requester (own requests, read-only); direct owners/admins of the target org (metadata + preview); `auth:approvals:read`, held by `platform_auditor` and above (metadata only, **no preview**). Every list, count, badge and detail query applies the same row predicate; anything else returns 404. |
-| History and audit | By **write-time** `org_path` (CONSOLE page 9), so a re-parent never grants access to earlier history. **Org owners and admins get the full audit log for their own subtree** (owner decision 2026-11-19): events, filters and export, under the CONSOLE page 9 org-admin rule (write-time `org_path` within their current subtree, never user-level events, IP and email masked). Sinks, detections, storage and recovery status stay platform-only. Previews and reasons are purged at `purge_after` (30 days) and are never copied into audit or the outbox. |
+| History and audit | By **write-time** `org_path` (CONSOLE page 9), so a re-parent never grants access to earlier history. **Org owners and admins get the full audit log for their own subtree** (owner decision 2026-11-19): events, filters and export, under the CONSOLE page 9 org-admin rule (write-time `org_path` within their current subtree, never user-level events, IP and email masked). On `main`, `GET /v1/orgs/:orgId/audit` ([server/main.ts:168–184](../server/main.ts#L168-L184)) and `POST /v1/orgs/:orgId/audit/export` ([server/main.ts:602–645](../server/main.ts#L602-L645)) already expose single-org audit filtered by `a.detail->>'orgId'` ([server/audit-log.ts:149](../server/audit-log.ts#L149)); A1 widens this to write-time `org_path` subtree scoping. Sinks, detections, storage and recovery status stay platform-only. Previews and reasons are purged at `purge_after` (30 days) and are never copied into audit or the outbox. |
 If no eligible voter exists in a bucket, the request stays pending until it expires, and the detail page
 says so. There is no fallback to self-approval or emergency approval.
 
 ## 7. Step-up (votes and sensitive configuration)
 **Ceremony.** A custom WebAuthn ceremony is used. It is not Better Auth's passkey sign-in, which
-generates its own challenge, sets `requireUserVerification: false` and creates a session.
-- `@better-auth/passkey@1.7.15` (it matches the core pin) is used **only** to store credentials. Only
-  its registration routes are mounted; its sign-in route is in `disabledPaths`.
+generates its own challenge, creates a session and does not bind the assertion to an approval
+decision or configuration change.
+- `@better-auth/passkey@1.7.29` (matching the `better-auth@1.7.29` pin on `main`) is already mounted
+  ([server/auth.ts:184–187](../server/auth.ts#L184-L187), [server/auth.ts:322](../server/auth.ts#L322))
+  for passwordless passkey sign-in (`userVerification: "required"`) and self-service credential
+  management (`signInLock` at [server/signin-lock.ts:88–105](../server/signin-lock.ts#L88-L105),
+  Account security at
+  [web/src/console/pages/account-security.tsx:130–141](../web/src/console/pages/account-security.tsx#L130-L141)),
+  and `passkey` rows already participate in `noov_count_platform_owners` / `noov_owner_invariant`
+  ([server/engine-store.ts:139](../server/engine-store.ts#L139),
+  [server/engine-store.ts:188–189](../server/engine-store.ts#L188-L189)) and `AUDITED`
+  ([server/acl.ts:189](../server/acl.ts#L189)). Its sign-in routes are enabled on `main` (used as a
+  `LOCAL_SIGN_IN` method for OIDC forced re-auth at [server/guards.ts:120](../server/guards.ts#L120),
+  not in `disabledPaths` [server/auth.ts:244–260](../server/auth.ts#L244-L260)). For approvals
+  step-up, `@better-auth/passkey` is used **only** as the credential store; native passkey sign-in
+  assertions are never accepted as step-up proofs (reconciliation with `main`'s enabled passkey
+  sign-in and self-service registration is an A2 prerequisite before A2 builds §7).
 - Assertions are verified directly with `@simplewebauthn/server` (13.x, within the plugin's tested
   range):
   - `generateAuthenticationOptions` receives a random server challenge;
@@ -367,15 +404,18 @@ A database restore therefore cannot reopen the CLI. A2 stays disabled until this
 been rehearsed once, including a restore taken from before the first owner's first key and a crash
 between the OpenBao write and credential activation.
 
-**Not accepted:** Authentik login freshness, `auth_time`, a TOTP code alone, remembered devices and
-refreshed sessions. The routes stay disabled until real-browser negatives pass:
+**Not accepted:** staff IdP (Authentik/Zitadel, [server/auth.ts:37–38](../server/auth.ts#L37-L38))
+login freshness, `auth_time`, the console's TOTP or emailed-code step-up
+([server/engine.ts:106–178](../server/engine.ts#L106-L178)) alone, native Better Auth passkey
+sign-in assertions, remembered devices and refreshed sessions. The routes stay disabled until
+real-browser negatives pass:
 - UV false;
 - cross-decision, cross-purpose, cross-challenge and cross-session replay;
 - a proof for one config change presented for another;
 - stale challenge and a replay race;
 - an impersonated session;
 - enrolment without a code, with an expired code, or by a different account;
-- the disabled native passkey sign-in route.
+- a native `/passkey/verify-authentication` assertion presented as a step-up proof.
 
 ## 8. Events, outbox and audit (A1, independent of approvals)
 ### 8.1 Commit-ordered delivery sequence
@@ -412,7 +452,8 @@ database history.
        epoch is void.
      New auth then starts in **recovery mode**: approvals, consume, vote and all consumers are off, and
      so is **every §0 ordinary projection** for every app (step 1b): token issuance, `/v1/me/orgs`,
-     `/v1/orgs/{id}` facts, `/v1/decisions`, `/v1/engine/authorization` and the feed. These routes return
+     `/v1/me/apps`, `/v1/orgs/{id}` facts, `/v1/decisions`, `/v1/engine/authorization` and the feed
+     ([server/acl.ts:527–583](../server/acl.ts#L527-L583)). These routes return
      503 even to a still-valid access token issued before the restore.
   1b. **Re-apply gates from the ledger.** Auth reads the **whole** gate ledger and replays it over the
      restored database, using the fail-closed reading of §2.1. Every action the ledger shows as active,
@@ -520,25 +561,34 @@ earlier one.
   Evidence is never deleted to make room.
 
 ### 8.4 Audit page and detections
-The audit page is CONSOLE page 9, built on `audit_event` plus semantic events. `acl_audit` is migrated
-per CONSOLE §4.4: each legacy row is normalized to ids-only, with PII moved to the erasable table and
-`detail` reduced to the per-event allowlist (raw manifests become their digest). The migration is
-verified by count, a hash over the normalized rows, a sanitization scan (no email, name, IP or raw
-manifest in any normalized row) and archive readback. Only then is the legacy table dropped. Exports
-follow CONSOLE §4.4 (scope frozen to the caller, audited, CSV-escaped, holds respected). Each detection
-is emitted from a named source:
+The audit page is CONSOLE page 9 (`GET /v1/audit` [server/main.ts:154–167](../server/main.ts#L154-L167),
+`GET /v1/orgs/:orgId/audit` [server/main.ts:168–184](../server/main.ts#L168-L184), CSV export at
+[server/main.ts:602–645](../server/main.ts#L602-L645)). On `main`, the CONSOLE §4.4 PII split and
+allowlist normalization of `acl_audit` already shipped in place via `acl_audit_pii` and the sole
+audit writer ([server/audit-write.ts:105–173](../server/audit-write.ts#L105-L173)), with server-side
+PII masking and CSV export in [server/audit-log.ts:167–292](../server/audit-log.ts#L167-L292);
+`audit_event` ([server/acl.ts:192–225](../server/acl.ts#L192-L225)) runs alongside it with `xact`
+grouping and row triggers on `AUDITED` tables ([server/acl.ts:183–190](../server/acl.ts#L183-L190)).
+A1 adds semantic events, write-time `org_path` subtree scoping, the outbox and detections on top of
+this store; if A1 folds `acl_audit` rows into a single table before dropping `acl_audit`, the
+migration is verified by count, a hash over the normalized rows, a sanitization scan (no email, name,
+IP or raw manifest in any normalized row) and archive readback first. Exports follow CONSOLE §4.4
+(scope frozen to the caller, audited, CSV-escaped, holds respected). Each detection is emitted from a
+named source:
 | Detection | Source |
 |---|---|
-| Failed sign-in burst (per account, per client IP) | A Better Auth `after` hook on handled sign-in failures writes `auth.login.failed`. Rejections that happen before dispatch (rate limit, malformed request) have no observer on the pinned stack, so they are **deferred** too. Client IP is used only where `CLIENT_IP_HEADER` is configured and the ingress check of §12 A1 passed. |
+| Failed sign-in burst (per account, per client IP) | A Better Auth `after` hook ([server/guards.ts:653–674](../server/guards.ts#L653-L674)) on handled sign-in failures writes `auth.login.failed`. Rejections that happen before dispatch (rate limit, malformed request) have no observer on the pinned stack, so they are **deferred** too. Client IP is used only where `CLIENT_IP_HEADER` ([server/auth.ts:275](../server/auth.ts#L275)) is configured and the ingress check of §12 A1 passed. |
 | Refresh-token reuse | **Deferred.** The pinned oauth-provider returns the same `invalid_grant` for terminal reuse as for other failures and exposes no callback. It needs an upstream hook or an observer at that branch before it can ship. |
-| Platform role granted / ceiling widened | `member` role diff in the guarded write path; `setCeiling` before/after diff |
+| Platform role granted / ceiling widened | `member` role diff in the guarded write path ([server/acl.ts:184](../server/acl.ts#L184)); `setCeiling` before/after diff ([server/acl.ts:445–462](../server/acl.ts#L445-L462)) |
 | Approval abuse: request volume per requester, resubmission after deny | Approval submit path |
 | Sink lag / stopped | Watchdog |
 Each detection is a bounded indexed query run once a minute, with deduplicated `security.alert` events.
 People are notified through email and Discord. Detecting decisions made outside a voter's usual hours
 is deferred until there is data to define "usual hours". New tables join the `requireRestrictedRole`
-ownership check. The runtime role gets INSERT/SELECT only on audit, vote and outbox tables; UPDATE is
-granted only on the exact columns the sequencer and cursors write.
+ownership check ([server/acl.ts:68–75](../server/acl.ts#L68-L75), which already covers `AUDITED`,
+`audit_event`, `acl_audit` and `acl_audit_pii`). The runtime role (`grantRuntime`,
+[server/acl.ts:231–242](../server/acl.ts#L231-L242)) gets INSERT/SELECT only on audit, vote and outbox
+tables; UPDATE is granted only on the exact columns the sequencer and cursors write.
 
 ### 8.5 A1 cost budget
 - Per audited write: one extra `event_outbox` insert in the same transaction.
