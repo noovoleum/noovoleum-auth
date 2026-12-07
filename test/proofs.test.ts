@@ -9791,6 +9791,7 @@ describe("f6 soft delete and re-parent", () => {
   const host = () => new URL(ORIGIN).host
   const emails = {
     operator: `f6-raisal-${hex}@noovoleum.test`,
+    operatorTwo: `f6-budi-op-${hex}@noovoleum.test`,
     keeper: `f6-sari-${hex}@noovoleum.test`,
     target: `f6-devi-${hex}@nusantara.test`,
     spare: `f6-budi-${hex}@nusantara.test`,
@@ -9826,10 +9827,11 @@ describe("f6 soft delete and re-parent", () => {
     expect(verified.status).toBe(200)
     return secret
   }
-  let operatorJar: Jar, operatorSecret = "", operatorId = "", pin = "", savedCeiling: {resource:string;action:string}[] = []
+  let operatorJar: Jar, operatorTwoJar: Jar, operatorSecret = "", operatorTwoSecret = "", operatorId = "", operatorTwoId = "", pin = "", savedCeiling: {resource:string;action:string}[] = []
   const ceilingJson = (rows: {resource:string;action:string}[]) => JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.resource)).map(([resource, rs]) => [resource, rs!.map((r) => r.action)])))
   const act = (path: string, body: Record<string, unknown>, jar: Jar = operatorJar) => req(host(), path, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
   const step = async (extra: Record<string, unknown> = {}) => ({ method: "totp", code: await fresh(operatorSecret), ...extra })
+  const stepTwo = async (extra: Record<string, unknown> = {}) => ({ method: "totp", code: await fresh(operatorTwoSecret), ...extra })
   const outcome = async (r: Response) => [r.status, (await r.json()).code]
   const org = (id: string) => q<any>(`select id,status,"parentId" parent_id,deleted_at from organization where id=$1`, [id]).then((r) => r[0])
   const user = (id: string) => q<any>(`select id,banned,deleted_at from "user" where id=$1`, [id]).then((r) => r[0])
@@ -9848,10 +9850,14 @@ describe("f6 soft delete and re-parent", () => {
     const keeperId = await cli("user", emails.keeper, "Sari Keeper")
     await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), keeperId, randomUUID()])
     await cli("member", "noovoleum", emails.keeper, "platform_owner")
+    operatorTwoId = await cli("user", emails.operatorTwo, "Budi Operator")
     await cli("member", "noovoleum", emails.operator, "platform_admin")
+    await cli("member", "noovoleum", emails.operatorTwo, "platform_admin")
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["read", "manage"], "auth:user": ["read", "manage"], "auth:session": ["read", "revoke"], "auth:platform": ["read"] }))
     operatorJar = await signIn(host(), emails.operator)
     operatorSecret = await enrol(operatorJar)
+    operatorTwoJar = await signIn(host(), emails.operatorTwo)
+    operatorTwoSecret = await enrol(operatorTwoJar)
   }, 120_000)
 
   afterAll(async () => {
@@ -9946,12 +9952,12 @@ describe("f6 soft delete and re-parent", () => {
     expect(await outcome(await act(`/v1/engine/orgs/${moving}/reparent`, { parent_id: freeOrg }))).toEqual([404, "parent_not_found"])
     await qa(`update organization set deleted_at=null where id=$1`, [freeOrg])
     const membersBefore = await q(`select id,"organizationId","userId",role from member order by id`)
-    const firstProof = await fresh(operatorSecret), secondProof = await fresh(operatorSecret)
+    const firstProof = await fresh(operatorTwoSecret), secondProof = await fresh(operatorTwoSecret)
     const holder = await db.connect()
     await holder.query("begin")
     await holder.query(`select revision from acl_revision where one for update`)
-    const one = act(`/v1/engine/orgs/${moving}/reparent`, { method: "totp", code: firstProof, parent_id: newRoot })
-    const two = act(`/v1/engine/orgs/${moving}/reparent`, { method: "totp", code: secondProof, parent_id: newRoot })
+    const one = act(`/v1/engine/orgs/${moving}/reparent`, { method: "totp", code: firstProof, parent_id: newRoot }, operatorTwoJar)
+    const two = act(`/v1/engine/orgs/${moving}/reparent`, { method: "totp", code: secondProof, parent_id: newRoot }, operatorTwoJar)
     await Bun.sleep(500)
     await holder.query("commit")
     holder.release()
@@ -9964,7 +9970,8 @@ describe("f6 soft delete and re-parent", () => {
 
     const events = await q<{what:string;actor:string;detail:Record<string,any>;org_path:string[]|null}>(`select what,actor,detail,org_path from acl_audit where what like 'org.%' and detail->>'orgId'=$1 order by id`, [moving])
     expect(events.map((row) => row.what)).toEqual(["org.deleted", "org.restored", "org.reparented"])
-    expect(events.every((row) => row.actor === `user:${operatorId}`)).toBe(true)
+    expect(events.slice(0, 2).every((row) => row.actor === `user:${operatorId}`)).toBe(true)
+    expect([`user:${operatorId}`, `user:${operatorTwoId}`]).toContain(events[2]!.actor)
     expect(events[0]!.org_path).toEqual([oldRoot, moving])
     expect(events[2]!.detail.affects_descendants).toBe(true)
 
@@ -9985,10 +9992,10 @@ describe("f6 soft delete and re-parent", () => {
   test("f6 soft delete and re-parent: replayed proof is refused and restore/re-parent require step-up too", async () => {
     const email = `f6-replay-${hex}@nusantara.test`
     const targetId = await cli("user", email, "Devi Replay")
-    const code = await fresh(operatorSecret)
-    expect((await act(`/v1/engine/users/${targetId}/delete`, { method: "totp", code })).status).toBe(200)
+    const code = await fresh(operatorTwoSecret)
+    expect((await act(`/v1/engine/users/${targetId}/delete`, { method: "totp", code }, operatorTwoJar)).status).toBe(200)
     const second = await cli("user", `f6-replay-two-${hex}@nusantara.test`, "Budi Replay")
-    expect(await outcome(await act(`/v1/engine/users/${second}/delete`, { method: "totp", code }))).toEqual([409, "step_up_replayed"])
+    expect(await outcome(await act(`/v1/engine/users/${second}/delete`, { method: "totp", code }, operatorTwoJar))).toEqual([409, "step_up_replayed"])
     expect(await outcome(await act(`/v1/engine/users/${targetId}/restore`, {}))).toEqual([403, "step_up_required"])
     const orgId = await cli("org", `f6-replay-org-${hex}`, "Nusantara Replay", emails.oldAdmin)
     expect(await outcome(await act(`/v1/engine/orgs/${orgId}/reparent`, { parent_id: null }))).toEqual([403, "step_up_required"])
