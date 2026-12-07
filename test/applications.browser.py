@@ -236,15 +236,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             deleted_org = {"id": "nusantara-retired", "name": "Nusantara Retired", "slug": "nusantara-retired", "kind": "unit", "status": "active", "deleted_at": "2026-12-02T08:00:00Z"}
             far_org = {"id": "sunda-offsite", "name": "Sunda Offsite", "slug": "sunda-offsite", "kind": "unit", "status": "active"}
             user = {"id": "user-1", "name": "Nara Putri", "email": "nara@willow.example", "suspended": False, "memberships": [{**tenant, "role": "admin"}], "apps": [], "sessions": []}
-            fail_next = {"on": False}
+            mode = {"v": "ok"}  # ok | fail (one 500) | stall (page 2 keeps answering the same cursor)
             def org_list(route):
                 query = parse_qs(urlsplit(route.request.url).query)
-                if fail_next["on"]:
-                    fail_next["on"] = False
+                if mode["v"] == "fail":
+                    mode["v"] = "stall"
                     route.fulfill(status=500, json={"code": "internal"})
                     return
                 if query.get("after") == ["page-2"]:
-                    route.fulfill(json={"items": [far_org], "next": None})
+                    route.fulfill(json={"items": [far_org], "next": "page-2" if mode["v"] == "stall" else None})
                     return
                 items = [tenant] + ([deleted_org] if query.get("deleted") == ["true"] else [])
                 # Two pages: a parent beyond the first page must still be selectable when re-parenting.
@@ -256,20 +256,24 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/system/organizations")
             expect(page.get_by_role("link", name="Nusantara Retired")).to_have_count(0)
             page.get_by_role("button", name="Show deleted", exact=True).click()
-            expect(page.get_by_role("link", name="Nusantara Retired")).to_be_visible()
-            expect(page.locator("text=Deleted").first).to_be_visible()
+            expect(page.get_by_role("link", name="Nusantara Retired").get_by_text("Deleted", exact=True)).to_be_visible()
             page.get_by_role("button", name="Show deleted", exact=True).click()
             expect(page.get_by_role("link", name="Nusantara Retired")).to_have_count(0)
             system_scope = page.get_by_title("System · all organizations", exact=True)
             tenant_scope = page.get_by_title("Organization · Willow Services", exact=True)
             expect(system_scope).to_be_visible()
-            fail_next["on"] = True  # the detail page's first parent-options load fails
+            mode["v"] = "fail"  # the detail page's first parent-options load fails, the retry meets a stalled cursor
             page.get_by_role("link", name="Willow Services willow active").click()
             expect(tenant_scope).to_be_visible()
             expect(page.get_by_text("Could not load organizations", exact=False)).to_be_visible()
             continue_button = page.get_by_role("button", name="Continue", exact=True)
             expect(continue_button).to_be_disabled()
             shot("reparent-load-failed")
+            page.get_by_role("button", name="Retry", exact=True).click()
+            # A cursor that keeps answering itself is a failed load, not an endless fetch.
+            expect(page.get_by_text("Could not load organizations", exact=False)).to_be_visible()
+            expect(continue_button).to_be_disabled()
+            mode["v"] = "ok"
             page.get_by_role("button", name="Retry", exact=True).click()
             expect(page.get_by_text("Could not load organizations", exact=False)).to_have_count(0)
             expect(continue_button).to_be_enabled()
@@ -355,10 +359,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Delete user", exact=True).click()
             delete_confirm = page.get_by_role("dialog", name="Delete Nara Putri")
             expect(delete_confirm.get_by_text("ends every Auth session", exact=False)).to_be_visible()
+            shot("user-delete-dialog")
             delete_confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000001")
             expect(delete_confirm).to_have_count(0)
             assert delete_calls == [{"method": "totp", "code": "000001"}], delete_calls
             expect(page.get_by_role("button", name="Restore user", exact=True)).to_be_visible()
+            shot("user-detail-deleted")
             authority["mfaEnabled"] = False  # the enrolment form below needs an account without an authenticator
             # A failed Google/Microsoft link lands back here with ?error=…; the page says so.
             page.goto(origin + "/account/security?error=account_already_linked_to_different_user")
