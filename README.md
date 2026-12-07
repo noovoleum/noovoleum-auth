@@ -34,3 +34,15 @@ Fixture-backed synthetic before/after frames. **Before** is merge-base `b7b093c5
 |---|---|---|
 | System page | <img src="img/before-system-page-390-dark.png" width="360" alt="Before: System page, 390 dark"> | <img src="img/after-system-page-390-dark.png" width="360" alt="After: System page, 390 dark"> |
 | Request rotation dialog | n/a (new) | <img src="img/after-request-dialog-390-dark.png" width="360" alt="After: Request rotation dialog, 390 dark"> |
+
+## Merged with main (5ecad07d8ce0, PR #96): no signing keys, manager view
+
+After PR #96 landed, the System page shows the empty state when no signing key is stored. PR #97 adds the
+request control above it, so a manager can request the first key. Shot by `test/system.browser.py` step 4c
+(`shot("keys-empty")`), which also asserts the page has no horizontal overflow and that the only rotate-named
+control is "Request rotation". Read-only viewers get no control (step 5).
+
+| Width | Light | Dark |
+|---|---|---|
+| 1440 | keys-empty-1440-light.png | keys-empty-1440-dark.png |
+| 390 | keys-empty-390-light.png | keys-empty-390-dark.png |
