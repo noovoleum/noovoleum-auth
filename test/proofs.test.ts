@@ -698,6 +698,53 @@ test("v3 Developer capabilities are independent at content delivery", async () =
   }
 })
 
+const hotp = (key: Buffer, period = Math.floor(Date.now() / 30_000)) => {
+  const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+  const digest = createHmac("sha1", key).update(counter).digest()
+  return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+}
+const totp = (encoded: string, period?: number) => hotp(Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2))), period)
+/** A six-digit code the verifier refuses for every period around now (p-1..p+1): never the right one by accident. */
+const wrongTotp = (secret: string) => {
+  const now = Math.floor(Date.now() / 30_000)
+  const accepted = new Set([now - 1, now, now + 1].map((p) => totp(secret, p)))
+  return ["000000", "111111", "222222"].find((c) => !accepted.has(c))!
+}
+async function enrollStepUp(host: string, jar: Jar, userId: string) {
+  const enrolled = await req(host, "/api/auth/two-factor/enable", {
+    jar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ password: PW }),
+  })
+  expect(enrolled.status).toBe(200)
+  const enrollment = await enrolled.json() as { totpURI: string; backupCodes: string[] }
+  const secret = new URL(enrollment.totpURI).searchParams.get("secret")!
+  const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+  const verified = await req(host, "/api/auth/two-factor/verify-totp", {
+    jar, method: "POST", headers: { ...json(0), origin: `http://${host}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code: totp(secret) }),
+  })
+  expect(verified.status).toBe(200)
+  const used = new Set<string>()
+  const pick = async (consume: boolean): Promise<{ method: "totp"; code: string }> => {
+    const deadline = performance.now() + 65_000
+    while (performance.now() < deadline) {
+      const nowMs = Date.now(), period = Math.floor(nowMs / 30_000)
+      const candidates = nowMs % 30_000 < 25_000 ? [period, period + 1, period - 1] : [period, period + 1]
+      for (const p of candidates) {
+        const code = totp(secret, p)
+        if (!used.has(code)) { if (consume) used.add(code); return { method: "totp", code } }
+      }
+      await Bun.sleep(Math.max(50, (period + 1) * 30_000 - Date.now() + 50))
+    }
+    throw new Error("No fresh fixture TOTP within 65 seconds")
+  }
+  const cleanup = async () => {
+    await qa(`update "user" set "twoFactorEnabled"=false where id=$1`, [userId]).catch(() => {})
+    await q(`delete from "twoFactor" where "userId"=$1`, [userId]).catch(() => {})
+    await q(`delete from verification where identifier=any($1::text[]) or starts_with(identifier,$2) or starts_with(identifier,$3)`,
+      [[`noov:step-up-attempt:${userId}`, `noov:step-up-send:${userId}`], `noov:step-up-used:${userId}:`, `noov:step-up-email:${userId}:`]).catch(() => {})
+  }
+  return { secret, next: () => pick(true), peek: () => pick(false), cleanup }
+}
+
 test("v3 application branding and scope changes are capability-gated and preserve machine grants", async () => {
   const host = new URL(ORIGIN).host
   const operator = await signIn(host, "owner@noov.test")
@@ -712,6 +759,7 @@ test("v3 application branding and scope changes are capability-gated and preserv
   const png = (await import("pngjs")).PNG
   const image = png.sync.write(new png({width:1,height:1}))
   const upload = (jar: Jar, bytes: Buffer) => req(host,path+"/icon",{jar,method:"PUT",headers:{origin:ORIGIN,"content-type":"image/png"},body:new Uint8Array(bytes)})
+  const su = await enrollStepUp(host, operator, ids["owner@noov.test"]!)
   try {
     await qa(`update member set role='platform_owner' where id=$1`,[member.id])
     await cli("ceiling","noovoleum",JSON.stringify({"auth:app":["read","manage"]}))
@@ -721,7 +769,7 @@ test("v3 application branding and scope changes are capability-gated and preserv
     expect(!!code).toBe(true)
     expect((await edit(staff,{scopes:["profile"]})).status).toBe(403)
     expect((await edit(operator,{scopes:["apps:register"]})).status).toBe(400)
-    expect((await edit(operator,{display_name:"Partner dispatch",scopes:["profile"]})).status).toBe(200)
+    expect((await edit(operator,{display_name:"Partner dispatch",scopes:["profile"],...(await su.next())})).status).toBe(200)
     const detail = await (await req(host,path,{jar:operator})).json()
     expect(detail.display_name).toBe("Partner dispatch")
     expect(detail.scopes).toEqual(["openid","offline_access","profile"])
@@ -773,10 +821,11 @@ test("v3 application branding and scope changes are capability-gated and preserv
     expect((await removeIcon(staff)).status).toBe(403)
     expect((await removeIcon(operator)).status).toBe(200)
     expect((await req(host,path+"/icon",{jar:staff})).status).toBe(404)
-    expect((await edit(operator,{display_name:null})).status).toBe(200)
+    expect((await edit(operator,{display_name:null,...(await su.next())})).status).toBe(200)
     expect(await (await req(host,path,{jar:operator})).json()).toMatchObject({display_name:"nexus",has_icon:false})
     expect(await (await req(host,"/v1/me/apps",{jar:staff})).json()).toEqual([])
   } finally {
+    await su.cleanup()
     await qa(`update "oauthClient" set scopes=$2 where "clientId"=$1`,[nexus.id,JSON.stringify(original.scopes)])
     await qa(`update acl_app set display_name_override=null,icon_png=null where app='nexus'`)
     await qa(`update member set role=$1 where id=$2`,[member.role,member.id])
@@ -1127,12 +1176,18 @@ test("launcher reads editable registry URLs and only returns apps the session ca
   expect(await read(staff)).toEqual([])
   expect((await req(host, path)).status).toBe(401)
   const admin = await signIn(host, "admin@noov.test")
-  const update = (jar: Jar, app: string, launch_url: unknown, origin = ORIGIN) => req(host, `/v1/engine/apps/${app}`, {
-    jar, method: "PATCH", headers: { ...json(0), origin }, body: JSON.stringify({ launch_url }),
+  const update = (jar: Jar, app: string, launch_url: unknown, origin = ORIGIN, proof: Record<string, unknown> = {}) => req(host, `/v1/engine/apps/${app}`, {
+    jar, method: "PATCH", headers: { ...json(0), origin }, body: JSON.stringify({ launch_url, ...proof }),
   })
   const platform = await ORG("noovoleum")
   const [saved] = await q(`select m.id, m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email='owner@noov.test'`, [platform])
   const operator = await signIn(host, "owner@noov.test")
+  const helperEmail = `launch-op-${randomBytes(4).toString("hex")}@noov.test`
+  const helperId = await cli("user", helperEmail, "Launch Operator")
+  await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), platform, helperId])
+  const helperJar = await signIn(host, helperEmail)
+  const su1 = await enrollStepUp(host, operator, ids["owner@noov.test"]!)
+  const su2 = await enrollStepUp(host, helperJar, helperId)
   const href = "https://launch-nexus.test/workspace"
   try {
     await qa(`update member set role='platform_owner' where id=$1`, [saved.id])
@@ -1143,8 +1198,8 @@ test("launcher reads editable registry URLs and only returns apps the session ca
     for (const value of ["http://launch.test", "javascript:alert(1)", "https://user@launch.test", "https:launch.test", 12]) {
       expect((await update(operator, "nexus", value)).status).toBe(400)
     }
-    expect((await update(operator, "nexus", href)).status).toBe(200)
-    expect((await update(operator, "warden", "https://launch-warden.test")).status).toBe(200)
+    expect((await update(operator, "nexus", href, ORIGIN, await su1.next())).status).toBe(200)
+    expect((await update(operator, "warden", "https://launch-warden.test", ORIGIN, await su1.next())).status).toBe(200)
     expect(await read(staff)).toEqual([{ id: "nexus", title: "nexus", href }])
     expect(await read(owner)).toHaveLength(2)
     const catalog = async (jar: Jar) => {
@@ -1155,14 +1210,17 @@ test("launcher reads editable registry URLs and only returns apps the session ca
     expect((await catalog(operator)).launchUrl).toBe(href)
     expect((await catalog(owner)).launchUrl).toBeUndefined()
     const changed = "https://launch-nexus.test/new"
-    expect((await update(operator, "nexus", changed)).status).toBe(200)
+    expect((await update(helperJar, "nexus", changed, ORIGIN, await su2.next())).status).toBe(200)
     expect(await read(staff)).toEqual([{ id: "nexus", title: "nexus", href: changed }])
     await qa(`update "oauthClient" set disabled=true where "clientId"=$1`, [nexus.id])
     expect(await read(staff)).toEqual([])
     await qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [nexus.id])
-    expect((await update(operator, "nexus", null)).status).toBe(200)
+    expect((await update(helperJar, "nexus", null, ORIGIN, await su2.next())).status).toBe(200)
     expect(await read(staff)).toEqual([])
   } finally {
+    await su1.cleanup()
+    await su2.cleanup()
+    await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [platform, helperId])
     await qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [nexus.id])
     await qa(`update acl_app set launch_url=null where app in ('nexus','warden')`)
     await qa(`update member set role=$2 where id=$1`, [saved.id, saved.role])
@@ -2399,6 +2457,20 @@ describe("P16 engine vertical slices", () => {
     await cli("ceiling","noovoleum",JSON.stringify({"*": ["*"]}))
     await qa(`insert into acl_app(app,audience) values('auth','https://auth-engine.test') on conflict do nothing`)
     await qa(`insert into acl_permission(app,resource,action) values('auth','auth:app','manage') on conflict do nothing`)
+    const p16Helpers: { id: string; jar: Jar; su: Awaited<ReturnType<typeof enrollStepUp>> }[] = []
+    try {
+      for (const label of ["a", "b", "c"]) {
+        const email = `p16-${label}-${randomBytes(4).toString("hex")}@noov.test`
+        const id = await cli("user", email, `P16 Operator ${label}`)
+        await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), platform, id])
+        const jar = await signIn(host, email)
+        p16Helpers.push({ id, jar, su: await enrollStepUp(host, jar, id) })
+      }
+      let patchIdx = 0
+      const nextPatchActor = async () => {
+        const op = p16Helpers[patchIdx++ % p16Helpers.length]!
+        return { jar: op.jar, proof: await op.su.next() }
+      }
     const wire: typeof fetch = (input,init) => { const u=new URL(String(input)); return req(u.host,u.pathname+u.search,init) }
     const jwks = await (await req(host,"/api/auth/jwks")).json()
     const sdk = NoovAuth.fromEnv({ NOOV_AUTH_ISSUER:ISSUER,NOOV_AUTH_APP:"nexus",NOOV_AUTH_CLIENT_ID:nexus.id,NOOV_AUTH_CLIENT_SECRET:nexus.secret },{fetch:wire,jwks})
@@ -2422,7 +2494,8 @@ describe("P16 engine vertical slices", () => {
     const clientShape = async () => (await q(`select "redirectUris", "grantTypes", "responseTypes", "postLogoutRedirectUris" from "oauthClient" where "clientId"=$1`, [app.client_id]))[0]
     const listValue = (v: any) => typeof v === "string" ? JSON.parse(v) : v
     for (const redirects of [[], ["https://new-engine.test/cb"], ["https://engine-app.test/cb"]]) {
-      await sdk.updateApp(headers(admin),"engineapp",{redirects})
+      const op = await nextPatchActor()
+      await sdk.updateApp(headers(op.jar),"engineapp",{redirects,...op.proof} as any)
       const shape = await clientShape()
       expect(listValue(shape.redirectUris)).toEqual(redirects)
       expect(listValue(shape.grantTypes)).toEqual(["client_credentials",...(redirects.length?["authorization_code","refresh_token"]:[])])
@@ -2435,7 +2508,7 @@ describe("P16 engine vertical slices", () => {
     // V-D: reject unsafe sources at registration/PATCH time, not only when pulled.
     for(const registry_url of ["http://registry.test/.well-known/permissions.json",REG_SOURCE+"?q=1",REG_SOURCE+"#frag",REG_SOURCE.replace("registry.test", "user@registry.test"),REG_SOURCE.replace("permissions.json","other.json"),"https://unpinned.test/.well-known/permissions.json"])
       expect((await call(admin,"/apps/engineapp","PATCH",{registry_url})).status).toBe(400)
-    await sdk.administer(headers(admin),"/apps/engineapp","PATCH",{registry_url:REG_SOURCE})
+    { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/engineapp","PATCH",{registry_url:REG_SOURCE,...op.proof}) }
     const manifest={manifest_version:1,display_name:"Engine",permissions:{box:{actions:["read","write"]}}}
     const pullHash = async () => {
       expect((await call(admin,"/apps/engineapp/pull","POST",{})).status).toBe(200)
@@ -2487,9 +2560,9 @@ describe("P16 engine vertical slices", () => {
     // The audience is editable since AUTH-42 ("app audience edit" proves the valid path); an issuer-origin one stays refused.
     expect((await call(admin,"/apps/engineapp","PATCH",{audience:ORIGIN})).status).toBe(400)
     expect((await call(admin,"/apps/engineapp","PATCH",{registry_url:"https://169.254.169.254/.well-known/permissions.json"})).status).toBe(400)
-    await sdk.administer(headers(admin),"/apps/engineapp","PATCH",{disabled:true})
+    { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/engineapp","PATCH",{disabled:true,...op.proof}) }
     expect((await m2m()).status).toBe(401)
-    await sdk.administer(headers(admin),"/apps/engineapp","PATCH",{disabled:false})
+    { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/engineapp","PATCH",{disabled:false,...op.proof}) }
     // A template is a linked org-scoped additive role, still catalog ∩ all ceilings.
     const member=(await q(`select id from member where "organizationId"=$1 and "userId"=$2`,[agr,ids["nobody@agrinas.test"]]))[0].id
     const path=`/orgs/${agr}/templates/engine_reader`
@@ -2534,11 +2607,11 @@ describe("P16 engine vertical slices", () => {
     await qa(`update "user" set banned=false where id=$1`,[ids["nobody@agrinas.test"]])
     await sdk.syncAuthorizationChanges()
     expect(await sdk.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(true)
-    await sdk.administer(headers(admin),"/apps/nexus","PATCH",{disabled:true})
+    { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/nexus","PATCH",{disabled:true,...op.proof}) }
     await expect(sdk.syncAuthorizationChanges()).rejects.toThrow()
     // Existing cache has a finite lease even when the disabled client cannot poll; strict mode refuses immediately.
     await expect(sdk.decide(userToken,agr,"nexus:box:read")).rejects.toThrow()
-    await sdk.administer(headers(admin),"/apps/nexus","PATCH",{disabled:false})
+    { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/nexus","PATCH",{disabled:false,...op.proof}) }
     await sdk.syncAuthorizationChanges()
     // Revision is transactional, not a sequence allocated before commit.
     const current=(await q(`select revision::text revision from acl_revision where one`))[0].revision
@@ -2559,6 +2632,12 @@ describe("P16 engine vertical slices", () => {
     const crossResponse=await req(host,"/v1/engine/authorization",{method:"POST",headers:{...json(0),authorization:`Bearer ${machine}`},body:JSON.stringify({token:cross,org:agr})})
     expect(crossResponse.status).toBe(401)
     expect((await q(`select count(*)::int n from audit_event where tbl in ('acl_template','acl_attachment') and actor=$1`,[`user:${ids["owner@agrinas.test"]}`]))[0].n).toBeGreaterThan(0)
+    } finally {
+      for (const h of p16Helpers) {
+        await h.su.cleanup()
+        await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [platform, h.id]).catch(() => {})
+      }
+    }
   },60000)
 })
 
@@ -2728,6 +2807,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     }
     const rows = async () => (await q<{ p: string }>(`select resource||':'||action p from acl_permission where app='customperm' order by 1`)).map((r) => r.p)
     const catalog = async () => ((await (await req(host(), "/v1/apps", { jar: admin })).json()) as { app: string; permissions: string[] }[]).find((x) => x.app === "customperm")?.permissions
+    const su = await enrollStepUp(host(), admin, ids["admin@noov.test"]!)
     try {
       if (adminMember) await qa(`update member set role='platform_owner' where id=$1`, [adminMember.id])
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
@@ -2757,7 +2837,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       expect((await putManifest(manifest(2, { box: ["write"] }))).status).toBe(200) // no removal confirmation needed
       expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export"])
       // Refetch from /.well-known/permissions.json also keeps them.
-      expect((await call("", "PATCH", { registry_url: REG_SOURCE })).status).toBe(200)
+      expect((await call("", "PATCH", { registry_url: REG_SOURCE, ...(await su.next()) })).status).toBe(200)
       await registryMode("ok", manifest(3, { box: ["write"], reports: ["read"] }))
       expect((await call("/pull", "POST", {})).status).toBe(200)
       expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export"]) // staged, not applied
@@ -2794,6 +2874,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       // Reserved apps stay refused.
       expect((await req(host(), "/v1/engine/apps/auth/custom-permissions", { jar: admin, method: "PUT", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ permissions: {} }) })).status).toBe(400)
     } finally {
+      await su.cleanup()
       await qa(`delete from "organizationRole" where id='custom-role'`)
       if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
       await cli("ceiling", "noovoleum", savedCeiling)
@@ -3184,19 +3265,6 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
     } finally { await app.end() }
   })
 })
-
-const hotp = (key: Buffer, period = Math.floor(Date.now() / 30_000)) => {
-  const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
-  const digest = createHmac("sha1", key).update(counter).digest()
-  return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
-}
-const totp = (encoded: string, period?: number) => hotp(Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2))), period)
-/** A six-digit code the verifier refuses for every period around now (p-1..p+1): never the right one by accident. */
-const wrongTotp = (secret: string) => {
-  const now = Math.floor(Date.now() / 30_000)
-  const accepted = new Set([now - 1, now, now + 1].map((p) => totp(secret, p)))
-  return ["000000", "111111", "222222"].find((c) => !accepted.has(c))!
-}
 
 describe("f3e-2 key rotation request: owner-materialised console rotation", () => {
   const host = new URL(ORIGIN).host
@@ -10125,14 +10193,16 @@ describe("f4b-2 audit PII erasure follow-ups", () => {
 })
 
 describe("app audience edit", () => {
-  test("updates audience and bindings, enforces token target rules, rejects invalid edits, and no-ops on same value", async () => {
+  test("enforces step-up, updates audience and bindings, enforces token/refresh/decision rules, rolls back invalid edits, and no-ops on same value", async () => {
     const host = new URL(ORIGIN).host
     const tag = randomBytes(4).toString("hex")
     const app = `audedit${tag}`
     const otherApp = `audother${tag}`
     const oldAud = `https://old-${tag}.noovoleum.test/api`
     const newAud = `https://new-${tag}.noovoleum.test/api`
-    const reusedAud = `https://reused-${tag}.noovoleum.test/api`
+    const reusedAud = `https://reused-${tag}.noovoleum.test/v1/users/@me`
+    const rollbackAud = `https://rollback-${tag}.noovoleum.test/api`
+    const unknownKeyAud = `https://unknown-${tag}.noovoleum.test/api`
     const otherAud = `https://other-${tag}.noovoleum.test/api`
     const disabledAud = `https://disabled-${tag}.noovoleum.test/api`
     const redirect = `https://${app}.noovoleum.test/cb`
@@ -10161,11 +10231,12 @@ describe("app audience edit", () => {
         jar, method: "PATCH", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body),
       })
 
+    let su: Awaited<ReturnType<typeof enrollStepUp>> | undefined
     try {
       await qa(`update member set role='platform_owner' where id=$1`, [ownerMember!.id])
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
 
-      await cli("user", viewerEmail, "Sari Viewer")
+      const viewerId = await cli("user", viewerEmail, "Sari Viewer")
       await cli("member", "noovoleum", viewerEmail, "member")
       await qa(
         `update member m set role='platform_auditor' from "user" u where u.id=m."userId" and u.email=$1 and m."organizationId"=$2`,
@@ -10173,10 +10244,12 @@ describe("app audience edit", () => {
       )
       await cli("user", memberEmail, "Budi Operator")
       await cli("org", orgSlug, "Bangchak", memberEmail)
+      const orgId = await ORG(orgSlug)
 
       const admin = await signIn(host, "owner@noov.test")
       const viewer = await signIn(host, viewerEmail)
       const memberJar = await signIn(host, memberEmail)
+      su = await enrollStepUp(host, admin, ids["owner@noov.test"]!)
 
       const created = JSON.parse(await cli("app", "create", app, "--audience", oldAud, "--redirect", redirect)) as {
         app: string; audience: string; client_id: string; client_secret: string
@@ -10191,7 +10264,7 @@ describe("app audience edit", () => {
       expect((await register(app, regTok.body.access_token, { box: ["read"] })).status).toBe(200)
       await cli("ceiling", orgSlug, JSON.stringify({ [`${app}:box`]: ["read"] }))
 
-      // Provision an agent client bound to the old audience, and mint an access token before the edit.
+      // Provision an agent client bound to the old audience, and mint an access + refresh token before the edit.
       const agentRes = await req(host, `/v1/engine/apps/${app}/agent-clients`, {
         jar: admin, method: "POST", headers: { ...json(0), origin: ORIGIN },
         body: JSON.stringify({ name: "Bangchak CLI", redirects: ["http://127.0.0.1/callback"] }),
@@ -10208,6 +10281,7 @@ describe("app audience edit", () => {
       }
       const preTok = await login(memberJar, clientFor(oldAud), host)
       expect(audList(preTok.access_token)).toContain(oldAud)
+      expect(preTok.refresh_token).toBeTruthy()
 
       await qa(
         `insert into "oauthResource"(id,identifier,name,disabled,"dpopBoundAccessTokensRequired","policyVersion","createdAt","updatedAt")
@@ -10220,13 +10294,39 @@ describe("app audience edit", () => {
         [randomUUID(), reusedAud, "reused-target"],
       )
 
-      // (a) PATCH with the new audience updates acl_app, re-points client binding, drops agent binding, writes audit + change row.
+      const attemptsFor = (uid: string) => q(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${uid}`])
+
+      // Step-up negatives (B1): read-only viewer gets 403 forbidden with no attempt debit; missing code and wrong method get 403 step_up_required; disabled is covered too.
+      const viewerNoCode = await patchApp(viewer, { audience: newAud })
+      expect([viewerNoCode.status, (await viewerNoCode.json()).code]).toEqual([403, "forbidden"])
+      const viewerWithCode = await patchApp(viewer, { audience: newAud, method: "totp", code: "123456" })
+      expect([viewerWithCode.status, (await viewerWithCode.json()).code]).toEqual([403, "forbidden"])
+      expect(await attemptsFor(viewerId)).toEqual([])
+
+      const noCode = await patchApp(admin, { audience: newAud })
+      expect([noCode.status, (await noCode.json()).code]).toEqual([403, "step_up_required"])
+      const disabledNoCode = await patchApp(admin, { disabled: true })
+      expect([disabledNoCode.status, (await disabledNoCode.json()).code]).toEqual([403, "step_up_required"])
+      const badMethod = await patchApp(admin, { audience: newAud, method: "password", code: "123456" })
+      expect([badMethod.status, (await badMethod.json()).code]).toEqual([403, "step_up_required"])
+      expect(await attemptsFor(ids["owner@noov.test"]!)).toEqual([])
+
+      const badCode = await patchApp(admin, { audience: newAud, method: "totp", code: wrongTotp(su.secret) })
+      expect([badCode.status, (await badCode.json()).code]).toEqual([403, "step_up_failed"])
+      expect((await q<{ audience: string }>(`select audience from acl_app where app=$1`, [app]))[0]).toEqual({ audience: oldAud })
+
+      // (a) Valid step-up PATCH updates acl_app, re-points client binding, drops agent binding, writes audit + change row.
       const revBefore = BigInt((await q<{ r: string }>(`select coalesce(max(revision),0)::text r from acl_change where app=$1`, [app]))[0]!.r)
       const auditsBefore = (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='app.audience' and detail->>'app'=$1`, [app]))[0]!.n
 
-      const edited = await patchApp(admin, { audience: newAud })
+      const firstProof = await su.next()
+      const edited = await patchApp(admin, { audience: newAud, ...firstProof })
       const editedBody = await edited.json()
       expect([edited.status, editedBody]).toEqual([200, { ok: true }])
+
+      // Replaying the spent TOTP code is refused with 409 step_up_replayed and changes nothing.
+      const replayed = await patchApp(admin, { audience: reusedAud, ...firstProof })
+      expect([replayed.status, (await replayed.json()).code]).toEqual([409, "step_up_replayed"])
 
       expect((await q<{ audience: string }>(`select audience from acl_app where app=$1`, [app]))[0]).toEqual({ audience: newAud })
       expect((await q<{ resourceId: string }>(
@@ -10252,10 +10352,18 @@ describe("app audience edit", () => {
       )
       expect(changeRows.length).toBe(1)
 
-      // (b) Token behaviour: resource=<old> fails with invalid_target; resource=<new> yields aud=<new>;
-      // already-minted old access token stays verifiable until expiry; machine audiences still work.
+      // (b) Token behaviour (m1): resource=<old> fails with invalid_target; refresh_token with stored old audience
+      // fails with invalid_grant / no_app_access; resource=<new> yields aud=<new>; pre-minted old token stays
+      // JWKS-verifiable until exp, but /v1/engine/authorization (401) and /v1/decisions (allow: false) both refuse it.
       const ccOld = await token(clientFor(oldAud), { grant_type: "client_credentials", resource: oldAud })
       expect([ccOld.status, ccOld.body.error]).toEqual([400, "invalid_target"])
+
+      const refreshStored = await token(clientFor(oldAud), { grant_type: "refresh_token", refresh_token: preTok.refresh_token })
+      expect([refreshStored.status, refreshStored.body.error, refreshStored.body.error_description]).toEqual([400, "invalid_grant", "no_app_access"])
+      const refreshExplicitOld = await token(clientFor(oldAud), { grant_type: "refresh_token", refresh_token: preTok.refresh_token, resource: oldAud })
+      expect([refreshExplicitOld.status, refreshExplicitOld.body.error, refreshExplicitOld.body.error_description]).toEqual([400, "invalid_grant", "no_app_access"])
+      const refreshSwapNew = await token(clientFor(oldAud), { grant_type: "refresh_token", refresh_token: preTok.refresh_token, resource: newAud })
+      expect([refreshSwapNew.status, refreshSwapNew.body.error]).toEqual([400, "invalid_target"])
 
       const newChallenge = pkce()
       const authOld = await req(host, `/api/auth/oauth2/authorize?${authorizeQs(clientFor(oldAud), newChallenge.challenge)}`, {
@@ -10278,9 +10386,54 @@ describe("app audience edit", () => {
       const jwks = createLocalJWKSet(await (await req(host, "/api/auth/jwks")).json())
       const verifiedOld = await jwtVerify(preTok.access_token, jwks, { issuer: ISSUER, audience: oldAud })
       expect(Array.isArray(verifiedOld.payload.aud) ? verifiedOld.payload.aud : [verifiedOld.payload.aud]).toContain(oldAud)
-      expect((await token(clientFor(newAud), { grant_type: "client_credentials", scope: "decisions", resource: `${ORIGIN}/v1/decisions` })).status).toBe(200)
 
-      // (c) Negatives: non-HTTPS, issuer origin, another app's audience, disabled target, read-only caller, and same-value no-op.
+      const machineRes = await token(clientFor(newAud), { grant_type: "client_credentials", scope: "decisions", resource: `${ORIGIN}/v1/decisions` })
+      expect(machineRes.status).toBe(200)
+      const machineTok = machineRes.body.access_token as string
+      const authzOld = await req(host, "/v1/engine/authorization", {
+        method: "POST", headers: { ...json(0), authorization: `Bearer ${machineTok}` },
+        body: JSON.stringify({ token: preTok.access_token, org: orgId }),
+      })
+      expect(authzOld.status).toBe(401)
+      const authzNew = await req(host, "/v1/engine/authorization", {
+        method: "POST", headers: { ...json(0), authorization: `Bearer ${machineTok}` },
+        body: JSON.stringify({ token: postTok.access_token, org: orgId }),
+      })
+      expect(authzNew.status).toBe(200)
+      expect((await authzNew.json()).permissions).toEqual([`${app}:box:read`])
+
+      const decOld = await req(host, "/v1/decisions", {
+        method: "POST", headers: { ...json(0), authorization: `Bearer ${machineTok}` },
+        body: JSON.stringify({ token: preTok.access_token, org: orgId, permission: `${app}:box:read` }),
+      })
+      expect(decOld.status).toBe(200)
+      expect((await decOld.json()).allow).toBe(false)
+      const decNew = await req(host, "/v1/decisions", {
+        method: "POST", headers: { ...json(0), authorization: `Bearer ${machineTok}` },
+        body: JSON.stringify({ token: postTok.access_token, org: orgId, permission: `${app}:box:read` }),
+      })
+      expect(decNew.status).toBe(200)
+      expect((await decNew.json()).allow).toBe(true)
+
+      // (c) Negatives: rollback on invalid sibling field (m2), unknown keys (m3), non-HTTPS, issuer origin,
+      // another app's audience, disabled target, and same-value no-op.
+      const agent2Res = await req(host, `/v1/engine/apps/${app}/agent-clients`, {
+        jar: admin, method: "POST", headers: { ...json(0), origin: ORIGIN },
+        body: JSON.stringify({ name: "Bangchak CLI v2", redirects: ["http://127.0.0.1/callback"] }),
+      })
+      expect(agent2Res.status).toBe(201)
+      const agent2 = (await agent2Res.json()) as { client_id: string }
+
+      const rollbackRes = await patchApp(admin, { audience: rollbackAud, display_name: "x".repeat(101), ...(await su.peek()) })
+      expect([rollbackRes.status, (await rollbackRes.json()).code]).toEqual([400, "invalid_display_name"])
+      expect((await q<{ audience: string }>(`select audience from acl_app where app=$1`, [app]))[0]).toEqual({ audience: newAud })
+      expect(await q(`select 1 from "oauthResource" where identifier=$1`, [rollbackAud])).toEqual([])
+      expect(await q<{ resourceId: string }>(`select "resourceId" from "oauthClientResource" where "clientId"=$1`, [agent2.client_id])).toEqual([{ resourceId: newAud }])
+
+      const unknownRes = await patchApp(admin, { audience: unknownKeyAud, nope: 1, ...(await su.peek()) })
+      expect([unknownRes.status, (await unknownRes.json()).code]).toEqual([400, "invalid_request"])
+      expect((await q<{ audience: string }>(`select audience from acl_app where app=$1`, [app]))[0]).toEqual({ audience: newAud })
+
       for (const bad of ["http://plain.noovoleum.test/api", "https://user:pass@bad.noovoleum.test/api", "https://bad.noovoleum.test/api#frag", "", null, 123]) {
         const res = await patchApp(admin, { audience: bad })
         expect([res.status, (await res.json()).code]).toEqual([400, "invalid_url"])
@@ -10289,15 +10442,12 @@ describe("app audience edit", () => {
         const res = await patchApp(admin, { audience: sameOrigin })
         expect([res.status, (await res.json()).code]).toEqual([400, "invalid_audience"])
       }
-      const conflict = await patchApp(admin, { audience: otherAud })
+      const conflict = await patchApp(admin, { audience: otherAud, ...(await su.peek()) })
       expect([conflict.status, (await conflict.json()).code]).toEqual([409, "conflict"])
 
-      const disabledRes = await patchApp(admin, { audience: disabledAud })
+      const disabledRes = await patchApp(admin, { audience: disabledAud, ...(await su.peek()) })
       expect([disabledRes.status, (await disabledRes.json()).code]).toEqual([409, "resource_disabled"])
       expect((await q<{ disabled: boolean }>(`select disabled from "oauthResource" where identifier=$1`, [disabledAud]))[0]?.disabled).toBe(true)
-
-      const forbidden = await patchApp(viewer, { audience: reusedAud })
-      expect([forbidden.status, (await forbidden.json()).code]).toEqual([403, "forbidden"])
 
       // Same-value PATCH is a complete no-op: no acl_revision bump, no acl_change, no acl_audit, no audit_event, no updatedAt touch.
       const beforeNoop = {
@@ -10307,7 +10457,7 @@ describe("app audience edit", () => {
         events: (await q<{ n: number }>(`select count(*)::int n from audit_event where tbl in ('acl_app','oauthClientResource','oauthResource')`))[0]!.n,
         updatedAt: (await q<{ u: string }>(`select "updatedAt"::text u from "oauthResource" where identifier=$1`, [newAud]))[0]!.u,
       }
-      const noop = await patchApp(admin, { audience: newAud })
+      const noop = await patchApp(admin, { audience: newAud, ...(await su.next()) })
       expect([noop.status, await noop.json()]).toEqual([200, { ok: true }])
       expect({
         rev: (await q<{ revision: string }>(`select revision::text from acl_revision where one`))[0]!.revision,
@@ -10317,16 +10467,21 @@ describe("app audience edit", () => {
         updatedAt: (await q<{ u: string }>(`select "updatedAt"::text u from "oauthResource" where identifier=$1`, [newAud]))[0]!.u,
       }).toEqual(beforeNoop)
 
-      // Pre-existing enabled oauthResource is adopted and its updatedAt refreshed.
+      // Pre-existing enabled oauthResource (with @ in path — m4) is adopted, its updatedAt refreshed, and the audit detail keeps it.
       const beforeReuseTs = new Date((await q<{ u: Date }>(`select "updatedAt" u from "oauthResource" where identifier=$1`, [reusedAud]))[0]!.u).getTime()
-      const reused = await patchApp(admin, { audience: reusedAud })
+      const reused = await patchApp(admin, { audience: reusedAud, ...(await su.next()) })
       expect([reused.status, await reused.json()]).toEqual([200, { ok: true }])
       const afterReuseTs = new Date((await q<{ u: Date }>(`select "updatedAt" u from "oauthResource" where identifier=$1`, [reusedAud]))[0]!.u).getTime()
       expect(afterReuseTs).toBeGreaterThan(beforeReuseTs)
       expect((await q<{ audience: string }>(`select audience from acl_app where app=$1`, [app]))[0]).toEqual({ audience: reusedAud })
+      const finalAudits = await q<{ actor: string; detail: Record<string, unknown> }>(
+        `select actor, detail from acl_audit where what='app.audience' and detail->>'app'=$1 order by id`, [app],
+      )
+      expect(finalAudits.at(-1)).toEqual({ actor: `user:${ids["owner@noov.test"]}`, detail: { app, before: newAud, after: reusedAud } })
     } finally {
+      await su?.cleanup()
       if (ownerMember) await qa(`update member set role=$2 where id=$1`, [ownerMember.id, ownerMember.role]).catch(() => {})
       await cli("ceiling", "noovoleum", savedCeiling).catch(() => {})
     }
-  }, 60_000)
+  }, 90_000)
 })
