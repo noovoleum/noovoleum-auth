@@ -504,13 +504,14 @@ export type OrgEntry = { id: string; slug: string; name: string; kind: string; p
 /** Root-first ancestor path per org in ONE query (depth cap 8). eligible = rooted within the cap, acyclic, and every org on
  *  the path `active` (§3.4); a broken, cyclic or too-deep chain is never eligible (fail closed). */
 export async function chains(ids: string[], c: Reader = pool) {
-  const { rows } = await c.query<{ leaf: string; path: string[]; status: string | null; active: boolean; rooted: boolean }>(
+  const { rows } = await c.query<{ leaf: string; path: string[]; status: string | null; deleted: boolean; active: boolean; rooted: boolean }>(
     `with recursive up as (
-       select o.id leaf, o.id, o."parentId" parent, o.status, 0 d from organization o where o.id = any($1)
-       union all select up.leaf, p.id, p."parentId", p.status, up.d + 1 from up join organization p on p.id = up.parent where up.d < 8)
+       select o.id leaf, o.id, o."parentId" parent, o.status, o.deleted_at, 0 d from organization o where o.id = any($1)
+       union all select up.leaf, p.id, p."parentId", p.status, p.deleted_at, up.d + 1 from up join organization p on p.id = up.parent where up.d < 8)
      select leaf, array_agg(id order by d desc) path, (array_agg(status order by d))[1] status,
-            bool_and(status is not distinct from 'active') active, bool_or(parent is null) rooted from up group by leaf`, [ids])
-  return new Map(rows.map((r) => [r.leaf, { path: r.path, status: r.status ?? "active", eligible: r.active && r.rooted && new Set(r.path).size === r.path.length }]))
+            coalesce((array_agg(deleted_at is not null order by d))[1], false) deleted,
+            bool_and(status is not distinct from 'active' and deleted_at is null) active, bool_or(parent is null) rooted from up group by leaf`, [ids])
+  return new Map(rows.map((r) => [r.leaf, { path: r.path, status: r.status ?? "active", deleted: r.deleted, eligible: r.active && r.rooted && new Set(r.path).size === r.path.length }]))
 }
 
 /** Effective ceiling of an org for one app: that app's catalog ∩ every ceiling on `path` (§3.5, §4.4). */

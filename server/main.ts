@@ -430,7 +430,7 @@ const orgFacts = (req: HttpServerRequest.HttpServerRequest) => db(async () => {
     const id = decodeURIComponent(url(req).pathname.split("/")[3] ?? "")
     const c = ID.test(id) ? (await chains([id], tx)).get(id) : undefined
     const mine = c ? (await tx.query(`select 1 from member where "userId" = $1 and "organizationId" = any($2) limit 1`, [t.payload.sub, c.path])).rowCount : 0
-    if (!c || !mine) return problem(404, "not_found", "unknown org")
+    if (!c || c.deleted || !mine) return problem(404, "not_found", "unknown org")
     const app = (await tx.query<{ app: string }>(`select app from acl_app where audience = $1`, [t.audience])).rows[0]?.app
     const ceiling = app && c.eligible ? await pathCeiling(c.path, app, tx) : []
     const facts = { id, audience: t.audience, path: c.path, status: c.status, eligible: c.eligible, ceiling }
