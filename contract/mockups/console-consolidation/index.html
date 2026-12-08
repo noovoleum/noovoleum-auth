@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'">
+  <title>Console consolidation mockups · Auth · Noovoleum</title>
+  <link rel="stylesheet" href="console.css">
+  <script src="console.js" data-page="index"></script>
+</head>
+<body>
+  <aside class="specimen-bar" aria-label="Design specimen">
+    <span><strong>AUTH-46 Console consolidation mockup (Option A)</strong> - synthetic fixture data, not approved, not built</span>
+    <nav aria-label="Specimen pages"><a href="NOTES.md">Notes</a></nav>
+  </aside>
+  <main class="index-wrap" id="main">
+    <div class="index-head">
+      <h1>Console consolidation (AUTH-46)</h1>
+      <a class="btn" id="theme-link" href="index.html?theme=dark">Dark theme</a>
+    </div>
+    <p class="index-lead">Static mockups for <a href="../../designs/console-consolidation.md">contract/designs/console-consolidation.md</a> (Option A): 8 consolidated System destinations (merging Users + User detail, Organizations + Org detail, and Security settings + System keys/build) plus Nusantara Energi Members rebuilt on the promoted organisms. Every view is a plain relative URL; rendered 1440 px and 390 px PNGs live in <code>png/</code>. Details and specimen deviations: <a href="NOTES.md">NOTES.md</a>.</p>
+    <div class="index-grid">
+      <section class="index-panel">
+        <div class="index-panel-head"><h2>1. System: Platform overview</h2><span>5 states</span></div>
+        <ul class="index-list">
+          <li><a href="system-overview.html?state=data">Data (dense 3-col KPI tiles + compact AuditFeed)<span>system-overview.html?state=data</span></a></li>
+          <li><a href="system-overview.html?state=partial">Partial failure (C15 Unknown key tile, never green)<span>system-overview.html?state=partial</span></a></li>
+          <li><a href="system-overview.html?state=loading">Loading (QueryState skeleton tiles + feed)<span>system-overview.html?state=loading</span></a></li>
+          <li><a href="system-overview.html?state=empty">Empty (EmptyState dashed card)<span>system-overview.html?state=empty</span></a></li>
+          <li><a href="system-overview.html?state=error">Error (QueryState destructive card + Retry / Copy error)<span>system-overview.html?state=error</span></a></li>
+        </ul>
+      </section>
+      <section class="index-panel">
+        <div class="index-panel-head"><h2>2. System: Users (ListDetail)</h2><span>5 states</span></div>
+        <ul class="index-list">
+          <li><a href="system-users.html?state=data">Data (34% list / 66% detail; detail + back bar at 390 px)<span>system-users.html?state=data</span></a></li>
+          <li><a href="system-users.html?state=list-phone">Phone list view (open at 390 px before drill-down)<span>system-users.html?state=list-phone</span></a></li>
+          <li><a href="system-users.html?state=loading">Loading (QueryState dual-pane skeleton)<span>system-users.html?state=loading</span></a></li>
+          <li><a href="system-users.html?state=empty">Empty (EmptyState + Add user CTA)<span>system-users.html?state=empty</span></a></li>
+          <li><a href="system-users.html?state=error">Error (QueryState destructive card)<span>system-users.html?state=error</span></a></li>
+        </ul>
+      </section>
+      <section class="index-panel">
+        <div class="index-panel-head"><h2>3. System: Settings (SettingsLayout)</h2><span>6 states</span></div>
+        <ul class="index-list">
+          <li><a href="system-settings.html?state=data">Security policy (CONSOLE 6 table, 22% / 78% layout)<span>system-settings.html?state=data</span></a></li>
+          <li><a href="system-settings.html?state=keys">Signing keys, rotation requests &amp; build provenance<span>system-settings.html?state=keys</span></a></li>
+          <li><a href="system-settings.html?state=dirty">Unsaved edit (sticky SaveBar + step-up notice)<span>system-settings.html?state=dirty</span></a></li>
+          <li><a href="system-settings.html?state=loading">Loading (QueryState skeleton inside settings pane)<span>system-settings.html?state=loading</span></a></li>
+          <li><a href="system-settings.html?state=empty">Empty (No signing keys stored)<span>system-settings.html?state=empty</span></a></li>
+          <li><a href="system-settings.html?state=error">Error (QueryState destructive card)<span>system-settings.html?state=error</span></a></li>
+        </ul>
+      </section>
+      <section class="index-panel">
+        <div class="index-panel-head"><h2>4. Org: Nusantara Energi - Members (DataTable)</h2><span>4 states + dark links</span></div>
+        <ul class="index-list">
+          <li><a href="org-members.html?state=data">Data (3-col KPI strip + DataTable + 390 px cards)<span>org-members.html?state=data</span></a></li>
+          <li><a href="org-members.html?state=loading">Loading (QueryState skeleton rows)<span>org-members.html?state=loading</span></a></li>
+          <li><a href="org-members.html?state=empty">Empty (EmptyState + Add member CTA)<span>org-members.html?state=empty</span></a></li>
+          <li><a href="org-members.html?state=error">Error (QueryState destructive card)<span>org-members.html?state=error</span></a></li>
+          <li><a href="system-overview.html?state=data&amp;theme=dark">Dark theme: Platform overview<span>system-overview.html?state=data&amp;theme=dark</span></a></li>
+          <li><a href="system-users.html?state=data&amp;theme=dark">Dark theme: Users list-detail<span>system-users.html?state=data&amp;theme=dark</span></a></li>
+          <li><a href="system-settings.html?state=keys&amp;theme=dark">Dark theme: Settings (signing keys)<span>system-settings.html?state=keys&amp;theme=dark</span></a></li>
+          <li><a href="org-members.html?state=data&amp;theme=dark">Dark theme: Org members<span>org-members.html?state=data&amp;theme=dark</span></a></li>
+        </ul>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

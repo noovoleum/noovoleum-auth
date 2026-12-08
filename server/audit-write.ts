@@ -33,6 +33,10 @@ const member = { orgId: id, userId: id, role: identifier, via: (v: unknown) => v
 const role = { orgId: id, role: identifier, permission: permissions }
 const session = { sessionId: id, userId: id, apps: list }
 const organization = { orgId: id, previousStatus: status, status }
+const orgLifecycle = { orgId: id }
+// A null parent is the root move: keep the null so the receipt says where the organization went.
+const nullableId = (v: unknown) => (v === null ? null : id(v))
+const reparent = { orgId: id, previousParentId: nullableId, parentId: nullableId, affects_descendants: bool }
 const registry = { app: id, hash: identifier }
 const catalog = { app: id, removed: list, restored: list }
 const fields = {
@@ -48,6 +52,11 @@ const fields = {
   "invitation.cancel": { orgId: id, role: identifier },
   "staff.roles": { orgId: id, userId: id, previousRoles: list, roles: list },
   "user.created": { userId: id },
+  "user.deleted": { userId: id },
+  "user.restored": { userId: id },
+  "org.deleted": orgLifecycle,
+  "org.restored": orgLifecycle,
+  "org.reparented": reparent,
   "organization.status": organization,
   "organization.rename": organization,
   "session.end_requested": session,
@@ -117,13 +126,23 @@ const storeSidecars = (audit: string) => `select a.id, p.slot, coalesce(p.user_i
   )), p.pii from ${audit} a cross join jsonb_to_recordset($1::jsonb) as p(slot text,user_id text,pii jsonb)`
 
 /** One SQL statement: both the pool and a caller's transaction commit the evidence and its sidecar together. */
+const storedOrgPath = async (c: Reader, orgId: unknown) => {
+  if (!id(orgId)) return null
+  const { rows: [row] } = await c.query<{ path: string[] | null }>(`with recursive up as (
+      select o.id, o."parentId" parent, 0 d from organization o where o.id=$1
+      union all select p.id, p."parentId", up.d+1 from up join organization p on p.id=up.parent where up.d<8
+    ) select array_agg(id order by d desc) path from up`, [orgId])
+  return row?.path ?? null
+}
+
 export async function writeAudit(c: Reader, actor: string, what: AuditEvent, input: Record<string, unknown>, attribution?: { userId: string; email: string }) {
   const event = prepareAudit(what, input)
   const author = attribution && event.what === what ? subject(directPii({ email: attribution.email }), id(attribution.userId)) : null
+  const orgPath = await storedOrgPath(c, event.detail.orgId)
   await c.query(`with evidence as (
-    insert into acl_audit(actor,what,detail,pii_split) values($2,$3,$4,true) returning id
+    insert into acl_audit(actor,what,detail,pii_split,org_path) values($2,$3,$4,true,$5) returning id
   ) insert into acl_audit_pii(audit_id,slot,user_id,pii) ${storeSidecars("evidence")}`,
-  [JSON.stringify(sidecars(author, event.subject)), actorId(actor, attribution?.userId), event.what, JSON.stringify(event.detail)])
+  [JSON.stringify(sidecars(author, event.subject)), actorId(actor, attribution?.userId), event.what, JSON.stringify(event.detail), orgPath])
 }
 
 /** Called inside the migration transaction, before reinstalling the append-only trigger. */

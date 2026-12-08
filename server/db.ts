@@ -18,7 +18,7 @@ export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, ma
 export const discoveryPool = new pg.Pool({ connectionString: process.env.DATABASE_URL, application_name: "noov-discovery", max: 2, statement_timeout: 750, connectionTimeoutMillis: 750 })
 export type Reader = { query<R extends pg.QueryResultRow = any>(text: string, values?: unknown[]): Promise<Pick<pg.QueryResult<R>, "rows" | "rowCount">> }
 export async function activeUser(id: string, c: Reader = pool) {
-  return !!(await c.query(`select 1 from "user" where id=$1 and (not coalesce(banned,false) or "banExpires"<=now())`, [id])).rowCount
+  return !!(await c.query(`select 1 from "user" where id=$1 and deleted_at is null and (not coalesce(banned,false) or "banExpires"<=now())`, [id])).rowCount
 }
 /** One tree/ACL revision for a token, org page, facts response or decision. Always release on failure. */
 export async function readSnapshot<A>(f: (c: Reader) => Promise<A>): Promise<A> {

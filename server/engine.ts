@@ -103,7 +103,7 @@ const pinnedRole = async (c: Reader, user: string) => {
 // One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
 // POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
 // step-up token or a trusted-device cookie.
-const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage"]
+const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage", "auth:org:manage"]
 export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown) {
   const permissions = Array.isArray(required) ? required : [required]
   const authorized = async (c: Reader) => {
@@ -499,7 +499,7 @@ async function consumer(r: Request, parts: string[], u: URL) {
       join "oauthClient" cl on cl."clientId"=$3 and not coalesce(cl.disabled,false)
       join "oauthClientResource" link on link."clientId"=cl."clientId" and link."resourceId"=$4
       join "oauthResource" resource on resource.identifier=link."resourceId" and not coalesce(resource.disabled,false)
-      where s.id=$1 and s."userId"=$2 and s."expiresAt">now()
+      where s.id=$1 and s."userId"=$2 and s."expiresAt">now() and u.deleted_at is null
       and (not coalesce(u.banned,false) or u."banExpires"<=now())`, [t.payload.sid,t.payload.sub,client,t.audience])).rowCount
     if (!valid) return err(401, "unauthorized")
     const target = (await chains([b.org], c)).get(b.org)
@@ -512,14 +512,98 @@ async function consumer(r: Request, parts: string[], u: URL) {
   })
 }
 
-/** The engine actions that carry a step-up code: adding a user, ending a session, the developer toggle, suspend/reactivate, security settings, staff roles, key-rotation requests, and editing an application. */
-const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((method === "POST" && (p.length === 1 || (p.length === 4 && p[2] === "sessions")))
+/** The engine actions that carry a step-up code: adding a user, deleting or restoring a user, ending a session, the developer toggle, suspend/reactivate, security settings, staff roles, organisation delete/restore/re-parent, key-rotation requests, and editing an application. */
+const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((method === "POST" && (p.length === 1 || (p.length === 3 && ["delete","restore"].includes(p[2] ?? "")) || (p.length === 4 && p[2] === "sessions")))
   || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer")))))
+  || (p[0] === "orgs" && method === "POST" && p.length === 3 && ["delete","restore","reparent"].includes(p[2] ?? ""))
   || (p[0] === "sessions" && method === "POST" && p.length === 3 && p[2] === "end")
   || (p[0] === "settings" && method === "PATCH" && p.length === 1)
   || (p[0] === "staff" && method === "PATCH" && p.length === 2)
   || (p[0] === "system" && method === "POST" && p.length === 2 && p[1] === "key-rotation-requests")
   || (p[0] === "apps" && method === "PATCH" && p.length === 2)
+
+
+type TreeRow = { id: string; parent: string | null; deleted_at: Date | null }
+type ReparentCheck = { subtree: string[]; previousParent: string | null }
+/** Validate the whole resulting moved subtree against one in-memory tree. The caller reads it inside either the cheap
+ *  pre-step-up snapshot or the serialized acl_revision transaction; the transaction re-read decides. */
+async function checkReparent(c: Reader, id: string, parentId: string | null): Promise<ReparentCheck> {
+  const rows = (await c.query<TreeRow>(`select id,"parentId" parent,deleted_at from organization`)).rows
+  const byId = new Map(rows.map((row) => [row.id, row]))
+  const moved = byId.get(id)
+  if (!moved) return err(404, "not_found")
+  if ((moved.parent ?? null) === parentId) err(409, "already_parent")
+  if (parentId !== null) {
+    const target = byId.get(parentId)
+    if (!target || target.deleted_at) return err(404, "parent_not_found")
+  }
+  const children = new Map<string, string[]>()
+  for (const row of rows) if (row.parent) children.set(row.parent, [...children.get(row.parent) ?? [], row.id])
+  const subtree = new Set<string>()
+  const collect = (at: string) => {
+    if (subtree.has(at)) return err(409, "reparent_cycle")
+    subtree.add(at)
+    for (const child of children.get(at) ?? []) collect(child)
+  }
+  collect(id)
+  if (parentId !== null && subtree.has(parentId)) return err(409, "reparent_cycle")
+  const parent = new Map(rows.map((row) => [row.id, row.parent]))
+  parent.set(id, parentId)
+  for (const node of subtree) {
+    const seen = new Set<string>()
+    let at: string | null = node, depth = -1
+    while (at !== null) {
+      if (seen.has(at)) return err(409, "reparent_cycle")
+      seen.add(at)
+      depth++
+      if (depth > 8) return err(409, "org_depth")
+      const row = byId.get(at)
+      if (!row) return err(409, "org_depth")
+      at = parent.get(at) ?? null
+    }
+  }
+  return { subtree: [...subtree], previousParent: moved.parent ?? null }
+}
+
+/** Cheap, capability-first target checks shared by the lifecycle routes. The serialized transaction repeats them. */
+const platformManage = async (actor: string, permission: string, c: Reader) => {
+  if (!await platformCapability(actor, permission, c)) return err(403, "forbidden")
+}
+const ownerInvariantTarget = async (c: Reader, id: string) => {
+  const pin = await platformOrgId(c)
+  if (!pin) return false
+  return !!(await c.query(`select 1 from member m join "user" u on u.id=m."userId"
+    where m."organizationId"=$1 and m."userId"=$2 and 'platform_owner'=any(string_to_array(m.role,','))
+      and u.deleted_at is null and (not coalesce(u.banned,false) or u."banExpires"<=clock_timestamp())
+      and (exists(select 1 from passkey p where p."userId"=u.id) or
+        (u."twoFactorEnabled" is true and (select count(*) from "twoFactor" t where t."userId"=u.id)=1
+          and (select t.verified from "twoFactor" t where t."userId"=u.id limit 1) is true
+          and exists(select 1 from account a where a."userId"=u.id and a."providerId"='credential' and a."accountId"=u.id and a.password is not null and a.password<>'')))
+    limit 1`, [pin, id])).rowCount
+}
+const checkUserLifecycle = async (c: Reader, actor: string, id: string, deleting: boolean) => {
+  await platformManage(actor, "auth:user:manage", c)
+  const target = (await c.query<{ deleted_at: Date | null }>(`select deleted_at from "user" where id=$1`, [id])).rows[0]
+  if (!target) return err(404, "not_found")
+  if (deleting && target.deleted_at) return err(409, "already_deleted")
+  if (!deleting && !target.deleted_at) return err(409, "not_deleted")
+  if (deleting) {
+    const staffRole = (await pinnedRole(c,id))?.role ?? ""
+    if (await ownerInvariantTarget(c, id)) return err(409, "owner_invariant")
+    if (actor === id || hasStaffRole(staffRole)) return err(403, "protected_user")
+  }
+}
+const checkOrgLifecycle = async (c: Reader, actor: string, id: string, deleting: boolean) => {
+  await platformManage(actor, "auth:org:manage", c)
+  if (id === await platformOrgId(c)) return err(403, "pinned_org")
+  const target = (await c.query<{ parent: string | null; parent_deleted: boolean; deleted_at: Date | null }>(`select o."parentId" parent,p.deleted_at is not null parent_deleted,o.deleted_at
+    from organization o left join organization p on p.id=o."parentId" where o.id=$1`, [id])).rows[0]
+  if (!target) return err(404, "not_found")
+  if (deleting && target.deleted_at) return err(409, "already_deleted")
+  if (!deleting && !target.deleted_at) return err(409, "not_deleted")
+  if (deleting && (await c.query(`select 1 from organization where "parentId"=$1 limit 1`, [id])).rowCount) return err(409, "org_has_children")
+  if (!deleting && target.parent_deleted) return err(409, "parent_deleted")
+}
 
 export async function engine(r: Request) {
   const cookies: string[] = []
@@ -950,6 +1034,60 @@ export async function engine(r: Request) {
           .catch(() => console.error("Owner alert failed"))
         return reply({ok:true})
       }
+      if (p[0] === "users" && p.length === 3 && ["delete","restore"].includes(p[2] ?? "") && r.method === "POST") {
+        const [,id,action] = p, actor = s.userId, deleting = action === "delete"
+        if (!id || !ID.test(id) || Object.keys(b).some((k) => !["method","code"].includes(k))) return err(400,"invalid_request")
+        await readSnapshot((c) => checkUserLifecycle(c, actor, id, deleting))
+        const verify = await stepUp(actor,s.id,"auth:user:manage",b.method,b.code)
+        return transaction(async (c) => {
+          await verify(c)
+          await checkUserLifecycle(c, actor, id, deleting)
+          if (deleting) {
+            await c.query(`update "oauthRefreshToken" set revoked=clock_timestamp() where "userId"=$1 and revoked is null`, [id])
+            await c.query(`update "oauthAccessToken" set revoked=clock_timestamp() where "userId"=$1 and revoked is null`, [id])
+            await c.query(`delete from session where "userId"=$1`, [id])
+            await c.query(`update "user" set deleted_at=clock_timestamp(),"updatedAt"=now() where id=$1`, [id])
+          } else {
+            await c.query(`update "user" set deleted_at=null,"updatedAt"=now() where id=$1`, [id])
+          }
+          await writeAudit(c, `user:${actor}`, deleting ? "user.deleted" : "user.restored", { userId: id })
+          return reply({ ok:true })
+        })
+      }
+      if (p[0] === "orgs" && p.length === 3 && ["delete","restore"].includes(p[2] ?? "") && r.method === "POST") {
+        const [,id,action] = p, actor = s.userId, deleting = action === "delete"
+        if (!id || !ID.test(id) || Object.keys(b).some((k) => !["method","code"].includes(k))) return err(400,"invalid_request")
+        await readSnapshot((c) => checkOrgLifecycle(c, actor, id, deleting))
+        const verify = await stepUp(actor,s.id,"auth:org:manage",b.method,b.code)
+        return transaction(async (c) => {
+          await verify(c)
+          await checkOrgLifecycle(c, actor, id, deleting)
+          await c.query(`update organization set deleted_at=${deleting ? "clock_timestamp()" : "null"} where id=$1`, [id])
+          await writeAudit(c, `user:${actor}`, deleting ? "org.deleted" : "org.restored", { orgId: id })
+          return reply({ ok:true })
+        })
+      }
+      if (p[0] === "orgs" && p.length === 3 && p[2] === "reparent" && r.method === "POST") {
+        const [,id] = p, actor = s.userId
+        if (!id || !ID.test(id) || Object.keys(b).some((k) => !["parent_id","method","code"].includes(k))
+          || (b.parent_id !== null && (typeof b.parent_id !== "string" || !ID.test(b.parent_id)))) return err(400,"invalid_request")
+        const parentId = b.parent_id as string | null
+        await readSnapshot(async (c) => {
+          await platformManage(actor, "auth:org:manage", c)
+          if (id === await platformOrgId(c)) return err(403, "pinned_org")
+          await checkReparent(c, id, parentId)
+        })
+        const verify = await stepUp(actor,s.id,"auth:org:manage",b.method,b.code)
+        return transaction(async (c) => {
+          await verify(c)
+          await platformManage(actor, "auth:org:manage", c)
+          if (id === await platformOrgId(c)) return err(403, "pinned_org")
+          const checked = await checkReparent(c, id, parentId)
+          await c.query(`update organization set "parentId"=$2 where id=$1`, [id,parentId])
+          await writeAudit(c, `user:${actor}`, "org.reparented", { orgId:id, previousParentId:checked.previousParent, parentId, affects_descendants:true })
+          return reply({ ok:true, subtree: checked.subtree })
+        })
+      }
       if ((p[0] === "users" || p[0] === "orgs") && p.length <= 2) {
         const isUser = p[0] === "users", id = p[1], actor = s.userId
         if (id && !ID.test(id)) return err(400,"invalid_id")
@@ -957,12 +1095,14 @@ export async function engine(r: Request) {
           if (!await platformCapability(actor,isUser ? "auth:user:read" : "auth:org:read",c)) return err(403,"forbidden")
           const q = (u.searchParams.get("q") ?? "").trim().slice(0,100), after = u.searchParams.get("after") ?? ""
           if (after && !ID.test(after)) return err(400,"invalid_cursor")
-          const fields = isUser ? `id,name,email,(coalesce(banned,false) and ("banExpires" is null or "banExpires">now())) suspended`
-            : `id,name,slug,kind,status,"parentId" parent_id`
+          const fields = isUser ? `id,name,email,deleted_at,(coalesce(banned,false) and ("banExpires" is null or "banExpires">now())) suspended`
+            : `id,name,slug,kind,status,deleted_at,"parentId" parent_id`
           const table = isUser ? `"user"` : `organization`
+          const deleted = u.searchParams.get("deleted")
+          if (deleted !== null && deleted !== "true") return err(400,"invalid_filter")
           if (!id) {
             const search = isUser ? "email" : "slug"
-            const rows = (await c.query(`select ${fields} from ${table} where id>$1 and
+            const rows = (await c.query(`select ${fields} from ${table} where id>$1 and ${deleted === "true" ? "true" : "deleted_at is null"} and
               (strpos(lower(name),lower($2))>0 or strpos(lower(${search}),lower($2))>0) order by id limit 51`,[after,q])).rows
             return reply({ items: rows.slice(0,50), next: rows.length>50 ? rows[49]!.id : null })
           }
