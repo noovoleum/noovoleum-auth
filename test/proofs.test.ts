@@ -10372,6 +10372,13 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     expect(rows.length).toBeGreaterThan(0)
     expect(rows.at(-1)).toMatchObject({ class: "audit", type: "org.ceiling.updated", subject: `org:${orgId}` })
     expect(rows.at(-1)!.org_path).toContain(orgId)
+    const contractRows = await q<{ type: string; subject: string; subject_version: string; data: Record<string, any> }>(
+      `select type,subject,subject_version::text,data from event_outbox where class='contract' and org_path @> array[$1]::text[] order by at,event_id`, [orgId])
+    expect(contractRows.some((r) => r.type === "membership.added" && r.subject.startsWith(`membership:${orgId}/`))).toBe(true)
+    const ceilingEvent = contractRows.findLast((r) => r.type === "org.ceiling.updated")
+    expect(ceilingEvent).toMatchObject({ subject: `org:${orgId}` })
+    expect(ceilingEvent!.data.permissions).toMatchObject({ "nexus:box": ["read"] })
+    expect(Number(ceilingEvent!.subject_version)).toBeGreaterThan(0)
   })
 
   test("stdout sink writes one JSON line per sequenced event and advances its lease-fenced cursor", async () => {

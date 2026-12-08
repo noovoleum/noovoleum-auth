@@ -21,6 +21,7 @@ const AUDIT_KEYS = new Set([
   "org_id", "user_id", "app", "permission", "permissions", "role", "roles", "previous_role", "previous_roles", "previous_status", "status",
   "key", "before", "after", "request_id", "alg", "kid", "scope", "rows", "error", "hash", "unchanged", "added", "removed", "restored", "restores",
   "custom_permissions", "approval_id", "risk", "audit_ids", "truncated", "table", "operation", "row_id", "audit_event_id", "version", "via", "actions",
+  "affects_descendants", "session_id", "parent_id",
 ])
 const APPROVAL_KEYS = new Set(["approval_id", "org_id", "app", "permission", "risk", "status", "change_id"])
 

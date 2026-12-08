@@ -409,6 +409,7 @@ const AUDIT_TRIGGERS = `
   create or replace function noov_audit() returns trigger language plpgsql as $$
   declare a text := coalesce(current_setting('noov.actor', true), '');
   declare j jsonb; rid text; audit_id bigint; subj text; opath text[]; orgref text;
+  declare ctype text; csubject text; cdata jsonb; cversion bigint; perms jsonb;
   begin
     if a = '' and TG_ARGV[0] = 'privileged' then raise exception 'unattributed write to %', TG_TABLE_NAME; end if;
     j := case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end;
@@ -429,6 +430,54 @@ const AUDIT_TRIGGERS = `
     insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
       values ('audit', 'audit.' || TG_TABLE_NAME || '.' || lower(TG_OP), 1, subj, 1, opath,
         jsonb_build_object('table', TG_TABLE_NAME, 'operation', lower(TG_OP), 'row_id', rid, 'audit_event_id', audit_id));
+
+    -- CONTRACT §9 contract-class events are hints produced by the same row transaction. Delivery and recipient
+    -- filtering are sink concerns; the row carries only ids and authorization-shaped data, never row content.
+    ctype := null; csubject := null; cdata := null;
+    if TG_TABLE_NAME = 'member' then
+      ctype := case TG_OP when 'INSERT' then 'membership.added' when 'DELETE' then 'membership.removed'
+        else case when (to_jsonb(OLD)->>'role') is distinct from (to_jsonb(NEW)->>'role') then 'membership.changed' end end;
+      csubject := 'membership:' || orgref || '/' || (j->>'userId');
+      cdata := jsonb_build_object('org_id', orgref, 'user_id', j->>'userId', 'role', j->>'role');
+    elsif TG_TABLE_NAME = 'organizationRole' then
+      ctype := 'role.updated';
+      csubject := 'role:' || orgref || '/' || coalesce(nullif(j->>'role', ''), rid, 'unknown');
+      cdata := jsonb_build_object('org_id', orgref, 'role', j->>'role', 'permission', coalesce(j->'permission', '{}'::jsonb));
+    elsif TG_TABLE_NAME = 'acl_org_ceiling' then
+      ctype := 'org.ceiling.updated';
+      csubject := 'org:' || orgref;
+      select jsonb_object_agg(resource, actions) into perms from (
+        select resource, array_agg(action order by action) actions from public.acl_org_ceiling
+        where org_id = orgref group by resource
+      ) ceiling_rows;
+      cdata := jsonb_build_object('org_id', orgref, 'permissions', coalesce(perms, '{}'::jsonb));
+    elsif TG_TABLE_NAME = 'organization' and TG_OP = 'UPDATE' then
+      if (to_jsonb(OLD)->>'parentId') is distinct from (to_jsonb(NEW)->>'parentId') then
+        ctype := 'org.reparented';
+        cdata := jsonb_build_object('org_id', orgref, 'affects_descendants', true);
+      elsif (to_jsonb(OLD)->>'status') is distinct from (to_jsonb(NEW)->>'status') then
+        ctype := 'org.status_changed';
+        cdata := jsonb_build_object('org_id', orgref, 'status', j->>'status', 'previous_status', to_jsonb(OLD)->>'status', 'affects_descendants', true);
+      end if;
+      csubject := 'org:' || orgref;
+    elsif TG_TABLE_NAME = 'session' and TG_OP = 'DELETE' then
+      ctype := 'session.ended';
+      csubject := 'session:' || rid;
+      cdata := jsonb_build_object('session_id', rid, 'user_id', j->>'userId');
+    elsif TG_TABLE_NAME = 'user' and (TG_OP = 'DELETE' or (TG_OP = 'UPDATE' and not coalesce((to_jsonb(OLD)->>'banned')::boolean, false) and coalesce((to_jsonb(NEW)->>'banned')::boolean, false))) then
+      ctype := 'user.deactivated';
+      csubject := 'user:' || rid;
+      cdata := jsonb_build_object('user_id', rid);
+    end if;
+
+    if ctype is not null then
+      select counter.next_seq + 1 + (
+        select count(*) from public.event_outbox pending
+        where pending.class = 'contract' and pending.subject = csubject and pending.seq is null
+      ) into cversion from public.outbox_counter counter where counter.one;
+      insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
+        values ('contract', ctype, 1, csubject, cversion, opath, cdata);
+    end if;
     return null;
   end $$;
   -- m4: user.role / banned are the root privileges; their changes must be attributed.
