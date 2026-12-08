@@ -407,6 +407,10 @@ the issuer is identical everywhere.
    on the Applications page (re-pointing the app's client binding and dropping old-audience bindings
    for its agent clients; already-minted access tokens stay valid until they expire (default 5 min). The
    audience is not part of the PUT body.
+   Every `PATCH` on an application validates the static body shape after the `auth:app:manage` capability
+   check and before step-up, so a malformed request never debits the shared step-up attempt counter: those
+   refusals answer `400` (`invalid_request`, `invalid_url`, `invalid_redirects`, `invalid_audience`,
+   `invalid_display_name`, `invalid_scopes`, `unsafe_registry`) and consume no proof.
    Creating or changing a client/app binding MUST validate that the app's audience is exactly the
    client's linked OAuth resource and that the binding is unique; mismatches fail before activation.
 3. **Concurrency.**

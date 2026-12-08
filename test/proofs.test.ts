@@ -2508,11 +2508,11 @@ describe("P16 engine vertical slices", () => {
       expect(listValue(shape.postLogoutRedirectUris)).toEqual(redirects.map(u=>new URL("/apps/",u).toString()))
     }
     const originalShape = await clientShape()
-    expect((await call(admin,"/apps/engineapp","PATCH",{redirects:["http://bad.test/cb"]})).status).toBe(400)
+    { const r = await call(admin,"/apps/engineapp","PATCH",{redirects:["http://bad.test/cb"]}); expect([r.status,(await r.json()).code]).toEqual([400,"invalid_redirects"]) }
     expect(await clientShape()).toEqual(originalShape)
     // V-D: reject unsafe sources at registration/PATCH time, not only when pulled.
     for(const registry_url of ["http://registry.test/.well-known/permissions.json",REG_SOURCE+"?q=1",REG_SOURCE+"#frag",REG_SOURCE.replace("registry.test", "user@registry.test"),REG_SOURCE.replace("permissions.json","other.json"),"https://unpinned.test/.well-known/permissions.json"])
-      expect((await call(admin,"/apps/engineapp","PATCH",{registry_url})).status).toBe(400)
+      { const r = await call(admin,"/apps/engineapp","PATCH",{registry_url}); expect([r.status,(await r.json()).code]).toEqual([400,"unsafe_registry"]) } // shape refusals precede step-up (R-appaud-r2 N2)
     { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/engineapp","PATCH",{registry_url:REG_SOURCE,...op.proof}) }
     const manifest={manifest_version:1,display_name:"Engine",permissions:{box:{actions:["read","write"]}}}
     const pullHash = async () => {
@@ -2563,8 +2563,8 @@ describe("P16 engine vertical slices", () => {
     creds.secret=rotated.client_secret
     expect((await m2m()).status).toBe(200)
     // The audience is editable since AUTH-42 ("app audience edit" proves the valid path); an issuer-origin one stays refused.
-    expect((await call(admin,"/apps/engineapp","PATCH",{audience:ORIGIN})).status).toBe(400)
-    expect((await call(admin,"/apps/engineapp","PATCH",{registry_url:"https://169.254.169.254/.well-known/permissions.json"})).status).toBe(400)
+    { const r = await call(admin,"/apps/engineapp","PATCH",{audience:ORIGIN}); expect([r.status,(await r.json()).code]).toEqual([400,"invalid_audience"]) }
+    { const r = await call(admin,"/apps/engineapp","PATCH",{registry_url:"https://169.254.169.254/.well-known/permissions.json"}); expect([r.status,(await r.json()).code]).toEqual([400,"unsafe_registry"]) }
     { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/engineapp","PATCH",{disabled:true,...op.proof}) }
     expect((await m2m()).status).toBe(401)
     { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/engineapp","PATCH",{disabled:false,...op.proof}) }
