@@ -260,12 +260,24 @@ Auth, oauth-provider or `/v1` route has no mapping.
   pluggable sinks configured by `AUDIT_SINKS` (`stdout` best-effort default, `otlp` for Maple/SIEM
   collectors, `webhook` for CONTRACT §9-signed SIEM webhooks), with no sampling for audit records.
   `OUTBOX_WORKER` defaults to `on`; `off` is a proof/development control that stops the in-process
-  sequencer and sink loop so tests can invoke single passes explicitly.
-  Consumers read `seq > cursor`, ack only a contiguous prefix, and advance their `(epoch, seq)` cursor
-  with compare-and-set on both previous cursor and lease token. OTLP partial or permanent rejections
-  persist a hold row until an operator records an audited `sink.reconciled` event; collector ACKs are
-  labelled `hop accepted` unless the pipeline is tested for `durable collector ingest`. Lag over
-  10 minutes or a stopped sink triggers an out-of-band watchdog alert.
+  sequencer and per-sink loops so tests can invoke single passes explicitly.
+  Consumers read `seq > cursor`, pin a retry batch's upper `seq` in `pending_last_seq` until it is
+  acknowledged or held, ack only a contiguous prefix, and advance their `(epoch, seq)` cursor with
+  compare-and-set on both previous cursor and lease token. Retryable OTLP failures write `retry_count`
+  and `next_retry_at`; the next pass inside that window sends nothing. Backoff is exponential with
+  jitter, capped at 10 seconds, and any timing combination whose worst-case pass can exceed half of
+  the 60 second cursor lease is refused. The `otlp` sink posts JSON OTLP/HTTP
+  log batches to `<OTLP_ENDPOINT>/v1/logs`; `OTLP_ENDPOINT` is the collector's absolute http(s) base
+  URL (no credentials, query or fragment) and `OTLP_HEADERS` is an optional comma-separated
+  `name=value` list for collector authorization or tenancy headers. Header values are secrets and are
+  never logged or written to audit detail. `stdout` acknowledges a batch only after the local stream
+  write completes. OTLP partial or permanent rejections persist a hold row until an operator runs
+  `cli audit sink-reconciled <sink> <epoch> <first-seq> <last-seq>`, which writes the audited
+  `sink.reconciled` event and reconciles the hold in the same transaction; the held batch is never
+  resent. The sink reports the server-side acknowledgement label `collector hop accepted`; a System
+  page row may show `durable collector ingest` only after the collector pipeline is configured and
+  tested to persist before ACK. The current System read model has no sink-state seam, so the Audit-page
+  lane owns that UI. Lag over 10 minutes or a stopped sink triggers an out-of-band watchdog alert.
 - **Retention (`APPROVALS.md` §8.3):** 400 days in the database for audit evidence, with monthly NDJSON
   archives to R2 (object lock, 5 years), checksum-verified before purge. In addition, an hourly archiver
   writes newly sequenced `event_outbox` rows to R2 (object lock) and verifies readback; hot outbox spool

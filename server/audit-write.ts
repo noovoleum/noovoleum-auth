@@ -85,6 +85,7 @@ const fields = {
   "key_rotation.failed": { requestId: id, alg: identifier, error: identifier },
   "audit.pii_erased": { userId: id, scope: (v: unknown) => v === "unlinked_email" ? v : undefined, auditIds: idList, rows: count, truncated: bool },
   "audit.split": { rows: count },
+  "sink.reconciled": { sink: identifier, epoch: identifier, firstSeq: count, lastSeq: count },
 } satisfies Record<string, Record<string, Field>>
 export type AuditEvent = keyof typeof fields
 
