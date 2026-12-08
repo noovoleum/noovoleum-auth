@@ -10516,6 +10516,7 @@ describe("app audience edit", () => {
       await cli("ceiling", "noovoleum", savedCeiling).catch(() => {})
     }
   }, 90_000)
+})
 
 describe("f6 soft delete and re-parent", () => {
   const hex = randomBytes(5).toString("hex")
