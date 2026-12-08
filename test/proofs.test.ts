@@ -3210,7 +3210,7 @@ describe("f3e-2 key rotation request: owner-materialised console rotation", () =
   const host = new URL(ORIGIN).host
   const outcome = async (r: Response) => [r.status, (await r.json()).code] as const
   const rowsFor = (id: string) => q<{ id: string; requester: string; alg: string; state: string; step_up_proof: string; done_at: string | null; failed_at: string | null; error: string | null; kid: string | null }>(`select * from key_rotation_request where id=$1`, [id])
-  let operatorEmail = "", operatorId = "", auditorEmail = "", auditorId = "", outsiderEmail = "", outsiderId = ""
+  let operatorEmail = "", operatorId = "", auditorEmail = "", auditorId = "", outsiderEmail = "", outsiderId = "", orgOnlyId = ""
   let jar: Jar = {}, auditorJar: Jar = {}, outsiderJar: Jar = {}, totpSecret = ""
   let ceiling: { resource: string; action: string }[] = []
   beforeAll(async () => {
@@ -3240,7 +3240,7 @@ describe("f3e-2 key rotation request: owner-materialised console rotation", () =
   afterAll(async () => {
     const pin = await ORG("noovoleum")
     await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)]))))
-    await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [pin, [operatorId, auditorId]])
+    await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [pin, [operatorId, auditorId, orgOnlyId]])
     await qa(`update "user" set "twoFactorEnabled"=false where id=$1`, [operatorId])
     await q(`delete from "twoFactor" where "userId"=$1`, [operatorId])
     await q(`delete from verification where identifier=any($1::text[]) or starts_with(identifier,$2) or starts_with(identifier,$3)`,
@@ -3427,7 +3427,11 @@ describe("f3e-2 key rotation request: owner-materialised console rotation", () =
       // auth:org:manage on its own (PR #98): under an org-only ceiling a fresh session of the operator is still mailed a code.
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["read", "manage"] }))
       try {
-        const fresh = await signIn(host, operatorEmail) // a fresh session: one code per session and purpose every 30 seconds
+        // An operator without an authenticator: a fresh sign-in needs no second factor, and a new user has no send history.
+        const orgOnlyEmail = `f3e2-org-${randomUUID().slice(0, 8)}@noov.test`
+        orgOnlyId = await cli("user", orgOnlyEmail, "Org Only Operator")
+        await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_security',now())`, [randomUUID(), await ORG("noovoleum"), orgOnlyId])
+        const fresh = await signIn(host, orgOnlyEmail)
         const mailed = await req(host, "/v1/step-up/email-code", { jar: fresh, method: "POST", headers: { ...json(0), origin: ORIGIN } })
         expect(mailed.status).toBe(200)
       } finally { await cli("ceiling", "noovoleum", JSON.stringify({ "auth:system": ["read", "manage"] })) }
