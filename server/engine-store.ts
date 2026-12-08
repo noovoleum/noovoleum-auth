@@ -47,6 +47,10 @@ export async function migrateEngine(c: Reader = pool) {
   await c.query("set constraints all immediate")
   await c.query(`
     select set_config('noov.actor','system:migration',true), set_config('noov.op','db.migrate',true);
+    alter table organization add column if not exists deleted_at timestamptz;
+    alter table "user" add column if not exists deleted_at timestamptz;
+    alter table acl_audit add column if not exists org_path text[];
+    create index if not exists acl_audit_org_path_idx on acl_audit using gin (org_path);
     alter table acl_app add column if not exists launch_url text;
     alter table acl_app add column if not exists registry_url text;
     alter table acl_app add column if not exists registry_hash text;
@@ -115,7 +119,7 @@ export async function migrateEngine(c: Reader = pool) {
     create or replace function noov_session_active_user() returns trigger language plpgsql as $$
     begin
       if not exists(select 1 from "user" where id=NEW."userId" and
-        (not coalesce(banned,false) or "banExpires"<=clock_timestamp())) then
+        deleted_at is null and (not coalesce(banned,false) or "banExpires"<=clock_timestamp())) then
         raise exception 'inactive session subject';
       end if;
       return NEW;
@@ -135,6 +139,7 @@ export async function migrateEngine(c: Reader = pool) {
     create or replace function noov_count_platform_owners(pin text, out owners int, out usable int)
       language sql stable security definer set search_path = pg_catalog, public, pg_temp as $$
       select count(distinct m."userId")::int, count(distinct case when
+        u.deleted_at is null and
         (not coalesce(u.banned,false) or u."banExpires"<=clock_timestamp()) and
         (exists(select 1 from public.passkey p where p."userId"=u.id) or
           (u."twoFactorEnabled" is true
@@ -184,7 +189,7 @@ export async function migrateEngine(c: Reader = pool) {
     drop trigger if exists noov_owner_invariant on member;
     create constraint trigger noov_owner_invariant after insert or delete or update of "organizationId","userId",role on member deferrable initially deferred for each row execute function noov_assert_platform_owners();
     drop trigger if exists noov_owner_invariant on "user";
-    create constraint trigger noov_owner_invariant after insert or delete or update of id,banned,"banExpires","twoFactorEnabled" on "user" deferrable initially deferred for each row execute function noov_assert_platform_owners();
+    create constraint trigger noov_owner_invariant after insert or delete or update of id,banned,"banExpires","twoFactorEnabled",deleted_at on "user" deferrable initially deferred for each row execute function noov_assert_platform_owners();
     drop trigger if exists noov_owner_invariant on passkey;
     create constraint trigger noov_owner_invariant after insert or delete or update of "userId" on passkey deferrable initially deferred for each row execute function noov_assert_platform_owners();
     drop trigger if exists noov_owner_invariant on "twoFactor";

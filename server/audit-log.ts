@@ -146,7 +146,7 @@ function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
     values.push(value)
     sql.push(expression(values.length))
   }
-  if (orgId) add((n) => `a.detail->>'orgId' = $${n}`, orgId)
+  if (orgId) add((n) => `(coalesce(a.org_path @> array[$${n}]::text[], false) or (a.org_path is null and a.detail->>'orgId' = $${n}))`, orgId)
   if (f.from) add((n) => `a.at >= $${n}::timestamptz`, f.from)
   if (f.to) add((n) => `a.at ${f.toExclusive ? "<" : "<="} $${n}::timestamptz`, f.to)
   if (f.actor) add((n) => pii ? `(a.actor = $${n} or author.pii->>'email' = $${n} or author.pii->>'ip' = $${n})` : `a.actor = $${n}`, f.actor)

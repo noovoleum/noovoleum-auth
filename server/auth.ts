@@ -216,7 +216,7 @@ export const auth = betterAuth({
   // Better Auth requires verified matching emails on both sides. Do not trust a provider by name.
   // allowUnlinkingAll: its last-account rule only counts accounts; server/signin-lock.ts counts passkeys and the email code in the delete's own transaction.
   account: { accountLinking: { requireLocalEmailVerified: true, allowUnlinkingAll: true } },
-  user: { async validateUserInfo({ user, source }) {
+  user: { additionalFields: { deletedAt: { type: "date", required: false, input: false, fieldName: "deleted_at" } }, async validateUserInfo({ user, source }) {
     if (source.action === "create-user") {
       // A first login through the staff IdP creates the account only for an address the IdP asserts as verified. Better Auth
       // writes the user and the link row before it refuses an unverified address (oauth2/link-account.mjs:317-370), and the
@@ -295,6 +295,7 @@ export const auth = betterAuth({
           parentId: { type: "string", required: false, input: false, references: { model: "organization", field: "id" } },
           kind: { type: "string", required: false, input: false, defaultValue: "partner" },
           status: { type: "string", required: false, input: false, defaultValue: "active" },
+          deletedAt: { type: "date", required: false, input: false, fieldName: "deleted_at" },
         } },
         organizationRole: { additionalFields: { appliesToDescendants: { type: "boolean", required: false, input: false, defaultValue: false } } },
       },
