@@ -10433,4 +10433,37 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     await flush()
     expect((await q(`select seq from event_outbox where event_id=$1`, [id]))[0]!.seq).not.toBeNull()
   })
+
+  test("A1 measurements: sequencer batch rate and PostgreSQL transaction_timeout bound", async () => {
+    const [version] = await q<{ server_version: string }>(`show server_version`)
+    const rowsToAdd = 3000
+    await q(`insert into event_outbox(class,type,schema,subject,subject_version,org_path,data)
+      select 'audit','measure.sequence',1,'measure:' || g,1,'{}','{}' from generate_series(1,$1::int) g`, [rowsToAdd])
+    const started = performance.now()
+    let assigned = 0, batches = 0, largest = 0
+    for (;;) {
+      const [r] = await q<{ assigned: number }>(`select * from noov_outbox_assign_seq(1000)`)
+      if (!r?.assigned) break
+      assigned += r.assigned; batches += 1; largest = Math.max(largest, r.assigned)
+    }
+    const elapsedMs = performance.now() - started
+    const rate = Math.round(assigned / Math.max(elapsedMs / 1000, 0.001))
+    console.log(`MEASURE sequencer postgres=${version.server_version} rows=${assigned} batches=${batches} largest_batch=${largest} elapsed_ms=${elapsedMs.toFixed(1)} events_per_second=${rate} ceiling_events_per_second=1000`)
+    expect(assigned).toBeGreaterThanOrEqual(rowsToAdd)
+    expect(largest).toBeLessThanOrEqual(1000)
+
+    const client = await db.connect()
+    try {
+      await client.query(`set transaction_timeout = '500ms'`)
+      await client.query("begin")
+      const timeoutStarted = performance.now()
+      await expect(client.query(`select pg_sleep(2)`)).rejects.toThrow(/timeout|terminating connection|canceling statement/i)
+      const timeoutMs = performance.now() - timeoutStarted
+      console.log(`MEASURE transaction_timeout postgres=${version.server_version} setting_ms=500 observed_ms=${timeoutMs.toFixed(1)}`)
+      expect(timeoutMs).toBeLessThan(1500)
+    } finally {
+      await client.query("rollback").catch(() => {})
+      client.release()
+    }
+  }, 30_000)
 })
