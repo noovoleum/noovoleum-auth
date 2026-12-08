@@ -3423,6 +3423,14 @@ describe("f3e-2 key rotation request: owner-materialised console rotation", () =
       expect(sent.status).toBe(200)
       const code = /code is (\d{6})\./.exec(mail.findLast((m) => m.to === operatorEmail)?.text ?? "")?.[1]
       expect(code).toMatch(/^\d{6}$/)
+      // The organization delete, restore and re-parent routes accept the email factor too, so the admission must know
+      // auth:org:manage on its own (PR #98): under an org-only ceiling a fresh session of the operator is still mailed a code.
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["read", "manage"] }))
+      try {
+        const fresh = await signIn(host, operatorEmail) // a fresh session: one code per session and purpose every 30 seconds
+        const mailed = await req(host, "/v1/step-up/email-code", { jar: fresh, method: "POST", headers: { ...json(0), origin: ORIGIN } })
+        expect(mailed.status).toBe(200)
+      } finally { await cli("ceiling", "noovoleum", JSON.stringify({ "auth:system": ["read", "manage"] })) }
 
       const created = await req(host, "/v1/engine/system/key-rotation-requests", { jar, method: "POST", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ alg: "RS256", method: "email", code }) })
       expect(created.status).toBe(201)
@@ -10177,7 +10185,6 @@ describe("f6 soft delete and re-parent", () => {
     return secret
   }
   let operatorJar: Jar, operatorTwoJar: Jar, operatorSecret = "", operatorTwoSecret = "", operatorId = "", operatorTwoId = "", keeperId = "", pin = "", savedCeiling: {resource:string;action:string}[] = []
-  const describeCeiling = JSON.stringify({ "auth:org": ["read", "manage"], "auth:user": ["read", "manage"], "auth:session": ["read", "revoke"], "auth:platform": ["read"] })
   const ceilingJson = (rows: {resource:string;action:string}[]) => JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.resource)).map(([resource, rs]) => [resource, rs!.map((r) => r.action)])))
   const act = (path: string, body: Record<string, unknown>, jar: Jar = operatorJar) => req(host(), path, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
   const step = async (extra: Record<string, unknown> = {}) => ({ method: "totp", code: await fresh(operatorSecret), ...extra })
@@ -10203,7 +10210,7 @@ describe("f6 soft delete and re-parent", () => {
     operatorTwoId = await cli("user", emails.operatorTwo, "Budi Operator")
     await cli("member", "noovoleum", emails.operator, "platform_admin")
     await cli("member", "noovoleum", emails.operatorTwo, "platform_admin")
-    await cli("ceiling", "noovoleum", describeCeiling)
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["read", "manage"], "auth:user": ["read", "manage"], "auth:session": ["read", "revoke"], "auth:platform": ["read"] }))
     operatorJar = await signIn(host(), emails.operator)
     operatorSecret = await enrol(operatorJar)
     operatorTwoJar = await signIn(host(), emails.operatorTwo)
@@ -10349,14 +10356,4 @@ describe("f6 soft delete and re-parent", () => {
     const replayParent = await cli("org", `f6-replay-parent-${hex}`, "Bangchak Replay", emails.newAdmin)
     expect(await outcome(await act(`/v1/engine/orgs/${orgId}/reparent`, { parent_id: replayParent }))).toEqual([403, "step_up_required"])
   }, 120_000)
-
-  test("f6 soft delete and re-parent: an operator whose only effective permission is auth:org:manage can be mailed a confirmation code", async () => {
-    // The organization routes accept the email factor, so the code-request admission must know auth:org:manage on its own.
-    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["read", "manage"] }))
-    try {
-      const jar = await signIn(host(), emails.operator) // a fresh session: one code per session and purpose every 30 seconds
-      const mailed = await req(host(), "/v1/step-up/email-code", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN } })
-      expect(mailed.status).toBe(200)
-    } finally { await cli("ceiling", "noovoleum", describeCeiling) }
-  })
 })
