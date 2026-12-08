@@ -23,9 +23,13 @@ const instant = (v: unknown) => text(v) && /^\d{4}-\d{2}-\d{2}T\d\d:\d\d:\d\d(?:
 const status = (v: unknown) => v === "active" || v === "suspended" || v === "pending" || v === "removed" ? v : undefined
 /** An address in a URL after decoding: any '@' in the query (keys or values, %40 included), or an email-shaped path
  *  segment (local@domain.tld). '/users/@me' stays valid; '/users/devi@example.com' and '?email=devi%40example.com' do not. */
-const decoded = (s: string) => { try { return decodeURIComponent(s.replace(/\+/g, " ")) } catch { return "@" } } // undecodable: refuse
-export const addressInUrl = (u: URL) => decoded(u.search).includes("@")
-  || u.pathname.split("/").some((seg) => /^[^@]+@[^@]+\.[^@]+$/.test(decoded(seg).trim()))
+const decoded = (s: string) => { try { return decodeURIComponent(s.replace(/\+/g, " ")) } catch { return null } }
+/** Undecodable input counts as an address: a malformed escape must never let one through. */
+export const addressInUrl = (u: URL) => {
+  const query = decoded(u.search)
+  if (query === null || query.includes("@")) return true
+  return u.pathname.split("/").some((seg) => { const d = decoded(seg); return d === null || /^[^@]+@[^@]+\.[^@]+$/.test(d.trim()) })
+}
 const url = (v: unknown) => {
   if (!text(v) || v.length > 2048 || v.includes("#")) return undefined
   try {
