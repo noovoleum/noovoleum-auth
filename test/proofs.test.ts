@@ -4975,6 +4975,8 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
           await pastCooldown(id)
           expect((await send(who, { purpose: "enroll" })).status).toBe(200)
           expect((await auth("/two-factor/enable", {}, who, { "x-auth-enroll-code": mailedTo(email) })).status).toBe(200)
+          // The shadow release still refuses: the connection is set aside after the response, so wait as above.
+          for (let left = 0; left < 250 && (await enrolLocks(id)).length; left++) await Bun.sleep(20)
           expect(await enrolLocks(id)).toEqual([])
         }
       })
