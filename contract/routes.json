@@ -901,6 +901,21 @@
   },
   {
     "method": "POST",
+    "path": "/v1/engine/orgs/:id/delete",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/orgs/:id/reparent",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/orgs/:id/restore",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
     "path": "/v1/engine/orgs/:org/members",
     "class": "public-v1"
   },
@@ -1010,8 +1025,18 @@
     "class": "public-v1"
   },
   {
+    "method": "POST",
+    "path": "/v1/engine/users/:id/delete",
+    "class": "public-v1"
+  },
+  {
     "method": "PATCH",
     "path": "/v1/engine/users/:id/developer",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/users/:id/restore",
     "class": "public-v1"
   },
   {

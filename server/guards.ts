@@ -674,6 +674,10 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
 })
 
 export const beforeHook = createAuthMiddleware(async (ctx) => {
+  if (ctx.path === "/sign-in/email" && typeof ctx.body?.email === "string") {
+    const subject = await one<{ id: string }>(`select id from "user" where lower(email)=lower($1)`, [ctx.body.email])
+    if (subject && !await activeUser(subject.id)) throw new APIError("UNAUTHORIZED", { message: "Invalid email or password", code: "INVALID_EMAIL_OR_PASSWORD" })
+  }
   if (ctx.path === "/sign-in/magic-link") await restoreMagicOffer(ctx)
   const c = ctx as unknown as Ctx
   // R1: a signed oauth_query minted before this release can still carry dpop_jkt; consent would store it before the

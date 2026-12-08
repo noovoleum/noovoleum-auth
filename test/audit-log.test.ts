@@ -5,7 +5,7 @@ import type { Reader } from "../server/db.ts"
 
 test("audit writer drops unknown fields and fails closed on unknown event names", async () => {
   const calls: unknown[][] = []
-  const db: Reader = { query: async (_sql, values = []) => { calls.push(values); return { rows: [], rowCount: 0 } } }
+  const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
   const env = process.env.NODE_ENV
   try {
     process.env.NODE_ENV = "test"
@@ -15,7 +15,7 @@ test("audit writer drops unknown fields and fails closed on unknown event names"
     })
     expect(calls).toEqual([[
       JSON.stringify([{ slot: "detail", pii: { email: "devi@nusantara.test" }, user_id: "two" }]),
-      "user:one", "member.role", JSON.stringify({ orgId: "nusantara", userId: "two", role: "owner", previousRole: "member" }),
+      "user:one", "member.role", JSON.stringify({ orgId: "nusantara", userId: "two", role: "owner", previousRole: "member" }), null,
       "audit", "org.member.role_changed", 1, "org:nusantara", 1, ["nusantara"],
       JSON.stringify({ org_id: "nusantara", user_id: "two", role: "owner", previous_role: "member" }),
     ]])
@@ -24,7 +24,7 @@ test("audit writer drops unknown fields and fails closed on unknown event names"
     expect(calls).toHaveLength(1)
     process.env.NODE_ENV = "production"
     await writeAudit(db, "user:one", unknown, { email: "devi@nusantara.test" })
-    expect(calls[1]).toEqual(["[]", "user:one", "audit.unknown", "{}", "audit", "audit.unknown", 1, "system:auth", 1, [], "{}"])
+    expect(calls[1]).toEqual(["[]", "user:one", "audit.unknown", "{}", null, "audit", "audit.unknown", 1, "system:auth", 1, [], "{}"])
   } finally {
     if (env === undefined) delete process.env.NODE_ENV
     else process.env.NODE_ENV = env
@@ -136,7 +136,7 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
   expect(await eraseAuditPiiByEmail(db, "devi@bangchak.test")).toBe(4)
   expect(calls).toEqual([[
     "[]", "system:cli", "audit.pii_erased",
-    JSON.stringify({ scope: "unlinked_email", auditIds: ["9", "42", "100"], rows: 4 }),
+    JSON.stringify({ scope: "unlinked_email", auditIds: ["9", "42", "100"], rows: 4 }), null,
     "audit", "audit.pii_erased", 1, "system:auth", 1, [],
     JSON.stringify({ scope: "unlinked_email", audit_ids: ["9", "42", "100"], rows: 4 }),
   ]])
@@ -166,8 +166,21 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
   })
   expect(stripCalls).toEqual([[
     "[]", "system:cli", "audit.pii_erased",
-    JSON.stringify({ scope: "unlinked_email", auditIds: ["12"], rows: 1 }),
+    JSON.stringify({ scope: "unlinked_email", auditIds: ["12"], rows: 1 }), null,
     "audit", "audit.pii_erased", 1, "system:auth", 1, [],
     JSON.stringify({ scope: "unlinked_email", audit_ids: ["12"], rows: 1 }),
   ]])
+})
+
+test("org.reparented keeps a null parent: moving to or from root is visible in the receipt", async () => {
+  const calls: unknown[][] = []
+  const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
+  await writeAudit(db, "user:one", "org.reparented", { orgId: "nusantara", previousParentId: "hq", parentId: null, affects_descendants: true })
+  await writeAudit(db, "user:one", "org.reparented", { orgId: "nusantara", previousParentId: null, parentId: "hq", affects_descendants: true })
+  await writeAudit(db, "user:one", "org.reparented", { orgId: "nusantara", previousParentId: "not an id!", parentId: "hq", affects_descendants: true })
+  expect(calls.map((c) => c[3])).toEqual([
+    JSON.stringify({ orgId: "nusantara", previousParentId: "hq", parentId: null, affects_descendants: true }),
+    JSON.stringify({ orgId: "nusantara", previousParentId: null, parentId: "hq", affects_descendants: true }),
+    JSON.stringify({ orgId: "nusantara", parentId: "hq", affects_descendants: true }),
+  ])
 })

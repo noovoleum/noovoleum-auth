@@ -8,7 +8,7 @@ import os
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -63,7 +63,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 fixture("**/v1/setup", {"code": "not_found"}, 404)
                 fixture("**/v1/me/apps", [])
                 fixture("**/v1/me/apps/overview", [])
-                fixture("**/v1/engine/users?*", {"items": [], "next": None})
+                deleted_user = {"id": "user-deleted", "name": "Budi Santoso", "email": "budi@nusantara.example", "suspended": False,
+                                "deleted_at": "2026-12-02T08:00:00Z", "memberships": [], "apps": [], "sessions": []}
+                def user_list(route):
+                    query = parse_qs(urlsplit(route.request.url).query)
+                    items = [deleted_user] if query.get("deleted") == ["true"] else []
+                    route.fulfill(json={"items": items, "next": None})
+                page.route("**/v1/engine/users?*", user_list)
                 fixture("**/v1/engine/users/user-new", NEW_USER)
 
                 def create(r):
@@ -111,6 +117,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     assert clear_search.bounding_box()["height"] >= 44
                 clear_search.click()
                 expect(page.get_by_role("heading", name="No users yet", exact=True)).to_be_visible()
+                expect(page.get_by_role("link", name="Budi Santoso")).to_have_count(0)
+                page.get_by_role("button", name="Show deleted", exact=True).click()
+                expect(page.get_by_role("link", name="Budi Santoso")).to_be_visible()
+                expect(page.get_by_role("link", name="Budi Santoso").locator("xpath=ancestor::li[1]").get_by_text("Deleted", exact=True)).to_be_visible()
+                page.get_by_role("button", name="Show deleted", exact=True).click()
+                expect(page.get_by_role("link", name="Budi Santoso")).to_have_count(0)
                 shot("users-add-entry")
                 page.get_by_role("button", name="Add user", exact=True).click()
                 form = page.get_by_role("dialog", name="Add user")
