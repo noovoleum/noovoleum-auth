@@ -10440,7 +10440,7 @@ describe("app audience edit", () => {
       expect((await q<{ audience: string }>(`select audience from acl_app where app=$1`, [app]))[0]).toEqual({ audience: newAud })
 
       // Admission matches the audit validator: no raw fragment delimiter (an empty one included) and no address in the query.
-      for (const bad of ["http://plain.noovoleum.test/api", "https://user:pass@bad.noovoleum.test/api", "https://bad.noovoleum.test/api#frag", "https://bad.noovoleum.test/api#", "https://bad.noovoleum.test/x?contact=devi@example.com", "", null, 123]) {
+      for (const bad of ["http://plain.noovoleum.test/api", "https://user:pass@bad.noovoleum.test/api", "https://bad.noovoleum.test/api#frag", "https://bad.noovoleum.test/api#", "https://bad.noovoleum.test/x?contact=devi@example.com", "https://bad.noovoleum.test/a\tpi", "", null, 123]) {
         const res = await patchApp(admin, { audience: bad })
         expect([res.status, (await res.json()).code]).toEqual([400, "invalid_url"])
       }
