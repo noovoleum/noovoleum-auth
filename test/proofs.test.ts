@@ -10437,7 +10437,8 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
         schema: 1,
         subject: `schema:${cls}:${randomBytes(3).toString("hex")}`,
         org_path: [],
-        data: cls === "approval" ? { approval_id: randomUUID(), org_id: randomUUID(), app: "nexus", permission: "nexus:box:read", risk: "high", status: "pending" } : { org_id: randomUUID() },
+        data: cls === "approval" ? { approval_id: randomUUID(), org_id: randomUUID(), app: "nexus", permission: "nexus:box:read", risk: "high", status: "pending" }
+          : { org_id: randomUUID(), permissions: { "nexus:box": ["read"] } },
       }
       await outbox.writeOutboxEvent(db, base)
       for (const forbidden of ["preview", "digest", "reason", "token"])
@@ -10536,20 +10537,26 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
       schema: 1,
       subject: `org:${tag}`,
       org_path: [tag],
-      data: { org_id: tag },
+      data: { org_id: tag, permissions: {} },
     })
     await outbox.sequenceOutboxOnce(db)
     const rows = await q<{ event_id: string; seq: string }>(`select event_id,seq::text from event_outbox where event_id=any($1::uuid[]) order by event_outbox.seq`, [[...ids, contractId]])
     expect(rows).toHaveLength(3)
-    const original = console.log, lines: string[] = []
-    console.log = (...args: unknown[]) => { lines.push(args.map(String).join(" ")) }
+    const originalWrite = process.stdout.write, chunks: string[] = []
+    process.stdout.write = ((chunk: unknown, encodingOrCallback?: unknown, callback?: unknown) => {
+      chunks.push(String(chunk))
+      const done = typeof encodingOrCallback === "function" ? encodingOrCallback : callback
+      if (typeof done === "function") (done as () => void)()
+      return true
+    }) as any
     try {
       const first = await outbox.runStdoutSinkOnce(db, { leaseToken: sinkLease, limit: 1000 })
       expect(first.acked).toBeGreaterThan(0)
       const second = await outbox.runStdoutSinkOnce(db, { leaseToken: sinkLease, limit: 1000 })
       expect(second.acked).toBe(0)
-    } finally { console.log = original }
-    const emitted = lines.map((line) => { try { return JSON.parse(line) } catch { return null } }).filter(Boolean)
+    } finally { process.stdout.write = originalWrite }
+    const emitted = chunks.flatMap((chunk) => chunk.split("\n")).filter(Boolean)
+      .map((line) => { try { return JSON.parse(line) } catch { return null } }).filter(Boolean)
     for (const id of ids) expect(emitted.some((row: any) => row.event_id === id || row.id === id)).toBe(true)
     expect(emitted.some((row: any) => row.event_id === contractId)).toBe(false)
     const [cursor] = await q<{ seq: string }>(`select seq::text from outbox_cursor where sink='stdout' and epoch='1'`)
@@ -10566,6 +10573,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     try {
       await q(`update event_outbox set seq=null where event_id=$1`, [id]) // offline owner recovery write after saving provenance
       expect((await q(`select seq from event_outbox where event_id=$1`, [id]))[0]!.seq).toBeNull()
+      await q(`update event_outbox set seq=$2 where event_id=$1`, [id, before]) // recovery restores the provenance-mapped row's own seq before re-enabling the guard
     } finally {
       await q(`alter table event_outbox enable trigger noov_outbox_immutable`)
     }
@@ -10573,8 +10581,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     await expect(qa(`update event_outbox set data='{"recovered":false}' where event_id=$1`, [id])).rejects.toThrow(/append-only|immutable|seq/)
     await expect(qa(`insert into event_outbox(event_id,seq,class,type,schema,subject,subject_version,org_path,data)
       values($1,999,'audit','test.event',1,$2,1,'{}','{}')`, [randomUUID(), `test:recovery`])).rejects.toThrow(/seq/)
-    await flush()
-    expect((await q(`select seq from event_outbox where event_id=$1`, [id]))[0]!.seq).not.toBeNull()
+    expect((await q(`select seq::text from event_outbox where event_id=$1`, [id]))[0]!.seq).toBe(before)
   })
 
   test("A1 measurements: sequencer batch rate and PostgreSQL transaction_timeout bound", async () => {
@@ -10629,6 +10636,405 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     })
   }, 30_000)
 })
+
+describe("f7 outbox follow-ups: validation, bootstrap seed shape and recovery coverage", () => {
+  const insertEvent = async (id = randomUUID()) => qa(
+    `insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data)
+     values($1,null,clock_timestamp(),'audit','test.event',1,$2,1,'{}','{}')`,
+    [id, `test:${id}`],
+  )
+  const flush = async () => {
+    let total = 0
+    for (;;) {
+      const [r] = await q<{ assigned: number }>(`select * from noov_outbox_assign_seq(1000)`)
+      if (!r?.assigned) break
+      total += r.assigned
+    }
+    return total
+  }
+  const runtime = async <A>(f: (app: pg.Pool) => Promise<A>): Promise<A> => {
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try { return await f(app) } finally { await app.end() }
+  }
+  const outboxModule = async () => await import("../server/" + "outbox.ts") as any
+
+  test("payload validation checks values and required fields for the selected class and event type", async () => {
+    const outbox = await outboxModule()
+    const tag = randomBytes(5).toString("hex")
+    const org = `org-${tag}`
+    const permissions = { "nexus:box": ["read"] }
+    const base = {
+      class: "audit",
+      type: "org.ceiling.updated",
+      schema: 1,
+      subject: `org:${org}`,
+      org_path: [org],
+      data: { org_id: org, permissions },
+    }
+    await outbox.writeOutboxEvent(db, base)
+    await expect(outbox.writeOutboxEvent(db, { ...base, event_id: randomUUID(), data: { ...base.data, org_id: 42 } }))
+      .rejects.toThrow(/org_id.*outside schema|outside schema.*org_id/)
+    await expect(outbox.writeOutboxEvent(db, { ...base, event_id: randomUUID(), data: { org_id: org } }))
+      .rejects.toThrow(/permissions.*required|required.*permissions/)
+    await expect(outbox.writeOutboxEvent(db, {
+      ...base,
+      class: "contract",
+      event_id: randomUUID(),
+      data: { org_id: org, permissions: { "nexus:box": "read" } },
+    })).rejects.toThrow(/permissions.*outside schema|outside schema.*permissions/)
+    const approval = {
+      class: "approval",
+      type: "approval.requested",
+      schema: 1,
+      subject: `approval:${tag}`,
+      org_path: [org],
+      data: { approval_id: randomUUID(), org_id: org, app: "nexus", permission: "nexus:box:read", risk: "high", status: "pending" },
+    }
+    await outbox.writeOutboxEvent(db, approval)
+    await expect(outbox.writeOutboxEvent(db, { ...approval, event_id: randomUUID(), data: { ...approval.data, status: 42 } }))
+      .rejects.toThrow(/status.*outside schema|outside schema.*status/)
+    await expect(outbox.writeOutboxEvent(db, { ...approval, event_id: randomUUID(), data: { ...approval.data, permission: 7 } }))
+      .rejects.toThrow(/permission.*outside schema|outside schema.*permission/)
+  })
+
+  test("recursive forbidden-key validation applies inside an allowed field and the valid control passes", async () => {
+    const outbox = await outboxModule()
+    const tag = randomBytes(5).toString("hex")
+    const base = {
+      class: "audit",
+      type: "test.recursive",
+      schema: 1,
+      subject: `recursive:${tag}`,
+      org_path: [],
+      data: { org_id: `org-${tag}`, before: ["kept"] },
+    }
+    await outbox.writeOutboxEvent(db, base)
+    for (const forbidden of ["preview", "digest", "reason", "token"]) {
+      await expect(outbox.writeOutboxEvent(db, {
+        ...base,
+        event_id: randomUUID(),
+        data: { ...base.data, before: [{ [forbidden]: "hidden" }] },
+      })).rejects.toThrow(new RegExp(forbidden))
+    }
+  })
+
+  test("a disposable cursor requesting head+1 is rejected while the exact head succeeds", async () => {
+    await flush()
+    const head = Number((await q<{ seq: string | null }>(`select max(seq)::text seq from event_outbox`))[0]!.seq ?? 0)
+    const sink = `f7-gap-${randomBytes(4).toString("hex")}`
+    const lease = randomUUID()
+    const advance = (next: number) => runtime(async (app) => {
+      const r = await app.query(`select noov_outbox_advance_cursor($1,$2,$3::bigint,$4::uuid,$5::bigint,$6::uuid,$7,$8::integer,$9::bigint) ok`,
+        [sink, "1", 0, lease, next, lease, 30, null, null])
+      return r.rows[0]!.ok as boolean
+    })
+    await expect(advance(head + 1)).rejects.toThrow(/non-contiguous/)
+    expect(await q(`select 1 from outbox_cursor where sink=$1 and epoch='1'`, [sink])).toEqual([])
+    expect(await advance(head)).toBe(true)
+    expect(Number((await q<{ seq: string }>(`select seq::text from outbox_cursor where sink=$1 and epoch='1'`, [sink]))[0]!.seq)).toBe(head)
+  })
+
+  test("bootstrap refuses incomplete catalog seed events instead of comparing them to NULL", async () => {
+    const database = `seed_shape_${randomBytes(8).toString("hex")}`
+    const url = new URL(DB)
+    url.pathname = `/${database}`
+    await db.query(`create database ${database}`)
+    const fresh = new pg.Pool({ connectionString: url.href })
+    try {
+      await sh([NODE, "dist/server/server/cli.js", "migrate"], { DATABASE_URL: url.href, RUN_MIGRATIONS: "1" })
+      const repair = async (sql: string) => {
+        const c = await fresh.connect()
+        try {
+          await c.query("begin")
+          await c.query("select set_config('session_replication_role','replica',true)")
+          await c.query(sql)
+          await c.query("commit")
+        } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+      }
+      const keep = new Set(["acl_revision", "noov_schema_version", "acl_app", "acl_permission", "audit_event", "event_outbox"])
+      const tables = (await fresh.query<{ tablename: string }>(`select tablename from pg_tables where schemaname='public'`)).rows
+        .map((r) => r.tablename).filter((name) => !keep.has(name))
+      if (tables.length) await repair(`truncate table ${tables.map((name) => `public."${name.replaceAll('"', '""')}"`).join(", ")} cascade`)
+      await repair(`delete from audit_event where not (tbl in ('acl_app','acl_permission') and op='INSERT' and row_id='auth')`)
+      await repair(`delete from event_outbox where not (type in ('audit.acl_app.insert','audit.acl_permission.insert'))`)
+      expect((await fresh.query(`select count(*)::int n from event_outbox where type='audit.acl_permission.insert'`)).rows[0]!.n).toBeGreaterThan(0)
+      await repair(`update event_outbox set data=data-'table' where event_id=(
+        select event_id from event_outbox where type='audit.acl_permission.insert' limit 1)`)
+      await expect(sh([NODE, "dist/server/server/cli.js", "migrate"], { DATABASE_URL: url.href, RUN_MIGRATIONS: "1" }))
+        .rejects.toThrow(/existing installation has no platform pin|populated/)
+      expect((await fresh.query(`select count(*)::int n from noov_platform`)).rows[0]!.n).toBe(0)
+      await repair(`update event_outbox set data=jsonb_set(data,'{table}',to_jsonb('acl_permission'::text),true)
+        where type='audit.acl_permission.insert' and data->>'table' is null`)
+      await sh([NODE, "dist/server/server/cli.js", "migrate"], { DATABASE_URL: url.href, RUN_MIGRATIONS: "1" })
+      expect((await fresh.query(`select count(*)::int n from noov_platform`)).rows[0]!.n).toBe(1)
+    } finally {
+      await fresh.end()
+      await db.query(`drop database ${database}`)
+    }
+  }, 120_000)
+
+  test("stdout acknowledgement waits for the local batch write completion callback", async () => {
+    const outbox = await outboxModule()
+    await flush()
+    const head = Number((await q<{ seq: string | null }>(`select max(seq)::text seq from event_outbox`))[0]!.seq ?? 0)
+    const epoch = `stdout-write-${randomUUID()}`
+    const sinkLease = randomUUID()
+    await q(`select noov_outbox_advance_cursor($1,$2,$3::bigint,$4::uuid,$5::bigint,$6::uuid,$7,$8::integer,$9::bigint)`,
+      ["stdout", epoch, 0, sinkLease, head, sinkLease, 30, null, null])
+    const id = randomUUID()
+    await insertEvent(id)
+    await flush()
+    const seq = Number((await q<{ seq: string }>(`select seq::text from event_outbox where event_id=$1`, [id]))[0]!.seq)
+    const originalWrite = process.stdout.write
+    let sawWrite = false, release: (() => void) | undefined
+    process.stdout.write = ((_chunk: unknown, encodingOrCallback?: unknown, callback?: unknown) => {
+      sawWrite = true
+      const done = typeof encodingOrCallback === "function" ? encodingOrCallback : callback
+      if (typeof done === "function") release = () => (done as () => void)()
+      return true
+    }) as any
+    try {
+      const pass = outbox.runStdoutSinkOnce(db, { epoch, leaseToken: sinkLease, limit: 10 })
+      for (let i = 0; i < 100 && !sawWrite; i++) await Bun.sleep(5)
+      expect(sawWrite).toBe(true)
+      await Bun.sleep(25)
+      expect(Number((await q<{ seq: string }>(`select seq::text from outbox_cursor where sink='stdout' and epoch=$1`, [epoch]))[0]!.seq)).toBe(head)
+      release?.()
+      await pass
+    } finally {
+      release?.()
+      process.stdout.write = originalWrite
+    }
+    expect(Number((await q<{ seq: string }>(`select seq::text from outbox_cursor where sink='stdout' and epoch=$1`, [epoch]))[0]!.seq)).toBe(seq)
+  }, 30_000)
+})
+
+describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", () => {
+  const runtime = async <A>(f: (app: pg.Pool) => Promise<A>): Promise<A> => {
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try { return await f(app) } finally { await app.end() }
+  }
+  const outboxModule = async () => await import("../server/" + "outbox-otlp.ts") as any
+  const flush = async () => {
+    for (;;) {
+      const [r] = await q<{ assigned: number }>(`select * from noov_outbox_assign_seq(1000)`)
+      if (!r?.assigned) break
+    }
+  }
+  const insertRows = async (count: number, tag: string, includeContract = false) => {
+    const ids = Array.from({ length: count }, () => randomUUID())
+    for (const [i, id] of ids.entries()) await qa(
+      `insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data)
+       values($1,null,clock_timestamp(),'audit','test.otlp',1,$2,1,'{}',jsonb_build_object('org_id',$3))`,
+      [id, `otlp:${tag}:${i}`, `org-${tag}`],
+    )
+    const contractId = includeContract ? randomUUID() : null
+    if (contractId) await qa(
+      `insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data)
+       values($1,null,clock_timestamp(),'contract','org.ceiling.updated',1,$2,1,'{}',jsonb_build_object('org_id',$3,'permissions','{}'::jsonb))`,
+      [contractId, `org:${tag}`, `org-${tag}`],
+    )
+    await flush()
+    return await q<{ event_id: string; seq: string; at: Date; class: string }>(
+      `select event_id,seq::text,at,class from event_outbox where event_id=any($1::uuid[]) order by event_outbox.seq`,
+      [[...ids, ...(contractId ? [contractId] : [])]],
+    )
+  }
+  const startAtHead = async (sink: string) => {
+    await flush()
+    const head = Number((await q<{ seq: string | null }>(`select max(seq)::text seq from event_outbox`))[0]!.seq ?? 0)
+    const leaseToken = randomUUID()
+    const [result] = await q<{ ok: boolean }>(`select noov_outbox_advance_cursor($1,$2,$3::bigint,$4::uuid,$5::bigint,$6::uuid,$7,$8::integer,$9::bigint) ok`,
+      [sink, "1", 0, leaseToken, head, leaseToken, 60, null, null])
+    expect(result!.ok).toBe(true)
+    return { head, leaseToken }
+  }
+  const cursorSeq = async (sink: string) => Number((await q<{ seq: string }>(`select seq::text from outbox_cursor where sink=$1 and epoch='1'`, [sink]))[0]!.seq)
+  type CollectorRequest = { method: string; path: string; raw: string; body: any; headers: Record<string, string> }
+  const startCollector = async (respond: (n: number, body: any) => unknown | Promise<unknown>) => {
+    const requests: CollectorRequest[] = []
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+      const raw = await req.text()
+      let body: any = null
+      try { body = raw ? JSON.parse(raw) : null } catch { body = { malformed: raw } }
+      requests.push({ method: req.method, path: new URL(req.url).pathname, raw, body, headers: Object.fromEntries(req.headers) })
+      const answer = await respond(requests.length, body)
+      return answer instanceof Response ? answer : Response.json(answer ?? {})
+    } })
+    return { requests, url: `http://127.0.0.1:${(server as any).port}`, stop: () => server.stop(true) }
+  }
+  const runOtlp = async (endpoint: string, leaseToken: string, options: Record<string, unknown> = {}) => {
+    const outbox = await outboxModule()
+    return runtime(async (db) => await outbox.runOtlpSinkOnce(db, {
+      endpoint,
+      leaseToken,
+      maxAttempts: 1,
+      sleep: async () => {},
+      ...options,
+    }))
+  }
+  const recordsOf = (request: CollectorRequest) => request.body.resourceLogs[0].scopeLogs[0].logRecords as any[]
+  const attributesOf = (record: any) => Object.fromEntries((record.attributes as any[]).map((a) => [a.key, a.value]))
+
+  test("200 acceptance advances after one OTLP JSON batch with seq epoch and event time attributes", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const sink = `f7-otlp-ok-${tag}`
+    const collector = await startCollector(() => ({}))
+    try {
+      const fixture = await startAtHead(sink)
+      const rows = await insertRows(2, tag, true)
+      const last = Number(rows.at(-1)!.seq)
+      const result = await runOtlp(collector.url, fixture.leaseToken, {
+        headers: `x-proof=${tag},authorization=Bearer fixture`,
+      })
+      expect(result).toMatchObject({ read: 3, acked: 3, cursor: last, held: false })
+      expect(collector.requests).toHaveLength(1)
+      const request = collector.requests[0]!
+      expect(request.method).toBe("POST")
+      expect(request.path).toBe("/v1/logs")
+      expect(request.headers["content-type"]).toContain("application/json")
+      expect(request.headers["x-proof"]).toBe(tag)
+      expect(request.headers.authorization).toBe("Bearer fixture")
+      const records = recordsOf(request)
+      expect(records).toHaveLength(2)
+      for (const [i, row] of rows.filter((r) => r.class === "audit").entries()) {
+        const record = records[i]!
+        const attributes = attributesOf(record)
+        expect(attributes.seq).toEqual({ intValue: row.seq })
+        expect(attributes.epoch).toEqual({ stringValue: "1" })
+        expect(attributes.event_id).toEqual({ stringValue: row.event_id })
+        expect(BigInt(record.timeUnixNano)).toBe(BigInt(new Date(row.at).getTime()) * 1_000_000n)
+        expect(record.body.stringValue).toContain(row.event_id)
+      }
+      expect(await cursorSeq(sink)).toBe(last)
+      await runOtlp(collector.url, fixture.leaseToken)
+      expect(collector.requests).toHaveLength(1) // negative: an acknowledged row is not sent again
+    } finally { collector.stop() }
+  }, 30_000)
+
+  test("200 with rejectedLogRecords holds the exact batch and never resends it", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const sink = `f7-otlp-partial-${tag}`
+    const collector = await startCollector(() => ({ partialSuccess: { rejectedLogRecords: 1, errorMessage: "one bad record" } }))
+    try {
+      const fixture = await startAtHead(sink)
+      const rows = await insertRows(2, tag)
+      const first = Number(rows[0]!.seq), last = Number(rows.at(-1)!.seq)
+      const result = await runOtlp(collector.url, fixture.leaseToken)
+      expect(result).toMatchObject({ acked: 0, cursor: fixture.head, held: true })
+      expect(collector.requests).toHaveLength(1)
+      expect(await cursorSeq(sink)).toBe(fixture.head)
+      expect(await q<{ first_seq: string; last_seq: string; reason: string; reconciled_at: Date | null }>(
+        `select first_seq::text,last_seq::text,reason,reconciled_at from outbox_sink_hold where sink=$1 and epoch='1'`, [sink]))
+        .toEqual([{ first_seq: String(first), last_seq: String(last), reason: expect.stringContaining("rejectedLogRecords=1"), reconciled_at: null }])
+      await runOtlp(collector.url, fixture.leaseToken)
+      expect(collector.requests).toHaveLength(1) // negative: the batch is not retried while held
+    } finally { collector.stop() }
+  }, 30_000)
+
+  test("400 is a permanent rejection: it holds without a retry and does not advance", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const sink = `f7-otlp-400-${tag}`
+    const collector = await startCollector(() => new Response("bad logs", { status: 400 }))
+    try {
+      const fixture = await startAtHead(sink)
+      const rows = await insertRows(1, tag)
+      const result = await runOtlp(collector.url, fixture.leaseToken, { maxAttempts: 3 })
+      expect(result).toMatchObject({ acked: 0, cursor: fixture.head, held: true })
+      expect(collector.requests).toHaveLength(1) // negative: permanent responses do not consume retry attempts
+      expect(await cursorSeq(sink)).toBe(fixture.head)
+      expect((await q<{ reason: string }>(`select reason from outbox_sink_hold where sink=$1 and epoch='1'`, [sink]))[0]!.reason).toContain("400")
+      expect(Number((await q<{ seq: string }>(`select seq::text from outbox_cursor where sink=$1 and epoch='1'`, [sink]))[0]!.seq)).toBeLessThan(Number(rows[0]!.seq))
+    } finally { collector.stop() }
+  }, 30_000)
+
+  test("503 retries the identical batch with bounded backoff and then advances", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const sink = `f7-otlp-retry-${tag}`
+    const collector = await startCollector((n) => n === 1 ? new Response("busy", { status: 503 }) : ({}))
+    try {
+      const fixture = await startAtHead(sink)
+      const rows = await insertRows(2, tag)
+      const result = await runOtlp(collector.url, fixture.leaseToken, { maxAttempts: 3 })
+      expect(result).toMatchObject({ acked: 2, cursor: Number(rows.at(-1)!.seq), held: false })
+      expect(collector.requests).toHaveLength(2)
+      expect(collector.requests[0]!.raw).toBe(collector.requests[1]!.raw) // same range and bytes, never a re-read range
+      expect(recordsOf(collector.requests[0]!)).toHaveLength(2)
+      expect(await cursorSeq(sink)).toBe(Number(rows.at(-1)!.seq))
+    } finally { collector.stop() }
+  }, 30_000)
+
+  test("a second replica without the lease sends nothing and leaves the cursor unchanged", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const sink = `f7-otlp-lease-${tag}`
+    const collector = await startCollector(() => ({}))
+    try {
+      const fixture = await startAtHead(sink)
+      await insertRows(1, tag)
+      const other = await runOtlp(collector.url, randomUUID())
+      expect(other).toMatchObject({ read: 0, acked: 0, cursor: fixture.head, lease: false })
+      expect(collector.requests).toHaveLength(0)
+      expect(await cursorSeq(sink)).toBe(fixture.head)
+    } finally { collector.stop() }
+  }, 30_000)
+
+  test("a held range advances only after the audited sink.reconciled command and is not resent", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const sink = `f7-otlp-reconcile-${tag}`
+    let reject = true
+    const collector = await startCollector(() => reject ? new Response("bad", { status: 400 }) : ({}))
+    try {
+      const fixture = await startAtHead(sink)
+      const rows = await insertRows(2, tag)
+      const first = Number(rows[0]!.seq), last = Number(rows.at(-1)!.seq)
+      await runOtlp(collector.url, fixture.leaseToken)
+      expect(collector.requests).toHaveLength(1)
+      await runOtlp(collector.url, fixture.leaseToken)
+      expect(await cursorSeq(sink)).toBe(fixture.head) // negative: still held before reconciliation
+      const out = await cli("audit", "sink-reconciled", sink, "1", String(first), String(last))
+      expect(out).toMatch(/reconciled/i)
+      const receipts = await q<{ detail: Record<string, unknown> }>(
+        `select detail from acl_audit where what='sink.reconciled' and detail->>'sink'=$1 order by id desc limit 1`, [sink])
+      expect(receipts).toHaveLength(1)
+      expect(receipts[0]!.detail).toMatchObject({ epoch: "1", firstSeq: first, lastSeq: last })
+      expect((await q<{ n: number }>(`select count(*)::int n from outbox_sink_hold where sink=$1 and epoch='1' and reconciled_at is not null`, [sink]))[0]!.n).toBe(1)
+      reject = false
+      await runOtlp(collector.url, fixture.leaseToken)
+      expect(collector.requests).toHaveLength(1) // negative: reconciliation does not resend the held batch
+      expect(await cursorSeq(sink)).toBe(last)
+      const added = await insertRows(1, `${tag}-after`)
+      await runOtlp(collector.url, fixture.leaseToken)
+      expect(collector.requests).toHaveLength(2)
+      const replayed = recordsOf(collector.requests[1]!).map((record) => Number(attributesOf(record).seq.intValue))
+      expect(replayed).toEqual([Number(added[0]!.seq)])
+    } finally { collector.stop() }
+  }, 120_000)
+
+  test("restart after lease expiry resumes at the acknowledged cursor without gaps or duplicates", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const sink = `f7-otlp-restart-${tag}`
+    const collector = await startCollector(() => ({}))
+    try {
+      const fixture = await startAtHead(sink)
+      const rows = await insertRows(3, tag)
+      await runOtlp(collector.url, fixture.leaseToken, { limit: 2 })
+      expect(collector.requests).toHaveLength(1)
+      const afterTwo = Number(rows[1]!.seq)
+      expect(await cursorSeq(sink)).toBe(afterTwo)
+      await qa(`update outbox_cursor set lease_expires_at=clock_timestamp()-interval '1 second' where sink=$1 and epoch='1'`, [sink])
+      const restartedLease = randomUUID()
+      await runOtlp(collector.url, restartedLease, { limit: 10 })
+      expect(collector.requests).toHaveLength(2)
+      const sent = collector.requests.flatMap((request) => recordsOf(request).map((record) => Number(attributesOf(record).seq.intValue)))
+      expect(sent).toEqual(rows.map((row) => Number(row.seq)))
+      expect(new Set(sent).size).toBe(rows.length)
+      const secondBatch = recordsOf(collector.requests[1]!).map((record) => Number(attributesOf(record).seq.intValue))
+      expect(secondBatch).toEqual([Number(rows[2]!.seq)]) // negative: acknowledged rows are not duplicated after restart
+      expect(await cursorSeq(sink)).toBe(Number(rows.at(-1)!.seq))
+    } finally { collector.stop() }
+  }, 30_000)
+})
+
 describe("app audience edit", () => {
   test("enforces step-up, updates audience and bindings, enforces token/refresh/decision rules, rolls back invalid edits, and no-ops on same value", async () => {
     const host = new URL(ORIGIN).host
