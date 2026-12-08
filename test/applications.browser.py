@@ -121,9 +121,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             assert payload == {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"]}
                             apps["partner-portal"]["agent_clients"][0].update(payload)
                             return r.fulfill(json={"ok": True})
-                        apps[app].update(payload)
-                        if "scopes" in payload:
-                            apps[app]["scopes"] = ["openid", "offline_access", *payload["scopes"]]
+                        if not payload.get("code"):
+                            return r.fulfill(status=403, json={"code": "step_up_required"})
+                        assert payload.get("method") in ("totp", "email") and len(str(payload.get("code", ""))) == 6, payload
+                        fields = {k: v for k, v in payload.items() if k not in ("method", "code")}
+                        apps[app].update({k: v for k, v in fields.items() if k != "display_name"})
+                        if "display_name" in fields:
+                            apps[app]["display_name_override"] = fields["display_name"]
+                            apps[app]["display_name"] = fields["display_name"] or ("Partner Portal" if app == "partner-portal" else app)
+                        if "scopes" in fields:
+                            apps[app]["scopes"] = ["openid", "offline_access", *fields["scopes"]]
                         return r.fulfill(json={"ok": True})
                     if app == "partner-portal/agent-clients":
                         assert method == "POST" and set(payload) == {"name", "redirects"}
@@ -470,6 +477,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     shot("account-security-unconfirmed")
                 page.unroute("**/api/auth/two-factor/verify-totp", verify_enrollment)
             assert enables == [({}, mailed_code)] * 3, enables  # an account with no local password enrols with the mailed code
+            authority["mfaEnabled"] = True  # the operator just completed authenticator enrolment above
             page.goto(origin + "/applications")
             expect(page.get_by_role("heading", name="Applications", exact=True)).to_be_visible()
             expect(page.get_by_title("System · all organizations", exact=True)).to_be_visible()
@@ -500,6 +508,64 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Client secret", exact=True)).to_have_count(0)
             expect(page.get_by_role("heading", name="Branding", exact=True)).to_be_visible()
             shot("client-management")
+            aud_input = page.get_by_label("API audience", exact=True)
+            expect(aud_input).to_have_value("https://api.partner-portal.example")
+            expect(page.get_by_text("Changing it breaks tokens and agent clients issued for the old audience; re-provision agent clients after.", exact=False)).to_be_visible()
+            expect(page.get_by_text("until they expire (5 min).", exact=False)).to_be_visible()
+            if width == 1440 and theme == "light":
+                page.unroute("**/v1/meta")
+                page.route("**/v1/meta", lambda r: r.fulfill(json={**META, "accessTokenTtlSeconds": 600}))
+                page.reload()
+                expect(page.get_by_text("until they expire (10 min).", exact=False)).to_be_visible()
+                page.unroute("**/v1/meta")
+                page.route("**/v1/meta", lambda r: r.fulfill(status=503, json={"error": "unavailable"}))
+                page.reload()
+                expect(page.get_by_text("stay valid until they expire.", exact=False)).to_be_visible()
+                expect(page.get_by_text("5 min", exact=False)).to_have_count(0)
+                page.unroute("**/v1/meta")
+                page.route("**/v1/meta", lambda r: r.fulfill(json=META))
+                page.reload()
+                expect(page.get_by_text("until they expire (5 min).", exact=False)).to_be_visible()
+            save_changes = page.get_by_role("button", name="Save changes", exact=True)
+            if width < 800:
+                assert aud_input.bounding_box()["height"] >= 44
+                assert save_changes.bounding_box()["height"] >= 44
+            aud_input.fill("https://api.partner-portal.noovoleum.example")
+            save_changes = page.get_by_role("button", name="Save changes", exact=True)
+            save_changes.scroll_into_view_if_needed()
+            n = len(writes)
+            aud_btn_before = save_changes.bounding_box()
+            save_changes.click()  # changing the audience requires a full hold
+            expect(page.get_by_role("status").filter(has_text="Hold to confirm")).to_be_visible()
+            assert save_changes.bounding_box() == aud_btn_before, (save_changes.bounding_box(), aud_btn_before)
+            page.wait_for_timeout(1400)
+            assert len(writes) == n, writes[n:]
+            aud_input.press("Enter")
+            page.wait_for_timeout(150)
+            assert len(writes) == n, writes[n:]
+            hold(save_changes)
+            step_up = page.get_by_role("dialog", name="Change API audience for Partner Portal")
+            expect(step_up).to_be_visible()
+            expect(step_up.get_by_role("button", name="Verify and confirm", exact=True)).to_be_visible()
+            page.wait_for_function("el => parseFloat(getComputedStyle(el).opacity) > 0.99 && !el.getAnimations({subtree: true}).some(a => a.playState === 'running')", arg=step_up.element_handle())
+            shot("app-audience-step-up", allow_animations=True)
+            step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(step_up).to_have_count(0)
+            expect(page.get_by_text("https://api.partner-portal.noovoleum.example", exact=True)).to_be_visible()
+            assert writes[-2] == ("PATCH", "partner-portal", {"audience": "https://api.partner-portal.noovoleum.example"}), writes[-2]
+            assert writes[-1] == ("PATCH", "partner-portal", {"audience": "https://api.partner-portal.noovoleum.example", "method": "totp", "code": "000000"}), writes[-1]
+            dismiss_toasts()
+            shot("app-audience")
+            # Editing another overview field (launch URL) keeps plain click (no hold), omits untouched audience (M1), and still steps up (B1).
+            page.get_by_label("Launch URL", exact=True).fill("https://portal.partner.example")
+            page.get_by_role("button", name="Save changes", exact=True).click()
+            launch_step_up = page.get_by_role("dialog", name="Update Partner Portal")
+            expect(launch_step_up).to_be_visible()
+            launch_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(launch_step_up).to_have_count(0)
+            assert writes[-2] == ("PATCH", "partner-portal", {"launch_url": "https://portal.partner.example"}), writes[-2]
+            assert writes[-1] == ("PATCH", "partner-portal", {"launch_url": "https://portal.partner.example", "method": "totp", "code": "000000"}), writes[-1]
+            dismiss_toasts()
             page.get_by_role("button", name="Upload icon", exact=True).scroll_into_view_if_needed()
             shot("client-branding")
             icon_input = page.get_by_label("App icon", exact=True)
@@ -515,8 +581,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="OAuth / OIDC", exact=True)).to_be_visible()
             page.get_by_role("checkbox", name="email", exact=True).uncheck()
             page.get_by_role("button", name="Save scopes", exact=True).click()
+            scopes_step_up = page.get_by_role("dialog", name="Update user scopes for Partner Portal")
+            expect(scopes_step_up).to_be_visible()
+            scopes_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(scopes_step_up).to_have_count(0)
             expect(page.get_by_text("openid, offline_access, profile", exact=True)).to_be_visible()
-            assert writes[-1] == ("PATCH", "partner-portal", {"scopes": ["profile"]})
+            assert writes[-1] == ("PATCH", "partner-portal", {"scopes": ["profile"], "method": "totp", "code": "000000"})
             # On phones the "Application updated" toast sits over Credentials, now right below the scopes form.
             dismiss_toasts()
             credentials = page.get_by_role("region", name="Credentials")
@@ -580,8 +650,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # Adding only: a plain click saves.
             page.get_by_label("Redirect URIs", exact=True).fill("https://partner.example/auth/callback\nhttps://partner.example/integrations/identity/oidc/callback/long-path\nhttps://partner.example/extra")
             page.get_by_role("button", name="Save redirects", exact=True).click()
+            redir_step_up = page.get_by_role("dialog", name="Update redirect URIs for Partner Portal")
+            expect(redir_step_up).to_be_visible()
+            redir_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(redir_step_up).to_have_count(0)
             expect(page.get_by_text("https://partner.example/extra", exact=True)).to_be_visible()
             assert writes[-1][2]["redirects"][-1] == "https://partner.example/extra", writes[-1]
+            assert writes[-1][2]["method"] == "totp" and writes[-1][2]["code"] == "000000", writes[-1]
             edit.click()
             # Replacing drops saved URIs: a click does nothing (the form refuses a plain submit too); only a full hold saves.
             n = len(writes)
@@ -590,8 +665,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.wait_for_timeout(1400)
             assert len(writes) == n, writes[n:]
             hold(page.get_by_role("button", name="Save redirects", exact=True))
+            expect(redir_step_up).to_be_visible()
+            redir_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(redir_step_up).to_have_count(0)
             expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
-            assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/new/callback"]})
+            assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/new/callback"], "method": "totp", "code": "000000"})
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
             expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
             fetch_permissions = page.get_by_role("button", name="Fetch permissions", exact=True)
@@ -833,6 +911,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("link", name="Register application", exact=True)).to_have_count(0)
             expect(page.get_by_text("Platform owner", exact=True)).to_have_count(0)
             shot("applications-viewer")
+            page.goto(origin + "/applications/clients/partner-portal")
+            expect(page.get_by_text("https://api.partner-portal.noovoleum.example", exact=True)).to_be_visible()
+            expect(page.get_by_label("API audience", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Save changes", exact=True)).to_have_count(0)
             page.goto(origin + "/applications/clients/partner-portal/oauth")
             expect(credentials.get_by_text("Two secrets are currently valid.", exact=False)).to_be_visible()
             for label in ("Rotate secret", "Revoke previous secret", "Copy secret"):
@@ -868,7 +950,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("design-playground")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (19 if theme == "light" else 18), writes  # +1: the add-only redirect save; +4: add-only/restore-only registry pull/apply pairs; +1: stale-base pull; +5: agent register/edit/disable with its fixture 503 and 409 retries
+            assert len(writes) == (26 if theme == "light" else 25), writes  # +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

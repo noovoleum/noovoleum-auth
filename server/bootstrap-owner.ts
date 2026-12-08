@@ -54,10 +54,12 @@ export async function prepareInstallation() {
         client_id is not null or manifest is not null or launch_url is not null or registry_url is not null or
         registry_hash is not null or registry_fetched_at is not null) or
       exists (select 1 from acl_permission where app <> 'auth' or not (resource||':'||action=any($2))) or
-      exists (select 1 from audit_event where tbl not in ('acl_app','acl_permission') or op <> 'INSERT' or row_id is distinct from 'auth')`,
+      exists (select 1 from audit_event where tbl not in ('acl_app','acl_permission') or op <> 'INSERT' or row_id is distinct from 'auth') or
+      exists (select 1 from event_outbox where class <> 'audit' or type not in ('audit.acl_app.insert','audit.acl_permission.insert') or
+        data->>'table' not in ('acl_app','acl_permission') or data->>'operation' <> 'insert' or data->>'row_id' is distinct from 'auth')`,
       [origin, ownerPermissions])).rowCount) throw populated()
     const { rows: tables } = await c.query<{ relation: string }>(`select format('%I.%I',schemaname,tablename) as relation
-      from pg_tables where schemaname='public' and tablename not in ('acl_revision','noov_schema_version','acl_app','acl_permission','audit_event')`)
+      from pg_tables where schemaname='public' and tablename not in ('acl_revision','noov_schema_version','acl_app','acl_permission','audit_event','event_outbox')`)
     for (const { relation } of tables) {
       if ((await c.query(`select 1 from ${relation} limit 1`)).rowCount) throw populated()
     }

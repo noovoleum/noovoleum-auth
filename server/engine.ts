@@ -1,7 +1,7 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
 import { auth, emailFrom, sendCode, sendMail, ssoEnabled } from "./auth.ts"
-import { writeAudit, type AuditEvent } from "./audit-write.ts"
+import { addressInUrl, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { ownerAddedEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, assertPlatformOwners, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
@@ -103,7 +103,7 @@ const pinnedRole = async (c: Reader, user: string) => {
 // One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
 // POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
 // step-up token or a trusted-device cookie.
-const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:org:manage"]
+const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage", "auth:org:manage"]
 export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown) {
   const permissions = Array.isArray(required) ? required : [required]
   const authorized = async (c: Reader) => {
@@ -374,7 +374,9 @@ const safeURL = (s: unknown) => {
   if (typeof s !== "string" || s.length > 2048) return err(400, "invalid_url")
   let u: URL
   try { u = new URL(s) } catch { return err(400, "invalid_url") }
-  if (u.protocol !== "https:" || u.username || u.password || u.hash) err(400, "invalid_url")
+  // Mirrors the audit url() validator, so every admitted value reaches the receipt: no raw '#' (an empty fragment
+  // included), no control or surrogate code point (the parser strips tabs) and no address in the query string (CONSOLE §4.4: audit rows hold ids, addresses live in the PII table).
+  if (/[\p{Cc}\p{Cs}]/u.test(s) || u.protocol !== "https:" || u.username || u.password || u.hash || s.includes("#") || addressInUrl(u)) err(400, "invalid_url")
   return s
 }
 const launchUrl = (v: unknown) => {
@@ -510,7 +512,7 @@ async function consumer(r: Request, parts: string[], u: URL) {
   })
 }
 
-/** The engine actions that carry a step-up code: adding a user, ending a session, the developer toggle, suspend/reactivate and security settings, staff roles. */
+/** The engine actions that carry a step-up code: adding a user, deleting or restoring a user, ending a session, the developer toggle, suspend/reactivate, security settings, staff roles, organisation delete/restore/re-parent, key-rotation requests, and editing an application. */
 const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((method === "POST" && (p.length === 1 || (p.length === 3 && ["delete","restore"].includes(p[2] ?? "")) || (p.length === 4 && p[2] === "sessions")))
   || (method === "PATCH" && (p.length === 2 || (p.length === 3 && p[2] === "developer")))))
   || (p[0] === "orgs" && method === "POST" && p.length === 3 && ["delete","restore","reparent"].includes(p[2] ?? ""))
@@ -518,6 +520,7 @@ const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((meth
   || (p[0] === "settings" && method === "PATCH" && p.length === 1)
   || (p[0] === "staff" && method === "PATCH" && p.length === 2)
   || (p[0] === "system" && method === "POST" && p.length === 2 && p[1] === "key-rotation-requests")
+  || (p[0] === "apps" && method === "PATCH" && p.length === 2)
 
 
 type TreeRow = { id: string; parent: string | null; deleted_at: Date | null }
@@ -789,9 +792,86 @@ export async function engine(r: Request) {
           }
           return err(404,"not_found")
         }
+        if (r.method === "PATCH" && p.length === 2) {
+          // Validate static body shapes after the auth:app:manage capability check and before step-up, so malformed
+          // inputs never debit the shared 5-per-5-minute attempt counter (matching users/settings/staff step-up routes).
+          if (Object.keys(b).some((k) => !["disabled","redirects","registry_url","launch_url","display_name","scopes","audience","method","code"].includes(k))) return err(400,"invalid_request")
+          const nextAud = "audience" in b ? safeURL(b.audience) : undefined
+          if (nextAud !== undefined && new URL(nextAud).origin === new URL(issuer).origin) return err(400,"invalid_audience")
+          let nextDisplayName: string | null | undefined
+          if ("display_name" in b) {
+            const name: unknown = b.display_name
+            if (name !== null && (typeof name !== "string" || !name.trim() || name.length>100 || /[\u0000-\u001f\u007f]/.test(name))) return err(400,"invalid_display_name")
+            nextDisplayName = typeof name === "string" ? name.trim() : null
+          }
+          if ("scopes" in b && (!Array.isArray(b.scopes) || b.scopes.length>2 || !b.scopes.every((scope: unknown) => scope === "profile" || scope === "email"))) return err(400,"invalid_scopes")
+          const nextLaunchUrl = "launch_url" in b ? launchUrl(b.launch_url) : undefined
+          if ("disabled" in b && typeof b.disabled !== "boolean") return err(400,"invalid_request")
+          const nextRedirects = "redirects" in b ? redirects(b.redirects) : undefined
+          if ("registry_url" in b && b.registry_url !== null) { if (typeof b.registry_url !== "string") return err(400,"invalid_request"); registryTarget(b.registry_url) }
+          const verify = await stepUp(s.userId,s.id,"auth:app:manage",b.method,b.code)
+          return transaction(async (c) => {
+            await verify(c)
+            const a = (await c.query<{ client_id: string | null; audience: string }>(`select client_id,audience from acl_app where app=$1 for update`,[app])).rows[0]
+            if (!a) return err(404,"not_found")
+            if (nextAud !== undefined) {
+              if (!a.client_id) return err(404,"not_found")
+              if (nextAud !== a.audience) {
+                if ((await c.query(`select 1 from acl_app where audience=$1 and app<>$2`,[nextAud,app])).rowCount) return err(409,"conflict")
+                // Atomically create or adopt an enabled resource; a disabled row (including one inserted concurrently) returns no row.
+                const adopted = await c.query<{ disabled: boolean | null }>(
+                  `insert into "oauthResource"(id,identifier,name,disabled,"dpopBoundAccessTokensRequired","policyVersion","createdAt","updatedAt")
+                   values($1,$2,$3,false,false,1,now(),now())
+                   on conflict(identifier) do update set "updatedAt"=now() where not coalesce("oauthResource".disabled,false)
+                   returning disabled`,
+                  [randomUUID(),nextAud,app],
+                )
+                if (adopted.rowCount !== 1 || adopted.rows[0]?.disabled) return err(409,"resource_disabled")
+                const linked = !!(await c.query(`select 1 from "oauthClientResource" where "clientId"=$1 and "resourceId"=$2`,[a.client_id,nextAud])).rowCount
+                if (linked) {
+                  await c.query(`delete from "oauthClientResource" where "clientId"=$1 and "resourceId"=$2`,[a.client_id,a.audience])
+                } else {
+                  const repointed = await c.query(`update "oauthClientResource" set "resourceId"=$3 where "clientId"=$1 and "resourceId"=$2`,[a.client_id,a.audience,nextAud])
+                  if (!repointed.rowCount) await c.query(`insert into "oauthClientResource"(id,"clientId","resourceId","createdAt") values($1,$2,$3,now())`,[randomUUID(),a.client_id,nextAud])
+                }
+                await c.query(`delete from "oauthClientResource" l using "oauthClient" cl where l."clientId"=cl."clientId" and cl.metadata->>'noovAgentClient'=$1 and l."resourceId"=$2`,[app,a.audience])
+                await c.query(`update acl_app set audience=$2,updated_at=now() where app=$1`,[app,nextAud])
+                await writeAudit(c,`user:${s.userId}`,"app.audience",{ app, before: a.audience, after: nextAud })
+              }
+            }
+            if (nextDisplayName !== undefined) {
+              await c.query(`update acl_app set display_name_override=$2 where app=$1 and display_name_override is distinct from $2`,[app, nextDisplayName])
+            }
+            if ("scopes" in b) {
+              const scopes = (await c.query<{ scopes: string[] | null }>(`select scopes from "oauthClient" where "clientId"=$1 for update`,[a.client_id])).rows[0]?.scopes
+              if (!Array.isArray(scopes)) return err(409,"scope_policy_unset")
+              const next = [...new Set([...scopes.filter((s) => s!=="profile" && s!=="email"),...(b.scopes as string[])])]
+              await c.query(`update "oauthClient" set scopes=$2,"updatedAt"=now() where "clientId"=$1`,[a.client_id,JSON.stringify(next)])
+            }
+            if (nextLaunchUrl !== undefined) {
+              if (!a.client_id) return err(404,"not_found")
+              await c.query(`update acl_app set launch_url=$2 where app=$1 and launch_url is distinct from $2`, [app, nextLaunchUrl])
+            }
+            if ("disabled" in b) {
+              await c.query(`update "oauthClient" set disabled=$2,"updatedAt"=now() where "clientId"=$1`,[a.client_id,b.disabled])
+            }
+            if (nextRedirects !== undefined) {
+              await c.query(`update "oauthClient" set "redirectUris"=$2,"grantTypes"=$3,"responseTypes"=$4,"postLogoutRedirectUris"=$5,"updatedAt"=now() where "clientId"=$1`,
+                [a.client_id,JSON.stringify(nextRedirects),JSON.stringify(["client_credentials",...(nextRedirects.length?["authorization_code","refresh_token"]:[])]),JSON.stringify(nextRedirects.length?["code"]:[]),JSON.stringify(nextRedirects.map((u)=>new URL("/apps/",u).toString()))])
+            }
+            if ("registry_url" in b) {
+              const changed = !!(await c.query(`update acl_app set registry_url=$2 where app=$1 and registry_url is distinct from $2 returning app`,[app,b.registry_url])).rowCount
+              if (changed) {
+                await c.query(`insert into acl_registry(app) values($1) on conflict do nothing`,[app])
+                await c.query(`update acl_registry set fetched_at=null,hash=null,candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`,[app])
+              }
+            }
+            return reply({ ok:true })
+          })
+        }
         return transaction(async (c) => {
           if (!await platform(s.userId,c,r.method==="GET")) return err(403,"forbidden")
-          const a = (await c.query(`select client_id from acl_app where app=$1 for update`,[app])).rows[0]
+          const a = (await c.query<{ client_id: string | null; audience: string }>(`select client_id,audience from acl_app where app=$1 for update`,[app])).rows[0]
           if (r.method === "POST" && !p[2]) {
             if (a) return err(409,"conflict")
             return reply(await provisionApp(c,s.userId,app,b),201)
@@ -805,43 +885,6 @@ export async function engine(r: Request) {
             const secret = p[2] === "rotate-secret" ? randomBytes(32).toString("base64url") : null
             await c.query(`update "oauthClient" set "clientSecret"=$2,"updatedAt"=now() where "clientId"=$1`,[a.client_id,secret ? `${hashSecret(secret)} ${current}` : current])
             return reply(secret ? { client_secret:secret } : { ok:true })
-          }
-          if (r.method === "PATCH" && !p[2]) {
-            if (Object.keys(b).some((k) => !["disabled","redirects","registry_url","launch_url","display_name","scopes"].includes(k))) return err(400,"invalid_request")
-            if ("display_name" in b) {
-              const name: unknown = b.display_name
-              if (name !== null && (typeof name !== "string" || !name.trim() || name.length>100 || /[\u0000-\u001f\u007f]/.test(name))) return err(400,"invalid_display_name")
-              await c.query(`update acl_app set display_name_override=$2 where app=$1 and display_name_override is distinct from $2`,[app, typeof name === "string" ? name.trim() : null])
-            }
-            if ("scopes" in b) {
-              if (!Array.isArray(b.scopes) || b.scopes.length>2 || !b.scopes.every((scope: unknown) => scope === "profile" || scope === "email")) return err(400,"invalid_scopes")
-              const scopes = (await c.query<{ scopes: string[] | null }>(`select scopes from "oauthClient" where "clientId"=$1 for update`,[a.client_id])).rows[0]?.scopes
-              if (!Array.isArray(scopes)) return err(409,"scope_policy_unset")
-              const next = [...new Set([...scopes.filter((s) => s!=="profile" && s!=="email"),...b.scopes])]
-              await c.query(`update "oauthClient" set scopes=$2,"updatedAt"=now() where "clientId"=$1`,[a.client_id,JSON.stringify(next)])
-            }
-            if ("launch_url" in b) {
-              if (!a.client_id) return err(404,"not_found")
-              await c.query(`update acl_app set launch_url=$2 where app=$1 and launch_url is distinct from $2`, [app, launchUrl(b.launch_url)])
-            }
-            if ("disabled" in b) {
-              if (typeof b.disabled !== "boolean") return err(400,"invalid_request")
-              await c.query(`update "oauthClient" set disabled=$2,"updatedAt"=now() where "clientId"=$1`,[a.client_id,b.disabled])
-            }
-            if ("redirects" in b) {
-              const rs = redirects(b.redirects)
-              await c.query(`update "oauthClient" set "redirectUris"=$2,"grantTypes"=$3,"responseTypes"=$4,"postLogoutRedirectUris"=$5,"updatedAt"=now() where "clientId"=$1`,
-                [a.client_id,JSON.stringify(rs),JSON.stringify(["client_credentials",...(rs.length?["authorization_code","refresh_token"]:[])]),JSON.stringify(rs.length?["code"]:[]),JSON.stringify(rs.map((u)=>new URL("/apps/",u).toString()))])
-            }
-            if ("registry_url" in b) {
-              if (b.registry_url !== null) registryTarget(String(b.registry_url))
-              const changed = !!(await c.query(`update acl_app set registry_url=$2 where app=$1 and registry_url is distinct from $2 returning app`,[app,b.registry_url])).rowCount
-              if (changed) {
-                await c.query(`insert into acl_registry(app) values($1) on conflict do nothing`,[app])
-                await c.query(`update acl_registry set fetched_at=null,hash=null,candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`,[app])
-              }
-            }
-            return reply({ ok:true })
           }
           return err(404,"not_found")
         })

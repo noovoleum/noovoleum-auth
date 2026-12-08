@@ -17,6 +17,8 @@ import { Textarea } from "@/components/ui/textarea"
 import { PageHeader, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { appsAtom, metaAtom, myAppsAtom } from "../data"
+import { ApiError } from "../directory-data"
+import { ConfirmUserAction, type UserAction } from "./access"
 
 const PermissionSpec = Schema.Struct({ actions: Schema.Array(Schema.String), description: Schema.optional(Schema.String) })
 const PermissionMap = Schema.Record(Schema.String, PermissionSpec)
@@ -78,6 +80,57 @@ async function request<A>(schema: Schema.Decoder<A>, app?: string, options?: Req
 const appError = (e: unknown, fallback: string) => e instanceof AppRequestError && (e.status === 401 || e.status === 403)
   ? "You no longer have permission for this action."
   : fallback
+
+const APP_DRAFT_REFUSALS = [
+  "invalid_audience", "invalid_url", "resource_disabled", "conflict",
+  "invalid_display_name", "invalid_scopes", "scope_policy_unset", "invalid_redirects",
+  "unsafe_registry", "invalid_request", "not_found",
+] as const
+
+type PatchOptions = {
+  title: string
+  description: string
+  onSuccess?: () => void
+  onError?: (error: unknown) => void
+}
+type PatchApp = (body: Record<string, unknown>, options: PatchOptions) => Promise<boolean>
+
+function useAccessTokenTtl() {
+  const meta = useAtomValue(metaAtom)
+  const seconds = AsyncResult.isSuccess(meta) ? meta.value.accessTokenTtlSeconds : undefined
+  return typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? seconds : undefined
+}
+function formatTtlShort(seconds: number) {
+  return seconds % 60 === 0 ? `${seconds / 60} min` : `${Math.round(seconds)} s`
+}
+function formatTtlLong(seconds: number) {
+  if (seconds % 60 === 0) {
+    const minutes = seconds / 60
+    return { within: `within ${minutes} minute${minutes === 1 ? "" : "s"}`, adj: `${minutes}-minute` }
+  }
+  const whole = Math.round(seconds)
+  return { within: `within ${whole} second${whole === 1 ? "" : "s"}`, adj: `${whole}-second` }
+}
+
+const detailError = (e: unknown, fallback: string) => {
+  if (e instanceof AppRequestError) {
+    if (e.code === "invalid_audience") return "Use an API audience on a different origin from the issuer."
+    if (e.code === "invalid_url") return "Enter a valid HTTPS URL without credentials or a fragment."
+    if (e.code === "resource_disabled") return "This API resource is disabled."
+    if (e.code === "conflict") return "Another application already uses this API audience."
+    if (e.code === "invalid_display_name") return "Enter a display name of at most 100 characters."
+    if (e.code === "invalid_scopes") return "Choose only the editable user scopes listed here."
+    if (e.code === "scope_policy_unset") return "This client does not have an editable scope policy."
+    if (e.code === "invalid_redirects") return "Use up to 32 exact HTTPS redirect URIs without credentials or fragments."
+    if (e.code === "unsafe_registry") return PULL_ERRORS.unsafe_registry!
+  }
+  return appError(e, fallback)
+}
+
+const httpsUrl = (value: string) => {
+  try { const url = new URL(value); return value.length <= 2048 && url.protocol === "https:" && !url.username && !url.password && !value.includes("#") && !/\s|\\/.test(value) }
+  catch { return false }
+}
 
 function LoadFailure({ error, message, retry }: { error: unknown; message: string; retry: () => void }) {
   if (error instanceof AppRequestError) {
@@ -172,10 +225,42 @@ export function ClientPage(props: ClientPageProps) {
 
 function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const { appRead, appManage } = useMe()
+  const cache = useQueryClient()
   const rotation = useRef(false)
   const sections = useRef<HTMLElement>(null)
+  const [stepUp, setStepUp] = useState<UserAction>()
   const query = useQuery({ queryKey: [...registryKey, app], queryFn: ({ signal }) => request(Client, app, { signal }), enabled: () => appRead === true && !rotation.current, retry: false, staleTime: 0 })
   const client = query.data
+  const refreshDetail = useCallback(
+    () => Promise.all([cache.invalidateQueries({ queryKey: registryKey }), cache.invalidateQueries({ queryKey: ["app-overview"] })]),
+    [cache],
+  )
+  const patchApp: PatchApp = useCallback(async (body, options) => {
+    try {
+      await request(Saved, app, { method: "PATCH", body: JSON.stringify(body) })
+      return true
+    } catch (e) {
+      if (e instanceof AppRequestError && e.status === 403 && e.code === "step_up_required") {
+        setStepUp({
+          title: options.title,
+          description: options.description,
+          url: engineUrl(app),
+          method: "PATCH",
+          fields: body,
+          onSuccess: options.onSuccess,
+          back: options.onError ? (err) => {
+            const code = err.code ?? ""
+            if (!code || !(APP_DRAFT_REFUSALS as readonly string[]).includes(code)) return false
+            options.onError!(new AppRequestError(err instanceof ApiError ? err.status : 400, code))
+            void cache.invalidateQueries({ queryKey: registryKey })
+            return true
+          } : undefined,
+        })
+        return false
+      }
+      throw e
+    }
+  }, [app, cache])
   useEffect(() => {
     sections.current?.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "center" })
   }, [current, client?.app])
@@ -186,6 +271,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const tab = "-mb-px inline-flex min-h-11 shrink-0 items-center border-b-2 border-transparent text-sm text-muted-foreground hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:font-semibold aria-[current=page]:text-foreground"
   const canEdit = appManage === true && !query.isRefetchError
   return <>
+    {stepUp && <ConfirmUserAction action={stepUp} blocked={query.isRefetchError} close={() => setStepUp(undefined)} refresh={refreshDetail} />}
     <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm"><ApplicationsBack q={q} /><ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" /><span className="min-w-0 truncate">{client.app}</span></nav>
     <PageHeader title={client.display_name ?? client.app} description={client.display_name && client.display_name !== client.app ? `${client.app} · OAuth client` : "OAuth client"} />
     <nav ref={sections} aria-label="Application sections" className="flex gap-6 overflow-x-auto border-b">
@@ -193,8 +279,8 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
         <Link key={to} to={to} params={{ app }} search={{ q }} activeOptions={{ exact: true }} className={tab}>{label}</Link>)}
     </nav>
     {query.isRefetchError && <LoadFailure error={query.error} message="Could not refresh this application. Retry before making more changes." retry={() => void query.refetch()} />}
-    {current === "redirects" ? <Redirects key={app} client={client} canEdit={canEdit} />
-      : current === "permissions" ? <Permissions key={app} client={client} canEdit={canEdit} />
+    {current === "redirects" ? <Redirects key={app} client={client} canEdit={canEdit} patchApp={patchApp} />
+      : current === "permissions" ? <Permissions key={app} client={client} canEdit={canEdit} patchApp={patchApp} />
       : current === "agents" ? <Agents key={app} client={client} canEdit={canEdit} />
       : <>{current === "overview" && <dl className="divide-y border-y text-sm">
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)] sm:items-center">
@@ -202,7 +288,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
         </div>
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]"><dt className="font-medium">API audience</dt><dd className="text-muted-foreground [overflow-wrap:anywhere]">{client.audience}</dd></div>
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]"><dt className="font-medium">Status</dt><dd className="text-muted-foreground">{client.disabled ? "Disabled" : "Enabled"}</dd></div>
-      </dl>}<ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} /></>}
+      </dl>}<ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} patchApp={patchApp} /></>}
   </>
 }
 
@@ -221,7 +307,72 @@ function ProviderEndpoints() {
   </dl>
 }
 
-function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { section: "overview" | "oauth"; client: Client; canEdit: boolean; stale: boolean; pauseDetail: (paused: boolean) => void }) {
+function OverviewEditForm({ client, locked, save, setError }: {
+  client: Client; locked: boolean; save: (body: Record<string, unknown>, meta: { title: string; description: string }) => Promise<void>; setError: (message: string) => void
+}) {
+  const id = useId()
+  const formRef = useRef<HTMLFormElement>(null)
+  const ttl = useAccessTokenTtl()
+  const expiryCopy = ttl ? `until they expire (${formatTtlShort(ttl)})` : "until they expire"
+  const [audience, setAudience] = useState(client.audience)
+  const trimmedAudience = audience.trim()
+  const audienceChanged = trimmedAudience !== client.audience
+  function submit() {
+    const form = formRef.current
+    if (!form) return
+    const data = new FormData(form)
+    const nextDisplayName = String(data.get("display_name") ?? "").trim() || null
+    const nextLaunchUrl = String(data.get("launch_url") ?? "").trim() || null
+    const nextAudience = String(data.get("audience") ?? "").trim()
+    const currentLaunchUrl = client.launch_url ?? null
+    const audienceEdited = nextAudience !== client.audience
+    if (audienceEdited && !httpsUrl(nextAudience)) {
+      setError("Enter a valid HTTPS API audience without credentials or a fragment.")
+      return
+    }
+    const body: Record<string, unknown> = nextDisplayName !== (client.display_name_override ?? null) ? { display_name: nextDisplayName } : {} // the field edits the override
+    if (nextLaunchUrl !== currentLaunchUrl) body.launch_url = nextLaunchUrl
+    if (audienceEdited) body.audience = nextAudience
+    const name = client.display_name ?? client.app
+    return save(body, audienceEdited
+      ? { title: `Change API audience for ${name}`, description: `Changes the API audience to ${nextAudience}. Old-audience bindings and agent clients stop working; access tokens already minted stay valid ${expiryCopy}. Re-provision agent clients after.` }
+      : { title: `Update ${name}`, description: "Saves the updated application settings." })
+  }
+  function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (audienceChanged) return // changing API audience goes through the hold button only
+    void submit()
+  }
+  return <form ref={formRef} className="space-y-3" onSubmit={onSubmit} onChange={() => setError("")}>
+    <fieldset disabled={locked} className="space-y-3">
+      <div className="space-y-1">
+        <Label htmlFor={`${id}-display-name`}>Display name</Label>
+        <Input id={`${id}-display-name`} name="display_name" maxLength={100} className={touch} defaultValue={client.display_name_override ?? ""} placeholder={client.display_name ?? client.app} />
+      </div>
+      <div className="space-y-1">
+        <Label htmlFor={`${id}-launch-url`}>Launch URL</Label>
+        <Input id={`${id}-launch-url`} name="launch_url" type="url" maxLength={2048} className={touch} defaultValue={client.launch_url ?? ""} placeholder="https://app.example" />
+        <p className="text-xs text-muted-foreground">Leave the name blank for the manifest name. A launch link does not grant access.</p>
+      </div>
+      <div className="space-y-1">
+        <Label htmlFor={`${id}-audience`}>API audience</Label>
+        <Input id={`${id}-audience`} name="audience" type="url" required maxLength={2048} className={touch} value={audience} onChange={(e) => { setAudience(e.target.value); setError("") }} aria-describedby={`${id}-audience-help`} />
+        <p id={`${id}-audience-help`} className="text-xs text-muted-foreground">Changing it breaks tokens and agent clients issued for the old audience; re-provision agent clients after. Access tokens already minted for the old audience stay valid {expiryCopy}.</p>
+      </div>
+      <div className={audienceChanged ? "pb-5" : undefined}>
+        {audienceChanged
+          ? <ConfirmButton key={JSON.stringify([client.audience, trimmedAudience])} mode="hold" destructive size="sm" className={touch} disabled={locked} label="Save changes"
+              description="Changing the API audience breaks tokens and agent clients issued for the old audience; re-provision agent clients after."
+              onConfirm={submit} />
+          : <Button size="sm" className={touch}>Save changes</Button>}
+      </div>
+    </fieldset>
+  </form>
+}
+
+type RunOutcome = void | typeof Rotation.Type | "step_up"
+
+function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchApp }: { section: "overview" | "oauth"; client: Client; canEdit: boolean; stale: boolean; pauseDetail: (paused: boolean) => void; patchApp: PatchApp }) {
   const cache = useQueryClient()
   const id = useId()
   const pending = useRef(false)
@@ -233,23 +384,32 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { se
   const block = useCallback(() => pending.current || secret !== null, [secret])
   useBlocker({ shouldBlockFn: block, enableBeforeUnload: block })
   const locked = busy || stale || secret !== null
-  async function run(work?: () => Promise<void | typeof Rotation.Type>) {
+  async function run(work?: () => Promise<RunOutcome>) {
     if (!canEdit || pending.current || (work ? locked : secret === null)) return
     pending.current = true; setBusy(true); setError(""); setConfirm(null)
     try {
       if (work) {
-        const issued = await work()
+        const outcome = await work()
+        if (outcome === "step_up") return
         // Finish the one-time handoff before a refetch can replace this page.
-        if (issued) { setSecret(issued.client_secret); return }
+        if (outcome) { setSecret(outcome.client_secret); return }
       } else { setSecret(null); pauseDetail(false) }
       await Promise.all([cache.invalidateQueries({ queryKey: registryKey }), cache.invalidateQueries({ queryKey: ["app-overview"] })])
     } catch (e) {
       pauseDetail(false)
-      setError(appError(e, "Could not confirm the change. Check the current client details before trying again."))
+      setError(detailError(e, "Could not confirm the change. Check the current client details before trying again."))
       void cache.invalidateQueries({ queryKey: registryKey })
     } finally { pending.current = false; setBusy(false) }
   }
-  const save = (body: unknown) => run(async () => { await request(Saved, client.app, { method: "PATCH", body: JSON.stringify(body) }); toast.success("Application updated") })
+  const save = (body: Record<string, unknown>, meta: { title: string; description: string }) => run(async (): Promise<RunOutcome> => {
+    const applied = await patchApp(body, {
+      ...meta,
+      onSuccess: () => toast.success("Application updated"),
+      onError: (e) => setError(detailError(e, "Could not confirm the change. Check the current client details before trying again.")),
+    })
+    if (!applied) return "step_up"
+    toast.success("Application updated")
+  })
   const rotate = () => run(async () => {
     // Pause synchronously before cancelling so an online event cannot start another read.
     pauseDetail(true)
@@ -272,7 +432,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { se
         <div><dt className="font-medium">Machine scopes</dt><dd className="text-muted-foreground">{client.machine_scopes?.join(", ") || "Not set"}</dd></div>
       </dl>
       {canEdit && Array.isArray(client.scopes) && <form key={scopes.join(" ")} className="space-y-2 border-t pt-3" onSubmit={(e) => {
-        e.preventDefault(); void save({ scopes: new FormData(e.currentTarget).getAll("scope") })
+        e.preventDefault(); void save({ scopes: new FormData(e.currentTarget).getAll("scope") }, { title: `Update user scopes for ${client.display_name ?? client.app}`, description: "Changes which user scopes this client can request." })
       }}>
         <fieldset disabled={locked} className="space-y-2"><legend className="text-sm font-medium">Editable user scopes</legend>
           <div className="flex flex-wrap gap-4">{["profile", "email"].map((scope) => <label key={scope} className="flex min-h-9 items-center gap-2 text-sm"><input name="scope" type="checkbox" value={scope} defaultChecked={scopes.includes(scope)} />{scope}</label>)}</div>
@@ -284,15 +444,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { se
     {section === "overview" && <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-branding`}>
       <h2 id={`${id}-branding`} className="font-semibold">Branding</h2>
       <div className="flex min-w-0 items-center gap-3">{client.has_icon ? <img src={`${engineUrl(client.app)}/icon${iconRevision ? `?v=${iconRevision}` : ""}`} alt="" className="size-10 rounded object-contain" /> : <AppIcon appId={client.app} className="size-10" />}<span className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{client.display_name ?? client.app}</span></div>
-      {canEdit ? <><form key={`${client.display_name_override}:${client.launch_url}`} className="space-y-3" onSubmit={(e) => {
-        e.preventDefault(); const data = new FormData(e.currentTarget)
-        void save({display_name: String(data.get("display_name")).trim() || null, launch_url: String(data.get("launch_url")).trim() || null})
-      }}><fieldset disabled={locked} className="space-y-3">
-        <label className="block text-sm font-medium">Display name<Input name="display_name" maxLength={100} defaultValue={client.display_name_override ?? ""} placeholder={client.display_name ?? client.app} /></label>
-        <label className="block text-sm font-medium">Launch URL<Input name="launch_url" type="url" maxLength={2048} defaultValue={client.launch_url ?? ""} placeholder="https://app.example" /></label>
-        <p className="text-xs text-muted-foreground">Leave the name blank for the manifest name. A launch link does not grant access.</p>
-        <Button size="sm" className={touch}>Save branding</Button>
-      </fieldset></form>
+      {canEdit ? <><OverviewEditForm key={`${client.display_name_override}:${client.launch_url}:${client.audience}`} client={client} locked={locked} save={save} setError={setError} />
       <form className="space-y-2 border-t pt-3" onSubmit={(e) => {
         e.preventDefault(); const file = new FormData(e.currentTarget).get("icon")
         if (!(file instanceof File) || !file.size || file.size > 256*1024) { setError("Choose a PNG of at most 256 KiB."); return }
@@ -308,12 +460,12 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { se
       <p className="text-sm text-muted-foreground">{stale ? "Rotation status could not be refreshed." : busy && !secret ? "Checking rotation status…" : rotationPending ? "Two secrets are currently valid. Update the integration before revoking the previous secret." : "No rotation in progress."}</p>
       {canEdit && secret && <div role="status" className="space-y-2 rounded-md border bg-muted p-3"><p className="text-sm font-semibold">Copy the new secret now. It won’t be shown again.</p><code className="block select-all text-xs [overflow-wrap:anywhere]">{secret}</code><div className="flex gap-2"><Button size="sm" onClick={() => void copy(secret)}>Copy secret</Button><Button size="sm" variant="outline" onClick={() => void run()}>Done</Button></div></div>}
       {canEdit && !secret && <div className="flex flex-wrap gap-2">
-        <Button size="sm" variant="outline" className={touch} disabled={locked} onClick={() => client.disabled ? void save({disabled:false}) : setConfirm("disable")}>{client.disabled ? "Enable client" : "Disable client"}</Button>
+        <Button size="sm" variant="outline" className={touch} disabled={locked} onClick={() => client.disabled ? void save({ disabled: false }, { title: `Enable ${client.display_name ?? client.app}`, description: "Re-enables sign-ins and token requests for this client." }) : setConfirm("disable")}>{client.disabled ? "Enable client" : "Disable client"}</Button>
         <Button size="sm" variant="outline" className={touch} disabled={locked} onClick={() => setConfirm(client.rotation_pending ? "revoke" : "rotate")}>{client.rotation_pending ? "Revoke previous secret" : "Rotate secret"}</Button>
       </div>}
       {canEdit && !stale && confirm && <div role="group" aria-label="Confirm credential change" className="space-y-2 rounded-md border p-3 text-sm">
         <p>{confirm === "disable" ? "Disable new sign-ins and token requests for this client? Already-issued offline-verified tokens may remain valid until expiry." : confirm === "revoke" ? "Revoke the previous secret? Integrations still using it will stop authenticating." : "Issue a new secret? The previous secret stays active until you revoke it."}</p>
-        <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => setConfirm(null)}>Cancel</Button><ConfirmButton key={confirm} mode="hold" size="sm" label="Confirm" disabled={busy} onConfirm={() => confirm === "disable" ? save({disabled:true}) : confirm === "rotate" ? rotate() : revoke()} /></div>
+        <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => setConfirm(null)}>Cancel</Button><ConfirmButton key={confirm} mode="hold" size="sm" label="Confirm" disabled={busy} onConfirm={() => confirm === "disable" ? save({ disabled: true }, { title: `Disable ${client.display_name ?? client.app}`, description: "Disables new sign-ins and token requests for this client." }) : confirm === "rotate" ? rotate() : revoke()} /></div>
       </div>}
     </section>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
@@ -321,10 +473,6 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail }: { se
 }
 
 const redirectLines = (field: FormDataEntryValue | null) => String(field ?? "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
-const httpsUrl = (value: string) => {
-  try { const url = new URL(value); return value.length <= 2048 && url.protocol === "https:" && !url.username && !url.password && !value.includes("#") && !/\s|\\/.test(value) }
-  catch { return false }
-}
 const checkRedirects = (uris: string[]) => uris.length > 32 ? "Enter at most 32 redirect URIs." : uris.some((uri) => !httpsUrl(uri))
   ? "Use exact HTTPS URLs without credentials or fragments, one per line." : undefined
 
@@ -360,7 +508,7 @@ const RESOURCE = /^[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*$/, ACTION = /
 const flatPerms = (m: PermissionMap | undefined) => Object.entries(m ?? {}).flatMap(([r, p]) => p.actions.map((a) => `${r}:${a}`))
 type Pending = { kind: "removals" | "restores"; permissions: string[] }
 
-function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) {
+function Permissions({ client, canEdit, patchApp }: { client: Client; canEdit: boolean; patchApp: PatchApp }) {
   const cache = useQueryClient()
   const id = useId()
   const catalog = useAtomValue(appsAtom)
@@ -451,12 +599,23 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
     const value = String(new FormData(event.currentTarget).get("registry_url") ?? "").trim()
     if (value && !registryUrl(value)) { setError("Use exactly https://<host>/.well-known/permissions.json, without credentials, query or fragment."); return }
     setBusy(true); setError("")
-    try {
-      await request(Saved, client.app, { method: "PATCH", body: JSON.stringify({ registry_url: value || null }) })
-      await cache.invalidateQueries({ queryKey: registryKey })
+    const onUrlError = (e: unknown) => setError(e instanceof AppRequestError ? PULL_ERRORS[e.code] ?? appError(e, "Could not save the registry URL.") : "Could not save the registry URL.")
+    const onUrlSaved = () => {
       setEditing(false); setPending(null); setConfirmed({})
       toast.success(value ? "Registry URL saved" : "Registry URL removed")
-    } catch (e) { setError(e instanceof AppRequestError ? PULL_ERRORS[e.code] ?? appError(e, "Could not save the registry URL.") : "Could not save the registry URL.") }
+    }
+    try {
+      const applied = await patchApp({ registry_url: value || null }, {
+        title: `Update registry URL for ${client.display_name ?? client.app}`,
+        description: value ? `Sets the permission registry URL to ${value}.` : "Removes the permission registry URL and stops fetching.",
+        onSuccess: onUrlSaved,
+        onError: onUrlError,
+      })
+      if (applied) {
+        await cache.invalidateQueries({ queryKey: registryKey })
+        onUrlSaved()
+      }
+    } catch (e) { onUrlError(e) }
     finally { setBusy(false) }
   }
   const confirmStep = () => pending && <div role="group" aria-label="Confirm permission changes" className="space-y-2 rounded-md border border-tone-warning/40 p-3 text-sm">
@@ -574,7 +733,7 @@ function Permissions({ client, canEdit }: { client: Client; canEdit: boolean }) 
   </div>
 }
 
-function Redirects({ client, canEdit }: { client: Client; canEdit: boolean }) {
+function Redirects({ client, canEdit, patchApp }: { client: Client; canEdit: boolean; patchApp: PatchApp }) {
   const cache = useQueryClient()
   const [draft, setDraft] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -594,12 +753,23 @@ function Redirects({ client, canEdit }: { client: Client; canEdit: boolean }) {
     if (invalid) { setError(invalid); return }
     setSaving(true)
     setError("")
+    const onRedirectError = (e: unknown) => setError(detailError(e, "Could not confirm the update. Check the saved redirect URIs before trying again."))
+    // ConfirmUserAction refreshes the detail before calling this: do not overwrite fresh data with the captured client.
+    const onRedirectSaved = () => setDraft(null)
     try {
-      await request(Saved, client.app, { method: "PATCH", body: JSON.stringify({ redirects }) })
-      cache.setQueryData([...registryKey, client.app], { ...client, redirects: [...new Set(redirects)] })
-      void cache.invalidateQueries({ queryKey: registryKey })
-      setDraft(null)
-    } catch (e) { setError(appError(e, "Could not confirm the update. Check the saved redirect URIs before trying again.")) }
+      const applied = await patchApp({ redirects }, {
+        title: `Update redirect URIs for ${client.display_name ?? client.app}`,
+        description: redirects.length ? `Saves ${redirects.length} authorized redirect URI${redirects.length === 1 ? "" : "s"} for this client.` : "Clears all redirect URIs and disables redirect-based sign-in for this client.",
+        onSuccess: onRedirectSaved,
+        onError: onRedirectError,
+      })
+      if (applied) {
+        // Direct success (no dialog) has no refresh: update the cache from the captured client here only.
+        cache.setQueryData([...registryKey, client.app], { ...client, redirects: [...new Set(redirects)] })
+        onRedirectSaved()
+        void cache.invalidateQueries({ queryKey: registryKey })
+      }
+    } catch (e) { onRedirectError(e) }
     finally { setSaving(false) }
   }
   return <section aria-labelledby={`${id}-title`}>
@@ -647,6 +817,11 @@ type AgentClient = NonNullable<Client["agent_clients"]>[number]
 function Agents({ client, canEdit }: { client: Client; canEdit: boolean }) {
   const cache = useQueryClient()
   const id = useId()
+  const ttl = useAccessTokenTtl()
+  const ttlLong = ttl ? formatTtlLong(ttl) : null
+  const disableDescription = ttlLong
+    ? `Everyone using it is cut off at their next refresh, ${ttlLong.within}. This can't be undone; to bring it back, register a new agent client and people sign in again. A sign-in finishing at this moment may still receive one ${ttlLong.adj} token.`
+    : "Everyone using it is cut off at their next refresh, until their tokens expire. This can't be undone; to bring it back, register a new agent client and people sign in again. A sign-in finishing at this moment may still receive one token until it expires."
   const formRef = useRef<HTMLFormElement>(null)
   const [adding, setAdding] = useState(false)
   const [editing, setEditing] = useState<AgentClient | null>(null)
@@ -755,7 +930,7 @@ function Agents({ client, canEdit }: { client: Client; canEdit: boolean }) {
             <div className="min-w-0 text-xs text-muted-foreground">{agent.redirects.length} redirect{agent.redirects.length === 1 ? "" : "s"}<div className="truncate font-mono" title={agent.redirects[0]}>{agent.redirects[0]}</div></div>
             <div>{agent.disabled ? <Badge variant="outline" className="bg-muted">Disabled</Badge> : <Badge variant="outline">Enabled</Badge>}</div>
             <div className="flex flex-wrap gap-2 md:justify-end">{canEdit && !agent.disabled && <><Button variant="outline" size="sm" className={touch} onClick={() => startEdit(agent)}>Edit</Button><ConfirmButton mode="type" destructive size="sm" className={touch} label="Disable…" title={`Disable ${agent.name} permanently?`} confirmText={agent.name} disabled={busy} error={disableError?.client_id === agent.client_id ? disableError.message : undefined}
-              description="Everyone using it is cut off at their next refresh, within 5 minutes. This can't be undone; to bring it back, register a new agent client and people sign in again. A sign-in finishing at this moment may still receive one 5-minute token." onConfirm={() => disableAgent(agent)} /></>}</div>
+              description={disableDescription} onConfirm={() => disableAgent(agent)} /></>}</div>
           </li>)}
         </ul>
       </div> : <p className="rounded-lg border px-4 py-6 text-sm text-muted-foreground">No agent clients registered yet.</p>}

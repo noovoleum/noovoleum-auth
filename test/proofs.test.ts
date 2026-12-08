@@ -1,5 +1,5 @@
 // Contract §15 spike proofs P1..P7 against a real server + Postgres. Run: `bun run proofs`.
-// Starts PROOFS_PG_IMAGE (default postgres:16) on a unique port and the built server; removes both afterwards.
+// Starts PROOFS_PG_IMAGE (default postgres:18) on a unique port and the built server; removes both afterwards.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto"
 import { connect, createServer } from "node:net"
@@ -23,7 +23,7 @@ const externalFixture = process.env.PROOFS_PG_FIXTURE
       return f as {url:string;namespace:string;namespace_uid:string;token:string;system_identifier:string}
     })() : undefined
 let externalValidated=false
-const PG_IMAGE = process.env.PROOFS_PG_IMAGE ?? "postgres:16"
+const PG_IMAGE = process.env.PROOFS_PG_IMAGE ?? "postgres:18"
 const claimedPorts = new Set<number>()
 const freePort = async () => {
   for (;;) {
@@ -69,7 +69,7 @@ const env: Record<string, string> = {
   ...(process.env as Record<string, string>), DATABASE_URL: DB, PORT: String(PORT), PASSWORD: PW,
   BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
-  ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https",
+  ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https", AUDIT_SINKS: "", OUTBOX_WORKER: "off",
   // The main server has no mail sender, whatever the shell exports; lanes that need one set it.
   SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", AUTH_EMAIL_FROM: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", REGISTRY_REFRESH: "off",
 }
@@ -698,6 +698,62 @@ test("v3 Developer capabilities are independent at content delivery", async () =
   }
 })
 
+const hotp = (key: Buffer, period = Math.floor(Date.now() / 30_000)) => {
+  const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+  const digest = createHmac("sha1", key).update(counter).digest()
+  return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+}
+const totp = (encoded: string, period?: number) => hotp(Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2))), period)
+/** A six-digit code the verifier refuses for every period around now (p-1..p+1): never the right one by accident. */
+const wrongTotp = (secret: string) => {
+  const now = Math.floor(Date.now() / 30_000)
+  const accepted = new Set([now - 1, now, now + 1].map((p) => totp(secret, p)))
+  return ["000000", "111111", "222222"].find((c) => !accepted.has(c))!
+}
+/** The platform must always keep a usable owner (noov_owner_invariant), or no member change in it can commit. The full
+ *  suite inherits one from the bootstrap proof; a shard or a filtered run that reaches a proof alone does not, so seed one. */
+async function ensureUsableOwner(pin: string) {
+  const usable = await q(`select 1 from member m join passkey p on p."userId"=m."userId" where m."organizationId"=$1 and m.role ~ '(^|,)platform_owner(,|$)'`,[pin])
+  if (usable.length) return
+  const keeper = await cli("user", `keeper-${randomBytes(4).toString("hex")}@noov.test`, "Fixture Owner")
+  await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), keeper, randomUUID()])
+  await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, keeper])
+}
+async function enrollStepUp(host: string, jar: Jar, userId: string) {
+  const enrolled = await req(host, "/api/auth/two-factor/enable", {
+    jar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ password: PW }),
+  })
+  expect(enrolled.status).toBe(200)
+  const enrollment = await enrolled.json() as { totpURI: string; backupCodes: string[] }
+  const secret = new URL(enrollment.totpURI).searchParams.get("secret")!
+  const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+  const verified = await req(host, "/api/auth/two-factor/verify-totp", {
+    jar, method: "POST", headers: { ...json(0), origin: `http://${host}`, "x-auth-enrollment": binding }, body: JSON.stringify({ code: totp(secret) }),
+  })
+  expect(verified.status).toBe(200)
+  const used = new Set<string>()
+  const pick = async (consume: boolean): Promise<{ method: "totp"; code: string }> => {
+    const deadline = performance.now() + 65_000
+    while (performance.now() < deadline) {
+      const nowMs = Date.now(), period = Math.floor(nowMs / 30_000)
+      const candidates = nowMs % 30_000 < 25_000 ? [period, period + 1, period - 1] : [period, period + 1]
+      for (const p of candidates) {
+        const code = totp(secret, p)
+        if (!used.has(code)) { if (consume) used.add(code); return { method: "totp", code } }
+      }
+      await Bun.sleep(Math.max(50, (period + 1) * 30_000 - Date.now() + 50))
+    }
+    throw new Error("No fresh fixture TOTP within 65 seconds")
+  }
+  const cleanup = async () => {
+    await qa(`update "user" set "twoFactorEnabled"=false where id=$1`, [userId]).catch(() => {})
+    await q(`delete from "twoFactor" where "userId"=$1`, [userId]).catch(() => {})
+    await q(`delete from verification where identifier=any($1::text[]) or starts_with(identifier,$2) or starts_with(identifier,$3)`,
+      [[`noov:step-up-attempt:${userId}`, `noov:step-up-send:${userId}`], `noov:step-up-used:${userId}:`, `noov:step-up-email:${userId}:`]).catch(() => {})
+  }
+  return { secret, next: () => pick(true), peek: () => pick(false), cleanup }
+}
+
 test("v3 application branding and scope changes are capability-gated and preserve machine grants", async () => {
   const host = new URL(ORIGIN).host
   const operator = await signIn(host, "owner@noov.test")
@@ -712,7 +768,11 @@ test("v3 application branding and scope changes are capability-gated and preserv
   const png = (await import("pngjs")).PNG
   const image = png.sync.write(new png({width:1,height:1}))
   const upload = (jar: Jar, bytes: Buffer) => req(host,path+"/icon",{jar,method:"PUT",headers:{origin:ORIGIN,"content-type":"image/png"},body:new Uint8Array(bytes)})
+  const su = await enrollStepUp(host, operator, ids["owner@noov.test"]!)
   try {
+    // This proof promotes its operator to platform_owner with a fresh factor: alone, that would make it the only
+    // usable owner and the restore below would trip the owner invariant. Keep a usable owner beside it.
+    await ensureUsableOwner(pin)
     await qa(`update member set role='platform_owner' where id=$1`,[member.id])
     await cli("ceiling","noovoleum",JSON.stringify({"auth:app":["read","manage"]}))
     const issued = await login(staff,nexus,host)
@@ -721,7 +781,7 @@ test("v3 application branding and scope changes are capability-gated and preserv
     expect(!!code).toBe(true)
     expect((await edit(staff,{scopes:["profile"]})).status).toBe(403)
     expect((await edit(operator,{scopes:["apps:register"]})).status).toBe(400)
-    expect((await edit(operator,{display_name:"Partner dispatch",scopes:["profile"]})).status).toBe(200)
+    expect((await edit(operator,{display_name:"Partner dispatch",scopes:["profile"],...(await su.next())})).status).toBe(200)
     const detail = await (await req(host,path,{jar:operator})).json()
     expect(detail.display_name).toBe("Partner dispatch")
     expect(detail.scopes).toEqual(["openid","offline_access","profile"])
@@ -773,10 +833,11 @@ test("v3 application branding and scope changes are capability-gated and preserv
     expect((await removeIcon(staff)).status).toBe(403)
     expect((await removeIcon(operator)).status).toBe(200)
     expect((await req(host,path+"/icon",{jar:staff})).status).toBe(404)
-    expect((await edit(operator,{display_name:null})).status).toBe(200)
+    expect((await edit(operator,{display_name:null,...(await su.next())})).status).toBe(200)
     expect(await (await req(host,path,{jar:operator})).json()).toMatchObject({display_name:"nexus",has_icon:false})
     expect(await (await req(host,"/v1/me/apps",{jar:staff})).json()).toEqual([])
   } finally {
+    await su.cleanup()
     await qa(`update "oauthClient" set scopes=$2 where "clientId"=$1`,[nexus.id,JSON.stringify(original.scopes)])
     await qa(`update acl_app set display_name_override=null,icon_png=null where app='nexus'`)
     await qa(`update member set role=$1 where id=$2`,[member.role,member.id])
@@ -793,14 +854,7 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
   const ceiling = await q<{resource:string;action:string}>(`select resource,action from acl_org_ceiling where org_id=$1`,[pin])
   const write = (path: string, body: unknown, jar = actor, method = "PATCH", origin = ORIGIN, signal?: AbortSignal) => req(host,path,{jar,method,signal,headers:{...json(0),origin},body:JSON.stringify(body)})
   const user = `/v1/engine/users/${id}`
-  // The platform must always keep a usable owner (noov_owner_invariant), or no member change in it can commit. The full
-  // suite inherits one from the bootstrap proof; the step-up CI shard runs this proof alone, so seed one here.
-  const usable = await q(`select 1 from member m join passkey p on p."userId"=m."userId" where m."organizationId"=$1 and m.role ~ '(^|,)platform_owner(,|$)'`,[pin])
-  if (!usable.length) {
-    const keeper = await cli("user", `keeper-${randomBytes(4).toString("hex")}@noov.test`, "Fixture Owner")
-    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), keeper, randomUUID()])
-    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, keeper])
-  }
+  await ensureUsableOwner(pin)
   try {
     await qa(`update member set role='platform_owner' where id=$1`,[member.id])
     await cli("ceiling","noovoleum",JSON.stringify({"auth:user":["manage"],"auth:session":["revoke"],"auth:platform.staff":["manage"],"auth:developer.docs":["read"]}))
@@ -1127,12 +1181,18 @@ test("launcher reads editable registry URLs and only returns apps the session ca
   expect(await read(staff)).toEqual([])
   expect((await req(host, path)).status).toBe(401)
   const admin = await signIn(host, "admin@noov.test")
-  const update = (jar: Jar, app: string, launch_url: unknown, origin = ORIGIN) => req(host, `/v1/engine/apps/${app}`, {
-    jar, method: "PATCH", headers: { ...json(0), origin }, body: JSON.stringify({ launch_url }),
+  const update = (jar: Jar, app: string, launch_url: unknown, origin = ORIGIN, proof: Record<string, unknown> = {}) => req(host, `/v1/engine/apps/${app}`, {
+    jar, method: "PATCH", headers: { ...json(0), origin }, body: JSON.stringify({ launch_url, ...proof }),
   })
   const platform = await ORG("noovoleum")
   const [saved] = await q(`select m.id, m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email='owner@noov.test'`, [platform])
   const operator = await signIn(host, "owner@noov.test")
+  const helperEmail = `launch-op-${randomBytes(4).toString("hex")}@noov.test`
+  const helperId = await cli("user", helperEmail, "Launch Operator")
+  await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), platform, helperId])
+  const helperJar = await signIn(host, helperEmail)
+  const su1 = await enrollStepUp(host, operator, ids["owner@noov.test"]!)
+  const su2 = await enrollStepUp(host, helperJar, helperId)
   const href = "https://launch-nexus.test/workspace"
   try {
     await qa(`update member set role='platform_owner' where id=$1`, [saved.id])
@@ -1143,8 +1203,8 @@ test("launcher reads editable registry URLs and only returns apps the session ca
     for (const value of ["http://launch.test", "javascript:alert(1)", "https://user@launch.test", "https:launch.test", 12]) {
       expect((await update(operator, "nexus", value)).status).toBe(400)
     }
-    expect((await update(operator, "nexus", href)).status).toBe(200)
-    expect((await update(operator, "warden", "https://launch-warden.test")).status).toBe(200)
+    expect((await update(operator, "nexus", href, ORIGIN, await su1.next())).status).toBe(200)
+    expect((await update(operator, "warden", "https://launch-warden.test", ORIGIN, await su1.next())).status).toBe(200)
     expect(await read(staff)).toEqual([{ id: "nexus", title: "nexus", href }])
     expect(await read(owner)).toHaveLength(2)
     const catalog = async (jar: Jar) => {
@@ -1155,14 +1215,17 @@ test("launcher reads editable registry URLs and only returns apps the session ca
     expect((await catalog(operator)).launchUrl).toBe(href)
     expect((await catalog(owner)).launchUrl).toBeUndefined()
     const changed = "https://launch-nexus.test/new"
-    expect((await update(operator, "nexus", changed)).status).toBe(200)
+    expect((await update(helperJar, "nexus", changed, ORIGIN, await su2.next())).status).toBe(200)
     expect(await read(staff)).toEqual([{ id: "nexus", title: "nexus", href: changed }])
     await qa(`update "oauthClient" set disabled=true where "clientId"=$1`, [nexus.id])
     expect(await read(staff)).toEqual([])
     await qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [nexus.id])
-    expect((await update(operator, "nexus", null)).status).toBe(200)
+    expect((await update(helperJar, "nexus", null, ORIGIN, await su2.next())).status).toBe(200)
     expect(await read(staff)).toEqual([])
   } finally {
+    await su1.cleanup()
+    await su2.cleanup()
+    await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [platform, helperId])
     await qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [nexus.id])
     await qa(`update acl_app set launch_url=null where app in ('nexus','warden')`)
     await qa(`update member set role=$2 where id=$1`, [saved.id, saved.role])
@@ -2399,6 +2462,20 @@ describe("P16 engine vertical slices", () => {
     await cli("ceiling","noovoleum",JSON.stringify({"*": ["*"]}))
     await qa(`insert into acl_app(app,audience) values('auth','https://auth-engine.test') on conflict do nothing`)
     await qa(`insert into acl_permission(app,resource,action) values('auth','auth:app','manage') on conflict do nothing`)
+    const p16Helpers: { id: string; jar: Jar; su: Awaited<ReturnType<typeof enrollStepUp>> }[] = []
+    try {
+      for (const label of ["a", "b", "c"]) {
+        const email = `p16-${label}-${randomBytes(4).toString("hex")}@noov.test`
+        const id = await cli("user", email, `P16 Operator ${label}`)
+        await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), platform, id])
+        const jar = await signIn(host, email)
+        p16Helpers.push({ id, jar, su: await enrollStepUp(host, jar, id) })
+      }
+      let patchIdx = 0
+      const nextPatchActor = async () => {
+        const op = p16Helpers[patchIdx++ % p16Helpers.length]!
+        return { jar: op.jar, proof: await op.su.next() }
+      }
     const wire: typeof fetch = (input,init) => { const u=new URL(String(input)); return req(u.host,u.pathname+u.search,init) }
     const jwks = await (await req(host,"/api/auth/jwks")).json()
     const sdk = NoovAuth.fromEnv({ NOOV_AUTH_ISSUER:ISSUER,NOOV_AUTH_APP:"nexus",NOOV_AUTH_CLIENT_ID:nexus.id,NOOV_AUTH_CLIENT_SECRET:nexus.secret },{fetch:wire,jwks})
@@ -2422,7 +2499,8 @@ describe("P16 engine vertical slices", () => {
     const clientShape = async () => (await q(`select "redirectUris", "grantTypes", "responseTypes", "postLogoutRedirectUris" from "oauthClient" where "clientId"=$1`, [app.client_id]))[0]
     const listValue = (v: any) => typeof v === "string" ? JSON.parse(v) : v
     for (const redirects of [[], ["https://new-engine.test/cb"], ["https://engine-app.test/cb"]]) {
-      await sdk.updateApp(headers(admin),"engineapp",{redirects})
+      const op = await nextPatchActor()
+      await sdk.updateApp(headers(op.jar),"engineapp",{redirects,...op.proof})
       const shape = await clientShape()
       expect(listValue(shape.redirectUris)).toEqual(redirects)
       expect(listValue(shape.grantTypes)).toEqual(["client_credentials",...(redirects.length?["authorization_code","refresh_token"]:[])])
@@ -2430,12 +2508,14 @@ describe("P16 engine vertical slices", () => {
       expect(listValue(shape.postLogoutRedirectUris)).toEqual(redirects.map(u=>new URL("/apps/",u).toString()))
     }
     const originalShape = await clientShape()
-    expect((await call(admin,"/apps/engineapp","PATCH",{redirects:["http://bad.test/cb"]})).status).toBe(400)
+    // A non-HTTPS redirect is refused by the shared URL validator as invalid_url; invalid_redirects is the list-shape code (CONTRACT 8.1).
+    { const r = await call(admin,"/apps/engineapp","PATCH",{redirects:["http://bad.test/cb"]}); expect([r.status,(await r.json()).code]).toEqual([400,"invalid_url"]) }
+    { const r = await call(admin,"/apps/engineapp","PATCH",{redirects:"https://bad.test/cb"}); expect([r.status,(await r.json()).code]).toEqual([400,"invalid_redirects"]) }
     expect(await clientShape()).toEqual(originalShape)
     // V-D: reject unsafe sources at registration/PATCH time, not only when pulled.
     for(const registry_url of ["http://registry.test/.well-known/permissions.json",REG_SOURCE+"?q=1",REG_SOURCE+"#frag",REG_SOURCE.replace("registry.test", "user@registry.test"),REG_SOURCE.replace("permissions.json","other.json"),"https://unpinned.test/.well-known/permissions.json"])
-      expect((await call(admin,"/apps/engineapp","PATCH",{registry_url})).status).toBe(400)
-    await sdk.administer(headers(admin),"/apps/engineapp","PATCH",{registry_url:REG_SOURCE})
+      { const r = await call(admin,"/apps/engineapp","PATCH",{registry_url}); expect([r.status,(await r.json()).code]).toEqual([400,"unsafe_registry"]) } // shape refusals precede step-up (R-appaud-r2 N2)
+    { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/engineapp","PATCH",{registry_url:REG_SOURCE,...op.proof}) }
     const manifest={manifest_version:1,display_name:"Engine",permissions:{box:{actions:["read","write"]}}}
     const pullHash = async () => {
       expect((await call(admin,"/apps/engineapp/pull","POST",{})).status).toBe(200)
@@ -2484,11 +2564,12 @@ describe("P16 engine vertical slices", () => {
     expect((await m2m()).status).toBe(401)
     creds.secret=rotated.client_secret
     expect((await m2m()).status).toBe(200)
-    expect((await call(admin,"/apps/engineapp","PATCH",{audience:"https://changed.test"})).status).toBe(400)
-    expect((await call(admin,"/apps/engineapp","PATCH",{registry_url:"https://169.254.169.254/.well-known/permissions.json"})).status).toBe(400)
-    await sdk.administer(headers(admin),"/apps/engineapp","PATCH",{disabled:true})
+    // The audience is editable since AUTH-42 ("app audience edit" proves the valid path); an issuer-origin one stays refused.
+    { const r = await call(admin,"/apps/engineapp","PATCH",{audience:ORIGIN}); expect([r.status,(await r.json()).code]).toEqual([400,"invalid_audience"]) }
+    { const r = await call(admin,"/apps/engineapp","PATCH",{registry_url:"https://169.254.169.254/.well-known/permissions.json"}); expect([r.status,(await r.json()).code]).toEqual([400,"unsafe_registry"]) }
+    { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/engineapp","PATCH",{disabled:true,...op.proof}) }
     expect((await m2m()).status).toBe(401)
-    await sdk.administer(headers(admin),"/apps/engineapp","PATCH",{disabled:false})
+    { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/engineapp","PATCH",{disabled:false,...op.proof}) }
     // A template is a linked org-scoped additive role, still catalog ∩ all ceilings.
     const member=(await q(`select id from member where "organizationId"=$1 and "userId"=$2`,[agr,ids["nobody@agrinas.test"]]))[0].id
     const path=`/orgs/${agr}/templates/engine_reader`
@@ -2533,11 +2614,11 @@ describe("P16 engine vertical slices", () => {
     await qa(`update "user" set banned=false where id=$1`,[ids["nobody@agrinas.test"]])
     await sdk.syncAuthorizationChanges()
     expect(await sdk.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(true)
-    await sdk.administer(headers(admin),"/apps/nexus","PATCH",{disabled:true})
+    { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/nexus","PATCH",{disabled:true,...op.proof}) }
     await expect(sdk.syncAuthorizationChanges()).rejects.toThrow()
     // Existing cache has a finite lease even when the disabled client cannot poll; strict mode refuses immediately.
     await expect(sdk.decide(userToken,agr,"nexus:box:read")).rejects.toThrow()
-    await sdk.administer(headers(admin),"/apps/nexus","PATCH",{disabled:false})
+    { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/nexus","PATCH",{disabled:false,...op.proof}) }
     await sdk.syncAuthorizationChanges()
     // Revision is transactional, not a sequence allocated before commit.
     const current=(await q(`select revision::text revision from acl_revision where one`))[0].revision
@@ -2558,7 +2639,13 @@ describe("P16 engine vertical slices", () => {
     const crossResponse=await req(host,"/v1/engine/authorization",{method:"POST",headers:{...json(0),authorization:`Bearer ${machine}`},body:JSON.stringify({token:cross,org:agr})})
     expect(crossResponse.status).toBe(401)
     expect((await q(`select count(*)::int n from audit_event where tbl in ('acl_template','acl_attachment') and actor=$1`,[`user:${ids["owner@agrinas.test"]}`]))[0].n).toBeGreaterThan(0)
-  },60000)
+    } finally {
+      for (const h of p16Helpers) {
+        await h.su.cleanup()
+        await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [platform, h.id]).catch(() => {})
+      }
+    }
+  },120000) // three step-up enrolments and up to eight codes: the 60 s default no longer fits
 })
 
 describe("P19 console R5: org audit log and registry refetch contract", () => {
@@ -2736,6 +2823,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     }
     const rows = async () => (await q<{ p: string }>(`select resource||':'||action p from acl_permission where app='customperm' order by 1`)).map((r) => r.p)
     const catalog = async () => ((await (await req(host(), "/v1/apps", { jar: admin })).json()) as { app: string; permissions: string[] }[]).find((x) => x.app === "customperm")?.permissions
+    const su = await enrollStepUp(host(), admin, ids["admin@noov.test"]!)
     try {
       if (adminMember) await qa(`update member set role='platform_owner' where id=$1`, [adminMember.id])
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
@@ -2765,7 +2853,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       expect((await putManifest(manifest(2, { box: ["write"] }))).status).toBe(200) // no removal confirmation needed
       expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export"])
       // Refetch from /.well-known/permissions.json also keeps them.
-      expect((await call("", "PATCH", { registry_url: REG_SOURCE })).status).toBe(200)
+      expect((await call("", "PATCH", { registry_url: REG_SOURCE, ...(await su.next()) })).status).toBe(200)
       await registryMode("ok", manifest(3, { box: ["write"], reports: ["read"] }))
       expect((await call("/pull", "POST", {})).status).toBe(200)
       expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export"]) // staged, not applied
@@ -2802,6 +2890,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       // Reserved apps stay refused.
       expect((await req(host(), "/v1/engine/apps/auth/custom-permissions", { jar: admin, method: "PUT", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ permissions: {} }) })).status).toBe(400)
     } finally {
+      await su.cleanup()
       await qa(`delete from "organizationRole" where id='custom-role'`)
       if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
       await cli("ceiling", "noovoleum", savedCeiling)
@@ -3192,19 +3281,6 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
     } finally { await app.end() }
   })
 })
-
-const hotp = (key: Buffer, period = Math.floor(Date.now() / 30_000)) => {
-  const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
-  const digest = createHmac("sha1", key).update(counter).digest()
-  return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
-}
-const totp = (encoded: string, period?: number) => hotp(Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2))), period)
-/** A six-digit code the verifier refuses for every period around now (p-1..p+1): never the right one by accident. */
-const wrongTotp = (secret: string) => {
-  const now = Math.floor(Date.now() / 30_000)
-  const accepted = new Set([now - 1, now, now + 1].map((p) => totp(secret, p)))
-  return ["000000", "111111", "222222"].find((c) => !accepted.has(c))!
-}
 
 describe("f3e-2 key rotation request: owner-materialised console rotation", () => {
   const host = new URL(ORIGIN).host
@@ -10147,6 +10223,706 @@ describe("f4b-2 audit PII erasure follow-ups", () => {
   }, 120_000)
 })
 
+describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and stdout sink", () => {
+  const insertEvent = async (id = randomUUID(), at: string | null = null) => qa(
+    `insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data)
+     values($1,null,coalesce($2::timestamptz,clock_timestamp()),'audit','test.event',1,$3,1,'{}','{}')`,
+    [id, at, `test:${id}`],
+  )
+  const flush = async () => {
+    let total = 0, first: number | null = null, last: number | null = null
+    for (;;) {
+      const [r] = await q<{ assigned: number; first_seq: string | null; last_seq: string | null }>(`select * from noov_outbox_assign_seq(1000)`)
+      if (!r?.assigned) break
+      total += r.assigned
+      first ??= Number(r.first_seq)
+      last = Number(r.last_seq)
+      if (r.assigned > 1000) throw new Error("batch bound broken")
+    }
+    return { assigned: total, first, last }
+  }
+  const runtime = async <A>(f: (app: pg.Pool) => Promise<A>): Promise<A> => {
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try { return await f(app) } finally { await app.end() }
+  }
+  const outboxModule = async () => await import("../server/" + "outbox.ts") as any
+
+  test("schema, security-definer functions and exhaustive runtime grants", async () => {
+    expect((await q<{ column_name: string }>(`select column_name from information_schema.columns where table_schema='public' and table_name='event_outbox' order by ordinal_position`)).map((r) => r.column_name))
+      .toEqual(["event_id", "seq", "at", "class", "type", "schema", "subject", "subject_version", "org_path", "data"])
+    for (const table of ["event_outbox", "outbox_counter", "outbox_cursor", "outbox_sink_hold", "outbox_storage_reserve"])
+      expect((await q<{ present: boolean }>(`select to_regclass($1) is not null present`, [`public.${table}`]))[0]).toEqual({ present: true })
+    expect((await q(`select has_table_privilege($1,'event_outbox','SELECT') sel, has_table_privilege($1,'event_outbox','INSERT') ins,
+      has_table_privilege($1,'event_outbox','UPDATE') upd, has_table_privilege($1,'event_outbox','DELETE') del`, [APP_ROLE]))[0])
+      .toEqual({ sel: true, ins: true, upd: false, del: false })
+    for (const table of ["outbox_counter", "outbox_cursor", "outbox_sink_hold", "outbox_storage_reserve"])
+      expect((await q(`select has_table_privilege($1,'${table}'::regclass,'SELECT') sel, has_table_privilege($1,'${table}'::regclass,'INSERT') ins,
+        has_table_privilege($1,'${table}'::regclass,'UPDATE') upd, has_table_privilege($1,'${table}'::regclass,'DELETE') del,
+        has_table_privilege($1,'${table}'::regclass,'TRUNCATE') tru`, [APP_ROLE]))[0])
+        .toEqual({ sel: true, ins: false, upd: false, del: false, tru: false })
+    const names = ["noov_outbox_assign_seq", "noov_outbox_advance_cursor", "noov_outbox_record_hold", "noov_outbox_reconcile_hold", "noov_outbox_reserve_storage", "noov_outbox_release_storage"]
+    const functions = await q<{ proname: string; executable: boolean; definer: boolean; config: string[] | null }>(
+      `select p.proname, has_function_privilege($1,p.oid,'EXECUTE') executable, p.prosecdef definer, p.proconfig config
+       from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and p.proname=any($2::text[]) order by p.proname`, [APP_ROLE, names])
+    expect(functions.map((f) => f.proname)).toEqual([...names].sort())
+    for (const f of functions) {
+      expect(f.executable).toBe(true)
+      expect(f.definer).toBe(true)
+      expect((f.config ?? []).join(",")).toContain("search_path=pg_catalog, public, pg_temp")
+    }
+    const required = await q<{ tablename: string }>(`select tablename from pg_tables where schemaname='public' and tablename=any($1::text[])`, [["event_outbox", "outbox_counter", "outbox_cursor", "outbox_sink_hold", "outbox_storage_reserve"]])
+    expect(required).toHaveLength(5)
+  })
+
+  test("append-only trigger refuses forged, mutable, truncated and direct runtime writes", async () => {
+    const forged = randomUUID()
+    await expect(qa(`insert into event_outbox(event_id,seq,class,type,schema,subject,subject_version,org_path,data)
+      values($1,7,'audit','test.event',1,$2,1,'{}','{}')`, [forged, `test:${forged}`])).rejects.toThrow(/seq/)
+    expect(await q(`select 1 from event_outbox where event_id=$1`, [forged])).toEqual([])
+
+    const id = randomUUID()
+    await insertEvent(id)
+    await expect(qa(`update event_outbox set data='{"changed":true}' where event_id=$1`, [id])).rejects.toThrow(/append-only|immutable|seq/)
+    const assigned = (await flush()).assigned
+    expect(assigned).toBeGreaterThan(0)
+    await expect(qa(`update event_outbox set seq=seq+1 where event_id=$1`, [id])).rejects.toThrow(/append-only|immutable|seq/)
+    await expect(qa(`delete from event_outbox where event_id=$1`, [id])).rejects.toThrow(/append-only|immutable/) // owner delete outside the archive context is refused
+    await expect(qa(`truncate table event_outbox`)).rejects.toThrow(/append-only|immutable|truncate/i)
+    expect(await q(`select 1 from event_outbox where event_id=$1`, [id])).toHaveLength(1)
+
+    await runtime(async (app) => {
+      await expect(app.query(`update event_outbox set data='{}' where event_id=$1`, [id])).rejects.toThrow(/permission denied|append-only|immutable/)
+      await expect(app.query(`delete from event_outbox where event_id=$1`, [id])).rejects.toThrow(/permission denied|append-only|immutable/)
+      const inserts: Record<string, string> = {
+        outbox_counter: `insert into outbox_counter(one,next_seq) values(true,2)`,
+        outbox_cursor: `insert into outbox_cursor(sink,epoch,seq,lease_token,lease_expires_at) values('evil','1',0,gen_random_uuid(),now())`,
+        outbox_sink_hold: `insert into outbox_sink_hold(sink,epoch,first_seq,last_seq,reason) values('evil','1',1,1,'evil')`,
+        outbox_storage_reserve: `insert into outbox_storage_reserve(one,reserved_bytes) values(true,1)`,
+      }
+      const updates: Record<string, string> = {
+        outbox_counter: `update outbox_counter set next_seq=next_seq`,
+        outbox_cursor: `update outbox_cursor set seq=seq`,
+        outbox_sink_hold: `update outbox_sink_hold set reason=reason`,
+        outbox_storage_reserve: `update outbox_storage_reserve set reserved_bytes=reserved_bytes`,
+      }
+      for (const [table, sql] of Object.entries(inserts)) {
+        await expect(app.query(sql)).rejects.toThrow(/permission denied/)
+        await expect(app.query(updates[table]!)).rejects.toThrow(/permission denied/)
+        await expect(app.query(`delete from ${table}`)).rejects.toThrow(/permission denied/)
+        await expect(app.query(`truncate table ${table}`)).rejects.toThrow(/permission denied/)
+      }
+      const owner = (await q<{ u: string }>(`select current_user u`))[0]!.u
+      expect(owner).toMatch(/^[a-z_][a-z0-9_]{0,62}$/)
+      await expect(app.query(`set role ${owner}`)).rejects.toThrow(/permission denied/)
+    })
+  })
+
+  test("sequencer assigns consecutive seq values in deterministic order only after commit", async () => {
+    await flush()
+    const a = await db.connect(), b = await db.connect()
+    const early = randomUUID(), late = randomUUID()
+    try {
+      await a.query("begin")
+      await a.query(`insert into event_outbox(event_id,at,class,type,schema,subject,subject_version,org_path,data)
+        values($1,'2025-01-01T00:00:00Z','audit','test.event',1,$2,1,'{}','{}')`, [early, `test:${early}`])
+      await b.query(`insert into event_outbox(event_id,at,class,type,schema,subject,subject_version,org_path,data)
+        values($1,'2025-01-01T00:00:01Z','audit','test.event',1,$2,1,'{}','{}')`, [late, `test:${late}`])
+      expect((await flush()).assigned).toBe(1) // only the committed row is visible
+      await a.query("commit")
+      const result = await flush()
+      expect(result.assigned).toBe(1)
+      const rows = await q<{ event_id: string; seq: string }>(`select event_id,seq::text from event_outbox where event_id=any($1::uuid[]) order by event_outbox.seq`, [[early, late]])
+      expect(rows.map((r) => r.event_id)).toEqual([late, early]) // commit visibility wins; at is therefore not monotonic in seq
+      expect(BigInt(rows[1]!.seq)).toBe(BigInt(rows[0]!.seq) + 1n)
+    } finally {
+      await a.query("rollback").catch(() => {})
+      a.release(); b.release()
+    }
+
+    const rolledBack = randomUUID()
+    const tx = await db.connect()
+    try {
+      await tx.query("begin")
+      await tx.query(`insert into event_outbox(event_id,class,type,schema,subject,subject_version,org_path,data)
+        values($1,'audit','test.event',1,$2,1,'{}','{}')`, [rolledBack, `test:${rolledBack}`])
+      await tx.query("rollback")
+    } finally { tx.release() }
+    expect((await flush()).assigned).toBe(0)
+    expect(await q(`select 1 from event_outbox where event_id=$1`, [rolledBack])).toEqual([])
+
+    const next = randomUUID()
+    await insertEvent(next)
+    const counterBefore = Number((await q<{ n: string }>(`select next_seq::text n from outbox_counter where one`))[0]!.n)
+    const crash = await db.connect()
+    try {
+      await crash.query("begin")
+      await crash.query(`select * from noov_outbox_assign_seq(1000)`)
+      await crash.query("rollback") // sequencer death before commit: neither row nor counter moves
+    } finally { crash.release() }
+    expect(Number((await q<{ n: string }>(`select next_seq::text n from outbox_counter where one`))[0]!.n)).toBe(counterBefore)
+    expect((await q(`select seq from event_outbox where event_id=$1`, [next]))[0]!.seq).toBeNull()
+    expect((await flush()).assigned).toBe(1) // death after commit leaves the assignment durable; the next run continues
+    expect((await q(`select seq from event_outbox where event_id=$1`, [next]))[0]!.seq).not.toBeNull()
+  })
+
+  test("counter only moves forward by rows assigned and batch size is bounded", async () => {
+    await flush()
+    await expect(qa(`update outbox_counter set next_seq=next_seq-1 where one`)).rejects.toThrow(/forward|next_seq/)
+    await expect(q(`select * from noov_outbox_assign_seq(0)`)).rejects.toThrow(/batch/)
+    await expect(q(`select * from noov_outbox_assign_seq(1001)`)).rejects.toThrow(/batch/)
+    const ids = [randomUUID(), randomUUID()]
+    for (const id of ids) await insertEvent(id)
+    const [one] = await q<{ assigned: number }>(`select * from noov_outbox_assign_seq(1)`)
+    expect(one!.assigned).toBe(1)
+    const [two] = await q<{ assigned: number }>(`select * from noov_outbox_assign_seq(1)`)
+    expect(two!.assigned).toBe(1)
+    const seqs = await q<{ seq: string }>(`select seq::text from event_outbox where event_id=any($1::uuid[]) order by event_outbox.seq`, [ids])
+    expect(BigInt(seqs[1]!.seq)).toBe(BigInt(seqs[0]!.seq) + 1n)
+  })
+
+  test("advance_cursor is lease-fenced, contiguous and refuses stale or backwards writers", async () => {
+    const sink = `f7-cursor-${randomBytes(4).toString("hex")}`
+    const lease = randomUUID(), stale = randomUUID(), renewed = randomUUID()
+    await flush()
+    const ids = [randomUUID(), randomUUID()]
+    for (const id of ids) await insertEvent(id)
+    const assigned = await flush()
+    expect(assigned.assigned).toBeGreaterThanOrEqual(2)
+    const rows = await q<{ seq: string }>(`select seq::text from event_outbox where event_id=any($1::uuid[]) order by event_outbox.seq`, [ids])
+    const first = Number(rows[0]!.seq), second = Number(rows[1]!.seq)
+    const call = (token: string, expected: number, next: number, nextToken: string | null = token) => runtime(async (app) => {
+      const r = await app.query(`select noov_outbox_advance_cursor($1,$2,$3::bigint,$4::uuid,$5::bigint,$6::uuid,$7,$8::integer,$9::bigint) ok`,
+        [sink, "1", expected, token, next, nextToken, 30, null, null])
+      return r.rows[0]!.ok as boolean
+    })
+    expect(await call(lease, 0, first)).toBe(true) // initial checkpoint creation for a new sink
+    expect(await call(stale, first, second)).toBe(false) // stale lease holder is refused
+    expect(await call(lease, first - 1, second)).toBe(false) // wrong previous cursor is refused
+    expect(await call(lease, first, second, renewed)).toBe(true)
+    await expect(call(renewed, second, second - 1)).rejects.toThrow(/backwards|non-contiguous/)
+    const extra = randomUUID()
+    await insertEvent(extra)
+    await flush()
+    const third = Number((await q<{ seq: string }>(`select seq::text from event_outbox where event_id=$1`, [extra]))[0]!.seq)
+    if (third > second + 1) await expect(call(renewed, second, third)).rejects.toThrow(/non-contiguous/)
+    const [cursor] = await q<{ seq: string; lease_token: string }>(`select seq::text,lease_token from outbox_cursor where sink=$1 and epoch='1'`, [sink])
+    expect(Number(cursor!.seq)).toBe(second)
+    expect(cursor!.lease_token).toBe(renewed)
+  })
+
+  test("holds reconcile only through owner functions and storage reservations stay non-negative", async () => {
+    const sink = `f7-hold-${randomBytes(4).toString("hex")}`
+    await q(`select noov_outbox_record_hold($1,$2,$3,$4,$5)`, [sink, "1", 10, 12, "partial rejection"])
+    await expect(q(`select noov_outbox_record_hold($1,$2,$3,$4,$5)`, [sink, "1", 11, 13, "overlap"])).rejects.toThrow(/overlap|hold/)
+    expect((await q(`select count(*)::int n from outbox_sink_hold where sink=$1`, [sink]))[0]!.n).toBe(1)
+    expect((await q<{ n: number }>(`select noov_outbox_reconcile_hold($1,$2,$3,$4) n`, [sink, "1", 10, 12]))[0]!.n).toBe(1)
+    expect((await q(`select count(*)::int n from outbox_sink_hold where sink=$1 and reconciled_at is not null`, [sink]))[0]!.n).toBe(1)
+    const lockRows = await q<{ proname: string; src: string }>(`select proname,prosrc src from pg_proc where proname in ('noov_outbox_record_hold','noov_outbox_reconcile_hold')`)
+    for (const row of lockRows) expect(row.src).toContain("pg_advisory_xact_lock")
+
+    await q(`delete from outbox_storage_reserve`)
+    await q(`insert into outbox_storage_reserve(one,reserved_bytes) values(true,0) on conflict (one) do update set reserved_bytes=0`)
+    expect((await q<{ n: string }>(`select noov_outbox_reserve_storage(128)::text n`))[0]!.n).toBe("128")
+    expect((await q<{ n: string }>(`select noov_outbox_release_storage(64)::text n`))[0]!.n).toBe("64")
+    await expect(q(`select noov_outbox_release_storage(65)`)).rejects.toThrow(/negative|reserve/)
+    expect((await q<{ n: string }>(`select reserved_bytes::text n from outbox_storage_reserve where one`))[0]!.n).toBe("64")
+  })
+
+  test("A-C10 per-class schema validation rejects preview digest reason and token recursively", async () => {
+    const outbox = await outboxModule()
+    for (const cls of ["audit", "contract", "approval"]) {
+      const base = {
+        class: cls,
+        type: cls === "approval" ? "approval.requested" : cls === "contract" ? "org.ceiling.updated" : "org.ceiling.updated",
+        schema: 1,
+        subject: `schema:${cls}:${randomBytes(3).toString("hex")}`,
+        org_path: [],
+        data: cls === "approval" ? { approval_id: randomUUID(), org_id: randomUUID(), app: "nexus", permission: "nexus:box:read", risk: "high", status: "pending" } : { org_id: randomUUID() },
+      }
+      await outbox.writeOutboxEvent(db, base)
+      for (const forbidden of ["preview", "digest", "reason", "token"])
+        await expect(outbox.writeOutboxEvent(db, { ...base, event_id: randomUUID(), data: { nested: { [forbidden]: "x" } } })).rejects.toThrow(/preview|digest|reason|token|allowlist/i)
+    }
+    expect((await q<{ n: number }>(`select count(*)::int n from event_outbox where subject like 'schema:%'`))[0]!.n).toBeGreaterThanOrEqual(3)
+  })
+
+  test("semantic audit producer and its outbox row commit or roll back together", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const marker = `f7-rollback-${tag}`
+    const out = await sh([process.execPath, "-e", `
+      const { pool } = await import("./server/db.ts");
+      const { writeAudit } = await import("./server/audit-write.ts");
+      const c = await pool.connect();
+      try {
+        await c.query("begin");
+        await writeAudit(c, "system:cli", "settings.updated", { key: "signin.sso_email_domains", before: ["${marker}"], after: ["done"] });
+        await c.query("rollback");
+        console.log("rolled-back");
+      } finally { c.release(); await pool.end(); }
+    `])
+    expect(out).toBe("rolled-back")
+    expect(await q(`select 1 from acl_audit where detail->'before' ? $1`, [marker])).toEqual([])
+    expect(await q(`select 1 from event_outbox where type='settings.updated' and data->'before' ? $1`, [marker])).toEqual([])
+
+    const slug = `f7-${tag}`
+    const orgId = await cli("org", slug, `F7 ${tag}`, "owner@agrinas.test")
+    await cli("ceiling", slug, JSON.stringify({ "nexus:box": ["read"] }))
+    const rows = await q<{ class: string; type: string; subject: string; data: Record<string, unknown>; org_path: string[] }>(
+      `select class,type,subject,data,org_path from event_outbox where type='org.ceiling.updated' and subject=$1 order by at,event_id`, [`org:${orgId}`])
+    expect(rows.length).toBeGreaterThan(0)
+    expect(rows.at(-1)).toMatchObject({ class: "audit", type: "org.ceiling.updated", subject: `org:${orgId}` })
+    expect(rows.at(-1)!.org_path).toContain(orgId)
+    const contractRows = await q<{ type: string; subject: string; subject_version: string; data: Record<string, any> }>(
+      `select type,subject,subject_version::text,data from event_outbox where class='contract' and org_path @> array[$1]::text[] order by at,event_id`, [orgId])
+    expect(contractRows.some((r) => r.type === "membership.added" && r.subject.startsWith(`membership:${orgId}/`))).toBe(true)
+    const ceilingEvent = contractRows.findLast((r) => r.type === "org.ceiling.updated")
+    expect(ceilingEvent).toMatchObject({ subject: `org:${orgId}` })
+    expect(ceilingEvent!.data.permissions).toMatchObject({ "nexus:box": ["read"] })
+    expect(Number(ceilingEvent!.subject_version)).toBeGreaterThan(0)
+  })
+
+  test("contract subject_version is per-subject under concurrent writers", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const orgId = await cli("org", `f7-sv-${tag}`, `F7 SV ${tag}`, "owner@agrinas.test")
+    const ca = await db.connect(), cb = await db.connect()
+    try {
+      for (const c of [ca, cb]) {
+        await c.query("begin")
+        await c.query("select set_config('noov.actor','test:subject-version',true), set_config('noov.op','test.subject-version',true)")
+      }
+      await ca.query(`insert into acl_org_ceiling(org_id,resource,action) values($1,$2,'read')`, [orgId, `f7-sv-a-${tag}`])
+      const competing = cb.query(`insert into acl_org_ceiling(org_id,resource,action) values($1,$2,'write')`, [orgId, `f7-sv-b-${tag}`])
+      await Bun.sleep(100)
+      await ca.query("commit")
+      await competing
+      await cb.query("commit")
+      const rows = await q<{ subject_version: string }>(`select subject_version::text from event_outbox
+        where class='contract' and type='org.ceiling.updated' and subject=$1 order by subject_version::bigint`, [`org:${orgId}`])
+      expect(rows.map((r) => Number(r.subject_version))).toEqual([1, 2])
+    } finally {
+      await ca.query("rollback").catch(() => {})
+      await cb.query("rollback").catch(() => {})
+      ca.release(); cb.release()
+    }
+  })
+
+  test("stdout sink writes audit-class JSON lines and advances its lease-fenced cursor past every sequenced row", async () => {
+    const outbox = await outboxModule()
+    const tag = randomBytes(5).toString("hex")
+    const sinkLease = randomUUID()
+    const quiet = console.log
+    console.log = () => {}
+    try {
+      for (;;) {
+        await outbox.sequenceOutboxOnce(db)
+        if ((await outbox.runStdoutSinkOnce(db, { leaseToken: sinkLease })).acked === 0) break
+      }
+    } finally { console.log = quiet }
+    const ids = [randomUUID(), randomUUID()]
+    const contractId = randomUUID()
+    for (const [i, id] of ids.entries()) await outbox.writeOutboxEvent(db, {
+      event_id: id,
+      class: "audit",
+      type: "test.stdout",
+      schema: 1,
+      subject: `stdout:${tag}:${i}`,
+      org_path: [],
+      data: { org_id: tag },
+    })
+    await outbox.writeOutboxEvent(db, {
+      event_id: contractId,
+      class: "contract",
+      type: "org.ceiling.updated",
+      schema: 1,
+      subject: `org:${tag}`,
+      org_path: [tag],
+      data: { org_id: tag },
+    })
+    await outbox.sequenceOutboxOnce(db)
+    const rows = await q<{ event_id: string; seq: string }>(`select event_id,seq::text from event_outbox where event_id=any($1::uuid[]) order by event_outbox.seq`, [[...ids, contractId]])
+    expect(rows).toHaveLength(3)
+    const original = console.log, lines: string[] = []
+    console.log = (...args: unknown[]) => { lines.push(args.map(String).join(" ")) }
+    try {
+      const first = await outbox.runStdoutSinkOnce(db, { leaseToken: sinkLease, limit: 1000 })
+      expect(first.acked).toBeGreaterThan(0)
+      const second = await outbox.runStdoutSinkOnce(db, { leaseToken: sinkLease, limit: 1000 })
+      expect(second.acked).toBe(0)
+    } finally { console.log = original }
+    const emitted = lines.map((line) => { try { return JSON.parse(line) } catch { return null } }).filter(Boolean)
+    for (const id of ids) expect(emitted.some((row: any) => row.event_id === id || row.id === id)).toBe(true)
+    expect(emitted.some((row: any) => row.event_id === contractId)).toBe(false)
+    const [cursor] = await q<{ seq: string }>(`select seq::text from outbox_cursor where sink='stdout' and epoch='1'`)
+    expect(Number(cursor!.seq)).toBeGreaterThanOrEqual(Number(rows.at(-1)!.seq))
+  })
+
+  test("offline recovery disable and re-enable restores the immutable boundary", async () => {
+    await flush()
+    const id = randomUUID()
+    await insertEvent(id)
+    await flush()
+    const before = (await q<{ seq: string }>(`select seq::text from event_outbox where event_id=$1`, [id]))[0]!.seq
+    await q(`alter table event_outbox disable trigger noov_outbox_immutable`)
+    try {
+      await q(`update event_outbox set seq=null where event_id=$1`, [id]) // offline owner recovery write after saving provenance
+      expect((await q(`select seq from event_outbox where event_id=$1`, [id]))[0]!.seq).toBeNull()
+    } finally {
+      await q(`alter table event_outbox enable trigger noov_outbox_immutable`)
+    }
+    expect(before).not.toBeNull()
+    await expect(qa(`update event_outbox set data='{"recovered":false}' where event_id=$1`, [id])).rejects.toThrow(/append-only|immutable|seq/)
+    await expect(qa(`insert into event_outbox(event_id,seq,class,type,schema,subject,subject_version,org_path,data)
+      values($1,999,'audit','test.event',1,$2,1,'{}','{}')`, [randomUUID(), `test:recovery`])).rejects.toThrow(/seq/)
+    await flush()
+    expect((await q(`select seq from event_outbox where event_id=$1`, [id]))[0]!.seq).not.toBeNull()
+  })
+
+  test("A1 measurements: sequencer batch rate and PostgreSQL transaction_timeout bound", async () => {
+    const [version] = await q<{ server_version: string; server_version_num: number }>(`select current_setting('server_version') server_version, current_setting('server_version_num')::int server_version_num`)
+    const rowsToAdd = 3000
+    await q(`insert into event_outbox(class,type,schema,subject,subject_version,org_path,data)
+      select 'audit','measure.sequence',1,'measure:' || g,1,'{}','{}' from generate_series(1,$1::int) g`, [rowsToAdd])
+    const started = performance.now()
+    let assigned = 0, batches = 0, largest = 0
+    for (;;) {
+      const [r] = await q<{ assigned: number }>(`select * from noov_outbox_assign_seq(1000)`)
+      if (!r?.assigned) break
+      assigned += r.assigned; batches += 1; largest = Math.max(largest, r.assigned)
+    }
+    const elapsedMs = performance.now() - started
+    const rate = Math.round(assigned / Math.max(elapsedMs / 1000, 0.001))
+    console.log(`MEASURE sequencer postgres=${version.server_version} rows=${assigned} batches=${batches} largest_batch=${largest} elapsed_ms=${elapsedMs.toFixed(1)} events_per_second=${rate} ceiling_events_per_second=1000`)
+    expect(assigned).toBeGreaterThanOrEqual(rowsToAdd)
+    expect(largest).toBeLessThanOrEqual(1000)
+
+    const client = await db.connect()
+    try {
+      if (version.server_version_num < 170000) {
+        console.log(`MEASURE transaction_timeout postgres=${version.server_version} skipped=requires-postgres-18`)
+      } else {
+        client.on("error", () => {}) // PG18 transaction_timeout is fatal; the query rejection is the measurement signal.
+        await client.query(`set transaction_timeout = '500ms'`)
+        await client.query("begin")
+        const timeoutStarted = performance.now()
+        await expect(client.query(`select pg_sleep(2)`)).rejects.toThrow(/timeout|terminating connection|canceling statement/i)
+        const timeoutMs = performance.now() - timeoutStarted
+        console.log(`MEASURE transaction_timeout postgres=${version.server_version} setting_ms=500 observed_ms=${timeoutMs.toFixed(1)}`)
+        expect(timeoutMs).toBeLessThan(1500)
+      }
+    } finally {
+      await client.query("rollback").catch(() => {})
+      client.release()
+    }
+  }, 30_000)
+
+  test("the stdout sink reads in numeric sequence order and claims its lease before it prints", async () => {
+    for (let i = 0; i < 12; i++) await insertEvent()
+    await flush()
+    const outbox = await outboxModule()
+    await runtime(async (db) => {
+      const epoch = `order-${randomUUID()}`
+      // Text order would read 1, 10, 100…: the first three rows of a fresh epoch must end at cursor 3.
+      expect((await outbox.runStdoutSinkOnce(db, { epoch, leaseToken: randomUUID(), limit: 3 })).cursor).toBe(3)
+      // Another replica's live lease: this pass reads and prints nothing and leaves the cursor where it was.
+      const other = await outbox.runStdoutSinkOnce(db, { epoch, leaseToken: randomUUID(), limit: 3 })
+      expect([other.read, other.cursor]).toEqual([0, 3])
+    })
+  }, 30_000)
+})
+describe("app audience edit", () => {
+  test("enforces step-up, updates audience and bindings, enforces token/refresh/decision rules, rolls back invalid edits, and no-ops on same value", async () => {
+    const host = new URL(ORIGIN).host
+    const tag = randomBytes(4).toString("hex")
+    const app = `audedit${tag}`
+    const otherApp = `audother${tag}`
+    const oldAud = `https://old-${tag}.noovoleum.test/api`
+    const newAud = `https://new-${tag}.noovoleum.test/api`
+    const reusedAud = `https://reused-${tag}.noovoleum.test/v1/users/@me`
+    const rollbackAud = `https://rollback-${tag}.noovoleum.test/api`
+    const unknownKeyAud = `https://unknown-${tag}.noovoleum.test/api`
+    const otherAud = `https://other-${tag}.noovoleum.test/api`
+    const disabledAud = `https://disabled-${tag}.noovoleum.test/api`
+    const redirect = `https://${app}.noovoleum.test/cb`
+    const viewerEmail = `sari-${tag}@noovoleum.test`
+    const memberEmail = `budi-${tag}@bangchak.test`
+    const orgSlug = `bangchak-${tag}`
+
+    const pin = await ORG("noovoleum")
+    const [ownerMember] = await q<{ id: string; role: string }>(
+      `select m.id, m.role from member m where m."organizationId"=$1 and m."userId"=$2`,
+      [pin, ids["owner@noov.test"]],
+    )
+    const savedCeiling = JSON.stringify(
+      Object.fromEntries(
+        Object.entries(
+          Object.groupBy(
+            await q<{ resource: string; action: string }>(`select resource, action from acl_org_ceiling where org_id=$1`, [pin]),
+            (r) => r.resource,
+          ),
+        ).map(([resource, rows]) => [resource, rows!.map((r) => r.action)]),
+      ),
+    )
+
+    const patchApp = (jar: Jar, body: unknown, target = app) =>
+      req(host, `/v1/engine/apps/${target}`, {
+        jar, method: "PATCH", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body),
+      })
+
+    let su: Awaited<ReturnType<typeof enrollStepUp>> | undefined
+    try {
+      await qa(`update member set role='platform_owner' where id=$1`, [ownerMember!.id])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+
+      const viewerId = await cli("user", viewerEmail, "Sari Viewer")
+      await cli("member", "noovoleum", viewerEmail, "member")
+      await qa(
+        `update member m set role='platform_auditor' from "user" u where u.id=m."userId" and u.email=$1 and m."organizationId"=$2`,
+        [viewerEmail, pin],
+      )
+      await cli("user", memberEmail, "Budi Operator")
+      await cli("org", orgSlug, "Bangchak", memberEmail)
+      const orgId = await ORG(orgSlug)
+
+      const admin = await signIn(host, "owner@noov.test")
+      const viewer = await signIn(host, viewerEmail)
+      const memberJar = await signIn(host, memberEmail)
+      su = await enrollStepUp(host, admin, ids["owner@noov.test"]!)
+
+      const created = JSON.parse(await cli("app", "create", app, "--audience", oldAud, "--redirect", redirect)) as {
+        app: string; audience: string; client_id: string; client_secret: string
+      }
+      await cli("app", "create", otherApp, "--audience", otherAud)
+
+      const clientFor = (aud: string): Client => ({ id: created.client_id, secret: created.client_secret, redirect, aud })
+      const regTok = await token(clientFor(oldAud), {
+        grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps`,
+      })
+      expect(regTok.status).toBe(200)
+      expect((await register(app, regTok.body.access_token, { box: ["read"] })).status).toBe(200)
+      await cli("ceiling", orgSlug, JSON.stringify({ [`${app}:box`]: ["read"] }))
+
+      // Provision an agent client bound to the old audience, and mint an access + refresh token before the edit.
+      const agentRes = await req(host, `/v1/engine/apps/${app}/agent-clients`, {
+        jar: admin, method: "POST", headers: { ...json(0), origin: ORIGIN },
+        body: JSON.stringify({ name: "Bangchak CLI", redirects: ["http://127.0.0.1/callback"] }),
+      })
+      expect(agentRes.status).toBe(201)
+      const agent = (await agentRes.json()) as { client_id: string }
+      expect(await q<{ resourceId: string }>(
+        `select "resourceId" from "oauthClientResource" where "clientId"=$1 order by 1`, [agent.client_id],
+      )).toEqual([{ resourceId: oldAud }])
+
+      const audList = (tok: string) => {
+        const aud = decodeJwt(tok).aud
+        return Array.isArray(aud) ? aud : [aud]
+      }
+      const preTok = await login(memberJar, clientFor(oldAud), host)
+      expect(audList(preTok.access_token)).toContain(oldAud)
+      expect(preTok.refresh_token).toBeTruthy()
+
+      await qa(
+        `insert into "oauthResource"(id,identifier,name,disabled,"dpopBoundAccessTokensRequired","policyVersion","createdAt","updatedAt")
+         values($1,$2,$3,true,false,1,now(),now())`,
+        [randomUUID(), disabledAud, "disabled-target"],
+      )
+      await qa(
+        `insert into "oauthResource"(id,identifier,name,disabled,"dpopBoundAccessTokensRequired","policyVersion","createdAt","updatedAt")
+         values($1,$2,$3,false,false,1,now()-interval '1 hour',now()-interval '1 hour')`,
+        [randomUUID(), reusedAud, "reused-target"],
+      )
+
+      const attemptsFor = (uid: string) => q(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${uid}`])
+
+      // Step-up negatives (B1): read-only viewer gets 403 forbidden with no attempt debit; missing code and wrong method get 403 step_up_required; disabled is covered too.
+      const viewerNoCode = await patchApp(viewer, { audience: newAud })
+      expect([viewerNoCode.status, (await viewerNoCode.json()).code]).toEqual([403, "forbidden"])
+      const viewerWithCode = await patchApp(viewer, { audience: newAud, method: "totp", code: "123456" })
+      expect([viewerWithCode.status, (await viewerWithCode.json()).code]).toEqual([403, "forbidden"])
+      expect(await attemptsFor(viewerId)).toEqual([])
+
+      const noCode = await patchApp(admin, { audience: newAud })
+      expect([noCode.status, (await noCode.json()).code]).toEqual([403, "step_up_required"])
+      const disabledNoCode = await patchApp(admin, { disabled: true })
+      expect([disabledNoCode.status, (await disabledNoCode.json()).code]).toEqual([403, "step_up_required"])
+      const badMethod = await patchApp(admin, { audience: newAud, method: "password", code: "123456" })
+      expect([badMethod.status, (await badMethod.json()).code]).toEqual([403, "step_up_required"])
+      expect(await attemptsFor(ids["owner@noov.test"]!)).toEqual([])
+
+      const badCode = await patchApp(admin, { audience: newAud, method: "totp", code: wrongTotp(su.secret) })
+      expect([badCode.status, (await badCode.json()).code]).toEqual([403, "step_up_failed"])
+      expect((await q<{ audience: string }>(`select audience from acl_app where app=$1`, [app]))[0]).toEqual({ audience: oldAud })
+
+      // (a) Valid step-up PATCH updates acl_app, re-points client binding, drops agent binding, writes audit + change row.
+      const revBefore = BigInt((await q<{ r: string }>(`select coalesce(max(revision),0)::text r from acl_change where app=$1`, [app]))[0]!.r)
+      const auditsBefore = (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='app.audience' and detail->>'app'=$1`, [app]))[0]!.n
+
+      const firstProof = await su.next()
+      const edited = await patchApp(admin, { audience: newAud, ...firstProof })
+      const editedBody = await edited.json()
+      expect([edited.status, editedBody]).toEqual([200, { ok: true }])
+
+      // Replaying the spent TOTP code is refused with 409 step_up_replayed and changes nothing.
+      const replayed = await patchApp(admin, { audience: reusedAud, ...firstProof })
+      expect([replayed.status, (await replayed.json()).code]).toEqual([409, "step_up_replayed"])
+
+      expect((await q<{ audience: string }>(`select audience from acl_app where app=$1`, [app]))[0]).toEqual({ audience: newAud })
+      expect((await q<{ resourceId: string }>(
+        `select "resourceId" from "oauthClientResource" where "clientId"=$1 order by 1`, [created.client_id],
+      )).map((r) => r.resourceId)).toEqual([`${ORIGIN}/v1/apps`, `${ORIGIN}/v1/decisions`, newAud].sort())
+      expect(await q<{ clientId: string; resourceId: string }>(
+        `select "clientId", "resourceId" from "oauthClientResource" where "clientId" = any($1::text[]) and "resourceId"=$2`,
+        [[created.client_id, agent.client_id], oldAud],
+      )).toEqual([])
+      // Old oauthResource row is preserved (other clients may reference it); new one is present and enabled.
+      expect(await q<{ identifier: string; disabled: boolean }>(
+        `select identifier, coalesce(disabled,false) disabled from "oauthResource" where identifier = any($1::text[]) order by 1`,
+        [[oldAud, newAud]],
+      )).toEqual([{ identifier: newAud, disabled: false }, { identifier: oldAud, disabled: false }].sort((a, b) => a.identifier.localeCompare(b.identifier)))
+
+      const auditsAfter = await q<{ actor: string; detail: Record<string, unknown> }>(
+        `select actor, detail from acl_audit where what='app.audience' and detail->>'app'=$1 order by id`, [app],
+      )
+      expect(auditsAfter.length).toBe(auditsBefore + 1)
+      expect(auditsAfter.at(-1)).toEqual({ actor: `user:${ids["owner@noov.test"]}`, detail: { app, before: oldAud, after: newAud } })
+      const changeRows = await q<{ revision: string; kind: string }>(
+        `select revision::text, kind from acl_change where app=$1 and revision > $2 and kind='acl_app'`, [app, revBefore.toString()],
+      )
+      expect(changeRows.length).toBe(1)
+
+      // (b) Token behaviour (m1): resource=<old> fails with invalid_target; refresh_token with stored old audience
+      // fails with invalid_grant / no_app_access; resource=<new> yields aud=<new>; pre-minted old token stays
+      // JWKS-verifiable until exp, but /v1/engine/authorization (401) and /v1/decisions (allow: false) both refuse it.
+      const ccOld = await token(clientFor(oldAud), { grant_type: "client_credentials", resource: oldAud })
+      expect([ccOld.status, ccOld.body.error]).toEqual([400, "invalid_target"])
+
+      const refreshStored = await token(clientFor(oldAud), { grant_type: "refresh_token", refresh_token: preTok.refresh_token })
+      expect([refreshStored.status, refreshStored.body.error, refreshStored.body.error_description]).toEqual([400, "invalid_grant", "no_app_access"])
+      const refreshExplicitOld = await token(clientFor(oldAud), { grant_type: "refresh_token", refresh_token: preTok.refresh_token, resource: oldAud })
+      expect([refreshExplicitOld.status, refreshExplicitOld.body.error, refreshExplicitOld.body.error_description]).toEqual([400, "invalid_grant", "no_app_access"])
+      const refreshSwapNew = await token(clientFor(oldAud), { grant_type: "refresh_token", refresh_token: preTok.refresh_token, resource: newAud })
+      expect([refreshSwapNew.status, refreshSwapNew.body.error]).toEqual([400, "invalid_target"])
+
+      const newChallenge = pkce()
+      const authOld = await req(host, `/api/auth/oauth2/authorize?${authorizeQs(clientFor(oldAud), newChallenge.challenge)}`, {
+        jar: memberJar, headers: { accept: "application/json" },
+      })
+      expect(authOld.status).toBe(400)
+
+      const authNew = await authorize(host, memberJar, clientFor(newAud), newChallenge.challenge)
+      const swapCode = authNew.searchParams.get("code")!
+      expect(swapCode).toBeTruthy()
+      const swapOld = await token(clientFor(newAud), {
+        grant_type: "authorization_code", code: swapCode, redirect_uri: redirect, code_verifier: newChallenge.verifier, resource: oldAud,
+      })
+      expect([swapOld.status, swapOld.body.error]).toEqual([400, "invalid_target"])
+
+      const postTok = await login(memberJar, clientFor(newAud), host)
+      expect(audList(postTok.access_token)).toContain(newAud)
+      expect(audList(postTok.access_token)).not.toContain(oldAud)
+
+      const jwks = createLocalJWKSet(await (await req(host, "/api/auth/jwks")).json())
+      const verifiedOld = await jwtVerify(preTok.access_token, jwks, { issuer: ISSUER, audience: oldAud })
+      expect(Array.isArray(verifiedOld.payload.aud) ? verifiedOld.payload.aud : [verifiedOld.payload.aud]).toContain(oldAud)
+
+      const machineRes = await token(clientFor(newAud), { grant_type: "client_credentials", scope: "decisions", resource: `${ORIGIN}/v1/decisions` })
+      expect(machineRes.status).toBe(200)
+      const machineTok = machineRes.body.access_token as string
+      const authzOld = await req(host, "/v1/engine/authorization", {
+        method: "POST", headers: { ...json(0), authorization: `Bearer ${machineTok}` },
+        body: JSON.stringify({ token: preTok.access_token, org: orgId }),
+      })
+      expect(authzOld.status).toBe(401)
+      const authzNew = await req(host, "/v1/engine/authorization", {
+        method: "POST", headers: { ...json(0), authorization: `Bearer ${machineTok}` },
+        body: JSON.stringify({ token: postTok.access_token, org: orgId }),
+      })
+      expect(authzNew.status).toBe(200)
+      expect((await authzNew.json()).permissions).toEqual([`${app}:box:read`])
+
+      const decOld = await req(host, "/v1/decisions", {
+        method: "POST", headers: { ...json(0), authorization: `Bearer ${machineTok}` },
+        body: JSON.stringify({ token: preTok.access_token, org: orgId, permission: `${app}:box:read` }),
+      })
+      expect(decOld.status).toBe(200)
+      expect((await decOld.json()).allow).toBe(false)
+      const decNew = await req(host, "/v1/decisions", {
+        method: "POST", headers: { ...json(0), authorization: `Bearer ${machineTok}` },
+        body: JSON.stringify({ token: postTok.access_token, org: orgId, permission: `${app}:box:read` }),
+      })
+      expect(decNew.status).toBe(200)
+      expect((await decNew.json()).allow).toBe(true)
+
+      // (c) Negatives: rollback on invalid sibling field (m2), unknown keys (m3), non-HTTPS, issuer origin,
+      // another app's audience, disabled target, and same-value no-op.
+      const agent2Res = await req(host, `/v1/engine/apps/${app}/agent-clients`, {
+        jar: admin, method: "POST", headers: { ...json(0), origin: ORIGIN },
+        body: JSON.stringify({ name: "Bangchak CLI v2", redirects: ["http://127.0.0.1/callback"] }),
+      })
+      expect(agent2Res.status).toBe(201)
+      const agent2 = (await agent2Res.json()) as { client_id: string }
+
+      const rollbackRes = await patchApp(admin, { audience: rollbackAud, display_name: "x".repeat(101), ...(await su.peek()) })
+      expect([rollbackRes.status, (await rollbackRes.json()).code]).toEqual([400, "invalid_display_name"])
+      expect((await q<{ audience: string }>(`select audience from acl_app where app=$1`, [app]))[0]).toEqual({ audience: newAud })
+      expect(await q(`select 1 from "oauthResource" where identifier=$1`, [rollbackAud])).toEqual([])
+      expect(await q<{ resourceId: string }>(`select "resourceId" from "oauthClientResource" where "clientId"=$1`, [agent2.client_id])).toEqual([{ resourceId: newAud }])
+
+      const unknownRes = await patchApp(admin, { audience: unknownKeyAud, nope: 1, ...(await su.peek()) })
+      expect([unknownRes.status, (await unknownRes.json()).code]).toEqual([400, "invalid_request"])
+      expect((await q<{ audience: string }>(`select audience from acl_app where app=$1`, [app]))[0]).toEqual({ audience: newAud })
+
+      // Admission matches the audit validator: no raw fragment delimiter (an empty one included) and no address in the query.
+      for (const bad of ["http://plain.noovoleum.test/api", "https://user:pass@bad.noovoleum.test/api", "https://bad.noovoleum.test/api#frag", "https://bad.noovoleum.test/api#", "https://bad.noovoleum.test/x?contact=devi@example.com", "https://bad.noovoleum.test/x?contact=devi%40example.com", "https://bad.noovoleum.test/v1/devi%40example.com", "https://bad.noovoleum.test/v1/devi@example.com%ZZ", "https://bad.noovoleum.test/api?x=%E0%A4%A", "https://bad.noovoleum.test/a\tpi", "", null, 123]) {
+        const res = await patchApp(admin, { audience: bad })
+        expect([res.status, (await res.json()).code]).toEqual([400, "invalid_url"])
+      }
+      for (const sameOrigin of [`${ORIGIN}/api`, `${ORIGIN}/v1/apps`, `${ORIGIN}/v1/decisions`]) {
+        const res = await patchApp(admin, { audience: sameOrigin })
+        expect([res.status, (await res.json()).code]).toEqual([400, "invalid_audience"])
+      }
+      const conflict = await patchApp(admin, { audience: otherAud, ...(await su.peek()) })
+      expect([conflict.status, (await conflict.json()).code]).toEqual([409, "conflict"])
+
+      const disabledRes = await patchApp(admin, { audience: disabledAud, ...(await su.peek()) })
+      expect([disabledRes.status, (await disabledRes.json()).code]).toEqual([409, "resource_disabled"])
+      expect((await q<{ disabled: boolean }>(`select disabled from "oauthResource" where identifier=$1`, [disabledAud]))[0]?.disabled).toBe(true)
+
+      // Same-value PATCH is a complete no-op: no acl_revision bump, no acl_change, no acl_audit, no audit_event, no updatedAt touch.
+      const beforeNoop = {
+        rev: (await q<{ revision: string }>(`select revision::text from acl_revision where one`))[0]!.revision,
+        changes: (await q<{ n: number }>(`select count(*)::int n from acl_change where app=$1`, [app]))[0]!.n,
+        audits: (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='app.audience' and detail->>'app'=$1`, [app]))[0]!.n,
+        events: (await q<{ n: number }>(`select count(*)::int n from audit_event where tbl in ('acl_app','oauthClientResource','oauthResource')`))[0]!.n,
+        updatedAt: (await q<{ u: string }>(`select "updatedAt"::text u from "oauthResource" where identifier=$1`, [newAud]))[0]!.u,
+      }
+      const noop = await patchApp(admin, { audience: newAud, ...(await su.next()) })
+      expect([noop.status, await noop.json()]).toEqual([200, { ok: true }])
+      expect({
+        rev: (await q<{ revision: string }>(`select revision::text from acl_revision where one`))[0]!.revision,
+        changes: (await q<{ n: number }>(`select count(*)::int n from acl_change where app=$1`, [app]))[0]!.n,
+        audits: (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='app.audience' and detail->>'app'=$1`, [app]))[0]!.n,
+        events: (await q<{ n: number }>(`select count(*)::int n from audit_event where tbl in ('acl_app','oauthClientResource','oauthResource')`))[0]!.n,
+        updatedAt: (await q<{ u: string }>(`select "updatedAt"::text u from "oauthResource" where identifier=$1`, [newAud]))[0]!.u,
+      }).toEqual(beforeNoop)
+
+      // Pre-existing enabled oauthResource (with @ in path — m4) is adopted, its updatedAt refreshed, and the audit detail keeps it.
+      const beforeReuseTs = new Date((await q<{ u: Date }>(`select "updatedAt" u from "oauthResource" where identifier=$1`, [reusedAud]))[0]!.u).getTime()
+      const reused = await patchApp(admin, { audience: reusedAud, ...(await su.next()) })
+      expect([reused.status, await reused.json()]).toEqual([200, { ok: true }])
+      const afterReuseTs = new Date((await q<{ u: Date }>(`select "updatedAt" u from "oauthResource" where identifier=$1`, [reusedAud]))[0]!.u).getTime()
+      expect(afterReuseTs).toBeGreaterThan(beforeReuseTs)
+      expect((await q<{ audience: string }>(`select audience from acl_app where app=$1`, [app]))[0]).toEqual({ audience: reusedAud })
+      const finalAudits = await q<{ actor: string; detail: Record<string, unknown> }>(
+        `select actor, detail from acl_audit where what='app.audience' and detail->>'app'=$1 order by id`, [app],
+      )
+      expect(finalAudits.at(-1)).toEqual({ actor: `user:${ids["owner@noov.test"]}`, detail: { app, before: newAud, after: reusedAud } })
+    } finally {
+      await su?.cleanup()
+      if (ownerMember) await qa(`update member set role=$2 where id=$1`, [ownerMember.id, ownerMember.role]).catch(() => {})
+      await cli("ceiling", "noovoleum", savedCeiling).catch(() => {})
+    }
+  }, 90_000)
+})
 
 describe("f6 soft delete and re-parent", () => {
   const hex = randomBytes(5).toString("hex")

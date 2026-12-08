@@ -16,13 +16,15 @@ test("audit writer drops unknown fields and fails closed on unknown event names"
     expect(calls).toEqual([[
       JSON.stringify([{ slot: "detail", pii: { email: "devi@nusantara.test" }, user_id: "two" }]),
       "user:one", "member.role", JSON.stringify({ orgId: "nusantara", userId: "two", role: "owner", previousRole: "member" }), null,
+      "audit", "org.member.role_changed", 1, "org:nusantara", 1, ["nusantara"],
+      JSON.stringify({ org_id: "nusantara", user_id: "two", role: "owner", previous_role: "member" }),
     ]])
     const unknown = "unknown-devi@nusantara.test" as AuditEvent
     await expect(writeAudit(db, "user:one", unknown, { email: "devi@nusantara.test" })).rejects.toThrow("Unknown audit event")
     expect(calls).toHaveLength(1)
     process.env.NODE_ENV = "production"
     await writeAudit(db, "user:one", unknown, { email: "devi@nusantara.test" })
-    expect(calls[1]).toEqual(["[]", "user:one", "audit.unknown", "{}", null])
+    expect(calls[1]).toEqual(["[]", "user:one", "audit.unknown", "{}", null, "audit", "audit.unknown", 1, "system:auth", 1, [], "{}"])
   } finally {
     if (env === undefined) delete process.env.NODE_ENV
     else process.env.NODE_ENV = env
@@ -135,6 +137,8 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
   expect(calls).toEqual([[
     "[]", "system:cli", "audit.pii_erased",
     JSON.stringify({ scope: "unlinked_email", auditIds: ["9", "42", "100"], rows: 4 }), null,
+    "audit", "audit.pii_erased", 1, "system:auth", 1, [],
+    JSON.stringify({ scope: "unlinked_email", audit_ids: ["9", "42", "100"], rows: 4 }),
   ]])
   // Capping: more than 1000 distinct audit IDs sets truncated: true and bounds auditIds.
   const cappedCalls: unknown[][] = []
@@ -163,7 +167,51 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
   expect(stripCalls).toEqual([[
     "[]", "system:cli", "audit.pii_erased",
     JSON.stringify({ scope: "unlinked_email", auditIds: ["12"], rows: 1 }), null,
+    "audit", "audit.pii_erased", 1, "system:auth", 1, [],
+    JSON.stringify({ scope: "unlinked_email", audit_ids: ["12"], rows: 1 }),
   ]])
+})
+
+test("app.audience keeps HTTPS URLs with @ in path and drops emails or userinfo URLs", async () => {
+  const calls: unknown[][] = []
+  const db: Reader = { query: async (_sql, values = []) => { calls.push(values); return { rows: [], rowCount: 0 } } }
+  await writeAudit(db, "user:one", "app.audience", {
+    app: "partner-portal",
+    before: "https://api.example/v1/users/@me",
+    after: "https://api.example/v2/users/@me",
+  })
+  await writeAudit(db, "user:one", "app.audience", {
+    app: "partner-portal",
+    before: "devi@example.com",
+    after: "https://devi@example.com/api",
+  })
+  const kept = { app: "partner-portal", before: "https://api.example/v1/users/@me", after: "https://api.example/v2/users/@me" }
+  expect(calls).toEqual([
+    ["[]", "user:one", "app.audience", JSON.stringify(kept), null, "audit", "app.audience", 1, "app:partner-portal", 1, [], JSON.stringify(kept)],
+    ["[]", "user:one", "app.audience", JSON.stringify({ app: "partner-portal" }), null, "audit", "app.audience", 1, "app:partner-portal", 1, [], JSON.stringify({ app: "partner-portal" })],
+  ])
+})
+
+test("audit url fields refuse an address in the path but keep @-prefixed segments", async () => {
+  const calls: unknown[][] = []
+  const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
+  await writeAudit(db, "user:one", "app.audience", { app: "partner-portal", before: "https://api.example/v1/devi@example.com", after: "https://api.example/v1/devi%40example.com/x" })
+  await writeAudit(db, "user:one", "app.audience", { app: "partner-portal", before: "https://api.example/?email=devi%40example.com", after: "https://api.example/api?v=2&scope=read" })
+  await writeAudit(db, "user:one", "app.audience", { app: "partner-portal", before: "https://api.example/v1/devi@example.com%ZZ", after: "https://api.example/api?x=%E0%A4%A" })
+  await writeAudit(db, "user:one", "app.audience", { app: "partner-portal", before: "https://api.example/v1/users/@me", after: "https://api.example/v1/@team/api" })
+  expect(calls.map((c) => c[3])).toEqual([
+    JSON.stringify({ app: "partner-portal" }),
+    JSON.stringify({ app: "partner-portal", after: "https://api.example/api?v=2&scope=read" }),
+    JSON.stringify({ app: "partner-portal" }),
+    JSON.stringify({ app: "partner-portal", before: "https://api.example/v1/users/@me", after: "https://api.example/v1/@team/api" }),
+  ])
+})
+
+test("audit url fields refuse an address in the query string and an empty fragment", async () => {
+  const calls: unknown[][] = []
+  const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
+  await writeAudit(db, "user:one", "app.audience", { app: "partner-portal", before: "https://api.example/x?contact=devi@example.com", after: "https://api.example/api#" })
+  expect(calls[0]![3]).toBe(JSON.stringify({ app: "partner-portal" }))
 })
 
 test("org.reparented keeps a null parent: moving to or from root is visible in the receipt", async () => {
