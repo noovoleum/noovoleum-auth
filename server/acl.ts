@@ -151,9 +151,11 @@ export async function migrate(backfillAudit = false) {
       updated_at timestamptz not null default clock_timestamp(),
       retry_count integer not null default 0 check (retry_count >= 0),
       next_retry_at timestamptz,
+      pending_last_seq bigint,
       dead_letters bigint not null default 0 check (dead_letters >= 0),
       primary key (sink, epoch)
     );
+    alter table outbox_cursor add column if not exists pending_last_seq bigint;
     create table if not exists outbox_sink_hold (
       sink text not null,
       epoch text not null,
@@ -277,12 +279,40 @@ export async function migrate(backfillAudit = false) {
             lease_token = coalesce(p_new_lease_token, p_lease_token),
             lease_expires_at = clock_timestamp() + make_interval(secs => p_lease_seconds),
             updated_at = clock_timestamp(),
-            retry_count = coalesce(p_retry_count, 0),
-            dead_letters = coalesce(p_dead_letters, 0)
+            retry_count = coalesce(p_retry_count, cur.retry_count),
+            dead_letters = coalesce(p_dead_letters, cur.dead_letters),
+            next_retry_at = case when p_new_seq > p_expected_seq or p_retry_count = 0 then null else cur.next_retry_at end,
+            pending_last_seq = case when p_new_seq > p_expected_seq then null else cur.pending_last_seq end
         where sink = p_sink and epoch = p_epoch;
       return true;
     end $$;
     revoke all on function public.noov_outbox_advance_cursor(text,text,bigint,uuid,bigint,uuid,integer,integer,bigint) from public;
+
+    create or replace function noov_outbox_pin_batch(
+      p_sink text, p_epoch text, p_expected_seq bigint, p_lease_token uuid,
+      p_lease_seconds integer, p_retry_count integer, p_next_retry_at timestamptz, p_pending_last_seq bigint
+    ) returns boolean language plpgsql security definer
+      set search_path = pg_catalog, public, pg_temp as $$
+    declare cur public.outbox_cursor%rowtype;
+    begin
+      if p_lease_seconds is null or p_lease_seconds < 1 or p_lease_seconds > 3600 then raise exception 'cursor lease seconds out of range'; end if;
+      if p_retry_count is not null and p_retry_count < 0 then raise exception 'outbox retry count cannot be negative'; end if;
+      if p_pending_last_seq is null or p_pending_last_seq <= p_expected_seq then raise exception 'invalid pending outbox batch range'; end if;
+      select * into cur from public.outbox_cursor where sink = p_sink and epoch = p_epoch for update;
+      if not found then return false; end if;
+      if cur.seq is distinct from p_expected_seq then return false; end if;
+      if cur.lease_expires_at > clock_timestamp() and cur.lease_token is distinct from p_lease_token then return false; end if;
+      update public.outbox_cursor
+        set lease_token = p_lease_token,
+            lease_expires_at = clock_timestamp() + make_interval(secs => p_lease_seconds),
+            updated_at = clock_timestamp(),
+            retry_count = coalesce(p_retry_count, cur.retry_count),
+            next_retry_at = p_next_retry_at,
+            pending_last_seq = p_pending_last_seq
+        where sink = p_sink and epoch = p_epoch;
+      return true;
+    end $$;
+    revoke all on function public.noov_outbox_pin_batch(text,text,bigint,uuid,integer,integer,timestamptz,bigint) from public;
 
     create or replace function noov_outbox_record_hold(p_sink text, p_epoch text, p_first_seq bigint, p_last_seq bigint, p_reason text)
       returns void language plpgsql security definer
@@ -533,6 +563,7 @@ export async function grantRuntime(c: Reader = pool) {
     grant select on outbox_counter, outbox_cursor, outbox_sink_hold, outbox_storage_reserve to ${role};
     grant execute on function noov_outbox_assign_seq(integer) to ${role};
     grant execute on function noov_outbox_advance_cursor(text,text,bigint,uuid,bigint,uuid,integer,integer,bigint) to ${role};
+    grant execute on function noov_outbox_pin_batch(text,text,bigint,uuid,integer,integer,timestamptz,bigint) to ${role};
     grant execute on function noov_outbox_record_hold(text,text,bigint,bigint,text) to ${role};
     grant execute on function noov_outbox_reconcile_hold(text,text,bigint,bigint) to ${role};
     grant execute on function noov_outbox_reserve_storage(bigint) to ${role};
@@ -782,8 +813,17 @@ export async function roleGuard(ctx: any) {
   const { allowed } = await ceiling(orgId)
   const over = Object.entries(perm).flatMap(([r, acts]) => (builtin.has(r) ? [] : acts.filter((a) => !allowed(r, a)).map((a) => `${r}:${a}`)))
   if (over.length) throw new APIError("FORBIDDEN", { message: `outside org ceiling: ${over.join(", ")}` })
+  let role: unknown = ctx.body?.role ?? ctx.body?.roleName
+  if (role === undefined && typeof ctx.body?.roleId === "string") {
+    const { rows: [row] } = await pool.query<{ role: string }>(
+      `select role from "organizationRole" where id=$1 and "organizationId"=$2`,
+      [ctx.body.roleId, orgId],
+    )
+    role = row?.role
+  }
+  if (typeof role !== "string" || !role) return
   await writeAudit(pool, session ? `user:${session.user.id}` : "unknown", ctx.path === "/organization/create-role" ? "role.create" : "role.update", {
-    orgId, role: ctx.body?.role ?? ctx.body?.roleName, permission: perm,
+    orgId, role, permission: perm,
   }, session ? { userId: session.user.id, email: session.user.email } : undefined)
 }
 

@@ -490,7 +490,8 @@ The migration-owned `SECURITY DEFINER` functions are:
   migration-owned `SECURITY DEFINER` mechanism (`noov_outbox_purge`, `EXECUTE` revoked from `PUBLIC`
   and granted to `APP_DB_ROLE`, verifying recorded archive-readback and no-hold preconditions);
 - operational-table mutations: `noov_outbox_advance_cursor` (`outbox_cursor` lease-fenced CAS cursor
-  advance, lease updates, retry state, and dead-letter counts), `noov_outbox_record_hold` and
+  advance, lease updates, retry state, and dead-letter counts), `noov_outbox_pin_batch` (the pending
+  retry range upper bound and inter-pass retry gate), `noov_outbox_record_hold` and
   `noov_outbox_reconcile_hold` (`outbox_sink_hold`), and `noov_outbox_reserve_storage` and
   `noov_outbox_release_storage` (`outbox_storage_reserve`). `outbox_counter` is mutated only inside
   `noov_outbox_assign_seq` (and offline reseed during §8.1 step-3 recovery).
@@ -586,7 +587,7 @@ affects another recipient.
 | Sink | Guarantee |
 |---|---|
 | `stdout` (default) | Best-effort JSON-lines mirror into the cluster log pipeline. It acks on write and is **not** durable delivery. |
-| `otlp` | OTLP/HTTP logs to a collector (Maple/ClickStack or a SIEM's OTel endpoint). The response body is parsed: <ul><li>200 with no `partialSuccess`, or with `rejectedLogRecords = 0` (a warning), counts as accepted and advances the cursor.</li><li>429, 502, 503 and 504 (the OTLP retryable set) and transport errors retry the same batch with backoff. Every other 4xx/5xx is permanent.</li><li>A partial or permanent rejection is persisted as a **hold** row (range, reason). It survives worker takeover and raises an out-of-band alert. The batch is not resent, because the collector has no deduplication, and the cursor moves only after an operator records an audited `sink.reconciled` event for the range. A held range stays held when the sink later catches up from the archive; changing the source never makes it retryable.</li></ul> **What a collector ACK means.** By default it means the collector **hop accepted** the batch, nothing more. A sink may be labelled **durable collector ingest** only when its pipeline is configured, and tested, to write each batch to a persistent queue before it ACKs. Even then the ACK is never treated as delivery to the final SIEM. The sink's System-page row shows which label applies. |
+| `otlp` | OTLP/HTTP logs to a collector (Maple/ClickStack or a SIEM's OTel endpoint). The response body is parsed: <ul><li>200 with no `partialSuccess`, or with `rejectedLogRecords = 0` (a warning), counts as accepted and advances the cursor.</li><li>429, 502, 503 and 504 (the OTLP retryable set) and transport errors retry the same pinned batch with bounded, jittered exponential backoff capped at 10 seconds. Every other 4xx/5xx is permanent.</li><li>A partial or permanent rejection is persisted as a **hold** row (range, reason). It survives worker takeover and raises an out-of-band alert. The batch is not resent, because the collector has no deduplication, and the cursor moves only after an operator records an audited `sink.reconciled` event for the range. A held range stays held when the sink later catches up from the archive; changing the source never makes it retryable.</li></ul> **What a collector ACK means.** By default it means the collector **hop accepted** the batch, nothing more. A sink may be labelled **durable collector ingest** only when its pipeline is configured, and tested, to write each batch to a persistent queue before it ACKs. Even then the ACK is never treated as delivery to the final SIEM. The sink's System-page row shows which label applies. |
 | `webhook` | CONTRACT §9-signed POST for SIEMs that ingest webhooks. |
 Lag over 10 minutes or a stopped sink is detected by the out-of-band watchdog (CONSOLE §4.4), not by the
 failing sink. A new sink starts from the current verified checkpoint unless an operator chooses an
@@ -768,7 +769,7 @@ Rules enforced by this table:
 - Sequencer: one transaction per second while rows are waiting, otherwise idle (at most 1000 rows per
   batch, which sets an A1 throughput ceiling of about 1000 events per second; if sustained event rate
   approaches that ceiling, adjust cadence or batch size before scaling past it).
-- Each durable sink: one HTTP batch per second while there is lag.
+- Each durable sink: one HTTP batch per second while there is lag, except inside its recorded retry backoff window; sequencer and sink loops are independent so one recipient cannot starve another.
 - `stdout`: one log line per event.
 Release thresholds, measured before A1 is enabled on QA (with §5.2's 500 ms `transaction_timeout` bound
 measured first on real PostgreSQL 18):

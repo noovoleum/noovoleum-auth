@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { asActor, pool, type Reader } from "./db.ts"
-import { runOtlpSinkOnce } from "./outbox-otlp.ts"
+import { runOtlpSinkOnce, validateOtlpOperatorConfig } from "./outbox-otlp.ts"
 
 export type OutboxClass = "audit" | "contract" | "approval"
 export type OutboxEventInput = {
@@ -342,36 +342,64 @@ export async function runStdoutSinkOnce(database: Connectable = pool, options: {
   })
 }
 
-/** In-process sequencer plus the configured audit sinks: one pass per second while rows wait. */
-export function startOutboxWorker() {
+/** In-process sequencer plus the configured audit sinks. Each loop is guarded independently, so a slow recipient cannot starve the sequencer or another sink. */
+export function startOutboxWorker(database: pg.Pool = pool) {
   const workerMode = process.env.OUTBOX_WORKER ?? "on"
   if (workerMode !== "on" && workerMode !== "off") throw new Error("OUTBOX_WORKER must be 'on' or 'off'")
-  if (workerMode === "off") return () => {}
+  if (workerMode === "off") return async () => {}
   const sinks = (process.env.AUDIT_SINKS ?? "stdout").split(",").map((s) => s.trim()).filter(Boolean)
   const stdoutEnabled = sinks.includes("stdout")
   const otlpEnabled = sinks.includes("otlp")
-  let timer: NodeJS.Timeout | undefined, running = false, stopped = false
+  if (otlpEnabled) validateOtlpOperatorConfig()
+  let stopped = false
   const leaseTokens: Record<string, string> = { stdout: randomUUID(), otlp: randomUUID() }
-  const lagging = async (sink: string) => Boolean((await pool.query(`select 1 from event_outbox e
-    where e.seq is not null and e.seq > coalesce((select c.seq from outbox_cursor c where c.sink=$1 and c.epoch='1'), 0) limit 1`, [sink])).rowCount)
-  const tick = async () => {
-    if (running || stopped) return
-    running = true
+  const stoppers: Array<() => Promise<void>> = []
+  const lagging = async (sink: string) => {
+    const client = await database.connect()
     try {
-      const sequenced = await sequenceOutboxOnce(pool)
-      if (stdoutEnabled && (sequenced.assigned || await lagging("stdout"))) {
-        await runStdoutSinkOnce(pool, { leaseToken: leaseTokens.stdout }).then((r) => { leaseTokens.stdout = r.leaseToken })
-      }
-      if (otlpEnabled && (sequenced.assigned || await lagging("otlp"))) {
-        await runOtlpSinkOnce(pool, { leaseToken: leaseTokens.otlp }).then((r) => { leaseTokens.otlp = r.leaseToken })
-      }
-    } catch (e) {
-      console.warn(`outbox worker: ${(e as Error).name}`)
-    } finally {
-      running = false
-      if (!stopped) timer = setTimeout(tick, 1000)
-    }
+      return Boolean((await client.query(`select 1 from event_outbox e
+        where e.seq is not null and e.seq > coalesce((select c.seq from outbox_cursor c where c.sink=$1 and c.epoch='1'), 0) limit 1`, [sink])).rowCount)
+    } finally { client.release() }
   }
-  timer = setTimeout(tick, 100)
-  return () => { stopped = true; if (timer) clearTimeout(timer) }
+  const startLoop = (name: string, pass: () => Promise<void>) => {
+    let timer: NodeJS.Timeout | undefined
+    let running = false
+    let current: Promise<void> | undefined
+    const tick = async () => {
+      if (running || stopped) return
+      running = true
+      try {
+        await pass()
+      } catch (e) {
+        console.warn(`outbox ${name}: ${(e as Error).name}`)
+      } finally {
+        running = false
+        if (!stopped) timer = setTimeout(fire, 1000)
+      }
+    }
+    const fire = () => {
+      if (stopped) return
+      const active = tick()
+      current = active
+      active.finally(() => { if (current === active) current = undefined })
+    }
+    timer = setTimeout(fire, 100)
+    stoppers.push(async () => {
+      if (timer) clearTimeout(timer)
+      if (current) await current.catch(() => {})
+    })
+  }
+
+  startLoop("sequencer", async () => { await sequenceOutboxOnce(database) })
+  if (stdoutEnabled) startLoop("stdout", async () => {
+    if (await lagging("stdout")) leaseTokens.stdout = (await runStdoutSinkOnce(database, { leaseToken: leaseTokens.stdout })).leaseToken
+  })
+  if (otlpEnabled) startLoop("otlp", async () => {
+    if (await lagging("otlp")) leaseTokens.otlp = (await runOtlpSinkOnce(database, { leaseToken: leaseTokens.otlp })).leaseToken
+  })
+
+  return async () => {
+    stopped = true
+    await Promise.all(stoppers.map((stop) => stop()))
+  }
 }

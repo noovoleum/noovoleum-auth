@@ -210,7 +210,7 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
         await c.query("begin")
         const { rows: [hold] } = await c.query(
           `select first_seq::text,last_seq::text from outbox_sink_hold
-           where sink=$1 and epoch=$2 and first_seq=$3 and last_seq=$4 and reconciled_at is null for update`,
+           where sink=$1 and epoch=$2 and first_seq=$3 and last_seq=$4 and reconciled_at is null`,
           [sink, epoch, first, last])
         if (!hold) throw new Error("no unreconciled outbox hold matches that sink and range")
         await writeAudit(c, "system:cli", "sink.reconciled", { sink, epoch, firstSeq: first, lastSeq: last })
