@@ -16,13 +16,15 @@ test("audit writer drops unknown fields and fails closed on unknown event names"
     expect(calls).toEqual([[
       JSON.stringify([{ slot: "detail", pii: { email: "devi@nusantara.test" }, user_id: "two" }]),
       "user:one", "member.role", JSON.stringify({ orgId: "nusantara", userId: "two", role: "owner", previousRole: "member" }),
+      "audit", "org.member.role_changed", 1, "org:nusantara", 1, ["nusantara"],
+      JSON.stringify({ org_id: "nusantara", user_id: "two", role: "owner", previous_role: "member" }),
     ]])
     const unknown = "unknown-devi@nusantara.test" as AuditEvent
     await expect(writeAudit(db, "user:one", unknown, { email: "devi@nusantara.test" })).rejects.toThrow("Unknown audit event")
     expect(calls).toHaveLength(1)
     process.env.NODE_ENV = "production"
     await writeAudit(db, "user:one", unknown, { email: "devi@nusantara.test" })
-    expect(calls[1]).toEqual(["[]", "user:one", "audit.unknown", "{}"])
+    expect(calls[1]).toEqual(["[]", "user:one", "audit.unknown", "{}", "audit", "audit.unknown", 1, "system:auth", 1, [], "{}"])
   } finally {
     if (env === undefined) delete process.env.NODE_ENV
     else process.env.NODE_ENV = env
@@ -135,6 +137,8 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
   expect(calls).toEqual([[
     "[]", "system:cli", "audit.pii_erased",
     JSON.stringify({ scope: "unlinked_email", auditIds: ["9", "42", "100"], rows: 4 }),
+    "audit", "audit.pii_erased", 1, "system:auth", 1, [],
+    JSON.stringify({ scope: "unlinked_email", audit_ids: ["9", "42", "100"], rows: 4 }),
   ]])
   // Capping: more than 1000 distinct audit IDs sets truncated: true and bounds auditIds.
   const cappedCalls: unknown[][] = []

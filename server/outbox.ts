@@ -133,7 +133,7 @@ export async function runStdoutSinkOnce(database: Connectable = pool, options: {
     const limit = options.limit ?? 1000
     const client = await database.connect()
     try {
-      let leaseToken = options.leaseToken ?? randomUUID()
+      let leaseToken: string = options.leaseToken ?? randomUUID()
       const existing = await client.query<{ seq: string; lease_token: string; lease_expires_at: string }>(`select seq::text,lease_token,lease_expires_at from outbox_cursor where sink='stdout' and epoch=$1`, [epoch])
       let cursor = existing.rows[0] ? Number(existing.rows[0]!.seq) : 0
       if (existing.rows[0] && !options.leaseToken) leaseToken = existing.rows[0]!.lease_token
@@ -163,7 +163,7 @@ export function startOutboxWorker() {
   const enabled = (process.env.OUTBOX_WORKER ?? "on") === "on"
   if ((process.env.OUTBOX_WORKER ?? "on") !== "off" && !enabled) throw new Error("OUTBOX_WORKER must be 'on' or 'off'")
   if (!enabled) return () => {}
-  let timer: NodeJS.Timeout | undefined, running = false, stopped = false, leaseToken = randomUUID()
+  let timer: NodeJS.Timeout | undefined, running = false, stopped = false, leaseToken: string = randomUUID()
   const tick = async () => {
     if (running || stopped) return
     running = true
