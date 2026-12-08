@@ -3427,10 +3427,11 @@ describe("f3e-2 key rotation request: owner-materialised console rotation", () =
       // auth:org:manage on its own (PR #98): under an org-only ceiling a fresh session of the operator is still mailed a code.
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["read", "manage"] }))
       try {
-        // An operator without an authenticator: a fresh sign-in needs no second factor, and a new user has no send history.
+        // A platform_admin without an authenticator: only that role holds auth:org:manage (platform_security holds no auth:org
+        // permission, so its refusal is correct), a fresh sign-in needs no second factor, and a new user has no send history.
         const orgOnlyEmail = `f3e2-org-${randomUUID().slice(0, 8)}@noov.test`
         orgOnlyId = await cli("user", orgOnlyEmail, "Org Only Operator")
-        await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_security',now())`, [randomUUID(), await ORG("noovoleum"), orgOnlyId])
+        await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), await ORG("noovoleum"), orgOnlyId])
         const fresh = await signIn(host, orgOnlyEmail)
         const mailed = await req(host, "/v1/step-up/email-code", { jar: fresh, method: "POST", headers: { ...json(0), origin: ORIGIN } })
         expect(mailed.status).toBe(200)
