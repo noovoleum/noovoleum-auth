@@ -69,7 +69,7 @@ const env: Record<string, string> = {
   ...(process.env as Record<string, string>), DATABASE_URL: DB, PORT: String(PORT), PASSWORD: PW,
   BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
-  ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https", AUDIT_SINKS: "",
+  ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https", AUDIT_SINKS: "", OUTBOX_WORKER: "off",
   // The main server has no mail sender, whatever the shell exports; lanes that need one set it.
   SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", AUTH_EMAIL_FROM: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", REGISTRY_REFRESH: "off",
 }
@@ -10442,7 +10442,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
   })
 
   test("A1 measurements: sequencer batch rate and PostgreSQL transaction_timeout bound", async () => {
-    const [version] = await q<{ server_version: string }>(`show server_version`)
+    const [version] = await q<{ server_version: string; server_version_num: number }>(`select current_setting('server_version') server_version, current_setting('server_version_num')::int server_version_num`)
     const rowsToAdd = 3000
     await q(`insert into event_outbox(class,type,schema,subject,subject_version,org_path,data)
       select 'audit','measure.sequence',1,'measure:' || g,1,'{}','{}' from generate_series(1,$1::int) g`, [rowsToAdd])
@@ -10461,13 +10461,17 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
 
     const client = await db.connect()
     try {
-      await client.query(`set transaction_timeout = '500ms'`)
-      await client.query("begin")
-      const timeoutStarted = performance.now()
-      await expect(client.query(`select pg_sleep(2)`)).rejects.toThrow(/timeout|terminating connection|canceling statement/i)
-      const timeoutMs = performance.now() - timeoutStarted
-      console.log(`MEASURE transaction_timeout postgres=${version.server_version} setting_ms=500 observed_ms=${timeoutMs.toFixed(1)}`)
-      expect(timeoutMs).toBeLessThan(1500)
+      if (version.server_version_num < 180000) {
+        console.log(`MEASURE transaction_timeout postgres=${version.server_version} skipped=requires-postgres-18`)
+      } else {
+        await client.query(`set transaction_timeout = '500ms'`)
+        await client.query("begin")
+        const timeoutStarted = performance.now()
+        await expect(client.query(`select pg_sleep(2)`)).rejects.toThrow(/timeout|terminating connection|canceling statement/i)
+        const timeoutMs = performance.now() - timeoutStarted
+        console.log(`MEASURE transaction_timeout postgres=${version.server_version} setting_ms=500 observed_ms=${timeoutMs.toFixed(1)}`)
+        expect(timeoutMs).toBeLessThan(1500)
+      }
     } finally {
       await client.query("rollback").catch(() => {})
       client.release()

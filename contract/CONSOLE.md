@@ -259,6 +259,8 @@ Auth, oauth-provider or `/v1` route has no mapping.
 - **Delivery to the security-log system (SIEM) (`APPROVALS.md` §8.1–§8.3):** `event_outbox` feeds
   pluggable sinks configured by `AUDIT_SINKS` (`stdout` best-effort default, `otlp` for Maple/SIEM
   collectors, `webhook` for CONTRACT §9-signed SIEM webhooks), with no sampling for audit records.
+  `OUTBOX_WORKER` defaults to `on`; `off` is a proof/development control that stops the in-process
+  sequencer and sink loop so tests can invoke single passes explicitly.
   Consumers read `seq > cursor`, ack only a contiguous prefix, and advance their `(epoch, seq)` cursor
   with compare-and-set on both previous cursor and lease token. OTLP partial or permanent rejections
   persist a hold row until an operator records an audited `sink.reconciled` event; collector ACKs are

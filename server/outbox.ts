@@ -161,6 +161,9 @@ export async function runStdoutSinkOnce(database: Connectable = pool, options: {
 
 /** In-process sequencer plus the configured best-effort JSON-lines mirror: one pass per second while rows wait. */
 export function startOutboxWorker() {
+  const workerMode = process.env.OUTBOX_WORKER ?? "on"
+  if (workerMode !== "on" && workerMode !== "off") throw new Error("OUTBOX_WORKER must be 'on' or 'off'")
+  if (workerMode === "off") return () => {}
   const stdoutEnabled = (process.env.AUDIT_SINKS ?? "stdout").split(",").map((s) => s.trim()).includes("stdout")
   let timer: NodeJS.Timeout | undefined, running = false, stopped = false, leaseToken: string = randomUUID()
   const tick = async () => {
