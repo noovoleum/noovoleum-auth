@@ -103,7 +103,7 @@ const pinnedRole = async (c: Reader, user: string) => {
 // One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
 // POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
 // step-up token or a trusted-device cookie.
-const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage"]
+const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:org:manage"]
 export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown) {
   const permissions = Array.isArray(required) ? required : [required]
   const authorized = async (c: Reader) => {

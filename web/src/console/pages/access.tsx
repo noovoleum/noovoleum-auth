@@ -336,7 +336,7 @@ function ReparentOrg({ item, begin }: { item: Detail; begin: (parentId: string |
         items.push(...page.items)
         if (!page.next) return { items }
         // ponytail: sequential page fetch; a searchable picker if the organization count makes it slow.
-        if (page.next <= after) throw new Error("cursor did not advance")
+        if (page.next === after) throw new Error("cursor did not advance") // cursors are opaque: only a repeated one is a stall
         after = page.next
       }
     } })
