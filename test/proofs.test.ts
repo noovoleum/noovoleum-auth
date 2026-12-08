@@ -10381,6 +10381,31 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     expect(Number(ceilingEvent!.subject_version)).toBeGreaterThan(0)
   })
 
+  test("contract subject_version is per-subject under concurrent writers", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const orgId = await cli("org", `f7-sv-${tag}`, `F7 SV ${tag}`, "owner@agrinas.test")
+    const ca = await db.connect(), cb = await db.connect()
+    try {
+      for (const c of [ca, cb]) {
+        await c.query("begin")
+        await c.query("select set_config('noov.actor','test:subject-version',true), set_config('noov.op','test.subject-version',true)")
+      }
+      await ca.query(`insert into acl_org_ceiling(org_id,resource,action) values($1,$2,'read')`, [orgId, `f7-sv-a-${tag}`])
+      const competing = cb.query(`insert into acl_org_ceiling(org_id,resource,action) values($1,$2,'write')`, [orgId, `f7-sv-b-${tag}`])
+      await Bun.sleep(100)
+      await ca.query("commit")
+      await competing
+      await cb.query("commit")
+      const rows = await q<{ subject_version: string }>(`select subject_version::text from event_outbox
+        where class='contract' and type='org.ceiling.updated' and subject=$1 order by subject_version::bigint`, [`org:${orgId}`])
+      expect(rows.map((r) => Number(r.subject_version))).toEqual([1, 2])
+    } finally {
+      await ca.query("rollback").catch(() => {})
+      await cb.query("rollback").catch(() => {})
+      ca.release(); cb.release()
+    }
+  })
+
   test("stdout sink writes one JSON line per sequenced event and advances its lease-fenced cursor", async () => {
     const outbox = await outboxModule()
     const tag = randomBytes(5).toString("hex")

@@ -471,10 +471,12 @@ const AUDIT_TRIGGERS = `
     end if;
 
     if ctype is not null then
-      select counter.next_seq + 1 + (
-        select count(*) from public.event_outbox pending
-        where pending.class = 'contract' and pending.subject = csubject and pending.seq is null
-      ) into cversion from public.outbox_counter counter where counter.one;
+      -- CONTRACT §9 versions are per subject, not positions in the global commit sequence. The subject-scoped
+      -- transaction lock orders competing writers; after it is acquired every earlier writer has committed or rolled back.
+      perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(csubject, 0));
+      select coalesce(max(pending.subject_version), 0) + 1 into cversion
+        from public.event_outbox pending
+        where pending.class = 'contract' and pending.subject = csubject;
       insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
         values ('contract', ctype, 1, csubject, cversion, opath, cdata);
     end if;
