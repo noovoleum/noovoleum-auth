@@ -196,9 +196,11 @@ test("audit url fields refuse an address in the path but keep @-prefixed segment
   const calls: unknown[][] = []
   const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
   await writeAudit(db, "user:one", "app.audience", { app: "partner-portal", before: "https://api.example/v1/devi@example.com", after: "https://api.example/v1/devi%40example.com/x" })
+  await writeAudit(db, "user:one", "app.audience", { app: "partner-portal", before: "https://api.example/?email=devi%40example.com", after: "https://api.example/api?v=2&scope=read" })
   await writeAudit(db, "user:one", "app.audience", { app: "partner-portal", before: "https://api.example/v1/users/@me", after: "https://api.example/v1/@team/api" })
   expect(calls.map((c) => c[3])).toEqual([
     JSON.stringify({ app: "partner-portal" }),
+    JSON.stringify({ app: "partner-portal", after: "https://api.example/api?v=2&scope=read" }),
     JSON.stringify({ app: "partner-portal", before: "https://api.example/v1/users/@me", after: "https://api.example/v1/@team/api" }),
   ])
 })

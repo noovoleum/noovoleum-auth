@@ -21,13 +21,16 @@ const bool = (v: unknown) => typeof v === "boolean" ? v : undefined
 const count = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0 ? v : undefined
 const instant = (v: unknown) => text(v) && /^\d{4}-\d{2}-\d{2}T\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(v) ? v : undefined
 const status = (v: unknown) => v === "active" || v === "suspended" || v === "pending" || v === "removed" ? v : undefined
-/** An email-shaped path segment (local@domain.tld): '/users/@me' stays valid, '/users/devi@example.com' does not. */
-export const addressInPath = (pathname: string) => pathname.split("/").some((seg) => /^[^@]+@[^@]+\.[^@]+$/.test(decodeURIComponent(seg).trim()))
+/** An address in a URL after decoding: any '@' in the query (keys or values, %40 included), or an email-shaped path
+ *  segment (local@domain.tld). '/users/@me' stays valid; '/users/devi@example.com' and '?email=devi%40example.com' do not. */
+const decoded = (s: string) => { try { return decodeURIComponent(s.replace(/\+/g, " ")) } catch { return "@" } } // undecodable: refuse
+export const addressInUrl = (u: URL) => decoded(u.search).includes("@")
+  || u.pathname.split("/").some((seg) => /^[^@]+@[^@]+\.[^@]+$/.test(decoded(seg).trim()))
 const url = (v: unknown) => {
   if (!text(v) || v.length > 2048 || v.includes("#")) return undefined
   try {
     const u = new URL(v)
-    return u.protocol === "https:" && !u.username && !u.password && !u.hash && !u.search.includes("@") && !addressInPath(u.pathname) ? v : undefined
+    return u.protocol === "https:" && !u.username && !u.password && !u.hash && !addressInUrl(u) ? v : undefined
   } catch { return undefined }
 }
 

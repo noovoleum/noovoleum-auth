@@ -1,7 +1,7 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
 import { auth, emailFrom, sendCode, sendMail, ssoEnabled } from "./auth.ts"
-import { addressInPath, writeAudit, type AuditEvent } from "./audit-write.ts"
+import { addressInUrl, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { ownerAddedEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, assertPlatformOwners, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
@@ -376,7 +376,7 @@ const safeURL = (s: unknown) => {
   try { u = new URL(s) } catch { return err(400, "invalid_url") }
   // Mirrors the audit url() validator, so every admitted value reaches the receipt: no raw '#' (an empty fragment
   // included), no control or surrogate code point (the parser strips tabs) and no address in the query string (CONSOLE §4.4: audit rows hold ids, addresses live in the PII table).
-  if (/[\p{Cc}\p{Cs}]/u.test(s) || u.protocol !== "https:" || u.username || u.password || u.hash || s.includes("#") || u.search.includes("@") || addressInPath(u.pathname)) err(400, "invalid_url")
+  if (/[\p{Cc}\p{Cs}]/u.test(s) || u.protocol !== "https:" || u.username || u.password || u.hash || s.includes("#") || addressInUrl(u)) err(400, "invalid_url")
   return s
 }
 const launchUrl = (v: unknown) => {
