@@ -181,7 +181,7 @@ export async function migrate(backfillAudit = false) {
         raise exception 'event_outbox is append-only';
       end if;
       if TG_OP = 'DELETE' then
-        if owner_ok then return OLD; end if; -- archive purge path only; runtime has neither EXECUTE nor DELETE
+        if owner_ok and coalesce(current_setting('noov.outbox_archive', true), '') = 'on' then return OLD; end if;
         raise exception 'event_outbox is append-only';
       end if;
       raise exception 'event_outbox is append-only';

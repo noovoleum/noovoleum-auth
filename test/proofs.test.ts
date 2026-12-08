@@ -10186,6 +10186,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     const assigned = (await flush()).assigned
     expect(assigned).toBeGreaterThan(0)
     await expect(qa(`update event_outbox set seq=seq+1 where event_id=$1`, [id])).rejects.toThrow(/append-only|immutable|seq/)
+    await expect(qa(`delete from event_outbox where event_id=$1`, [id])).rejects.toThrow(/append-only|immutable/) // owner delete outside the archive context is refused
     await expect(qa(`truncate table event_outbox`)).rejects.toThrow(/append-only|immutable|truncate/i)
     expect(await q(`select 1 from event_outbox where event_id=$1`, [id])).toHaveLength(1)
 
@@ -10380,7 +10381,10 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     const quiet = console.log
     console.log = () => {}
     try {
-      for (;;) if ((await outbox.runStdoutSinkOnce(db, { leaseToken: sinkLease })).acked === 0) break
+      for (;;) {
+        await outbox.sequenceOutboxOnce(db)
+        if ((await outbox.runStdoutSinkOnce(db, { leaseToken: sinkLease })).acked === 0) break
+      }
     } finally { console.log = quiet }
     const ids = [randomUUID(), randomUUID()]
     for (const [i, id] of ids.entries()) await outbox.writeOutboxEvent(db, {
