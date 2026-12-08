@@ -335,7 +335,7 @@ function OverviewEditForm({ client, locked, save, setError }: {
     if (audienceEdited) body.audience = nextAudience
     const name = client.display_name ?? client.app
     return save(body, audienceEdited
-      ? { title: `Change API audience for ${name}`, description: `Changes the API audience to ${nextAudience}. Tokens and agent clients for the old audience stop working; re-provision agent clients after.` }
+      ? { title: `Change API audience for ${name}`, description: `Changes the API audience to ${nextAudience}. Old-audience bindings and agent clients stop working; access tokens already minted stay valid ${expiryCopy}. Re-provision agent clients after.` }
       : { title: `Update ${name}`, description: "Saves the updated application settings." })
   }
   function onSubmit(event: FormEvent<HTMLFormElement>) {

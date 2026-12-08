@@ -21,11 +21,13 @@ const bool = (v: unknown) => typeof v === "boolean" ? v : undefined
 const count = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0 ? v : undefined
 const instant = (v: unknown) => text(v) && /^\d{4}-\d{2}-\d{2}T\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(v) ? v : undefined
 const status = (v: unknown) => v === "active" || v === "suspended" || v === "pending" || v === "removed" ? v : undefined
+/** An email-shaped path segment (local@domain.tld): '/users/@me' stays valid, '/users/devi@example.com' does not. */
+export const addressInPath = (pathname: string) => pathname.split("/").some((seg) => /^[^@]+@[^@]+\.[^@]+$/.test(decodeURIComponent(seg).trim()))
 const url = (v: unknown) => {
   if (!text(v) || v.length > 2048 || v.includes("#")) return undefined
   try {
     const u = new URL(v)
-    return u.protocol === "https:" && !u.username && !u.password && !u.hash && !u.search.includes("@") ? v : undefined
+    return u.protocol === "https:" && !u.username && !u.password && !u.hash && !u.search.includes("@") && !addressInPath(u.pathname) ? v : undefined
   } catch { return undefined }
 }
 

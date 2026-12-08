@@ -140,6 +140,7 @@ export async function migrate(backfillAudit = false) {
     );
     create index if not exists event_outbox_unsequenced_idx on event_outbox(at, event_id) where seq is null;
     create index if not exists event_outbox_seq_idx on event_outbox(seq) where seq is not null;
+    create index if not exists event_outbox_contract_subject_idx on event_outbox(subject, subject_version) where class = 'contract';
     create table if not exists outbox_counter (one boolean primary key default true check (one), next_seq bigint not null default 0 check (next_seq >= 0));
     create table if not exists outbox_cursor (
       sink text not null,
@@ -254,9 +255,15 @@ export async function migrate(backfillAudit = false) {
       select * into cur from public.outbox_cursor where sink = p_sink and epoch = p_epoch for update;
       if not found then
         if p_expected_seq <> 0 then return false; end if;
+        -- A new cursor may start at zero or through a complete prefix only, like an existing one.
+        if p_new_seq > 0 and (select count(*) from public.event_outbox where seq > 0 and seq <= p_new_seq) < p_new_seq then
+          raise exception 'non-contiguous cursor advance refused';
+        end if;
+        -- A concurrent first claim loses the lease (false), not with a unique-key error.
         insert into public.outbox_cursor(sink,epoch,seq,lease_token,lease_expires_at,retry_count,next_retry_at,dead_letters)
-          values(p_sink,p_epoch,p_new_seq,coalesce(p_new_lease_token,p_lease_token),clock_timestamp() + make_interval(secs => p_lease_seconds),coalesce(p_retry_count,0),null,coalesce(p_dead_letters,0));
-        return true;
+          values(p_sink,p_epoch,p_new_seq,coalesce(p_new_lease_token,p_lease_token),clock_timestamp() + make_interval(secs => p_lease_seconds),coalesce(p_retry_count,0),null,coalesce(p_dead_letters,0))
+          on conflict (sink, epoch) do nothing;
+        return found;
       end if;
       if cur.seq is distinct from p_expected_seq then return false; end if;
       if cur.lease_expires_at > clock_timestamp() and cur.lease_token is distinct from p_lease_token then return false; end if;
@@ -425,7 +432,10 @@ const AUDIT_TRIGGERS = `
       when nullif(j->>'app', '') is not null then 'app:' || (j->>'app')
       when nullif(rid, '') is not null then TG_TABLE_NAME || ':' || rid
       else 'audit_event:' || audit_id::text end;
-    opath := case when nullif(orgref, '') is not null then public.noov_org_path(orgref) else '{}'::text[] end;
+    opath := case
+      when TG_TABLE_NAME = 'organization' and TG_OP = 'DELETE' and nullif(j->>'parentId', '') is not null
+        then public.noov_org_path(j->>'parentId') || orgref -- the row is gone: keep its ancestors
+      when nullif(orgref, '') is not null then public.noov_org_path(orgref) else '{}'::text[] end;
     insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
       values ('audit', 'audit.' || TG_TABLE_NAME || '.' || lower(TG_OP), 1, subj, 1, opath,
         jsonb_build_object('table', TG_TABLE_NAME, 'operation', lower(TG_OP), 'row_id', rid, 'audit_event_id', audit_id));

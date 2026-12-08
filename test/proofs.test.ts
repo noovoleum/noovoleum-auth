@@ -10597,7 +10597,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
 
     const client = await db.connect()
     try {
-      if (version.server_version_num < 180000) {
+      if (version.server_version_num < 170000) {
         console.log(`MEASURE transaction_timeout postgres=${version.server_version} skipped=requires-postgres-18`)
       } else {
         client.on("error", () => {}) // PG18 transaction_timeout is fatal; the query rejection is the measurement signal.
@@ -10613,6 +10613,20 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
       await client.query("rollback").catch(() => {})
       client.release()
     }
+  }, 30_000)
+
+  test("the stdout sink reads in numeric sequence order and claims its lease before it prints", async () => {
+    for (let i = 0; i < 12; i++) await insertEvent()
+    await flush()
+    const outbox = await outboxModule()
+    await runtime(async (db) => {
+      const epoch = `order-${randomUUID()}`
+      // Text order would read 1, 10, 100…: the first three rows of a fresh epoch must end at cursor 3.
+      expect((await outbox.runStdoutSinkOnce(db, { epoch, leaseToken: randomUUID(), limit: 3 })).cursor).toBe(3)
+      // Another replica's live lease: this pass reads and prints nothing and leaves the cursor where it was.
+      const other = await outbox.runStdoutSinkOnce(db, { epoch, leaseToken: randomUUID(), limit: 3 })
+      expect([other.read, other.cursor]).toEqual([0, 3])
+    })
   }, 30_000)
 })
 describe("app audience edit", () => {

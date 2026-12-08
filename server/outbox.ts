@@ -21,7 +21,7 @@ const AUDIT_KEYS = new Set([
   "org_id", "user_id", "app", "permission", "permissions", "role", "roles", "previous_role", "previous_roles", "previous_status", "status",
   "key", "before", "after", "request_id", "alg", "kid", "scope", "rows", "error", "hash", "unchanged", "added", "removed", "restored", "restores",
   "custom_permissions", "approval_id", "risk", "audit_ids", "truncated", "table", "operation", "row_id", "audit_event_id", "version", "via", "actions",
-  "affects_descendants", "session_id", "parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
+  "affects_descendants", "session_id", "parent_id", "previous_parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
 ])
 const APPROVAL_KEYS = new Set(["approval_id", "org_id", "app", "permission", "risk", "status", "expires_at", "url", "change_id"])
 
@@ -86,7 +86,7 @@ const semanticType: Record<string, string> = {
   "registry.pull_error": "registry.pull_failed",
   "registry.apply": "registry.applied",
 }
-const topLevelKey: Record<string, string> = { orgId: "org_id", userId: "user_id", requestId: "request_id", auditIds: "audit_ids", previousRole: "previous_role", previousRoles: "previous_roles", previousStatus: "previous_status", sessionId: "session_id", actionSet: "action_set", actorSet: "actor_set", qSet: "q_set" }
+const topLevelKey: Record<string, string> = { orgId: "org_id", userId: "user_id", requestId: "request_id", auditIds: "audit_ids", previousRole: "previous_role", previousRoles: "previous_roles", previousStatus: "previous_status", sessionId: "session_id", parentId: "parent_id", previousParentId: "previous_parent_id", actionSet: "action_set", actorSet: "actor_set", qSet: "q_set" }
 const snakeData = (detail: Record<string, unknown>) => Object.fromEntries(Object.entries(detail).map(([key, value]) => [topLevelKey[key] ?? key, value]))
 
 /** Semantic audit schema v1. The detail object has already passed writeAudit's per-event storage allowlist. */
@@ -136,17 +136,17 @@ export async function runStdoutSinkOnce(database: Connectable = pool, options: {
     const limit = options.limit ?? 1000
     const client = await database.connect()
     try {
-      let leaseToken: string = options.leaseToken ?? randomUUID()
-      const existing = await client.query<{ seq: string; lease_token: string; lease_expires_at: string }>(`select seq::text,lease_token,lease_expires_at from outbox_cursor where sink='stdout' and epoch=$1`, [epoch])
+      const leaseToken: string = options.leaseToken ?? randomUUID()
+      const existing = await client.query<{ seq: string }>(`select seq::text from outbox_cursor where sink='stdout' and epoch=$1`, [epoch])
       let cursor = existing.rows[0] ? Number(existing.rows[0]!.seq) : 0
-      if (existing.rows[0] && !options.leaseToken) leaseToken = existing.rows[0]!.lease_token
-      if (!existing.rows[0]) {
-        await client.query(`select noov_outbox_advance_cursor($1,$2,$3::bigint,$4::uuid,$5::bigint,$6::uuid,$7,$8::integer,$9::bigint)`,
-          ["stdout", epoch, 0, leaseToken, 0, leaseToken, 60, null, null])
-      }
+      // Claim or renew the lease at the current cursor before reading: a replica that does not hold it prints nothing,
+      // so a second replica cannot duplicate lines that the lease holder will acknowledge.
+      const claimed = await client.query<{ ok: boolean }>(`select noov_outbox_advance_cursor($1,$2,$3::bigint,$4::uuid,$5::bigint,$6::uuid,$7,$8::integer,$9::bigint) ok`,
+        ["stdout", epoch, cursor, leaseToken, cursor, leaseToken, 60, null, null])
+      if (!claimed.rows[0]?.ok) return { read: 0, acked: 0, cursor, leaseToken }
       const events = await client.query<Record<string, unknown> & { seq: string }>(
         `select event_id,seq::text,at,class,type,schema,subject,subject_version,org_path,data from event_outbox
-         where seq is not null and seq > $1 order by seq limit $2`, [cursor, limit])
+         where seq is not null and seq > $1 order by event_outbox.seq limit $2`, [cursor, limit])
       for (const row of events.rows) if (row.class === "audit") console.log(JSON.stringify(row))
       if (events.rows.length) {
         const last = Number(events.rows.at(-1)!.seq)

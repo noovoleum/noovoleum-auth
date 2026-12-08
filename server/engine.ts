@@ -1,7 +1,7 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
 import { auth, emailFrom, sendCode, sendMail, ssoEnabled } from "./auth.ts"
-import { writeAudit, type AuditEvent } from "./audit-write.ts"
+import { addressInPath, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { ownerAddedEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { approvalOwnedWrite, assertPlatformOwners, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
@@ -376,7 +376,7 @@ const safeURL = (s: unknown) => {
   try { u = new URL(s) } catch { return err(400, "invalid_url") }
   // Mirrors the audit url() validator, so every admitted value reaches the receipt: no raw '#' (an empty fragment
   // included), no control or surrogate code point (the parser strips tabs) and no address in the query string (CONSOLE §4.4: audit rows hold ids, addresses live in the PII table).
-  if (/[\p{Cc}\p{Cs}]/u.test(s) || u.protocol !== "https:" || u.username || u.password || u.hash || s.includes("#") || u.search.includes("@")) err(400, "invalid_url")
+  if (/[\p{Cc}\p{Cs}]/u.test(s) || u.protocol !== "https:" || u.username || u.password || u.hash || s.includes("#") || u.search.includes("@") || addressInPath(u.pathname)) err(400, "invalid_url")
   return s
 }
 const launchUrl = (v: unknown) => {
@@ -808,7 +808,7 @@ export async function engine(r: Request) {
           const nextLaunchUrl = "launch_url" in b ? launchUrl(b.launch_url) : undefined
           if ("disabled" in b && typeof b.disabled !== "boolean") return err(400,"invalid_request")
           const nextRedirects = "redirects" in b ? redirects(b.redirects) : undefined
-          if ("registry_url" in b && b.registry_url !== null) registryTarget(String(b.registry_url))
+          if ("registry_url" in b && b.registry_url !== null) { if (typeof b.registry_url !== "string") return err(400,"invalid_request"); registryTarget(b.registry_url) }
           const verify = await stepUp(s.userId,s.id,"auth:app:manage",b.method,b.code)
           return transaction(async (c) => {
             await verify(c)

@@ -185,13 +185,21 @@ test("app.audience keeps HTTPS URLs with @ in path and drops emails or userinfo 
     before: "devi@example.com",
     after: "https://devi@example.com/api",
   })
+  const kept = { app: "partner-portal", before: "https://api.example/v1/users/@me", after: "https://api.example/v2/users/@me" }
   expect(calls).toEqual([
-    ["[]", "user:one", "app.audience", JSON.stringify({
-      app: "partner-portal",
-      before: "https://api.example/v1/users/@me",
-      after: "https://api.example/v2/users/@me",
-    })],
-    ["[]", "user:one", "app.audience", JSON.stringify({ app: "partner-portal" })],
+    ["[]", "user:one", "app.audience", JSON.stringify(kept), null, "audit", "app.audience", 1, "app:partner-portal", 1, [], JSON.stringify(kept)],
+    ["[]", "user:one", "app.audience", JSON.stringify({ app: "partner-portal" }), null, "audit", "app.audience", 1, "app:partner-portal", 1, [], JSON.stringify({ app: "partner-portal" })],
+  ])
+})
+
+test("audit url fields refuse an address in the path but keep @-prefixed segments", async () => {
+  const calls: unknown[][] = []
+  const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
+  await writeAudit(db, "user:one", "app.audience", { app: "partner-portal", before: "https://api.example/v1/devi@example.com", after: "https://api.example/v1/devi%40example.com/x" })
+  await writeAudit(db, "user:one", "app.audience", { app: "partner-portal", before: "https://api.example/v1/users/@me", after: "https://api.example/v1/@team/api" })
+  expect(calls.map((c) => c[3])).toEqual([
+    JSON.stringify({ app: "partner-portal" }),
+    JSON.stringify({ app: "partner-portal", before: "https://api.example/v1/users/@me", after: "https://api.example/v1/@team/api" }),
   ])
 })
 
