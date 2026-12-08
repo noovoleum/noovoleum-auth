@@ -18,6 +18,14 @@ type Member = { id: string; name: string; email: string; roles: string[]; suspen
 type Staff = { items: Member[]; more: boolean; owners: number; usable_owners: number }
 /** The roles this page assigns, in the server's order. Developer access has its own toggle on the user page. */
 const ROLES = [["platform_owner", "Owner"], ["platform_admin", "Admin"], ["platform_security", "Security"], ["platform_auditor", "Auditor"], ["platform_support", "Support"]] as const
+/** Plain-language role summaries from CONSOLE §0 (table at :33-40); Developer has its own toggle on the user page. */
+const DESCRIPTION: Record<(typeof ROLES)[number][0], string> = {
+  platform_owner: "Everything within the pinned ceiling; the only role that can change owners.",
+  platform_admin: "Organizations, users, apps, the org ceiling, sessions and the audit log; not owners, security settings, signing keys or the audit export.",
+  platform_security: "Security settings, the System page, sessions and the audit log with PII; not creating orgs or users, and no granting roles.",
+  platform_auditor: "Every read except audit PII and secret or recovery material; no write, test or retry action.",
+  platform_support: "Reads users and orgs, resends invitations, ends sessions; no role, ceiling, client or settings changes.",
+}
 const LABEL: Record<string, string> = { ...Object.fromEntries(ROLES), platform_developer: "Developer" }
 const REFUSED: Record<string, string> = {
   self_grant: "You can remove your own platform roles, not add one. Ask another staff manager.",
@@ -129,10 +137,17 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
   <form onSubmit={submit} className="space-y-3">
     <fieldset disabled={busy} className="space-y-2" aria-describedby={hint}>
       <legend className="text-sm font-medium">Platform roles</legend>
-      <div className="flex flex-wrap gap-x-4 gap-y-1">
-        {ROLES.map(([r, label]) => <label key={r} className="flex items-center gap-2 text-sm pointer-coarse:min-h-11">
-          <Checkbox aria-label={label} checked={roles.includes(r)} disabled={self && !member.roles.includes(r)} onCheckedChange={(v) => { setError(""); setRoles((x) => v === true ? [...x, r] : x.filter((y) => y !== r)) }} />{label}
-        </label>)}
+      <div className="grid gap-2">
+        {ROLES.map(([r, label]) => {
+          const descId = `${hint}-${r}`
+          return <label key={r} className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 text-sm pointer-coarse:min-h-11">
+            <Checkbox className="mt-0.5" aria-label={label} aria-describedby={descId} checked={roles.includes(r)} disabled={self && !member.roles.includes(r)} onCheckedChange={(v) => { setError(""); setRoles((x) => v === true ? [...x, r] : x.filter((y) => y !== r)) }} />
+            <span className="flex min-w-0 flex-col gap-0.5">
+              <span className="font-medium leading-5">{label}</span>
+              <span id={descId} className="text-xs leading-snug text-muted-foreground">{DESCRIPTION[r]}</span>
+            </span>
+          </label>
+        })}
       </div>
       <p id={hint} className="text-xs text-muted-foreground">
         {owners >= 2 ? "Owner and Security can’t be held together while there are two or more owners. " : ""}Changes ask for a code from your authenticator app or email.
