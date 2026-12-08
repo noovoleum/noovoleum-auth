@@ -12,7 +12,7 @@ import { migrateKeyRotationRequests } from "./key-rotation-requests.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 3
+export const MIGRATION_VERSION = 4
 /** Deferred application approval workflows: no tenant role/template implicitly enables these writes. */
 export const approvalOwnedWrite = (p: string) => /:(?:[^:]*\.)?(?:stations?|pric(?:e|es|ing))(?:\.[^:]*)?:/.test(p) && !/:(read|list|view)$/.test(p)
 
@@ -71,7 +71,7 @@ export async function requireRestrictedRole(allowDevOverride = true) {
   const { rows: [r] } = await pool.query<{ su: boolean; owns: number }>(
     `select (select rolsuper from pg_roles where rolname = current_user) su,
             (select count(*)::int from pg_tables where schemaname = 'public' and tableowner = current_user and tablename = any($1)) owns`,
-    [[...Object.keys(AUDITED), "audit_event", "acl_audit", "acl_audit_pii"]])
+    [[...Object.keys(AUDITED), "audit_event", "acl_audit", "acl_audit_pii", "event_outbox", "outbox_counter", "outbox_cursor", "outbox_sink_hold", "outbox_storage_reserve"]])
   if (r!.su || r!.owns) throw new Error("runtime DB role is superuser or owns audited tables: run the server as APP_DB_ROLE (or ALLOW_DB_OWNER=1 for dev)")
 }
 /** Server boot: refuse to serve without a pinned, existing platform org (N1: no silent fallback to tenant powers). */
@@ -124,6 +124,205 @@ export async function migrate(backfillAudit = false) {
     insert into noov_schema_version (one, version) values (true, ${MIGRATION_VERSION})
       on conflict (one) do update set version = greatest(noov_schema_version.version, excluded.version), updated_at = now()
       where noov_schema_version.version < excluded.version;
+    -- APPROVALS §8.1/§8.3: one commit-ordered event spine. Producers append seq=NULL in their own transaction;
+    -- the owner-owned sequencer is the only path that may assign seq, so consumers never use at as an ordering token.
+    create table if not exists event_outbox (
+      event_id uuid primary key default gen_random_uuid(),
+      seq bigint unique,
+      at timestamptz not null default clock_timestamp(),
+      class text not null check (class in ('audit','contract','approval')),
+      type text not null,
+      schema integer not null check (schema = 1),
+      subject text not null,
+      subject_version bigint not null default 1,
+      org_path text[] not null default '{}',
+      data jsonb not null default '{}'
+    );
+    create index if not exists event_outbox_unsequenced_idx on event_outbox(at, event_id) where seq is null;
+    create index if not exists event_outbox_seq_idx on event_outbox(seq) where seq is not null;
+    create table if not exists outbox_counter (one boolean primary key default true check (one), next_seq bigint not null default 0 check (next_seq >= 0));
+    insert into outbox_counter(one,next_seq) values(true,0) on conflict (one) do nothing;
+    create table if not exists outbox_cursor (
+      sink text not null,
+      epoch text not null,
+      seq bigint not null check (seq >= 0),
+      lease_token uuid not null,
+      lease_expires_at timestamptz not null,
+      updated_at timestamptz not null default clock_timestamp(),
+      retry_count integer not null default 0 check (retry_count >= 0),
+      next_retry_at timestamptz,
+      dead_letters bigint not null default 0 check (dead_letters >= 0),
+      primary key (sink, epoch)
+    );
+    create table if not exists outbox_sink_hold (
+      sink text not null,
+      epoch text not null,
+      first_seq bigint not null check (first_seq >= 0),
+      last_seq bigint not null check (last_seq >= first_seq),
+      reason text not null,
+      created_at timestamptz not null default clock_timestamp(),
+      reconciled_at timestamptz,
+      primary key (sink, epoch, first_seq, last_seq)
+    );
+    create table if not exists outbox_storage_reserve (one boolean primary key default true check (one), reserved_bytes bigint not null default 0 check (reserved_bytes >= 0));
+    insert into outbox_storage_reserve(one,reserved_bytes) values(true,0) on conflict (one) do nothing;
+
+    create or replace function noov_outbox_immutable() returns trigger language plpgsql
+      set search_path = pg_catalog, public, pg_temp as $$
+    declare owner_ok boolean;
+    begin
+      if TG_OP = 'INSERT' then
+        if NEW.seq is not null then raise exception 'event_outbox insert with seq refused'; end if;
+        return NEW;
+      end if;
+      owner_ok := pg_catalog.pg_has_role(current_user, (select c.relowner from pg_catalog.pg_class c where c.oid = TG_RELID), 'MEMBER') is true;
+      if TG_OP = 'UPDATE' then
+        if owner_ok and OLD.seq is null and NEW.seq is not null and (to_jsonb(NEW)-'seq') = (to_jsonb(OLD)-'seq') then return NEW; end if;
+        raise exception 'event_outbox is append-only';
+      end if;
+      if TG_OP = 'DELETE' then
+        if owner_ok then return OLD; end if; -- archive purge path only; runtime has neither EXECUTE nor DELETE
+        raise exception 'event_outbox is append-only';
+      end if;
+      raise exception 'event_outbox is append-only';
+    end $$;
+    drop trigger if exists noov_outbox_immutable on event_outbox;
+    create trigger noov_outbox_immutable before insert or update or delete on event_outbox for each row execute function noov_outbox_immutable();
+    drop trigger if exists noov_outbox_truncate on event_outbox;
+    create trigger noov_outbox_truncate before truncate on event_outbox for each statement execute function noov_outbox_immutable();
+
+    create or replace function noov_outbox_counter_forward() returns trigger language plpgsql
+      set search_path = pg_catalog, public, pg_temp as $$
+    begin
+      if NEW.next_seq < OLD.next_seq then raise exception 'outbox next_seq may only move forward'; end if;
+      return NEW;
+    end $$;
+    drop trigger if exists noov_outbox_counter_forward on outbox_counter;
+    create trigger noov_outbox_counter_forward before update on outbox_counter for each row execute function noov_outbox_counter_forward();
+
+    create or replace function noov_outbox_assign_seq(batch_limit integer)
+      returns table(assigned integer, first_seq bigint, last_seq bigint)
+      language plpgsql security definer
+      set search_path = pg_catalog, public, pg_temp as $$
+    declare n integer := 0; lo bigint; hi bigint;
+    begin
+      if batch_limit is null or batch_limit < 1 or batch_limit > 1000 then raise exception 'outbox batch limit must be in [1,1000]'; end if;
+      perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('noov_outbox_assign_seq'));
+      -- The snapshot for this statement is taken after the lock. That is the serialization point: two sequencers
+      -- can never both read the same committed prefix, and the counter moves by exactly the rows assigned here.
+      with rows as (
+        select e.event_id
+        from public.event_outbox e
+        where e.seq is null
+        order by e.at, e.event_id
+        limit batch_limit
+        for update
+      ), numbered as (
+        select r.event_id, c.next_seq + row_number() over (order by e.at, e.event_id) assigned_seq
+        from rows r join public.event_outbox e on e.event_id = r.event_id cross join public.outbox_counter c
+        where c.one
+      ), changed as (
+        update public.event_outbox e set seq = n.assigned_seq
+        from numbered n where e.event_id = n.event_id
+        returning n.assigned_seq
+      )
+      select count(*)::integer, min(changed.assigned_seq), max(changed.assigned_seq) into n, lo, hi from changed;
+      if n > 0 then update public.outbox_counter set next_seq = next_seq + n where one; end if;
+      assigned := n; first_seq := lo; last_seq := hi;
+      return next;
+    end $$;
+    revoke all on function public.noov_outbox_assign_seq(integer) from public;
+
+    create or replace function noov_outbox_advance_cursor(
+      p_sink text, p_epoch text, p_expected_seq bigint, p_lease_token uuid, p_new_seq bigint,
+      p_new_lease_token uuid, p_lease_seconds integer, p_retry_count integer, p_dead_letters bigint
+    ) returns boolean language plpgsql security definer
+      set search_path = pg_catalog, public, pg_temp as $$
+    declare cur public.outbox_cursor%rowtype; width bigint; present bigint;
+    begin
+      if p_lease_seconds is null or p_lease_seconds < 1 or p_lease_seconds > 3600 then raise exception 'cursor lease seconds out of range'; end if;
+      if p_new_seq < p_expected_seq then raise exception 'backwards cursor advance refused'; end if;
+      select * into cur from public.outbox_cursor where sink = p_sink and epoch = p_epoch for update;
+      if not found then
+        if p_expected_seq <> 0 then return false; end if;
+        insert into public.outbox_cursor(sink,epoch,seq,lease_token,lease_expires_at,retry_count,next_retry_at,dead_letters)
+          values(p_sink,p_epoch,p_new_seq,coalesce(p_new_lease_token,p_lease_token),clock_timestamp() + make_interval(secs => p_lease_seconds),coalesce(p_retry_count,0),null,coalesce(p_dead_letters,0));
+        return true;
+      end if;
+      if cur.seq is distinct from p_expected_seq then return false; end if;
+      if cur.lease_expires_at > clock_timestamp() and cur.lease_token is distinct from p_lease_token then return false; end if;
+      if p_new_seq > p_expected_seq then
+        width := p_new_seq - p_expected_seq;
+        select count(*) into present from public.event_outbox where seq > p_expected_seq and seq <= p_new_seq;
+        if present < width then raise exception 'non-contiguous cursor advance refused'; end if;
+      end if;
+      update public.outbox_cursor
+        set seq = p_new_seq,
+            lease_token = coalesce(p_new_lease_token, p_lease_token),
+            lease_expires_at = clock_timestamp() + make_interval(secs => p_lease_seconds),
+            updated_at = clock_timestamp(),
+            retry_count = coalesce(p_retry_count, 0),
+            dead_letters = coalesce(p_dead_letters, 0)
+        where sink = p_sink and epoch = p_epoch;
+      return true;
+    end $$;
+    revoke all on function public.noov_outbox_advance_cursor(text,text,bigint,uuid,bigint,uuid,integer,integer,bigint) from public;
+
+    create or replace function noov_outbox_record_hold(p_sink text, p_epoch text, p_first_seq bigint, p_last_seq bigint, p_reason text)
+      returns void language plpgsql security definer
+      set search_path = pg_catalog, public, pg_temp as $$
+    begin
+      if p_first_seq is null or p_last_seq is null or p_last_seq < p_first_seq then raise exception 'invalid outbox hold range'; end if;
+      perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('noov_outbox_hold'));
+      if exists(select 1 from public.outbox_sink_hold h
+        where h.sink=p_sink and h.epoch=p_epoch and h.reconciled_at is null and h.first_seq <= p_last_seq and p_first_seq <= h.last_seq)
+        then raise exception 'overlapping outbox hold refused'; end if;
+      insert into public.outbox_sink_hold(sink,epoch,first_seq,last_seq,reason) values(p_sink,p_epoch,p_first_seq,p_last_seq,coalesce(p_reason,'sink rejection'));
+    end $$;
+    revoke all on function public.noov_outbox_record_hold(text,text,bigint,bigint,text) from public;
+
+    create or replace function noov_outbox_reconcile_hold(p_sink text, p_epoch text, p_first_seq bigint, p_last_seq bigint)
+      returns integer language plpgsql security definer
+      set search_path = pg_catalog, public, pg_temp as $$
+    declare n integer;
+    begin
+      perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('noov_outbox_hold'));
+      update public.outbox_sink_hold
+        set reconciled_at = clock_timestamp()
+        where sink=p_sink and epoch=p_epoch and reconciled_at is null and first_seq <= p_last_seq and p_first_seq <= last_seq;
+      get diagnostics n = row_count;
+      return n;
+    end $$;
+    revoke all on function public.noov_outbox_reconcile_hold(text,text,bigint,bigint) from public;
+
+    create or replace function noov_outbox_reserve_storage(p_bytes bigint)
+      returns bigint language plpgsql security definer
+      set search_path = pg_catalog, public, pg_temp as $$
+    declare total bigint;
+    begin
+      if p_bytes is null or p_bytes < 0 then raise exception 'storage reserve bytes must be non-negative'; end if;
+      insert into public.outbox_storage_reserve(one,reserved_bytes) values(true,0) on conflict (one) do nothing;
+      update public.outbox_storage_reserve set reserved_bytes = reserved_bytes + p_bytes where one returning reserved_bytes into total;
+      return total;
+    end $$;
+    revoke all on function public.noov_outbox_reserve_storage(bigint) from public;
+
+    create or replace function noov_outbox_release_storage(p_bytes bigint)
+      returns bigint language plpgsql security definer
+      set search_path = pg_catalog, public, pg_temp as $$
+    declare total bigint;
+    begin
+      if p_bytes is null or p_bytes < 0 then raise exception 'storage release bytes must be non-negative'; end if;
+      update public.outbox_storage_reserve set reserved_bytes = reserved_bytes - p_bytes where one returning reserved_bytes into total;
+      if total is null then raise exception 'outbox storage reserve is not initialized'; end if;
+      if total < 0 then
+        update public.outbox_storage_reserve set reserved_bytes = reserved_bytes + p_bytes where one;
+        raise exception 'outbox storage reserve cannot become negative';
+      end if;
+      return total;
+    end $$;
+    revoke all on function public.noov_outbox_release_storage(bigint) from public;
+
     create table if not exists signing_key (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
       not_before timestamptz not null, created_at timestamptz not null default now());
     create table if not exists signing_key_rsa (kid text primary key, public_jwk jsonb not null, private_jwk text not null,
@@ -199,10 +398,30 @@ const AUDIT_TRIGGERS = `
   alter table audit_event alter column xact set default pg_current_xact_id();
   create or replace function noov_audit() returns trigger language plpgsql as $$
   declare a text := coalesce(current_setting('noov.actor', true), '');
+  declare j jsonb; rid text; audit_id bigint; subj text; opath text[];
   begin
     if a = '' and TG_ARGV[0] = 'privileged' then raise exception 'unattributed write to %', TG_TABLE_NAME; end if;
+    j := case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end;
+    rid := coalesce(j->>'id', j->>'approval_id', j->>'subject', j->>'org_id', j->>'app', j->>'kid');
     insert into public.audit_event (tbl, op, actor, operation, row_id) values (TG_TABLE_NAME, TG_OP, nullif(a, ''),
-      nullif(current_setting('noov.op', true), ''), (select coalesce(j->>'id', j->>'org_id', j->>'app', j->>'kid') from (select case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end j) x));
+      nullif(current_setting('noov.op', true), ''), rid) returning id into audit_id;
+    -- Both evidence tables feed the same outbox. Raw mutation rows keep only identifiers and operation metadata;
+    -- semantic acl_audit rows are written by writeAudit with their own per-type schema.
+    subj := case
+      when TG_TABLE_NAME = 'organization' and nullif(rid, '') is not null then 'org:' || rid
+      when nullif(j->>'org_id', '') is not null then 'org:' || (j->>'org_id')
+      when nullif(j->>'orgId', '') is not null then 'org:' || (j->>'orgId')
+      when nullif(j->>'app', '') is not null then 'app:' || (j->>'app')
+      when nullif(rid, '') is not null then TG_TABLE_NAME || ':' || rid
+      else 'audit_event:' || audit_id::text end;
+    opath := case
+      when TG_TABLE_NAME = 'organization' and nullif(rid, '') is not null then array[rid]
+      when nullif(j->>'org_id', '') is not null then array[j->>'org_id']
+      when nullif(j->>'orgId', '') is not null then array[j->>'orgId']
+      else '{}'::text[] end;
+    insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
+      values ('audit', 'audit.' || TG_TABLE_NAME || '.' || lower(TG_OP), 1, subj, 1, opath,
+        jsonb_build_object('table', TG_TABLE_NAME, 'operation', lower(TG_OP), 'row_id', rid, 'audit_event_id', audit_id));
     return null;
   end $$;
   -- m4: user.role / banned are the root privileges; their changes must be attributed.
@@ -241,7 +460,16 @@ export async function grantRuntime(c: Reader = pool) {
     revoke update, delete, truncate on audit_event, acl_audit, acl_audit_pii, acl_change from ${role};
     revoke insert, delete, truncate on acl_revision from ${role};
     revoke update, delete, truncate on key_rotation_request from ${role};
-    revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa, noov_schema_version from ${role};`)
+    revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa, noov_schema_version from ${role};
+    revoke update, delete, truncate on event_outbox from ${role};
+    revoke all on outbox_counter, outbox_cursor, outbox_sink_hold, outbox_storage_reserve from ${role};
+    grant select on outbox_counter, outbox_cursor, outbox_sink_hold, outbox_storage_reserve to ${role};
+    grant execute on function noov_outbox_assign_seq(integer) to ${role};
+    grant execute on function noov_outbox_advance_cursor(text,text,bigint,uuid,bigint,uuid,integer,integer,bigint) to ${role};
+    grant execute on function noov_outbox_record_hold(text,text,bigint,bigint,text) to ${role};
+    grant execute on function noov_outbox_reconcile_hold(text,text,bigint,bigint) to ${role};
+    grant execute on function noov_outbox_reserve_storage(bigint) to ${role};
+    grant execute on function noov_outbox_release_storage(bigint) to ${role};`)
 }
 
 /** Rebuild the in-memory catalog from the DB (boot + before every role write, so all pods agree). */
