@@ -2508,7 +2508,9 @@ describe("P16 engine vertical slices", () => {
       expect(listValue(shape.postLogoutRedirectUris)).toEqual(redirects.map(u=>new URL("/apps/",u).toString()))
     }
     const originalShape = await clientShape()
-    { const r = await call(admin,"/apps/engineapp","PATCH",{redirects:["http://bad.test/cb"]}); expect([r.status,(await r.json()).code]).toEqual([400,"invalid_redirects"]) }
+    // A non-HTTPS redirect is refused by the shared URL validator as invalid_url; invalid_redirects is the list-shape code (CONTRACT 8.1).
+    { const r = await call(admin,"/apps/engineapp","PATCH",{redirects:["http://bad.test/cb"]}); expect([r.status,(await r.json()).code]).toEqual([400,"invalid_url"]) }
+    { const r = await call(admin,"/apps/engineapp","PATCH",{redirects:"https://bad.test/cb"}); expect([r.status,(await r.json()).code]).toEqual([400,"invalid_redirects"]) }
     expect(await clientShape()).toEqual(originalShape)
     // V-D: reject unsafe sources at registration/PATCH time, not only when pulled.
     for(const registry_url of ["http://registry.test/.well-known/permissions.json",REG_SOURCE+"?q=1",REG_SOURCE+"#frag",REG_SOURCE.replace("registry.test", "user@registry.test"),REG_SOURCE.replace("permissions.json","other.json"),"https://unpinned.test/.well-known/permissions.json"])
