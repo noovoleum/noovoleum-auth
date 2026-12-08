@@ -10825,13 +10825,13 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
     const ids = Array.from({ length: count }, () => randomUUID())
     for (const [i, id] of ids.entries()) await qa(
       `insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data)
-       values($1,null,clock_timestamp(),'audit','test.otlp',1,$2,1,'{}',jsonb_build_object('org_id',$3))`,
+       values($1,null,clock_timestamp(),'audit','test.otlp',1,$2,1,'{}',jsonb_build_object('org_id',$3::text))`,
       [id, `otlp:${tag}:${i}`, `org-${tag}`],
     )
     const contractId = includeContract ? randomUUID() : null
     if (contractId) await qa(
       `insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data)
-       values($1,null,clock_timestamp(),'contract','org.ceiling.updated',1,$2,1,'{}',jsonb_build_object('org_id',$3,'permissions','{}'::jsonb))`,
+       values($1,null,clock_timestamp(),'contract','org.ceiling.updated',1,$2,1,'{}',jsonb_build_object('org_id',$3::text,'permissions','{}'::jsonb))`,
       [contractId, `org:${tag}`, `org-${tag}`],
     )
     await flush()
@@ -10863,9 +10863,10 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
     } })
     return { requests, url: `http://127.0.0.1:${(server as any).port}`, stop: () => server.stop(true) }
   }
-  const runOtlp = async (endpoint: string, leaseToken: string, options: Record<string, unknown> = {}) => {
+  const runOtlp = async (sink: string, endpoint: string, leaseToken: string, options: Record<string, unknown> = {}) => {
     const outbox = await outboxModule()
     return runtime(async (db) => await outbox.runOtlpSinkOnce(db, {
+      sink,
       endpoint,
       leaseToken,
       maxAttempts: 1,
@@ -10884,7 +10885,7 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
       const fixture = await startAtHead(sink)
       const rows = await insertRows(2, tag, true)
       const last = Number(rows.at(-1)!.seq)
-      const result = await runOtlp(collector.url, fixture.leaseToken, {
+      const result = await runOtlp(sink, collector.url, fixture.leaseToken, {
         headers: `x-proof=${tag},authorization=Bearer fixture`,
       })
       expect(result).toMatchObject({ read: 3, acked: 3, cursor: last, held: false })
@@ -10907,7 +10908,7 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
         expect(record.body.stringValue).toContain(row.event_id)
       }
       expect(await cursorSeq(sink)).toBe(last)
-      await runOtlp(collector.url, fixture.leaseToken)
+      await runOtlp(sink, collector.url, fixture.leaseToken)
       expect(collector.requests).toHaveLength(1) // negative: an acknowledged row is not sent again
     } finally { collector.stop() }
   }, 30_000)
@@ -10920,14 +10921,14 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
       const fixture = await startAtHead(sink)
       const rows = await insertRows(2, tag)
       const first = Number(rows[0]!.seq), last = Number(rows.at(-1)!.seq)
-      const result = await runOtlp(collector.url, fixture.leaseToken)
+      const result = await runOtlp(sink, collector.url, fixture.leaseToken)
       expect(result).toMatchObject({ acked: 0, cursor: fixture.head, held: true })
       expect(collector.requests).toHaveLength(1)
       expect(await cursorSeq(sink)).toBe(fixture.head)
       expect(await q<{ first_seq: string; last_seq: string; reason: string; reconciled_at: Date | null }>(
         `select first_seq::text,last_seq::text,reason,reconciled_at from outbox_sink_hold where sink=$1 and epoch='1'`, [sink]))
         .toEqual([{ first_seq: String(first), last_seq: String(last), reason: expect.stringContaining("rejectedLogRecords=1"), reconciled_at: null }])
-      await runOtlp(collector.url, fixture.leaseToken)
+      await runOtlp(sink, collector.url, fixture.leaseToken)
       expect(collector.requests).toHaveLength(1) // negative: the batch is not retried while held
     } finally { collector.stop() }
   }, 30_000)
@@ -10939,7 +10940,7 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
     try {
       const fixture = await startAtHead(sink)
       const rows = await insertRows(1, tag)
-      const result = await runOtlp(collector.url, fixture.leaseToken, { maxAttempts: 3 })
+      const result = await runOtlp(sink, collector.url, fixture.leaseToken, { maxAttempts: 3 })
       expect(result).toMatchObject({ acked: 0, cursor: fixture.head, held: true })
       expect(collector.requests).toHaveLength(1) // negative: permanent responses do not consume retry attempts
       expect(await cursorSeq(sink)).toBe(fixture.head)
@@ -10955,7 +10956,7 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
     try {
       const fixture = await startAtHead(sink)
       const rows = await insertRows(2, tag)
-      const result = await runOtlp(collector.url, fixture.leaseToken, { maxAttempts: 3 })
+      const result = await runOtlp(sink, collector.url, fixture.leaseToken, { maxAttempts: 3 })
       expect(result).toMatchObject({ acked: 2, cursor: Number(rows.at(-1)!.seq), held: false })
       expect(collector.requests).toHaveLength(2)
       expect(collector.requests[0]!.raw).toBe(collector.requests[1]!.raw) // same range and bytes, never a re-read range
@@ -10971,7 +10972,7 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
     try {
       const fixture = await startAtHead(sink)
       await insertRows(1, tag)
-      const other = await runOtlp(collector.url, randomUUID())
+      const other = await runOtlp(sink, collector.url, randomUUID())
       expect(other).toMatchObject({ read: 0, acked: 0, cursor: fixture.head, lease: false })
       expect(collector.requests).toHaveLength(0)
       expect(await cursorSeq(sink)).toBe(fixture.head)
@@ -10987,9 +10988,9 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
       const fixture = await startAtHead(sink)
       const rows = await insertRows(2, tag)
       const first = Number(rows[0]!.seq), last = Number(rows.at(-1)!.seq)
-      await runOtlp(collector.url, fixture.leaseToken)
+      await runOtlp(sink, collector.url, fixture.leaseToken)
       expect(collector.requests).toHaveLength(1)
-      await runOtlp(collector.url, fixture.leaseToken)
+      await runOtlp(sink, collector.url, fixture.leaseToken)
       expect(await cursorSeq(sink)).toBe(fixture.head) // negative: still held before reconciliation
       const out = await cli("audit", "sink-reconciled", sink, "1", String(first), String(last))
       expect(out).toMatch(/reconciled/i)
@@ -10999,14 +11000,16 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
       expect(receipts[0]!.detail).toMatchObject({ epoch: "1", firstSeq: first, lastSeq: last })
       expect((await q<{ n: number }>(`select count(*)::int n from outbox_sink_hold where sink=$1 and epoch='1' and reconciled_at is not null`, [sink]))[0]!.n).toBe(1)
       reject = false
-      await runOtlp(collector.url, fixture.leaseToken)
+      await runOtlp(sink, collector.url, fixture.leaseToken)
       expect(collector.requests).toHaveLength(1) // negative: reconciliation does not resend the held batch
       expect(await cursorSeq(sink)).toBe(last)
       const added = await insertRows(1, `${tag}-after`)
-      await runOtlp(collector.url, fixture.leaseToken)
+      await runOtlp(sink, collector.url, fixture.leaseToken)
       expect(collector.requests).toHaveLength(2)
+      const receiptSeq = Number((await q<{ seq: string }>(
+        `select seq::text from event_outbox where type='sink.reconciled' and data->>'sink'=$1 order by seq desc limit 1`, [sink]))[0]!.seq)
       const replayed = recordsOf(collector.requests[1]!).map((record) => Number(attributesOf(record).seq.intValue))
-      expect(replayed).toEqual([Number(added[0]!.seq)])
+      expect(replayed).toEqual([receiptSeq, Number(added[0]!.seq)])
     } finally { collector.stop() }
   }, 120_000)
 
@@ -11017,13 +11020,13 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
     try {
       const fixture = await startAtHead(sink)
       const rows = await insertRows(3, tag)
-      await runOtlp(collector.url, fixture.leaseToken, { limit: 2 })
+      await runOtlp(sink, collector.url, fixture.leaseToken, { limit: 2 })
       expect(collector.requests).toHaveLength(1)
       const afterTwo = Number(rows[1]!.seq)
       expect(await cursorSeq(sink)).toBe(afterTwo)
       await qa(`update outbox_cursor set lease_expires_at=clock_timestamp()-interval '1 second' where sink=$1 and epoch='1'`, [sink])
       const restartedLease = randomUUID()
-      await runOtlp(collector.url, restartedLease, { limit: 10 })
+      await runOtlp(sink, collector.url, restartedLease, { limit: 10 })
       expect(collector.requests).toHaveLength(2)
       const sent = collector.requests.flatMap((request) => recordsOf(request).map((record) => Number(attributesOf(record).seq.intValue)))
       expect(sent).toEqual(rows.map((row) => Number(row.seq)))

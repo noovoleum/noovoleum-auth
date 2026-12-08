@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { asActor, pool, type Reader } from "./db.ts"
+import { runOtlpSinkOnce } from "./outbox-otlp.ts"
 
 export type OutboxClass = "audit" | "contract" | "approval"
 export type OutboxEventInput = {
@@ -22,6 +23,10 @@ const AUDIT_KEYS = new Set([
   "key", "before", "after", "request_id", "alg", "kid", "scope", "rows", "error", "hash", "unchanged", "added", "removed", "restored", "restores",
   "custom_permissions", "approval_id", "risk", "audit_ids", "truncated", "table", "operation", "row_id", "audit_event_id", "version", "via", "actions",
   "affects_descendants", "session_id", "parent_id", "previous_parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
+  "sink", "epoch", "first_seq", "last_seq", "url", "expires_at", "change_id",
+])
+const CONTRACT_KEYS = new Set([
+  "org_id", "user_id", "role", "permission", "permissions", "status", "previous_status", "affects_descendants", "session_id",
 ])
 const APPROVAL_KEYS = new Set(["approval_id", "org_id", "app", "permission", "risk", "status", "expires_at", "url", "change_id"])
 
@@ -42,6 +47,140 @@ function forbiddenKey(v: unknown): string | null {
   return null
 }
 
+type ValueRule = (v: unknown) => boolean
+const text = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 4096
+const nullableText = (v: unknown): v is string | null => v === null || text(v)
+const textList = (v: unknown): v is string[] => Array.isArray(v) && v.every(text)
+const bool = (v: unknown): v is boolean => typeof v === "boolean"
+const count = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0
+const permissionMap = (v: unknown): v is Record<string, string[]> => object(v)
+  && Object.entries(v).every(([resource, actions]) => text(resource) && textList(actions))
+const customPermissionMap = (v: unknown): boolean => v === null || (object(v) && Object.values(v).every((permission) =>
+  object(permission) && textList(permission.actions) && Object.keys(permission).every((key) => key === "actions")))
+const instant = text
+const url = text
+const valueRules: Record<string, ValueRule> = {
+  org_id: text,
+  user_id: text,
+  app: text,
+  permission: (v) => text(v) || permissionMap(v),
+  permissions: permissionMap,
+  role: text,
+  roles: textList,
+  previous_role: text,
+  previous_roles: textList,
+  previous_status: text,
+  status: text,
+  key: text,
+  before: (v) => text(v) || textList(v),
+  after: (v) => text(v) || textList(v),
+  request_id: text,
+  alg: text,
+  kid: text,
+  scope: text,
+  rows: count,
+  error: text,
+  hash: text,
+  unchanged: bool,
+  added: textList,
+  removed: textList,
+  restored: textList,
+  restores: textList,
+  custom_permissions: customPermissionMap,
+  approval_id: text,
+  risk: text,
+  audit_ids: textList,
+  truncated: bool,
+  table: text,
+  operation: (v) => v === "insert" || v === "update" || v === "delete",
+  row_id: nullableText,
+  audit_event_id: count,
+  version: text,
+  via: text,
+  actions: textList,
+  affects_descendants: bool,
+  session_id: text,
+  parent_id: nullableText,
+  previous_parent_id: nullableText,
+  apps: textList,
+  from: instant,
+  to: instant,
+  action_set: bool,
+  actor_set: bool,
+  q_set: bool,
+  sink: text,
+  epoch: text,
+  first_seq: count,
+  last_seq: count,
+  url,
+  expires_at: instant,
+  change_id: text,
+}
+
+type EventRule = { required?: string[]; values?: Record<string, ValueRule> }
+const memberEvent = { required: ["org_id", "user_id", "role"] }
+const auditEventRules: Record<string, EventRule> = {
+  boot: { required: ["version"] },
+  "bootstrap-owner": { required: ["org_id", "user_id"] },
+  "org.ceiling.updated": { required: ["org_id", "permissions"] },
+  "org.role.created": { required: ["org_id", "role", "permission"], values: { permission: permissionMap } },
+  "org.role.updated": { required: ["org_id", "role", "permission"], values: { permission: permissionMap } },
+  "org.member.added": memberEvent,
+  "org.member.removed": memberEvent,
+  "org.member.role_changed": { required: ["org_id", "user_id", "role", "previous_role"] },
+  "org.invitation.created": { required: ["org_id", "role"] },
+  "org.invitation.cancelled": { required: ["org_id", "role"] },
+  "platform.staff.roles_updated": { required: ["org_id", "user_id", "roles"] },
+  "user.created": { required: ["user_id"] },
+  "user.deleted": { required: ["user_id"] },
+  "user.restored": { required: ["user_id"] },
+  "org.deleted": { required: ["org_id"] },
+  "org.restored": { required: ["org_id"] },
+  "org.reparented": { required: ["org_id", "parent_id"], values: { affects_descendants: bool } },
+  "organization.status_changed": { required: ["org_id", "status"] },
+  "organization.renamed": { required: ["org_id"] },
+  "session.end_requested": { required: ["session_id", "user_id"] },
+  "session.ended": { required: ["session_id", "user_id"] },
+  "session.end_failed": { required: ["session_id", "user_id"] },
+  "settings.updated": { required: ["key"], values: { before: textList, after: textList } },
+  "app.registered": { required: ["app"] },
+  "app.audience": { required: ["app"], values: { before: url, after: url } },
+  "app.custom_permissions_updated": { required: ["app"], values: { custom_permissions: customPermissionMap } },
+  "registry.pulled": { required: ["app", "hash"] },
+  "registry.pull_failed": { required: ["app", "error"] },
+  "registry.applied": { required: ["app", "hash"] },
+  "audit.exported": { required: ["scope", "rows"] },
+  "key_rotation.requested": { required: ["request_id", "alg"] },
+  "key_rotation.completed": { required: ["request_id", "alg", "kid"] },
+  "key_rotation.failed": { required: ["request_id", "alg", "error"] },
+  "audit.pii_erased": { values: { rows: count, audit_ids: textList, truncated: bool } },
+  "audit.split": { required: ["rows"] },
+  "sink.reconciled": { required: ["sink", "epoch", "first_seq", "last_seq"] },
+}
+const contractEventRules: Record<string, EventRule> = {
+  "membership.added": memberEvent,
+  "membership.removed": memberEvent,
+  "membership.changed": memberEvent,
+  "role.updated": { required: ["org_id", "role", "permission"], values: { permission: permissionMap } },
+  "org.ceiling.updated": { required: ["org_id", "permissions"] },
+  "org.reparented": { required: ["org_id"], values: { affects_descendants: bool } },
+  "org.status_changed": { required: ["org_id", "status"] },
+  "session.ended": { required: ["session_id", "user_id"] },
+  "user.deactivated": { required: ["user_id"] },
+}
+const approvalEventRule: EventRule = {
+  required: ["approval_id", "org_id", "app", "permission", "risk", "status"],
+  values: { permission: text, expires_at: instant, url },
+}
+const auditRowType = /^audit\.[^\s]+\.(insert|update|delete)$/
+
+function eventRule(cls: OutboxClass, type: string): EventRule {
+  if (cls === "approval") return approvalEventRule
+  if (cls === "contract") return contractEventRules[type] ?? {}
+  if (auditRowType.test(type)) return { required: ["table", "operation", "audit_event_id"] }
+  return auditEventRules[type] ?? {}
+}
+
 /** A-C10's storage boundary: every class has a typed schema; no class may carry previews, digests, reasons or tokens. */
 export function validateOutboxEvent(input: OutboxEventInput) {
   if (!["audit", "contract", "approval"].includes(input.class)) throw new Error("outbox class outside schema")
@@ -52,9 +191,17 @@ export function validateOutboxEvent(input: OutboxEventInput) {
   if (!object(input.data)) throw new Error("outbox data must be an object")
   const forbidden = forbiddenKey(input.data)
   if (forbidden) throw new Error(`outbox ${input.class} payload may not carry ${forbidden}`)
-  const keys = input.class === "approval" ? APPROVAL_KEYS : AUDIT_KEYS
+  const keys = input.class === "approval" ? APPROVAL_KEYS : input.class === "contract" ? CONTRACT_KEYS : AUDIT_KEYS
   const unknown = Object.keys(input.data).filter((key) => !keys.has(key))
   if (unknown.length) throw new Error(`outbox ${input.class} payload outside allowlist: ${unknown.join(",")}`)
+  const rule = eventRule(input.class, input.type)
+  for (const key of rule.required ?? []) {
+    if (!(key in input.data)) throw new Error(`outbox ${input.class} ${input.type} payload field ${key} is required`)
+  }
+  for (const [key, value] of Object.entries(input.data)) {
+    const check = rule.values?.[key] ?? valueRules[key]
+    if (check && !check(value)) throw new Error(`outbox ${input.class} ${input.type} payload field ${key} outside schema`)
+  }
 }
 
 /** The single application writer for semantic outbox rows. Producers call it inside their existing transaction. */
@@ -86,7 +233,12 @@ const semanticType: Record<string, string> = {
   "registry.pull_error": "registry.pull_failed",
   "registry.apply": "registry.applied",
 }
-const topLevelKey: Record<string, string> = { orgId: "org_id", userId: "user_id", requestId: "request_id", auditIds: "audit_ids", previousRole: "previous_role", previousRoles: "previous_roles", previousStatus: "previous_status", sessionId: "session_id", parentId: "parent_id", previousParentId: "previous_parent_id", actionSet: "action_set", actorSet: "actor_set", qSet: "q_set" }
+const topLevelKey: Record<string, string> = {
+  orgId: "org_id", userId: "user_id", requestId: "request_id", auditIds: "audit_ids", previousRole: "previous_role",
+  previousRoles: "previous_roles", previousStatus: "previous_status", sessionId: "session_id", parentId: "parent_id",
+  previousParentId: "previous_parent_id", actionSet: "action_set", actorSet: "actor_set", qSet: "q_set",
+  firstSeq: "first_seq", lastSeq: "last_seq",
+}
 const snakeData = (detail: Record<string, unknown>) => Object.fromEntries(Object.entries(detail).map(([key, value]) => [topLevelKey[key] ?? key, value]))
 
 /** Semantic audit schema v1. The detail object has already passed writeAudit's per-event storage allowlist. */
@@ -129,11 +281,39 @@ export async function sequenceOutboxOnce(database: Connectable = pool, limit = 1
 
 export type SinkResult = { read: number; acked: number; cursor: number; leaseToken: string }
 
-/** One best-effort stdout sink pass. Audit-class lines are written first and acknowledged only after the batch write returns; other classes are still scanned so this recipient's contiguous cursor can pass them. */
+const batchLimit = (value: number | undefined) => {
+  const limit = value ?? 1000
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new Error("outbox sink batch limit must be in [1,1000]")
+  return limit
+}
+
+/** One bounded local write. The cursor is acknowledged only after the stream reports this batch flushed. */
+async function writeStdoutBatch(lines: string[]) {
+  if (!lines.length) return
+  const text = `${lines.join("\n")}\n`
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+    const finish = (error?: Error | null) => {
+      if (settled) return
+      settled = true
+      process.stdout.off("error", onError)
+      error ? reject(error) : resolve()
+    }
+    const onError = (error: Error) => finish(error)
+    process.stdout.once("error", onError)
+    try {
+      process.stdout.write(text, (error?: Error | null) => finish(error ?? undefined))
+    } catch (error) {
+      finish(error as Error)
+    }
+  })
+}
+
+/** One best-effort stdout sink pass. Audit-class lines are written first and acknowledged only after the batch write completes; other classes are still scanned so this recipient's contiguous cursor can pass them. */
 export async function runStdoutSinkOnce(database: Connectable = pool, options: { epoch?: string; leaseToken?: string; limit?: number } = {}): Promise<SinkResult> {
   return asActor({ actor: "system:outbox-sink", op: "outbox.stdout" }, async () => {
     const epoch = options.epoch ?? "1"
-    const limit = options.limit ?? 1000
+    const limit = batchLimit(options.limit)
     const client = await database.connect()
     try {
       const leaseToken: string = options.leaseToken ?? randomUUID()
@@ -147,7 +327,8 @@ export async function runStdoutSinkOnce(database: Connectable = pool, options: {
       const events = await client.query<Record<string, unknown> & { seq: string }>(
         `select event_id,seq::text,at,class,type,schema,subject,subject_version,org_path,data from event_outbox
          where seq is not null and seq > $1 order by event_outbox.seq limit $2`, [cursor, limit])
-      for (const row of events.rows) if (row.class === "audit") console.log(JSON.stringify(row))
+      const lines = events.rows.filter((row) => row.class === "audit").map((row) => JSON.stringify(row))
+      await writeStdoutBatch(lines)
       if (events.rows.length) {
         const last = Number(events.rows.at(-1)!.seq)
         const advanced = await client.query<{ ok: boolean }>(
@@ -161,21 +342,29 @@ export async function runStdoutSinkOnce(database: Connectable = pool, options: {
   })
 }
 
-/** In-process sequencer plus the configured best-effort JSON-lines mirror: one pass per second while rows wait. */
+/** In-process sequencer plus the configured audit sinks: one pass per second while rows wait. */
 export function startOutboxWorker() {
   const workerMode = process.env.OUTBOX_WORKER ?? "on"
   if (workerMode !== "on" && workerMode !== "off") throw new Error("OUTBOX_WORKER must be 'on' or 'off'")
   if (workerMode === "off") return () => {}
-  const stdoutEnabled = (process.env.AUDIT_SINKS ?? "stdout").split(",").map((s) => s.trim()).includes("stdout")
-  let timer: NodeJS.Timeout | undefined, running = false, stopped = false, leaseToken: string = randomUUID()
+  const sinks = (process.env.AUDIT_SINKS ?? "stdout").split(",").map((s) => s.trim()).filter(Boolean)
+  const stdoutEnabled = sinks.includes("stdout")
+  const otlpEnabled = sinks.includes("otlp")
+  let timer: NodeJS.Timeout | undefined, running = false, stopped = false
+  const leaseTokens: Record<string, string> = { stdout: randomUUID(), otlp: randomUUID() }
+  const lagging = async (sink: string) => Boolean((await pool.query(`select 1 from event_outbox e
+    where e.seq is not null and e.seq > coalesce((select c.seq from outbox_cursor c where c.sink=$1 and c.epoch='1'), 0) limit 1`, [sink])).rowCount)
   const tick = async () => {
     if (running || stopped) return
     running = true
     try {
       const sequenced = await sequenceOutboxOnce(pool)
-      const lagging = stdoutEnabled && Boolean((await pool.query(`select 1 from event_outbox e
-        where e.seq is not null and e.seq > coalesce((select c.seq from outbox_cursor c where c.sink='stdout' and c.epoch='1'), 0) limit 1`)).rowCount)
-      if ((sequenced.assigned || lagging) && stdoutEnabled) await runStdoutSinkOnce(pool, { leaseToken }).then((r) => { leaseToken = r.leaseToken })
+      if (stdoutEnabled && (sequenced.assigned || await lagging("stdout"))) {
+        await runStdoutSinkOnce(pool, { leaseToken: leaseTokens.stdout }).then((r) => { leaseTokens.stdout = r.leaseToken })
+      }
+      if (otlpEnabled && (sequenced.assigned || await lagging("otlp"))) {
+        await runOtlpSinkOnce(pool, { leaseToken: leaseTokens.otlp }).then((r) => { leaseTokens.otlp = r.leaseToken })
+      }
     } catch (e) {
       console.warn(`outbox worker: ${(e as Error).name}`)
     } finally {

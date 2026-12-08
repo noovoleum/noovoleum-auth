@@ -6,6 +6,7 @@
 //   cli org <slug> <name> <owner-email> [--platform | --parent <slug>] [--kind <kind>] | cli member <org-slug> <email> <role>
 //   cli ceiling <org-slug> <json> | cli role-scope <org-slug> <role> org|subtree
 //   cli audit erase --user <id> | --email <addr>   (owner DB role; legal holds block erasure)
+//   cli audit sink-reconciled <sink> <epoch> <first-seq> <last-seq>
 //   cli key rotate [--alg ES256|RS256] [delaySeconds>=86400 | --force <n>] | cli key rotate --requests
 import { once } from "node:events"
 import { randomUUID } from "node:crypto"
@@ -188,15 +189,39 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
     await setCeiling(await orgId(a[0]!), JSON.parse(a[1]!), "cli")
     console.log("ok")
   } else if (cmd === "audit") {
-    if (a.length !== 3 || a[0] !== "erase" || (a[1] !== "--user" && a[1] !== "--email") || !a[2])
-      throw new Error("usage: cli audit erase --user <id> | --email <addr>")
-    const c = await pool.connect()
-    try {
-      await c.query("begin")
-      const erased = a[1] === "--user" ? await eraseAuditPii(c, a[2]) : await eraseAuditPiiByEmail(c, a[2])
-      await c.query("commit")
-      console.log(`Erased ${erased} audit PII slots.`)
-    } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    if (a[0] === "erase") {
+      if (a.length !== 3 || (a[1] !== "--user" && a[1] !== "--email") || !a[2])
+        throw new Error("usage: cli audit erase --user <id> | --email <addr>")
+      const c = await pool.connect()
+      try {
+        await c.query("begin")
+        const erased = a[1] === "--user" ? await eraseAuditPii(c, a[2]) : await eraseAuditPiiByEmail(c, a[2])
+        await c.query("commit")
+        console.log(`Erased ${erased} audit PII slots.`)
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    } else if (a[0] === "sink-reconciled") {
+      if (a.length !== 5) throw new Error("usage: cli audit sink-reconciled <sink> <epoch> <first-seq> <last-seq>")
+      const [, sink, epoch, firstRaw, lastRaw] = a
+      const first = Number(firstRaw), last = Number(lastRaw)
+      if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first)
+        throw new Error("usage: cli audit sink-reconciled <sink> <epoch> <first-seq> <last-seq>")
+      const c = await pool.connect()
+      try {
+        await c.query("begin")
+        const { rows: [hold] } = await c.query(
+          `select first_seq::text,last_seq::text from outbox_sink_hold
+           where sink=$1 and epoch=$2 and first_seq=$3 and last_seq=$4 and reconciled_at is null for update`,
+          [sink, epoch, first, last])
+        if (!hold) throw new Error("no unreconciled outbox hold matches that sink and range")
+        await writeAudit(c, "system:cli", "sink.reconciled", { sink, epoch, firstSeq: first, lastSeq: last })
+        const { rows: [reconciled] } = await c.query<{ n: number }>(`select noov_outbox_reconcile_hold($1,$2,$3,$4) n`, [sink, epoch, first, last])
+        if (reconciled?.n !== 1) throw new Error("outbox hold reconciliation did not match exactly one row")
+        await c.query("commit")
+        console.log(`Reconciled 1 outbox hold.`)
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    } else {
+      throw new Error("usage: cli audit erase --user <id> | --email <addr>; cli audit sink-reconciled <sink> <epoch> <first-seq> <last-seq>")
+    }
   } else if (cmd === "migrate") {
     // m9 backfill: user-flow clients with no explicit scope inherit the global list (machine scopes included).
     await pool.query(`update "oauthClient" set scopes = '["openid","profile","email","offline_access"]' where scopes is null`)
@@ -208,6 +233,6 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
     if (pid !== id) throw new Error(`platform org already pinned: ${pid}`)
     console.log(pid) // idempotent for the same org
   } else {
-    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | key rotate | key rotate --requests | org | member | ceiling | audit erase --user <id> | audit erase --email <addr>")
+    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | key rotate | key rotate --requests | org | member | ceiling | audit erase --user <id> | audit erase --email <addr> | audit sink-reconciled")
   }
 }).finally(() => pool.end())

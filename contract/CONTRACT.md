@@ -458,7 +458,9 @@ Both packages ship the same integration entry point, configured only from the en
 
 ## 9. Events (webhooks)
 - **Writing and delivery.** Events are written atomically with the change (transactional outbox) and
-  delivered at least once.
+  delivered at least once. Operator audit sinks are outside the app webhook API; CONSOLE §4.4 owns
+  `AUDIT_SINKS`, `OUTBOX_WORKER`, `OTLP_ENDPOINT` and `OTLP_HEADERS` and the OTLP hold/reconciliation
+  rule.
 - **Signing.**
   - Standard Webhooks headers: `webhook-id`, `webhook-timestamp`, `webhook-signature`.
   - HMAC-SHA256 over `id.timestamp.raw_body`, with a ±5 min window.

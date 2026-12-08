@@ -262,10 +262,18 @@ Auth, oauth-provider or `/v1` route has no mapping.
   `OUTBOX_WORKER` defaults to `on`; `off` is a proof/development control that stops the in-process
   sequencer and sink loop so tests can invoke single passes explicitly.
   Consumers read `seq > cursor`, ack only a contiguous prefix, and advance their `(epoch, seq)` cursor
-  with compare-and-set on both previous cursor and lease token. OTLP partial or permanent rejections
-  persist a hold row until an operator records an audited `sink.reconciled` event; collector ACKs are
-  labelled `hop accepted` unless the pipeline is tested for `durable collector ingest`. Lag over
-  10 minutes or a stopped sink triggers an out-of-band watchdog alert.
+  with compare-and-set on both previous cursor and lease token. The `otlp` sink posts JSON OTLP/HTTP
+  log batches to `<OTLP_ENDPOINT>/v1/logs`; `OTLP_ENDPOINT` is the collector's absolute http(s) base
+  URL (no credentials, query or fragment) and `OTLP_HEADERS` is an optional comma-separated
+  `name=value` list for collector authorization or tenancy headers. Header values are secrets and are
+  never logged or written to audit detail. `stdout` acknowledges a batch only after the local stream
+  write completes. OTLP partial or permanent rejections persist a hold row until an operator runs
+  `cli audit sink-reconciled <sink> <epoch> <first-seq> <last-seq>`, which writes the audited
+  `sink.reconciled` event and reconciles the hold in the same transaction; the held batch is never
+  resent. The sink reports the server-side acknowledgement label `collector hop accepted`; a System
+  page row may show `durable collector ingest` only after the collector pipeline is configured and
+  tested to persist before ACK. The current System read model has no sink-state seam, so the Audit-page
+  lane owns that UI. Lag over 10 minutes or a stopped sink triggers an out-of-band watchdog alert.
 - **Retention (`APPROVALS.md` §8.3):** 400 days in the database for audit evidence, with monthly NDJSON
   archives to R2 (object lock, 5 years), checksum-verified before purge. In addition, an hourly archiver
   writes newly sequenced `event_outbox` rows to R2 (object lock) and verifies readback; hot outbox spool
