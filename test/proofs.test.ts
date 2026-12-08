@@ -69,7 +69,7 @@ const env: Record<string, string> = {
   ...(process.env as Record<string, string>), DATABASE_URL: DB, PORT: String(PORT), PASSWORD: PW,
   BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
-  ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https", OUTBOX_WORKER: "off",
+  ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https", AUDIT_SINKS: "",
   // The main server has no mail sender, whatever the shell exports; lanes that need one set it.
   SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", AUTH_EMAIL_FROM: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", REGISTRY_REFRESH: "off",
 }

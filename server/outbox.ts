@@ -158,18 +158,16 @@ export async function runStdoutSinkOnce(database: Connectable = pool, options: {
   })
 }
 
-/** In-process sequencer plus best-effort JSON-lines mirror: one pass per second while rows wait. */
+/** In-process sequencer plus the configured best-effort JSON-lines mirror: one pass per second while rows wait. */
 export function startOutboxWorker() {
-  const enabled = (process.env.OUTBOX_WORKER ?? "on") === "on"
-  if ((process.env.OUTBOX_WORKER ?? "on") !== "off" && !enabled) throw new Error("OUTBOX_WORKER must be 'on' or 'off'")
-  if (!enabled) return () => {}
+  const stdoutEnabled = (process.env.AUDIT_SINKS ?? "stdout").split(",").map((s) => s.trim()).includes("stdout")
   let timer: NodeJS.Timeout | undefined, running = false, stopped = false, leaseToken: string = randomUUID()
   const tick = async () => {
     if (running || stopped) return
     running = true
     try {
       const sequenced = await sequenceOutboxOnce(pool)
-      if (sequenced.assigned) await runStdoutSinkOnce(pool, { leaseToken }).then((r) => { leaseToken = r.leaseToken })
+      if (sequenced.assigned && stdoutEnabled) await runStdoutSinkOnce(pool, { leaseToken }).then((r) => { leaseToken = r.leaseToken })
     } catch (e) {
       console.warn(`outbox worker: ${(e as Error).name}`)
     } finally {

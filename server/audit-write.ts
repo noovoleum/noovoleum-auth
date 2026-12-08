@@ -120,7 +120,7 @@ export async function writeAudit(c: Reader, actor: string, what: AuditEvent, inp
     insert into acl_audit_pii(audit_id,slot,user_id,pii) ${storeSidecars("evidence")} returning audit_id
   ), outbox as (
     insert into event_outbox(class,type,schema,subject,subject_version,org_path,data)
-    select $5,$6,$7,$8,$9,$10::text[],$11::jsonb from evidence returning event_id
+    select $5,$6,$7,$8,$9,case when $11::jsonb->>'org_id' is null then $10::text[] else public.noov_org_path($11::jsonb->>'org_id') end,$11::jsonb from evidence returning event_id
   ) select (select count(*)::int from sidecar) sidecars, (select count(*)::int from outbox) outbox_rows`,
   [JSON.stringify(sidecars(author, event.subject)), actorId(actor, attribution?.userId), event.what, JSON.stringify(event.detail),
     outbox.class, outbox.type, outbox.schema, outbox.subject, outbox.subject_version ?? 1, outbox.org_path, JSON.stringify(outbox.data)])

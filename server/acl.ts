@@ -167,6 +167,16 @@ export async function migrate(backfillAudit = false) {
     create table if not exists outbox_storage_reserve (one boolean primary key default true check (one), reserved_bytes bigint not null default 0 check (reserved_bytes >= 0));
     insert into outbox_storage_reserve(one,reserved_bytes) values(true,0) on conflict (one) do nothing;
 
+    -- Write-time subtree scope: root-to-leaf, never recomputed from a later parent shape by readers.
+    create or replace function noov_org_path(p_org text) returns text[] language sql stable
+      set search_path = pg_catalog, public, pg_temp as $$
+      with recursive up as (
+        select o.id, o."parentId", 0 depth from public.organization o where o.id = p_org
+        union all
+        select p.id, p."parentId", up.depth + 1 from up join public.organization p on p.id = up."parentId" where up.depth < 8
+      ) select coalesce(array_agg(up.id order by up.depth desc), case when p_org is null then '{}'::text[] else array[p_org] end) from up;
+    $$;
+
     create or replace function noov_outbox_immutable() returns trigger language plpgsql
       set search_path = pg_catalog, public, pg_temp as $$
     declare owner_ok boolean;
@@ -398,7 +408,7 @@ const AUDIT_TRIGGERS = `
   alter table audit_event alter column xact set default pg_current_xact_id();
   create or replace function noov_audit() returns trigger language plpgsql as $$
   declare a text := coalesce(current_setting('noov.actor', true), '');
-  declare j jsonb; rid text; audit_id bigint; subj text; opath text[];
+  declare j jsonb; rid text; audit_id bigint; subj text; opath text[]; orgref text;
   begin
     if a = '' and TG_ARGV[0] = 'privileged' then raise exception 'unattributed write to %', TG_TABLE_NAME; end if;
     j := case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end;
@@ -407,18 +417,15 @@ const AUDIT_TRIGGERS = `
       nullif(current_setting('noov.op', true), ''), rid) returning id into audit_id;
     -- Both evidence tables feed the same outbox. Raw mutation rows keep only identifiers and operation metadata;
     -- semantic acl_audit rows are written by writeAudit with their own per-type schema.
+    orgref := case
+      when TG_TABLE_NAME = 'organization' then rid
+      else coalesce(nullif(j->>'org_id', ''), nullif(j->>'orgId', ''), nullif(j->>'organizationId', '')) end;
     subj := case
-      when TG_TABLE_NAME = 'organization' and nullif(rid, '') is not null then 'org:' || rid
-      when nullif(j->>'org_id', '') is not null then 'org:' || (j->>'org_id')
-      when nullif(j->>'orgId', '') is not null then 'org:' || (j->>'orgId')
+      when nullif(orgref, '') is not null then 'org:' || orgref
       when nullif(j->>'app', '') is not null then 'app:' || (j->>'app')
       when nullif(rid, '') is not null then TG_TABLE_NAME || ':' || rid
       else 'audit_event:' || audit_id::text end;
-    opath := case
-      when TG_TABLE_NAME = 'organization' and nullif(rid, '') is not null then array[rid]
-      when nullif(j->>'org_id', '') is not null then array[j->>'org_id']
-      when nullif(j->>'orgId', '') is not null then array[j->>'orgId']
-      else '{}'::text[] end;
+    opath := case when nullif(orgref, '') is not null then public.noov_org_path(orgref) else '{}'::text[] end;
     insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
       values ('audit', 'audit.' || TG_TABLE_NAME || '.' || lower(TG_OP), 1, subj, 1, opath,
         jsonb_build_object('table', TG_TABLE_NAME, 'operation', lower(TG_OP), 'row_id', rid, 'audit_event_id', audit_id));
