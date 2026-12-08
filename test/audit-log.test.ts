@@ -167,5 +167,7 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
   expect(stripCalls).toEqual([[
     "[]", "system:cli", "audit.pii_erased",
     JSON.stringify({ scope: "unlinked_email", auditIds: ["12"], rows: 1 }),
+    "audit", "audit.pii_erased", 1, "system:auth", 1, [],
+    JSON.stringify({ scope: "unlinked_email", audit_ids: ["12"], rows: 1 }),
   ]])
 })
