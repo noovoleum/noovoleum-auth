@@ -10260,7 +10260,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
         has_table_privilege($1,'${table}'::regclass,'UPDATE') upd, has_table_privilege($1,'${table}'::regclass,'DELETE') del,
         has_table_privilege($1,'${table}'::regclass,'TRUNCATE') tru`, [APP_ROLE]))[0])
         .toEqual({ sel: true, ins: false, upd: false, del: false, tru: false })
-    const names = ["noov_outbox_assign_seq", "noov_outbox_advance_cursor", "noov_outbox_record_hold", "noov_outbox_reconcile_hold", "noov_outbox_reserve_storage", "noov_outbox_release_storage"]
+    const names = ["noov_outbox_assign_seq", "noov_outbox_advance_cursor", "noov_outbox_pin_batch", "noov_outbox_record_hold", "noov_outbox_reconcile_hold", "noov_outbox_reserve_storage", "noov_outbox_release_storage"]
     const functions = await q<{ proname: string; executable: boolean; definer: boolean; config: string[] | null }>(
       `select p.proname, has_function_privilege($1,p.oid,'EXECUTE') executable, p.prosecdef definer, p.proconfig config
        from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and p.proname=any($2::text[]) order by p.proname`, [APP_ROLE, names])
@@ -11035,6 +11035,334 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
       expect(secondBatch).toEqual([Number(rows[2]!.seq)]) // negative: acknowledged rows are not duplicated after restart
       expect(await cursorSeq(sink)).toBe(Number(rows.at(-1)!.seq))
     } finally { collector.stop() }
+  }, 30_000)
+
+  test("worker loops keep sequencer and stdout cadence while a collector hangs", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const workerModule = await import("../server/" + "outbox.ts") as any
+    const collector = await startCollector(() => new Promise<Response>(() => {}))
+    const keys = ["OUTBOX_WORKER", "AUDIT_SINKS", "OTLP_ENDPOINT", "OTLP_HEADERS"] as const
+    const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
+    const restoreEnv = () => {
+      for (const key of keys) {
+        if (saved[key] === undefined) delete process.env[key]
+        else process.env[key] = saved[key]
+      }
+    }
+    const originalWrite = process.stdout.write
+    const workerDb = new pg.Pool({ connectionString: appUrl(), max: 4 })
+    let stop: unknown
+    try {
+      await flush()
+      const head = Number((await q<{ seq: string | null }>(`select max(seq)::text seq from event_outbox`))[0]!.seq ?? 0)
+      for (const sink of ["stdout", "otlp"]) await qaRepair(
+        `insert into outbox_cursor(sink,epoch,seq,lease_token,lease_expires_at,retry_count,next_retry_at,dead_letters)
+         values($1,'1',$2,$3,clock_timestamp()-interval '1 second',0,null,0)
+         on conflict (sink,epoch) do update set seq=excluded.seq,lease_token=excluded.lease_token,
+           lease_expires_at=excluded.lease_expires_at,retry_count=0,next_retry_at=null,dead_letters=0`,
+        [sink, head, randomUUID()],
+      )
+      process.env.OUTBOX_WORKER = "on"
+      process.env.AUDIT_SINKS = "stdout,otlp"
+      process.env.OTLP_ENDPOINT = collector.url
+      delete process.env.OTLP_HEADERS
+      process.stdout.write = ((_chunk: unknown, encodingOrCallback?: unknown, callback?: unknown) => {
+        const done = typeof encodingOrCallback === "function" ? encodingOrCallback : callback
+        if (typeof done === "function") (done as () => void)()
+        return true
+      }) as any
+      stop = workerModule.startOutboxWorker(workerDb)
+
+      const insertUnsequenced = async (n: number) => {
+        const id = randomUUID()
+        await qa(
+          `insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data)
+           values($1,null,clock_timestamp(),'audit','test.worker',1,$2,1,'{}',jsonb_build_object('org_id',$3::text))`,
+          [id, `worker:${tag}:${n}`, `org-${tag}`],
+        )
+        return id
+      }
+      const seqOf = async (id: string) => (await q<{ seq: string | null }>(`select seq::text from event_outbox where event_id=$1`, [id]))[0]!.seq
+      const waitFor = async (condition: () => Promise<boolean>, what: string) => {
+        for (let i = 0; i < 160; i++) {
+          if (await condition()) return
+          await Bun.sleep(50)
+        }
+        throw new Error(`timed out waiting for ${what}`)
+      }
+
+      const first = await insertUnsequenced(1)
+      await waitFor(async () => (await seqOf(first)) !== null, "the worker sequencer to assign the first row")
+      await waitFor(async () => collector.requests.length >= 1, "the hanging collector request")
+      const second = await insertUnsequenced(2)
+      await waitFor(async () => (await seqOf(second)) !== null, "the worker sequencer to assign while otlp is hung")
+      const secondSeq = Number((await seqOf(second))!)
+      await waitFor(async () => {
+        const row = (await q<{ seq: string }>(`select seq::text from outbox_cursor where sink='stdout' and epoch='1'`))[0]
+        return !!row && Number(row.seq) >= secondSeq
+      }, "the stdout cursor to advance while otlp is hung")
+      expect(collector.requests).toHaveLength(1)
+    } finally {
+      collector.stop()
+      if (typeof stop === "function") await (stop as () => unknown)()
+      process.stdout.write = originalWrite
+      restoreEnv()
+      await workerDb.end()
+    }
+  }, 30_000)
+
+  test("retry backoff gates later passes and a 200 resets retry state", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const sink = `f7-otlp-backoff-${tag}`
+    const collector = await startCollector((n) => n === 1 ? new Response("busy", { status: 503 }) : ({}))
+    try {
+      const fixture = await startAtHead(sink)
+      await insertRows(1, tag)
+      const first = await runOtlp(sink, collector.url, fixture.leaseToken, { maxAttempts: 1, baseDelayMs: 1000, timeoutMs: 500 })
+      expect(first).toMatchObject({ retrying: true, held: false, acked: 0, cursor: fixture.head })
+      const state = (await q<{ retry_count: number; next_retry_at: Date | null }>(
+        `select retry_count,next_retry_at from outbox_cursor where sink=$1 and epoch='1'`, [sink]))[0]!
+      expect(state.retry_count).toBe(1)
+      expect(state.next_retry_at).not.toBeNull()
+      const delay = new Date(state.next_retry_at!).getTime() - Date.now()
+      expect(delay).toBeGreaterThan(0)
+      expect(delay).toBeLessThanOrEqual(10_500)
+      const requestsBeforeGate = collector.requests.length
+      const gated = await runOtlp(sink, collector.url, fixture.leaseToken, { maxAttempts: 1, baseDelayMs: 1000, timeoutMs: 500 })
+      expect(gated).toMatchObject({ retrying: true, acked: 0, read: 0 })
+      expect(collector.requests).toHaveLength(requestsBeforeGate)
+      await qaRepair(`update outbox_cursor set next_retry_at=clock_timestamp()-interval '1 millisecond' where sink=$1 and epoch='1'`, [sink])
+      const accepted = await runOtlp(sink, collector.url, fixture.leaseToken, { maxAttempts: 1, baseDelayMs: 1000, timeoutMs: 500 })
+      expect(accepted).toMatchObject({ retrying: false, held: false, acked: 1 })
+      const reset = (await q<{ retry_count: number; next_retry_at: Date | null }>(
+        `select retry_count,next_retry_at from outbox_cursor where sink=$1 and epoch='1'`, [sink]))[0]!
+      expect(reset.retry_count).toBe(0)
+      expect(reset.next_retry_at).toBeNull()
+    } finally { collector.stop() }
+  }, 30_000)
+
+  test("collector response classification covers zero partial success malformed bodies transport and status classes", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const passWith = async (label: string, respond: (n: number) => unknown, options: Record<string, unknown> = {}) => {
+      const sink = `f7-otlp-${label}-${tag}`
+      const collector = await startCollector(respond)
+      try {
+        const fixture = await startAtHead(sink)
+        const rows = await insertRows(1, `${tag}-${label}`)
+        const result = await runOtlp(sink, collector.url, fixture.leaseToken, { maxAttempts: 1, timeoutMs: 500, ...options })
+        return { sink, fixture, rows, result, requests: collector.requests }
+      } finally { collector.stop() }
+    }
+    const zero = await passWith("zero", () => ({ partialSuccess: { rejectedLogRecords: 0 } }))
+    expect(zero.result).toMatchObject({ acked: 1, held: false, retrying: false, cursor: Number(zero.rows.at(-1)!.seq) })
+    const zeroString = await passWith("zerostr", () => ({ partialSuccess: { rejectedLogRecords: "0" } }))
+    expect(zeroString.result).toMatchObject({ acked: 1, held: false, retrying: false })
+    const malformed = await passWith("malformed", () => new Response("not json", { status: 200 }))
+    expect(malformed.result).toMatchObject({ acked: 0, held: true, retrying: false, cursor: malformed.fixture.head })
+    const invalidCount = await passWith("badcount", () => ({ partialSuccess: { rejectedLogRecords: false } }))
+    expect(invalidCount.result).toMatchObject({ acked: 0, held: true, retrying: false, cursor: invalidCount.fixture.head })
+    for (const status of [429, 502, 504]) {
+      const retryable = await passWith(`s${status}`, () => new Response("retryable", { status }))
+      expect(retryable.result).toMatchObject({ acked: 0, held: false, retrying: true, cursor: retryable.fixture.head })
+      expect(await q(`select 1 from outbox_sink_hold where sink=$1 and epoch='1'`, [retryable.sink])).toEqual([])
+    }
+    const permanent = await passWith("s500", () => new Response("permanent", { status: 500 }))
+    expect(permanent.result).toMatchObject({ acked: 0, held: true, retrying: false, cursor: permanent.fixture.head })
+    const transportPort = await freePort()
+    const transportSink = `f7-otlp-transport-${tag}`
+    const transportFixture = await startAtHead(transportSink)
+    await insertRows(1, `${tag}-transport`)
+    const transport = await runOtlp(transportSink, `http://127.0.0.1:${transportPort}`, transportFixture.leaseToken, { maxAttempts: 1, timeoutMs: 500 })
+    expect(transport).toMatchObject({ acked: 0, held: false, retrying: true, cursor: transportFixture.head })
+    expect(await q(`select 1 from outbox_sink_hold where sink=$1 and epoch='1'`, [transportSink])).toEqual([])
+  }, 60_000)
+
+  test("operator endpoint and header validation is strict and worker startup fails loudly", async () => {
+    const outbox = await outboxModule()
+    const endpointErrors = [
+      "ftp://collector.example",
+      "http://user:pw@127.0.0.1",
+      "http://127.0.0.1/?tenant=a",
+      "http://127.0.0.1/#fragment",
+    ]
+    for (const endpoint of endpointErrors)
+      await expect(outbox.runOtlpSinkOnce(db, { endpoint })).rejects.toThrow(/OTLP_ENDPOINT/)
+    await expect(outbox.runOtlpSinkOnce(db, { endpoint: "http://127.0.0.1", headers: "x-test=one\ntwo" })).rejects.toThrow(/OTLP_HEADERS/)
+    const badNameError = await outbox.runOtlpSinkOnce(db, { endpoint: "http://127.0.0.1", headers: { "bad header": "one" } }).catch((e: Error) => e)
+    expect(badNameError).toBeInstanceOf(Error)
+    expect(badNameError.message).toMatch(/OTLP_HEADERS/)
+    expect(badNameError.message).not.toContain("bad header")
+
+    const workerModule = await import("../server/" + "outbox.ts") as any
+    const saved = {
+      OUTBOX_WORKER: process.env.OUTBOX_WORKER,
+      AUDIT_SINKS: process.env.AUDIT_SINKS,
+      OTLP_ENDPOINT: process.env.OTLP_ENDPOINT,
+    }
+    try {
+      process.env.OUTBOX_WORKER = "on"
+      process.env.AUDIT_SINKS = "otlp"
+      process.env.OTLP_ENDPOINT = "http://127.0.0.1/?tenant=a"
+      expect(() => workerModule.startOutboxWorker()).toThrow(/OTLP_ENDPOINT/)
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  }, 30_000)
+
+  test("a replica that loses the lease during retry sends no further attempt", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const sink = `f7-otlp-lease-lost-${tag}`
+    const collector = await startCollector((n) => n === 1 ? new Response("busy", { status: 503 }) : new Response("bad", { status: 400 }))
+    try {
+      const fixture = await startAtHead(sink)
+      await insertRows(1, tag)
+      let stolen = false
+      const steal = async () => {
+        if (stolen) return
+        stolen = true
+        await qaRepair(
+          `update outbox_cursor set lease_token=$2,lease_expires_at=clock_timestamp()+interval '60 seconds',updated_at=clock_timestamp()
+           where sink=$1 and epoch='1'`,
+          [sink, randomUUID()],
+        )
+      }
+      const result = await runOtlp(sink, collector.url, fixture.leaseToken, {
+        maxAttempts: 2,
+        baseDelayMs: 1,
+        timeoutMs: 500,
+        sleep: steal,
+      })
+      expect(result).toMatchObject({ lease: false, attempts: 1, held: false })
+      expect(collector.requests).toHaveLength(1)
+      expect(await q(`select 1 from outbox_sink_hold where sink=$1 and epoch='1'`, [sink])).toEqual([])
+    } finally { collector.stop() }
+  }, 30_000)
+
+  test("a stale leader records no hold after a permanent rejection", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const sink = `f7-otlp-stale-hold-${tag}`
+    const collector = await startCollector(async () => {
+      await qaRepair(
+        `update outbox_cursor set lease_token=$2,lease_expires_at=clock_timestamp()+interval '60 seconds',updated_at=clock_timestamp()
+         where sink=$1 and epoch='1'`,
+        [sink, randomUUID()],
+      )
+      return new Response("bad", { status: 400 })
+    })
+    try {
+      const fixture = await startAtHead(sink)
+      await insertRows(1, tag)
+      const result = await runOtlp(sink, collector.url, fixture.leaseToken, { maxAttempts: 1, timeoutMs: 500 })
+      expect(result).toMatchObject({ lease: false, held: false, acked: 0 })
+      expect(collector.requests).toHaveLength(1)
+      expect(await q(`select 1 from outbox_sink_hold where sink=$1 and epoch='1'`, [sink])).toEqual([])
+    } finally { collector.stop() }
+  }, 30_000)
+
+  test("a retry pins its original range so a later permanent hold cannot sweep newly arrived rows", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const sink = `f7-otlp-pinned-${tag}`
+    const collector = await startCollector((n) => n === 1 ? new Response("busy", { status: 503 }) : n === 2 ? new Response("bad", { status: 400 }) : ({}))
+    try {
+      const fixture = await startAtHead(sink)
+      const originalRows = await insertRows(2, tag)
+      const originalSeqs = originalRows.map((row) => Number(row.seq))
+      const first = Number(originalRows[0]!.seq), last = Number(originalRows.at(-1)!.seq)
+      const retry = await runOtlp(sink, collector.url, fixture.leaseToken, { maxAttempts: 1, baseDelayMs: 1, timeoutMs: 500 })
+      expect(retry).toMatchObject({ retrying: true, held: false })
+      const addedRows = await insertRows(1, `${tag}-later`)
+      const addedSeq = Number(addedRows[0]!.seq)
+      const held = await runOtlp(sink, collector.url, fixture.leaseToken, { maxAttempts: 1, baseDelayMs: 1, timeoutMs: 500 })
+      expect(held).toMatchObject({ held: true, acked: 0, cursor: fixture.head })
+      expect(collector.requests).toHaveLength(2)
+      expect(collector.requests[1]!.raw).toBe(collector.requests[0]!.raw)
+      const secondSeqs = recordsOf(collector.requests[1]!).map((record) => Number(attributesOf(record).seq.intValue))
+      expect(secondSeqs).toEqual(originalSeqs)
+      const hold = (await q<{ first_seq: string; last_seq: string }>(
+        `select first_seq::text,last_seq::text from outbox_sink_hold where sink=$1 and epoch='1'`, [sink]))[0]!
+      expect([Number(hold.first_seq), Number(hold.last_seq)]).toEqual([first, last])
+      expect(Number(hold.last_seq)).toBeLessThan(addedSeq)
+
+      await cli("audit", "sink-reconciled", sink, "1", String(first), String(last))
+      await flush()
+      await runOtlp(sink, collector.url, fixture.leaseToken, { maxAttempts: 1, timeoutMs: 500 })
+      expect(collector.requests).toHaveLength(2)
+      await runOtlp(sink, collector.url, fixture.leaseToken, { maxAttempts: 1, timeoutMs: 500 })
+      expect(collector.requests).toHaveLength(3)
+      const laterSeqs = recordsOf(collector.requests[2]!).map((record) => Number(attributesOf(record).seq.intValue))
+      expect(laterSeqs).toContain(addedSeq)
+      for (const seq of originalSeqs) expect(laterSeqs).not.toContain(seq)
+    } finally { collector.stop() }
+  }, 60_000)
+
+  test("worst-case retry timing that can outlive half the lease is refused", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const sink = `f7-otlp-worstcase-${tag}`
+    const collector = await startCollector(() => ({}))
+    try {
+      const fixture = await startAtHead(sink)
+      await insertRows(1, tag)
+      await expect(runOtlp(sink, collector.url, fixture.leaseToken, {
+        maxAttempts: 5,
+        timeoutMs: 5000,
+        baseDelayMs: 2000,
+        leaseSeconds: 60,
+      })).rejects.toThrow(/worst-case|lease/)
+      expect(collector.requests).toHaveLength(0)
+    } finally { collector.stop() }
+  }, 30_000)
+
+  test("sink-reconciled succeeds under the runtime role and refuses missing or repeated reconciliation", async () => {
+    const sink = `f7-reconcile-runtime-${randomBytes(5).toString("hex")}`
+    await q(`select noov_outbox_record_hold($1,$2,$3,$4,$5)`, [sink, "1", 1, 1, "runtime proof"])
+    const runtimeCli = (...args: string[]) => sh([NODE, "dist/server/server/cli.js", ...args], { DATABASE_URL: appUrl() })
+    await expect(runtimeCli("audit", "sink-reconciled", sink, "1", "2", "2")).rejects.toThrow(/no unreconciled outbox hold/)
+    expect(await runtimeCli("audit", "sink-reconciled", sink, "1", "1", "1")).toMatch(/reconciled/i)
+    await expect(runtimeCli("audit", "sink-reconciled", sink, "1", "1", "1")).rejects.toThrow(/no unreconciled outbox hold/)
+  }, 30_000)
+})
+
+describe("f7 role audit revision: roleId updates keep the required audit shape", () => {
+  test("update-role by roleId resolves and audits the role name while an unknown roleId is not a 500", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const owner = await signIn(A_HOST, "owner@agrinas.test")
+    const agr = await ORG("agrinas")
+    const roleName = `revision_${tag}`
+    const permission = { "nexus:box": ["read"] }
+    let response = await req(A_HOST, "/api/auth/organization/create-role", {
+      method: "POST",
+      jar: owner,
+      headers: { ...json(0), origin: `http://${A_HOST}` },
+      body: JSON.stringify({ organizationId: agr, role: roleName, permission }),
+    })
+    expect(response.status).toBe(200)
+    const role = (await q<{ id: string }>(`select id from "organizationRole" where "organizationId"=$1 and role=$2`, [agr, roleName]))[0]!
+    response = await req(A_HOST, "/api/auth/organization/update-role", {
+      method: "POST",
+      jar: owner,
+      headers: { ...json(0), origin: `http://${A_HOST}` },
+      body: JSON.stringify({ organizationId: agr, roleId: role.id, data: { permission } }),
+    })
+    expect(response.status).toBe(200)
+    const audited = await q<{ data: Record<string, unknown> }>(
+      `select data from event_outbox where type='org.role.updated' and data->>'org_id'=$1 and data->>'role'=$2 order by at desc,event_id desc limit 1`,
+      [agr, roleName])
+    expect(audited).toHaveLength(1)
+    expect(audited[0]!.data).toMatchObject({ org_id: agr, role: roleName })
+
+    const beforeUnknown = (await q<{ n: number }>(`select count(*)::int n from event_outbox where type='org.role.updated'`))[0]!.n
+    response = await req(A_HOST, "/api/auth/organization/update-role", {
+      method: "POST",
+      jar: owner,
+      headers: { ...json(0), origin: `http://${A_HOST}` },
+      body: JSON.stringify({ organizationId: agr, roleId: `missing-${tag}`, data: { permission } }),
+    })
+    expect(response.status).not.toBe(500)
+    expect(response.status).toBeGreaterThanOrEqual(400)
+    expect((await q<{ n: number }>(`select count(*)::int n from event_outbox where type='org.role.updated'`))[0]!.n).toBe(beforeUnknown)
   }, 30_000)
 })
 
