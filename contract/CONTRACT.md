@@ -384,8 +384,11 @@ the issuer is identical everywhere.
 
 ### 8.0 Onboarding a new app
 1. A platform admin creates the app in the console (page 7) or with `cli app create <app> --audience <url>`.
-   This creates the app id, its immutable audience, and one confidential OAuth client bound to it, with
-   machine scopes `apps:register` and `decisions`. The secret is shown once.
+   This creates the app id, its API audience, and one confidential OAuth client bound to it, with
+   machine scopes `apps:register` and `decisions`. The secret is shown once. A platform admin may
+   change the API audience later from the Applications page (under step-up); changing it re-points
+   the app's client binding, drops old-audience bindings for its agent clients (which must be
+   re-provisioned), and leaves already-minted access tokens valid until they expire (default 5 min).
 2. The app's operator stores the credential as deployment secrets (§8.6). Nothing else is configured
    by hand: the app pushes its own permission list on deploy.
 3. Secret rotation: a client can hold two active secrets, so the new one is deployed before the old one
@@ -400,8 +403,14 @@ the issuer is identical everywhere.
    (audiences are derived from the configured issuer origin, never hardcoded).
    The server authorizes by the client's own app binding (`azp` ↔ `{app}`), so app A can never
    register app B. Tokens carrying `orgs` or `sid` are rejected.
-2. **Audience.** A platform admin sets `audience` once, when the app is created, and it is immutable.
-   Moving an app means a new app binding plus an overlap plan. The audience is not part of the PUT body.
+2. **Audience.** A platform admin sets `audience` when the app is created and may later change it
+   on the Applications page (re-pointing the app's client binding and dropping old-audience bindings
+   for its agent clients; already-minted access tokens stay valid until they expire (default 5 min). The
+   audience is not part of the PUT body.
+   Every `PATCH` on an application validates the static body shape after the `auth:app:manage` capability
+   check and before step-up, so a malformed request never debits the shared step-up attempt counter: those
+   refusals answer `400` (`invalid_request`, `invalid_url`, `invalid_redirects`, `invalid_audience`,
+   `invalid_display_name`, `invalid_scopes`, `unsafe_registry`) and consume no proof.
    Creating or changing a client/app binding MUST validate that the app's audience is exactly the
    client's linked OAuth resource and that the binding is unique; mismatches fail before activation.
 3. **Concurrency.**

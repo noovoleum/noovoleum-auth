@@ -172,6 +172,36 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
   ]])
 })
 
+test("app.audience keeps HTTPS URLs with @ in path and drops emails or userinfo URLs", async () => {
+  const calls: unknown[][] = []
+  const db: Reader = { query: async (_sql, values = []) => { calls.push(values); return { rows: [], rowCount: 0 } } }
+  await writeAudit(db, "user:one", "app.audience", {
+    app: "partner-portal",
+    before: "https://api.example/v1/users/@me",
+    after: "https://api.example/v2/users/@me",
+  })
+  await writeAudit(db, "user:one", "app.audience", {
+    app: "partner-portal",
+    before: "devi@example.com",
+    after: "https://devi@example.com/api",
+  })
+  expect(calls).toEqual([
+    ["[]", "user:one", "app.audience", JSON.stringify({
+      app: "partner-portal",
+      before: "https://api.example/v1/users/@me",
+      after: "https://api.example/v2/users/@me",
+    })],
+    ["[]", "user:one", "app.audience", JSON.stringify({ app: "partner-portal" })],
+  ])
+})
+
+test("audit url fields refuse an address in the query string and an empty fragment", async () => {
+  const calls: unknown[][] = []
+  const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
+  await writeAudit(db, "user:one", "app.audience", { app: "partner-portal", before: "https://api.example/x?contact=devi@example.com", after: "https://api.example/api#" })
+  expect(calls[0]![3]).toBe(JSON.stringify({ app: "partner-portal" }))
+})
+
 test("org.reparented keeps a null parent: moving to or from root is visible in the receipt", async () => {
   const calls: unknown[][] = []
   const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
