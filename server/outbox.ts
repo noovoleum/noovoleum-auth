@@ -114,6 +114,8 @@ export async function sequenceOutboxOnce(database: Connectable = pool, limit = 1
   return asActor({ actor: "system:outbox-sequencer", op: "outbox.sequence" }, async () => {
     const client = await database.connect()
     try {
+      const waiting = await client.query(`select 1 from event_outbox where seq is null limit 1`)
+      if (!waiting.rowCount) return { assigned: 0, firstSeq: null, lastSeq: null }
       await client.query("begin")
       const { rows: [row] } = await client.query<{ assigned: number; first_seq: string | null; last_seq: string | null }>(`select * from noov_outbox_assign_seq($1)`, [limit])
       await client.query("commit")
@@ -171,7 +173,9 @@ export function startOutboxWorker() {
     running = true
     try {
       const sequenced = await sequenceOutboxOnce(pool)
-      if (sequenced.assigned && stdoutEnabled) await runStdoutSinkOnce(pool, { leaseToken }).then((r) => { leaseToken = r.leaseToken })
+      const lagging = stdoutEnabled && Boolean((await pool.query(`select 1 from event_outbox e
+        where e.seq is not null and e.seq > coalesce((select c.seq from outbox_cursor c where c.sink='stdout' and c.epoch='1'), 0) limit 1`)).rowCount)
+      if ((sequenced.assigned || lagging) && stdoutEnabled) await runStdoutSinkOnce(pool, { leaseToken }).then((r) => { leaseToken = r.leaseToken })
     } catch (e) {
       console.warn(`outbox worker: ${(e as Error).name}`)
     } finally {
