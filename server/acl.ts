@@ -141,7 +141,6 @@ export async function migrate(backfillAudit = false) {
     create index if not exists event_outbox_unsequenced_idx on event_outbox(at, event_id) where seq is null;
     create index if not exists event_outbox_seq_idx on event_outbox(seq) where seq is not null;
     create table if not exists outbox_counter (one boolean primary key default true check (one), next_seq bigint not null default 0 check (next_seq >= 0));
-    insert into outbox_counter(one,next_seq) values(true,0) on conflict (one) do nothing;
     create table if not exists outbox_cursor (
       sink text not null,
       epoch text not null,
@@ -165,7 +164,6 @@ export async function migrate(backfillAudit = false) {
       primary key (sink, epoch, first_seq, last_seq)
     );
     create table if not exists outbox_storage_reserve (one boolean primary key default true check (one), reserved_bytes bigint not null default 0 check (reserved_bytes >= 0));
-    insert into outbox_storage_reserve(one,reserved_bytes) values(true,0) on conflict (one) do nothing;
 
     -- Write-time subtree scope: root-to-leaf, never recomputed from a later parent shape by readers.
     create or replace function noov_org_path(p_org text) returns text[] language sql stable
@@ -218,6 +216,7 @@ export async function migrate(backfillAudit = false) {
     begin
       if batch_limit is null or batch_limit < 1 or batch_limit > 1000 then raise exception 'outbox batch limit must be in [1,1000]'; end if;
       perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('noov_outbox_assign_seq'));
+      insert into public.outbox_counter(one,next_seq) values(true,0) on conflict (one) do nothing;
       -- The snapshot for this statement is taken after the lock. That is the serialization point: two sequencers
       -- can never both read the same committed prefix, and the counter moves by exactly the rows assigned here.
       with rows as (
@@ -442,7 +441,7 @@ const AUDIT_TRIGGERS = `
     elsif TG_TABLE_NAME = 'organizationRole' then
       ctype := 'role.updated';
       csubject := 'role:' || orgref || '/' || coalesce(nullif(j->>'role', ''), rid, 'unknown');
-      cdata := jsonb_build_object('org_id', orgref, 'role', j->>'role', 'permission', coalesce(j->'permission', '{}'::jsonb));
+      cdata := jsonb_build_object('org_id', orgref, 'role', j->>'role', 'permission', coalesce(nullif(j->>'permission', '')::jsonb, '{}'::jsonb));
     elsif TG_TABLE_NAME = 'acl_org_ceiling' then
       ctype := 'org.ceiling.updated';
       csubject := 'org:' || orgref;

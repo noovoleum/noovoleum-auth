@@ -21,9 +21,9 @@ const AUDIT_KEYS = new Set([
   "org_id", "user_id", "app", "permission", "permissions", "role", "roles", "previous_role", "previous_roles", "previous_status", "status",
   "key", "before", "after", "request_id", "alg", "kid", "scope", "rows", "error", "hash", "unchanged", "added", "removed", "restored", "restores",
   "custom_permissions", "approval_id", "risk", "audit_ids", "truncated", "table", "operation", "row_id", "audit_event_id", "version", "via", "actions",
-  "affects_descendants", "session_id", "parent_id",
+  "affects_descendants", "session_id", "parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
 ])
-const APPROVAL_KEYS = new Set(["approval_id", "org_id", "app", "permission", "risk", "status", "change_id"])
+const APPROVAL_KEYS = new Set(["approval_id", "org_id", "app", "permission", "risk", "status", "expires_at", "url", "change_id"])
 
 function forbiddenKey(v: unknown): string | null {
   if (Array.isArray(v)) {
@@ -86,7 +86,7 @@ const semanticType: Record<string, string> = {
   "registry.pull_error": "registry.pull_failed",
   "registry.apply": "registry.applied",
 }
-const topLevelKey: Record<string, string> = { orgId: "org_id", userId: "user_id", requestId: "request_id", auditIds: "audit_ids", previousRole: "previous_role", previousRoles: "previous_roles", previousStatus: "previous_status" }
+const topLevelKey: Record<string, string> = { orgId: "org_id", userId: "user_id", requestId: "request_id", auditIds: "audit_ids", previousRole: "previous_role", previousRoles: "previous_roles", previousStatus: "previous_status", sessionId: "session_id", actionSet: "action_set", actorSet: "actor_set", qSet: "q_set" }
 const snakeData = (detail: Record<string, unknown>) => Object.fromEntries(Object.entries(detail).map(([key, value]) => [topLevelKey[key] ?? key, value]))
 
 /** Semantic audit schema v1. The detail object has already passed writeAudit's per-event storage allowlist. */
@@ -127,7 +127,7 @@ export async function sequenceOutboxOnce(database: Connectable = pool, limit = 1
 
 export type SinkResult = { read: number; acked: number; cursor: number; leaseToken: string }
 
-/** One best-effort stdout sink pass. Lines are written first and acknowledged only after the batch write returns. */
+/** One best-effort stdout sink pass. Audit-class lines are written first and acknowledged only after the batch write returns; other classes are still scanned so this recipient's contiguous cursor can pass them. */
 export async function runStdoutSinkOnce(database: Connectable = pool, options: { epoch?: string; leaseToken?: string; limit?: number } = {}): Promise<SinkResult> {
   return asActor({ actor: "system:outbox-sink", op: "outbox.stdout" }, async () => {
     const epoch = options.epoch ?? "1"
@@ -145,7 +145,7 @@ export async function runStdoutSinkOnce(database: Connectable = pool, options: {
       const events = await client.query<Record<string, unknown> & { seq: string }>(
         `select event_id,seq::text,at,class,type,schema,subject,subject_version,org_path,data from event_outbox
          where seq is not null and seq > $1 order by seq limit $2`, [cursor, limit])
-      for (const row of events.rows) console.log(JSON.stringify(row))
+      for (const row of events.rows) if (row.class === "audit") console.log(JSON.stringify(row))
       if (events.rows.length) {
         const last = Number(events.rows.at(-1)!.seq)
         const advanced = await client.query<{ ok: boolean }>(

@@ -10276,7 +10276,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     expect(one!.assigned).toBe(1)
     const [two] = await q<{ assigned: number }>(`select * from noov_outbox_assign_seq(1)`)
     expect(two!.assigned).toBe(1)
-    const seqs = await q<{ seq: string }>(`select seq::text from event_outbox where event_id=any($1::uuid[]) order by seq`, [ids])
+    const seqs = await q<{ seq: string }>(`select seq::text from event_outbox where event_id=any($1::uuid[]) order by event_outbox.seq`, [ids])
     expect(BigInt(seqs[1]!.seq)).toBe(BigInt(seqs[0]!.seq) + 1n)
   })
 
@@ -10288,7 +10288,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     for (const id of ids) await insertEvent(id)
     const assigned = await flush()
     expect(assigned.assigned).toBeGreaterThanOrEqual(2)
-    const rows = await q<{ seq: string }>(`select seq::text from event_outbox where event_id=any($1::uuid[]) order by seq`, [ids])
+    const rows = await q<{ seq: string }>(`select seq::text from event_outbox where event_id=any($1::uuid[]) order by event_outbox.seq`, [ids])
     const first = Number(rows[0]!.seq), second = Number(rows[1]!.seq)
     const call = (token: string, expected: number, next: number, nextToken: string | null = token) => runtime(async (app) => {
       const r = await app.query(`select noov_outbox_advance_cursor($1,$2,$3::bigint,$4::uuid,$5::bigint,$6::uuid,$7,$8::integer,$9::bigint) ok`,
@@ -10406,7 +10406,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     }
   })
 
-  test("stdout sink writes one JSON line per sequenced event and advances its lease-fenced cursor", async () => {
+  test("stdout sink writes audit-class JSON lines and advances its lease-fenced cursor past every sequenced row", async () => {
     const outbox = await outboxModule()
     const tag = randomBytes(5).toString("hex")
     const sinkLease = randomUUID()
@@ -10419,6 +10419,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
       }
     } finally { console.log = quiet }
     const ids = [randomUUID(), randomUUID()]
+    const contractId = randomUUID()
     for (const [i, id] of ids.entries()) await outbox.writeOutboxEvent(db, {
       event_id: id,
       class: "audit",
@@ -10428,9 +10429,18 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
       org_path: [],
       data: { org_id: tag },
     })
+    await outbox.writeOutboxEvent(db, {
+      event_id: contractId,
+      class: "contract",
+      type: "org.ceiling.updated",
+      schema: 1,
+      subject: `org:${tag}`,
+      org_path: [tag],
+      data: { org_id: tag },
+    })
     await outbox.sequenceOutboxOnce(db)
-    const rows = await q<{ event_id: string; seq: string }>(`select event_id,seq::text from event_outbox where event_id=any($1::uuid[]) order by seq`, [ids])
-    expect(rows).toHaveLength(2)
+    const rows = await q<{ event_id: string; seq: string }>(`select event_id,seq::text from event_outbox where event_id=any($1::uuid[]) order by event_outbox.seq`, [[...ids, contractId]])
+    expect(rows).toHaveLength(3)
     const original = console.log, lines: string[] = []
     console.log = (...args: unknown[]) => { lines.push(args.map(String).join(" ")) }
     try {
@@ -10441,6 +10451,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     } finally { console.log = original }
     const emitted = lines.map((line) => { try { return JSON.parse(line) } catch { return null } }).filter(Boolean)
     for (const id of ids) expect(emitted.some((row: any) => row.event_id === id || row.id === id)).toBe(true)
+    expect(emitted.some((row: any) => row.event_id === contractId)).toBe(false)
     const [cursor] = await q<{ seq: string }>(`select seq::text from outbox_cursor where sink='stdout' and epoch='1'`)
     expect(Number(cursor!.seq)).toBeGreaterThanOrEqual(Number(rows.at(-1)!.seq))
   })
