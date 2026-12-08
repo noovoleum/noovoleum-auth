@@ -10614,6 +10614,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
       client.release()
     }
   }, 30_000)
+})
 describe("app audience edit", () => {
   test("enforces step-up, updates audience and bindings, enforces token/refresh/decision rules, rolls back invalid edits, and no-ops on same value", async () => {
     const host = new URL(ORIGIN).host
@@ -10907,6 +10908,7 @@ describe("app audience edit", () => {
       await cli("ceiling", "noovoleum", savedCeiling).catch(() => {})
     }
   }, 90_000)
+})
 
 describe("f6 soft delete and re-parent", () => {
   const hex = randomBytes(5).toString("hex")
