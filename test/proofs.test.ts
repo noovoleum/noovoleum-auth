@@ -69,7 +69,7 @@ const env: Record<string, string> = {
   ...(process.env as Record<string, string>), DATABASE_URL: DB, PORT: String(PORT), PASSWORD: PW,
   BETTER_AUTH_URL: `https://auth.localhost:${PORT}`, ISSUER, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
   RESOURCES: `${AUD},${AUD_B}`, TRUSTED_ORIGINS: `http://a.localhost:${PORT},http://b.localhost:${PORT},http://auth.localhost:${PORT}`,
-  ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https",
+  ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https", OUTBOX_WORKER: "off",
   // The main server has no mail sender, whatever the shell exports; lanes that need one set it.
   SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", AUTH_EMAIL_FROM: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", REGISTRY_REFRESH: "off",
 }
@@ -10121,4 +10121,300 @@ describe("f4b-2 audit PII erasure follow-ups", () => {
     }
     expect((await q(`select has_table_privilege($1,'acl_audit_pii','TRUNCATE') t`, [APP_ROLE]))[0]).toEqual({ t: false })
   }, 120_000)
+})
+
+describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and stdout sink", () => {
+  const insertEvent = async (id = randomUUID(), at: string | null = null) => qa(
+    `insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data)
+     values($1,null,coalesce($2::timestamptz,clock_timestamp()),'audit','test.event',1,$3,1,'{}','{}')`,
+    [id, at, `test:${id}`],
+  )
+  const flush = async () => {
+    let total = 0, first: number | null = null, last: number | null = null
+    for (;;) {
+      const [r] = await q<{ assigned: number; first_seq: string | null; last_seq: string | null }>(`select * from noov_outbox_assign_seq(1000)`)
+      if (!r?.assigned) break
+      total += r.assigned
+      first ??= Number(r.first_seq)
+      last = Number(r.last_seq)
+      if (r.assigned > 1000) throw new Error("batch bound broken")
+    }
+    return { assigned: total, first, last }
+  }
+  const runtime = async (f: (app: pg.Pool) => Promise<void>) => {
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try { await f(app) } finally { await app.end() }
+  }
+  const outboxModule = async () => await import("../server/" + "outbox.ts") as any
+
+  test("schema, security-definer functions and exhaustive runtime grants", async () => {
+    expect((await q<{ column_name: string }>(`select column_name from information_schema.columns where table_schema='public' and table_name='event_outbox' order by ordinal_position`)).map((r) => r.column_name))
+      .toEqual(["event_id", "seq", "at", "class", "type", "schema", "subject", "subject_version", "org_path", "data"])
+    for (const table of ["event_outbox", "outbox_counter", "outbox_cursor", "outbox_sink_hold", "outbox_storage_reserve"])
+      expect((await q<{ present: boolean }>(`select to_regclass($1) is not null present`, [`public.${table}`]))[0]).toEqual({ present: true })
+    expect((await q(`select has_table_privilege($1,'event_outbox','SELECT') sel, has_table_privilege($1,'event_outbox','INSERT') ins,
+      has_table_privilege($1,'event_outbox','UPDATE') upd, has_table_privilege($1,'event_outbox','DELETE') del`, [APP_ROLE]))[0])
+      .toEqual({ sel: true, ins: true, upd: false, del: false })
+    for (const table of ["outbox_counter", "outbox_cursor", "outbox_sink_hold", "outbox_storage_reserve"])
+      expect((await q(`select has_table_privilege($1,${table}::regclass,'SELECT') sel, has_table_privilege($1,${table}::regclass,'INSERT') ins,
+        has_table_privilege($1,${table}::regclass,'UPDATE') upd, has_table_privilege($1,${table}::regclass,'DELETE') del,
+        has_table_privilege($1,${table}::regclass,'TRUNCATE') tru`, [APP_ROLE]))[0])
+        .toEqual({ sel: true, ins: false, upd: false, del: false, tru: false })
+    const names = ["noov_outbox_assign_seq", "noov_outbox_advance_cursor", "noov_outbox_record_hold", "noov_outbox_reconcile_hold", "noov_outbox_reserve_storage", "noov_outbox_release_storage"]
+    const functions = await q<{ proname: string; executable: boolean; definer: boolean; config: string[] | null }>(
+      `select p.proname, has_function_privilege($1,p.oid,'EXECUTE') executable, p.prosecdef definer, p.proconfig config
+       from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and p.proname=any($2::text[]) order by p.proname`, [APP_ROLE, names])
+    expect(functions.map((f) => f.proname)).toEqual([...names].sort())
+    for (const f of functions) {
+      expect(f.executable).toBe(true)
+      expect(f.definer).toBe(true)
+      expect((f.config ?? []).join(",")).toContain("search_path=pg_catalog, public, pg_temp")
+    }
+    const required = await q<{ tablename: string }>(`select tablename from pg_tables where schemaname='public' and tablename=any($1::text[])`, [["event_outbox", "outbox_counter", "outbox_cursor", "outbox_sink_hold", "outbox_storage_reserve"]])
+    expect(required).toHaveLength(5)
+  })
+
+  test("append-only trigger refuses forged, mutable, truncated and direct runtime writes", async () => {
+    const forged = randomUUID()
+    await expect(qa(`insert into event_outbox(event_id,seq,class,type,schema,subject,subject_version,org_path,data)
+      values($1,7,'audit','test.event',1,$2,1,'{}','{}')`, [forged, `test:${forged}`])).rejects.toThrow(/seq/)
+    expect(await q(`select 1 from event_outbox where event_id=$1`, [forged])).toEqual([])
+
+    const id = randomUUID()
+    await insertEvent(id)
+    await expect(qa(`update event_outbox set data='{"changed":true}' where event_id=$1`, [id])).rejects.toThrow(/append-only|immutable|seq/)
+    const assigned = (await flush()).assigned
+    expect(assigned).toBeGreaterThan(0)
+    await expect(qa(`update event_outbox set seq=seq+1 where event_id=$1`, [id])).rejects.toThrow(/append-only|immutable|seq/)
+    await expect(qa(`truncate table event_outbox`)).rejects.toThrow(/append-only|immutable|truncate/i)
+    expect(await q(`select 1 from event_outbox where event_id=$1`, [id])).toHaveLength(1)
+
+    await runtime(async (app) => {
+      await expect(app.query(`update event_outbox set data='{}' where event_id=$1`, [id])).rejects.toThrow(/permission denied|append-only|immutable/)
+      await expect(app.query(`delete from event_outbox where event_id=$1`, [id])).rejects.toThrow(/permission denied|append-only|immutable/)
+      const inserts: Record<string, string> = {
+        outbox_counter: `insert into outbox_counter(one,next_seq) values(true,2)`,
+        outbox_cursor: `insert into outbox_cursor(sink,epoch,seq,lease_token,lease_expires_at) values('evil','1',0,gen_random_uuid(),now())`,
+        outbox_sink_hold: `insert into outbox_sink_hold(sink,epoch,first_seq,last_seq,reason) values('evil','1',1,1,'evil')`,
+        outbox_storage_reserve: `insert into outbox_storage_reserve(one,reserved_bytes) values(true,1)`,
+      }
+      for (const [table, sql] of Object.entries(inserts)) {
+        await expect(app.query(sql)).rejects.toThrow(/permission denied/)
+        await expect(app.query(`update ${table} set sink=sink`)).rejects.toThrow(/permission denied|column "sink" does not exist/)
+        await expect(app.query(`delete from ${table}`)).rejects.toThrow(/permission denied/)
+        await expect(app.query(`truncate table ${table}`)).rejects.toThrow(/permission denied/)
+      }
+      const owner = (await q<{ u: string }>(`select current_user u`))[0]!.u
+      expect(owner).toMatch(/^[a-z_][a-z0-9_]{0,62}$/)
+      await expect(app.query(`set role ${owner}`)).rejects.toThrow(/permission denied/)
+    })
+  })
+
+  test("sequencer assigns consecutive seq values in deterministic order only after commit", async () => {
+    await flush()
+    const a = await db.connect(), b = await db.connect()
+    const early = randomUUID(), late = randomUUID()
+    try {
+      await a.query("begin")
+      await a.query(`insert into event_outbox(event_id,at,class,type,schema,subject,subject_version,org_path,data)
+        values($1,'2025-01-01T00:00:00Z','audit','test.event',1,$2,1,'{}','{}')`, [early, `test:${early}`])
+      await b.query(`insert into event_outbox(event_id,at,class,type,schema,subject,subject_version,org_path,data)
+        values($1,'2025-01-01T00:00:01Z','audit','test.event',1,$2,1,'{}','{}')`, [late, `test:${late}`])
+      expect((await flush()).assigned).toBe(1) // only the committed row is visible
+      await a.query("commit")
+      const result = await flush()
+      expect(result.assigned).toBe(1)
+      const rows = await q<{ event_id: string; seq: string }>(`select event_id,seq::text from event_outbox where event_id=any($1::uuid[]) order by seq`, [[early, late]])
+      expect(rows.map((r) => r.event_id)).toEqual([early, late]) // seq follows at,event_id, never commit order
+      expect(BigInt(rows[1]!.seq)).toBe(BigInt(rows[0]!.seq) + 1n)
+    } finally {
+      await a.query("rollback").catch(() => {})
+      a.release(); b.release()
+    }
+
+    const rolledBack = randomUUID()
+    const tx = await db.connect()
+    try {
+      await tx.query("begin")
+      await tx.query(`insert into event_outbox(event_id,class,type,schema,subject,subject_version,org_path,data)
+        values($1,'audit','test.event',1,$2,1,'{}','{}')`, [rolledBack, `test:${rolledBack}`])
+      await tx.query("rollback")
+    } finally { tx.release() }
+    expect((await flush()).assigned).toBe(0)
+    expect(await q(`select 1 from event_outbox where event_id=$1`, [rolledBack])).toEqual([])
+
+    const next = randomUUID()
+    await insertEvent(next)
+    const counterBefore = Number((await q<{ n: string }>(`select next_seq::text n from outbox_counter where one`))[0]!.n)
+    const crash = await db.connect()
+    try {
+      await crash.query("begin")
+      await crash.query(`select * from noov_outbox_assign_seq(1000)`)
+      await crash.query("rollback") // sequencer death before commit: neither row nor counter moves
+    } finally { crash.release() }
+    expect(Number((await q<{ n: string }>(`select next_seq::text n from outbox_counter where one`))[0]!.n)).toBe(counterBefore)
+    expect((await q(`select seq from event_outbox where event_id=$1`, [next]))[0]!.seq).toBeNull()
+    expect((await flush()).assigned).toBe(1) // death after commit leaves the assignment durable; the next run continues
+    expect((await q(`select seq from event_outbox where event_id=$1`, [next]))[0]!.seq).not.toBeNull()
+  })
+
+  test("counter only moves forward by rows assigned and batch size is bounded", async () => {
+    await flush()
+    await expect(qa(`update outbox_counter set next_seq=next_seq-1 where one`)).rejects.toThrow(/forward|next_seq/)
+    await expect(q(`select * from noov_outbox_assign_seq(0)`)).rejects.toThrow(/batch/)
+    await expect(q(`select * from noov_outbox_assign_seq(1001)`)).rejects.toThrow(/batch/)
+    const ids = [randomUUID(), randomUUID()]
+    for (const id of ids) await insertEvent(id)
+    const [one] = await q<{ assigned: number }>(`select * from noov_outbox_assign_seq(1)`)
+    expect(one!.assigned).toBe(1)
+    const [two] = await q<{ assigned: number }>(`select * from noov_outbox_assign_seq(1)`)
+    expect(two!.assigned).toBe(1)
+    const seqs = await q<{ seq: string }>(`select seq::text from event_outbox where event_id=any($1::uuid[]) order by seq`, [ids])
+    expect(BigInt(seqs[1]!.seq)).toBe(BigInt(seqs[0]!.seq) + 1n)
+  })
+
+  test("advance_cursor is lease-fenced, contiguous and refuses stale or backwards writers", async () => {
+    const sink = `f7-cursor-${randomBytes(4).toString("hex")}`
+    const lease = randomUUID(), stale = randomUUID(), renewed = randomUUID()
+    await flush()
+    const ids = [randomUUID(), randomUUID()]
+    for (const id of ids) await insertEvent(id)
+    const assigned = await flush()
+    expect(assigned.assigned).toBeGreaterThanOrEqual(2)
+    const rows = await q<{ seq: string }>(`select seq::text from event_outbox where event_id=any($1::uuid[]) order by seq`, [ids])
+    const first = Number(rows[0]!.seq), second = Number(rows[1]!.seq)
+    const call = (token: string, expected: number, next: number, nextToken: string | null = token) => runtime(async (app) => {
+      const r = await app.query(`select noov_outbox_advance_cursor($1,$2,$3::bigint,$4::uuid,$5::bigint,$6::uuid,$7,$8::integer,$9::bigint) ok`,
+        [sink, "1", expected, token, next, nextToken, 30, null, null])
+      return r.rows[0]!.ok as boolean
+    })
+    expect(await call(lease, 0, first)).toBe(true) // initial checkpoint creation for a new sink
+    expect(await call(stale, first, second)).toBe(false) // stale lease holder is refused
+    expect(await call(lease, first - 1, second)).toBe(false) // wrong previous cursor is refused
+    expect(await call(lease, first, second, renewed)).toBe(true)
+    await expect(call(renewed, second, second - 1)).rejects.toThrow(/backwards|non-contiguous/)
+    const extra = randomUUID()
+    await insertEvent(extra)
+    await flush()
+    const third = Number((await q<{ seq: string }>(`select seq::text from event_outbox where event_id=$1`, [extra]))[0]!.seq)
+    if (third > second + 1) await expect(call(renewed, second, third)).rejects.toThrow(/non-contiguous/)
+    const [cursor] = await q<{ seq: string; lease_token: string }>(`select seq::text,lease_token from outbox_cursor where sink=$1 and epoch='1'`, [sink])
+    expect(Number(cursor!.seq)).toBe(second)
+    expect(cursor!.lease_token).toBe(renewed)
+  })
+
+  test("holds reconcile only through owner functions and storage reservations stay non-negative", async () => {
+    const sink = `f7-hold-${randomBytes(4).toString("hex")}`
+    await q(`select noov_outbox_record_hold($1,$2,$3,$4,$5)`, [sink, "1", 10, 12, "partial rejection"])
+    await expect(q(`select noov_outbox_record_hold($1,$2,$3,$4,$5)`, [sink, "1", 11, 13, "overlap"])).rejects.toThrow(/overlap|hold/)
+    expect((await q(`select count(*)::int n from outbox_sink_hold where sink=$1`, [sink]))[0]!.n).toBe(1)
+    expect((await q<{ n: number }>(`select noov_outbox_reconcile_hold($1,$2,$3,$4) n`, [sink, "1", 10, 12]))[0]!.n).toBe(1)
+    expect((await q(`select count(*)::int n from outbox_sink_hold where sink=$1 and reconciled_at is not null`, [sink]))[0]!.n).toBe(1)
+    const lockRows = await q<{ proname: string; src: string }>(`select proname,prosrc src from pg_proc where proname in ('noov_outbox_record_hold','noov_outbox_reconcile_hold')`)
+    for (const row of lockRows) expect(row.src).toContain("pg_advisory_xact_lock")
+
+    await q(`delete from outbox_storage_reserve`)
+    await q(`insert into outbox_storage_reserve(one,reserved_bytes) values(true,0) on conflict (one) do update set reserved_bytes=0`)
+    expect((await q<{ n: string }>(`select noov_outbox_reserve_storage(128)::text n`))[0]!.n).toBe("128")
+    expect((await q<{ n: string }>(`select noov_outbox_release_storage(64)::text n`))[0]!.n).toBe("64")
+    await expect(q(`select noov_outbox_release_storage(65)`)).rejects.toThrow(/negative|reserve/)
+    expect((await q<{ n: string }>(`select reserved_bytes::text n from outbox_storage_reserve where one`))[0]!.n).toBe("64")
+  })
+
+  test("A-C10 per-class schema validation rejects preview digest reason and token recursively", async () => {
+    const outbox = await outboxModule()
+    for (const cls of ["audit", "contract", "approval"]) {
+      const base = {
+        class: cls,
+        type: cls === "approval" ? "approval.requested" : cls === "contract" ? "org.ceiling.updated" : "org.ceiling.updated",
+        schema: 1,
+        subject: `schema:${cls}:${randomBytes(3).toString("hex")}`,
+        org_path: [],
+        data: cls === "approval" ? { approval_id: randomUUID(), org_id: randomUUID(), app: "nexus", permission: "nexus:box:read", risk: "high", status: "pending" } : { org_id: randomUUID() },
+      }
+      await outbox.writeOutboxEvent(db, base)
+      for (const forbidden of ["preview", "digest", "reason", "token"])
+        await expect(outbox.writeOutboxEvent(db, { ...base, event_id: randomUUID(), data: { nested: { [forbidden]: "x" } } })).rejects.toThrow(/preview|digest|reason|token|allowlist/i)
+    }
+    expect((await q<{ n: number }>(`select count(*)::int n from event_outbox where subject like 'schema:%'`))[0]!.n).toBeGreaterThanOrEqual(3)
+  })
+
+  test("semantic audit producer and its outbox row commit or roll back together", async () => {
+    const tag = randomBytes(5).toString("hex")
+    const marker = `f7-rollback-${tag}`
+    const out = await sh([process.execPath, "-e", `
+      const { pool } = await import("./server/db.ts");
+      const { writeAudit } = await import("./server/audit-write.ts");
+      const c = await pool.connect();
+      try {
+        await c.query("begin");
+        await writeAudit(c, "system:cli", "settings.updated", { key: "signin.sso_email_domains", before: ["${marker}"], after: ["done"] });
+        await c.query("rollback");
+        console.log("rolled-back");
+      } finally { c.release(); await pool.end(); }
+    `])
+    expect(out).toBe("rolled-back")
+    expect(await q(`select 1 from acl_audit where detail->'before' ? $1`, [marker])).toEqual([])
+    expect(await q(`select 1 from event_outbox where type='settings.updated' and data->'before' ? $1`, [marker])).toEqual([])
+
+    const slug = `f7-${tag}`
+    const orgId = await cli("org", slug, `F7 ${tag}`, "owner@agrinas.test")
+    await cli("ceiling", slug, JSON.stringify({ "nexus:box": ["read"] }))
+    const rows = await q<{ class: string; type: string; subject: string; data: Record<string, unknown>; org_path: string[] }>(
+      `select class,type,subject,data,org_path from event_outbox where type='org.ceiling.updated' and subject=$1 order by at,event_id`, [`org:${orgId}`])
+    expect(rows.length).toBeGreaterThan(0)
+    expect(rows.at(-1)).toMatchObject({ class: "audit", type: "org.ceiling.updated", subject: `org:${orgId}` })
+    expect(rows.at(-1)!.org_path).toContain(orgId)
+  })
+
+  test("stdout sink writes one JSON line per sequenced event and advances its lease-fenced cursor", async () => {
+    const outbox = await outboxModule()
+    const tag = randomBytes(5).toString("hex")
+    const ids = [randomUUID(), randomUUID()]
+    for (const [i, id] of ids.entries()) await outbox.writeOutboxEvent(db, {
+      event_id: id,
+      class: "audit",
+      type: "test.stdout",
+      schema: 1,
+      subject: `stdout:${tag}:${i}`,
+      org_path: [],
+      data: { org_id: tag },
+    })
+    await outbox.sequenceOutboxOnce(db)
+    const rows = await q<{ event_id: string; seq: string }>(`select event_id,seq::text from event_outbox where event_id=any($1::uuid[]) order by seq`, [ids])
+    expect(rows).toHaveLength(2)
+    const original = console.log, lines: string[] = []
+    console.log = (...args: unknown[]) => { lines.push(args.map(String).join(" ")) }
+    try {
+      const first = await outbox.runStdoutSinkOnce(db, { leaseToken: randomUUID(), limit: 1000 })
+      expect(first.acked).toBeGreaterThan(0)
+      const second = await outbox.runStdoutSinkOnce(db, { leaseToken: randomUUID(), limit: 1000 })
+      expect(second.acked).toBe(0)
+    } finally { console.log = original }
+    const emitted = lines.map((line) => { try { return JSON.parse(line) } catch { return null } }).filter(Boolean)
+    for (const id of ids) expect(emitted.some((row: any) => row.event_id === id || row.id === id)).toBe(true)
+    const [cursor] = await q<{ seq: string }>(`select seq::text from outbox_cursor where sink='stdout' and epoch='1'`)
+    expect(Number(cursor!.seq)).toBeGreaterThanOrEqual(Number(rows.at(-1)!.seq))
+  })
+
+  test("offline recovery disable and re-enable restores the immutable boundary", async () => {
+    await flush()
+    const id = randomUUID()
+    await insertEvent(id)
+    await flush()
+    const before = (await q<{ seq: string }>(`select seq::text from event_outbox where event_id=$1`, [id]))[0]!.seq
+    await q(`alter table event_outbox disable trigger noov_outbox_immutable`)
+    try {
+      await q(`update event_outbox set seq=null where event_id=$1`, [id]) // offline owner recovery write after saving provenance
+      expect((await q(`select seq from event_outbox where event_id=$1`, [id]))[0]!.seq).toBeNull()
+    } finally {
+      await q(`alter table event_outbox enable trigger noov_outbox_immutable`)
+    }
+    expect(before).not.toBeNull()
+    await expect(qa(`update event_outbox set data='{"recovered":false}' where event_id=$1`, [id])).rejects.toThrow(/append-only|immutable|seq/)
+    await expect(qa(`insert into event_outbox(event_id,seq,class,type,schema,subject,subject_version,org_path,data)
+      values($1,999,'audit','test.event',1,$2,1,'{}','{}')`, [randomUUID(), `test:recovery`])).rejects.toThrow(/seq/)
+    await flush()
+    expect((await q(`select seq from event_outbox where event_id=$1`, [id]))[0]!.seq).not.toBeNull()
+  })
 })
