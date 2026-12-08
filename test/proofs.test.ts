@@ -1,5 +1,5 @@
 // Contract §15 spike proofs P1..P7 against a real server + Postgres. Run: `bun run proofs`.
-// Starts PROOFS_PG_IMAGE (default postgres:16) on a unique port and the built server; removes both afterwards.
+// Starts PROOFS_PG_IMAGE (default postgres:18) on a unique port and the built server; removes both afterwards.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto"
 import { connect, createServer } from "node:net"
@@ -23,7 +23,7 @@ const externalFixture = process.env.PROOFS_PG_FIXTURE
       return f as {url:string;namespace:string;namespace_uid:string;token:string;system_identifier:string}
     })() : undefined
 let externalValidated=false
-const PG_IMAGE = process.env.PROOFS_PG_IMAGE ?? "postgres:16"
+const PG_IMAGE = process.env.PROOFS_PG_IMAGE ?? "postgres:18"
 const claimedPorts = new Set<number>()
 const freePort = async () => {
   for (;;) {
