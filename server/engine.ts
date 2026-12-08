@@ -375,8 +375,8 @@ const safeURL = (s: unknown) => {
   let u: URL
   try { u = new URL(s) } catch { return err(400, "invalid_url") }
   // Mirrors the audit url() validator, so every admitted value reaches the receipt: no raw '#' (an empty fragment
-  // included) and no address in the query string (CONSOLE §4.4: audit rows hold ids, addresses live in the PII table).
-  if (u.protocol !== "https:" || u.username || u.password || u.hash || s.includes("#") || u.search.includes("@")) err(400, "invalid_url")
+  // included), no control or surrogate code point (the parser strips tabs) and no address in the query string (CONSOLE §4.4: audit rows hold ids, addresses live in the PII table).
+  if (/[\p{Cc}\p{Cs}]/u.test(s) || u.protocol !== "https:" || u.username || u.password || u.hash || s.includes("#") || u.search.includes("@")) err(400, "invalid_url")
   return s
 }
 const launchUrl = (v: unknown) => {
