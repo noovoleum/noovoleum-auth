@@ -23,6 +23,7 @@ import { writeAudit } from "./audit-write.ts"
 import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
 import { startRegistryRefresh } from "./registry.ts"
+import { startOutboxWorker } from "./outbox.ts"
 import { createHash } from "node:crypto"
 import { bootstrapEmail, checkOwnerInvite, createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
 
@@ -784,6 +785,7 @@ const boot = Effect.promise(async () => {
     await writeAudit(pool, "system", "boot", { version: "0.2.0" })
   })
   startRegistryRefresh()
+  startOutboxWorker()
 })
 
 boot.pipe(Effect.andThen(Layer.launch(bootstrapEmail || setupPort === 0 ? Main : Layer.merge(Main, PrivateSetup))), NodeRuntime.runMain)

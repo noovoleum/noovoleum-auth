@@ -10141,9 +10141,9 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     }
     return { assigned: total, first, last }
   }
-  const runtime = async (f: (app: pg.Pool) => Promise<void>) => {
+  const runtime = async <A>(f: (app: pg.Pool) => Promise<A>): Promise<A> => {
     const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
-    try { await f(app) } finally { await app.end() }
+    try { return await f(app) } finally { await app.end() }
   }
   const outboxModule = async () => await import("../server/" + "outbox.ts") as any
 
@@ -10156,9 +10156,9 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
       has_table_privilege($1,'event_outbox','UPDATE') upd, has_table_privilege($1,'event_outbox','DELETE') del`, [APP_ROLE]))[0])
       .toEqual({ sel: true, ins: true, upd: false, del: false })
     for (const table of ["outbox_counter", "outbox_cursor", "outbox_sink_hold", "outbox_storage_reserve"])
-      expect((await q(`select has_table_privilege($1,${table}::regclass,'SELECT') sel, has_table_privilege($1,${table}::regclass,'INSERT') ins,
-        has_table_privilege($1,${table}::regclass,'UPDATE') upd, has_table_privilege($1,${table}::regclass,'DELETE') del,
-        has_table_privilege($1,${table}::regclass,'TRUNCATE') tru`, [APP_ROLE]))[0])
+      expect((await q(`select has_table_privilege($1,'${table}'::regclass,'SELECT') sel, has_table_privilege($1,'${table}'::regclass,'INSERT') ins,
+        has_table_privilege($1,'${table}'::regclass,'UPDATE') upd, has_table_privilege($1,'${table}'::regclass,'DELETE') del,
+        has_table_privilege($1,'${table}'::regclass,'TRUNCATE') tru`, [APP_ROLE]))[0])
         .toEqual({ sel: true, ins: false, upd: false, del: false, tru: false })
     const names = ["noov_outbox_assign_seq", "noov_outbox_advance_cursor", "noov_outbox_record_hold", "noov_outbox_reconcile_hold", "noov_outbox_reserve_storage", "noov_outbox_release_storage"]
     const functions = await q<{ proname: string; executable: boolean; definer: boolean; config: string[] | null }>(
@@ -10198,9 +10198,15 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
         outbox_sink_hold: `insert into outbox_sink_hold(sink,epoch,first_seq,last_seq,reason) values('evil','1',1,1,'evil')`,
         outbox_storage_reserve: `insert into outbox_storage_reserve(one,reserved_bytes) values(true,1)`,
       }
+      const updates: Record<string, string> = {
+        outbox_counter: `update outbox_counter set next_seq=next_seq`,
+        outbox_cursor: `update outbox_cursor set seq=seq`,
+        outbox_sink_hold: `update outbox_sink_hold set reason=reason`,
+        outbox_storage_reserve: `update outbox_storage_reserve set reserved_bytes=reserved_bytes`,
+      }
       for (const [table, sql] of Object.entries(inserts)) {
         await expect(app.query(sql)).rejects.toThrow(/permission denied/)
-        await expect(app.query(`update ${table} set sink=sink`)).rejects.toThrow(/permission denied|column "sink" does not exist/)
+        await expect(app.query(updates[table]!)).rejects.toThrow(/permission denied/)
         await expect(app.query(`delete from ${table}`)).rejects.toThrow(/permission denied/)
         await expect(app.query(`truncate table ${table}`)).rejects.toThrow(/permission denied/)
       }
@@ -10225,7 +10231,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
       const result = await flush()
       expect(result.assigned).toBe(1)
       const rows = await q<{ event_id: string; seq: string }>(`select event_id,seq::text from event_outbox where event_id=any($1::uuid[]) order by seq`, [[early, late]])
-      expect(rows.map((r) => r.event_id)).toEqual([early, late]) // seq follows at,event_id, never commit order
+      expect(rows.map((r) => r.event_id)).toEqual([late, early]) // commit visibility wins; at is therefore not monotonic in seq
       expect(BigInt(rows[1]!.seq)).toBe(BigInt(rows[0]!.seq) + 1n)
     } finally {
       await a.query("rollback").catch(() => {})
@@ -10370,6 +10376,12 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
   test("stdout sink writes one JSON line per sequenced event and advances its lease-fenced cursor", async () => {
     const outbox = await outboxModule()
     const tag = randomBytes(5).toString("hex")
+    const sinkLease = randomUUID()
+    const quiet = console.log
+    console.log = () => {}
+    try {
+      for (;;) if ((await outbox.runStdoutSinkOnce(db, { leaseToken: sinkLease })).acked === 0) break
+    } finally { console.log = quiet }
     const ids = [randomUUID(), randomUUID()]
     for (const [i, id] of ids.entries()) await outbox.writeOutboxEvent(db, {
       event_id: id,
@@ -10386,9 +10398,9 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     const original = console.log, lines: string[] = []
     console.log = (...args: unknown[]) => { lines.push(args.map(String).join(" ")) }
     try {
-      const first = await outbox.runStdoutSinkOnce(db, { leaseToken: randomUUID(), limit: 1000 })
+      const first = await outbox.runStdoutSinkOnce(db, { leaseToken: sinkLease, limit: 1000 })
       expect(first.acked).toBeGreaterThan(0)
-      const second = await outbox.runStdoutSinkOnce(db, { leaseToken: randomUUID(), limit: 1000 })
+      const second = await outbox.runStdoutSinkOnce(db, { leaseToken: sinkLease, limit: 1000 })
       expect(second.acked).toBe(0)
     } finally { console.log = original }
     const emitted = lines.map((line) => { try { return JSON.parse(line) } catch { return null } }).filter(Boolean)

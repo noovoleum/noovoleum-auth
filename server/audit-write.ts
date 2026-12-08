@@ -1,6 +1,7 @@
 import { isIP } from "node:net"
 import { isAuditIdentifier } from "./audit-log.ts"
 import type { Reader } from "./db.ts"
+import { semanticAuditEvent, validateOutboxEvent } from "./outbox.ts"
 
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v)
 const text = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 4096 && !/[\p{Cc}\p{Cs}]/u.test(v)
@@ -107,14 +108,22 @@ const storeSidecars = (audit: string) => `select a.id, p.slot, coalesce(p.user_i
     select min(u.id) from "user" u where lower(u.email)=lower(p.pii->>'email') having count(*)=1
   )), p.pii from ${audit} a cross join jsonb_to_recordset($1::jsonb) as p(slot text,user_id text,pii jsonb)`
 
-/** One SQL statement: both the pool and a caller's transaction commit the evidence and its sidecar together. */
+/** One SQL statement: both the pool and a caller's transaction commit the evidence, its sidecar and its outbox row together. */
 export async function writeAudit(c: Reader, actor: string, what: AuditEvent, input: Record<string, unknown>, attribution?: { userId: string; email: string }) {
   const event = prepareAudit(what, input)
   const author = attribution && event.what === what ? subject(directPii({ email: attribution.email }), id(attribution.userId)) : null
+  const outbox = semanticAuditEvent(event.what, event.detail)
+  validateOutboxEvent(outbox)
   await c.query(`with evidence as (
     insert into acl_audit(actor,what,detail,pii_split) values($2,$3,$4,true) returning id
-  ) insert into acl_audit_pii(audit_id,slot,user_id,pii) ${storeSidecars("evidence")}`,
-  [JSON.stringify(sidecars(author, event.subject)), actorId(actor, attribution?.userId), event.what, JSON.stringify(event.detail)])
+  ), sidecar as (
+    insert into acl_audit_pii(audit_id,slot,user_id,pii) ${storeSidecars("evidence")} returning audit_id
+  ), outbox as (
+    insert into event_outbox(class,type,schema,subject,subject_version,org_path,data)
+    select $5,$6,$7,$8,$9,$10::text[],$11::jsonb from evidence returning event_id
+  ) select (select count(*)::int from sidecar) sidecars, (select count(*)::int from outbox) outbox_rows`,
+  [JSON.stringify(sidecars(author, event.subject)), actorId(actor, attribution?.userId), event.what, JSON.stringify(event.detail),
+    outbox.class, outbox.type, outbox.schema, outbox.subject, outbox.subject_version ?? 1, outbox.org_path, JSON.stringify(outbox.data)])
 }
 
 /** Called inside the migration transaction, before reinstalling the append-only trigger. */
