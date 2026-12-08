@@ -10231,7 +10231,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
       await a.query("commit")
       const result = await flush()
       expect(result.assigned).toBe(1)
-      const rows = await q<{ event_id: string; seq: string }>(`select event_id,seq::text from event_outbox where event_id=any($1::uuid[]) order by seq`, [[early, late]])
+      const rows = await q<{ event_id: string; seq: string }>(`select event_id,seq::text from event_outbox where event_id=any($1::uuid[]) order by event_outbox.seq`, [[early, late]])
       expect(rows.map((r) => r.event_id)).toEqual([late, early]) // commit visibility wins; at is therefore not monotonic in seq
       expect(BigInt(rows[1]!.seq)).toBe(BigInt(rows[0]!.seq) + 1n)
     } finally {
