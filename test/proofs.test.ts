@@ -10464,6 +10464,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
       if (version.server_version_num < 180000) {
         console.log(`MEASURE transaction_timeout postgres=${version.server_version} skipped=requires-postgres-18`)
       } else {
+        client.on("error", () => {}) // PG18 transaction_timeout is fatal; the query rejection is the measurement signal.
         await client.query(`set transaction_timeout = '500ms'`)
         await client.query("begin")
         const timeoutStarted = performance.now()
