@@ -296,7 +296,8 @@ async function writeStdoutBatch(lines: string[]) {
     const finish = (error?: Error | null) => {
       if (settled) return
       settled = true
-      process.stdout.off("error", onError)
+      // On a failed write Node calls back first and emits 'error' after; keep the once-listener so that event is not uncaught.
+      if (!error) process.stdout.off("error", onError)
       error ? reject(error) : resolve()
     }
     const onError = (error: Error) => finish(error)

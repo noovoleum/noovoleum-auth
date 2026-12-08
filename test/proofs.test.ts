@@ -10511,14 +10511,18 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     const outbox = await outboxModule()
     const tag = randomBytes(5).toString("hex")
     const sinkLease = randomUUID()
-    const quiet = console.log
-    console.log = () => {}
+    const quiet = process.stdout.write
+    process.stdout.write = ((_chunk: unknown, encodingOrCallback?: unknown, callback?: unknown) => {
+      const done = typeof encodingOrCallback === "function" ? encodingOrCallback : callback
+      if (typeof done === "function") (done as () => void)()
+      return true
+    }) as any
     try {
       for (;;) {
         await outbox.sequenceOutboxOnce(db)
         if ((await outbox.runStdoutSinkOnce(db, { leaseToken: sinkLease })).acked === 0) break
       }
-    } finally { console.log = quiet }
+    } finally { process.stdout.write = quiet }
     const ids = [randomUUID(), randomUUID()]
     const contractId = randomUUID()
     for (const [i, id] of ids.entries()) await outbox.writeOutboxEvent(db, {

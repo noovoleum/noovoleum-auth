@@ -56,7 +56,7 @@ export async function prepareInstallation() {
       exists (select 1 from acl_permission where app <> 'auth' or not (resource||':'||action=any($2))) or
       exists (select 1 from audit_event where tbl not in ('acl_app','acl_permission') or op <> 'INSERT' or row_id is distinct from 'auth') or
       exists (select 1 from event_outbox where (
-        class = 'audit' and data->>'operation' = 'insert' and data->>'row_id' = 'auth' and (
+        class = 'audit' and data->>'operation' = 'insert' and data->>'row_id' = 'auth' and data ? 'audit_event_id' and (
           (type = 'audit.acl_app.insert' and data->>'table' = 'acl_app') or
           (type = 'audit.acl_permission.insert' and data->>'table' = 'acl_permission')
         )
