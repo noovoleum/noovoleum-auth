@@ -8868,9 +8868,12 @@ describe("F3D security settings", () => {
   const mail: { to: string; subject: string; text: string }[] = []
   let ses: ReturnType<typeof Bun.serve> | undefined, up: ReturnType<typeof Bun.serve> | undefined
   let srv: ReturnType<typeof Bun.spawn> | undefined, offSrv: ReturnType<typeof Bun.spawn> | undefined
-  const stderrTail = new WeakMap<object, string>()
-  const startupFailure = (...children: (ReturnType<typeof Bun.spawn> | undefined)[]) =>
-    `security settings server did not start\n${children.map((c, i) => `--- server ${i} stderr (tail) ---\n${(c && stderrTail.get(c)) || "(empty)"}`).join("\n")}`
+  const stderrTail = new WeakMap<object, string>(), stderrDone = new WeakMap<object, Promise<void>>()
+  /** Waits for a dead child's stderr to drain (a reader still in flight reads as empty), then names each server's exit code and stderr tail. */
+  const startupFailure = async (...children: (ReturnType<typeof Bun.spawn> | undefined)[]) => {
+    await Promise.race([Promise.all(children.map((c) => c && c.exitCode !== null ? stderrDone.get(c) : undefined)), Bun.sleep(2000)])
+    return `security settings server did not start\n${children.map((c, i) => `--- server ${i} exit=${c?.exitCode ?? "running"}; stderr (tail) ---\n${(c && stderrTail.get(c)) || "(empty)"}`).join("\n")}`
+  }
   let operator = "", auditor = "", readerless = "", operatorId = "", auditorId = "", readerlessId = "", pin = ""
   let jar: Jar, auditorJar: Jar, readerlessJar: Jar, ceilingRows: { resource: string; action: string }[] = []
   const hex = randomBytes(4).toString("hex")
@@ -8926,14 +8929,14 @@ describe("F3D security settings", () => {
       for (const k of ["ZITADEL_ISSUER", "ZITADEL_CLIENT_ID", "ZITADEL_CLIENT_SECRET", "AUTHENTIK_ISSUER", "AUTHENTIK_CLIENT_ID", "AUTHENTIK_CLIENT_SECRET"]) delete pinned[k]
       const child = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...pinned, ...ssoEnv } as Record<string, string>, stdout: "ignore", stderr: "pipe" })
       // Keep the tail of the child's stderr: an untraced start-up flake (PR #103) must say why the server did not come up.
-      ;(async () => {
+      stderrDone.set(child, (async () => {
         const decoder = new TextDecoder()
         for await (const chunk of child.stderr as ReadableStream<Uint8Array>) {
           const text = decoder.decode(chunk)
           process.stderr.write(text)
           stderrTail.set(child, (stderrTail.get(child) ?? "").concat(text).slice(-4000))
         }
-      })().catch(() => {})
+      })().catch(() => {}))
       return child
     }
     const ssoOn = { AUTHENTIK_ISSUER: `http://127.0.0.1:${up.port}`, AUTHENTIK_CLIENT_ID: "f3d-upstream", AUTHENTIK_CLIENT_SECRET: "f3d-upstream-secret" }
@@ -8943,7 +8946,7 @@ describe("F3D security settings", () => {
     for (const b of [base, offBase]) {
       for (let n = 0; ; n++) {
         if (await fetch(`${b}/healthz`).then((r) => r.ok).catch(() => false)) break
-        if (n > 120 || srv.exitCode !== null) throw new Error(startupFailure(srv, offSrv))
+        if (n > 120 || srv.exitCode !== null) throw new Error(await startupFailure(srv, offSrv))
         await Bun.sleep(100)
       }
     }
