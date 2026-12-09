@@ -12017,6 +12017,24 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
     expect(rows.find((r) => r.type === "org.member.added")!.data).toMatchObject({ org_id: org.id, user_id: userId, role: "member" })
   }, 60_000)
 
+  test("a typed member row suppresses only its own row: another member's raw row in the same transaction stands", async () => {
+    const org = await newOrg("sametable")
+    const ua = await cli("user", `f7r-st-a-${tag}@agrinas.test`, "F7 Same Table A")
+    const ub = await cli("user", `f7r-st-b-${tag}@agrinas.test`, "F7 Same Table B")
+    const rows = await added("sql.same-table-typed-raw", () => forOrg(org.id), async () => {
+      const c = await db.connect()
+      try {
+        await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+        await c.query(`update member set role='admin' where "userId"=$1 and "organizationId"=$2`, [ua, org.id])
+        await c.query(`update member set "createdAt"=now() where "userId"=$1 and "organizationId"=$2`, [ub, org.id])
+        await c.query("commit")
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    })
+    expect(rows.map((r) => r.type).sort()).toEqual(["audit.member.update", "org.member.role_changed"])
+    const b = (await q<{ id: string }>(`select id from member where "userId"=$1 and "organizationId"=$2`, [ub, org.id])).rows[0]!.id
+    expect(rows.find((r) => r.type === "audit.member.update")!.data).toMatchObject({ table: "member", operation: "update", row_id: b })
+  }, 60_000)
+
   test("FLUSH_OUTBOX_NOW fires a pending flush before audit_event DDL", async () => {
     const { FLUSH_OUTBOX_NOW } = await import("../server/audit-write.ts")
     const org = await newOrg("flushguard")

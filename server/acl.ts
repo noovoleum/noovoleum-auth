@@ -322,6 +322,7 @@ export async function migrate(backfillAudit = false) {
     -- a delay against this database's clock and delegate, so the new function remains the only writer of next_retry_at.
     create or replace function noov_outbox_pin_batch(
       p_sink text, p_epoch text, p_expected_seq bigint, p_lease_token uuid,
+      -- Untyped callers must cast the deadline (`$7::timestamptz`): with both overloads live, an untyped null is ambiguous.
       p_lease_seconds integer, p_retry_count integer, p_next_retry_at timestamptz, p_pending_last_seq bigint
     ) returns boolean language plpgsql security definer
       set search_path = pg_catalog, public, pg_temp as $$
@@ -505,9 +506,12 @@ const AUDIT_TRIGGERS = `
     -- If a multi-semantic writer appears, attach the per-entry audit id instead of this shared first_audit.
     select min((x.v->>'a')::bigint) into first_audit from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'audit';
     claimed := exists (select 1 from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'semantic');
-    -- A semantic event claims the write. Otherwise a typed row noov_audit derived claims only its own table's raw rows;
-    -- raw rows of other audited tables in the same transaction still stand. Rows identical but for their audit_event_id
-    -- are one event (a bulk statement or a catalog seed is one write per row identity, not per row).
+    -- A semantic event claims the write. Otherwise a typed row noov_audit derived claims only the raw row it was derived
+    -- from (same table and row id); raw rows of other rows and other audited tables in the same transaction still stand.
+    -- Rows identical but for their audit_event_id are one event (a bulk statement or a catalog seed is one write per row
+    -- identity, not per row). Known ceiling: `acl_permission` (rid -> app), `acl_org_ceiling` (rid -> org_id) and
+    -- `acl_tombstone` (rid -> app) have no unique id, so their distinct row writes merge per subject in a transaction;
+    -- `audit_event` keeps every row change, so the durable trail never loses one.
     insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
       select 'audit', w.v->>'t', 1, w.v->>'s', 1,
         array(select o.org from jsonb_array_elements_text(coalesce(nullif(w.v->'p', 'null'::jsonb), '[]'::jsonb)) with ordinality as o(org, i) order by o.i),
@@ -520,7 +524,8 @@ const AUDIT_TRIGGERS = `
           from jsonb_array_elements(st) with ordinality as s2(v, n)
           where s2.v->>'k' = 'audit' and not claimed and (s2.v ? 'x' or not exists (
             select 1 from jsonb_array_elements(st) as typed_in_table(v)
-            where typed_in_table.v->>'k' = 'audit' and typed_in_table.v ? 'x' and typed_in_table.v->>'tbl' = s2.v->>'tbl'))
+            where typed_in_table.v->>'k' = 'audit' and typed_in_table.v ? 'x' and typed_in_table.v->>'tbl' = s2.v->>'tbl'
+            and typed_in_table.v->>'rid' = s2.v->>'rid'))
           order by s2.v->>'t', s2.v->>'s', (s2.v->'d') - 'audit_event_id', s2.n) u
       ) w order by w.n;
     return null;
@@ -575,7 +580,7 @@ const AUDIT_TRIGGERS = `
       otype := 'session.ended';
       odata := jsonb_build_object('session_id', rid, 'user_id', j->>'userId');
     end if;
-    perform public.noov_stage(jsonb_build_object('k', 'audit', 'tbl', TG_TABLE_NAME, 'a', audit_id, 't', coalesce(otype, 'audit.' || TG_TABLE_NAME || '.' || lower(TG_OP)),
+    perform public.noov_stage(jsonb_build_object('k', 'audit', 'tbl', TG_TABLE_NAME, 'rid', rid, 'a', audit_id, 't', coalesce(otype, 'audit.' || TG_TABLE_NAME || '.' || lower(TG_OP)),
       's', subj, 'p', to_jsonb(opath),
       'd', coalesce(odata || jsonb_build_object('audit_event_id', audit_id),
         jsonb_build_object('table', TG_TABLE_NAME, 'operation', lower(TG_OP), 'row_id', rid, 'audit_event_id', audit_id))) ||
