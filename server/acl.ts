@@ -322,7 +322,7 @@ export async function migrate(backfillAudit = false) {
     -- a delay against this database's clock and delegate, so the new function remains the only writer of next_retry_at.
     create or replace function noov_outbox_pin_batch(
       p_sink text, p_epoch text, p_expected_seq bigint, p_lease_token uuid,
-      -- Untyped callers must cast the deadline (`$7::timestamptz`): with both overloads live, an untyped null is ambiguous.
+      -- Untyped callers must cast the deadline argument to timestamptz: with both overloads live, an untyped null is ambiguous.
       p_lease_seconds integer, p_retry_count integer, p_next_retry_at timestamptz, p_pending_last_seq bigint
     ) returns boolean language plpgsql security definer
       set search_path = pg_catalog, public, pg_temp as $$
@@ -509,9 +509,9 @@ const AUDIT_TRIGGERS = `
     -- A semantic event claims the write. Otherwise a typed row noov_audit derived claims only the raw row it was derived
     -- from (same table and row id); raw rows of other rows and other audited tables in the same transaction still stand.
     -- Rows identical but for their audit_event_id are one event (a bulk statement or a catalog seed is one write per row
-    -- identity, not per row). Known ceiling: `acl_permission` (rid -> app), `acl_org_ceiling` (rid -> org_id) and
-    -- `acl_tombstone` (rid -> app) have no unique id, so their distinct row writes merge per subject in a transaction;
-    -- `audit_event` keeps every row change, so the durable trail never loses one.
+    -- identity, not per row). Known ceiling: acl_permission (rid falls back to app), acl_org_ceiling (org_id) and
+    -- acl_tombstone (app) have no unique id column, so their distinct row writes merge per subject in a transaction;
+    -- audit_event keeps every row change, so the durable trail never loses one.
     insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
       select 'audit', w.v->>'t', 1, w.v->>'s', 1,
         array(select o.org from jsonb_array_elements_text(coalesce(nullif(w.v->'p', 'null'::jsonb), '[]'::jsonb)) with ordinality as o(org, i) order by o.i),
