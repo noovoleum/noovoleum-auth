@@ -538,7 +538,7 @@ const lockPlatform = async ({ organization }: { organization?: { id: string } | 
 }
 /** Org audit trail for native membership/invitation writes. Never records invitation ids (they grant access). */
 const orgAudit = (what: AuditEvent, orgId: string, detail: Record<string, unknown>) =>
-  writeAudit(pool, actorCtx.getStore()?.actor || "unknown", what, { ...detail, orgId })
+  writeAudit(pool, actorCtx.getStore()?.actor || "unknown", what, { ...detail, orgId }, undefined, false) // Better Auth's own transaction wrote the row; its trigger staged the one outbox row (A1c)
 type Who = { id: string; email: string }
 export const organizationHooks = {
   beforeUpdateOrganization: async ({ member }: { member?: { organizationId: string } }) => lockPlatform({ organization: member ? { id: member.organizationId } : null }),
@@ -670,7 +670,7 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
   const member = ctx.context.returned as { organizationId?: string; userId?: string; role?: string } | undefined
   if (ctx.path !== "/organization/leave" || !member?.organizationId || member instanceof Error) return
   const email = (await pool.query<{ email: string }>(`select email from "user" where id=$1`, [member.userId])).rows[0]?.email
-  await orgAudit("member.remove", member.organizationId, { userId: member.userId, email, role: member.role, via: "leave" })
+  await orgAudit("member.remove", member.organizationId, { userId: member.userId, email, role: member.role, via: "leave" }) // evidence only: the trigger rows the leave
 })
 
 export const beforeHook = createAuthMiddleware(async (ctx) => {

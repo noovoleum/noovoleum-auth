@@ -765,7 +765,24 @@ Rules enforced by this table:
     challenge cleanup; all writes are `AUDITED` `privileged` and guarded by `noov_invalidation_lock`).
 
 ### 8.5 A1 cost budget
-- Per audited write: one extra `event_outbox` insert in the same transaction.
+- Per audited write: one extra audit-class `event_outbox` row in the same transaction (A1c, AUTH-14). One logical write
+  is one row, never the row-trigger row plus a semantic row plus a second semantic row:
+  - **The merge happens at commit.** The row triggers (`noov_audit`) and `writeAudit` stage entries in the
+    transaction-local setting `noov.outbox_stage`; the deferred constraint trigger `noov_outbox_flush` (on `audit_event` and
+    `acl_audit`) writes them once, when the transaction commits. A semantic event staged by `writeAudit` in the same
+    transaction claims the write: its row, with the first `audit_event_id` added, is the audit-class row and the raw
+    `audit.<table>.<op>` rows are dropped (`audit_event` still records every row change). Without one, the raw rows stand,
+    one per distinct row write, so a write that reaches an audited table by operator SQL or a path with no `writeAudit`
+    still produces exactly one row, never zero.
+  - **`writeAudit` outside the writing transaction** (`outbox=false`: the Better Auth member / invitation / role hooks, the
+    `roleGuard` before-hook, `session.ended` after the provider delete) writes the evidence row only. The trigger of the
+    transaction that wrote the row derives the semantic type itself (`org.member.added|removed|role_changed`,
+    `org.invitation.created|cancelled`, `org.role.created|updated`, `session.ended`), so the one row does not depend on
+    which caller wrote it. Console-initiated writes keep their own semantic type from `writeAudit` in the writing transaction.
+  - **Amended for the contract class only.** `contract`-class rows (CONTRACT §9) go to different recipients and carry
+    per-subject versions, so they cannot be folded into the audit row. The budget is one audit-class row per audited
+    write plus one contract-class row per `(type, subject)` the write changes (membership, role, ceiling, re-parent, status,
+    session end, user deactivation), written by the same flush. Every other kind stays at one row.
 - Sequencer: one transaction per second while rows are waiting, otherwise idle (at most 1000 rows per
   batch, which sets an A1 throughput ceiling of about 1000 events per second; if sustained event rate
   approaches that ceiling, adjust cadence or batch size before scaling past it).

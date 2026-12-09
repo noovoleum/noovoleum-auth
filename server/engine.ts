@@ -316,7 +316,8 @@ async function revokeSession(actor: string, operatorSid: string, userId: string 
     return err(502, "end_failed")
   }
   // The provider delete performs network I/O and cannot join the ACL transaction, so the truthful success row follows it.
-  await writeAudit(pool, `user:${actor}`, "session.ended", detail)
+  // Evidence only: the delete's own transaction already staged the one session.ended outbox row (A1c).
+  await writeAudit(pool, `user:${actor}`, "session.ended", detail, undefined, false)
   // The body, not a Response: each route returns reply(…) itself, the success shape the route inventory checker reads.
   return { ok: true, failed: 0 }
 }

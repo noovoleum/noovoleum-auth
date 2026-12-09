@@ -7,7 +7,7 @@ import { APIError, getSessionFromCtx } from "better-auth/api"
 import { activeUser, actorCtx, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { migrateEngine } from "./engine-store.ts"
 import { ManifestError } from "./manifest-error.ts"
-import { migrateAudit, writeAudit, type AuditEvent } from "./audit-write.ts"
+import { FLUSH_OUTBOX_NOW, migrateAudit, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { migrateKeyRotationRequests } from "./key-rotation-requests.ts"
 
 type Perms = Record<string, string[]>
@@ -288,9 +288,12 @@ export async function migrate(backfillAudit = false) {
     end $$;
     revoke all on function public.noov_outbox_advance_cursor(text,text,bigint,uuid,bigint,uuid,integer,integer,bigint) from public;
 
+    -- p_retry_delay_ms: the retry gate opens that long after the DATABASE clock, so a skewed pod cannot park a cursor for hours;
+    -- null keeps the gate the cursor already has. (The timestamptz overload of A1b is replaced, not overloaded.)
+    drop function if exists public.noov_outbox_pin_batch(text,text,bigint,uuid,integer,integer,timestamptz,bigint);
     create or replace function noov_outbox_pin_batch(
       p_sink text, p_epoch text, p_expected_seq bigint, p_lease_token uuid,
-      p_lease_seconds integer, p_retry_count integer, p_next_retry_at timestamptz, p_pending_last_seq bigint
+      p_lease_seconds integer, p_retry_count integer, p_retry_delay_ms integer, p_pending_last_seq bigint
     ) returns boolean language plpgsql security definer
       set search_path = pg_catalog, public, pg_temp as $$
     declare cur public.outbox_cursor%rowtype;
@@ -307,12 +310,13 @@ export async function migrate(backfillAudit = false) {
             lease_expires_at = clock_timestamp() + make_interval(secs => p_lease_seconds),
             updated_at = clock_timestamp(),
             retry_count = coalesce(p_retry_count, cur.retry_count),
-            next_retry_at = p_next_retry_at,
+            next_retry_at = case when p_retry_delay_ms is null then cur.next_retry_at
+              else clock_timestamp() + make_interval(secs => p_retry_delay_ms / 1000.0) end,
             pending_last_seq = p_pending_last_seq
         where sink = p_sink and epoch = p_epoch;
       return true;
     end $$;
-    revoke all on function public.noov_outbox_pin_batch(text,text,bigint,uuid,integer,integer,timestamptz,bigint) from public;
+    revoke all on function public.noov_outbox_pin_batch(text,text,bigint,uuid,integer,integer,integer,bigint) from public;
 
     create or replace function noov_outbox_record_hold(p_sink text, p_epoch text, p_first_seq bigint, p_last_seq bigint, p_reason text)
       returns void language plpgsql security definer
@@ -436,16 +440,77 @@ const AUDITED: Record<string, "privileged" | "open"> = {
   passkey: "open",
 }
 const AUDIT_TRIGGERS = `
+  -- ALTER TABLE refuses while a deferred noov_outbox_flush event is pending on the table: flush what an earlier step of this
+  -- migration transaction queued, before the DDL below touches audit_event.
+  ${FLUSH_OUTBOX_NOW}
   create table if not exists audit_event (id bigserial primary key, at timestamptz not null default clock_timestamp(),
     tbl text not null, op text not null, actor text, operation text, row_id text);
   -- OIDC-PARITY C10: rows of one transaction share xact. Added without a default first, so pre-existing rows stay null
   -- (an ADD COLUMN default would stamp every old row with this migration's transaction id).
   alter table audit_event add column if not exists xact xid8;
   alter table audit_event alter column xact set default pg_current_xact_id();
+  -- AUTH-14 A1c (APPROVALS §8.5): ONE audit-class event_outbox row per audited write. Row triggers (noov_audit) and writeAudit
+  -- STAGE entries in the transaction-local setting noov.outbox_stage; the deferred constraint trigger noov_outbox_flush writes
+  -- them once, at commit. A semantic event staged by writeAudit in the same transaction claims the write: it is the audit-class
+  -- row (plus the first audit_event id) and the trigger's rows are dropped. Without one (Better Auth's own transactions,
+  -- operator SQL) each audited row change keeps its own row, derived by noov_audit into the same semantic type where the
+  -- caller's writeAudit runs outside the writing transaction (member, organizationRole, invitation, session). Never zero.
+  -- Contract-class rows stay a separate class (CONTRACT §9: other recipients, per-subject versions): one per (type, subject)
+  -- per transaction, carrying that transaction's final state.
+  create or replace function noov_stage(entry jsonb) returns void language plpgsql
+    set search_path = pg_catalog, public, pg_temp as $$
+  begin
+    -- ponytail: the stage is one JSON array rewritten per entry (quadratic in the row changes of one transaction); fine at the
+    -- tens of rows a console write touches, move to a temp table if a bulk writer appears.
+    perform set_config('noov.outbox_stage',
+      (coalesce(nullif(current_setting('noov.outbox_stage', true), ''), '[]')::jsonb || jsonb_build_array(entry))::text, true);
+  end $$;
+  create or replace function noov_outbox_flush() returns trigger language plpgsql
+    set search_path = pg_catalog, public, pg_temp as $$
+  declare st jsonb; entry jsonb; first_audit bigint; ver bigint; claimed boolean; typed boolean;
+  begin
+    -- Fires once per audit_event / acl_audit row inserted: the first call at commit flushes, the rest find an empty stage.
+    st := coalesce(nullif(current_setting('noov.outbox_stage', true), ''), '[]')::jsonb;
+    if jsonb_array_length(st) = 0 then return null; end if;
+    perform set_config('noov.outbox_stage', '', true);
+    -- CONTRACT §9 versions are per subject, not positions in the global commit sequence. The subject-scoped transaction lock
+    -- orders competing writers (taken in subject order, so two writers cannot deadlock on it); after it is acquired every
+    -- earlier writer has committed or rolled back.
+    for entry in select l.v from (
+        select distinct on (t.v->>'t', t.v->>'s') t.v from jsonb_array_elements(st) with ordinality as t(v, n)
+        where t.v->>'k' = 'contract' order by t.v->>'t', t.v->>'s', t.n desc) l order by l.v->>'s', l.v->>'t' loop
+      perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(entry->>'s', 0));
+      select coalesce(max(pending.subject_version), 0) + 1 into ver
+        from public.event_outbox pending where pending.class = 'contract' and pending.subject = entry->>'s';
+      insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
+        values ('contract', entry->>'t', 1, entry->>'s', ver,
+          array(select o.org from jsonb_array_elements_text(entry->'p') with ordinality as o(org, i) order by o.i), entry->'d');
+    end loop;
+    select min((x.v->>'a')::bigint) into first_audit from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'audit';
+    claimed := exists (select 1 from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'semantic');
+    typed := exists (select 1 from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'audit' and x.v ? 'x');
+    -- A semantic event claims the write. Otherwise the typed rows noov_audit derived claim it (accept-invitation also updates
+    -- the invitation row: one logical write, one row), and with neither, the raw row changes stand. Rows identical but for their
+    -- audit_event_id are one event (a bulk statement or a catalog seed is one write per row identity, not per row).
+    insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
+      select 'audit', w.v->>'t', 1, w.v->>'s', 1,
+        array(select o.org from jsonb_array_elements_text(w.v->'p') with ordinality as o(org, i) order by o.i),
+        case when w.v->>'k' = 'semantic' and first_audit is not null then (w.v->'d') || jsonb_build_object('audit_event_id', first_audit) else w.v->'d' end
+      from (
+        select s1.v, s1.n from jsonb_array_elements(st) with ordinality as s1(v, n) where s1.v->>'k' = 'semantic'
+        union all
+        select u.v, u.n from (
+          select distinct on (s2.v->>'t', s2.v->>'s', (s2.v->'d') - 'audit_event_id') s2.v, s2.n
+          from jsonb_array_elements(st) with ordinality as s2(v, n)
+          where s2.v->>'k' = 'audit' and not claimed and (s2.v ? 'x' or not typed)
+          order by s2.v->>'t', s2.v->>'s', (s2.v->'d') - 'audit_event_id', s2.n) u
+      ) w order by w.n;
+    return null;
+  end $$;
   create or replace function noov_audit() returns trigger language plpgsql as $$
   declare a text := coalesce(current_setting('noov.actor', true), '');
   declare j jsonb; rid text; audit_id bigint; subj text; opath text[]; orgref text;
-  declare ctype text; csubject text; cdata jsonb; cversion bigint; perms jsonb;
+  declare ctype text; csubject text; cdata jsonb; perms jsonb; otype text; odata jsonb; op text;
   begin
     if a = '' and TG_ARGV[0] = 'privileged' then raise exception 'unattributed write to %', TG_TABLE_NAME; end if;
     j := case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end;
@@ -466,9 +531,37 @@ const AUDIT_TRIGGERS = `
       when TG_TABLE_NAME = 'organization' and TG_OP = 'DELETE' and nullif(j->>'parentId', '') is not null
         then public.noov_org_path(j->>'parentId') || orgref -- the row is gone: keep its ancestors
       when nullif(orgref, '') is not null then public.noov_org_path(orgref) else '{}'::text[] end;
-    insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
-      values ('audit', 'audit.' || TG_TABLE_NAME || '.' || lower(TG_OP), 1, subj, 1, opath,
-        jsonb_build_object('table', TG_TABLE_NAME, 'operation', lower(TG_OP), 'row_id', rid, 'audit_event_id', audit_id));
+
+    -- Better Auth writes member, role, invitation and session rows in its own transaction, so the writeAudit its hooks make
+    -- (on the pool, outbox=false) cannot claim them. Those rows get their semantic type here, from the row change itself;
+    -- a writeAudit in the SAME transaction (the engine, the CLI) claims the write instead and replaces this row.
+    otype := null; odata := null; op := coalesce(current_setting('noov.op', true), '');
+    if TG_TABLE_NAME = 'member' then
+      if TG_OP = 'INSERT' then otype := 'org.member.added';
+      elsif TG_OP = 'DELETE' then otype := 'org.member.removed';
+      elsif (to_jsonb(OLD)->>'role') is distinct from (j->>'role') then otype := 'org.member.role_changed'; end if;
+      if otype is not null then
+        odata := jsonb_build_object('org_id', orgref, 'user_id', j->>'userId', 'role', j->>'role');
+        if otype = 'org.member.role_changed' then odata := odata || jsonb_build_object('previous_role', to_jsonb(OLD)->>'role');
+        elsif otype = 'org.member.added' and op ~ '/organization/accept-invitation$' then odata := odata || jsonb_build_object('via', 'invitation');
+        elsif otype = 'org.member.removed' and op ~ '/organization/leave$' then odata := odata || jsonb_build_object('via', 'leave'); end if;
+      end if;
+    elsif TG_TABLE_NAME = 'organizationRole' and TG_OP in ('INSERT', 'UPDATE') then
+      otype := case TG_OP when 'INSERT' then 'org.role.created' else 'org.role.updated' end;
+      odata := jsonb_build_object('org_id', orgref, 'role', j->>'role', 'permission', coalesce(nullif(j->>'permission', '')::jsonb, '{}'::jsonb));
+    elsif TG_TABLE_NAME = 'invitation' then
+      if TG_OP = 'INSERT' then otype := 'org.invitation.created';
+      elsif TG_OP = 'UPDATE' and (to_jsonb(OLD)->>'status') is distinct from 'canceled' and j->>'status' = 'canceled' then otype := 'org.invitation.cancelled'; end if;
+      if otype is not null then odata := jsonb_build_object('org_id', orgref, 'role', j->>'role'); end if;
+    elsif TG_TABLE_NAME = 'session' and TG_OP = 'DELETE' then
+      otype := 'session.ended';
+      odata := jsonb_build_object('session_id', rid, 'user_id', j->>'userId');
+    end if;
+    perform public.noov_stage(jsonb_build_object('k', 'audit', 'a', audit_id, 't', coalesce(otype, 'audit.' || TG_TABLE_NAME || '.' || lower(TG_OP)),
+      's', subj, 'p', to_jsonb(opath),
+      'd', coalesce(odata || jsonb_build_object('audit_event_id', audit_id),
+        jsonb_build_object('table', TG_TABLE_NAME, 'operation', lower(TG_OP), 'row_id', rid, 'audit_event_id', audit_id))) ||
+      case when otype is null then '{}'::jsonb else '{"x": true}'::jsonb end);
 
     -- CONTRACT §9 contract-class events are hints produced by the same row transaction. Delivery and recipient
     -- filtering are sink concerns; the row carries only ids and authorization-shaped data, never row content.
@@ -510,17 +603,14 @@ const AUDIT_TRIGGERS = `
     end if;
 
     if ctype is not null then
-      -- CONTRACT §9 versions are per subject, not positions in the global commit sequence. The subject-scoped
-      -- transaction lock orders competing writers; after it is acquired every earlier writer has committed or rolled back.
-      perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(csubject, 0));
-      select coalesce(max(pending.subject_version), 0) + 1 into cversion
-        from public.event_outbox pending
-        where pending.class = 'contract' and pending.subject = csubject;
-      insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
-        values ('contract', ctype, 1, csubject, cversion, opath, cdata);
+      perform public.noov_stage(jsonb_build_object('k', 'contract', 't', ctype, 's', csubject, 'p', to_jsonb(opath), 'd', cdata));
     end if;
     return null;
   end $$;
+  drop trigger if exists noov_outbox_flush on audit_event;
+  create constraint trigger noov_outbox_flush after insert on audit_event deferrable initially deferred for each row execute function noov_outbox_flush();
+  drop trigger if exists noov_outbox_flush on acl_audit;
+  create constraint trigger noov_outbox_flush after insert on acl_audit deferrable initially deferred for each row execute function noov_outbox_flush();
   -- m4: user.role / banned are the root privileges; their changes must be attributed.
   create or replace function noov_user_priv() returns trigger language plpgsql as $$
   begin
@@ -563,7 +653,7 @@ export async function grantRuntime(c: Reader = pool) {
     grant select on outbox_counter, outbox_cursor, outbox_sink_hold, outbox_storage_reserve to ${role};
     grant execute on function noov_outbox_assign_seq(integer) to ${role};
     grant execute on function noov_outbox_advance_cursor(text,text,bigint,uuid,bigint,uuid,integer,integer,bigint) to ${role};
-    grant execute on function noov_outbox_pin_batch(text,text,bigint,uuid,integer,integer,timestamptz,bigint) to ${role};
+    grant execute on function noov_outbox_pin_batch(text,text,bigint,uuid,integer,integer,integer,bigint) to ${role};
     grant execute on function noov_outbox_record_hold(text,text,bigint,bigint,text) to ${role};
     grant execute on function noov_outbox_reconcile_hold(text,text,bigint,bigint) to ${role};
     grant execute on function noov_outbox_reserve_storage(bigint) to ${role};
@@ -822,9 +912,11 @@ export async function roleGuard(ctx: any) {
     role = row?.role
   }
   if (typeof role !== "string" || !role) return
+  // Evidence only (outbox=false): this before-hook runs on `pool`, outside the transaction Better Auth writes the role in, and the
+  // write may still fail. The organizationRole trigger stages the one org.role.created/updated outbox row when the row lands.
   await writeAudit(pool, session ? `user:${session.user.id}` : "unknown", ctx.path === "/organization/create-role" ? "role.create" : "role.update", {
     orgId, role, permission: perm,
-  }, session ? { userId: session.user.id, email: session.user.email } : undefined)
+  }, session ? { userId: session.user.id, email: session.user.email } : undefined, false)
 }
 
 /** Tenant owner/admin of an eligible, non-platform org. Platform-org authority is platform_* roles only. */

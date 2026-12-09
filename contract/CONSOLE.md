@@ -239,7 +239,10 @@ Auth, oauth-provider or `/v1` route has no mapping.
   live in their own separate tables (`revoke all` from `APP_DB_ROLE`, with `SELECT` only where a read
   is named, and all mutations through migration-owned `SECURITY DEFINER` functions).
 - **Sequence (N13, amended by `APPROVALS.md` §8.1).** Producers insert into `event_outbox` with `seq`
-  null in the same transaction as the change (`event_outbox` has `event_id` and no `id`). A single
+  null in the same transaction as the change (`event_outbox` has `event_id` and no `id`). One audited
+  write adds exactly one audit-class row, written once at commit by `noov_outbox_flush`, which merges the
+  semantic event and the row-trigger identifiers (`audit_event_id`), plus one contract-class row per
+  `(type, subject)` it changes (`APPROVALS.md` §8.5). A single
   commit-safe sequencer running on the writable primary calls the migration-owned `SECURITY DEFINER`
   function `noov_outbox_assign_seq`, which takes a transaction-level advisory lock, reads committed
   unsequenced rows with a fresh snapshot (bounded batches ordered by `at, event_id`), and assigns
@@ -262,7 +265,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
   `OUTBOX_WORKER` defaults to `on`; `off` is a proof/development control that stops the in-process
   sequencer and per-sink loops so tests can invoke single passes explicitly.
   Consumers read `seq > cursor`, pin a retry batch's upper `seq` in `pending_last_seq` until it is
-  acknowledged or held, ack only a contiguous prefix, and advance their `(epoch, seq)` cursor with
+  acknowledged or reconciled, ack only a contiguous prefix, and advance their `(epoch, seq)` cursor with
   compare-and-set on both previous cursor and lease token. Retryable OTLP failures write `retry_count`
   and `next_retry_at`; the next pass inside that window sends nothing. Backoff is exponential with
   jitter, capped at 10 seconds, and any timing combination whose worst-case pass can exceed half of

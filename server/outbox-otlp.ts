@@ -234,10 +234,11 @@ export async function runOtlpSinkOnce(database: Connectable = pool, options: Otl
       )
       return result.rows[0]?.ok === true
     }
-    const pin = async (client: pg.PoolClient, retries: number, nextRetryAt: Date | null, pendingLastSeq: number) => {
+    // retryDelayMs: the gate opens that long after the DATABASE clock (clock_timestamp() inside noov_outbox_pin_batch); null keeps it as is.
+    const pin = async (client: pg.PoolClient, retries: number, retryDelayMs: number | null, pendingLastSeq: number) => {
       const result = await client.query<{ ok: boolean }>(
-        `select noov_outbox_pin_batch($1,$2,$3::bigint,$4::uuid,$5,$6::integer,$7::timestamptz,$8::bigint) ok`,
-        [sink, epoch, state.cursor, leaseToken, leaseSeconds, retries, nextRetryAt, pendingLastSeq],
+        `select noov_outbox_pin_batch($1,$2,$3::bigint,$4::uuid,$5,$6::integer,$7::integer,$8::bigint) ok`,
+        [sink, epoch, state.cursor, leaseToken, leaseSeconds, retries, retryDelayMs, pendingLastSeq],
       )
       return result.rows[0]?.ok === true
     }
@@ -288,7 +289,7 @@ export async function runOtlpSinkOnce(database: Connectable = pool, options: Otl
             [state.cursor, limit])).rows
           if (phase.events.length) {
             state.pendingLastSeq = Number(phase.events.at(-1)!.seq)
-            if (!await pin(client, state.retryCount, state.nextRetryAt, state.pendingLastSeq)) {
+            if (!await pin(client, state.retryCount, null, state.pendingLastSeq)) {
               phase.lease = false
               phase.events = []
               return phase
@@ -332,12 +333,11 @@ export async function runOtlpSinkOnce(database: Connectable = pool, options: Otl
     }
     const finishRetry = async (failedAttempts: number) => {
       const retryCount = state.retryCount + Math.max(1, failedAttempts)
-      const nextRetryAt = new Date(Date.now() + retryDelay(retryCount, baseDelayMs))
       const client = await database.connect()
       try {
-        if (!await pin(client, retryCount, nextRetryAt, state.pendingLastSeq!)) return false
+        // The deadline is the database's clock plus this delay (noov_outbox_pin_batch), never the pod's.
+        if (!await pin(client, retryCount, Math.ceil(retryDelay(retryCount, baseDelayMs)), state.pendingLastSeq!)) return false
         state.retryCount = retryCount
-        state.nextRetryAt = nextRetryAt
         return true
       } finally { client.release() }
     }

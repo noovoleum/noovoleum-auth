@@ -16,7 +16,7 @@ test("audit writer drops unknown fields and fails closed on unknown event names"
     expect(calls).toEqual([[
       JSON.stringify([{ slot: "detail", pii: { email: "devi@nusantara.test" }, user_id: "two" }]),
       "user:one", "member.role", JSON.stringify({ orgId: "nusantara", userId: "two", role: "owner", previousRole: "member" }), null,
-      "audit", "org.member.role_changed", 1, "org:nusantara", 1, ["nusantara"],
+      true, "org.member.role_changed", "org:nusantara", ["nusantara"],
       JSON.stringify({ org_id: "nusantara", user_id: "two", role: "owner", previous_role: "member" }),
     ]])
     const unknown = "unknown-devi@nusantara.test" as AuditEvent
@@ -24,7 +24,7 @@ test("audit writer drops unknown fields and fails closed on unknown event names"
     expect(calls).toHaveLength(1)
     process.env.NODE_ENV = "production"
     await writeAudit(db, "user:one", unknown, { email: "devi@nusantara.test" })
-    expect(calls[1]).toEqual(["[]", "user:one", "audit.unknown", "{}", null, "audit", "audit.unknown", 1, "system:auth", 1, [], "{}"])
+    expect(calls[1]).toEqual(["[]", "user:one", "audit.unknown", "{}", null, true, "audit.unknown", "system:auth", [], "{}"])
   } finally {
     if (env === undefined) delete process.env.NODE_ENV
     else process.env.NODE_ENV = env
@@ -137,7 +137,7 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
   expect(calls).toEqual([[
     "[]", "system:cli", "audit.pii_erased",
     JSON.stringify({ scope: "unlinked_email", auditIds: ["9", "42", "100"], rows: 4 }), null,
-    "audit", "audit.pii_erased", 1, "system:auth", 1, [],
+    true, "audit.pii_erased", "system:auth", [],
     JSON.stringify({ scope: "unlinked_email", audit_ids: ["9", "42", "100"], rows: 4 }),
   ]])
   // Capping: more than 1000 distinct audit IDs sets truncated: true and bounds auditIds.
@@ -167,7 +167,7 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
   expect(stripCalls).toEqual([[
     "[]", "system:cli", "audit.pii_erased",
     JSON.stringify({ scope: "unlinked_email", auditIds: ["12"], rows: 1 }), null,
-    "audit", "audit.pii_erased", 1, "system:auth", 1, [],
+    true, "audit.pii_erased", "system:auth", [],
     JSON.stringify({ scope: "unlinked_email", audit_ids: ["12"], rows: 1 }),
   ]])
 })
@@ -187,8 +187,8 @@ test("app.audience keeps HTTPS URLs with @ in path and drops emails or userinfo 
   })
   const kept = { app: "partner-portal", before: "https://api.example/v1/users/@me", after: "https://api.example/v2/users/@me" }
   expect(calls).toEqual([
-    ["[]", "user:one", "app.audience", JSON.stringify(kept), null, "audit", "app.audience", 1, "app:partner-portal", 1, [], JSON.stringify(kept)],
-    ["[]", "user:one", "app.audience", JSON.stringify({ app: "partner-portal" }), null, "audit", "app.audience", 1, "app:partner-portal", 1, [], JSON.stringify({ app: "partner-portal" })],
+    ["[]", "user:one", "app.audience", JSON.stringify(kept), null, true, "app.audience", "app:partner-portal", [], JSON.stringify(kept)],
+    ["[]", "user:one", "app.audience", JSON.stringify({ app: "partner-portal" }), null, true, "app.audience", "app:partner-portal", [], JSON.stringify({ app: "partner-portal" })],
   ])
 })
 
