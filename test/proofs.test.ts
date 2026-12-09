@@ -11982,6 +11982,74 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
       "org.member.removed", { org_id: org.id, user_id: leaverId, via: "leave" })
   }, 120_000)
 
+  test("accept-invitation is two provider transactions: the invitation row, then the member row", async () => {
+    const org = await newOrg("accept")
+    const ownerJar = await signIn(A_HOST, owner)
+    const email = `f7r-accept-${tag}@agrinas.test`
+    const userId = await cli("user", email, "F7 Accept")
+    const inviteeJar = await signIn(A_HOST, email)
+    const invited = await nativePost(ownerJar, "invite-member", { organizationId: org.id, email, role: "member" })
+    expect(invited.status).toBe(200)
+    const invitationId = (await invited.json()).id as string
+    const rows = await added("accept-invitation", () => forOrg(org.id), async () =>
+      expect((await nativePost(inviteeJar, "accept-invitation", { invitationId })).status).toBe(200))
+    expect(rows.map((r) => r.type)).toEqual(["audit.invitation.update", "org.member.added"])
+    expect(rows[0]!.data).toMatchObject({ table: "invitation", operation: "update", row_id: invitationId })
+    expect(rows[1]!.data).toMatchObject({ org_id: org.id, user_id: userId, role: "member", via: "invitation" })
+  }, 120_000)
+
+  test("a typed member row does not suppress another table's raw row in the same transaction", async () => {
+    const org = await newOrg("mixed")
+    const email = `f7r-mixed-${tag}@agrinas.test`
+    const userId = await cli("user", email, "F7 Mixed")
+    const rows = await added("sql.mixed-typed-member-organization", () => forOrg(org.id), async () => {
+      const c = await db.connect()
+      try {
+        await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+        await c.query(`update organization set name=name||'!' where id=$1`, [org.id])
+        await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now())`, [randomUUID(), org.id, userId])
+        await c.query("commit")
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    })
+    expect(rows.map((r) => r.type).sort()).toEqual(["audit.organization.update", "org.member.added"])
+    expect(rows.find((r) => r.type === "audit.organization.update")!.data).toMatchObject({ table: "organization", operation: "update", row_id: org.id })
+    expect(rows.find((r) => r.type === "org.member.added")!.data).toMatchObject({ org_id: org.id, user_id: userId, role: "member" })
+  }, 60_000)
+
+  test("FLUSH_OUTBOX_NOW fires a pending flush before audit_event DDL", async () => {
+    const { FLUSH_OUTBOX_NOW } = await import("../server/audit-write.ts")
+    const org = await newOrg("flushguard")
+    try {
+      const rows = await added("sql.flush-outbox-now", () => forOrg(org.id), async () => {
+        const c = await db.connect()
+        try {
+          await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+          await c.query(`update organization set name=name||'!' where id=$1`, [org.id])
+          await c.query(FLUSH_OUTBOX_NOW)
+          await c.query(`alter table audit_event add column if not exists f7r_flush_probe integer`)
+          await c.query("commit")
+        } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+      })
+      expect(rows.map((r) => r.type)).toEqual(["audit.organization.update"])
+    } finally { await db.query(`alter table audit_event drop column if exists f7r_flush_probe`).catch(() => {}) }
+  }, 60_000)
+
+  test("a null staged org path cannot fail the business write at commit", async () => {
+    const org = await newOrg("nullpath")
+    const rows = await added("sql.null-org-path", () => forOrg(org.id), async () => {
+      const c = await db.connect()
+      try {
+        await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+        const audit = (await c.query<{ id: string }>(`insert into audit_event(tbl,op,actor,operation,row_id) values('organization','UPDATE','test:f7','null-path',$1) returning id::text`, [org.id])).rows[0]!.id
+        await c.query(`select public.noov_stage(jsonb_build_object('k','audit','a',$1::bigint,'t','audit.organization.update','s',$2::text,
+          'p',to_jsonb(null::text[]),'d',jsonb_build_object('table','organization','operation','update','row_id',$3::text,'audit_event_id',$1::bigint)))`, [audit, `org:${org.id}`, org.id])
+        await c.query("commit")
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    })
+    expect(rows.map((r) => r.type)).toEqual(["audit.organization.update"])
+    expect(rows[0]!.data).toMatchObject({ table: "organization", operation: "update", row_id: org.id })
+  }, 30_000)
+
   test("org role create and update (roleGuard runs on pool before the write): one row each", async () => {
     const org = await newOrg("role")
     await cli("ceiling", org.slug, JSON.stringify({ "nexus:box": ["read"] }))
@@ -12182,6 +12250,18 @@ describe("f7 one row per write: PR 103 review carry-overs", () => {
     const [gate] = await q<{ seconds: number }>(`select extract(epoch from next_retry_at - clock_timestamp())::float8 seconds from outbox_cursor where sink=$1 and epoch='1'`, [sink])
     expect(gate!.seconds).toBeGreaterThan(0)
     expect(gate!.seconds).toBeLessThanOrEqual(10.5)
+  }, 30_000)
+
+  test("the previous build's timestamptz pin_batch overload still pins through the database clock", async () => {
+    await flush()
+    const head = Number((await q<{ seq: string | null }>(`select max(seq)::text seq from event_outbox`))[0]!.seq ?? 0)
+    const sink = `f7r-pin-shim-${randomBytes(4).toString("hex")}`, lease = randomUUID()
+    await q(`select noov_outbox_advance_cursor($1,'1',0::bigint,$2::uuid,$3::bigint,$4::uuid,60,null,null)`, [sink, lease, head, lease])
+    const [pinned] = await q<{ ok: boolean }>(`select noov_outbox_pin_batch($1,'1',$2::bigint,$3::uuid,60,2,(clock_timestamp()+interval '3 seconds')::timestamptz,$4::bigint) ok`, [sink, head, lease, head + 1])
+    expect(pinned!.ok).toBe(true)
+    const [gate] = await q<{ seconds: number }>(`select extract(epoch from next_retry_at - clock_timestamp())::float8 seconds from outbox_cursor where sink=$1 and epoch='1'`, [sink])
+    expect(gate!.seconds).toBeGreaterThan(0)
+    expect(gate!.seconds).toBeLessThanOrEqual(3.5)
   }, 30_000)
 
   test("CONSOLE §4.4 says the pin lasts until it is acknowledged or reconciled", async () => {
