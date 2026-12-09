@@ -12021,6 +12021,8 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
     const org = await newOrg("sametable")
     const ua = await cli("user", `f7r-st-a-${tag}@agrinas.test`, "F7 Same Table A")
     const ub = await cli("user", `f7r-st-b-${tag}@agrinas.test`, "F7 Same Table B")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now())`, [randomUUID(), org.id, ua])
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now())`, [randomUUID(), org.id, ub])
     const rows = await added("sql.same-table-typed-raw", () => forOrg(org.id), async () => {
       const c = await db.connect()
       try {
