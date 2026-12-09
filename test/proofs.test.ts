@@ -10280,7 +10280,8 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     const functions = await q<{ proname: string; executable: boolean; definer: boolean; config: string[] | null }>(
       `select p.proname, has_function_privilege($1,p.oid,'EXECUTE') executable, p.prosecdef definer, p.proconfig config
        from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and p.proname=any($2::text[]) order by p.proname`, [APP_ROLE, names])
-    expect(functions.map((f) => f.proname)).toEqual([...names].sort())
+    expect([...new Set(functions.map((f) => f.proname))].sort()).toEqual([...names].sort())
+    expect(functions.filter((f) => f.proname === "noov_outbox_pin_batch")).toHaveLength(2) // one-release timestamptz rollout shim
     for (const f of functions) {
       expect(f.executable).toBe(true)
       expect(f.definer).toBe(true)

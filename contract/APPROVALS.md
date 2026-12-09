@@ -779,6 +779,8 @@ Rules enforced by this table:
     transaction that wrote the row derives the semantic type itself (`org.member.added|removed|role_changed`,
     `org.invitation.created|cancelled`, `org.role.created|updated`, `session.ended`), so the one row does not depend on
     which caller wrote it. Console-initiated writes keep their own semantic type from `writeAudit` in the writing transaction.
+    `accept-invitation` and `cli org` are two provider transactions and yield two rows: the invitation/organization row,
+    then the member row. The derived `session.ended` carries ids only; `apps` stays in `acl_audit`.
   - **Amended for the contract class only.** `contract`-class rows (CONTRACT §9) go to different recipients and carry
     per-subject versions, so they cannot be folded into the audit row. The budget is one audit-class row per audited
     write plus one contract-class row per `(type, subject)` the write changes (membership, role, ceiling, re-parent, status,

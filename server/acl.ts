@@ -289,8 +289,8 @@ export async function migrate(backfillAudit = false) {
     revoke all on function public.noov_outbox_advance_cursor(text,text,bigint,uuid,bigint,uuid,integer,integer,bigint) from public;
 
     -- p_retry_delay_ms: the retry gate opens that long after the DATABASE clock, so a skewed pod cannot park a cursor for hours;
-    -- null keeps the gate the cursor already has. (The timestamptz overload of A1b is replaced, not overloaded.)
-    drop function if exists public.noov_outbox_pin_batch(text,text,bigint,uuid,integer,integer,timestamptz,bigint);
+    -- null keeps the gate the cursor already has. The timestamptz overload below is a one-release compatibility shim for
+    -- pods still running the previous build during the rollout window; drop it after one release.
     create or replace function noov_outbox_pin_batch(
       p_sink text, p_epoch text, p_expected_seq bigint, p_lease_token uuid,
       p_lease_seconds integer, p_retry_count integer, p_retry_delay_ms integer, p_pending_last_seq bigint
@@ -317,6 +317,21 @@ export async function migrate(backfillAudit = false) {
       return true;
     end $$;
     revoke all on function public.noov_outbox_pin_batch(text,text,bigint,uuid,integer,integer,integer,bigint) from public;
+
+    -- Rollout compatibility only (drop after one release): the previous build passes an absolute deadline. Convert it to
+    -- a delay against this database's clock and delegate, so the new function remains the only writer of next_retry_at.
+    create or replace function noov_outbox_pin_batch(
+      p_sink text, p_epoch text, p_expected_seq bigint, p_lease_token uuid,
+      p_lease_seconds integer, p_retry_count integer, p_next_retry_at timestamptz, p_pending_last_seq bigint
+    ) returns boolean language plpgsql security definer
+      set search_path = pg_catalog, public, pg_temp as $$
+    begin
+      return public.noov_outbox_pin_batch(p_sink, p_epoch, p_expected_seq, p_lease_token, p_lease_seconds, p_retry_count,
+        case when p_next_retry_at is null then null
+          else ceil(extract(epoch from (p_next_retry_at - clock_timestamp())) * 1000)::integer end,
+        p_pending_last_seq);
+    end $$;
+    revoke all on function public.noov_outbox_pin_batch(text,text,bigint,uuid,integer,integer,timestamptz,bigint) from public;
 
     create or replace function noov_outbox_record_hold(p_sink text, p_epoch text, p_first_seq bigint, p_last_seq bigint, p_reason text)
       returns void language plpgsql security definer
@@ -467,7 +482,7 @@ const AUDIT_TRIGGERS = `
   end $$;
   create or replace function noov_outbox_flush() returns trigger language plpgsql
     set search_path = pg_catalog, public, pg_temp as $$
-  declare st jsonb; entry jsonb; first_audit bigint; ver bigint; claimed boolean; typed boolean;
+  declare st jsonb; entry jsonb; first_audit bigint; ver bigint; claimed boolean;
   begin
     -- Fires once per audit_event / acl_audit row inserted: the first call at commit flushes, the rest find an empty stage.
     st := coalesce(nullif(current_setting('noov.outbox_stage', true), ''), '[]')::jsonb;
@@ -484,17 +499,18 @@ const AUDIT_TRIGGERS = `
         from public.event_outbox pending where pending.class = 'contract' and pending.subject = entry->>'s';
       insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
         values ('contract', entry->>'t', 1, entry->>'s', ver,
-          array(select o.org from jsonb_array_elements_text(entry->'p') with ordinality as o(org, i) order by o.i), entry->'d');
+          array(select o.org from jsonb_array_elements_text(coalesce(nullif(entry->'p', 'null'::jsonb), '[]'::jsonb)) with ordinality as o(org, i) order by o.i), entry->'d');
     end loop;
+    -- Today's writers stage at most one semantic row per transaction, so the transaction-wide minimum identifies that row's write.
+    -- If a multi-semantic writer appears, attach the per-entry audit id instead of this shared first_audit.
     select min((x.v->>'a')::bigint) into first_audit from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'audit';
     claimed := exists (select 1 from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'semantic');
-    typed := exists (select 1 from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'audit' and x.v ? 'x');
-    -- A semantic event claims the write. Otherwise the typed rows noov_audit derived claim it (accept-invitation also updates
-    -- the invitation row: one logical write, one row), and with neither, the raw row changes stand. Rows identical but for their
-    -- audit_event_id are one event (a bulk statement or a catalog seed is one write per row identity, not per row).
+    -- A semantic event claims the write. Otherwise a typed row noov_audit derived claims only its own table's raw rows;
+    -- raw rows of other audited tables in the same transaction still stand. Rows identical but for their audit_event_id
+    -- are one event (a bulk statement or a catalog seed is one write per row identity, not per row).
     insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
       select 'audit', w.v->>'t', 1, w.v->>'s', 1,
-        array(select o.org from jsonb_array_elements_text(w.v->'p') with ordinality as o(org, i) order by o.i),
+        array(select o.org from jsonb_array_elements_text(coalesce(nullif(w.v->'p', 'null'::jsonb), '[]'::jsonb)) with ordinality as o(org, i) order by o.i),
         case when w.v->>'k' = 'semantic' and first_audit is not null then (w.v->'d') || jsonb_build_object('audit_event_id', first_audit) else w.v->'d' end
       from (
         select s1.v, s1.n from jsonb_array_elements(st) with ordinality as s1(v, n) where s1.v->>'k' = 'semantic'
@@ -502,7 +518,9 @@ const AUDIT_TRIGGERS = `
         select u.v, u.n from (
           select distinct on (s2.v->>'t', s2.v->>'s', (s2.v->'d') - 'audit_event_id') s2.v, s2.n
           from jsonb_array_elements(st) with ordinality as s2(v, n)
-          where s2.v->>'k' = 'audit' and not claimed and (s2.v ? 'x' or not typed)
+          where s2.v->>'k' = 'audit' and not claimed and (s2.v ? 'x' or not exists (
+            select 1 from jsonb_array_elements(st) as typed_in_table(v)
+            where typed_in_table.v->>'k' = 'audit' and typed_in_table.v ? 'x' and typed_in_table.v->>'tbl' = s2.v->>'tbl'))
           order by s2.v->>'t', s2.v->>'s', (s2.v->'d') - 'audit_event_id', s2.n) u
       ) w order by w.n;
     return null;
@@ -557,7 +575,7 @@ const AUDIT_TRIGGERS = `
       otype := 'session.ended';
       odata := jsonb_build_object('session_id', rid, 'user_id', j->>'userId');
     end if;
-    perform public.noov_stage(jsonb_build_object('k', 'audit', 'a', audit_id, 't', coalesce(otype, 'audit.' || TG_TABLE_NAME || '.' || lower(TG_OP)),
+    perform public.noov_stage(jsonb_build_object('k', 'audit', 'tbl', TG_TABLE_NAME, 'a', audit_id, 't', coalesce(otype, 'audit.' || TG_TABLE_NAME || '.' || lower(TG_OP)),
       's', subj, 'p', to_jsonb(opath),
       'd', coalesce(odata || jsonb_build_object('audit_event_id', audit_id),
         jsonb_build_object('table', TG_TABLE_NAME, 'operation', lower(TG_OP), 'row_id', rid, 'audit_event_id', audit_id))) ||
@@ -654,6 +672,7 @@ export async function grantRuntime(c: Reader = pool) {
     grant execute on function noov_outbox_assign_seq(integer) to ${role};
     grant execute on function noov_outbox_advance_cursor(text,text,bigint,uuid,bigint,uuid,integer,integer,bigint) to ${role};
     grant execute on function noov_outbox_pin_batch(text,text,bigint,uuid,integer,integer,integer,bigint) to ${role};
+    grant execute on function noov_outbox_pin_batch(text,text,bigint,uuid,integer,integer,timestamptz,bigint) to ${role};
     grant execute on function noov_outbox_record_hold(text,text,bigint,bigint,text) to ${role};
     grant execute on function noov_outbox_reconcile_hold(text,text,bigint,bigint) to ${role};
     grant execute on function noov_outbox_reserve_storage(bigint) to ${role};
