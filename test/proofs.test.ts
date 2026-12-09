@@ -12033,7 +12033,7 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
       } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
     })
     expect(rows.map((r) => r.type).sort()).toEqual(["audit.member.update", "org.member.role_changed"])
-    const b = (await q<{ id: string }>(`select id from member where "userId"=$1 and "organizationId"=$2`, [ub, org.id])).rows[0]!.id
+    const b = (await q<{ id: string }>(`select id from member where "userId"=$1 and "organizationId"=$2`, [ub, org.id]))[0]!.id
     expect(rows.find((r) => r.type === "audit.member.update")!.data).toMatchObject({ table: "member", operation: "update", row_id: b })
   }, 60_000)
 
