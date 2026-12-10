@@ -658,16 +658,20 @@ IP or raw manifest in any normalized row) and archive readback first. Exports fo
 named source:
 | Detection | Source |
 |---|---|
-| Failed sign-in burst (per account, per client IP) | A Better Auth `after` hook ([server/guards.ts:653–674](../server/guards.ts#L653-L674)) on handled sign-in failures writes `auth.login.failed`. Rejections that happen before dispatch (rate limit, malformed request) have no observer on the pinned stack, so they are **deferred** too. Client IP is used only where `CLIENT_IP_HEADER` ([server/auth.ts:275](../server/auth.ts#L275)) is configured and the ingress check of §12 A1 passed. |
+| Failed sign-in burst (per account, per client IP) | A Better Auth `after` hook ([server/guards.ts:653–674](../server/guards.ts#L653-L674)) on the provider's handled sign-in failures, and the inactive-account refusal in the `before` hook (a thrown `before` hook never reaches an `after` hook), each write `auth.login.failed`: the user id on the evidence row, the submitted address and IP only in the erasable sidecar. A burst is 6 or more such rows for one account from one client address inside 5 minutes. Rejections that happen before dispatch (rate limit, malformed request) have no observer on the pinned stack, so they are **deferred** too. Client IP is used only where `CLIENT_IP_HEADER` ([server/auth.ts:275](../server/auth.ts#L275)) is configured and the ingress check of §12 A1 passed. |
 | Refresh-token reuse | **Deferred.** The pinned oauth-provider returns the same `invalid_grant` for terminal reuse as for other failures and exposes no callback. It needs an upstream hook or an observer at that branch before it can ship. |
 | Platform role granted / ceiling widened | Existing `platform.staff.roles_updated` and `org.ceiling.updated` outbox rows; the detector diffs `previous_roles`/`roles` and the previous ceiling event for the same subject rather than adding a parallel write |
 | Approval abuse: request volume per requester, resubmission after deny | **Deferred to A2** with the approval submit path |
 | Sink lag / stopped | Out-of-band watchdog in the detection worker, comparing each sink cursor with the sequencer high-water mark |
 Each detection is a bounded indexed query run once a minute, with deduplicated audit-class `security.alert` events.
-The detection worker is controlled by `OUTBOX_DETECTIONS` (`on` by default; `off` only for proofs/development).
-The sink alert carries the sink name, lag seconds and `(epoch, seq)` range, and also fires when either half of the
-hot-spool retention budget (7 days or 2 GiB) is covered by the sink's unacknowledged range. Failed-sign-in alert
-subjects use a keyed HMAC of the account and client-IP identity, never the email or IP itself.
+The detection worker is controlled by `OUTBOX_DETECTIONS` (`on` by default; `off` only for proofs/development) and is not
+part of any sink loop. An alert is one evidence row written by `system:detections` and one audit-class outbox row, subject
+`detection:<name>:<key>`, deduplicated per subject for 10 minutes whatever the pass cadence or replica count.
+The sink alert carries the sink name, whole-second lag (the age of the oldest row the sink has not acknowledged) and the
+`(epoch, seq)` range, and also fires when the sink's unacknowledged range is estimated at 1 GiB, half of §8.3's 2 GiB
+hot-spool budget (the budget's age half always meets the 10-minute lag rule first). Failed-sign-in alert subjects use a
+keyed HMAC of the account and client-IP identity, never the email or IP itself. Alerts are platform-only in the console
+(§6): an org admin's audit list and export never show `security.alert`, whatever org the alert is about.
 People are notified through Microsoft Teams and email only (no Discord or Telegram; break-glass recovery
 keeps CONSOLE §1's out-of-band SMS/pager plus email). Detecting decisions made outside a voter's usual
 hours is deferred until there is data to define "usual hours".
