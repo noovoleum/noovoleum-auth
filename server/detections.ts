@@ -70,7 +70,9 @@ async function emitAlerts(c: pg.PoolClient, inputs: DetectionInput[]) {
 
 /** Per account and per client IP. The identity is the resolved user id, else the lowercased submitted address - never the
  *  verbatim spelling, so case variants of one address count as one attacker, not many. Rows that resolve to neither (the
- *  address was erased) count towards no identity and raise nothing. */
+ *  address was erased) count towards no identity and raise nothing. The user id takes precedence: a burst whose rows
+ *  straddle the resolution boundary (identity added or erased mid-window) splits into per-identity alerts rather than
+ *  merging - the attacker-controllable spelling is only the fallback, not the primary key. */
 async function failedSigninBursts(c: pg.PoolClient, secret: string) {
   const { rows } = await c.query<{ user_id: string | null; account: string | null; ip: string | null; rows: string }>(
     `select nullif(a.detail->>'userId','') user_id,
@@ -172,7 +174,7 @@ export async function runDetectionsOnce(database: Connectable = pool, options: D
   try {
     return await asActor({ actor: "system:detections", op: "outbox.detections" }, async () => {
       const scan = async <T>(label: string, fn: () => Promise<T[]>): Promise<T[]> => {
-        try { return await fn() } catch (e) { console.warn(`outbox detections: ${label} scan failed (${(e as Error).name})`); return [] }
+        try { return await fn() } catch (e) { console.warn(`outbox detections: ${label} scan failed (${(e as Error).name} ${(e as { code?: string }).code ?? ""})`.trimEnd()); return [] }
       }
       const bursts = await scan("failed_signin_burst", () => failedSigninBursts(client, secret))
       const grants = await scan("platform_role_granted", () => platformRoleGrants(client))
