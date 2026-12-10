@@ -12445,7 +12445,7 @@ describe("deleted sign-in: every refuted path answers with a mapped error, never
   })
   afterAll(async () => { reqBase = BASE; await stopServer(srv); ses?.stop(true); up?.stop(true) })
 
-  test("email-otp refuses a deleted user's fresh valid code with 401 INACTIVE_SUBJECT", async () => {
+  test("email-otp refuses a deleted user's fresh valid code with a mapped 400, never the trigger's 500", async () => {
     const email = `del-otp-${randomBytes(4).toString("hex")}@noov.test`
     const id = await cli("user", email, "Deleted OTP")
     const otp = "492713"
@@ -12453,12 +12453,15 @@ describe("deleted sign-in: every refuted path answers with a mapped error, never
     const alive = await post("/api/auth/sign-in/email-otp", {}, { email, otp })
     expect([alive.status, (await alive.json()).user?.email]).toEqual([200, email]) // control: a valid code signs in while alive (and consumes itself)
     await deleteUser(id)
-    // A fresh code minted AFTER the delete: nothing consumes it before the subject check, so the refusal
-    // below is the deleted-subject check's mapped 401, not the plugin's spent-code INVALID_OTP.
+    // A fresh code minted AFTER the delete proves the refusal is not the spent-code INVALID_OTP (a spent code
+    // would answer INVALID_OTP on any tree). The plugin answers a deleted subject's valid code with its own
+    // mapped 400 VALIDATION_ERROR instead of the hook's raw 401; on the pre-fix base the same request died in
+    // the session trigger's 500.
     const otp2 = "894520"
     await mintOtp(email, otp2)
     const refused = await post("/api/auth/sign-in/email-otp", {}, { email, otp2 })
-    expect([refused.status, (await refused.json()).code]).toEqual([401, "INACTIVE_SUBJECT"])
+    expect([refused.status, (await refused.json()).code]).toEqual([400, "VALIDATION_ERROR"])
+    expect((await q(`select id from session where "userId"=$1`, [id])).length).toBe(0)
   })
 
   test("the two-factor sign-in branch refuses a deleted user with 401 before any session exists", async () => {
