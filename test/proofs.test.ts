@@ -12283,146 +12283,345 @@ describe("f7 proof harness: a server that dies on start says why", () => {
 
 describe("f7 detections: sign-in bursts, privilege widening and sink lag", () => {
   const tag = randomBytes(4).toString("hex")
-  const detectionOptions = () => ({ sinks: [] as string[], secret: env.BETTER_AUTH_SECRET })
-  const runDetections = async () => {
+  // Every pass runs as the runtime role: the least privilege the worker has in production.
+  const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+  type Summary = { failedSigninBursts: number; platformRoleGrants: number; ceilingsWidened: number; sinkLag: number }
+  const runDetections = async (extra: Record<string, unknown> = {}): Promise<Summary> => {
     const { runDetectionsOnce } = await import("../server/" + "detections.ts") as any
-    return await runDetectionsOnce(db, detectionOptions())
+    return await runDetectionsOnce(app, { sinks: [] as string[], secret: env.BETTER_AUTH_SECRET, ...extra })
   }
-  const writeSemantic = async (what: string, input: Record<string, unknown>) => {
+  const write = async (actor: string, what: string, input: Record<string, unknown>) => {
     const { writeAudit } = await import("../server/" + "audit-write.ts")
     const c = await db.connect()
     try {
       await c.query("begin")
       await c.query("select set_config('noov.actor','test:f7-detections',true)")
-      await writeAudit(c, "system:cli", what as any, input as any)
+      await writeAudit(c, actor, what as any, input as any)
       await c.query("commit")
     } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
   }
-  const securityAlerts = (detection: string, key?: string) => q<{ subject: string; data: any }>(`select subject,data from event_outbox
-    where type='security.alert' and data->>'detection'=$1 ${key ? "and data->>'detection_key'=$2" : ""} order by at,event_id`, key ? [detection, key] : [detection])
+  const flush = async () => { for (;;) if (!(await q<{ assigned: number }>(`select * from noov_outbox_assign_seq(1000)`))[0]?.assigned) break }
+  const head = async () => Number((await q<{ seq: string }>(`select next_seq::text seq from outbox_counter`))[0]!.seq)
+  const unsequenced = (subject: string, age: string, data = "{}") => qa(
+    `insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data)
+     values($1,null,clock_timestamp()-$3::interval,'audit','test.f7',1,$2,1,'{}',$4::jsonb)`, [randomUUID(), subject, age, data])
+  const cursor = async (sink: string, seq: number) => {
+    const lease = randomUUID()
+    expect((await q(`select noov_outbox_advance_cursor($1,'1',0::bigint,$2::uuid,$3::bigint,$2::uuid,60,null,null) ok`, [sink, lease, seq]))[0].ok).toBe(true)
+  }
+  /** One alert is one evidence row by the worker and one audit-class outbox row; both are read back by detection and key. */
+  const alerts = async (detection: string, key?: string) => ({
+    evidence: await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='security.alert' and detail->>'detection'=$1
+      ${key ? "and detail->>'detectionKey'=$2" : ""} order by id`, key ? [detection, key] : [detection]),
+    outbox: await q<{ subject: string; data: any; class: string; type: string }>(`select subject,data,class,type from event_outbox where type='security.alert'
+      and data->>'detection'=$1 ${key ? "and data->>'detection_key'=$2" : ""} order by at,event_id`, key ? [detection, key] : [detection]),
+  })
+  afterAll(async () => { await app.end() })
 
-  test("a failed sign-in burst is emitted once per account and per client-IP identity", async () => {
-    const email = `f7-burst-${tag}@nusantara.test`
-    const userId = await cli("user", email, "Raisal Burst")
-    for (let i = 0; i < 6; i++) {
-      const r = await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, password: `wrong-${i}` }) })
-      expect(r.status).toBe(401)
-    }
-    const failures = await q(`select id from acl_audit where what='auth.login.failed' and detail->>'userId'=$1`, [userId])
-    expect(failures.length).toBeGreaterThanOrEqual(6)
-    const first = await runDetections()
-    expect(first.failedSigninBursts).toBe(1)
-    const second = await runDetections()
-    expect(second.failedSigninBursts).toBe(0)
-    const alerts = await securityAlerts("failed_signin_burst")
-    const mine = alerts.filter((row) => row.data.user_id === userId)
+  test("six wrong passwords in five minutes raise one burst alert for that account and five do not; the alert carries neither the address nor the IP", async () => {
+    const email = `f7-burst-${tag}@nusantara.test`, quiet = `f7-quiet-${tag}@nusantara.test`
+    const userId = await cli("user", email, "Raisal Burst"), quietId = await cli("user", quiet, "Devi Quiet")
+    for (const [address, attempts] of [[email, 6], [quiet, 5]] as const) for (let i = 0; i < attempts; i++)
+      expect((await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` },
+        body: JSON.stringify({ email: address, password: `wrong-${i}` }) })).status).toBe(401)
+    // The evidence row holds the user id; the submitted address lives only in the erasable sidecar.
+    const failures = await q<{ detail: any; pii: any }>(`select a.detail, p.pii from acl_audit a left join acl_audit_pii p on p.audit_id=a.id and p.slot='detail'
+      where a.what='auth.login.failed' and a.detail->>'userId'=$1`, [userId])
+    expect(failures).toHaveLength(6)
+    expect(failures.every((row) => JSON.stringify(row.detail) === JSON.stringify({ userId }) && row.pii?.email === email)).toBe(true)
+    await runDetections()
+    await runDetections() // the same burst inside the dedup window is not a second alert
+    const mine = (await alerts("failed_signin_burst")).outbox.filter((row) => row.data.user_id === userId)
     expect(mine).toHaveLength(1)
-    expect(mine[0]!.subject).toMatch(/^detection:failed_signin_burst:/)
-    expect(mine[0]!.data.rows).toBeGreaterThanOrEqual(6)
-    expect(mine[0]!.data).not.toHaveProperty("email")
-    expect(mine[0]!.data).not.toHaveProperty("ip")
+    expect(mine[0]).toMatchObject({ class: "audit", type: "security.alert" })
+    expect(mine[0]!.subject).toMatch(/^detection:failed_signin_burst:[A-Za-z0-9_-]{32}$/)
+    expect(mine[0]!.data.rows).toBe(6)
+    expect(JSON.stringify(mine[0])).not.toMatch(/@|wrong-/)
+    expect((await alerts("failed_signin_burst")).outbox.filter((row) => row.data.user_id === quietId)).toEqual([])
+    expect((await alerts("failed_signin_burst")).evidence.filter((row) => row.detail.userId === userId)).toMatchObject([{ actor: "system:detections" }])
   }, 60_000)
 
-  test("platform role grants and widened org ceilings become deduplicated security alerts", async () => {
+  test("a refused sign-in for a suspended account is recorded too, and still answers the same 401", async () => {
+    const email = `f7-banned-${tag}@nusantara.test`
+    const userId = await cli("user", email, "Budi Banned")
+    // The before hook throws for an inactive account, and a thrown before hook never reaches the after hook: it records itself.
+    await qa(`update "user" set banned=true where id=$1`, [userId])
+    try {
+      const r = await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, password: PW }) })
+      expect([r.status, (await r.json()).code]).toEqual([401, "INVALID_EMAIL_OR_PASSWORD"])
+      expect(await q(`select actor,detail from acl_audit where what='auth.login.failed' and detail->>'userId'=$1`, [userId])).toEqual([{ actor: `user:${userId}`, detail: { userId } }])
+    } finally { await qa(`update "user" set banned=false where id=$1`, [userId]) }
+  }, 30_000)
+
+  test("bursts are counted per account and per client IP: six per identity alert, three plus three do not, and an unknown address gets its own keyed identity", async () => {
+    const mine = `f7-ip-${tag}@nusantara.test`, other = `f7-ip-other-${tag}@nusantara.test`, nobody = `f7-nobody-${tag}@bangchak.test`
+    const userId = await cli("user", mine, "Budi Net"), otherId = await cli("user", other, "Sari Net")
+    for (const ip of ["203.0.113.11", "203.0.113.12"]) {
+      for (let i = 0; i < 6; i++) await write(`user:${userId}`, "auth.login.failed", { userId, email: mine, ip })
+      for (let i = 0; i < 3; i++) await write(`user:${otherId}`, "auth.login.failed", { userId: otherId, email: other, ip })
+    }
+    for (let i = 0; i < 6; i++) await write("unknown", "auth.login.failed", { email: nobody, ip: "203.0.113.13" })
+    const seen = new Set((await alerts("failed_signin_burst")).outbox.map((row) => row.subject))
+    await runDetections()
+    const fresh = (await alerts("failed_signin_burst")).outbox.filter((row) => !seen.has(row.subject))
+    const perIdentity = fresh.filter((row) => row.data.user_id === userId)
+    expect(fresh).toHaveLength(3)
+    expect(perIdentity).toHaveLength(2)
+    expect(new Set(perIdentity.map((row) => row.data.detection_key)).size).toBe(2) // the same account from two addresses is two subjects
+    expect(fresh.filter((row) => row.data.user_id === otherId)).toEqual([])
+    const unknown = fresh.filter((row) => !row.data.user_id)
+    expect(unknown).toHaveLength(1)
+    expect(unknown[0]!.data.detection_key).toMatch(/^[A-Za-z0-9_-]{32}$/)
+    for (const row of fresh) expect(JSON.stringify(row)).not.toMatch(/@|203\.0\.113\./) // a keyed subject, never the address or the IP
+  }, 60_000)
+
+  test("a platform role grant and a widened ceiling each raise one deduplicated alert; a removal, a tenant role, a narrowing and a first ceiling raise none", async () => {
     const platform = await ORG("noovoleum")
     const userId = await cli("user", `f7-role-${tag}@noovoleum.test`, "Devi Detection")
-    const orgId = await cli("org", `f7det${tag}`, "Nusantara Detection", "owner@agrinas.test")
-    await writeSemantic("ceiling", { orgId, permissions: { "nexus:box": ["read"] } })
-    expect((await runDetections()).ceilingsWidened).toBe(0) // no prior ceiling baseline: creation alone is not widening
-    await writeSemantic("staff.roles", { orgId: platform, userId, previousRoles: [], roles: ["platform_owner"] })
-    await writeSemantic("ceiling", { orgId, permissions: { "nexus:box": ["read", "command"] } })
-    const first = await runDetections()
-    expect(first.platformRoleGrants).toBe(1)
-    expect(first.ceilingsWidened).toBe(1)
-    const second = await runDetections()
-    expect(second.platformRoleGrants).toBe(0)
-    expect(second.ceilingsWidened).toBe(0)
-    const roleAlerts = await securityAlerts("platform_role_granted", userId)
-    expect(roleAlerts).toHaveLength(1)
-    expect(roleAlerts[0]!.data).toMatchObject({ user_id: userId, org_id: platform, added: ["platform_owner"] })
-    const ceilingAlerts = await securityAlerts("ceiling_widened", orgId)
-    expect(ceilingAlerts).toHaveLength(1)
-    expect(ceilingAlerts[0]!.data).toMatchObject({ org_id: orgId, added: ["nexus:box:command"] })
+    const ownerEmail = `f7-owner-${tag}@nusantara.test`, wideOwnerEmail = `f7-wide-owner-${tag}@bangchak.test`
+    await cli("user", ownerEmail, "Raisal Detection")
+    await cli("user", wideOwnerEmail, "Budi Detection")
+    const orgId = await cli("org", `f7det${tag}`, "Nusantara Detection", ownerEmail)
+    const wide = await cli("org", `f7wide${tag}`, "Bangchak Detection", wideOwnerEmail)
+    const grants = async () => (await alerts("platform_role_granted", userId)).outbox
+    const ceilings = async (org: string) => (await alerts("ceiling_widened", org)).outbox
+    await write("system:cli", "ceiling", { orgId, permissions: { "nexus:box": ["read"] } })
+    await write("system:cli", "staff.roles", { orgId: platform, userId, previousRoles: ["platform_admin", "platform_support"], roles: ["platform_admin"] })
+    await write("system:cli", "staff.roles", { orgId, userId, previousRoles: [], roles: ["admin"] })
+    await runDetections()
+    expect(await grants()).toEqual([])
+    expect(await ceilings(orgId)).toEqual([])
+    await write("system:cli", "staff.roles", { orgId: platform, userId, previousRoles: ["platform_admin"], roles: ["platform_admin", "platform_owner"] })
+    await write("system:cli", "ceiling", { orgId, permissions: { "nexus:box": ["read", "command"] } })
+    await runDetections()
+    await runDetections()
+    expect(await grants()).toHaveLength(1)
+    expect(await ceilings(orgId)).toHaveLength(1)
+    await write("system:cli", "ceiling", { orgId, permissions: { "nexus:box": ["read"] } })
+    await runDetections()
+    expect(await ceilings(orgId)).toHaveLength(1)
+    await write("system:cli", "ceiling", { orgId: wide, permissions: { "warden:run": ["read"] } })
+    await runDetections()
+    expect(await ceilings(wide)).toEqual([]) // the first known ceiling is the baseline, not a widening
+    await write("system:cli", "ceiling", { orgId: wide, permissions: { "*": ["*"] } })
+    await runDetections()
+    expect((await ceilings(wide)).map((row) => row.data.added)).toEqual([["*:*"]])
+    const grant = await alerts("platform_role_granted", userId)
+    expect(grant.evidence).toHaveLength(1)
+    expect(grant.evidence[0]).toMatchObject({ actor: "system:detections", detail: { detection: "platform_role_granted", detectionKey: userId, userId, orgId: platform, added: ["platform_owner"] } })
+    expect(grant.outbox).toHaveLength(1)
+    expect(grant.outbox[0]).toMatchObject({ class: "audit", type: "security.alert", subject: `detection:platform_role_granted:${userId}`,
+      data: { detection: "platform_role_granted", detection_key: userId, user_id: userId, org_id: platform, added: ["platform_owner"] } })
+    expect((await ceilings(orgId))[0]!.data).toMatchObject({ org_id: orgId, added: ["nexus:box:command"] })
   }, 60_000)
 
-  test("a stopped sink raises one lag alert with its range and does not repeat inside the window", async () => {
-    const sink = `f7lag${tag}`
-    const lease = randomUUID()
-    await qa(`insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data)
-      values($1,null,clock_timestamp()-interval '20 minutes','audit','audit.exported',1,'system:auth',1,'{}',jsonb_build_object('scope','system','rows',0))`, [randomUUID()])
-    const flush = await import("../server/" + "outbox.ts")
-    for (;;) if (!(await flush.sequenceOutboxOnce(db, 1000)).assigned) break
-    const [sequenced] = await q<{ seq: string; at: string }>(`select seq::text,at from event_outbox where type='audit.exported' and data->>'scope'='system' and at < clock_timestamp()-interval '10 minutes' order by seq desc limit 1`)
-    expect(sequenced).toBeTruthy()
-    await qa(`insert into outbox_cursor(sink,epoch,seq,lease_token,lease_expires_at,retry_count,dead_letters)
-      values($1,'1',0,$2,clock_timestamp()-interval '2 minutes',0,0)`, [sink, lease])
-    const first = await runDetectionsWithSink(sink)
-    expect(first.sinkLag).toBe(1)
-    const second = await runDetectionsWithSink(sink)
-    expect(second.sinkLag).toBe(0)
-    const alerts = await securityAlerts("sink_lag", sink)
-    expect(alerts).toHaveLength(1)
-    expect(alerts[0]!.data).toMatchObject({ sink, epoch: "1", first_seq: 1, last_seq: Number((await q<{ seq: string }>(`select next_seq::text seq from outbox_counter`))[0]!.seq) })
-    expect(alerts[0]!.data.lag_seconds).toBeGreaterThanOrEqual(600)
+  test("a stopped sink raises one lag alert naming its oldest unacknowledged row and the sequencer head; a current sink and a sink that is merely one fresh row behind raise none", async () => {
+    const stopped = `f7stopped${tag}`
+    await unsequenced(`test:f7-stopped-${tag}`, "20 minutes")
+    await flush()
+    const oldest = Number((await q<{ seq: string }>(`select seq::text from event_outbox where subject=$1`, [`test:f7-stopped-${tag}`]))[0]!.seq)
+    await unsequenced(`test:f7-fresh-${tag}`, "0 seconds")
+    await flush()
+    const last = await head()
+    expect(last).toBeGreaterThan(oldest) // the backdated row is sequenced first; the fresh one and the earlier tests' rows follow
+    await cursor(stopped, oldest - 1) // acknowledged everything before the 20-minute-old row, then fell silent
+    await cursor(`f7behind${tag}`, oldest) // one row behind, and that row is seconds old
+    await cursor(`f7current${tag}`, last)
+    expect(await runDetections({ sinks: [`f7behind${tag}`, `f7current${tag}`] })).toMatchObject({ sinkLag: 0 })
+    expect(await runDetections({ sinks: [stopped, `f7behind${tag}`, `f7current${tag}`] })).toMatchObject({ sinkLag: 1 })
+    expect(await runDetections({ sinks: [stopped] })).toMatchObject({ sinkLag: 0 }) // inside the dedup window it is the same alert
+    const lag = await alerts("sink_lag", stopped)
+    expect(lag.evidence).toHaveLength(1)
+    expect(lag.evidence[0]!.actor).toBe("system:detections")
+    expect(lag.evidence[0]!.detail).toMatchObject({ detection: "sink_lag", detectionKey: stopped, sink: stopped, epoch: "1", firstSeq: oldest, lastSeq: last })
+    expect(lag.evidence[0]!.detail.lagSeconds).toBeGreaterThanOrEqual(20 * 60)
+    expect(lag.outbox).toHaveLength(1)
+    expect(lag.outbox[0]).toMatchObject({ class: "audit", type: "security.alert", subject: `detection:sink_lag:${stopped}`, data: { sink: stopped, epoch: "1", first_seq: oldest, last_seq: last } })
   }, 60_000)
 
-  const runDetectionsWithSink = async (sink: string) => {
-    const { runDetectionsOnce } = await import("../server/" + "detections.ts") as any
-    return await runDetectionsOnce(db, { sinks: [sink], secret: env.BETTER_AUTH_SECRET })
-  }
+  test("the watchdog also alerts once a sink's unacknowledged range reaches half the hot-spool byte budget, whatever its lag", async () => {
+    const sink = `f7bytes${tag}`
+    await flush()
+    await cursor(sink, await head())
+    // One fresh 200 KB row (hex does not compress): most of a 200 KB budget, nothing against the real 2 GiB one.
+    await unsequenced(`test:f7-large-${tag}`, "0 seconds", JSON.stringify({ k: Array.from({ length: 6300 }, () => randomBytes(16).toString("hex")).join("") }))
+    await flush()
+    expect(await runDetections({ sinks: [sink] })).toMatchObject({ sinkLag: 0 })
+    expect(await runDetections({ sinks: [sink], retentionBytes: 200_000 })).toMatchObject({ sinkLag: 1 })
+    const bytes = await alerts("sink_lag", sink)
+    expect(bytes.evidence).toHaveLength(1)
+    expect(bytes.evidence[0]!.detail.lagSeconds).toBeLessThan(60)
+    expect(bytes.outbox[0]!.data.first_seq).toBe(bytes.outbox[0]!.data.last_seq)
+  }, 60_000)
+
+  test("the worker is on unless OUTBOX_DETECTIONS=off, makes its first pass by itself, stops cleanly, refuses any other value, and boot starts it", async () => {
+    const { startDetectionWorker } = await import("../server/" + "detections.ts") as any
+    expect(await Bun.file("server/main.ts").text()).toMatch(/^\s*startDetectionWorker\(\)$/m)
+    const sink = `f7worker${tag}`
+    await unsequenced(`test:f7-worker-${tag}`, "20 minutes")
+    await flush()
+    await cursor(sink, Number((await q<{ seq: string }>(`select seq::text from event_outbox where subject=$1`, [`test:f7-worker-${tag}`]))[0]!.seq) - 1)
+    const saved = { mode: process.env.OUTBOX_DETECTIONS, sinks: process.env.AUDIT_SINKS, secret: process.env.BETTER_AUTH_SECRET }
+    const restore = () => {
+      if (saved.mode === undefined) delete process.env.OUTBOX_DETECTIONS; else process.env.OUTBOX_DETECTIONS = saved.mode
+      if (saved.sinks === undefined) delete process.env.AUDIT_SINKS; else process.env.AUDIT_SINKS = saved.sinks
+      if (saved.secret === undefined) delete process.env.BETTER_AUTH_SECRET; else process.env.BETTER_AUTH_SECRET = saved.secret
+    }
+    let stop: (() => Promise<void>) | undefined
+    try {
+      // The server process always carries the secret; a pass without it refuses rather than keying subjects with a default.
+      delete process.env.BETTER_AUTH_SECRET
+      await expect((await import("../server/" + "detections.ts") as any).runDetectionsOnce(app, { sinks: [] })).rejects.toThrow("BETTER_AUTH_SECRET is required")
+      process.env.BETTER_AUTH_SECRET = env.BETTER_AUTH_SECRET
+      process.env.OUTBOX_DETECTIONS = "off"
+      delete process.env.AUDIT_SINKS
+      stop = startDetectionWorker(app)
+      await Bun.sleep(1500)
+      expect((await alerts("sink_lag", sink)).outbox).toEqual([])
+      await stop()
+      process.env.OUTBOX_DETECTIONS = "sometimes"
+      expect(() => startDetectionWorker(app)).toThrow("OUTBOX_DETECTIONS must be 'on' or 'off'")
+      delete process.env.OUTBOX_DETECTIONS // unset is the shipped default: on, watching AUDIT_SINKS
+      process.env.AUDIT_SINKS = sink
+      stop = startDetectionWorker(app)
+      for (let i = 0; i < 100 && !(await alerts("sink_lag", sink)).outbox.length; i++) await Bun.sleep(100)
+      expect((await alerts("sink_lag", sink)).outbox).toHaveLength(1)
+    } finally {
+      restore()
+      await stop?.()
+    }
+  }, 30_000)
 })
 
 describe("f7 audit page: exact filters stay scope-frozen, masked and exportable", () => {
   const tag = randomBytes(4).toString("hex")
   const host = () => new URL(ORIGIN).host
-  const list = async (jar: Jar, path: string, params: Record<string, string>) => {
+  const ownerEmail = `f7-tree-owner-${tag}@nusantara.test`, childEmail = `f7-child-owner-${tag}@nusantara.test`, readerEmail = `f7-reader-${tag}@noovoleum.test`
+  let parent = "", child = "", ownerId = "", readerId = "", secret = ""
+  let ownerJar: Jar, childJar: Jar, readerJar: Jar
+  let savedCeiling: { resource: string; action: string }[] = []
+  const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+  const list = async (jar: Jar, path: string, params: Record<string, string> = {}) => {
     const qs = new URLSearchParams(params).toString()
     return req(host(), `${path}${qs ? `?${qs}` : ""}`, { jar, headers: { accept: "application/json" } })
   }
+  const page = async (r: Response) => {
+    expect(r.status).toBe(200)
+    return await r.json() as { items: any[]; next: string | null }
+  }
+  const exportCsv = (jar: Jar, path: string, code: string) =>
+    req(host(), path, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ method: "totp", code }) })
+  const key = (encoded: string) => Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
+  const totp = (encoded: string, period = Math.floor(Date.now() / 30_000)) => {
+    const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+    const digest = createHmac("sha1", key(encoded)).update(counter).digest()
+    return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+  }
+  const enrolTotp = async (jar: Jar) => {
+    const headers = { ...json(0), origin: `http://${host()}` }
+    const factor = await req(host(), "/api/auth/two-factor/enable", { method: "POST", jar, headers, body: JSON.stringify({ password: PW }) })
+    expect(factor.status).toBe(200)
+    const enrollment = await factor.json() as { totpURI: string; backupCodes: string[] }
+    const factorSecret = new URL(enrollment.totpURI).searchParams.get("secret")!
+    const binding = createHash("sha256").update(JSON.stringify(enrollment.backupCodes)).digest("hex")
+    expect((await req(host(), "/api/auth/two-factor/verify-totp", { method: "POST", jar, headers: { ...headers, "x-auth-enrollment": binding }, body: JSON.stringify({ code: totp(factorSecret) }) })).status).toBe(200)
+    return factorSecret
+  }
+  const receipt = async (where: string, values: unknown[]) => (await q<{ actor: string; detail: any }>(
+    `select actor,detail from acl_audit where what='audit.exported' and ${where} order by acl_audit.id desc limit 1`, values))[0]
 
-  test("type, class and subject filters cannot cross org scope and never expose user-level rows to tenant admins", async () => {
-    const platform = await ORG("noovoleum")
-    const ownerEmail = `f7-page-owner-${tag}@nusantara.test`
-    const auditorEmail = `f7-page-auditor-${tag}@noovoleum.test`
-    const ownerId = await cli("user", ownerEmail, "Raisal Audit")
-    const auditorId = await cli("user", auditorEmail, "Devi Audit")
-    const orgId = await cli("org", `f7page${tag}`, "Nusantara Audit", ownerEmail)
-    const otherOrg = await cli("org", `f7other${tag}`, "Bangchak Audit", "owner@agrinas.test")
-    await cli("member", "noovoleum", auditorEmail, "platform_admin")
+  beforeAll(async () => {
+    const pin = await ORG("noovoleum")
+    savedCeiling = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    ownerId = await cli("user", ownerEmail, "Raisal Audit")
+    await cli("user", childEmail, "Devi Audit")
+    readerId = await cli("user", readerEmail, "Sari Audit")
+    await cli("member", "noovoleum", readerEmail, "platform_security")
+    parent = await cli("org", `f7tree${tag}`, "Nusantara Audit", ownerEmail)
+    child = await cli("org", `f7child${tag}`, "Nusantara Audit Depot", childEmail, "--parent", `f7tree${tag}`)
+    // platform_security holds auth:audit:read and :export; without auth:audit.pii its reads stay masked.
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"] }))
+    ownerJar = await signIn(host(), ownerEmail)
+    childJar = await signIn(host(), childEmail)
+    readerJar = await signIn(host(), readerEmail)
+    secret = await enrolTotp(readerJar)
+  }, 120_000)
+  afterAll(async () => {
+    await app.end()
+    await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(savedCeiling, (r) => r.resource)).map(([resource, rows]) => [resource, rows!.map((r) => r.action)]))))
+  })
+
+  test("an org admin sees exactly their write-time subtree by type and subject, never user-level rows or detection alerts; platform audit readers see all of it with addresses masked", async () => {
     const { writeAudit } = await import("../server/" + "audit-write.ts")
-    const write = async (actor: string, what: string, input: Record<string, unknown>) => {
+    const write = async (what: string, input: Record<string, unknown>) => {
       const c = await db.connect()
       try {
         await c.query("begin"); await c.query("select set_config('noov.actor','test:f7-audit-page',true)")
-        await writeAudit(c, actor, what as any, input as any)
+        await writeAudit(c, "system:cli", what as any, input as any)
         await c.query("commit")
       } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
     }
-    await write("system:cli", "ceiling", { orgId, permissions: { "nexus:box": ["read"] } })
-    await write("system:cli", "ceiling", { orgId: otherOrg, permissions: { "nexus:box": ["read"] } })
-    await write(`user:${ownerId}`, "auth.login.failed", { userId: ownerId, email: ownerEmail, ip: "203.0.113.90" })
-    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read"] }))
-    const ownerJar = await signIn(host(), ownerEmail)
-    const auditorJar = await signIn(host(), auditorEmail)
-    const orgRows = await list(ownerJar, `/v1/orgs/${orgId}/audit`, { type: "org.ceiling.updated", class: "audit", subject: `org:${orgId}` })
-    expect(orgRows.status).toBe(200)
-    const orgPage = await orgRows.json() as { items: any[] }
-    expect(orgPage.items.length).toBeGreaterThan(0)
-    const exactRows = orgPage.items.every((item) => item.type === "org.ceiling.updated" && item.class === "audit" && item.subject === `org:${orgId}`)
-    if (!exactRows) throw new Error(`unexpected exact-filter rows: ${JSON.stringify(orgPage.items)}`)
-    expect(exactRows).toBe(true)
-    const cross = await list(ownerJar, `/v1/orgs/${orgId}/audit`, { type: "org.ceiling.updated", subject: `org:${otherOrg}` })
-    expect((await cross.json() as { items: any[] }).items).toEqual([])
-    const userLevel = await list(ownerJar, `/v1/orgs/${orgId}/audit`, { type: "auth.login.failed", subject: `user:${ownerId}` })
-    expect((await userLevel.json() as { items: any[] }).items).toEqual([])
-    const systemRows = await list(auditorJar, "/v1/audit", { type: "auth.login.failed", class: "audit", subject: `user:${ownerId}` })
-    expect(systemRows.status).toBe(200)
-    const systemPage = await systemRows.json() as { items: any[] }
-    const row = systemPage.items.find((item) => item.detail?.userId === ownerId)
-    expect(row).toBeTruthy()
-    expect(row.detail.email).toBe("f***@nusantara.test")
-    expect(row.detail.ip).toBe("203.0.113.x")
-    expect(platform).toBeTruthy()
-    await cli("ceiling", "noovoleum", "{}")
+    await write("ceiling", { orgId: parent, permissions: { "nexus:box": ["read"] } })
+    await write("ceiling", { orgId: child, permissions: { "nexus:box": ["read"] } })
+    await write("ceiling", { orgId: parent, permissions: { "nexus:box": ["read", "command"] } }) // a widening: the worker alerts about it
+    const { runDetectionsOnce } = await import("../server/" + "detections.ts") as any
+    await runDetectionsOnce(app, { sinks: [], secret: env.BETTER_AUTH_SECRET })
+    expect(await q(`select 1 from event_outbox where type='security.alert' and subject=$1`, [`detection:ceiling_widened:${parent}`])).toHaveLength(1)
+    const appSubject = `f7parity${tag}`
+    await write("register", { app: appSubject, removed: [], restored: [] })
+    // One real failed sign-in: user-level evidence with the address in the sidecar.
+    expect((await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email: ownerEmail, password: "wrong-once" }) })).status).toBe(401)
+
+    const subtree = await page(await list(ownerJar, `/v1/orgs/${parent}/audit`, { type: "org.ceiling.updated", class: "audit", subject: `org:${child}` }))
+    expect(subtree.items.length).toBeGreaterThan(0)
+    expect(subtree.items.every((row) => row.what === "ceiling" && row.type === "org.ceiling.updated" && row.class === "audit" && row.subject === `org:${child}` && row.detail.orgId === child)).toBe(true)
+    const own = await page(await list(ownerJar, `/v1/orgs/${parent}/audit`, { type: "org.ceiling.updated", subject: `org:${parent}` }))
+    expect(own.items.length).toBeGreaterThanOrEqual(2)
+    expect((await page(await list(childJar, `/v1/orgs/${child}/audit`, { subject: `org:${parent}` }))).items).toEqual([]) // a child admin cannot reach up the tree
+    expect((await page(await list(childJar, `/v1/orgs/${child}/audit`, { limit: "200" }))).items.every((row) => row.subject !== `org:${parent}`)).toBe(true)
+    expect((await list(childJar, `/v1/orgs/${parent}/audit`)).status).toBe(403)
+    // User-level rows and detection output are platform-only, filter or no filter (APPROVALS §6).
+    expect((await page(await list(ownerJar, `/v1/orgs/${parent}/audit`, { type: "auth.login.failed", subject: `user:${ownerId}` }))).items).toEqual([])
+    expect((await page(await list(ownerJar, `/v1/orgs/${parent}/audit`, { type: "security.alert", subject: `detection:ceiling_widened:${parent}` }))).items).toEqual([])
+    const everything = await page(await list(ownerJar, `/v1/orgs/${parent}/audit`, { limit: "200" }))
+    expect(everything.items.some((row) => row.what === "ceiling")).toBe(true)
+    expect(everything.items.some((row) => row.what === "security.alert" || row.what === "auth.login.failed")).toBe(false)
+
+    // Platform scope lists all three, and the list's type and subject equal the outbox row's for the same write.
+    const alert = await page(await list(readerJar, "/v1/audit", { type: "security.alert", subject: `detection:ceiling_widened:${parent}` }))
+    expect(alert.items.map((row) => row.what)).toEqual(["security.alert"])
+    const registered = await page(await list(readerJar, "/v1/audit", { type: "app.registered", subject: `app:${appSubject}` }))
+    expect(registered.items.map((row) => [row.type, row.subject])).toEqual([["app.registered", `app:${appSubject}`]])
+    expect(await q(`select 1 from event_outbox where type='app.registered' and subject=$1`, [`app:${appSubject}`])).toHaveLength(1)
+    const failed = await page(await list(readerJar, "/v1/audit", { type: "auth.login.failed", class: "audit", subject: `user:${ownerId}` }))
+    expect(failed.items).toHaveLength(1)
+    expect(failed.items[0]).toMatchObject({ what: "auth.login.failed", type: "auth.login.failed", class: "audit", subject: `user:${ownerId}`, actor: `user:${ownerId}`,
+      detail: { userId: ownerId, email: "f***@nusantara.test" } })
+    expect(JSON.stringify(failed.items[0])).not.toContain(ownerEmail)
+
+    for (const params of [{ class: "nope" }, { type: "" }, { type: "x".repeat(129) }, { subject: "a".repeat(513) }, { subject: "org:a\u0000b" }]) {
+      const refused = await list(readerJar, "/v1/audit", params)
+      expect([refused.status, (await refused.json()).code]).toEqual([400, "invalid_filter"])
+    }
+  }, 90_000)
+
+  test("CSV export applies the exact filters inside the caller's frozen scope and records which filters were frozen", async () => {
+    const filters = { type: "org.ceiling.updated", class: "audit", subject: `org:${parent}` }
+    const exported = await exportCsv(readerJar, `/v1/audit/export?${new URLSearchParams(filters)}`, totp(secret))
+    expect(exported.status).toBe(200)
+    expect(exported.headers.get("content-disposition")).toContain("attachment")
+    const lines = (await exported.text()).trimEnd().split("\n")
+    expect(lines[0]).toBe("id,at,actor,what,detail")
+    const rows = (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='ceiling' and detail->>'orgId'=$1`, [parent]))[0]!.n
+    expect(rows).toBeGreaterThanOrEqual(2)
+    expect(lines).toHaveLength(rows + 1)
+    expect(lines.slice(1).every((line) => line.includes('"ceiling"'))).toBe(true)
+    expect(await receipt("actor=$1", [`user:${readerId}`])).toMatchObject({ actor: `user:${readerId}`, detail: { scope: "system", typeSet: true, classSet: true, subjectSet: true, actionSet: false, actorSet: false, qSet: false, rows } })
+
+    // Under an org's scope the same subject filter cannot reach another org: frozen to the child, so zero rows, still audited.
+    const scoped = await exportCsv(readerJar, `/v1/orgs/${child}/audit/export?${new URLSearchParams({ type: filters.type, subject: filters.subject })}`, totp(secret, Math.floor(Date.now() / 30_000) + 1))
+    expect(scoped.status).toBe(200)
+    expect(await scoped.text()).toBe("id,at,actor,what,detail\n")
+    expect(await receipt("detail->>'orgId'=$1", [child])).toMatchObject({ actor: `user:${readerId}`, detail: { scope: "org", orgId: child, typeSet: true, classSet: false, subjectSet: true, rows: 0 } })
   }, 60_000)
 })
