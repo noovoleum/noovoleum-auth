@@ -2731,6 +2731,8 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
         const r = await orgAudit(admin, org)
         expect(r.status).toBe(200)
         const items = (await r.json() as { items: { detail: { orgId?: string } }[] }).items
+        // D4: every() over an empty page passes vacuously — the subtree claim needs a non-empty page first.
+        expect(items.length).toBeGreaterThan(0)
         expect(await inOrgSubtree(items, org)).toBe(true)
       }
     } finally {
@@ -11868,7 +11870,13 @@ describe("f6 soft delete and re-parent", () => {
     const secondEmail = `f6-owner-two-${hex}@noovoleum.test`
     const secondOwner = await cli("user", secondEmail, "Kedua Owner")
     const secondPasskey = randomUUID(), secondCredential = randomUUID()
+    // The sole-owner premise is suite-relative: whole-file, earlier describes leave factor-backed owners on the
+    // platform org (the F2A setup restores one in its afterAll). Snapshot every other owner, demote, restore below.
+    const savedOwners = await q<{ id: string; userId: string; role: string; "createdAt": Date }>(`select id,"userId",role,"createdAt" from member
+      where "organizationId"=$1 and "userId" <> $2
+        and exists (select 1 from unnest(string_to_array(role,',')) r where r='platform_owner')`, [pin, keeperId])
     try {
+      if (savedOwners.length) await qaRepair(`delete from member where id=any($1)`, [savedOwners.map((r) => r.id)])
       expect((await softDelete(keeperId))?.code).toBe("NO001")
       expect((await user(keeperId)).deleted_at).toBeNull()
       // With a second usable owner the same write is legal (going to one, not zero).
@@ -11893,6 +11901,8 @@ describe("f6 soft delete and re-parent", () => {
       await qaRepair(`delete from member where "userId"=$1 and "organizationId"=$2`, [secondOwner, pin]).catch(() => {})
       await qaRepair(`delete from "user" where id=$1`, [secondOwner]).catch(() => {})
       await qa(`update "user" set deleted_at=null where id=$1`, [keeperId]).catch(() => {})
+      for (const row of savedOwners) await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`,
+        [row.id, pin, row.userId, row.role, row.createdAt]).catch(() => {})
     }
     // D4: an incapable operator is refused on capability before the (nonexistent) target is judged.
     const incapable = await signIn(A_HOST, "staff@agrinas.test")
