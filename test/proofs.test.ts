@@ -26,12 +26,13 @@ let externalValidated=false
 const PG_IMAGE = process.env.PROOFS_PG_IMAGE ?? "postgres:18"
 const claimedPorts = new Set<number>()
 // The probe binds the wildcard address exactly as the server does (":::port"): a 127.0.0.1-only probe passes for a port another
-// process holds on the wildcard, and the server then dies with EADDRINUSE (seen in whole-file runs; spawnServer now reports it).
+// process holds it on IPv6 (an ipv6Only or [::1]-specific holder), and the server then dies with EADDRINUSE (seen in whole-file
+// runs; spawnServer now reports it).
 const freePort = async () => {
-  for (;;) {
+  for (let attempt = 0, last = ""; ; attempt++) {
     const port = await new Promise<number>((resolvePort) => {
       const listener = createServer()
-      listener.once("error", () => resolvePort(0))
+      listener.once("error", (e) => { last = String((e as Error).code ?? e); resolvePort(0) })
       listener.listen(0, () => {
         const address = listener.address()
         listener.close(() => resolvePort(typeof address === "object" && address ? address.port : 0))
@@ -41,6 +42,8 @@ const freePort = async () => {
       claimedPorts.add(port)
       return port
     }
+    if (attempt >= 50) throw new Error(`freePort: no bindable port after 50 attempts (last error: ${last || "none"})`)
+    await Bun.sleep(10)
   }
 }
 const PG_PORT = await freePort()
@@ -90,7 +93,7 @@ const serverTail = new WeakMap<Child, { out: string; err: string }>(), serverDra
 const spawnServer = (cmd: string[], serverEnv: Record<string, string | undefined>, stdout?: ReturnType<typeof Bun.file>) => {
   const child = Bun.spawn(cmd, { env: serverEnv as Record<string, string>, stdout: stdout ?? "pipe", stderr: "pipe" })
   const tail = { out: "", err: "" }
-  serverTail.set(child, tail)
+  serverTail.set(child, { tail, stdoutFile: stdout?.name })
   const drain = async (stream: ReadableStream<Uint8Array>, which: "out" | "err") => {
     const decoder = new TextDecoder()
     for await (const chunk of stream) {
@@ -112,14 +115,19 @@ const waitHealthy = async (base: string, what: string, children: Child | Child[]
       await Promise.race([Promise.all(all.map((c) => c.exitCode !== null ? serverDrained.get(c) : undefined)), Bun.sleep(2000)])
       throw new Error(`${what} did not start\n${all.map((c, i) => {
         const t = serverTail.get(c)
-        return `--- server ${i} exit=${c.exitCode ?? "running"}; stdout (tail) ---\n${t?.out || "(empty)"}\n--- server ${i} stderr (tail) ---\n${t?.err || "(empty)"}`
+        return `--- server ${i} exit=${c.exitCode ?? "running"}; ${t?.stdoutFile ? `stdout in ${t.stdoutFile}` : `stdout (tail) ---\n${t?.out || "(empty)"}`}\n--- server ${i} stderr (tail) ---\n${t?.err || "(empty)"}`
       }).join("\n")}`)
     }
     await Bun.sleep(every)
   }
 }
-/** Graceful teardown: kill, then wait, so no server outlives its group. */
-const stopServer = async (child: Child | undefined) => { if (!child) return; child.kill(); await child.exited; await Promise.race([serverDrained.get(child), Bun.sleep(1000)]) }
+/** Graceful teardown: kill, then wait (SIGKILL after 5 s if a future handler hangs), so no server outlives its group. */
+const stopServer = async (child: Child | undefined) => {
+  if (!child) return
+  child.kill()
+  await Promise.race([child.exited, Bun.sleep(5000).then(() => child.kill("SIGKILL"))])
+  await Promise.race([serverDrained.get(child), Bun.sleep(1000)])
+}
 let server: ReturnType<typeof Bun.spawn> | undefined
 let db: pg.Pool
 const q = async <T = any>(sql: string, v: unknown[] = []) => (await db.query(sql, v)).rows as T[]
@@ -12262,7 +12270,7 @@ describe("f7 one row per write: PR 103 review carry-overs", () => {
 describe("f7 proof harness: a server that dies on start says why", () => {
   test("the failure message names the exit code, shows both tails and ENDS with stderr, even for a child that dies at once", async () => {
     for (let i = 0; i < 20; i++) {
-      const dead = spawnServer([NODE, "-e", `console.log("harness-out-${i}"); console.error("harness-marker-${i}"); process.exit(3)`], env)
+      const dead = spawnServer([NODE, "-e", `console.log("harness-out-${i}"); console.error("harness-marker-${i}"); process.exitCode = 3`], env)
       const failure = await waitHealthy(`http://127.0.0.1:${await freePort()}`, "probe server", dead).then(() => "", (e: Error) => e.message)
       expect(failure).toMatch(new RegExp(`^probe server did not start\\n--- server 0 exit=3; stdout \\(tail\\) ---\\nharness-out-${i}\\n\\n--- server 0 stderr \\(tail\\) ---\\nharness-marker-${i}\\n$`))
     }
