@@ -1,4 +1,5 @@
-"""Audit log filters, keyset load-more, detail expansion, empty/error states and stepped-up CSV export.
+"""Audit log filters (time, type, class, actor, subject, action prefix, search), keyset load-more, detail expansion,
+empty/error states and stepped-up CSV export.
 
 Synthetic HTTP fixtures against the built SPA; no live accounts or secrets. Screenshots at 1440/390, light/dark.
 """
@@ -33,12 +34,14 @@ ORG = {"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role
 ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": True},
       "orgs": [ORG], "platformOwner": True, "auditRead": True, "auditExport": True, "auditPiiRead": False,
       "appRead": True, "orgRead": True, "userRead": True, "sessionRead": True, "mfaEnabled": False, "authenticator": False}
+# Synthetic rows in the server's shape: `type` and `subject` are the semantic outbox type and subject of the same write.
 ROWS = [
-    {"at": "2026-11-24T09:12:00Z", "actor": "user:devi", "what": "member.role", "detail": {"orgId": "nusantara", "email": "b***@nusantara.example", "role": "dispatcher", "note": "changed from 198.51.100.x"}},
-    {"at": "2026-11-24T08:40:00Z", "actor": "user:raisal", "what": "invitation.create", "detail": {"orgId": "nusantara", "email": "s***@nusantara.example", "role": "member"}},
-    {"at": "2026-11-23T16:05:00Z", "actor": "user:devi", "what": "app.registered", "detail": {"orgId": "nusantara", "app": "nexus", "client": "nexus-web"}},
+    {"at": "2026-11-24T09:12:00Z", "actor": "user:devi", "what": "member.role", "type": "org.member.role_changed", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "email": "b***@nusantara.example", "role": "dispatcher", "note": "changed from 198.51.100.x"}},
+    {"at": "2026-11-24T08:40:00Z", "actor": "user:raisal", "what": "invitation.create", "type": "org.invitation.created", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "email": "s***@nusantara.example", "role": "member"}},
+    {"at": "2026-11-23T16:05:00Z", "actor": "user:devi", "what": "app.registered", "type": "app.registered", "class": "audit", "subject": "app:nexus", "detail": {"orgId": "nusantara", "app": "nexus", "client": "nexus-web"}},
+    {"at": "2026-11-23T09:30:00Z", "actor": "system:detections", "what": "security.alert", "type": "security.alert", "class": "audit", "subject": "detection:sink_lag:stdout", "detail": {"detection": "sink_lag", "detectionKey": "stdout", "sink": "stdout", "epoch": "1", "lagSeconds": 937, "firstSeq": 41812, "lastSeq": 42510}},
 ]
-BOUNDARY_ROW = {"at": "2026-11-24T16:59:59.9995Z", "actor": "user:devi", "what": "member.boundary", "detail": {"orgId": "nusantara", "note": "last-microsecond fixture"}}
+BOUNDARY_ROW = {"at": "2026-11-24T16:59:59.9995Z", "actor": "user:devi", "what": "member.boundary", "type": "member.boundary", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "note": "last-microsecond fixture"}}
 CODE = "481207"
 
 with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
@@ -82,11 +85,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if query.get("action"):
                     rows = [row for row in rows if row["what"].startswith(query["action"])]
                 if query.get("type"):
-                    rows = [row for row in rows if row["what"] == query["type"]]
+                    rows = [row for row in rows if row["type"] == query["type"]]
                 if query.get("class") and query["class"] != "audit":
-                    rows = []
+                    rows = []  # the evidence log holds audit-class rows only
                 if query.get("subject"):
-                    rows = [row for row in rows if f"org:{row['detail'].get('orgId', '')}" == query["subject"]]
+                    rows = [row for row in rows if row["subject"] == query["subject"]]
                 if query.get("actor"):
                     rows = [row for row in rows if row["actor"] == query["actor"]]
                 if query.get("q"):
@@ -147,7 +150,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(row.locator("pre")).to_be_visible()
             expect(row.locator("pre")).to_contain_text('"role": "dispatcher"')
             expect(row.locator("pre")).to_contain_text("b***@nusantara.example")
-            expect(row.get_by_text("member.role", exact=True)).to_be_visible()
+            # The row names its event by the semantic type the Type filter matches, not by the internal evidence name.
+            expect(row.get_by_text("org.member.role_changed", exact=True)).to_be_visible()
             expect(page.get_by_label("Switch organization", exact=False)).to_have_attribute("aria-expanded", "false")
             shot("detail")
 
@@ -159,15 +163,47 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(event_row("member.role")).to_be_visible()
             latest = urlsplit(requests[-1]).query
             assert "action=member." in latest and "actor=" in latest and "before=" not in latest, latest
-            page.get_by_label("Type", exact=True).fill("member.role")
+            # Exact filters go out as typed and cut like the server: an app-subject row is not an org subject.
+            page.get_by_label("Action prefix", exact=True).fill("")
+            page.get_by_label("Actor", exact=True).fill("")
+            page.get_by_label("Type", exact=True).fill("org.member.role_changed")
             page.get_by_label("Subject", exact=True).fill("org:nusantara")
+            class_trigger = page.get_by_role("combobox", name="Class", exact=True)
+            if phone:
+                assert class_trigger.bounding_box()["height"] >= 44, class_trigger.bounding_box()
+            class_trigger.click()
+            expect(page.get_by_role("option", name="Audit", exact=True)).to_be_visible()
+            # The two delivery classes exist but are not rows of this log: offered, and not selectable.
+            expect(page.get_by_role("option", name="Contract (not in this log)", exact=True)).to_be_disabled()
+            expect(page.get_by_role("option", name="Approval (not in this log)", exact=True)).to_be_disabled()
+            shot("class-open")
+            page.get_by_role("option", name="Audit", exact=True).click()
             page.get_by_role("button", name="Apply", exact=True).click()
             exact = {k: v[0] for k, v in parse_qs(urlsplit(requests[-1]).query).items()}
-            assert exact.get("type") == "member.role" and exact.get("subject") == "org:nusantara", exact
+            assert exact.get("type") == "org.member.role_changed" and exact.get("class") == "audit" and exact.get("subject") == "org:nusantara", exact
+            assert "action=" not in exact and "actor=" not in exact, exact
             expect(event_row("member.role")).to_be_visible()
+            expect(event_row("member.role").get_by_text("org.member.role_changed", exact=True)).to_be_visible()
+            expect(event_row("member.role").get_by_text("org:nusantara", exact=True).first).to_be_visible()
+            expect(event_row("app.registered")).to_have_count(0)
+            expect(event_row("invitation.create")).to_have_count(0)
+            shot("filtered")
+            # A detection alert is listed like any other audit-class row, by its own type and keyed subject.
+            page.get_by_label("Type", exact=True).fill("security.alert")
+            page.get_by_label("Subject", exact=True).fill("detection:sink_lag:stdout")
+            page.get_by_role("button", name="Apply", exact=True).click()
+            expect(event_row("security.alert")).to_be_visible()
+            expect(event_row("member.role")).to_have_count(0)
+            shot("alert")
+            page.get_by_role("combobox", name="Class", exact=True).click()
+            page.get_by_role("option", name="All classes", exact=True).click()
             page.get_by_label("Type", exact=True).fill("")
             page.get_by_label("Subject", exact=True).fill("")
+            page.get_by_label("Action prefix", exact=True).fill("member.")
+            page.get_by_label("Actor", exact=True).fill("user:devi")
             page.get_by_role("button", name="Apply", exact=True).click()
+            expect(event_row("invitation.create")).to_have_count(0)
+            expect(event_row("member.role")).to_be_visible()
             page.get_by_label("From", exact=True).fill("2026-11-23")
             page.get_by_label("To", exact=True).fill("2026-11-24")
             page.get_by_role("button", name="Apply", exact=True).click()
@@ -206,9 +242,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Retry", exact=True).click()
             expect(event_row("member.role")).to_be_visible()
 
-            # Export is a stepped-up POST carrying the frozen filters; the CSV is downloaded by the browser.
+            # Export is a stepped-up POST carrying the frozen filters (the exact ones too); the CSV is downloaded by the browser.
             page.get_by_label("Action prefix", exact=True).fill("member.")
+            page.get_by_label("Type", exact=True).fill("org.member.role_changed")
+            page.get_by_label("Subject", exact=True).fill("org:nusantara")
             page.get_by_role("button", name="Apply", exact=True).click()
+            expect(event_row("member.role")).to_be_visible()
             page.get_by_role("button", name="Export CSV", exact=True).click()
             expect(page.get_by_role("heading", name="Confirm export", exact=True)).to_be_visible()
             expect(page.get_by_text("The CSV keeps the filters on this page.", exact=False)).to_be_visible()
@@ -223,7 +262,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="Confirm export", exact=True)).to_have_count(0)
             assert exports, "export was not requested"
             assert exports[-1]["method"] == "POST" and exports[-1]["body"] == {"method": "email", "code": CODE}, exports
-            assert "action=member." in exports[-1]["url"] and "before=" not in exports[-1]["url"], exports[-1]["url"]
+            frozen = {k: v[0] for k, v in parse_qs(urlsplit(exports[-1]["url"]).query).items()}
+            assert frozen.get("action") == "member." and frozen.get("type") == "org.member.role_changed" and frozen.get("subject") == "org:nusantara", frozen
+            assert "before=" not in frozen and "class=" not in exports[-1]["url"], exports[-1]["url"]
             shot("export-complete")
 
             # The same component drives organization audit.
@@ -235,4 +276,4 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             assert not errors, errors
             context.close()
-            print(f"PASS audit {width}px {theme}: filters, cursor paging, detail, states, stepped-up export")
+            print(f"PASS audit {width}px {theme}: filters (prefix, actor, type, class, subject, dates, search), cursor paging, detail, states, stepped-up export")

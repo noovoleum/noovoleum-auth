@@ -147,12 +147,20 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
       <div className="space-y-1"><Label htmlFor="audit-to">To</Label><Input id="audit-to" className="pointer-coarse:h-11" type="date" value={draft.to} onChange={set("to")} /></div>
       <div className="space-y-1"><Label htmlFor="audit-actor">Actor</Label><Input id="audit-actor" className="pointer-coarse:h-11" maxLength={200} value={draft.actor} onChange={set("actor")} placeholder="user:…" /></div>
       <div className="space-y-1"><Label htmlFor="audit-action">Action prefix</Label><Input id="audit-action" className="pointer-coarse:h-11" maxLength={128} value={draft.action} onChange={set("action")} placeholder="member." /></div>
-      <div className="space-y-1"><Label htmlFor="audit-type">Type</Label><Input id="audit-type" className="pointer-coarse:h-11" maxLength={128} value={draft.type} onChange={set("type")} placeholder="org.ceiling.updated" /></div>
+      <div className="space-y-1"><Label htmlFor="audit-type">Type</Label><Input id="audit-type" list="audit-types" className="pointer-coarse:h-11" maxLength={128} value={draft.type} onChange={set("type")} placeholder="org.ceiling.updated" autoComplete="off" />
+        {/* Suggestions are the types already loaded for this scope, so the exact filter only ever offers what the list can match. */}
+        <datalist id="audit-types">{[...new Set(rows.map((row) => row.type).filter(Boolean) as string[])].sort().map((type) => <option key={type} value={type} />)}</datalist></div>
       <div className="space-y-1"><Label htmlFor="audit-class">Class</Label><Select value={draft.class || "all"} onValueChange={(value) => setDraft((d) => ({ ...d, class: value === "all" ? "" : value }))}>
-        <SelectTrigger id="audit-class" className="w-full pointer-coarse:h-11"><SelectValue /></SelectTrigger>
-        <SelectContent><SelectItem value="all">All classes</SelectItem><SelectItem value="audit">Audit</SelectItem><SelectItem value="contract">Contract</SelectItem><SelectItem value="approval">Approval</SelectItem></SelectContent>
+        <SelectTrigger id="audit-class" className="w-full min-w-0 max-md:min-h-11 max-md:h-11 pointer-coarse:min-h-11 pointer-coarse:h-11"><SelectValue /></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="all">All classes</SelectItem>
+          <SelectItem value="audit">Audit</SelectItem>
+          {/* The evidence log holds audit-class rows only; the other two classes are deliveries to apps, not rows here. */}
+          <SelectItem value="contract" disabled>Contract (not in this log)</SelectItem>
+          <SelectItem value="approval" disabled>Approval (not in this log)</SelectItem>
+        </SelectContent>
       </Select></div>
-      <div className="space-y-1"><Label htmlFor="audit-subject">Subject</Label><Input id="audit-subject" className="pointer-coarse:h-11" maxLength={512} value={draft.subject} onChange={set("subject")} placeholder="org:… or user:…" /></div>
+      <div className="space-y-1"><Label htmlFor="audit-subject">Subject</Label><Input id="audit-subject" className="pointer-coarse:h-11" maxLength={512} value={draft.subject} onChange={set("subject")} placeholder="org:… or user:…" autoComplete="off" /></div>
       <div className="space-y-1"><Label htmlFor="audit-q">Search</Label><Input id="audit-q" className="pointer-coarse:h-11" maxLength={100} value={draft.q} onChange={set("q")} placeholder="Text in action" /></div>
       <div className="col-span-full flex justify-end gap-2 border-t pt-3"><Button type="button" variant="ghost" className="pointer-coarse:h-11" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}><Eraser />Clear</Button><Button type="submit" className="pointer-coarse:h-11"><Search />Apply</Button></div>
     </form>
@@ -187,7 +195,7 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
           const detailId = `audit-detail-card-${i}`
           return <article key={key} data-audit-row={row.what} className="rounded-lg border bg-card p-3">
             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm"><time className="tabular-nums text-muted-foreground">{formatTime(row.at)}</time><span aria-hidden="true">·</span><span className="min-w-0 flex-1 truncate font-medium" title={row.actor}>{row.actor}</span></div>
-            <div className="mt-2"><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge><div className="mt-1 font-mono text-xs text-muted-foreground">{row.what}</div></div>
+            <div className="mt-2"><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge><div className="mt-1 break-all font-mono text-xs text-muted-foreground">{row.type ?? row.what}</div>{row.subject && <div className="break-all font-mono text-xs text-muted-foreground/80">{row.subject}</div>}</div>
             <button type="button" data-detail-toggle aria-expanded={open} aria-controls={detailId} aria-label={`Details for ${toWords(row.what)}`} onClick={() => toggle(key)} className="mt-2 inline-flex min-h-11 w-full items-center gap-1 py-2 text-sm text-muted-foreground hover:text-foreground">
               <ChevronDown className={cn("size-4 shrink-0 transition-transform", open && "rotate-180")} /><span className="min-w-0 flex-1 truncate font-mono text-xs">{detail.replace(/\s+/g, " ")}</span>
             </button>
@@ -197,7 +205,7 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
       </div>
       <div className="overflow-x-auto rounded-lg border bg-card max-sm:hidden">
         <Table className="w-full table-fixed">
-          <TableHeader><TableRow><TableHead className="w-48">Time</TableHead><TableHead className="w-48">Actor</TableHead><TableHead className="w-44">Action</TableHead><TableHead>Detail</TableHead></TableRow></TableHeader>
+          <TableHeader><TableRow><TableHead className="w-48">Time</TableHead><TableHead className="w-48">Actor</TableHead><TableHead className="w-52">Action</TableHead><TableHead>Detail</TableHead></TableRow></TableHeader>
           <TableBody>
             {rows.map((row, i) => {
               const key = `${row.at}:${row.actor}:${row.what}:${i}`
@@ -207,7 +215,7 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
               return <TableRow key={key} data-audit-row={row.what}>
                 <TableCell className="whitespace-normal leading-tight tabular-nums">{formatTime(row.at)}</TableCell>
                 <TableCell className="max-w-0 truncate font-medium" title={row.actor}>{row.actor}</TableCell>
-                <TableCell><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge><div className="mt-1 truncate font-mono text-xs text-muted-foreground">{row.what}</div></TableCell>
+                <TableCell><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge><div className="mt-1 truncate font-mono text-xs text-muted-foreground" title={row.type ?? row.what}>{row.type ?? row.what}</div>{row.subject && <div className="truncate font-mono text-xs text-muted-foreground/80" title={row.subject}>{row.subject}</div>}</TableCell>
                 <TableCell className="max-w-0 w-full">
                   <button type="button" data-detail-toggle aria-expanded={open} aria-controls={detailId} aria-label={`Details for ${toWords(row.what)}`} onClick={() => toggle(key)} className="inline-flex w-full max-w-full items-center gap-1 text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:py-2">
                     <ChevronDown className={cn("size-4 shrink-0 transition-transform", open && "rotate-180")} /><span className="min-w-0 flex-1 truncate font-mono text-xs">{detail.replace(/\s+/g, " ")}</span>
