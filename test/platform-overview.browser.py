@@ -143,7 +143,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             close_sidebar()
             page.goto(origin + "/system/overview")
             expect(page).to_have_url(origin + "/system/settings?section=overview")
-            expect(page.get_by_role("alert")).to_contain_text("You don\u2019t have permission to view this section.")
+            expect(page.get_by_role("alert").filter(has_text="You don\u2019t have permission to view this section.")).to_be_visible()
             page.unroute("**/v1/me", read_only)
 
             assert not errors, errors

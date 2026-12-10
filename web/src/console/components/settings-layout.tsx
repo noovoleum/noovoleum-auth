@@ -21,7 +21,7 @@ export function SettingsLayout({
   className,
 }: {
   sections: SettingsSectionDef[]
-  active: string
+  active: string | undefined
   onSelect: (id: string) => void
   children: ReactNode
   className?: string
