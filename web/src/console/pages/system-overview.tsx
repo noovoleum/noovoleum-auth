@@ -7,7 +7,6 @@ import { Activity, Building2, KeyRound, LayoutGrid, Users, type LucideIcon } fro
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
-import { useMe } from "../shell"
 import { overviewAtom } from "../data"
 import type { PlatformOverview } from "../../../../shared/api.ts"
 

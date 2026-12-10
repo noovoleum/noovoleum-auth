@@ -31,8 +31,9 @@ export function SystemSettingsPage({ section }: { section?: SystemSection }) {
   const navigate = useNavigate()
   const allowed = SECTIONS.filter((s) =>
     s.id === "overview" ? me.platformRead : s.id === "security" ? me.settingsRead : me.systemRead)
-  // Default to the security policy section; a deep-linked section without the
-  // capability falls back to the first granted one.
+  // No deep link: default to the security policy section. A deep-linked section
+  // without the capability is a refusal, not a silent redirect to another section.
+  const requested = section
   const active = section && allowed.some((s) => s.id === section)
     ? section
     : (allowed.find((s) => s.id === "security") ?? allowed[0])?.id
@@ -41,11 +42,13 @@ export function SystemSettingsPage({ section }: { section?: SystemSection }) {
     <PageHeader title="Settings" description="Security policy, signing keys, and runtime provenance for this identity provider." />
     {allowed.length === 0
       ? <p role="alert" className="text-sm">You don’t have permission to view any system settings.</p>
-      : <SettingsLayout sections={allowed} active={active!} onSelect={select}>
+      : requested && !allowed.some((s) => s.id === requested)
+        ? <p role="alert" className="text-sm">You don’t have permission to view this section.</p>
+        : <SettingsLayout sections={allowed} active={active!} onSelect={select}>
           {active === "overview" && <OverviewSection />}
           {active === "security" && <SecuritySection />}
           {active === "keys" && <KeysSection />}
-        </SettingsLayout>}
+          </SettingsLayout>}
   </>
 }
 

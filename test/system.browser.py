@@ -118,6 +118,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("noov_schema_version table", exact=True)).to_be_visible()
             expect(page.get_by_text(IMAGE, exact=True)).to_be_visible()
             expect(page.get_by_text("Private key material never leaves the server.", exact=False)).to_be_visible()
+
+            # 1b. The section nav actually navigates: click through to keys and back to security.
+            page.get_by_role("button", name="Signing keys & build").click()
+            expect(page).to_have_url(origin + "/system/settings?section=keys")
+            expect(page.get_by_role("heading", name="Signing keys & build", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Security policy").click()
+            expect(page).to_have_url(origin + "/system/settings?section=security")
             key_inventory = page.get_by_role("list", name="Signing keys")
             for text in ("ES256", "RS256"):
                 expect(key_inventory.get_by_text(text, exact=True).first).to_be_visible()

@@ -157,7 +157,7 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
     auditHelper.display({
       id: "actor",
       header: "Actor",
-      meta: { className: "max-w-0 truncate font-medium" },
+      meta: { className: "w-48" },
       cell: ({ row }) => <span className="block max-w-full truncate" title={row.original.actor}>{row.original.actor}</span>,
     }),
     auditHelper.display({

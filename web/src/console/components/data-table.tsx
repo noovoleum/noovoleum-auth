@@ -7,9 +7,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { cn } from "@/lib/utils"
 
 // ponycast: v9 mixes sorting methods into Column through its feature map, which only
-// resolves for concrete feature sets — a generic view component must cast once. Rows
-// here are display columns unless the caller registers sorting, and getCanSort() still
-// gates the button, so a caller without the feature can never reach the cast path.
+// resolves for concrete feature sets — a generic view component must cast once. This
+// REQUIRES the caller to register rowSortingFeature (both current callers do): without
+// it getIsSorted() is undefined at first render and this file crashes. getCanSort()
+// still gates the sort button; display columns never show one.
 type SortableColumn<TData extends RowData> = Column<TableFeatures & Pick<StockFeatures, "rowSortingFeature">, TData>
 
 // Shared table presentation: bordered, sortable header buttons with
@@ -98,9 +99,9 @@ export function DataTable<TFeatures extends TableFeatures, TData extends RowData
             </TableBody>
             </Table>
           </div>
-          {footer}
         </>
       )}
+      {footer}
     </div>
   )
 }

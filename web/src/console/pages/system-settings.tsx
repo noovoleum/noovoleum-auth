@@ -54,7 +54,11 @@ const problemMessage = (status: number, code?: string) => {
 
 async function request<A>(url: string, options?: RequestInit): Promise<A> {
   const res = await fetch(url, { ...options, cache: "no-store", redirect: "error", headers: { accept: "application/json", ...(options?.body ? { "content-type": "application/json" } : {}) } })
-  const parsed = await res.json().catch(() => ({})) as unknown
+  const text = await res.text()
+  let parsed: unknown = undefined
+  try { parsed = text.length ? JSON.parse(text) : undefined } catch { parsed = undefined }
+  if (res.ok && (parsed === undefined || typeof parsed !== "object"))
+    throw new Error("The settings endpoint answered with something that is not JSON — check for a proxy serving HTML instead of the API.")
   const body = (parsed && typeof parsed === "object" ? parsed : {}) as { code?: string; detail?: string }
   if (!res.ok) throw new HttpError(res.status, body.code, problemMessage(res.status, body.code), body as Record<string, unknown>)
   return body as A
