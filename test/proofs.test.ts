@@ -12516,8 +12516,11 @@ describe("deleted sign-in: every refuted path answers with a mapped error, never
     const authz = await startSocial(jar, { provider: "authentik", callbackURL: "/account/security" })
     expect(`${authz.origin}${authz.pathname}`).toBe(`${upstream}/authorize`)
     const cb = await navigate(`/api/auth/callback/authentik?code=del-upstream-code&state=${encodeURIComponent(authz.searchParams.get("state")!)}`, jar)
-    // RED on main: the plugin reaches the session create and the trigger turns it into a 500. Mapped: no session row.
-    expect(cb.status).not.toBe(500)
+    // RED on main: the plugin reaches the session create and the trigger turns it into a 500. Mapped: the callback's
+    // redirectOnError turns the choke-point's INACTIVE_SUBJECT APIError into a 302 to the error URL carrying the code,
+    // and no session row exists.
+    expect(cb.status).toBe(302)
+    expect(cb.headers.get("location")).toContain("error=INACTIVE_SUBJECT")
     expect((await q(`select id from session where "userId"=$1`, [id])).length).toBe(0)
   })
 
