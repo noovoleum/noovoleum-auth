@@ -12037,6 +12037,23 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
     expect(rows.find((r) => r.type === "audit.member.update")!.data).toMatchObject({ table: "member", operation: "update", row_id: b })
   }, 60_000)
 
+  test("two invitation writes to one org in a transaction stay two rows (the dedup key keeps row identity)", async () => {
+    const org = await newOrg("twinvite")
+    const rows = await added("sql.two-invitations", () => forOrg(org.id), async () => {
+      const c = await db.connect()
+      try {
+        await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+        for (const e of [`f7r-twi-a-${tag}@agrinas.test`, `f7r-twi-b-${tag}@agrinas.test`])
+          await c.query(`insert into invitation (id, "organizationId", email, role, status, "inviterId", "expiresAt", "createdAt")
+            values ($1, $2, $3, 'member', 'pending', $4, now() + interval '1 day', now())`,
+            [randomUUID(), org.id, e, (await q<{ id: string }>(`select id from "user" where email='owner@agrinas.test'`))[0]!.id])
+        await c.query("commit")
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    })
+    expect(rows.map((r) => r.type)).toEqual(["org.invitation.created", "org.invitation.created"])
+    expect(new Set(rows.map((r) => (r.data as { email?: string }).email)).size).toBe(2)
+  }, 60_000)
+
   test("FLUSH_OUTBOX_NOW fires a pending flush before audit_event DDL", async () => {
     const { FLUSH_OUTBOX_NOW } = await import("../server/audit-write.ts")
     const org = await newOrg("flushguard")

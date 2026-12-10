@@ -520,13 +520,13 @@ const AUDIT_TRIGGERS = `
         select s1.v, s1.n from jsonb_array_elements(st) with ordinality as s1(v, n) where s1.v->>'k' = 'semantic'
         union all
         select u.v, u.n from (
-          select distinct on (s2.v->>'t', s2.v->>'s', (s2.v->'d') - 'audit_event_id') s2.v, s2.n
+          select distinct on (s2.v->>'t', s2.v->>'s', s2.v->>'rid', (s2.v->'d') - 'audit_event_id') s2.v, s2.n
           from jsonb_array_elements(st) with ordinality as s2(v, n)
           where s2.v->>'k' = 'audit' and not claimed and (s2.v ? 'x' or not exists (
             select 1 from jsonb_array_elements(st) as typed_in_table(v)
             where typed_in_table.v->>'k' = 'audit' and typed_in_table.v ? 'x' and typed_in_table.v->>'tbl' = s2.v->>'tbl'
             and typed_in_table.v->>'rid' = s2.v->>'rid'))
-          order by s2.v->>'t', s2.v->>'s', (s2.v->'d') - 'audit_event_id', s2.n) u
+          order by s2.v->>'t', s2.v->>'s', s2.v->>'rid', (s2.v->'d') - 'audit_event_id', s2.n) u
       ) w order by w.n;
     return null;
   end $$;
