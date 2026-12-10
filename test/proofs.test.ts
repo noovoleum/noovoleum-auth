@@ -115,7 +115,7 @@ const waitHealthy = async (base: string, what: string, children: Child | Child[]
       await Promise.race([Promise.all(all.map((c) => c.exitCode !== null ? serverDrained.get(c) : undefined)), Bun.sleep(2000)])
       throw new Error(`${what} did not start\n${all.map((c, i) => {
         const t = serverTail.get(c)
-        return `--- server ${i} exit=${c.exitCode ?? "running"}; ${t?.stdoutFile ? `stdout in ${t.stdoutFile}` : `stdout (tail) ---\n${t?.out || "(empty)"}`}\n--- server ${i} stderr (tail) ---\n${t?.err || "(empty)"}`
+        return `--- server ${i} exit=${c.exitCode ?? "running"}; ${t?.stdoutFile ? `stdout in ${t.stdoutFile}` : `stdout (tail) ---\n${t?.tail?.out || "(empty)"}`}\n--- server ${i} stderr (tail) ---\n${t?.tail?.err || "(empty)"}`
       }).join("\n")}`)
     }
     await Bun.sleep(every)
