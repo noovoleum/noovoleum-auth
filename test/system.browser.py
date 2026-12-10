@@ -90,6 +90,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             page.route("**/v1/engine/system", engine_system)
             page.route("**/v1/engine/system/**", lambda r: r.fulfill(status=404, json={"code": "not_found"}))
+            page.route("**/v1/engine/settings", lambda r: r.fulfill(json={"items": [], "readAt": None}))
 
             def shot(name):
                 page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)")
@@ -118,13 +119,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("noov_schema_version table", exact=True)).to_be_visible()
             expect(page.get_by_text(IMAGE, exact=True)).to_be_visible()
             expect(page.get_by_text("Private key material never leaves the server.", exact=False)).to_be_visible()
-
-            # 1b. The section nav actually navigates: click through to keys and back to security.
-            page.get_by_role("button", name="Signing keys & build").click()
-            expect(page).to_have_url(origin + "/system/settings?section=keys")
-            expect(page.get_by_role("heading", name="Signing keys & build", exact=True)).to_be_visible()
-            page.get_by_role("button", name="Security policy").click()
-            expect(page).to_have_url(origin + "/system/settings?section=security")
             key_inventory = page.get_by_role("list", name="Signing keys")
             for text in ("ES256", "RS256"):
                 expect(key_inventory.get_by_text(text, exact=True).first).to_be_visible()
@@ -147,6 +141,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             if width == 1024:
                 expect(page.locator("[data-slot=sidebar]").first).to_have_attribute("data-state", "expanded")
             shot("system-page")
+
+            # 1c. The section nav actually navigates: to Security policy and back, ending on keys.
+            page.get_by_role("button", name="Security policy").click()
+            expect(page).to_have_url(origin + "/system/settings?section=security")
+            page.get_by_role("button", name="Signing keys & build").click()
+            expect(page).to_have_url(origin + "/system/settings?section=keys")
+            expect(page.get_by_role("heading", name="Signing keys & build", exact=True)).to_be_visible()
 
             # 2. Missing fields read Unknown, never "NaN days", a blank or an eligibility claim.
             system["image_sha"] = None

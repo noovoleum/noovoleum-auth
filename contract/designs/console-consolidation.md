@@ -1,6 +1,6 @@
 # Console consolidation (AUTH-46)
 
-**Status:** design for review (proposal), not implemented. Measured at `origin/main` `bfbf00a0` (2026-12-08). No production page under `web/src/console/pages/`, shared component under `web/src/components/`, server code under `server/`, or contract amendment to `contract/CONSOLE.md` ships in this PR. Implementation begins as dependency-ordered tracer PRs only after the owner selects an option, answers *Decisions for the owner*, and approves the rendered static mockups in [contract/mockups/console-consolidation/](../mockups/console-consolidation/index.html).
+**Status:** implemented — AUTH-46 (D7), delivered in PR #107. The original survey measured `origin/main` `bfbf00a0` (2026-12-08); the rendered static mockups live in [contract/mockups/console-consolidation/](../mockups/console-consolidation/index.html).
 
 ## Glossary
 
@@ -110,7 +110,7 @@ Every platform role in [server/acl.ts:37-45](../../server/acl.ts#L37-L45) either
   - §2 #1 + §2 #10 + §2 #11 → **System settings** (`SettingsLayout` at `/system/settings` with sections: **Overview**, **Security policy**, **Signing keys & build**, plus reserved section slots for **Webhooks & sinks** and **Break-glass recovery**). Legacy `/system/overview` redirects (`replace`) to `/system/settings?section=overview`; legacy `/system/system` redirects (`replace`) to `/system/settings?section=keys`.
   - §2 #1 (`Platform overview`), §2 #6 (`Platform staff`), §2 #7 (`Apps & clients`), §2 #8 (`Sessions`), and §2 #9 (`Audit log`) keep their destinations and are rebuilt on the promoted organisms.
 - **Org sidebar destinations:** **5 → 5** (`Overview`, `Members`, `Roles`, `Allowed permissions`, `Audit log`). Each org destination has a distinct audience or write gate (member CRUD vs custom role matrix vs platform-admin-only ceiling vs audit log), so merging org destinations would hide capability boundaries; instead every org page is rebuilt on `QueryState`, `DataTable`, `AuditFeed`, and `FactTile`.
-- **Total console sidebar destinations (excluding `/dev`):** **15 → 14** (1 Personal + 5 Org + 8 System). Active System routes drop from **17 → 16** immediately (and to **12** if Owner Decision #2 collapses the 5 `/applications/clients/$app/*` sub-routes into `?tab=` query parameters).
+- **Total console sidebar destinations (excluding `/dev`):** **15 → 13** (1 Personal + 5 Org + 7 System). Active System routes drop from **17 → 15** (two legacy pages are redirects; **10** if Owner Decision #2 collapses the 5 `/applications/clients/$app/*` sub-routes into `?tab=` query parameters).
 - **Shell width update:** widen the main container in [web/src/console/shell.tsx:73](../../web/src/console/shell.tsx#L73) from `max-w-[904px]` to `max-w-[1200px]` for dense 2–3 column organisms, while keeping single-column forms capped at `max-w-2xl`.
 
 ### Option B — Keep all destinations, rebuild every page on organisms

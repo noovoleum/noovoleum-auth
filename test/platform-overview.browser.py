@@ -2,7 +2,7 @@
 
 Covers the System nav's System settings item (capability-gated), the merged settings page's overview
 section (?section=overview) fact tiles including the C15 "unknown" state, the ⌘K palette entry, and
-the security-section fallback without `auth:platform:read`.
+the section-refusal alert shown without `auth:platform:read`.
 Screenshots are synthetic-fixture renders.
 """
 import json
@@ -130,8 +130,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("dialog").get_by_role("option", name="System settings", exact=True)).to_be_visible()
             page.keyboard.press("Escape")
 
-            # 4. Without the capability: no nav item, and the overview deep link falls back
-            #    to the sections the user can read (security policy here).
+            # 4. Without the capability: no nav item, and the overview deep link shows the
+            #    section refusal instead of another section's content.
             def read_only(r):
                 return r.fulfill(json=me(platform_read=False))
             page.route("**/v1/me", read_only)

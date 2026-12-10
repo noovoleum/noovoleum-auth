@@ -42,13 +42,11 @@ export function SystemSettingsPage({ section }: { section?: SystemSection }) {
     <PageHeader title="Settings" description="Security policy, signing keys, and runtime provenance for this identity provider." />
     {allowed.length === 0
       ? <p role="alert" className="text-sm">You don’t have permission to view any system settings.</p>
-      : requested && !allowed.some((s) => s.id === requested)
-        ? <p role="alert" className="text-sm">You don’t have permission to view this section.</p>
-        : <SettingsLayout sections={allowed} active={active!} onSelect={select}>
-          {active === "overview" && <OverviewSection />}
-          {active === "security" && <SecuritySection />}
-          {active === "keys" && <KeysSection />}
-          </SettingsLayout>}
+      : <SettingsLayout sections={allowed} active={active!} onSelect={select}>
+          {requested && !allowed.some((s) => s.id === requested)
+            ? <p role="alert" className="text-sm">You don’t have permission to view this section.</p>
+            : <>{active === "overview" && <OverviewSection />}{active === "security" && <SecuritySection />}{active === "keys" && <KeysSection />}</>}
+        </SettingsLayout>}
   </>
 }
 
