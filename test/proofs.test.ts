@@ -12456,12 +12456,14 @@ describe("deleted sign-in: every refuted path answers with a mapped error, never
     // A fresh code minted AFTER the delete proves the refusal is not the spent-code INVALID_OTP (a spent code
     // would answer INVALID_OTP on any tree). The plugin answers a deleted subject's valid code with its own
     // mapped 400 VALIDATION_ERROR instead of the hook's raw 401; on the pre-fix base the same request died in
-    // the session trigger's 500.
+    // the session trigger's 500. The direct-SQL delete leaves the control's session row in place (only the
+    // engine's delete path clears sessions); what this pins is that the refusal itself adds no row.
     const otp2 = "894520"
     await mintOtp(email, otp2)
+    const sessionsBefore = (await q(`select id from session where "userId"=$1`, [id])).map((r: { id: string }) => r.id)
     const refused = await post("/api/auth/sign-in/email-otp", {}, { email, otp2 })
     expect([refused.status, (await refused.json()).code]).toEqual([400, "VALIDATION_ERROR"])
-    expect((await q(`select id from session where "userId"=$1`, [id])).length).toBe(0)
+    expect((await q(`select id from session where "userId"=$1`, [id])).map((r: { id: string }) => r.id)).toEqual(sessionsBefore)
   })
 
   test("the two-factor sign-in branch refuses a deleted user with 401 before any session exists", async () => {
