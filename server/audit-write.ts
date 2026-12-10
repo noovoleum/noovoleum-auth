@@ -88,7 +88,7 @@ const fields = {
   "sink.reconciled": { sink: identifier, epoch: identifier, firstSeq: count, lastSeq: count },
   "auth.login.failed": { userId: id },
   "security.alert": { detection: identifier, detectionKey: identifier, userId: id, orgId: id, sink: identifier, epoch: identifier,
-    lagSeconds: count, firstSeq: count, lastSeq: count, rows: count, roles: list, added: list },
+    lagSeconds: count, firstSeq: count, lastSeq: count, rows: count, added: list },
 } satisfies Record<string, Record<string, Field>>
 export type AuditEvent = keyof typeof fields
 

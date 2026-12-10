@@ -2,6 +2,7 @@
 import { isIP } from "node:net"
 import { ManifestError } from "./manifest-error.ts"
 import type { Reader } from "./db.ts"
+import { semanticType } from "./outbox.ts"
 
 export type AuditCursor = { at: string; id: string }
 export type AuditFilters = {
@@ -156,29 +157,20 @@ export const auditActorError = (f: AuditFilters, pii: boolean) => {
   if (!pii && (!PSEUDONYMOUS_ACTOR.test(f.actor) || !isAuditIdentifier(f.actor))) return new ManifestError(400, "invalid_filter")
   return undefined
 }
-const TYPE_SQL = `case a.what
-  when 'ceiling' then 'org.ceiling.updated'
-  when 'role.create' then 'org.role.created'
-  when 'role.update' then 'org.role.updated'
-  when 'member.add' then 'org.member.added'
-  when 'member.remove' then 'org.member.removed'
-  when 'member.role' then 'org.member.role_changed'
-  when 'invitation.create' then 'org.invitation.created'
-  when 'invitation.cancel' then 'org.invitation.cancelled'
-  when 'staff.roles' then 'platform.staff.roles_updated'
-  when 'organization.status' then 'organization.status_changed'
-  when 'organization.rename' then 'organization.renamed'
-  when 'register' then 'app.registered'
-  when 'app.custom_permissions' then 'app.custom_permissions_updated'
-  when 'registry.pull' then 'registry.pulled'
-  when 'registry.pull_error' then 'registry.pull_failed'
-  when 'registry.apply' then 'registry.applied'
-  else a.what end`
+// The SQL twin of outbox.ts's semanticAuditEvent: same type table, same subject precedence (a detection, then org, user,
+// app, else the system), so a row reads the same here as in the sink stream. The WHERE clause and the projection evaluate
+// the same expression on each row, so a filter can never disagree with what the row shows.
+const sqlName = (s: string) => {
+  if (!/^[a-z][a-z0-9._]*$/.test(s)) throw new Error(`audit type mapping is not a plain event name: ${s}`)
+  return `'${s}'`
+}
+const TYPE_SQL = `case a.what ${Object.entries(semanticType).map(([what, type]) => `when ${sqlName(what)} then ${sqlName(type)}`).join(" ")} else a.what end`
 const SUBJECT_SQL = `case
   when a.what='security.alert' and a.detail->>'detection' is not null and a.detail->>'detectionKey' is not null
     then 'detection:' || (a.detail->>'detection') || ':' || (a.detail->>'detectionKey')
   when a.detail->>'orgId' is not null then 'org:' || (a.detail->>'orgId')
   when a.detail->>'userId' is not null then 'user:' || (a.detail->>'userId')
+  when a.detail->>'app' is not null then 'app:' || (a.detail->>'app')
   else 'system:auth' end`
 
 function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
@@ -189,7 +181,9 @@ function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
     values.push(value)
     sql.push(expression(values.length))
   }
-  if (orgId) add((n) => `(coalesce(a.org_path @> array[$${n}]::text[], false) or (a.org_path is null and a.detail->>'orgId' = $${n}))`, orgId)
+  // Tenant scope is the write-time subtree, never user-level rows (org_path null and no org id), and never detection
+  // output: an alert about an org is platform-only (APPROVALS §6, CONSOLE page 9), whatever org_path its row carries.
+  if (orgId) add((n) => `((coalesce(a.org_path @> array[$${n}]::text[], false) or (a.org_path is null and a.detail->>'orgId' = $${n})) and a.what <> 'security.alert')`, orgId)
   if (f.from) add((n) => `a.at >= $${n}::timestamptz`, f.from)
   if (f.to) add((n) => `a.at ${f.toExclusive ? "<" : "<="} $${n}::timestamptz`, f.to)
   if (f.actor) add((n) => pii ? `(a.actor = $${n} or author.pii->>'email' = $${n} or author.pii->>'ip' = $${n})` : `a.actor = $${n}`, f.actor)

@@ -223,7 +223,9 @@ export async function writeOutboxEvent(c: Reader, input: OutboxEventInput) {
   )
 }
 
-const semanticType: Record<string, string> = {
+/** Evidence event name -> semantic outbox type. Events absent here keep their own name. The audit list's `type` filter and
+ *  column are generated from this one table (audit-log.ts), so the two can never disagree. */
+export const semanticType: Record<string, string> = {
   "ceiling": "org.ceiling.updated",
   "role.create": "org.role.created",
   "role.update": "org.role.updated",
@@ -273,6 +275,8 @@ export function semanticAuditEvent(what: string, detail: Record<string, unknown>
 
 type Connectable = { connect(): Promise<pg.PoolClient> }
 const numberOrNull = (v: unknown) => v === null || v === undefined ? null : Number(v)
+/** The audit sinks this replica runs (`AUDIT_SINKS`, comma list; `stdout` when unset). The sink watchdog watches the same list. */
+export const configuredSinks = () => (process.env.AUDIT_SINKS ?? "stdout").split(",").map((s) => s.trim()).filter(Boolean)
 
 /** One sequencer pass. Explicitly one transaction on the writable primary; no acl_revision lock participates. */
 export async function sequenceOutboxOnce(database: Connectable = pool, limit = 1000) {
@@ -363,7 +367,7 @@ export function startOutboxWorker(database: pg.Pool = pool) {
   const workerMode = process.env.OUTBOX_WORKER ?? "on"
   if (workerMode !== "on" && workerMode !== "off") throw new Error("OUTBOX_WORKER must be 'on' or 'off'")
   if (workerMode === "off") return async () => {}
-  const sinks = (process.env.AUDIT_SINKS ?? "stdout").split(",").map((s) => s.trim()).filter(Boolean)
+  const sinks = configuredSinks()
   const stdoutEnabled = sinks.includes("stdout")
   const otlpEnabled = sinks.includes("otlp")
   if (otlpEnabled) validateOtlpOperatorConfig()
