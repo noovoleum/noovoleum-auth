@@ -14,7 +14,7 @@ import { twoFactor } from "better-auth/plugins"
 import { hasRequestState, runWithRequestState, runWithTransaction } from "@better-auth/core/context"
 import { CompiledQuery, Kysely, PostgresDialect } from "kysely"
 import type { PoolClient } from "pg"
-import { actorCtx, pool, type Reader } from "./db.ts"
+import { actorCtx, pool, txReader, type Reader } from "./db.ts"
 import { hasPassword, mailedCode, tick, totpVerified } from "./guards.ts"
 
 const plugin = twoFactor({ issuer: "Noovoleum Auth", allowPasswordless: true })
@@ -90,7 +90,10 @@ async function transact<A>(context: AuthContext, f: (tx: Reader, adapter: DBTran
         return { rows: result.rows, rowCount: Number(result.numAffectedRows ?? result.rows.length) }
       } }
       adapter = await getAdapter({ ...context.options, database: { db: trx, type: "postgres" } })
-      return fn(adapter)
+      const txAdapter = adapter
+      // Better Auth's body — and with it the session-create choke-point check — rides the transaction's own
+      // connection (txReader): the pool's other connections belong to the other enrolments and revocations.
+      return txReader.run(reader, () => fn(txAdapter))
     }) }, async () => {
       if (!reader || !adapter) throw new Error("enrolment requires a database transaction")
       await reader.query(`set local lock_timeout = '5s'`)
