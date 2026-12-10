@@ -9844,7 +9844,7 @@ describe("F4B audit pseudonymous", () => {
       for (const redacted of ["f***@bangchak.test", "203.0.113.x", "[redacted]"]) expect(csv).toContain(redacted)
       for (const hidden of [email, subjectEmail, ip, name]) expect(csv.includes(hidden)).toBe(false)
       const [exportReceipt] = await q(`select id::text,detail from acl_audit where actor=$1 and what='audit.exported' order by acl_audit.id desc limit 1`, [`user:${actorId}`])
-      expect(exportReceipt.detail).toEqual({ scope: "system", rows: 1, actionSet: true, actorSet: true, qSet: false })
+      expect(exportReceipt.detail).toEqual({ scope: "system", rows: 1, actionSet: true, actorSet: true, qSet: false, typeSet: false, classSet: false, subjectSet: false })
       expect(await q(`select 1 from acl_audit_pii where audit_id=$1`, [exportReceipt.id])).toEqual([])
 
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"], "auth:audit.pii": ["read"] }))
