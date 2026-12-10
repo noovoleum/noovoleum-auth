@@ -12445,16 +12445,20 @@ describe("deleted sign-in: every refuted path answers with a mapped error, never
   })
   afterAll(async () => { reqBase = BASE; await stopServer(srv); ses?.stop(true); up?.stop(true) })
 
-  test("email-otp refuses a deleted user's valid code with the plugin's own invalid-code shape", async () => {
+  test("email-otp refuses a deleted user's fresh valid code with 401 INACTIVE_SUBJECT", async () => {
     const email = `del-otp-${randomBytes(4).toString("hex")}@noov.test`
     const id = await cli("user", email, "Deleted OTP")
     const otp = "492713"
     await mintOtp(email, otp)
     const alive = await post("/api/auth/sign-in/email-otp", {}, { email, otp })
-    expect([alive.status, (await alive.json()).user?.email]).toEqual([200, email]) // control: the same minted code signs in while alive
+    expect([alive.status, (await alive.json()).user?.email]).toEqual([200, email]) // control: a valid code signs in while alive (and consumes itself)
     await deleteUser(id)
-    const refused = await post("/api/auth/sign-in/email-otp", {}, { email, otp })
-    expect([refused.status, (await refused.json()).code]).toEqual([400, "INVALID_OTP"])
+    // A fresh code minted AFTER the delete: nothing consumes it before the subject check, so the refusal
+    // below is the deleted-subject check's mapped 401, not the plugin's spent-code INVALID_OTP.
+    const otp2 = "894520"
+    await mintOtp(email, otp2)
+    const refused = await post("/api/auth/sign-in/email-otp", {}, { email, otp2 })
+    expect([refused.status, (await refused.json()).code]).toEqual([401, "INACTIVE_SUBJECT"])
   })
 
   test("the two-factor sign-in branch refuses a deleted user with 401 before any session exists", async () => {

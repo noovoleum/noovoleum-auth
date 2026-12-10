@@ -267,12 +267,13 @@ export const auth = betterAuth({
     additionalFields: { authMethod: { type: "string", required: false, input: false } } },
   databaseHooks: {
     session: { create: { before: async (session, ctx) => {
-      // AUTH-13: the mapped refusal at the session-create choke point — a deleted (or banned) subject never gets a
-      // session row. Most sign-in flows are refused earlier (password by the guards hook, magic link by
-      // magic-link.ts, email-otp and passkey by their plugins' own failure shapes, an SSO link race by the
-      // auth bridge's inactive-session refusal), but the two-factor verify and the already-linked OAuth callback
-      // reach straight into the session create: without this check the database trigger's refusal surfaces as a 500.
-      // The trigger (engine-store.ts) stays as the database's last line.
+      // AUTH-13: the mapped refusal at the session-create choke point — a deleted subject never gets a session
+      // row. This hook is what refuses email-otp, passkey, the two-factor verify and the already-linked OAuth
+      // callback for a deleted subject; password is refused earlier by the guards hook, magic link by
+      // magic-link.ts, and an SSO link race by the auth bridge's inactive-session refusal. (A banned subject is
+      // refused earlier with BANNED_USER; the banned half here is defence in depth.) The read below and the
+      // insert are separate pool checkouts, so a deletion committing in between still reaches the trigger as a
+      // 500 — the trigger (engine-store.ts) stays as the database's last line.
       if (!await activeUser(session.userId)) throw new APIError("UNAUTHORIZED", { message: "This account can no longer be used to sign in", code: "INACTIVE_SUBJECT" })
       return { data: { ...session, authMethod: await sessionAuthMethod(ctx, session.userId) } }
     } } },
