@@ -12270,7 +12270,7 @@ describe("f7 one row per write: PR 103 review carry-overs", () => {
 describe("f7 proof harness: a server that dies on start says why", () => {
   test("the failure message names the exit code, shows both tails and ENDS with stderr, even for a child that dies at once", async () => {
     for (let i = 0; i < 20; i++) {
-      const dead = spawnServer([NODE, "-e", `console.log("harness-out-${i}"); console.error("harness-marker-${i}"); process.exitCode = 3`], env)
+      const dead = spawnServer([NODE, "-e", `console.log("harness-out-${i}"); console.error("harness-marker-${i}"); process.exit(3)`], env)
       const failure = await waitHealthy(`http://127.0.0.1:${await freePort()}`, "probe server", dead).then(() => "", (e: Error) => e.message)
       expect(failure).toMatch(new RegExp(`^probe server did not start\\n--- server 0 exit=3; stdout \\(tail\\) ---\\nharness-out-${i}\\n\\n--- server 0 stderr \\(tail\\) ---\\nharness-marker-${i}\\n$`))
     }
