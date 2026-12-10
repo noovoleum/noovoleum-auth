@@ -55,7 +55,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             errors = []
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
             me = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": True}, "orgs": [],
-                  "platformOwner": True, "systemRead": True, "systemManage": True, "mfaEnabled": True, "authenticator": True}
+                  "platformOwner": True, "systemRead": True, "systemManage": True, "settingsRead": True, "platformRead": True, "mfaEnabled": True, "authenticator": True}
             system = {"image_sha": IMAGE, "migration_version": 1, "checked_at": "2026-12-02T12:00:00Z",
                       "keys": [key("ES256", ES_KID, True, 90000), key("RS256", RSA_KID, False, 3600)],
                       "rotation_requests": [
@@ -236,6 +236,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("button", name="Request rotation", exact=True)).to_have_count(0)
             expect(page.get_by_text("cli key rotate --requests", exact=True)).to_be_visible()
             me["systemRead"] = False
+            me["settingsRead"] = False
+            me["platformRead"] = False
             page.reload()
             expect(page.get_by_role("alert").filter(has_text="You don’t have permission to view any system settings.")).to_be_visible()
             expect(page.get_by_text(RSA_KID, exact=True)).to_have_count(0)
