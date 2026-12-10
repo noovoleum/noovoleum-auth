@@ -660,10 +660,14 @@ named source:
 |---|---|
 | Failed sign-in burst (per account, per client IP) | A Better Auth `after` hook ([server/guards.ts:653–674](../server/guards.ts#L653-L674)) on handled sign-in failures writes `auth.login.failed`. Rejections that happen before dispatch (rate limit, malformed request) have no observer on the pinned stack, so they are **deferred** too. Client IP is used only where `CLIENT_IP_HEADER` ([server/auth.ts:275](../server/auth.ts#L275)) is configured and the ingress check of §12 A1 passed. |
 | Refresh-token reuse | **Deferred.** The pinned oauth-provider returns the same `invalid_grant` for terminal reuse as for other failures and exposes no callback. It needs an upstream hook or an observer at that branch before it can ship. |
-| Platform role granted / ceiling widened | `member` role diff in the guarded write path ([server/acl.ts:184](../server/acl.ts#L184)); `setCeiling` before/after diff ([server/acl.ts:445–462](../server/acl.ts#L445-L462)) |
-| Approval abuse: request volume per requester, resubmission after deny | Approval submit path |
-| Sink lag / stopped | Watchdog |
-Each detection is a bounded indexed query run once a minute, with deduplicated `security.alert` events.
+| Platform role granted / ceiling widened | Existing `platform.staff.roles_updated` and `org.ceiling.updated` outbox rows; the detector diffs `previous_roles`/`roles` and the previous ceiling event for the same subject rather than adding a parallel write |
+| Approval abuse: request volume per requester, resubmission after deny | **Deferred to A2** with the approval submit path |
+| Sink lag / stopped | Out-of-band watchdog in the detection worker, comparing each sink cursor with the sequencer high-water mark |
+Each detection is a bounded indexed query run once a minute, with deduplicated audit-class `security.alert` events.
+The detection worker is controlled by `OUTBOX_DETECTIONS` (`on` by default; `off` only for proofs/development).
+The sink alert carries the sink name, lag seconds and `(epoch, seq)` range, and also fires when either half of the
+hot-spool retention budget (7 days or 2 GiB) is covered by the sink's unacknowledged range. Failed-sign-in alert
+subjects use a keyed HMAC of the account and client-IP identity, never the email or IP itself.
 People are notified through Microsoft Teams and email only (no Discord or Telegram; break-glass recovery
 keeps CONSOLE §1's out-of-band SMS/pager plus email). Detecting decisions made outside a voter's usual
 hours is deferred until there is data to define "usual hours".

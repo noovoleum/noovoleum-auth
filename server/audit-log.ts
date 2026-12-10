@@ -13,10 +13,13 @@ export type AuditFilters = {
   actor?: string
   actorInvalidSyntax?: boolean
   action?: string
+  type?: string
+  class?: string
+  subject?: string
   q?: string
   limit: number
 }
-export type AuditRow = { id: string; at: string; actor: string; what: string; detail: unknown }
+export type AuditRow = { id: string; at: string; actor: string; what: string; type: string; class: string; subject: string; detail: unknown }
 
 const bad = (code: string, detail = code): never => { throw new ManifestError(400, code, detail) }
 const CONTROL = /[\u0000-\u001f\u007f]/
@@ -117,6 +120,21 @@ export function auditFilters(input: URLSearchParams | Record<string, string | un
     if (action.length > 128 || CONTROL.test(action)) bad("invalid_action")
     out.action = action
   }
+  const type = get("type")
+  if (type !== undefined) {
+    if (!type || type.length > 128 || CONTROL.test(type)) bad("invalid_filter")
+    out.type = type
+  }
+  const cls = get("class")
+  if (cls !== undefined) {
+    if (!["audit", "contract", "approval"].includes(cls)) bad("invalid_filter")
+    out.class = cls
+  }
+  const subject = get("subject")
+  if (subject !== undefined) {
+    if (!subject || subject.length > 512 || CONTROL.test(subject)) bad("invalid_filter")
+    out.subject = subject
+  }
   const q = get("q")
   if (q) {
     if (q.length > 100 || CONTROL.test(q)) bad("invalid_query")
@@ -138,6 +156,31 @@ export const auditActorError = (f: AuditFilters, pii: boolean) => {
   if (!pii && (!PSEUDONYMOUS_ACTOR.test(f.actor) || !isAuditIdentifier(f.actor))) return new ManifestError(400, "invalid_filter")
   return undefined
 }
+const TYPE_SQL = `case a.what
+  when 'ceiling' then 'org.ceiling.updated'
+  when 'role.create' then 'org.role.created'
+  when 'role.update' then 'org.role.updated'
+  when 'member.add' then 'org.member.added'
+  when 'member.remove' then 'org.member.removed'
+  when 'member.role' then 'org.member.role_changed'
+  when 'invitation.create' then 'org.invitation.created'
+  when 'invitation.cancel' then 'org.invitation.cancelled'
+  when 'staff.roles' then 'platform.staff.roles_updated'
+  when 'organization.status' then 'organization.status_changed'
+  when 'organization.rename' then 'organization.renamed'
+  when 'register' then 'app.registered'
+  when 'app.custom_permissions' then 'app.custom_permissions_updated'
+  when 'registry.pull' then 'registry.pulled'
+  when 'registry.pull_error' then 'registry.pull_failed'
+  when 'registry.apply' then 'registry.applied'
+  else a.what end`
+const SUBJECT_SQL = `case
+  when a.what='security.alert' and a.detail->>'detection' is not null and a.detail->>'detectionKey' is not null
+    then 'detection:' || (a.detail->>'detection') || ':' || (a.detail->>'detectionKey')
+  when a.detail->>'orgId' is not null then 'org:' || (a.detail->>'orgId')
+  when a.detail->>'userId' is not null then 'user:' || (a.detail->>'userId')
+  else 'system:auth' end`
+
 function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
   const actorError = auditActorError(f, pii)
   if (actorError) return { error: actorError }
@@ -151,6 +194,9 @@ function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
   if (f.to) add((n) => `a.at ${f.toExclusive ? "<" : "<="} $${n}::timestamptz`, f.to)
   if (f.actor) add((n) => pii ? `(a.actor = $${n} or author.pii->>'email' = $${n} or author.pii->>'ip' = $${n})` : `a.actor = $${n}`, f.actor)
   if (f.action) add((n) => `starts_with(a.what, $${n})`, f.action)
+  if (f.type) add((n) => `${TYPE_SQL} = $${n}`, f.type)
+  if (f.class && f.class !== "audit") sql.push(`false`)
+  if (f.subject) add((n) => `${SUBJECT_SQL} = $${n}`, f.subject)
   if (f.q) {
     values.push(f.q)
     const n = values.length
@@ -165,7 +211,7 @@ function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
 }
 
 const PROJECTION = `a.id::text as id, to_char((a.at at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at,
-  coalesce(author.pii->>'email', author.pii->>'ip', a.actor) as actor, a.what,
+  coalesce(author.pii->>'email', author.pii->>'ip', a.actor) as actor, a.what, ${TYPE_SQL} as type, 'audit' as class, ${SUBJECT_SQL} as subject,
   case when subject.audit_id is null and not (author.audit_id is not null and author.pii is null) then a.detail
     else coalesce(a.detail,'{}'::jsonb) || coalesce(subject.pii,'{}'::jsonb) ||
       case when (author.audit_id is not null and author.pii is null) or (subject.audit_id is not null and subject.pii is null)
@@ -273,6 +319,9 @@ export const presentAudit = (row: AuditRow, pii: boolean) => ({
   at: row.at,
   actor: pii ? row.actor : maskString(row.actor),
   what: row.what,
+  type: row.type,
+  class: row.class,
+  subject: row.subject,
   detail: pii ? row.detail : maskPii(row.detail && typeof row.detail === "object" && Object.hasOwn(row.detail, "name")
     ? { ...row.detail, name: "[redacted]" } : row.detail),
 })
@@ -300,5 +349,8 @@ export const auditReceipt = (f: AuditFilters, orgId: string | undefined, rows: n
   ["actionSet", !!f.action],
   ["actorSet", !!f.actor],
   ["qSet", !!f.q],
+  ["typeSet", !!f.type],
+  ["classSet", !!f.class],
+  ["subjectSet", !!f.subject],
   ["rows", rows],
 ])

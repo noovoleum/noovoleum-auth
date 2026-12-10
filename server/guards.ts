@@ -6,6 +6,7 @@
 //   CONSOLE §3 an authenticator needs the password or a mailed enrolment code, never a session alone (enrollment.ts); that
 //   password stays
 import { createHash, createHmac, hkdfSync, randomUUID, timingSafeEqual } from "node:crypto"
+import { isIP } from "node:net"
 import { createLocalJWKSet, jwtVerify } from "jose"
 import { symmetricDecrypt, type SecretConfig } from "better-auth/crypto"
 import { createOTP } from "@better-auth/utils/otp"
@@ -662,6 +663,14 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
   }
   const returned = ctx.context.returned
   const uid = actorCtx.getStore()?.userId
+  if (ctx.path === "/sign-in/email" && returned instanceof APIError && returned.body?.code === "INVALID_EMAIL_OR_PASSWORD" && typeof ctx.body?.email === "string") {
+    const email = ctx.body.email
+    const subject = await one<{ id: string }>(`select id from "user" where lower(email)=lower($1)`, [email])
+    const configured = process.env.CLIENT_IP_HEADER?.toLowerCase()
+    const header = configured ? ctx.headers?.get(configured) ?? ctx.request?.headers.get(configured) ?? undefined : undefined
+    const ip = header && !header.includes(",") && isIP(header.trim()) ? header.trim() : undefined
+    await writeAudit(pool, subject ? `user:${subject.id}` : "unknown", "auth.login.failed", { userId: subject?.id, email, ip })
+  }
   if (ctx.path === "/oauth2/consent" && ctx.body?.accept === false && uid && returned !== undefined && !(returned instanceof Error)) {
     await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.consent', $1, 'oauth.consent.denied', $2)`,
       [`user:${uid}`, new URLSearchParams(String(ctx.body.oauth_query)).get("client_id")])

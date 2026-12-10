@@ -113,6 +113,7 @@ export async function migrate(backfillAudit = false) {
     create unique index if not exists acl_audit_id_key on acl_audit(id);
     create index if not exists acl_audit_at_id_idx on acl_audit(at desc, id desc);
     create index if not exists acl_audit_org_at_id_idx on acl_audit((detail->>'orgId'), at desc, id desc);
+    create index if not exists acl_audit_what_at_idx on acl_audit(what, at);
     alter table acl_app add column if not exists client_id text unique;
     alter table acl_app add column if not exists manifest jsonb;
     alter table acl_app add column if not exists display_name_override text;
@@ -141,6 +142,8 @@ export async function migrate(backfillAudit = false) {
     create index if not exists event_outbox_unsequenced_idx on event_outbox(at, event_id) where seq is null;
     create index if not exists event_outbox_seq_idx on event_outbox(seq) where seq is not null;
     create index if not exists event_outbox_contract_subject_idx on event_outbox(subject, subject_version) where class = 'contract';
+    create index if not exists event_outbox_type_at_idx on event_outbox(type, at, event_id);
+    create index if not exists event_outbox_type_subject_at_idx on event_outbox(type, subject, at, event_id);
     create table if not exists outbox_counter (one boolean primary key default true check (one), next_seq bigint not null default 0 check (next_seq >= 0));
     create table if not exists outbox_cursor (
       sink text not null,

@@ -10,6 +10,7 @@ import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { MailedCodePrompt, useMailedCode } from "./access"
 import { Code } from "../sign-in"
@@ -17,10 +18,10 @@ import { PageHeader, useMe } from "../shell"
 import { json } from "../directory-data"
 import { metaAtom } from "../data"
 import { cn } from "@/lib/utils"
-type AuditRow = { at: string; actor: string; what: string; detail: unknown }
+type AuditRow = { at: string; actor: string; what: string; type?: string; class?: string; subject?: string; detail: unknown }
 type AuditPageData = { items: AuditRow[]; next: string | null }
-type Filters = { from: string; to: string; actor: string; action: string; q: string }
-const EMPTY: Filters = { from: "", to: "", actor: "", action: "", q: "" }
+type Filters = { from: string; to: string; actor: string; action: string; type: string; class: string; subject: string; q: string }
+const EMPTY: Filters = { from: "", to: "", actor: "", action: "", type: "", class: "", subject: "", q: "" }
 const LABEL: Record<string, string> = {
   "org.created": "Org created", "org.status.changed": "Org status", "role.changed": "Role changed", "member.invited": "Member invited",
   "permission.updated": "Permission updated", "permission.added": "Permission added", "permission.removed": "Permission removed",
@@ -146,6 +147,12 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
       <div className="space-y-1"><Label htmlFor="audit-to">To</Label><Input id="audit-to" className="pointer-coarse:h-11" type="date" value={draft.to} onChange={set("to")} /></div>
       <div className="space-y-1"><Label htmlFor="audit-actor">Actor</Label><Input id="audit-actor" className="pointer-coarse:h-11" maxLength={200} value={draft.actor} onChange={set("actor")} placeholder="user:…" /></div>
       <div className="space-y-1"><Label htmlFor="audit-action">Action prefix</Label><Input id="audit-action" className="pointer-coarse:h-11" maxLength={128} value={draft.action} onChange={set("action")} placeholder="member." /></div>
+      <div className="space-y-1"><Label htmlFor="audit-type">Type</Label><Input id="audit-type" className="pointer-coarse:h-11" maxLength={128} value={draft.type} onChange={set("type")} placeholder="org.ceiling.updated" /></div>
+      <div className="space-y-1"><Label htmlFor="audit-class">Class</Label><Select value={draft.class || "all"} onValueChange={(value) => setDraft((d) => ({ ...d, class: value === "all" ? "" : value }))}>
+        <SelectTrigger id="audit-class" className="w-full pointer-coarse:h-11"><SelectValue /></SelectTrigger>
+        <SelectContent><SelectItem value="all">All classes</SelectItem><SelectItem value="audit">Audit</SelectItem><SelectItem value="contract">Contract</SelectItem><SelectItem value="approval">Approval</SelectItem></SelectContent>
+      </Select></div>
+      <div className="space-y-1"><Label htmlFor="audit-subject">Subject</Label><Input id="audit-subject" className="pointer-coarse:h-11" maxLength={512} value={draft.subject} onChange={set("subject")} placeholder="org:… or user:…" /></div>
       <div className="space-y-1"><Label htmlFor="audit-q">Search</Label><Input id="audit-q" className="pointer-coarse:h-11" maxLength={100} value={draft.q} onChange={set("q")} placeholder="Text in action" /></div>
       <div className="col-span-full flex justify-end gap-2 border-t pt-3"><Button type="button" variant="ghost" className="pointer-coarse:h-11" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}><Eraser />Clear</Button><Button type="submit" className="pointer-coarse:h-11"><Search />Apply</Button></div>
     </form>

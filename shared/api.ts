@@ -75,7 +75,7 @@ export const RegisterApp = Schema.Struct({
 })
 export const Ceiling = Schema.Struct({ everything: Schema.Boolean, permissions: Schema.Array(Schema.String) })
 export const SetCeiling = Schema.Struct({ permissions: PermissionMap })
-export const AuditEntry = Schema.Struct({ at: Schema.String, actor: Schema.String, what: Schema.String, detail: Schema.Unknown })
+export const AuditEntry = Schema.Struct({ at: Schema.String, actor: Schema.String, what: Schema.String, type: Schema.String, class: Schema.String, subject: Schema.String, detail: Schema.Unknown })
 export const AuditPage = Schema.Struct({ items: Schema.Array(AuditEntry), next: Schema.NullOr(Schema.String) })
 export const AuditQuery = Schema.Struct({
   before: Schema.optional(Schema.String),
@@ -84,6 +84,9 @@ export const AuditQuery = Schema.Struct({
   to: Schema.optional(Schema.String),
   actor: Schema.optional(Schema.String),
   action: Schema.optional(Schema.String),
+  type: Schema.optional(Schema.String),
+  class: Schema.optional(Schema.String),
+  subject: Schema.optional(Schema.String),
   q: Schema.optional(Schema.String),
 })
 

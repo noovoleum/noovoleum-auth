@@ -1,0 +1,199 @@
+import { createHmac } from "node:crypto"
+import pg from "pg"
+import { pool } from "./db.ts"
+import { writeAudit } from "./audit-write.ts"
+
+type Connectable = { connect(): Promise<pg.PoolClient> }
+type DetectionInput = {
+  detection: string
+  detectionKey: string
+  userId?: string
+  orgId?: string
+  sink?: string
+  epoch?: string
+  lagSeconds?: number
+  firstSeq?: number
+  lastSeq?: number
+  rows?: number
+  roles?: string[]
+  added?: string[]
+}
+export type DetectionOptions = { sinks?: string[]; secret?: string }
+export type DetectionSummary = { failedSigninBursts: number; platformRoleGrants: number; ceilingsWidened: number; sinkLag: number }
+
+const DEDUP_WINDOW = "10 minutes"
+const BURST_WINDOW = "5 minutes"
+const BURST_THRESHOLD = 6
+const SCAN_LIMIT = 200
+const SINK_LAG_SECONDS = 10 * 60
+const RETENTION_SECONDS = 7 * 24 * 3600
+const RETENTION_BYTES = 1024 ** 3
+const HALF = 0.5
+
+const key = (secret: string, material: string) => createHmac("sha256", secret).update(material).digest("base64url").slice(0, 32)
+const configuredSinks = () => (process.env.AUDIT_SINKS ?? "stdout").split(",").map((s) => s.trim()).filter(Boolean)
+const actions = (permissions: unknown) => {
+  if (!permissions || typeof permissions !== "object" || Array.isArray(permissions)) return [] as string[]
+  return Object.entries(permissions as Record<string, unknown>).flatMap(([resource, acts]) =>
+    Array.isArray(acts) ? acts.filter((a): a is string => typeof a === "string").map((action) => `${resource}:${action}`) : [])
+}
+const alertSubject = (input: DetectionInput) => `detection:${input.detection}:${input.detectionKey}`
+
+async function emitAlert(c: pg.PoolClient, input: DetectionInput) {
+  const subject = alertSubject(input)
+  await c.query(`select pg_advisory_xact_lock(hashtextextended($1, 0))`, [`security.alert:${subject}`])
+  const duplicate = await c.query(`select 1 from event_outbox
+    where type='security.alert' and subject=$1 and at >= clock_timestamp() - $2::interval limit 1`, [subject, DEDUP_WINDOW])
+  if (duplicate.rowCount) return false
+  await writeAudit(c, "system:detections", "security.alert", input)
+  return true
+}
+
+async function withAlertTransaction(c: pg.PoolClient, inputs: DetectionInput[]) {
+  let emitted = 0
+  for (const input of inputs) {
+    await c.query("begin")
+    try {
+      if (await emitAlert(c, input)) emitted++
+      await c.query("commit")
+    } catch (e) {
+      await c.query("rollback").catch(() => {})
+      throw e
+    }
+  }
+  return emitted
+}
+
+async function failedSigninBursts(c: pg.PoolClient, secret: string) {
+  const { rows } = await c.query<{ user_id: string | null; email: string | null; ip: string | null; rows: string }>(
+    `select nullif(a.detail->>'userId','') user_id, nullif(p.pii->>'email','') email, nullif(p.pii->>'ip','') ip, count(*)::text rows
+     from acl_audit a left join acl_audit_pii p on p.audit_id=a.id and p.slot='detail'
+     where a.what='auth.login.failed' and a.at >= clock_timestamp() - $1::interval
+     group by 1,2,3 having count(*) >= $2 order by count(*) desc limit $3`, [BURST_WINDOW, BURST_THRESHOLD, SCAN_LIMIT])
+  return rows.map((row) => {
+    const account = row.user_id ? `u:${row.user_id}` : `e:${(row.email ?? "").toLowerCase()}`
+    return {
+      detection: "failed_signin_burst",
+      detectionKey: key(secret, `${account}|${row.ip ?? "-"}`),
+      ...(row.user_id ? { userId: row.user_id } : {}),
+      rows: Number(row.rows),
+    } satisfies DetectionInput
+  })
+}
+
+async function platformRoleGrants(c: pg.PoolClient) {
+  const { rows } = await c.query<{ data: Record<string, unknown> }>(
+    `select data from event_outbox where type='platform.staff.roles_updated'
+      and at >= clock_timestamp() - $1::interval order by at, event_id limit $2`, [DEDUP_WINDOW, SCAN_LIMIT])
+  return rows.flatMap(({ data }) => {
+    const userId = typeof data.user_id === "string" ? data.user_id : undefined
+    const orgId = typeof data.org_id === "string" ? data.org_id : undefined
+    if (!userId || !orgId) return []
+    const before = new Set(Array.isArray(data.previous_roles) ? data.previous_roles : [])
+    const now = Array.isArray(data.roles) ? data.roles : []
+    const added = now.filter((role): role is string => typeof role === "string" && role.startsWith("platform_") && !before.has(role)).sort()
+    return added.length ? [{ detection: "platform_role_granted", detectionKey: userId, userId, orgId, roles: added, added } satisfies DetectionInput] : []
+  })
+}
+
+async function widenedCeilings(c: pg.PoolClient) {
+  const { rows } = await c.query<{ event_id: string; at: string; subject: string; data: Record<string, unknown> }>(
+    `select event_id::text, at, subject, data from event_outbox where type='org.ceiling.updated'
+      and at >= clock_timestamp() - $1::interval order by at, event_id limit $2`, [DEDUP_WINDOW, SCAN_LIMIT])
+  const out: DetectionInput[] = []
+  for (const row of rows) {
+    const orgId = typeof row.data.org_id === "string" ? row.data.org_id : undefined
+    if (!orgId) continue
+    const previous = await c.query<{ data: Record<string, unknown> }>(
+      `select data from event_outbox where type='org.ceiling.updated' and subject=$1
+        and (at < $2::timestamptz or (at = $2::timestamptz and event_id < $3::uuid))
+        order by at desc, event_id desc limit 1`, [row.subject, row.at, row.event_id])
+    if (!previous.rowCount) continue // the first known ceiling is the baseline, not a widening
+    const before = new Set(actions(previous.rows[0]!.data.permissions))
+    const added = [...new Set(actions(row.data.permissions).filter((action) => !before.has(action)))].sort()
+    if (added.length) out.push({ detection: "ceiling_widened", detectionKey: orgId, orgId, added })
+  }
+  return out
+}
+
+async function laggingSinks(c: pg.PoolClient, sinks: string[]) {
+  const { rows: [counter] } = await c.query<{ next_seq: string | null }>(`select next_seq::text from outbox_counter where one`)
+  const highwater = Number(counter?.next_seq ?? 0)
+  if (!highwater || !sinks.length) return []
+  const out: DetectionInput[] = []
+  for (const sink of sinks.slice(0, 32)) {
+    const { rows: [cursor] } = await c.query<{ seq: string }>(`select seq::text from outbox_cursor where sink=$1 and epoch='1'`, [sink])
+    const cursorSeq = Number(cursor?.seq ?? 0)
+    if (cursorSeq >= highwater) continue
+    const { rows: [first] } = await c.query<{ seq: string; lag_seconds: number }>(
+      `select seq::text, greatest(0, floor(extract(epoch from clock_timestamp() - at)))::int lag_seconds
+       from event_outbox where seq is not null and seq > $1 order by seq limit 1`, [cursorSeq])
+    if (!first) continue
+    const firstSeq = Number(first.seq)
+    const width = Math.max(0, highwater - cursorSeq)
+    const sample = await c.query<{ sample: number; bytes: string | null }>(
+      `with sample as (select pg_column_size(event_outbox.*) bytes from event_outbox
+        where seq is not null and seq > $1 and seq <= $2 order by seq limit 10000)
+       select count(*)::int sample, coalesce(sum(bytes),0)::float8::text bytes from sample`, [cursorSeq, highwater])
+    const sampleRows = sample.rows[0]?.sample ?? 0
+    const estimatedBytes = sampleRows && width ? Number(sample.rows[0]!.bytes ?? 0) * (width / sampleRows) : 0
+    const lagSeconds = Number(first.lag_seconds)
+    if (lagSeconds >= SINK_LAG_SECONDS || lagSeconds >= RETENTION_SECONDS * HALF || estimatedBytes >= RETENTION_BYTES * HALF) {
+      out.push({ detection: "sink_lag", detectionKey: sink, sink, epoch: "1", lagSeconds, firstSeq, lastSeq: highwater, rows: width })
+    }
+  }
+  return out
+}
+
+/** One bounded detection pass. Scans are indexed time/type windows; each candidate alert commits independently so a
+ *  poisoned row cannot roll back another alert, while its advisory lock makes the read-check-write dedup serial across pods. */
+export async function runDetectionsOnce(database: Connectable = pool, options: DetectionOptions = {}): Promise<DetectionSummary> {
+  const secret = options.secret ?? process.env.BETTER_AUTH_SECRET ?? "noov-detections"
+  const sinks = options.sinks ?? configuredSinks()
+  const client = await database.connect()
+  try {
+    const candidates = {
+      failedSigninBursts: await failedSigninBursts(client, secret),
+      platformRoleGrants: await platformRoleGrants(client),
+      ceilingsWidened: await widenedCeilings(client),
+      sinkLag: await laggingSinks(client, sinks),
+    }
+    return {
+      failedSigninBursts: await withAlertTransaction(client, candidates.failedSigninBursts),
+      platformRoleGrants: await withAlertTransaction(client, candidates.platformRoleGrants),
+      ceilingsWidened: await withAlertTransaction(client, candidates.ceilingsWidened),
+      sinkLag: await withAlertTransaction(client, candidates.sinkLag),
+    }
+  } finally { client.release() }
+}
+
+/** Once-a-minute detection worker. OUTBOX_DETECTIONS=off disables it; every loop error is contained so one detection
+ *  cannot stop the outbox workers or the auth server. */
+export function startDetectionWorker(database: Connectable = pool) {
+  const mode = process.env.OUTBOX_DETECTIONS ?? "on"
+  if (mode !== "on" && mode !== "off") throw new Error("OUTBOX_DETECTIONS must be 'on' or 'off'")
+  if (mode === "off") return async () => {}
+  let stopped = false, running = false, timer: NodeJS.Timeout | undefined, current: Promise<void> | undefined
+  const tick = async () => {
+    if (running || stopped) return
+    running = true
+    try { await runDetectionsOnce(database) }
+    catch (e) { console.warn(`outbox detections: ${(e as Error).name}`) }
+    finally {
+      running = false
+      if (!stopped) timer = setTimeout(fire, 60_000)
+    }
+  }
+  const fire = () => {
+    if (stopped) return
+    const active = tick()
+    current = active
+    active.finally(() => { if (current === active) current = undefined })
+  }
+  timer = setTimeout(fire, 1000)
+  return async () => {
+    stopped = true
+    if (timer) clearTimeout(timer)
+    if (current) await current.catch(() => {})
+  }
+}

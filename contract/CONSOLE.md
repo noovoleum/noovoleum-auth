@@ -91,7 +91,7 @@ Ground rules:
 | 6 | **Platform staff**: members, platform roles, owners, pending approvals | `auth:platform:read` | add/remove staff, change role (`auth:platform.staff:manage`); owner changes (`platform_owner` only) | platform only |
 | 7 | **Apps & clients**: catalog + which roles use each permission, tombstones, OAuth clients (redirect URIs, API audience, registration policy, first-party, contract majors, last used) | `auth:app:read` | create/disable client, rotate secret (shown once), edit redirect URIs, edit API audience (breaks tokens and agent clients issued for the old audience; already-minted access tokens stay valid until they expire (default 5 min); re-provision agent clients after), set registration policy (`auth:app:manage`) | platform only |
 | 8 | **Sessions**: browser sessions + the OAuth grants (apps) hanging off each, residual token lifetime, back-channel delivery state (C14) | `auth:session:read` | Platform only: end session (ends all its app grants; the affected apps are shown before confirming), revoke one shared app grant (`auth:session:revoke`) | platform: all. Org admin: "revoke this org's app access" for a member, which writes a per-user/org/app revocation record that issuance, refresh, overflow and decisions all honour. It never touches the shared refresh token or session, and shows the remaining token lifetime (≤ 300 s). No IP/UA without `auth:audit.pii:read` (N15, R3-M4) |
-| 9 | **Audit log**: filters on time, actor, org (+ descendants), app, action, outcome, IP | `auth:audit:read` | export (`auth:audit:export`, step-up; exports are audited) | platform: all. Org admin: only events whose `org_path` **as stored at write time** is within their current subtree; never user-level events; a re-parent never reveals events from before the move (N15). IP/email masked unless `auth:audit.pii:read` |
+| 9 | **Audit log**: filters on time, type, class, actor, subject, action prefix and search text | `auth:audit:read` | export (`auth:audit:export`, step-up; exports are audited and freeze the current filter scope) | platform: all. Org admin: only events whose `org_path` **as stored at write time** is within their current subtree; never user-level events; a re-parent never reveals events from before the move (N15). IP/email masked unless `auth:audit.pii:read` |
 | 10 | **Security settings**: password + MFA policy (platform / per org), lifetimes, email domains, rate limits, IdP connections, impersonation switch | `auth:settings:read` | edit (`auth:settings:manage`, step-up, before/after audited) | platform only |
 | 11 | **System**: signing keys (`not_before`, age, next rotation), version/migrations, webhook endpoints + delivery log, audit sink and archive status, last checkpoint verification | `auth:system:read` | request key rotation (`not_before = now + 24 h`, contract §4.2), retry webhook, test sink (`auth:system:manage`, step-up). A console rotation request writes only an audited pending row; it never writes a signing key. An operator runs `cli key rotate --requests` as the owner/migration role to publish the key and mark the row done or failed, because the runtime role must not write signing keys (JWKS publishes every stored row). The System page lists pending, done and failed requests. A scheduled owner job is not part of this flow | platform only |
 
@@ -194,7 +194,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 | Members / roles | `member.added\|removed\|role_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
 | Apps / clients | `app.registered\|audience\|permission_removed\|permission_restored`, `client.created\|updated\|secret_rotated\|disabled` |
 | Platform | `platform.staff_changed`, `platform.owner_change_requested\|approved`, `recovery.enabled\|used`, `settings.updated`, `key.rotated`, `key_rotation.requested`, `key_rotation.completed`, `key_rotation.failed`, `impersonation.enabled\|started\|ended` |
-| Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed`, `audit.pii_erased`, `audit.split` (the one-way PII split of historical rows, `{ rows }`), `audit.unknown` (an unknown event name in production) |
+| Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed`, `audit.pii_erased`, `audit.split` (the one-way PII split of historical rows, `{ rows }`), `audit.unknown` (an unknown event name in production), `security.alert` (deduplicated detection output) |
 
 ### 4.2 Correctness (C07, N11)
 - A change and its audit row are written **in the same transaction, by construction**. Security-state
@@ -280,7 +280,10 @@ Auth, oauth-provider or `/v1` route has no mapping.
   resent. The sink reports the server-side acknowledgement label `collector hop accepted`; a System
   page row may show `durable collector ingest` only after the collector pipeline is configured and
   tested to persist before ACK. The current System read model has no sink-state seam, so the Audit-page
-  lane owns that UI. Lag over 10 minutes or a stopped sink triggers an out-of-band watchdog alert.
+  lane owns that UI. `OUTBOX_DETECTIONS` defaults to `on` (`off` is a proof/development control) and runs the
+  once-a-minute detection worker independently of any sink loop. Lag over 10 minutes, a stopped sink, or an
+  unacknowledged range covering half the hot-spool age/byte budget triggers that worker's out-of-band
+  audit-class `security.alert` with the sink name, lag seconds and `(epoch, seq)` range.
 - **Retention (`APPROVALS.md` §8.3):** 400 days in the database for audit evidence, with monthly NDJSON
   archives to R2 (object lock, 5 years), checksum-verified before purge. In addition, an hourly archiver
   writes newly sequenced `event_outbox` rows to R2 (object lock) and verifies readback; hot outbox spool
