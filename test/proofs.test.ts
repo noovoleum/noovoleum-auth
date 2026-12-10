@@ -25,23 +25,25 @@ const externalFixture = process.env.PROOFS_PG_FIXTURE
 let externalValidated=false
 const PG_IMAGE = process.env.PROOFS_PG_IMAGE ?? "postgres:18"
 const claimedPorts = new Set<number>()
+// The probe binds the wildcard address exactly as the server does (":::port"): a 127.0.0.1-only probe passes for a port another
+// process holds it on IPv6 (an ipv6Only or [::1]-specific holder), and the server then dies with EADDRINUSE (seen in whole-file
+// runs; spawnServer now reports it).
 const freePort = async () => {
-  for (;;) {
-    const port = await new Promise<number>((resolvePort, reject) => {
+  for (let attempt = 0, last = ""; ; attempt++) {
+    const port = await new Promise<number>((resolvePort) => {
       const listener = createServer()
-      listener.once("error", reject)
-      listener.listen(0, "127.0.0.1", () => {
+      listener.once("error", (e) => { last = String((e as Error).code ?? e); resolvePort(0) })
+      listener.listen(0, () => {
         const address = listener.address()
-        listener.close(() => {
-          if (typeof address === "object" && address) resolvePort(address.port)
-          else reject(new Error("port-0 listener did not expose a port"))
-        })
+        listener.close(() => resolvePort(typeof address === "object" && address ? address.port : 0))
       })
     })
-    if (!claimedPorts.has(port)) {
+    if (port && !claimedPorts.has(port)) {
       claimedPorts.add(port)
       return port
     }
+    if (attempt >= 50) throw new Error(`freePort: no bindable port after 50 attempts (last error: ${last || "none"})`)
+    await Bun.sleep(10)
   }
 }
 const PG_PORT = await freePort()
@@ -83,6 +85,49 @@ const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
 // The deployed runtime is node 24 (Dockerfile); NODE_BIN pins it where the PATH node differs.
 const NODE = process.env.NODE_BIN ?? "node"
 const cli = (...args: string[]) => sh([NODE, "dist/server/server/cli.js", ...args])
+type Child = ReturnType<typeof Bun.spawn>
+const serverTail = new WeakMap<Child, { out: string; err: string }>(), serverDrained = new WeakMap<Child, Promise<void>>()
+/** Every proof that runs a server spawns it here: stderr stays visible in the run log, and the last 4 KB of stdout and of stderr are
+ *  kept, so a server that dies (or never opens its port) can say why (the untraced "server did not start" flake, PR #103).
+ *  Pass `stdout` to send the server's stdout to a file instead (the tail then holds stderr only). */
+const spawnServer = (cmd: string[], serverEnv: Record<string, string | undefined>, stdout?: ReturnType<typeof Bun.file>) => {
+  const child = Bun.spawn(cmd, { env: serverEnv as Record<string, string>, stdout: stdout ?? "pipe", stderr: "pipe" })
+  const tail = { out: "", err: "" }
+  serverTail.set(child, { tail, stdoutFile: stdout?.name })
+  const drain = async (stream: ReadableStream<Uint8Array>, which: "out" | "err") => {
+    const decoder = new TextDecoder()
+    for await (const chunk of stream) {
+      const text = decoder.decode(chunk, { stream: true })
+      if (which === "err") process.stderr.write(text)
+      tail[which] = tail[which].concat(text).slice(-4000)
+    }
+  }
+  serverDrained.set(child, Promise.all([...(stdout ? [] : [drain(child.stdout as ReadableStream<Uint8Array>, "out")]), drain(child.stderr as ReadableStream<Uint8Array>, "err")]).then(() => {}, () => {}))
+  return child
+}
+/** Waits for `base`/healthz. Fails fast if a child exits; the message names each child's exit code and ENDS with its stderr tail
+ *  (a reader still in flight reads as empty, so a dead child's output is drained first). */
+const waitHealthy = async (base: string, what: string, children: Child | Child[], { tries = 120, every = 100 } = {}) => {
+  const all = [children].flat()
+  for (let n = 0; ; n++) {
+    if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) return
+    if (n > tries || all.some((c) => c.exitCode !== null)) {
+      await Promise.race([Promise.all(all.map((c) => c.exitCode !== null ? serverDrained.get(c) : undefined)), Bun.sleep(2000)])
+      throw new Error(`${what} did not start\n${all.map((c, i) => {
+        const t = serverTail.get(c)
+        return `--- server ${i} exit=${c.exitCode ?? "running"}; ${t?.stdoutFile ? `stdout in ${t.stdoutFile}` : `stdout (tail) ---\n${t?.tail?.out || "(empty)"}`}\n--- server ${i} stderr (tail) ---\n${t?.tail?.err || "(empty)"}`
+      }).join("\n")}`)
+    }
+    await Bun.sleep(every)
+  }
+}
+/** Graceful teardown: kill, then wait (SIGKILL after 5 s if a future handler hangs), so no server outlives its group. */
+const stopServer = async (child: Child | undefined) => {
+  if (!child) return
+  child.kill()
+  await Promise.race([child.exited, Bun.sleep(5000).then(() => child.kill("SIGKILL"))])
+  await Promise.race([serverDrained.get(child), Bun.sleep(1000)])
+}
 let server: ReturnType<typeof Bun.spawn> | undefined
 let db: pg.Pool
 const q = async <T = any>(sql: string, v: unknown[] = []) => (await db.query(sql, v)).rows as T[]
@@ -265,13 +310,8 @@ beforeAll(async () => {
     globalThis.fetch = (url, init) => String(url) === ${JSON.stringify(`${ISSUER}/jwks`)}
       ? fetchHTTP(${JSON.stringify(`${BASE}/api/auth/jwks`)}, {...init, headers:{host:${JSON.stringify(new URL(ISSUER).host)}}})
       : fetchHTTP(url, init);`)
-  server = Bun.spawn([NODE, "--import", jwksTransport, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", SETUP_PORT: String(MAIN_SETUP_PORT) }, stdout: Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`), stderr: "inherit" })
-  for (let i = 0; ; i++) {
-    const ok = await fetch(`${BASE}/healthz`).then((r) => r.ok).catch(() => false)
-    if (ok) break
-    if (i > 120) throw new Error("server did not start")
-    await Bun.sleep(250)
-  }
+  server = spawnServer([NODE, "--import", jwksTransport, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", SETUP_PORT: String(MAIN_SETUP_PORT) }, Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`))
+  await waitHealthy(BASE, "server", server, { every: 250 })
   // Apps register their permissions over the real machine-token path.
   for (const [c, app, perms] of [[nexus, "nexus", { box: ["read", "command"] }], [warden, "warden", { run: ["read"] }]] as const) {
     const t = await token(c, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
@@ -294,7 +334,7 @@ beforeAll(async () => {
 afterAll(async () => {
   registryServer?.kill()
   await import("node:fs/promises").then(({rm})=>rm(REG_DIR,{recursive:true,force:true}))
-  server?.kill()
+  await stopServer(server)
   await db?.end()
   if(!externalFixture)await sh(["docker", "rm", "-f", PGC]).catch(() => {})
   else if(externalValidated)console.log("OWNED_PG_FIXTURE_COMPLETE",externalFixture.namespace) // creator deletes exact namespace after evidence collection
@@ -478,13 +518,8 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     return Response.json(sesRejects ? { message: "Fixture rejected send" } : { MessageId: "fixture" }, { status: sesRejects ? 400 : 200 })
   } })
   async function start() {
-    runtime = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, ...config, DATABASE_URL: `postgres://${APP_ROLE}:${APP_ROLE}-pw@${url.host}/${database}`, RUN_MIGRATIONS: "0", SETUP_PORT: String(setupPort), AUTHENTIK_ISSUER: "", ZITADEL_ISSUER: "" }, stdout: "ignore", stderr: "inherit" })
-    for (let i = 0; i < 40; i++) {
-      if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) return
-      if (runtime.exitCode !== null) break
-      await Bun.sleep(100)
-    }
-    throw new Error("first-install runtime did not start")
+    runtime = spawnServer([NODE, "dist/server/server/main.js"], { ...env, ...config, DATABASE_URL: `postgres://${APP_ROLE}:${APP_ROLE}-pw@${url.host}/${database}`, RUN_MIGRATIONS: "0", SETUP_PORT: String(setupPort), AUTHENTIK_ISSUER: "", ZITADEL_ISSUER: "" })
+    await waitHealthy(base, "first-install runtime", runtime, { tries: 40 })
   }
   const request = (path: string, init: RequestInit = {}) => fetch(`${base}${path}`, { ...init, headers: { host: `localhost:${port}`, origin, ...init.headers } })
   await db.query(`create database ${database}`)
@@ -629,8 +664,7 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     expect(messages).toHaveLength(sent)
   } finally {
     ses.stop(true)
-    runtime?.kill()
-    await runtime?.exited
+    await stopServer(runtime)
     await fresh.end()
     await db.query(`drop database ${database}`)
   }
@@ -2278,9 +2312,9 @@ describe("P17 wakeup, replicas and bounded contention", () => {
   test("transactional notifications wake every server; cancellation closes listener; partition leases expire; reads and writes remain bounded", async () => {
     const {NoovAuth}=await import("../clients/ts/src/index.ts")
     const secondPort=await freePort(), secondBase=`http://127.0.0.1:${secondPort}`, host=new URL(ORIGIN).host
-    const second=Bun.spawn([NODE,"dist/server/server/main.js"],{env:{...env,DATABASE_URL:appUrl(),RUN_MIGRATIONS:"0",PORT:String(secondPort)},stdout:"ignore",stderr:"inherit"})
+    const second=spawnServer([NODE,"dist/server/server/main.js"], {...env,DATABASE_URL:appUrl(),RUN_MIGRATIONS:"0",PORT:String(secondPort)})
     try {
-      for(let n=0;;n++){if(await fetch(secondBase+"/healthz").then(r=>r.ok).catch(()=>false))break;if(n>120)throw new Error("second replica unavailable");await Bun.sleep(100)}
+      await waitHealthy(secondBase,"second replica",second)
       const agr=await ORG("agrinas"),userToken=(await login(await signIn(A_HOST,"owner@agrinas.test"),nexus)).access_token
       const jwks=await(await req(host,"/api/auth/jwks")).json()
       const machine=(await token(nexus,{grant_type:"client_credentials",scope:"decisions",resource:`${ORIGIN}/v1/decisions`})).body.access_token
@@ -2388,7 +2422,7 @@ describe("P17 wakeup, replicas and bounded contention", () => {
       await Promise.all(Array.from({length:6},(_,worker)=>(async()=>{while(performance.now()<end){const start=performance.now();if(worker<2){await qa(`update organization set name=name where id=$1`,[agr]);writes.push(performance.now()-start)}else{const r=await req(host,"/v1/decisions",{method:"POST",headers:{...json(0),authorization:`Bearer ${machine}`},body:JSON.stringify({token:userToken,org:agr,permission:"nexus:box:read"})});expect(r.status).toBe(200);reads.push(performance.now()-start)}}})()))
       const stats=(xs:number[])=>{xs.sort((a,b)=>a-b);return {count:xs.length,per_second:xs.length/5,p50_ms:xs[Math.floor(xs.length*.5)],p95_ms:xs[Math.floor(xs.length*.95)],max_ms:xs.at(-1)}}
       console.log("ENGINE_CONTENTION",JSON.stringify({duration_seconds:5,workers:6,reads:stats(reads),writes:stats(writes)}));expect(reads.length).toBeGreaterThan(0);expect(writes.length).toBeGreaterThan(0)
-    } finally {await qa(`update organization set status='active' where slug='agrinas'`);second.kill();await second.exited}
+    } finally {await qa(`update organization set status='active' where slug='agrinas'`);await stopServer(second)}
   },120000)
 })
 
@@ -3183,13 +3217,9 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
     const kid = await cli("key", "rotate", "--alg", "RS256", "--force", "0")
     expect(await rsaKids()).toEqual([kid])
     const port = await freePort(), base = `http://127.0.0.1:${port}`
-    const rs = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), ID_TOKEN_ALG: "RS256" }, stdout: "ignore", stderr: "inherit" })
+    const rs = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), ID_TOKEN_ALG: "RS256" })
     try {
-      for (let n = 0; ; n++) {
-        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
-        if (n > 120 || rs.exitCode !== null) throw new Error("RS256 server did not start")
-        await Bun.sleep(100)
-      }
+      await waitHealthy(`${base}`, "RS256 server", rs)
       reqBase = base
       const t = await login(await signIn(A_HOST, user), nexus)
       const id = decodeProtectedHeader(t.id_token), at = decodeProtectedHeader(t.access_token)
@@ -3203,7 +3233,7 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
       const m = await signer("RS256")
       for (const k of ["id", "jwt", "logout"]) expect([k, m[k].alg, m[k].kid]).toEqual([k, "RS256", kid])
       for (const k of ["access", "invalidation"]) expect([k, m[k].alg]).toEqual([k, "ES256"])
-    } finally { reqBase = BASE; rs.kill() }
+    } finally { reqBase = BASE; await stopServer(rs) }
   })
 
   test("mode RS256 without an eligible RSA key: ID and logout signing throw, no alg is substituted, and boot refuses", async () => {
@@ -3479,17 +3509,13 @@ describe("f3e-2 key rotation request: owner-materialised console rotation", () =
       return Response.json({ MessageId: "fixture" })
     } })
     const port = await freePort(), emailBase = `http://127.0.0.1:${port}`
-    const srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+    const srv = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
       AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
       AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
-      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" })
     const prevBase = reqBase
     try {
-      for (let n = 0; ; n++) {
-        if (await fetch(`${emailBase}/healthz`).then((r) => r.ok).catch(() => false)) break
-        if (n > 120 || srv.exitCode !== null) throw new Error("f3e-2 email step-up server did not start")
-        await Bun.sleep(100)
-      }
+      await waitHealthy(`${emailBase}`, "f3e-2 email step-up server", srv)
       reqBase = emailBase
       // Negative: read-only platform_auditor cannot request an emailed step-up code.
       const denied = await req(host, "/v1/step-up/email-code", { jar: auditorJar, method: "POST", headers: { ...json(0), origin: ORIGIN } })
@@ -3539,7 +3565,7 @@ describe("f3e-2 key rotation request: owner-materialised console rotation", () =
       expect(completed).toEqual([{ actor: "system:cli", detail: { requestId: id, alg: "RS256", kid: rsaKid } }])
     } finally {
       reqBase = prevBase
-      srv.kill()
+      await stopServer(srv)
       ses.stop(true)
     }
   }, 120_000)
@@ -3658,18 +3684,14 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
     await cli("user", user, "P22 Code")
     port = await freePort()
     base = `http://127.0.0.1:${port}`
-    srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+    srv = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
       AUTH_EMAIL_FROM: "noreply@auth.test", SSO_EMAIL_DOMAINS: "noovoleum.com, Noov.Test", GOOGLE_CLIENT_ID: "p22-google", GOOGLE_CLIENT_SECRET: "p22-secret", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
       AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
-      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
-    for (let n = 0; ; n++) {
-      if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
-      if (n > 120 || srv.exitCode !== null) throw new Error("email-code server did not start")
-      await Bun.sleep(100)
-    }
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" })
+    await waitHealthy(`${base}`, "email-code server", srv)
     reqBase = base
   })
-  afterAll(() => { reqBase = BASE; srv?.kill(); ses?.stop(true) })
+  afterAll(async () => { reqBase = BASE; await stopServer(srv); ses?.stop(true) })
 
   test("meta advertises email codes and SSO domains only when configured; without a sender the routes do not exist", async () => {
     expect(await (await req(A_HOST, "/v1/meta")).json()).toMatchObject({ emailCode: true, emailMagicLink: true, ssoDomains: ["noov.test", "noovoleum.com"], social: ["google"] }) // canonical form: lowercased, sorted
@@ -3973,21 +3995,18 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     and classid=((hashtext($1)::bigint>>32)&4294967295)::oid and objid=(hashtext($1)::bigint&4294967295)::oid`, [`enroll:${id}`])
   const sessionsOf = (id: string) => q(`select id,"expiresAt","updatedAt" from session where "userId"=$1 order by id`, [id])
   /** A step-up server (the email sender pointed at the fixture): the group's own, or one more for a single proof. */
-  const stepUp = (at: number, sesPort: number) => Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(at),
+  const stepUp = (at: number, sesPort: number) => spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(at),
     AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${sesPort}`,
     AWS_ENDPOINT_URL: `http://127.0.0.1:${sesPort}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
-    AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+    AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" })
   /** A step-up server of its own, on the same database: the two connections of its pool are one proof's whole budget, and
    *  nothing a proof does to them reaches the other proofs. `stop` it when done. */
   const alone = async () => {
     const at = await freePort(), base = `http://127.0.0.1:${at}`, own = stepUp(at, ses!.port)
     try {
-      for (let n = 0; ; n++) {
-        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) return { base, stop: () => own.kill() }
-        if (n > 120) throw new Error("a step-up server of its own did not start")
-        await Bun.sleep(100)
-      }
-    } catch (e) { own.kill(); throw e }
+      await waitHealthy(base, "a step-up server of its own", own)
+      return { base, stop: () => stopServer(own) }
+    } catch (e) { await stopServer(own); throw e }
   }
   /** Every request `f` makes goes to one server of its own; afterwards back to the group's. */
   const on = async <A>(at: string, f: () => Promise<A>): Promise<A> => { const was = reqBase; reqBase = at; try { return await f() } finally { reqBase = was } }
@@ -4040,11 +4059,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     port = await freePort()
     base = `http://127.0.0.1:${port}`
     srv = stepUp(port, ses.port)
-    for (let n = 0; ; n++) {
-      if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
-      if (n > 120 || srv.exitCode !== null) throw new Error("step-up email server did not start")
-      await Bun.sleep(100)
-    }
+    await waitHealthy(`${base}`, "step-up email server", srv)
     jar = await signIn(A_HOST, operator)
     secondJar = await signIn(A_HOST, second)
     sid = (await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).session.id as string
@@ -4052,7 +4067,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
   }, 120_000)
   afterAll(async () => {
     reqBase = BASE
-    srv?.kill(); ses?.stop(true)
+    await stopServer(srv); ses?.stop(true)
     await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)]))))
     await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [pin, [operatorId, secondId]])
   })
@@ -5006,7 +5021,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
           await q(`drop function if exists noov_p25_revoke()`)
         }
       })
-    } finally { one.stop() }
+    } finally { await one.stop() }
   })
 
   test("review r5 H2a: an error in the middle of an enrolment leaves the account's lock on no connection, idle or busy, and the next request for it proceeds", async () => {
@@ -5070,7 +5085,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
         }
       })
     } finally {
-      one.stop()
+      await one.stop()
       await q(`drop function if exists public.pg_advisory_unlock(bigint)`)
       await q(`alter role ${APP_ROLE} reset search_path`)
     }
@@ -5116,7 +5131,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
         await Bun.sleep(200)
         expect([await alive(), (await req(A_HOST, "/v1/me", { jar: who })).status]).toEqual([true, 200])
       })
-    } finally { one.stop() }
+    } finally { await one.stop() }
   })
 
   test("review r5 H2d: a browser that goes away mid-enrolment cancels nothing: the request refuses whole or finishes whole, and its lock is released either way", async () => {
@@ -5606,16 +5621,12 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       return Response.json({ MessageId: "fixture" })
     } })
     const endpoint = `http://127.0.0.1:${ses.port}`
-    const srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(),
+    const srv = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(),
       RUN_MIGRATIONS: "0", PORT: String(port), AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1",
       AWS_ENDPOINT_URL_SES_V2: endpoint, AWS_ENDPOINT_URL: endpoint, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
-      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" })
     try {
-      for (let n = 0; ; n++) {
-        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
-        if (n > 120 || srv.exitCode !== null) throw new Error("email-code server did not start")
-        await Bun.sleep(100)
-      }
+      await waitHealthy(`${base}`, "email-code server", srv)
       reqBase = base
       const qs = authorizeQs(nexus, pkce().challenge); qs.set("prompt", "login")
       const oauth_query = await loginQuery(qs)
@@ -5625,7 +5636,7 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       const result = await post("/sign-in/email-otp", { email, otp: code, oauth_query }, {})
       expect((await sessions(id)).map((s) => s.authMethod)).toEqual(["local"])
       coded(await urlOf(result))
-    } finally { reqBase = BASE; srv.kill(); ses.stop(true) }
+    } finally { reqBase = BASE; await stopServer(srv); ses.stop(true) }
   })
 
   const classifySession = async () => {
@@ -6192,15 +6203,10 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       return new Response("not found", { status: 404 })
     } })
     upstream = `http://127.0.0.1:${up.port}`
-    const sso = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(),
-      RUN_MIGRATIONS: "0", PORT: String(port), AUTHENTIK_ISSUER: upstream, AUTHENTIK_CLIENT_ID: "p24-upstream", AUTHENTIK_CLIENT_SECRET: "p24-upstream-secret" },
-      stdout: "ignore", stderr: "inherit" })
+    const sso = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(),
+      RUN_MIGRATIONS: "0", PORT: String(port), AUTHENTIK_ISSUER: upstream, AUTHENTIK_CLIENT_ID: "p24-upstream", AUTHENTIK_CLIENT_SECRET: "p24-upstream-secret" })
     try {
-      for (let n = 0; ; n++) {
-        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
-        if (n > 120 || sso.exitCode !== null) throw new Error("SSO server did not start")
-        await Bun.sleep(100)
-      }
+      await waitHealthy(`${base}`, "SSO server", sso)
       reqBase = base
       /** The login page's SSO button with the signed query, the upstream's code, then the real callback. */
       const viaSso = async (oauth_query: string) => {
@@ -6227,7 +6233,7 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       expect(await codeRows()).toBe(codes)
       expect(await refusals(since)).toEqual([0, 1].map(() => ({ actor: `user:${id}`, operation: "oauth.denied.login_required", row_id: nexus.id })))
       coded(await viaSso(await loginQuery(authorizeQs(nexus, pkce().challenge)))) // control: the same callback completes a plain request
-    } finally { reqBase = BASE; sso.kill(); up.stop(true) }
+    } finally { reqBase = BASE; await stopServer(sso); up.stop(true) }
   })
 
   test("an existing account links the staff IdP through /link-social, another account cannot take that identity, and the first linked sign-in of a locally unverified account succeeds without rewriting the account", async () => {
@@ -6245,15 +6251,10 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       if (p === "/userinfo") return Response.json({ id: profile.sub, sub: profile.sub, email: profile.email, email_verified: profile.verified, name: profile.name })
       return new Response("not found", { status: 404 })
     } })
-    const sso = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(),
-      RUN_MIGRATIONS: "0", PORT: String(port), AUTHENTIK_ISSUER: upstream, AUTHENTIK_CLIENT_ID: "sso-link", AUTHENTIK_CLIENT_SECRET: "sso-link-secret" },
-      stdout: "ignore", stderr: "inherit" })
+    const sso = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(),
+      RUN_MIGRATIONS: "0", PORT: String(port), AUTHENTIK_ISSUER: upstream, AUTHENTIK_CLIENT_ID: "sso-link", AUTHENTIK_CLIENT_SECRET: "sso-link-secret" })
     try {
-      for (let n = 0; ; n++) {
-        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
-        if (n > 120 || sso.exitCode !== null) throw new Error("SSO server did not start")
-        await Bun.sleep(100)
-      }
+      await waitHealthy(`${base}`, "SSO server", sso)
       reqBase = base
       /** The browser's return from the IdP: the answer is the Navigate response's Location. */
       const back = async (jar: Jar, authz: URL) => {
@@ -6365,7 +6366,7 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       expect([again.pathname, again.search]).toEqual(["/", ""])
       expect(await sessions(old.id)).toHaveLength(1)
       expect(await accountRow(old.id)).toEqual([{ email: old.email, name: "P24 sso-link-old", emailVerified: true }])
-    } finally { reqBase = BASE; sso.kill(); up.stop(true) }
+    } finally { reqBase = BASE; await stopServer(sso); up.stop(true) }
   })
 })
 
@@ -7443,14 +7444,10 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
     const port = await freePort()
     const first = manifest(10, ["read"])
     const second = manifest(11, ["read", "export"])
-    const refresh = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), REGISTRY_REFRESH: "on", REGISTRY_REFRESH_INTERVAL_MS: "120" }, stdout: "ignore", stderr: "inherit" })
+    const refresh = spawnServer([NODE, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), REGISTRY_REFRESH: "on", REGISTRY_REFRESH_INTERVAL_MS: "120" })
     try {
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
-      for (let n = 0; ; n++) {
-        if (await fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok).catch(() => false)) break
-        if (n > 120 || refresh.exitCode !== null) throw new Error("registry refresh server did not start")
-        await Bun.sleep(100)
-      }
+      await waitHealthy(`http://127.0.0.1:${port}`, "registry refresh server", refresh)
       await registryMode("ok", first)
       await cli("app", "create", app, "--audience", `https://${app}.test`, "--registry-url", REG_SOURCE)
       const auditCount = async () => (await q<{ n: number }>(`select count(*)::int n from acl_audit where what in ('registry.pull','registry.pull_error') and detail->>'app'=$1`, [app]))[0]!.n
@@ -7491,7 +7488,7 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
       await Bun.sleep(300)
       expect(await auditCount()).toBe(4)
     } finally {
-      refresh.kill()
+      await stopServer(refresh)
       await cli("ceiling", "noovoleum", savedCeiling)
       await registryMode("ok", {})
     }
@@ -7718,22 +7715,18 @@ describe("F1A add users", () => {
     savedCeiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, operatorId])
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["read", "manage"] }))
-    srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+    srv = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
       AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
       AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
-      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
-    for (let n = 0; ; n++) {
-      if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
-      if (n > 120 || srv.exitCode !== null) throw new Error("F1A server did not start")
-      await Bun.sleep(100)
-    }
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" })
+    await waitHealthy(`${base}`, "F1A server", srv)
     operatorJar = await signIn(A_HOST, operator)
     outsiderJar = await signIn(A_HOST, outsider)
     reqBase = base
   }, 120_000)
   afterAll(async () => {
     reqBase = BASE
-    srv?.kill(); ses?.stop(true)
+    await stopServer(srv); ses?.stop(true)
     await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(savedCeiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)]))))
     await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, operatorId])
     await qa(`delete from "user" where email=any($1)`, [[...created, operator, outsider]])
@@ -8372,13 +8365,10 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
   }
   /** A server of its own on the same database (the email sender and providers are the caller's to configure). */
   const spawn = async (port: number, extra: Record<string, string>) => {
-    const srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
-      AWS_REGION: "ap-southeast-1", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "", ...extra }, stdout: "ignore", stderr: "inherit" })
-    for (let n = 0; ; n++) {
-      if (await fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok).catch(() => false)) return srv
-      if (n > 120 || srv.exitCode !== null) { srv.kill(); throw new Error("server did not start") }
-      await Bun.sleep(100)
-    }
+    const srv = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+      AWS_REGION: "ap-southeast-1", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "", ...extra })
+    try { await waitHealthy(`http://127.0.0.1:${port}`, "server", srv) } catch (e) { await stopServer(srv); throw e }
+    return srv
   }
   const left = async (id: string) => ({
     accounts: (await q(`select 1 from account where "userId"=$1`, [id])).length, passkeys: (await q(`select 1 from passkey where "userId"=$1`, [id])).length,
@@ -8417,7 +8407,7 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
       expect(await outcome(await auth("/passkey/delete-passkey", { id: key }, who))).toEqual([200, true]) // the Google link remains
       expect(await outcome(await auth("/unlink-account", { accountId: google }, who))).toEqual([403, "last_sign_in_method"]) // and is now the only one
       expect(await left(id)).toEqual({ accounts: 1, passkeys: 0 })
-    } finally { reqBase = BASE; srv.kill() }
+    } finally { reqBase = BASE; await stopServer(srv) }
   })
 
   test("with an email code, a user left with no account and no passkey signs in with the code", async () => {
@@ -8448,7 +8438,7 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
       const signed = await req(A_HOST, "/api/auth/sign-in/email-otp", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, otp: code }) })
       expect(signed.status).toBe(200)
       expect((await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).user.email).toBe(email)
-    } finally { reqBase = BASE; srv.kill(); ses.stop(true) }
+    } finally { reqBase = BASE; await stopServer(srv); ses.stop(true) }
   })
 
   test("a display name is 1 to 120 characters; the email address cannot change", async () => {
@@ -8868,12 +8858,6 @@ describe("F3D security settings", () => {
   const mail: { to: string; subject: string; text: string }[] = []
   let ses: ReturnType<typeof Bun.serve> | undefined, up: ReturnType<typeof Bun.serve> | undefined
   let srv: ReturnType<typeof Bun.spawn> | undefined, offSrv: ReturnType<typeof Bun.spawn> | undefined
-  const stderrTail = new WeakMap<object, string>(), stderrDone = new WeakMap<object, Promise<void>>()
-  /** Waits for a dead child's stderr to drain (a reader still in flight reads as empty), then names each server's exit code and stderr tail. */
-  const startupFailure = async (...children: (ReturnType<typeof Bun.spawn> | undefined)[]) => {
-    await Promise.race([Promise.all(children.map((c) => c && c.exitCode !== null ? stderrDone.get(c) : undefined)), Bun.sleep(2000)])
-    return `security settings server did not start\n${children.map((c, i) => `--- server ${i} exit=${c?.exitCode ?? "running"}; stderr (tail) ---\n${(c && stderrTail.get(c)) || "(empty)"}`).join("\n")}`
-  }
   let operator = "", auditor = "", readerless = "", operatorId = "", auditorId = "", readerlessId = "", pin = ""
   let jar: Jar, auditorJar: Jar, readerlessJar: Jar, ceilingRows: { resource: string; action: string }[] = []
   const hex = randomBytes(4).toString("hex")
@@ -8927,29 +8911,13 @@ describe("F3D security settings", () => {
         AWS_ENDPOINT_URL: `http://127.0.0.1:${ses!.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }
       // SSO provider variables are pinned by absence: a set-but-empty variable counts as environment configuration.
       for (const k of ["ZITADEL_ISSUER", "ZITADEL_CLIENT_ID", "ZITADEL_CLIENT_SECRET", "AUTHENTIK_ISSUER", "AUTHENTIK_CLIENT_ID", "AUTHENTIK_CLIENT_SECRET"]) delete pinned[k]
-      const child = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...pinned, ...ssoEnv } as Record<string, string>, stdout: "ignore", stderr: "pipe" })
-      // Keep the tail of the child's stderr: an untraced start-up flake (PR #103) must say why the server did not come up.
-      stderrDone.set(child, (async () => {
-        const decoder = new TextDecoder()
-        for await (const chunk of child.stderr as ReadableStream<Uint8Array>) {
-          const text = decoder.decode(chunk)
-          process.stderr.write(text)
-          stderrTail.set(child, (stderrTail.get(child) ?? "").concat(text).slice(-4000))
-        }
-      })().catch(() => {}))
-      return child
+      return spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...pinned, ...ssoEnv })
     }
     const ssoOn = { AUTHENTIK_ISSUER: `http://127.0.0.1:${up.port}`, AUTHENTIK_CLIENT_ID: "f3d-upstream", AUTHENTIK_CLIENT_SECRET: "f3d-upstream-secret" }
     const ssoOff = {}
     srv = spawn(port, ssoOn)
     offSrv = spawn(offPort, ssoOff)
-    for (const b of [base, offBase]) {
-      for (let n = 0; ; n++) {
-        if (await fetch(`${b}/healthz`).then((r) => r.ok).catch(() => false)) break
-        if (n > 120 || srv.exitCode !== null) throw new Error(await startupFailure(srv, offSrv))
-        await Bun.sleep(100)
-      }
-    }
+    for (const b of [base, offBase]) await waitHealthy(b, "security settings server", [srv, offSrv])
     reqBase = base
     jar = await signIn(A_HOST, operator)
     auditorJar = await signIn(A_HOST, auditor)
@@ -8957,7 +8925,7 @@ describe("F3D security settings", () => {
   }, 120_000)
   afterAll(async () => {
     reqBase = BASE
-    srv?.kill(); offSrv?.kill(); ses?.stop(true); up?.stop(true)
+    await stopServer(srv); await stopServer(offSrv); ses?.stop(true); up?.stop(true)
     const ceiling = Object.fromEntries([...new Set(ceilingRows.map((r) => r.resource))].map((resource) => [resource, ceilingRows.filter((r) => r.resource === resource).map((r) => r.action)]))
     await cli("ceiling", "noovoleum", JSON.stringify(ceiling))
     await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [pin, [operatorId, auditorId]])
@@ -9165,12 +9133,12 @@ describe("F3D security settings", () => {
       AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses!.port}`,
       AWS_ENDPOINT_URL: `http://127.0.0.1:${ses!.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }
     for (const k of ["ZITADEL_ISSUER", "ZITADEL_CLIENT_ID", "ZITADEL_CLIENT_SECRET", "AUTHENTIK_ISSUER", "AUTHENTIK_CLIENT_ID", "AUTHENTIK_CLIENT_SECRET"]) delete badEnv[k]
-    const bad = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: badEnv, stdout: "ignore", stderr: "ignore" })
+    const bad = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], badEnv)
     try {
       for (let n = 0; n < 50 && bad.exitCode === null; n++) await Bun.sleep(100)
       expect([domains, bad.exitCode === null ? "running" : bad.exitCode === 0 ? "exit 0" : "refused"]).toEqual([domains, "refused"])
       expect(await fetch(`http://127.0.0.1:${badPort}/healthz`).then((r) => r.ok).catch(() => false)).toBe(false)
-    } finally { bad.kill(); await bad.exited }
+    } finally { await stopServer(bad) }
     }
   })
 
@@ -9468,17 +9436,14 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
       mails.push({ to: b.Destination.ToAddresses, subject: b.Content.Simple.Subject.Data, text: b.Content.Simple.Body.Text.Data })
       return Response.json({ MessageId: "fixture" })
     } })
-    const own = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(at),
+    const own = spawnServer([NODE, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(at),
       AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
       AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
-      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }, stdout: "ignore", stderr: "inherit" })
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" })
     const second = await user("second-owner"), operatorEmail = `f3b-${hex}-operator@noov.test`
     const was = reqBase
     try {
-      for (let n = 0; !(await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)); n++) {
-        if (n > 120) throw new Error("the F3B alert server did not start")
-        await Bun.sleep(100)
-      }
+      await waitHealthy(base, "the F3B alert server", own)
       reqBase = base
       expect((await (await req(host, "/v1/meta")).json()).emailCode).toBe(true)
       await soleOwner("platform_owner,platform_security", async () => {
@@ -9514,7 +9479,7 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     } finally {
       await qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, second.id])
       reqBase = was
-      own.kill()
+      await stopServer(own)
       ses.stop(true)
     }
   }, 180_000)
@@ -9584,22 +9549,18 @@ describe("F3E system keys", () => {
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values
       ($1,$2,$3,'platform_security',now()),($4,$2,$5,'platform_auditor',now())`, [randomUUID(), pin, operatorId, randomUUID(), readerId])
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:system": ["read", "manage"] }))
-    srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), IMAGE_SHA: imageSha, AUTH_EMAIL_FROM: "" }, stdout: "ignore", stderr: "inherit" })
+    srv = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), IMAGE_SHA: imageSha, AUTH_EMAIL_FROM: "" })
     try {
-      for (let n = 0; ; n++) {
-        if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) break
-        if (n > 120 || srv.exitCode !== null) throw new Error("F3E system server did not start")
-        await Bun.sleep(100)
-      }
+      await waitHealthy(`${base}`, "F3E system server", srv)
       await onBase(async () => {
         jar = await signIn(A_HOST, `f3e-operator-${hex}@noovoleum.test`)
         readerJar = await signIn(A_HOST, `f3e-reader-${hex}@noovoleum.test`)
         outsiderJar = await signIn(A_HOST, `f3e-outsider-${hex}@noovoleum.test`)
       })
-    } catch (e) { srv.kill(); throw e }
+    } catch (e) { await stopServer(srv); throw e }
   }, 120_000)
   afterAll(async () => {
-    srv?.kill()
+    await stopServer(srv)
     await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)]))))
     const users = [operatorId, readerId, outsiderId].filter(Boolean)
     for (const sql of [`delete from member where "userId"=any($1)`, `delete from "twoFactor" where "userId"=any($1)`, `delete from passkey where "userId"=any($1)`,
@@ -9771,11 +9732,8 @@ describe("F4B audit pseudonymous", () => {
     let runtime: ReturnType<typeof Bun.spawn> | undefined
     try {
       await sh([NODE, "dist/server/server/cli.js", "migrate"], { ...setup, DATABASE_URL: url.href, RUN_MIGRATIONS: "1" })
-      runtime = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, ...setup, DATABASE_URL: appUrl().replace(/\/[^/]+$/, `/${database}`), RUN_MIGRATIONS: "0" }, stdout: "ignore", stderr: "inherit" })
-      for (let i = 0; i < 100 && !await fetch(`${publicBase}/healthz`).then((r) => r.ok).catch(() => false); i++) {
-        if (runtime.exitCode !== null) throw new Error("bootstrap fixture exited")
-        await Bun.sleep(50)
-      }
+      runtime = spawnServer([NODE, "dist/server/server/main.js"], { ...env, ...setup, DATABASE_URL: appUrl().replace(/\/[^/]+$/, `/${database}`), RUN_MIGRATIONS: "0" })
+      await waitHealthy(publicBase, "bootstrap fixture", runtime, { tries: 100, every: 50 })
       const email = `f4b-raisal-${fixture()}@noovoleum.test`, name = "Raisal Wardana"
       const r = await fetch(`${installer}/v1/setup`, { method: "POST", headers: { ...json(0), origin: installer }, body: JSON.stringify({ email, name, password: PW }) })
       expect(r.status).toBe(201)
@@ -9785,7 +9743,7 @@ describe("F4B audit pseudonymous", () => {
       expect(Object.keys(row.detail).sort()).toEqual(["orgId", "userId"])
       expect((await copy.query(`select user_id,pii from acl_audit_pii where audit_id=$1`, [row.id])).rows).toEqual([{ user_id: user.id, pii: { email, name } }])
     } finally {
-      if (runtime) { runtime.kill(); await runtime.exited }
+      await stopServer(runtime)
       await copy.end()
       await db.query(`drop database ${database}`)
     }
@@ -9972,13 +9930,10 @@ describe("F5C last sign-in lock: one transaction per user", () => {
   }
   /** A server of its own on the same database (the email sender and providers are the caller's to configure). */
   const spawn = async (port: number, extra: Record<string, string>) => {
-    const srv = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
-      AWS_REGION: "ap-southeast-1", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "", ...extra }, stdout: "ignore", stderr: "inherit" })
-    for (let n = 0; ; n++) {
-      if (await fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok).catch(() => false)) return srv
-      if (n > 120 || srv.exitCode !== null) { srv.kill(); throw new Error("server did not start") }
-      await Bun.sleep(100)
-    }
+    const srv = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+      AWS_REGION: "ap-southeast-1", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "", ...extra })
+    try { await waitHealthy(`http://127.0.0.1:${port}`, "server", srv) } catch (e) { await stopServer(srv); throw e }
+    return srv
   }
   const left = async (id: string) => ({
     accounts: (await q(`select 1 from account where "userId"=$1`, [id])).length, passkeys: (await q(`select 1 from passkey where "userId"=$1`, [id])).length,
@@ -10046,7 +10001,7 @@ describe("F5C last sign-in lock: one transaction per user", () => {
       if (gate) await gate.drop()
       if (id) await dropUser(id)
       reqBase = BASE
-      srv.kill()
+      await stopServer(srv)
     }
   })
 
@@ -12308,5 +12263,21 @@ describe("f7 one row per write: PR 103 review carry-overs", () => {
     const doc = await Bun.file("contract/CONSOLE.md").text()
     expect(doc).toMatch(/`pending_last_seq`\s+until it is\s+acknowledged or reconciled/)
     expect(doc).not.toMatch(/acknowledged or held/)
+  })
+})
+
+// ---- AUTH-14: the shared server spawn helper -------------------------------------------------------------------------
+describe("f7 proof harness: a server that dies on start says why", () => {
+  test("the failure message names the exit code, shows both tails and ENDS with stderr, even for a child that dies at once", async () => {
+    for (let i = 0; i < 20; i++) {
+      const dead = spawnServer([NODE, "-e", `console.log("harness-out-${i}"); console.error("harness-marker-${i}"); process.exit(3)`], env)
+      const failure = await waitHealthy(`http://127.0.0.1:${await freePort()}`, "probe server", dead).then(() => "", (e: Error) => e.message)
+      expect(failure).toMatch(new RegExp(`^probe server did not start\\n--- server 0 exit=3; stdout \\(tail\\) ---\\nharness-out-${i}\\n\\n--- server 0 stderr \\(tail\\) ---\\nharness-marker-${i}\\n$`))
+    }
+  })
+  test("stopServer leaves no live child behind", async () => {
+    const live = spawnServer([NODE, "-e", "setInterval(() => {}, 1000)"], env)
+    await stopServer(live)
+    expect(live.exitCode === null && live.signalCode === null).toBe(false)
   })
 })
