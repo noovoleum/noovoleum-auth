@@ -651,7 +651,10 @@ PII masking and CSV export in [server/audit-log.ts:167–292](../server/audit-lo
 `audit_event` ([server/acl.ts:192–225](../server/acl.ts#L192-L225)) runs alongside it with `xact`
 grouping and row triggers on `AUDITED` tables ([server/acl.ts:183–190](../server/acl.ts#L183-L190)).
 A1 adds semantic events, write-time `org_path` subtree scoping, the outbox and detections on top of
-this store; if A1 folds `acl_audit` rows into a single table before dropping `acl_audit`, the
+this store. Volume note for capacity planning: every handled password failure writes three durable rows
+(`acl_audit`, `acl_audit_pii`, `event_outbox`) from an unauthenticated endpoint, bounded only by the
+per-IP sign-in limit, and they live the full 400-day retention - a credential-stuffing run shows up as
+audit growth at roughly three rows per attempt; if A1 folds `acl_audit` rows into a single table before dropping `acl_audit`, the
 migration is verified by count, a hash over the normalized rows, a sanitization scan (no email, name,
 IP or raw manifest in any normalized row) and archive readback first. Exports follow CONSOLE §4.4
 (scope frozen to the caller, audited, CSV-escaped, holds respected). Each detection is emitted from a

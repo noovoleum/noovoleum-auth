@@ -68,15 +68,20 @@ async function emitAlerts(c: pg.PoolClient, inputs: DetectionInput[]) {
   return emitted
 }
 
-/** Per account and per client IP: a user id, else the submitted address, else nothing once that address is erased. */
+/** Per account and per client IP. The identity is the resolved user id, else the lowercased submitted address - never the
+ *  verbatim spelling, so case variants of one address count as one attacker, not many. Rows that resolve to neither (the
+ *  address was erased) count towards no identity and raise nothing. */
 async function failedSigninBursts(c: pg.PoolClient, secret: string) {
-  const { rows } = await c.query<{ user_id: string | null; email: string | null; ip: string | null; rows: string }>(
-    `select nullif(a.detail->>'userId','') user_id, nullif(p.pii->>'email','') email, nullif(p.pii->>'ip','') ip, count(*)::text rows
+  const { rows } = await c.query<{ user_id: string | null; account: string | null; ip: string | null; rows: string }>(
+    `select nullif(a.detail->>'userId','') user_id,
+            coalesce(nullif(a.detail->>'userId',''), lower(nullif(p.pii->>'email',''))) account,
+            nullif(p.pii->>'ip','') ip, count(*)::text rows
      from acl_audit a left join acl_audit_pii p on p.audit_id=a.id and p.slot='detail'
      where a.what='auth.login.failed' and a.at >= clock_timestamp() - $1::interval
+       and coalesce(nullif(a.detail->>'userId',''), lower(nullif(p.pii->>'email',''))) is not null
      group by 1,2,3 having count(*) >= $2 order by count(*) desc limit $3`, [BURST_WINDOW, BURST_THRESHOLD, SCAN_LIMIT])
   return rows.map((row) => {
-    const account = row.user_id ? `u:${row.user_id}` : `e:${(row.email ?? "").toLowerCase()}`
+    const account = row.user_id ? `u:${row.user_id}` : `e:${row.account}`
     return {
       detection: "failed_signin_burst",
       detectionKey: key(secret, `${account}|${row.ip ?? "-"}`),
@@ -166,10 +171,16 @@ export async function runDetectionsOnce(database: Connectable = pool, options: D
   const client = await database.connect()
   try {
     return await asActor({ actor: "system:detections", op: "outbox.detections" }, async () => {
-      const bursts = await failedSigninBursts(client, secret)
-      const grants = await platformRoleGrants(client)
-      const ceilings = await widenedCeilings(client)
-      const lag = await laggingSinks(client, sinks, options.retentionBytes ?? RETENTION_BYTES)
+      const scan = async <T>(label: string, fn: () => Promise<T[]>): Promise<T[]> => {
+        try { return await fn() } catch (e) { console.warn(`outbox detections: ${label} scan failed (${(e as Error).name})`); return [] }
+      }
+      const bursts = await scan("failed_signin_burst", () => failedSigninBursts(client, secret))
+      const grants = await scan("platform_role_granted", () => platformRoleGrants(client))
+      const ceilings = await scan("ceiling_widened", () => widenedCeilings(client))
+      // Only a deployment that runs the sink loop watches it (outbox.ts gates on the same variable): a deliberate
+      // OUTBOX_WORKER=off replica would otherwise raise sink_lag forever against sinks nobody is draining here.
+      const runsSinks = (process.env.OUTBOX_WORKER ?? "on") === "on"
+      const lag = runsSinks ? await scan("sink_lag", () => laggingSinks(client, sinks, options.retentionBytes ?? RETENTION_BYTES)) : []
       return {
         failedSigninBursts: await emitAlerts(client, bursts),
         platformRoleGrants: await emitAlerts(client, grants),

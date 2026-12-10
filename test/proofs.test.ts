@@ -12341,6 +12341,18 @@ describe("f7 detections: sign-in bursts, privilege widening and sink lag", () =>
     expect((await alerts("failed_signin_burst")).evidence.filter((row) => row.detail.userId === userId)).toMatchObject([{ actor: "system:detections" }])
   }, 60_000)
 
+  test("case variants of one submitted address count as one identity, not many: 6+6 spellings raise one burst of 12", async () => {
+    const email = `f7-case-${tag}@nusantara.test`, shouting = email.toUpperCase()
+    const userId = await cli("user", email, "Sari Case")
+    for (const [address, attempts] of [[shouting, 6], [email, 6]] as const) for (let i = 0; i < attempts; i++)
+      expect((await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` },
+        body: JSON.stringify({ email: address, password: `wrong-${i}` }) })).status).toBe(401)
+    await runDetections()
+    const mine = (await alerts("failed_signin_burst")).outbox.filter((row) => row.data.user_id === userId)
+    expect(mine).toHaveLength(1)
+    expect(mine[0]!.data.rows).toBe(12)
+  }, 60_000)
+
   test("a refused sign-in for a suspended account is recorded too, and still answers the same 401", async () => {
     const email = `f7-banned-${tag}@nusantara.test`
     const userId = await cli("user", email, "Budi Banned")
@@ -12430,6 +12442,10 @@ describe("f7 detections: sign-in bursts, privilege widening and sink lag", () =>
     expect(await runDetections({ sinks: [`f7behind${tag}`, `f7current${tag}`] })).toMatchObject({ sinkLag: 0 })
     expect(await runDetections({ sinks: [stopped, `f7behind${tag}`, `f7current${tag}`] })).toMatchObject({ sinkLag: 1 })
     expect(await runDetections({ sinks: [stopped] })).toMatchObject({ sinkLag: 0 }) // inside the dedup window it is the same alert
+    // A replica that deliberately does not run the sink loop does not watch it either.
+    process.env.OUTBOX_WORKER = "off"
+    try { expect(await runDetections({ sinks: [stopped, `f7behind${tag}`] })).toMatchObject({ sinkLag: 0 }) }
+    finally { delete process.env.OUTBOX_WORKER }
     const lag = await alerts("sink_lag", stopped)
     expect(lag.evidence).toHaveLength(1)
     expect(lag.evidence[0]!.actor).toBe("system:detections")

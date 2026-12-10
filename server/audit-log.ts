@@ -158,8 +158,8 @@ export const auditActorError = (f: AuditFilters, pii: boolean) => {
   return undefined
 }
 // The SQL twin of outbox.ts's semanticAuditEvent: same type table, same subject precedence (a detection, then org, user,
-// app, else the system), so a row reads the same here as in the sink stream. The WHERE clause and the projection evaluate
-// the same expression on each row, so a filter can never disagree with what the row shows.
+// app, else the system). Rows written by writeAudit read the same here as in the sink stream; rows staged by table
+// triggers (session.ended) show the staging subject here, while the delivered event carries the trigger's subject.
 const sqlName = (s: string) => {
   if (!/^[a-z][a-z0-9._]*$/.test(s)) throw new Error(`audit type mapping is not a plain event name: ${s}`)
   return `'${s}'`
