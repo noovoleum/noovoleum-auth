@@ -6,14 +6,14 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Label } from "@/components/ui/label"
-import { Skeleton } from "@/components/ui/skeleton"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { toast } from "@/components/ui/toast"
+import { QueryState } from "../components/query-state"
 import { MailedCodePrompt, useMailedCode } from "./access"
 import { metaAtom } from "../data"
-import { PageHeader, useMe } from "../shell"
+import { useMe } from "../shell"
 import { Code } from "../sign-in"
 
 type SettingValue = string | number | boolean | string[]
@@ -54,7 +54,11 @@ const problemMessage = (status: number, code?: string) => {
 
 async function request<A>(url: string, options?: RequestInit): Promise<A> {
   const res = await fetch(url, { ...options, cache: "no-store", redirect: "error", headers: { accept: "application/json", ...(options?.body ? { "content-type": "application/json" } : {}) } })
-  const parsed = await res.json().catch(() => ({})) as unknown
+  const text = await res.text()
+  let parsed: unknown = undefined
+  try { parsed = text.length ? JSON.parse(text) : undefined } catch { parsed = undefined }
+  if (res.ok && (parsed === undefined || parsed === null || typeof parsed !== "object"))
+    throw new Error("The settings endpoint answered with something that is not JSON — check for a proxy serving HTML instead of the API.")
   const body = (parsed && typeof parsed === "object" ? parsed : {}) as { code?: string; detail?: string }
   if (!res.ok) throw new HttpError(res.status, body.code, problemMessage(res.status, body.code), body as Record<string, unknown>)
   return body as A
@@ -87,12 +91,15 @@ const DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9
 /** The server's rule: a last label URL reads as an IPv4 number (all digits, or 0x + hex) is an IP address, not a domain. */
 const IP_SHAPED = /\.(?:[0-9]+|0x[0-9a-f]*)$/
 
-export function SystemSettings() {
-  const { settingsRead } = useMe()
-  return <>
-    <PageHeader title="Security settings" description="Configured and effective sign-in and token settings for this identity provider." />
-    {settingsRead === true ? <ProviderSettings /> : <p role="alert" className="text-sm">You don’t have permission to view security settings.</p>}
-  </>
+/** Security-policy section of the merged System settings page (CONSOLE §2 page 10). */
+export function SecuritySection() {
+  return <section className="space-y-3">
+    <div>
+      <h2 className="text-[17px] font-semibold">Security policy</h2>
+      <p className="text-sm text-muted-foreground">Configured and effective sign-in and token settings for this identity provider.</p>
+    </div>
+    <ProviderSettings />
+  </section>
 }
 
 function ProviderSettings() {
@@ -102,10 +109,18 @@ function ProviderSettings() {
     retry: false,
     queryFn: ({ signal }) => request<SettingsResponse>("/v1/engine/settings", { signal }),
   })
-  if (query.isPending) return <Skeleton className="h-72" aria-label="Loading security settings" />
-  if (query.isError) return <div role="alert" className="flex items-center gap-3 text-sm">Could not load security settings. <Button variant="outline" className="pointer-coarse:h-11" onClick={() => void query.refetch()}>Retry</Button></div>
-  const { items, readAt } = query.data
-  return <>
+  // request() throws when an intermediary answers 200 with a non-JSON body (e.g. an
+  // SPA fallback); a real settings payload always carries items and readAt.
+  const items = query.data?.items ?? []
+  const readAt = query.data?.readAt ? new Date(query.data.readAt) : undefined
+  return <QueryState
+    pending={query.isPending}
+    pendingLabel="Loading security settings"
+    error={query.isError ? query.error : null}
+    errorTitle="Could not load security settings."
+    onRetry={() => void query.refetch()}
+  >
+    {query.data && <>
     <ul aria-label="Security settings" className="divide-y rounded-lg border sm:hidden">
       {items.map((setting) => <SettingCard key={setting.key} setting={setting} onEdit={setting.key === "signin.sso_email_domains" ? () => setEditing(setting) : undefined} />)}
     </ul>
@@ -120,9 +135,10 @@ function ProviderSettings() {
         <TableBody>{items.map((setting) => <SettingRow key={setting.key} setting={setting} onEdit={setting.key === "signin.sso_email_domains" ? () => setEditing(setting) : undefined} />)}</TableBody>
       </Table>
     </div>
-    <p className="text-sm text-muted-foreground">Read at {new Date(readAt).toLocaleString()}. Environment, default and build values are read when the server starts; database values are read for each request.</p>
+    {readAt && <p className="text-sm text-muted-foreground">Read at {readAt.toLocaleString()}. Environment, default and build values are read when the server starts; database values are read for each request.</p>}
     {editing && <EditSsoDomains setting={editing} close={() => setEditing(undefined)} />}
-  </>
+    </>}
+  </QueryState>
 }
 
 function EditControl({ setting, noteId, onEdit }: { setting: SecuritySetting; noteId: string; onEdit?: () => void }) {

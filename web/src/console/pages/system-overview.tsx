@@ -1,4 +1,5 @@
-// Platform overview (CONSOLE §2 page 1): dense fact tiles from /v1/admin/overview. A tile whose source
+// Platform overview (CONSOLE §2 page 1), now the Overview section of the merged
+// System settings page: dense fact tiles from /v1/admin/overview. A tile whose source
 // failed shows "unknown" (C15), never green, with the error and when each value was last checked.
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
@@ -6,7 +7,6 @@ import { Activity, Building2, KeyRound, LayoutGrid, Users, type LucideIcon } fro
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
-import { PageHeader, useMe } from "../shell"
 import { overviewAtom } from "../data"
 import type { PlatformOverview } from "../../../../shared/api.ts"
 
@@ -18,7 +18,7 @@ function Tile({ icon: Icon, label, value, foot, fact }: { icon: LucideIcon; labe
   return (
     <Card className="h-full gap-0 py-5">
       <CardContent className="flex h-full flex-col px-5">
-        <h2 className="flex items-center justify-between text-sm font-normal text-muted-foreground">{label}<Icon className="size-4" aria-hidden /></h2>
+        <h3 className="flex items-center justify-between text-sm font-normal text-muted-foreground">{label}<Icon className="size-4" aria-hidden /></h3>
         {fact.value === null
           ? <>
               <div className="mt-2 text-3xl font-semibold tracking-tight text-muted-foreground">Unknown</div>
@@ -60,12 +60,17 @@ function Facts() {
     .render()
 }
 
-export function SystemOverview() {
-  const { platformRead } = useMe()
+/** Overview section of the merged System settings page (CONSOLE §2 page 1). */
+export function OverviewSection() {
   const refresh = useAtomRefresh(overviewAtom)
-  return <>
-    <PageHeader title="Platform overview" description="Counts, sessions and signing keys across the system, with each value's source and last check."
-      actions={<Button variant="outline" onClick={refresh}>Refresh</Button>} />
-    {platformRead ? <Facts /> : <p role="alert" className="text-sm">You don't have permission to view the platform overview.</p>}
-  </>
+  return <section className="space-y-3">
+    <div className="flex flex-wrap items-baseline justify-between gap-2">
+      <div>
+        <h2 className="text-[17px] font-semibold">Platform overview</h2>
+        <p className="text-sm text-muted-foreground">Counts, sessions and signing keys across the system, with each value's source and last check.</p>
+      </div>
+      <Button variant="outline" className="pointer-coarse:h-11" onClick={refresh}>Refresh</Button>
+    </div>
+    <Facts />
+  </section>
 }

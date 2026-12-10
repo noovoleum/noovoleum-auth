@@ -1,7 +1,8 @@
 """Platform overview (AUTH-8, CONSOLE §2 page 1) against the built SPA with synthetic HTTP fixtures.
 
-Covers the System nav's first item (capability-gated), the /system/overview fact tiles including the
-C15 "unknown" state, the ⌘K palette entry, and the permission notice without `auth:platform:read`.
+Covers the System nav's System settings item (capability-gated), the merged settings page's overview
+section (?section=overview) fact tiles including the C15 "unknown" state, the ⌘K palette entry, and
+the section-refusal alert shown without `auth:platform:read`.
 Screenshots are synthetic-fixture renders.
 """
 import json
@@ -97,17 +98,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     page.keyboard.press("Escape")
                     expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
 
-            # 1. Nav: Platform overview first in the System group when the capability is present.
+            # 1. Nav: System settings last in the System group when the capability is present.
             page.goto(origin + "/")
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
             nav = open_sidebar()
             system_items = nav.locator("[data-sidebar=group]").last.locator("[data-sidebar=menu-button]").all_inner_texts()
-            assert [s.strip() for s in system_items] == ["Platform overview", "Users", "Organizations", "Platform staff", "Sessions", "Applications", "Audit log", "Settings"], system_items
-            expect(nav.get_by_role("link", name="Platform overview")).to_have_attribute("href", "/system/overview")
+            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Platform staff", "Sessions", "Applications", "Audit log", "System settings"], system_items
+            expect(nav.get_by_role("link", name="System settings")).to_have_attribute("href", "/system/settings")
 
-            # 2. The page: fact tiles with source + checked footnotes, and the C15 unknown tile.
-            nav.get_by_role("link", name="Platform overview").click()
-            expect(page).to_have_url(origin + "/system/overview")
+            # 2. The merged settings page defaults to Security policy; the overview section
+            #    deep-links at ?section=overview with fact tiles + source footnotes and the C15 unknown tile.
+            nav.get_by_role("link", name="System settings").click()
+            expect(page).to_have_url(origin + "/system/settings")
+            expect(page.get_by_role("heading", name="Settings", exact=True)).to_be_visible()
+            page.goto(origin + "/system/settings?section=overview")
             expect(page.get_by_role("heading", name="Platform overview", exact=True)).to_be_visible()
             expect(page.get_by_text("412", exact=True)).to_be_visible()
             expect(page.get_by_text("7 suspended", exact=True)).to_be_visible()
@@ -123,10 +127,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # 3. ⌘K palette follows the nav.
             page.keyboard.press("Control+k")
-            expect(page.get_by_role("dialog").get_by_role("option", name="Platform overview", exact=True)).to_be_visible()
+            expect(page.get_by_role("dialog").get_by_role("option", name="System settings", exact=True)).to_be_visible()
             page.keyboard.press("Escape")
 
-            # 4. Without the capability: no nav item, and the page refuses.
+            # 4. Without the capability: no nav item, and the overview deep link shows the
+            #    section refusal instead of another section's content.
             def read_only(r):
                 return r.fulfill(json=me(platform_read=False))
             page.route("**/v1/me", read_only)
@@ -134,10 +139,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
             nav = open_sidebar()
             system_items = nav.locator("[data-sidebar=group]").last.locator("[data-sidebar=menu-button]").all_inner_texts()
-            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Sessions", "Applications", "Audit log", "Settings"], system_items
+            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Sessions", "Applications", "Audit log", "System settings"], system_items
             close_sidebar()
             page.goto(origin + "/system/overview")
-            expect(page.locator("p[role=alert]")).to_contain_text("You don't have permission to view the platform overview")
+            expect(page).to_have_url(origin + "/system/settings?section=overview")
+            expect(page.get_by_role("alert").filter(has_text="You don\u2019t have permission to view this section.")).to_be_visible()
             page.unroute("**/v1/me", read_only)
 
             assert not errors, errors
