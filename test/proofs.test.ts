@@ -12251,3 +12251,19 @@ describe("f7 one row per write: PR 103 review carry-overs", () => {
     expect(doc).not.toMatch(/acknowledged or held/)
   })
 })
+
+// ---- AUTH-14: the shared server spawn helper -------------------------------------------------------------------------
+describe("f7 proof harness: a server that dies on start says why", () => {
+  test("the failure message names the exit code and ENDS with the child's stderr tail, even for a child that dies at once", async () => {
+    for (let i = 0; i < 20; i++) {
+      const dead = spawnServer([NODE, "-e", `console.error("harness-marker-${i}"); process.exit(3)`], env)
+      const failure = await waitHealthy(`http://127.0.0.1:${await freePort()}`, "probe server", dead).then(() => "", (e: Error) => e.message)
+      expect(failure).toMatch(new RegExp(`^probe server did not start\\n--- server 0 exit=3; stderr \\(tail\\) ---\\nharness-marker-${i}\\n$`))
+    }
+  })
+  test("stopServer leaves no live child behind", async () => {
+    const live = spawnServer([NODE, "-e", "setInterval(() => {}, 1000)"], env)
+    await stopServer(live)
+    expect(live.exitCode === null && live.signalCode === null).toBe(false)
+  })
+})
