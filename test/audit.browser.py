@@ -81,6 +81,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     rows = [BOUNDARY_ROW] + rows
                 if query.get("action"):
                     rows = [row for row in rows if row["what"].startswith(query["action"])]
+                if query.get("type"):
+                    rows = [row for row in rows if row["what"] == query["type"]]
+                if query.get("class") and query["class"] != "audit":
+                    rows = []
+                if query.get("subject"):
+                    rows = [row for row in rows if f"org:{row['detail'].get('orgId', '')}" == query["subject"]]
                 if query.get("actor"):
                     rows = [row for row in rows if row["actor"] == query["actor"]]
                 if query.get("q"):
@@ -153,6 +159,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(event_row("member.role")).to_be_visible()
             latest = urlsplit(requests[-1]).query
             assert "action=member." in latest and "actor=" in latest and "before=" not in latest, latest
+            page.get_by_label("Type", exact=True).fill("member.role")
+            page.get_by_label("Subject", exact=True).fill("org:nusantara")
+            page.get_by_role("button", name="Apply", exact=True).click()
+            exact = {k: v[0] for k, v in parse_qs(urlsplit(requests[-1]).query).items()}
+            assert exact.get("type") == "member.role" and exact.get("subject") == "org:nusantara", exact
+            expect(event_row("member.role")).to_be_visible()
+            page.get_by_label("Type", exact=True).fill("")
+            page.get_by_label("Subject", exact=True).fill("")
+            page.get_by_role("button", name="Apply", exact=True).click()
             page.get_by_label("From", exact=True).fill("2026-11-23")
             page.get_by_label("To", exact=True).fill("2026-11-24")
             page.get_by_role("button", name="Apply", exact=True).click()
