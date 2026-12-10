@@ -12280,6 +12280,7 @@ describe("f7 proof harness: a server that dies on start says why", () => {
     await stopServer(live)
     expect(live.exitCode === null && live.signalCode === null).toBe(false)
   })
+})
 
 describe("f7 detections: sign-in bursts, privilege widening and sink lag", () => {
   const tag = randomBytes(4).toString("hex")
