@@ -84,30 +84,37 @@ const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
 const NODE = process.env.NODE_BIN ?? "node"
 const cli = (...args: string[]) => sh([NODE, "dist/server/server/cli.js", ...args])
 type Child = ReturnType<typeof Bun.spawn>
-const serverTail = new WeakMap<Child, string>(), serverDrained = new WeakMap<Child, Promise<void>>()
-/** Every proof that runs a server spawns it here: stderr stays visible in the run log and its last 4 KB is kept, so a server that
- *  dies (or never opens its port) can say why (the untraced "server did not start" flake, PR #103). */
-const spawnServer = (cmd: string[], serverEnv: Record<string, string | undefined>, stdout: "ignore" | ReturnType<typeof Bun.file> = "ignore") => {
-  const child = Bun.spawn(cmd, { env: serverEnv as Record<string, string>, stdout, stderr: "pipe" })
-  serverDrained.set(child, (async () => {
+const serverTail = new WeakMap<Child, { out: string; err: string }>(), serverDrained = new WeakMap<Child, Promise<void>>()
+/** Every proof that runs a server spawns it here: stderr stays visible in the run log, and the last 4 KB of stdout and of stderr are
+ *  kept, so a server that dies (or never opens its port) can say why (the untraced "server did not start" flake, PR #103).
+ *  Pass `stdout` to send the server's stdout to a file instead (the tail then holds stderr only). */
+const spawnServer = (cmd: string[], serverEnv: Record<string, string | undefined>, stdout?: ReturnType<typeof Bun.file>) => {
+  const child = Bun.spawn(cmd, { env: serverEnv as Record<string, string>, stdout: stdout ?? "pipe", stderr: "pipe" })
+  const tail = { out: "", err: "" }
+  serverTail.set(child, tail)
+  const drain = async (stream: ReadableStream<Uint8Array>, which: "out" | "err") => {
     const decoder = new TextDecoder()
-    for await (const chunk of child.stderr as ReadableStream<Uint8Array>) {
+    for await (const chunk of stream) {
       const text = decoder.decode(chunk, { stream: true })
-      process.stderr.write(text)
-      serverTail.set(child, (serverTail.get(child) ?? "").concat(text).slice(-4000))
+      if (which === "err") process.stderr.write(text)
+      tail[which] = tail[which].concat(text).slice(-4000)
     }
-  })().catch(() => {}))
+  }
+  serverDrained.set(child, Promise.all([...(stdout ? [] : [drain(child.stdout as ReadableStream<Uint8Array>, "out")]), drain(child.stderr as ReadableStream<Uint8Array>, "err")]).then(() => {}, () => {}))
   return child
 }
 /** Waits for `base`/healthz. Fails fast if a child exits; the message names each child's exit code and ENDS with its stderr tail
- *  (a reader still in flight reads as empty, so a dead child's stderr is drained first). */
+ *  (a reader still in flight reads as empty, so a dead child's output is drained first). */
 const waitHealthy = async (base: string, what: string, children: Child | Child[], { tries = 120, every = 100 } = {}) => {
   const all = [children].flat()
   for (let n = 0; ; n++) {
     if (await fetch(`${base}/healthz`).then((r) => r.ok).catch(() => false)) return
     if (n > tries || all.some((c) => c.exitCode !== null)) {
       await Promise.race([Promise.all(all.map((c) => c.exitCode !== null ? serverDrained.get(c) : undefined)), Bun.sleep(2000)])
-      throw new Error(`${what} did not start\n${all.map((c, i) => `--- server ${i} exit=${c.exitCode ?? "running"}; stderr (tail) ---\n${serverTail.get(c) || "(empty)"}`).join("\n")}`)
+      throw new Error(`${what} did not start\n${all.map((c, i) => {
+        const t = serverTail.get(c)
+        return `--- server ${i} exit=${c.exitCode ?? "running"}; stdout (tail) ---\n${t?.out || "(empty)"}\n--- server ${i} stderr (tail) ---\n${t?.err || "(empty)"}`
+      }).join("\n")}`)
     }
     await Bun.sleep(every)
   }
@@ -12254,11 +12261,11 @@ describe("f7 one row per write: PR 103 review carry-overs", () => {
 
 // ---- AUTH-14: the shared server spawn helper -------------------------------------------------------------------------
 describe("f7 proof harness: a server that dies on start says why", () => {
-  test("the failure message names the exit code and ENDS with the child's stderr tail, even for a child that dies at once", async () => {
+  test("the failure message names the exit code, shows both tails and ENDS with stderr, even for a child that dies at once", async () => {
     for (let i = 0; i < 20; i++) {
-      const dead = spawnServer([NODE, "-e", `console.error("harness-marker-${i}"); process.exit(3)`], env)
+      const dead = spawnServer([NODE, "-e", `console.log("harness-out-${i}"); console.error("harness-marker-${i}"); process.exit(3)`], env)
       const failure = await waitHealthy(`http://127.0.0.1:${await freePort()}`, "probe server", dead).then(() => "", (e: Error) => e.message)
-      expect(failure).toMatch(new RegExp(`^probe server did not start\\n--- server 0 exit=3; stderr \\(tail\\) ---\\nharness-marker-${i}\\n$`))
+      expect(failure).toMatch(new RegExp(`^probe server did not start\\n--- server 0 exit=3; stdout \\(tail\\) ---\\nharness-out-${i}\\n\\n--- server 0 stderr \\(tail\\) ---\\nharness-marker-${i}\\n$`))
     }
   })
   test("stopServer leaves no live child behind", async () => {
