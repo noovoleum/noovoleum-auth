@@ -296,8 +296,10 @@ async function writeStdoutBatch(lines: string[]) {
     const finish = (error?: Error | null) => {
       if (settled) return
       settled = true
-      // On a failed write Node calls back first and emits 'error' after; keep the once-listener so that event is not uncaught.
-      if (!error) process.stdout.off("error", onError)
+      // On a failed write Node calls back first and emits 'error' after; keep the once-listener through that event, then drop it
+      // on the next macrotask so a long-lived worker does not accumulate one per failed pass.
+      if (error) setTimeout(() => process.stdout.off("error", onError), 0)
+      else process.stdout.off("error", onError)
       error ? reject(error) : resolve()
     }
     const onError = (error: Error) => finish(error)

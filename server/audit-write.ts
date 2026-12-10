@@ -146,28 +146,45 @@ const storedOrgPath = async (c: Reader, orgId: unknown) => {
   return row?.path ?? null
 }
 
-export async function writeAudit(c: Reader, actor: string, what: AuditEvent, input: Record<string, unknown>, attribution?: { userId: string; email: string }) {
+/** Migration transaction only: ALTER TABLE on audit_event / acl_audit refuses while a deferred noov_outbox_flush event is pending, so
+ *  fire what earlier steps queued (immediate) and go back to deferred (a row trigger stages AFTER its audit_event insert, so the
+ *  flush must stay at commit). A no-op on the first migration, before the trigger exists. */
+export const FLUSH_OUTBOX_NOW = `do $flush$ begin
+  if exists (select 1 from pg_trigger where tgname = 'noov_outbox_flush' and not tgisinternal) then
+    set constraints noov_outbox_flush immediate; set constraints noov_outbox_flush deferred;
+  end if;
+end $flush$;`
+
+/** AUTH-14 A1c (APPROVALS §8.5): the evidence row always commits with the caller's transaction; `outbox` decides whether this
+ *  event is also the ONE audit-class outbox row of that transaction. `true` (default): it stages the semantic row, which
+ *  claims the write and replaces the raw `audit.<table>.<op>` rows the audited tables' triggers staged there (noov_outbox_flush
+ *  writes the transaction's rows once, at commit). `false` is for a caller on `pool` that is NOT in the transaction that wrote
+ *  the audited row (Better Auth's own transaction, a provider hook): the trigger of that transaction already staged its single
+ *  row, typed from the row change, so this writes the evidence only and the write is never counted twice. */
+export async function writeAudit(c: Reader, actor: string, what: AuditEvent, input: Record<string, unknown>, attribution?: { userId: string; email: string }, outbox = true) {
   const event = prepareAudit(what, input)
   const author = attribution && event.what === what ? subject(directPii({ email: attribution.email }), id(attribution.userId)) : null
   const orgPath = await storedOrgPath(c, event.detail.orgId)
-  const outbox = semanticAuditEvent(event.what, event.detail)
-  validateOutboxEvent(outbox)
+  const row = semanticAuditEvent(event.what, event.detail)
+  validateOutboxEvent(row)
   await c.query(`with evidence as (
     insert into acl_audit(actor,what,detail,pii_split,org_path) values($2,$3,$4,true,$5) returning id
   ), sidecar as (
     insert into acl_audit_pii(audit_id,slot,user_id,pii) ${storeSidecars("evidence")} returning audit_id
-  ), outbox as (
-    insert into event_outbox(class,type,schema,subject,subject_version,org_path,data)
-    select $6,$7,$8,$9,$10,case when $12::jsonb->>'org_id' is null then $11::text[] else public.noov_org_path($12::jsonb->>'org_id') end,$12::jsonb from evidence returning event_id
-  ) select (select count(*)::int from sidecar) sidecars, (select count(*)::int from outbox) outbox_rows`,
+  ), staged as (
+    select public.noov_stage(jsonb_build_object('k','semantic','t',$7::text,'s',$8::text,
+      'p',to_jsonb(case when $10::jsonb->>'org_id' is null then $9::text[] else public.noov_org_path($10::jsonb->>'org_id') end),'d',$10::jsonb)) from evidence where $6::boolean
+  ) select (select count(*)::int from sidecar) sidecars, (select count(*)::int from staged) staged`,
   [JSON.stringify(sidecars(author, event.subject)), actorId(actor, attribution?.userId), event.what, JSON.stringify(event.detail), orgPath,
-    outbox.class, outbox.type, outbox.schema, outbox.subject, outbox.subject_version ?? 1, outbox.org_path, JSON.stringify(outbox.data)])
+    outbox, row.type, row.subject, row.org_path, JSON.stringify(row.data)])
 }
 
 /** Called inside the migration transaction, before reinstalling the append-only trigger. */
 export async function migrateAudit(c: Reader, backfill: boolean) {
   const first = !(await c.query<{ present: boolean }>(`select to_regclass('public.acl_audit_pii') is not null as present`)).rows[0]!.present
-  await c.query(`alter table acl_audit add column if not exists pii_split boolean not null default false;
+  // A deferred noov_outbox_flush event queued by an earlier step of this migration transaction makes ALTER TABLE refuse.
+  await c.query(`${FLUSH_OUTBOX_NOW}
+    alter table acl_audit add column if not exists pii_split boolean not null default false;
     create table if not exists acl_audit_pii (
       audit_id bigint not null references acl_audit(id), slot text not null check (slot in ('actor','detail')),
       user_id text, pii jsonb, legal_hold boolean not null default false, primary key (audit_id, slot),
@@ -198,7 +215,7 @@ export async function migrateAudit(c: Reader, backfill: boolean) {
     drop trigger if exists noov_audit_pii_truncate on acl_audit_pii;
     create trigger noov_audit_pii_truncate before truncate on acl_audit_pii for each statement execute function noov_audit_pii_owner();`)
   if (!first && !backfill) return
-  await c.query(`alter table acl_audit disable trigger noov_audit_immutable`)
+  await c.query(`${FLUSH_OUTBOX_NOW} alter table acl_audit disable trigger noov_audit_immutable`)
   // ponytail: bounded batches in one migration transaction; split into a resumable offline backfill if volume outgrows the deploy window.
   let last = "0", rewritten = 0
   for (;;) {
@@ -222,7 +239,7 @@ export async function migrateAudit(c: Reader, backfill: boolean) {
   }
   // R-pr85 m5: the one-way rewrite of historical rows leaves an ids-only receipt that dates it.
   if (rewritten) await writeAudit(c, "system:migration", "audit.split", { rows: rewritten })
-  await c.query(`alter table acl_audit enable trigger noov_audit_immutable`)
+  await c.query(`${FLUSH_OUTBOX_NOW} alter table acl_audit enable trigger noov_audit_immutable`) // the audit.split receipt above queued a flush
 }
 
 const MAX_ERASE_RECEIPT_IDS = 1000

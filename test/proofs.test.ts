@@ -8868,6 +8868,12 @@ describe("F3D security settings", () => {
   const mail: { to: string; subject: string; text: string }[] = []
   let ses: ReturnType<typeof Bun.serve> | undefined, up: ReturnType<typeof Bun.serve> | undefined
   let srv: ReturnType<typeof Bun.spawn> | undefined, offSrv: ReturnType<typeof Bun.spawn> | undefined
+  const stderrTail = new WeakMap<object, string>(), stderrDone = new WeakMap<object, Promise<void>>()
+  /** Waits for a dead child's stderr to drain (a reader still in flight reads as empty), then names each server's exit code and stderr tail. */
+  const startupFailure = async (...children: (ReturnType<typeof Bun.spawn> | undefined)[]) => {
+    await Promise.race([Promise.all(children.map((c) => c && c.exitCode !== null ? stderrDone.get(c) : undefined)), Bun.sleep(2000)])
+    return `security settings server did not start\n${children.map((c, i) => `--- server ${i} exit=${c?.exitCode ?? "running"}; stderr (tail) ---\n${(c && stderrTail.get(c)) || "(empty)"}`).join("\n")}`
+  }
   let operator = "", auditor = "", readerless = "", operatorId = "", auditorId = "", readerlessId = "", pin = ""
   let jar: Jar, auditorJar: Jar, readerlessJar: Jar, ceilingRows: { resource: string; action: string }[] = []
   const hex = randomBytes(4).toString("hex")
@@ -8921,7 +8927,17 @@ describe("F3D security settings", () => {
         AWS_ENDPOINT_URL: `http://127.0.0.1:${ses!.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }
       // SSO provider variables are pinned by absence: a set-but-empty variable counts as environment configuration.
       for (const k of ["ZITADEL_ISSUER", "ZITADEL_CLIENT_ID", "ZITADEL_CLIENT_SECRET", "AUTHENTIK_ISSUER", "AUTHENTIK_CLIENT_ID", "AUTHENTIK_CLIENT_SECRET"]) delete pinned[k]
-      return Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...pinned, ...ssoEnv } as Record<string, string>, stdout: "ignore", stderr: "inherit" })
+      const child = Bun.spawn([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { env: { ...pinned, ...ssoEnv } as Record<string, string>, stdout: "ignore", stderr: "pipe" })
+      // Keep the tail of the child's stderr: an untraced start-up flake (PR #103) must say why the server did not come up.
+      stderrDone.set(child, (async () => {
+        const decoder = new TextDecoder()
+        for await (const chunk of child.stderr as ReadableStream<Uint8Array>) {
+          const text = decoder.decode(chunk)
+          process.stderr.write(text)
+          stderrTail.set(child, (stderrTail.get(child) ?? "").concat(text).slice(-4000))
+        }
+      })().catch(() => {}))
+      return child
     }
     const ssoOn = { AUTHENTIK_ISSUER: `http://127.0.0.1:${up.port}`, AUTHENTIK_CLIENT_ID: "f3d-upstream", AUTHENTIK_CLIENT_SECRET: "f3d-upstream-secret" }
     const ssoOff = {}
@@ -8930,7 +8946,7 @@ describe("F3D security settings", () => {
     for (const b of [base, offBase]) {
       for (let n = 0; ; n++) {
         if (await fetch(`${b}/healthz`).then((r) => r.ok).catch(() => false)) break
-        if (n > 120 || srv.exitCode !== null) throw new Error("security settings server did not start")
+        if (n > 120 || srv.exitCode !== null) throw new Error(await startupFailure(srv, offSrv))
         await Bun.sleep(100)
       }
     }
@@ -10264,7 +10280,8 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     const functions = await q<{ proname: string; executable: boolean; definer: boolean; config: string[] | null }>(
       `select p.proname, has_function_privilege($1,p.oid,'EXECUTE') executable, p.prosecdef definer, p.proconfig config
        from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and p.proname=any($2::text[]) order by p.proname`, [APP_ROLE, names])
-    expect(functions.map((f) => f.proname)).toEqual([...names].sort())
+    expect([...new Set(functions.map((f) => f.proname))].sort()).toEqual([...names].sort())
+    expect(functions.filter((f) => f.proname === "noov_outbox_pin_batch")).toHaveLength(2) // one-release timestamptz rollout shim
     for (const f of functions) {
       expect(f.executable).toBe(true)
       expect(f.definer).toBe(true)
@@ -11878,4 +11895,418 @@ describe("f6 soft delete and re-parent", () => {
     const replayParent = await cli("org", `f6-replay-parent-${hex}`, "Bangchak Replay", emails.newAdmin)
     expect(await outcome(await act(`/v1/engine/orgs/${orgId}/reparent`, { parent_id: replayParent }))).toEqual([403, "step_up_required"])
   }, 120_000)
+})
+
+
+describe("f7 one row per write: every audited write yields exactly one audit-class outbox row", () => {
+  const host = () => new URL(ORIGIN).host
+  const tag = randomBytes(4).toString("hex")
+  type Row = { event_id: string; type: string; subject: string; data: Record<string, any> }
+  const forOrg = (orgId: string) => q<Row>(`select event_id,type,subject,data from event_outbox where class='audit' and (subject=$1 or data->>'org_id'=$2) order by at,event_id`, [`org:${orgId}`, orgId])
+  const forSession = (sid: string) => q<Row>(`select event_id,type,subject,data from event_outbox where class='audit'
+    and (subject=$1 or data->>'session_id'=$2 or (data->>'table'='session' and data->>'row_id'=$2)) order by at,event_id`, [`session:${sid}`, sid])
+  const allAudit = () => q<Row>(`select event_id,type,subject,data from event_outbox where class='audit' order by at,event_id`)
+  /** Rows one write adds to a scope: count before/after in the same test, MEASURE line for the PR's table. */
+  const added = async (kind: string, scope: () => Promise<Row[]>, write: () => Promise<unknown>) => {
+    const before = new Set((await scope()).map((r) => r.event_id))
+    await write()
+    const rows = (await scope()).filter((r) => !before.has(r.event_id))
+    console.log(`MEASURE one-row kind=${kind} audit_rows=${rows.length} types=${rows.map((r) => r.type).join(",")}`)
+    return rows
+  }
+  const expectOne = (rows: Row[], type: string, data: Record<string, unknown>) => {
+    expect(rows.map((r) => r.type)).toEqual([type])
+    expect(rows[0]!.data).toMatchObject(data)
+    expect(typeof rows[0]!.data.audit_event_id).toBe("number") // the raw row's identifier rides on the merged row
+  }
+  const owner = "owner@agrinas.test"
+  const newOrg = async (label: string) => { const slug = `f7r-${label}-${tag}`; return { slug, id: await cli("org", slug, `F7 ${label}`, owner) } }
+  const nativePost = (jar: Jar, path: string, body: unknown) =>
+    req(A_HOST, `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body) })
+  const ceilingJson = (rows: { resource: string; action: string }[]) =>
+    JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.resource)).map(([r, rs]) => [r, rs!.map((x) => x.action)])))
+
+  let pin = "", operator: Jar, su: Awaited<ReturnType<typeof enrollStepUp>>, ownerMember: { id: string; role: string } | undefined
+  let savedCeiling: { resource: string; action: string }[] = []
+  const engine = (method: string, path: string, body?: unknown) => req(host(), `/v1/engine${path}`, { jar: operator, method, headers: { ...json(0), origin: ORIGIN }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+
+  beforeAll(async () => {
+    pin = await ORG("noovoleum")
+    ownerMember = (await q(`select m.id, m.role from member m where m."organizationId"=$1 and m."userId"=$2`, [pin, ids["owner@noov.test"]]))[0]
+    savedCeiling = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    if (ownerMember) await qa(`update member set role='platform_owner' where id=$1`, [ownerMember.id])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["read", "manage"], "auth:user": ["read", "manage"], "auth:session": ["read", "revoke"] }))
+    operator = await signIn(host(), "owner@noov.test")
+    su = await enrollStepUp(host(), operator, ids["owner@noov.test"]!)
+  }, 120_000)
+  afterAll(async () => {
+    await su?.cleanup()
+    if (ownerMember) await qa(`update member set role=$2 where id=$1`, [ownerMember.id, ownerMember.role]).catch(() => {})
+    await cli("ceiling", "noovoleum", ceilingJson(savedCeiling)).catch(() => {})
+  })
+
+  test("ceiling write: the semantic row replaces the per-row raw rows", async () => {
+    const org = await newOrg("ceiling")
+    const rows = await added("ceiling", () => forOrg(org.id), () => cli("ceiling", org.slug, JSON.stringify({ "nexus:box": ["read", "command"], "warden:run": ["read"] })))
+    expectOne(rows, "org.ceiling.updated", { org_id: org.id, permissions: { "nexus:box": ["read", "command"], "warden:run": ["read"] } })
+    // CONTRACT §9: the contract-class row stays its own class, one per (type, subject) per write.
+    const contract = await q(`select type,subject_version::int v from event_outbox where class='contract' and subject=$1 and type='org.ceiling.updated'`, [`org:${org.id}`])
+    expect(contract).toEqual([{ type: "org.ceiling.updated", v: 1 }])
+  }, 60_000)
+
+  test("native membership and invitation writes (Better Auth's own transaction, writeAudit on pool): one row each", async () => {
+    const org = await newOrg("native")
+    const email = `f7r-member-${tag}@agrinas.test`
+    const userId = await cli("user", email, "F7 Member")
+    const ownerJar = await signIn(A_HOST, owner)
+    let memberId = ""
+    expectOne(await added("member.add", () => forOrg(org.id), () => cli("member", org.slug, email, "member")),
+      "org.member.added", { org_id: org.id, user_id: userId, role: "member" })
+    memberId = (await q(`select id from member where "organizationId"=$1 and "userId"=$2`, [org.id, userId]))[0].id
+    expectOne(await added("member.role", () => forOrg(org.id), async () => expect((await nativePost(ownerJar, "update-member-role", { organizationId: org.id, memberId, role: "admin" })).status).toBe(200)),
+      "org.member.role_changed", { org_id: org.id, user_id: userId, role: "admin", previous_role: "member" })
+    let invitationId = ""
+    expectOne(await added("invitation.create", () => forOrg(org.id), async () => {
+      const r = await nativePost(ownerJar, "invite-member", { organizationId: org.id, email: `f7r-invitee-${tag}@agrinas.test`, role: "member" })
+      expect(r.status).toBe(200)
+      invitationId = (await r.json()).id
+    }), "org.invitation.created", { org_id: org.id, role: "member" })
+    expectOne(await added("invitation.cancel", () => forOrg(org.id), async () => expect((await nativePost(ownerJar, "cancel-invitation", { invitationId })).status).toBe(200)),
+      "org.invitation.cancelled", { org_id: org.id, role: "member" })
+    expectOne(await added("member.remove", () => forOrg(org.id), async () => expect((await nativePost(ownerJar, "remove-member", { organizationId: org.id, memberIdOrEmail: email })).status).toBe(200)),
+      "org.member.removed", { org_id: org.id, user_id: userId })
+    const leaver = `f7r-leaver-${tag}@agrinas.test`
+    const leaverId = await cli("user", leaver, "F7 Leaver")
+    await cli("member", org.slug, leaver, "member")
+    const leaverJar = await signIn(A_HOST, leaver)
+    expectOne(await added("member.leave", () => forOrg(org.id), async () => expect((await nativePost(leaverJar, "leave", { organizationId: org.id })).status).toBe(200)),
+      "org.member.removed", { org_id: org.id, user_id: leaverId, via: "leave" })
+  }, 120_000)
+
+  test("accept-invitation is two provider transactions: the invitation row, then the member row", async () => {
+    const org = await newOrg("accept")
+    const ownerJar = await signIn(A_HOST, owner)
+    const email = `f7r-accept-${tag}@agrinas.test`
+    const userId = await cli("user", email, "F7 Accept")
+    const inviteeJar = await signIn(A_HOST, email)
+    const invited = await nativePost(ownerJar, "invite-member", { organizationId: org.id, email, role: "member" })
+    expect(invited.status).toBe(200)
+    const invitationId = (await invited.json()).id as string
+    const rows = await added("accept-invitation", () => forOrg(org.id), async () =>
+      expect((await nativePost(inviteeJar, "accept-invitation", { invitationId })).status).toBe(200))
+    expect(rows.map((r) => r.type)).toEqual(["audit.invitation.update", "org.member.added"])
+    expect(rows[0]!.data).toMatchObject({ table: "invitation", operation: "update", row_id: invitationId })
+    expect(rows[1]!.data).toMatchObject({ org_id: org.id, user_id: userId, role: "member", via: "invitation" })
+  }, 120_000)
+
+  test("a typed member row does not suppress another table's raw row in the same transaction", async () => {
+    const org = await newOrg("mixed")
+    const email = `f7r-mixed-${tag}@agrinas.test`
+    const userId = await cli("user", email, "F7 Mixed")
+    const rows = await added("sql.mixed-typed-member-organization", () => forOrg(org.id), async () => {
+      const c = await db.connect()
+      try {
+        await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+        await c.query(`update organization set name=name||'!' where id=$1`, [org.id])
+        await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now())`, [randomUUID(), org.id, userId])
+        await c.query("commit")
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    })
+    expect(rows.map((r) => r.type).sort()).toEqual(["audit.organization.update", "org.member.added"])
+    expect(rows.find((r) => r.type === "audit.organization.update")!.data).toMatchObject({ table: "organization", operation: "update", row_id: org.id })
+    expect(rows.find((r) => r.type === "org.member.added")!.data).toMatchObject({ org_id: org.id, user_id: userId, role: "member" })
+  }, 60_000)
+
+  test("a typed member row suppresses only its own row: another member's raw row in the same transaction stands", async () => {
+    const org = await newOrg("sametable")
+    const ua = await cli("user", `f7r-st-a-${tag}@agrinas.test`, "F7 Same Table A")
+    const ub = await cli("user", `f7r-st-b-${tag}@agrinas.test`, "F7 Same Table B")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now())`, [randomUUID(), org.id, ua])
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now())`, [randomUUID(), org.id, ub])
+    const rows = await added("sql.same-table-typed-raw", () => forOrg(org.id), async () => {
+      const c = await db.connect()
+      try {
+        await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+        await c.query(`update member set role='admin' where "userId"=$1 and "organizationId"=$2`, [ua, org.id])
+        await c.query(`update member set "createdAt"=now() where "userId"=$1 and "organizationId"=$2`, [ub, org.id])
+        await c.query("commit")
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    })
+    expect(rows.map((r) => r.type).sort()).toEqual(["audit.member.update", "org.member.role_changed"])
+    const b = (await q<{ id: string }>(`select id from member where "userId"=$1 and "organizationId"=$2`, [ub, org.id]))[0]!.id
+    expect(rows.find((r) => r.type === "audit.member.update")!.data).toMatchObject({ table: "member", operation: "update", row_id: b })
+  }, 60_000)
+
+  test("two invitation writes to one org in a transaction stay two rows (the dedup key keeps row identity)", async () => {
+    const org = await newOrg("twinvite")
+    const rows = await added("sql.two-invitations", () => forOrg(org.id), async () => {
+      const c = await db.connect()
+      try {
+        await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+        for (const e of [`f7r-twi-a-${tag}@agrinas.test`, `f7r-twi-b-${tag}@agrinas.test`])
+          await c.query(`insert into invitation (id, "organizationId", email, role, status, "inviterId", "expiresAt", "createdAt")
+            values ($1, $2, $3, 'member', 'pending', $4, now() + interval '1 day', now())`,
+            [randomUUID(), org.id, e, (await q<{ id: string }>(`select id from "user" where email='owner@agrinas.test'`))[0]!.id])
+        await c.query("commit")
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    })
+    expect(rows.map((r) => r.type)).toEqual(["org.invitation.created", "org.invitation.created"])
+    // Identical payloads (emails are PII and live in the sidecar) with distinct audit_event_ids: the write identity is the row, not the payload.
+    const ids = rows.map((r) => (r.data as { audit_event_id: number }).audit_event_id)
+    expect(new Set(ids).size).toBe(2)
+  }, 60_000)
+
+  test("FLUSH_OUTBOX_NOW fires a pending flush before audit_event DDL", async () => {
+    const { FLUSH_OUTBOX_NOW } = await import("../server/audit-write.ts")
+    const org = await newOrg("flushguard")
+    try {
+      const rows = await added("sql.flush-outbox-now", () => forOrg(org.id), async () => {
+        const c = await db.connect()
+        try {
+          await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+          await c.query(`update organization set name=name||'!' where id=$1`, [org.id])
+          await c.query(FLUSH_OUTBOX_NOW)
+          await c.query(`alter table audit_event add column if not exists f7r_flush_probe integer`)
+          await c.query("commit")
+        } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+      })
+      expect(rows.map((r) => r.type)).toEqual(["audit.organization.update"])
+    } finally { await db.query(`alter table audit_event drop column if exists f7r_flush_probe`).catch(() => {}) }
+  }, 60_000)
+
+  test("a null staged org path cannot fail the business write at commit", async () => {
+    const org = await newOrg("nullpath")
+    const rows = await added("sql.null-org-path", () => forOrg(org.id), async () => {
+      const c = await db.connect()
+      try {
+        await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+        const audit = (await c.query<{ id: string }>(`insert into audit_event(tbl,op,actor,operation,row_id) values('organization','UPDATE','test:f7','null-path',$1) returning id::text`, [org.id])).rows[0]!.id
+        await c.query(`select public.noov_stage(jsonb_build_object('k','audit','a',$1::bigint,'t','audit.organization.update','s',$2::text,
+          'p',to_jsonb(null::text[]),'d',jsonb_build_object('table','organization','operation','update','row_id',$3::text,'audit_event_id',$1::bigint)))`, [audit, `org:${org.id}`, org.id])
+        await c.query("commit")
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    })
+    expect(rows.map((r) => r.type)).toEqual(["audit.organization.update"])
+    expect(rows[0]!.data).toMatchObject({ table: "organization", operation: "update", row_id: org.id })
+  }, 30_000)
+
+  test("org role create and update (roleGuard runs on pool before the write): one row each", async () => {
+    const org = await newOrg("role")
+    await cli("ceiling", org.slug, JSON.stringify({ "nexus:box": ["read"] }))
+    const ownerJar = await signIn(A_HOST, owner)
+    const role = `f7r_${tag}`, permission = { "nexus:box": ["read"] }
+    expectOne(await added("role.create", () => forOrg(org.id), async () => expect((await nativePost(ownerJar, "create-role", { organizationId: org.id, role, permission })).status).toBe(200)),
+      "org.role.created", { org_id: org.id, role, permission })
+    const roleId = (await q(`select id from "organizationRole" where "organizationId"=$1 and role=$2`, [org.id, role]))[0].id
+    expectOne(await added("role.update", () => forOrg(org.id), async () => expect((await nativePost(ownerJar, "update-role", { organizationId: org.id, roleId, data: { permission } })).status).toBe(200)),
+      "org.role.updated", { org_id: org.id, role, permission })
+  }, 60_000)
+
+  test("engine member writes (writeAudit in the writing transaction): one row each", async () => {
+    const org = await newOrg("engine")
+    const email = `f7r-eng-${tag}@agrinas.test`
+    const userId = await cli("user", email, "F7 Engine Member")
+    let memberId = ""
+    expectOne(await added("engine.member.add", () => forOrg(org.id), async () => {
+      const r = await engine("POST", `/orgs/${org.id}/members`, { email, role: "member" })
+      expect(r.status).toBe(201)
+      memberId = (await r.json()).id
+    }), "org.member.added", { org_id: org.id, user_id: userId, role: "member" })
+    expectOne(await added("engine.member.role", () => forOrg(org.id), async () => expect((await engine("PATCH", `/orgs/${org.id}/members/${memberId}`, { role: "admin" })).status).toBe(200)),
+      "org.member.role_changed", { org_id: org.id, user_id: userId, role: "admin", previous_role: "member" })
+    expectOne(await added("engine.member.remove", () => forOrg(org.id), async () => expect((await engine("DELETE", `/orgs/${org.id}/members/${memberId}`)).status).toBe(200)),
+      "org.member.removed", { org_id: org.id, user_id: userId })
+  }, 60_000)
+
+  test("org status and re-parent: one audit-class row and one contract-class row each", async () => {
+    const org = await newOrg("status"), moving = await newOrg("moving"), parent = await newOrg("parent")
+    const contract = (id: string) => q<{ type: string }>(`select type from event_outbox where class='contract' and subject=$1 and type=any('{org.status_changed,org.reparented}') order by at,event_id`, [`org:${id}`])
+    const contractBefore = (await contract(org.id)).length
+    expectOne(await added("org.status", () => forOrg(org.id), async () => expect((await engine("PATCH", `/orgs/${org.id}`, { status: "suspended" })).status).toBe(200)),
+      "organization.status_changed", { org_id: org.id, status: "suspended", previous_status: "active" })
+    expect((await contract(org.id)).slice(contractBefore).map((r) => r.type)).toEqual(["org.status_changed"])
+    expectOne(await added("org.reparent", () => forOrg(moving.id), async () =>
+      expect((await engine("POST", `/orgs/${moving.id}/reparent`, { parent_id: parent.id, ...(await su.next()) })).status).toBe(200)),
+      "org.reparented", { org_id: moving.id, parent_id: parent.id })
+  }, 120_000)
+
+  test("session end: the provider delete's own transaction yields one session.ended row, the engine intent one more", async () => {
+    // Client-authenticated end (POST /v1/sessions/{sid}/end): no engine transaction, so the delete trigger alone writes the row.
+    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+    const sid = decodeJwt(t.id_token).sid as string
+    const rows = await added("session.end(client)", () => forSession(sid), async () =>
+      expect((await req(host(), `/v1/sessions/${sid}/end`, { method: "POST", headers: { authorization: basic(nexus) } })).status).toBe(204))
+    expectOne(rows, "session.ended", { session_id: sid })
+    // Console end: end_requested commits with the step-up spend (writeAudit in its transaction), then the delete, then the
+    // outcome row that writeAudit(pool) used to add on top of the trigger's. The provider delete is ONE write: one row.
+    const email = `f7r-sess-${tag}@agrinas.test`
+    const target = await cli("user", email, "F7 Session")
+    await signIn(A_HOST, email)
+    const engineSid = (await q(`select id from session where "userId"=$1 order by "createdAt" desc limit 1`, [target]))[0].id
+    const both = await added("session.end(engine)", () => forSession(engineSid), async () =>
+      expect((await engine("POST", `/sessions/${engineSid}/end`, await su.next())).status).toBe(200))
+    expect(both.map((r) => r.type).sort()).toEqual(["session.end_requested", "session.ended"])
+  }, 120_000)
+
+  test("user delete is one row for the whole transaction; a ban with no semantic event is still exactly one", async () => {
+    const email = `f7r-del-${tag}@agrinas.test`
+    const target = await cli("user", email, "F7 Deleted")
+    await signIn(A_HOST, email)
+    const rows = await added("user.delete", allAudit, async () =>
+      expect((await engine("POST", `/users/${target}/delete`, await su.next())).status).toBe(200))
+    expectOne(rows, "user.deleted", { user_id: target })
+
+    const email2 = `f7r-ban-${tag}@agrinas.test`
+    const banned = await cli("user", email2, "F7 Banned")
+    const bannedRows = await added("user.ban", () => q<Row>(`select event_id,type,subject,data from event_outbox where class='audit' and subject=$1 order by at,event_id`, [`user:${banned}`]), async () =>
+      expect((await engine("PATCH", `/users/${banned}`, { suspended: true, ...(await su.next()) })).status).toBe(200))
+    expect(bannedRows.map((r) => r.type)).toEqual(["audit.user.update"]) // no writeAudit: the row change stands, once, never zero
+  }, 120_000)
+
+  test("writes with no semantic event: one row per distinct row write, never zero, nothing from a rollback", async () => {
+    const org = await newOrg("sql")
+    const multi = await added("sql.ceiling.3rows", () => forOrg(org.id), () => qa(`insert into acl_org_ceiling(org_id,resource,action) values($1,'a','read'),($1,'a','write'),($1,'b','read')`, [org.id]))
+    expect(multi.map((r) => r.type)).toEqual(["audit.acl_org_ceiling.insert"])
+    expect(multi[0]!.data).toMatchObject({ table: "acl_org_ceiling", operation: "insert", row_id: org.id })
+    expect(typeof multi[0]!.data.audit_event_id).toBe("number")
+    const rename = await added("sql.organization.update", () => forOrg(org.id), () => qa(`update organization set name=name||'!' where id=$1`, [org.id]))
+    expect(rename.map((r) => r.type)).toEqual(["audit.organization.update"])
+    // Two different tables in one transaction are two writes.
+    const two = await added("sql.two-tables", () => forOrg(org.id), async () => {
+      const c = await db.connect()
+      try {
+        await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+        await c.query(`update organization set name=name||'?' where id=$1`, [org.id])
+        await c.query(`insert into acl_org_ceiling(org_id,resource,action) values($1,'c','read')`, [org.id])
+        await c.query("commit")
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    })
+    expect(two.map((r) => r.type).sort()).toEqual(["audit.acl_org_ceiling.insert", "audit.organization.update"])
+    const rolled = await added("sql.rollback", () => forOrg(org.id), async () => {
+      const c = await db.connect()
+      try {
+        await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+        await c.query(`update organization set name=name||'#' where id=$1`, [org.id])
+        await c.query("rollback")
+      } finally { c.release() }
+    })
+    expect(rolled).toEqual([])
+  }, 60_000)
+})
+
+describe("f7 one row per write: the merged row reaches the stdout and otlp sinks", () => {
+  const tag = randomBytes(4).toString("hex")
+  const runtime = async <A>(f: (app: pg.Pool) => Promise<A>): Promise<A> => {
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try { return await f(app) } finally { await app.end() }
+  }
+  const flush = async () => { for (;;) if (!(await q<{ assigned: number }>(`select * from noov_outbox_assign_seq(1000)`))[0]?.assigned) break }
+  const atHead = async (sink: string, epoch = "1") => {
+    await flush()
+    const head = Number((await q<{ seq: string | null }>(`select max(seq)::text seq from event_outbox`))[0]!.seq ?? 0)
+    const lease = randomUUID()
+    expect((await q(`select noov_outbox_advance_cursor($1,$2,0::bigint,$3::uuid,$4::bigint,$5::uuid,60,null,null) ok`, [sink, epoch, lease, head, lease]))[0].ok).toBe(true)
+    return lease
+  }
+
+  test("a ceiling write is one audit line on stdout and one OTLP log record, carrying the semantic fields and audit_event_id", async () => {
+    const stdout = await import("../server/" + "outbox.ts") as any, otlp = await import("../server/" + "outbox-otlp.ts") as any
+    const slug = `f7r-sink-${tag}`
+    const orgId = await cli("org", slug, "F7 Sink", "owner@agrinas.test")
+    const stdoutLease = await atHead("stdout", `f7r-${tag}`), otlpLease = await atHead(`f7r-otlp-${tag}`)
+    await cli("ceiling", slug, JSON.stringify({ "nexus:box": ["read"], "warden:run": ["read"] }))
+    await flush()
+    const mine = (r: any) => r.class === "audit" && (r.subject === `org:${orgId}` || r.data?.org_id === orgId)
+
+    const chunks: string[] = [], originalWrite = process.stdout.write
+    process.stdout.write = ((chunk: unknown, a?: unknown, b?: unknown) => {
+      chunks.push(String(chunk))
+      const done = typeof a === "function" ? a : b
+      if (typeof done === "function") (done as () => void)()
+      return true
+    }) as any
+    try { await runtime((app) => stdout.runStdoutSinkOnce(app, { epoch: `f7r-${tag}`, leaseToken: stdoutLease, limit: 1000 })) } finally { process.stdout.write = originalWrite }
+    const lines = chunks.flatMap((c) => c.split("\n")).filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)] } catch { return [] } }).filter(mine)
+    expect(lines.map((l) => l.type)).toEqual(["org.ceiling.updated"])
+    expect(lines[0].data).toMatchObject({ org_id: orgId, permissions: { "nexus:box": ["read"], "warden:run": ["read"] } })
+    expect(typeof lines[0].data.audit_event_id).toBe("number")
+
+    const bodies: any[] = []
+    const collector = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) { bodies.push(await r.json()); return Response.json({}) } })
+    try {
+      const result = await runtime((app) => otlp.runOtlpSinkOnce(app, { sink: `f7r-otlp-${tag}`, endpoint: `http://127.0.0.1:${(collector as any).port}`, leaseToken: otlpLease, maxAttempts: 1, sleep: async () => {} }))
+      expect(result).toMatchObject({ held: false, retrying: false })
+      const records = bodies.flatMap((b) => b.resourceLogs[0].scopeLogs[0].logRecords as any[]).map((r) => JSON.parse(r.body.stringValue)).filter(mine)
+      expect(records.map((r) => r.type)).toEqual(["org.ceiling.updated"])
+      expect(records[0].data).toMatchObject({ org_id: orgId })
+      expect(typeof records[0].data.audit_event_id).toBe("number")
+    } finally { collector.stop(true) }
+  }, 60_000)
+})
+
+describe("f7 one row per write: PR 103 review carry-overs", () => {
+  const flush = async () => { for (;;) if (!(await q<{ assigned: number }>(`select * from noov_outbox_assign_seq(1000)`))[0]?.assigned) break }
+  const runtime = async <A>(f: (app: pg.Pool) => Promise<A>): Promise<A> => {
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try { return await f(app) } finally { await app.end() }
+  }
+
+  test("a failed stdout write does not leave an error listener behind on the next pass", async () => {
+    const outbox = await import("../server/" + "outbox.ts") as any
+    await flush()
+    const head = Number((await q<{ seq: string | null }>(`select max(seq)::text seq from event_outbox`))[0]!.seq ?? 0)
+    const epoch = `f7r-listener-${randomUUID()}`, lease = randomUUID()
+    await q(`select noov_outbox_advance_cursor($1,$2,0::bigint,$3::uuid,$4::bigint,$5::uuid,60,null,null)`, ["stdout", epoch, lease, head, lease])
+    await qa(`insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data) values($1,null,clock_timestamp(),'audit','test.event',1,$2,1,'{}','{}')`, [randomUUID(), `test:f7r-${epoch}`])
+    await flush()
+    const originalWrite = process.stdout.write, baseline = process.stdout.listenerCount("error")
+    process.stdout.write = ((_chunk: unknown, a?: unknown, b?: unknown) => {
+      const done = typeof a === "function" ? a : b
+      if (typeof done === "function") (done as (e: Error) => void)(new Error("f7r write failed"))
+      return true
+    }) as any
+    try {
+      for (let pass = 0; pass < 3; pass++) await expect(runtime((app) => outbox.runStdoutSinkOnce(app, { epoch, leaseToken: lease, limit: 10 }))).rejects.toThrow("f7r write failed")
+      await Bun.sleep(20) // the listener is dropped on the next macrotask
+    } finally { process.stdout.write = originalWrite }
+    expect(process.stdout.listenerCount("error")).toBe(baseline)
+  }, 30_000)
+
+  test("the otlp retry gate is the database clock plus the delay, whatever the pod's clock says", async () => {
+    const otlp = await import("../server/" + "outbox-otlp.ts") as any
+    await flush()
+    const head = Number((await q<{ seq: string | null }>(`select max(seq)::text seq from event_outbox`))[0]!.seq ?? 0)
+    const sink = `f7r-skew-${randomBytes(4).toString("hex")}`, lease = randomUUID()
+    await q(`select noov_outbox_advance_cursor($1,'1',0::bigint,$2::uuid,$3::bigint,$4::uuid,60,null,null)`, [sink, lease, head, lease])
+    await qa(`insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data) values($1,null,clock_timestamp(),'audit','test.event',1,$2,1,'{}','{}')`, [randomUUID(), `test:f7r-${sink}`])
+    await flush()
+    const collector = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("busy", { status: 503 }) })
+    const realNow = Date.now
+    Date.now = () => realNow() + 3_600_000 // a pod whose clock is an hour fast
+    try {
+      const first = await runtime((app) => otlp.runOtlpSinkOnce(app, { sink, endpoint: `http://127.0.0.1:${(collector as any).port}`, leaseToken: lease, maxAttempts: 1, baseDelayMs: 1000, timeoutMs: 500, sleep: async () => {} }))
+      expect(first).toMatchObject({ retrying: true })
+    } finally { Date.now = realNow; collector.stop(true) }
+    const [gate] = await q<{ seconds: number }>(`select extract(epoch from next_retry_at - clock_timestamp())::float8 seconds from outbox_cursor where sink=$1 and epoch='1'`, [sink])
+    expect(gate!.seconds).toBeGreaterThan(0)
+    expect(gate!.seconds).toBeLessThanOrEqual(10.5)
+  }, 30_000)
+
+  test("the previous build's timestamptz pin_batch overload still pins through the database clock", async () => {
+    await flush()
+    const head = Number((await q<{ seq: string | null }>(`select max(seq)::text seq from event_outbox`))[0]!.seq ?? 0)
+    const sink = `f7r-pin-shim-${randomBytes(4).toString("hex")}`, lease = randomUUID()
+    await q(`select noov_outbox_advance_cursor($1,'1',0::bigint,$2::uuid,$3::bigint,$4::uuid,60,null,null)`, [sink, lease, head, lease])
+    const [pinned] = await q<{ ok: boolean }>(`select noov_outbox_pin_batch($1,'1',$2::bigint,$3::uuid,60,2,(clock_timestamp()+interval '3 seconds')::timestamptz,$4::bigint) ok`, [sink, head, lease, head + 1])
+    expect(pinned!.ok).toBe(true)
+    const [gate] = await q<{ seconds: number }>(`select extract(epoch from next_retry_at - clock_timestamp())::float8 seconds from outbox_cursor where sink=$1 and epoch='1'`, [sink])
+    expect(gate!.seconds).toBeGreaterThan(0)
+    expect(gate!.seconds).toBeLessThanOrEqual(3.5)
+  }, 30_000)
+
+  test("CONSOLE §4.4 says the pin lasts until it is acknowledged or reconciled", async () => {
+    const doc = await Bun.file("contract/CONSOLE.md").text()
+    expect(doc).toMatch(/`pending_last_seq`\s+until it is\s+acknowledged or reconciled/)
+    expect(doc).not.toMatch(/acknowledged or held/)
+  })
 })
