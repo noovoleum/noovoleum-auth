@@ -12051,7 +12051,9 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
       } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
     })
     expect(rows.map((r) => r.type)).toEqual(["org.invitation.created", "org.invitation.created"])
-    expect(new Set(rows.map((r) => (r.data as { email?: string }).email)).size).toBe(2)
+    // Identical payloads (emails are PII and live in the sidecar) with distinct audit_event_ids: the write identity is the row, not the payload.
+    const ids = rows.map((r) => (r.data as { audit_event_id: number }).audit_event_id)
+    expect(new Set(ids).size).toBe(2)
   }, 60_000)
 
   test("FLUSH_OUTBOX_NOW fires a pending flush before audit_event DDL", async () => {
