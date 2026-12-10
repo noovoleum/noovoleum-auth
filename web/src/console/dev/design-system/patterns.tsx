@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { AlertCircle, Calendar, Copy, Loader2, Plus, RefreshCw } from "lucide-react"
+import { Calendar, Plus, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
@@ -8,9 +8,10 @@ import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table"
 import { cn } from "@/lib/utils"
+import { QueryState } from "../../components/query-state"
 import { PlaygroundErrorBoundary } from "../playground-error-boundary"
 import {
-  Bomb, copyText, Initials, MEMBERS, Page, SkeletonRows, Spec, StatusBadge, Sub, useFakeQuery, type QueryMode,
+  Bomb, copyText, Initials, MEMBERS, Page, Spec, StatusBadge, Sub, useFakeQuery, type QueryMode,
 } from "./shared"
 
 // Query-state playground: the same four states (pending / empty / success / error)
@@ -62,39 +63,24 @@ function MembersStates({ pending, error, rows, onRetry, retrying }: {
   retrying?: boolean
 }) {
   return (
-    <div className="rounded-lg border">
-      {pending ? (
-        <SkeletonRows rows={4} />
-      ) : error ? (
-        <div className="p-4">
-          <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-4">
-            <div className="flex items-start gap-3">
-              <AlertCircle className="mt-0.5 size-4 text-destructive" />
-              <div className="min-w-0 flex-1">
-                <p className="text-sm font-medium text-destructive">Could not load members</p>
-                <p className="mt-1 break-all font-mono text-xs text-muted-foreground">{error.message}</p>
-                <div className="mt-3 flex gap-2">
-                  <Button size="sm" variant="outline" onClick={onRetry} disabled={retrying}>
-                    {retrying ? <Loader2 className="mr-2 size-3.5 animate-spin" /> : <RefreshCw className="mr-2 size-3.5" />}
-                    {retrying ? "Retrying…" : "Retry"}
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={() => copyText(error.message, "Copied for support")}>
-                    <Copy className="mr-2 size-3.5" /> Copy error
-                  </Button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : rows.length === 0 ? (
+    <QueryState
+      pending={pending}
+      error={error}
+      errorTitle="Could not load members"
+      isEmpty={rows.length === 0}
+      onRetry={onRetry}
+      retrying={retrying}
+      onCopyError={error ? () => copyText(error.message, "Copied for support") : undefined}
+      empty={
         <div className="flex flex-col items-center gap-2 p-10 text-center">
           <Calendar className="size-8 text-muted-foreground" />
           <p className="text-sm font-medium">No members yet</p>
           <p className="text-xs text-muted-foreground">Invite your first member to get started.</p>
           <Button size="sm" variant="outline" className="mt-1"><Plus className="mr-2 size-3.5" /> Invite member</Button>
         </div>
-      ) : (
-        <Table>
+      }
+    >
+      <Table>
           <TableHeader>
             <TableRow>
               <TableHead>Member</TableHead>
@@ -124,8 +110,7 @@ function MembersStates({ pending, error, rows, onRetry, retrying }: {
             ))}
           </TableBody>
         </Table>
-      )}
-    </div>
+    </QueryState>
   )
 }
 

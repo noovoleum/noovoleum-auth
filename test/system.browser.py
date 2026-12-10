@@ -112,7 +112,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # 1. Read state: algorithm, kid, not-before, age and eligibility are visible; build facts name their sources.
             page.goto(origin + "/system/system")
-            expect(page.get_by_role("heading", name="System", exact=True)).to_be_visible()
+            expect(page).to_have_url(origin + "/system/settings?section=keys")
+            expect(page.get_by_role("heading", name="Settings", exact=True)).to_be_visible()
             expect(page.get_by_text("IMAGE_SHA, GIT_SHA or SOURCE_SHA environment", exact=True)).to_be_visible()
             expect(page.get_by_text("noov_schema_version table", exact=True)).to_be_visible()
             expect(page.get_by_text(IMAGE, exact=True)).to_be_visible()
@@ -229,7 +230,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("cli key rotate --requests", exact=True)).to_be_visible()
             me["systemRead"] = False
             page.reload()
-            expect(page.get_by_role("alert").filter(has_text="You don’t have permission to view system state.")).to_be_visible()
+            expect(page.get_by_role("alert").filter(has_text="You don’t have permission to view any system settings.")).to_be_visible()
             expect(page.get_by_text(RSA_KID, exact=True)).to_have_count(0)
 
             assert not errors, errors

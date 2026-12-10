@@ -851,7 +851,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("option", name="Allowed permissions", exact=True).click()
             expect(page).to_have_url(origin + "/orgs/cedar/ceiling")
             page.goto(origin + "/system/settings")
-            expect(page.get_by_role("heading", name="Security settings", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Security policy", exact=True)).to_be_visible()
             # The issuer row is visible in this viewport's layout only: configured + effective, not the hidden layout's copies.
             expect(page.get_by_text("https://auth.noovoleum.example/api/auth", exact=True).filter(visible=True)).to_have_count(2)
             shot("settings")

@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/breadcrumb"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { cn } from "@/lib/utils"
+import { SettingsLayout } from "../../components/settings-layout"
 import { AppIcon } from "@noovoleum/ui"
 import { Checkbox } from "@/components/ui/checkbox"
 import { ArrowRight, Mail } from "lucide-react"
@@ -36,11 +37,11 @@ import { Initials, Meter, Page, Spec, STATIONS, StatusBadge } from "./shared"
 
 // ---------- settings page (organism) ----------
 
-const SETTINGS_SECTIONS: { id: string; label: string; icon: LucideIcon }[] = [
+const SETTINGS_SECTIONS: { id: string; label: string; icon: LucideIcon; tone?: "destructive" }[] = [
   { id: "general", label: "General", icon: Building2 },
   { id: "security", label: "Security", icon: ShieldCheck },
   { id: "notifications", label: "Notifications", icon: Bell },
-  { id: "danger", label: "Danger zone", icon: ShieldAlert },
+  { id: "danger", label: "Danger zone", icon: ShieldAlert, tone: "destructive" },
 ]
 
 export function SettingsPatternPage() {
@@ -63,17 +64,7 @@ export function SettingsPatternPage() {
               </BreadcrumbList>
             </Breadcrumb>
           </div>
-          <div className="grid md:grid-cols-[12rem_1fr]">
-            <nav className="flex gap-1 overflow-x-auto border-b p-2 md:flex-col md:border-r md:border-b-0" aria-label="Settings sections">
-              {SETTINGS_SECTIONS.map((s) => (
-                <button key={s.id} type="button" onClick={() => setSection(s.id)} aria-current={section === s.id ? "page" : undefined}
-                  className={cn("flex items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm whitespace-nowrap transition-colors",
-                    section === s.id ? "bg-accent font-medium" : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                    s.id === "danger" && "text-destructive hover:text-destructive")}>
-                  <s.icon className="size-4" /> {s.label}
-                </button>
-              ))}
-            </nav>
+          <SettingsLayout sections={SETTINGS_SECTIONS} active={section} onSelect={setSection}>
             <div className="min-h-[26rem] p-5">
               {section === "general" && (
                 <FieldSet>
@@ -187,7 +178,7 @@ export function SettingsPatternPage() {
                 </div>
               )}
             </div>
-          </div>
+          </SettingsLayout>
           {dirty && (
             <div className="flex items-center justify-between border-t bg-muted/40 px-4 py-2.5">
               <span className="text-sm text-muted-foreground">Unsaved changes</span>

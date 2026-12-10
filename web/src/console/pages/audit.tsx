@@ -1,5 +1,8 @@
 import { useAtomValue } from "@effect/atom-react"
 import { useInfiniteQuery } from "@tanstack/react-query"
+import {
+  createColumnHelper, rowSortingFeature, tableFeatures, useTable,
+} from "@tanstack/react-table"
 import { AsyncResult } from "effect/reactivity"
 import { ChevronDown, Download, Eraser, FileClock, Search, SearchX, ShieldCheck } from "lucide-react"
 import { useMemo, useState, type ChangeEvent } from "react"
@@ -9,8 +12,8 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Skeleton } from "@/components/ui/skeleton"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { DataTable } from "../components/data-table"
+import { QueryState } from "../components/query-state"
 import { MailedCodePrompt, useMailedCode } from "./access"
 import { Code } from "../sign-in"
 import { PageHeader, useMe } from "../shell"
@@ -55,6 +58,11 @@ const qs = (filters: Filters, before?: string) => {
 }
 const timeFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" })
 const formatTime = (at: string) => timeFormat.format(new Date(at))
+
+// rowSortingFeature is required by DataTable's feature contract; audit columns are
+// display-only so nothing is actually sortable here.
+const auditFeatures = tableFeatures({ rowSortingFeature, columnMeta: {} as { className?: string } })
+const auditHelper = createColumnHelper<typeof auditFeatures, AuditRow>()
 
 function ExportDialog({ path, close }: { path: string; close: () => void }) {
   const me = useMe()
@@ -139,6 +147,53 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
   const set = (k: keyof Filters) => (e: ChangeEvent<HTMLInputElement>) => setDraft((d) => ({ ...d, [k]: e.target.value }))
   const toggle = (key: string) => setExpanded((old) => { const next = new Set(old); next.has(key) ? next.delete(key) : next.add(key); return next })
 
+  const auditColumns = useMemo(() => auditHelper.columns([
+    auditHelper.display({
+      id: "time",
+      header: "Time",
+      meta: { className: "w-48 whitespace-normal leading-tight tabular-nums" },
+      cell: ({ row }) => formatTime(row.original.at),
+    }),
+    auditHelper.display({
+      id: "actor",
+      header: "Actor",
+      meta: { className: "max-w-0 truncate font-medium" },
+      cell: ({ row }) => <span className="block max-w-full truncate" title={row.original.actor}>{row.original.actor}</span>,
+    }),
+    auditHelper.display({
+      id: "action",
+      header: "Action",
+      meta: { className: "w-44" },
+      cell: ({ row }) => (<>
+        <Badge variant={tone(row.original.what)}>{toWords(row.original.what)}</Badge>
+        <div className="mt-1 truncate font-mono text-xs text-muted-foreground">{row.original.what}</div>
+      </>),
+    }),
+    auditHelper.display({
+      id: "detail",
+      header: "Detail",
+      meta: { className: "max-w-0 w-full" },
+      cell: ({ row }) => {
+        const key = `${row.original.at}:${row.original.actor}:${row.original.what}:${row.index}`
+        const detail = JSON.stringify(row.original.detail ?? null, null, 2)
+        const open = expanded.has(key)
+        const detailId = `audit-detail-table-${row.index}`
+        return (<>
+          <button type="button" data-detail-toggle aria-expanded={open} aria-controls={detailId} aria-label={`Details for ${toWords(row.original.what)}`} onClick={() => toggle(key)} className="inline-flex w-full max-w-full items-center gap-1 text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:py-2">
+            <ChevronDown className={cn("size-4 shrink-0 transition-transform", open && "rotate-180")} /><span className="min-w-0 flex-1 truncate font-mono text-xs">{detail.replace(/\s+/g, " ")}</span>
+          </button>
+          {open && <pre id={detailId} className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-2 font-mono text-xs">{detail}</pre>}
+        </>)
+      },
+    }),
+  ]), [expanded])
+
+  const table = useTable({
+    features: auditFeatures,
+    columns: auditColumns,
+    data: rows,
+  })
+
   return <>
     <PageHeader title={title} description={description} actions={canExport && <Button variant="secondary" className="pointer-coarse:h-11" onClick={() => setExporting(true)}><Download />Export CSV</Button>} />
     <form className="grid grid-cols-1 gap-3 rounded-xl border bg-card p-3 sm:grid-cols-2 lg:grid-cols-3" onSubmit={(e) => { e.preventDefault(); setFilters(draft) }}>
@@ -150,73 +205,63 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
       <div className="col-span-full flex justify-end gap-2 border-t pt-3"><Button type="button" variant="ghost" className="pointer-coarse:h-11" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}><Eraser />Clear</Button><Button type="submit" className="pointer-coarse:h-11"><Search />Apply</Button></div>
     </form>
 
-    {query.isError && rows.length === 0 && <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm">
-      <span>Couldn’t load audit activity. {query.error.message}</span><Button variant="outline" size="sm" className="pointer-coarse:h-11" onClick={() => void query.refetch()}>Retry</Button></div>}
-    {query.isPending && <div className="space-y-2 rounded-lg border p-4" aria-label="Loading audit activity">{Array.from({ length: 8 }, (_, i) => <Skeleton key={i} className="h-8 w-full" />)}</div>}
-    {query.isSuccess && rows.length === 0 && (shownFilters.length > 0 ? (
-      <EmptyState
-        tone="no-results"
-        icon={SearchX}
-        title="No matching audit events"
-        description="No audit events match the active filters — adjust or clear the filters to see recent activity."
-        action={<Button variant="outline" className="pointer-coarse:h-11" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}>Clear filters</Button>}
-      />
-    ) : (
-      <EmptyState
-        icon={FileClock}
-        title="No audit events yet"
-        description={orgId
-          ? "Access-control changes for this organization will appear here as members and roles are updated."
-          : "Access-control changes across the identity provider will appear here as activity is recorded."}
-        action={<Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
-      />
-    ))}
-    {(query.isSuccess || rows.length > 0) && rows.length > 0 && <>
-      <div className="space-y-3 sm:hidden">
-        {rows.map((row, i) => {
-          const key = `${row.at}:${row.actor}:${row.what}:${i}`
-          const detail = JSON.stringify(row.detail ?? null, null, 2)
-          const open = expanded.has(key)
-          const detailId = `audit-detail-card-${i}`
-          return <article key={key} data-audit-row={row.what} className="rounded-lg border bg-card p-3">
-            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm"><time className="tabular-nums text-muted-foreground">{formatTime(row.at)}</time><span aria-hidden="true">·</span><span className="min-w-0 flex-1 truncate font-medium" title={row.actor}>{row.actor}</span></div>
-            <div className="mt-2"><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge><div className="mt-1 font-mono text-xs text-muted-foreground">{row.what}</div></div>
-            <button type="button" data-detail-toggle aria-expanded={open} aria-controls={detailId} aria-label={`Details for ${toWords(row.what)}`} onClick={() => toggle(key)} className="mt-2 inline-flex min-h-11 w-full items-center gap-1 py-2 text-sm text-muted-foreground hover:text-foreground">
-              <ChevronDown className={cn("size-4 shrink-0 transition-transform", open && "rotate-180")} /><span className="min-w-0 flex-1 truncate font-mono text-xs">{detail.replace(/\s+/g, " ")}</span>
-            </button>
-            {open && <pre id={detailId} className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-2 font-mono text-xs">{detail}</pre>}
-          </article>
-        })}
-      </div>
-      <div className="overflow-x-auto rounded-lg border bg-card max-sm:hidden">
-        <Table className="w-full table-fixed">
-          <TableHeader><TableRow><TableHead className="w-48">Time</TableHead><TableHead className="w-48">Actor</TableHead><TableHead className="w-44">Action</TableHead><TableHead>Detail</TableHead></TableRow></TableHeader>
-          <TableBody>
-            {rows.map((row, i) => {
-              const key = `${row.at}:${row.actor}:${row.what}:${i}`
-              const detail = JSON.stringify(row.detail ?? null, null, 2)
-              const open = expanded.has(key)
-              const detailId = `audit-detail-table-${i}`
-              return <TableRow key={key} data-audit-row={row.what}>
-                <TableCell className="whitespace-normal leading-tight tabular-nums">{formatTime(row.at)}</TableCell>
-                <TableCell className="max-w-0 truncate font-medium" title={row.actor}>{row.actor}</TableCell>
-                <TableCell><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge><div className="mt-1 truncate font-mono text-xs text-muted-foreground">{row.what}</div></TableCell>
-                <TableCell className="max-w-0 w-full">
-                  <button type="button" data-detail-toggle aria-expanded={open} aria-controls={detailId} aria-label={`Details for ${toWords(row.what)}`} onClick={() => toggle(key)} className="inline-flex w-full max-w-full items-center gap-1 text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:py-2">
-                    <ChevronDown className={cn("size-4 shrink-0 transition-transform", open && "rotate-180")} /><span className="min-w-0 flex-1 truncate font-mono text-xs">{detail.replace(/\s+/g, " ")}</span>
-                  </button>
-                  {open && <pre id={detailId} className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-2 font-mono text-xs">{detail}</pre>}
-                </TableCell>
-              </TableRow>
-            })}
-          </TableBody>
-        </Table>
-      </div>
-      <div className="flex items-center justify-between gap-3">
-        <p className="text-sm text-muted-foreground">{rows.length} event{rows.length === 1 ? "" : "s"}{shownFilters.length ? " matching the filters" : ""}</p>
-        {query.hasNextPage && <Button variant="secondary" className="pointer-coarse:h-11" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{query.isFetchingNextPage ? "Loading…" : "Load more"}</Button>}
-      </div>
-    </>}
+    <QueryState
+      pending={query.isPending}
+      pendingLabel="Loading audit activity"
+      rows={8}
+      error={query.isError && rows.length === 0 ? query.error : null}
+      errorTitle="Couldn’t load audit activity"
+      onRetry={() => void query.refetch()}
+      isEmpty={query.isSuccess && rows.length === 0}
+      empty={shownFilters.length > 0 ? (
+        <EmptyState
+          tone="no-results"
+          icon={SearchX}
+          title="No matching audit events"
+          description="No audit events match the active filters — adjust or clear the filters to see recent activity."
+          action={<Button variant="outline" className="pointer-coarse:h-11" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}>Clear filters</Button>}
+        />
+      ) : (
+        <EmptyState
+          icon={FileClock}
+          title="No audit events yet"
+          description={orgId
+            ? "Access-control changes for this organization will appear here as members and roles are updated."
+            : "Access-control changes across the identity provider will appear here as activity is recorded."}
+          action={<Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
+        />
+      )}
+    >
+      {rows.length > 0 && <>
+        <div className="space-y-3 sm:hidden">
+          {rows.map((row, i) => {
+            const key = `${row.at}:${row.actor}:${row.what}:${i}`
+            const detail = JSON.stringify(row.detail ?? null, null, 2)
+            const open = expanded.has(key)
+            const detailId = `audit-detail-card-${i}`
+            return <article key={key} data-audit-row={row.what} className="rounded-lg border bg-card p-3">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm"><time className="tabular-nums text-muted-foreground">{formatTime(row.at)}</time><span aria-hidden="true">·</span><span className="min-w-0 flex-1 truncate font-medium" title={row.actor}>{row.actor}</span></div>
+              <div className="mt-2"><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge><div className="mt-1 font-mono text-xs text-muted-foreground">{row.what}</div></div>
+              <button type="button" data-detail-toggle aria-expanded={open} aria-controls={detailId} aria-label={`Details for ${toWords(row.what)}`} onClick={() => toggle(key)} className="mt-2 inline-flex min-h-11 w-full items-center gap-1 py-2 text-sm text-muted-foreground hover:text-foreground">
+                <ChevronDown className={cn("size-4 shrink-0 transition-transform", open && "rotate-180")} /><span className="min-w-0 flex-1 truncate font-mono text-xs">{detail.replace(/\s+/g, " ")}</span>
+              </button>
+              {open && <pre id={detailId} className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-2 font-mono text-xs">{detail}</pre>}
+            </article>
+          })}
+        </div>
+        <DataTable
+          table={table}
+          columnCount={auditColumns.length}
+          className="max-sm:hidden"
+          tableClassName="w-full table-fixed"
+          rowAttrs={(row) => ({ "data-audit-row": row.what })}
+        />
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-sm text-muted-foreground">{rows.length} event{rows.length === 1 ? "" : "s"}{shownFilters.length ? " matching the filters" : ""}</p>
+          {query.hasNextPage && <Button variant="secondary" className="pointer-coarse:h-11" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{query.isFetchingNextPage ? "Loading…" : "Load more"}</Button>}
+        </div>
+      </>}
+    </QueryState>
       {nextPageError && <div role="alert" className="flex items-center gap-3 text-sm"><span>Couldn’t load more audit activity.</span><Button variant="outline" size="sm" className="pointer-coarse:h-11" onClick={() => void query.fetchNextPage()}>Retry</Button></div>}
     {exporting && <ExportDialog path={exportPath} close={() => setExporting(false)} />}
   </>
