@@ -25,20 +25,19 @@ const externalFixture = process.env.PROOFS_PG_FIXTURE
 let externalValidated=false
 const PG_IMAGE = process.env.PROOFS_PG_IMAGE ?? "postgres:18"
 const claimedPorts = new Set<number>()
+// The probe binds the wildcard address exactly as the server does (":::port"): a 127.0.0.1-only probe passes for a port another
+// process holds on the wildcard, and the server then dies with EADDRINUSE (seen in whole-file runs; spawnServer now reports it).
 const freePort = async () => {
   for (;;) {
-    const port = await new Promise<number>((resolvePort, reject) => {
+    const port = await new Promise<number>((resolvePort) => {
       const listener = createServer()
-      listener.once("error", reject)
-      listener.listen(0, "127.0.0.1", () => {
+      listener.once("error", () => resolvePort(0))
+      listener.listen(0, () => {
         const address = listener.address()
-        listener.close(() => {
-          if (typeof address === "object" && address) resolvePort(address.port)
-          else reject(new Error("port-0 listener did not expose a port"))
-        })
+        listener.close(() => resolvePort(typeof address === "object" && address ? address.port : 0))
       })
     })
-    if (!claimedPorts.has(port)) {
+    if (port && !claimedPorts.has(port)) {
       claimedPorts.add(port)
       return port
     }
