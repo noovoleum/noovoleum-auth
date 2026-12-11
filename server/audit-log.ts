@@ -2,6 +2,7 @@
 import { isIP } from "node:net"
 import { ManifestError } from "./manifest-error.ts"
 import type { Reader } from "./db.ts"
+import { semanticType } from "./outbox.ts"
 
 export type AuditCursor = { at: string; id: string }
 export type AuditFilters = {
@@ -13,10 +14,13 @@ export type AuditFilters = {
   actor?: string
   actorInvalidSyntax?: boolean
   action?: string
+  type?: string
+  class?: string
+  subject?: string
   q?: string
   limit: number
 }
-export type AuditRow = { id: string; at: string; actor: string; what: string; detail: unknown }
+export type AuditRow = { id: string; at: string; actor: string; what: string; type: string; class: string; subject: string; detail: unknown }
 
 const bad = (code: string, detail = code): never => { throw new ManifestError(400, code, detail) }
 const CONTROL = /[\u0000-\u001f\u007f]/
@@ -117,6 +121,21 @@ export function auditFilters(input: URLSearchParams | Record<string, string | un
     if (action.length > 128 || CONTROL.test(action)) bad("invalid_action")
     out.action = action
   }
+  const type = get("type")
+  if (type !== undefined) {
+    if (!type || type.length > 128 || CONTROL.test(type)) bad("invalid_filter")
+    out.type = type
+  }
+  const cls = get("class")
+  if (cls !== undefined) {
+    if (!["audit", "contract", "approval"].includes(cls)) bad("invalid_filter")
+    out.class = cls
+  }
+  const subject = get("subject")
+  if (subject !== undefined) {
+    if (!subject || subject.length > 512 || CONTROL.test(subject)) bad("invalid_filter")
+    out.subject = subject
+  }
   const q = get("q")
   if (q) {
     if (q.length > 100 || CONTROL.test(q)) bad("invalid_query")
@@ -138,6 +157,22 @@ export const auditActorError = (f: AuditFilters, pii: boolean) => {
   if (!pii && (!PSEUDONYMOUS_ACTOR.test(f.actor) || !isAuditIdentifier(f.actor))) return new ManifestError(400, "invalid_filter")
   return undefined
 }
+// The SQL twin of outbox.ts's semanticAuditEvent: same type table, same subject precedence (a detection, then org, user,
+// app, else the system). Rows written by writeAudit read the same here as in the sink stream; rows staged by table
+// triggers (session.ended) show the staging subject here, while the delivered event carries the trigger's subject.
+const sqlName = (s: string) => {
+  if (!/^[a-z][a-z0-9._]*$/.test(s)) throw new Error(`audit type mapping is not a plain event name: ${s}`)
+  return `'${s}'`
+}
+const TYPE_SQL = `case a.what ${Object.entries(semanticType).map(([what, type]) => `when ${sqlName(what)} then ${sqlName(type)}`).join(" ")} else a.what end`
+const SUBJECT_SQL = `case
+  when a.what='security.alert' and a.detail->>'detection' is not null and a.detail->>'detectionKey' is not null
+    then 'detection:' || (a.detail->>'detection') || ':' || (a.detail->>'detectionKey')
+  when a.detail->>'orgId' is not null then 'org:' || (a.detail->>'orgId')
+  when a.detail->>'userId' is not null then 'user:' || (a.detail->>'userId')
+  when a.detail->>'app' is not null then 'app:' || (a.detail->>'app')
+  else 'system:auth' end`
+
 function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
   const actorError = auditActorError(f, pii)
   if (actorError) return { error: actorError }
@@ -146,11 +181,16 @@ function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
     values.push(value)
     sql.push(expression(values.length))
   }
-  if (orgId) add((n) => `(coalesce(a.org_path @> array[$${n}]::text[], false) or (a.org_path is null and a.detail->>'orgId' = $${n}))`, orgId)
+  // Tenant scope is the write-time subtree, never user-level rows (org_path null and no org id), and never detection
+  // output: an alert about an org is platform-only (APPROVALS §6, CONSOLE page 9), whatever org_path its row carries.
+  if (orgId) add((n) => `((coalesce(a.org_path @> array[$${n}]::text[], false) or (a.org_path is null and a.detail->>'orgId' = $${n})) and a.what <> 'security.alert')`, orgId)
   if (f.from) add((n) => `a.at >= $${n}::timestamptz`, f.from)
   if (f.to) add((n) => `a.at ${f.toExclusive ? "<" : "<="} $${n}::timestamptz`, f.to)
   if (f.actor) add((n) => pii ? `(a.actor = $${n} or author.pii->>'email' = $${n} or author.pii->>'ip' = $${n})` : `a.actor = $${n}`, f.actor)
   if (f.action) add((n) => `starts_with(a.what, $${n})`, f.action)
+  if (f.type) add((n) => `${TYPE_SQL} = $${n}`, f.type)
+  if (f.class && f.class !== "audit") sql.push(`false`)
+  if (f.subject) add((n) => `${SUBJECT_SQL} = $${n}`, f.subject)
   if (f.q) {
     values.push(f.q)
     const n = values.length
@@ -165,7 +205,7 @@ function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
 }
 
 const PROJECTION = `a.id::text as id, to_char((a.at at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at,
-  coalesce(author.pii->>'email', author.pii->>'ip', a.actor) as actor, a.what,
+  coalesce(author.pii->>'email', author.pii->>'ip', a.actor) as actor, a.what, ${TYPE_SQL} as type, 'audit' as class, ${SUBJECT_SQL} as subject,
   case when subject.audit_id is null and not (author.audit_id is not null and author.pii is null) then a.detail
     else coalesce(a.detail,'{}'::jsonb) || coalesce(subject.pii,'{}'::jsonb) ||
       case when (author.audit_id is not null and author.pii is null) or (subject.audit_id is not null and subject.pii is null)
@@ -273,6 +313,9 @@ export const presentAudit = (row: AuditRow, pii: boolean) => ({
   at: row.at,
   actor: pii ? row.actor : maskString(row.actor),
   what: row.what,
+  type: row.type,
+  class: row.class,
+  subject: row.subject,
   detail: pii ? row.detail : maskPii(row.detail && typeof row.detail === "object" && Object.hasOwn(row.detail, "name")
     ? { ...row.detail, name: "[redacted]" } : row.detail),
 })
@@ -300,5 +343,8 @@ export const auditReceipt = (f: AuditFilters, orgId: string | undefined, rows: n
   ["actionSet", !!f.action],
   ["actorSet", !!f.actor],
   ["qSet", !!f.q],
+  ["typeSet", !!f.type],
+  ["classSet", !!f.class],
+  ["subjectSet", !!f.subject],
   ["rows", rows],
 ])

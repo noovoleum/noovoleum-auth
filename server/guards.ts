@@ -6,6 +6,7 @@
 //   CONSOLE §3 an authenticator needs the password or a mailed enrolment code, never a session alone (enrollment.ts); that
 //   password stays
 import { createHash, createHmac, hkdfSync, randomUUID, timingSafeEqual } from "node:crypto"
+import { isIP } from "node:net"
 import { createLocalJWKSet, jwtVerify } from "jose"
 import { symmetricDecrypt, type SecretConfig } from "better-auth/crypto"
 import { createOTP } from "@better-auth/utils/otp"
@@ -649,6 +650,17 @@ function validName(c: Ctx) {
 // r1 B1: the returned callback URL is never read; its query text is RP-owned and can carry its own `error`. The actor is
 // the session the bridge already validated (actorCtx, read-only lookup), never a second getSession.
 const rememberableSocial = (id: unknown): id is "google" | "microsoft" => id === "google" || id === "microsoft"
+const failedSignInSubject = (ctx: { body?: unknown }) =>
+  typeof (ctx.body as { email?: unknown } | undefined)?.email === "string" ? (ctx.body as { email: string }).email : undefined
+/** APPROVALS §8.4: every handled password sign-in failure leaves one `auth.login.failed` evidence row (the address and IP
+ *  in the erasable sidecar); the detection worker counts them per account and client IP. The client IP comes only from the
+ *  configured ingress header (CLIENT_IP_HEADER, after the APPROVALS §12 ingress check), never from a list a caller could pad. */
+async function recordFailedSignIn(ctx: { headers?: Headers; request?: Request }, userId: string | undefined, email: string) {
+  const configured = process.env.CLIENT_IP_HEADER?.toLowerCase()
+  const header = configured ? ctx.headers?.get(configured) ?? ctx.request?.headers.get(configured) ?? undefined : undefined
+  const ip = header && !header.includes(",") && isIP(header.trim()) ? header.trim() : undefined
+  await writeAudit(pool, userId ? `user:${userId}` : "unknown", "auth.login.failed", { userId, email, ip })
+}
 
 export const afterHook = createAuthMiddleware(async (ctx) => {
   const method = ctx.params?.id ?? ctx.path?.slice("/callback/".length)
@@ -662,6 +674,13 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
   }
   const returned = ctx.context.returned
   const uid = actorCtx.getStore()?.userId
+  // The provider's own refusal (unknown account or wrong password) reaches the after hook; ours for an inactive account
+  // is thrown by the before hook below, which never gets here, so it records itself.
+  const failedEmail = failedSignInSubject(ctx)
+  if (ctx.path === "/sign-in/email" && returned instanceof APIError && returned.body?.code === "INVALID_EMAIL_OR_PASSWORD" && failedEmail !== undefined) {
+    const subject = await one<{ id: string }>(`select id from "user" where lower(email)=lower($1)`, [failedEmail])
+    await recordFailedSignIn(ctx, subject?.id, failedEmail)
+  }
   if (ctx.path === "/oauth2/consent" && ctx.body?.accept === false && uid && returned !== undefined && !(returned instanceof Error)) {
     await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.consent', $1, 'oauth.consent.denied', $2)`,
       [`user:${uid}`, new URLSearchParams(String(ctx.body.oauth_query)).get("client_id")])
@@ -674,9 +693,13 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
 })
 
 export const beforeHook = createAuthMiddleware(async (ctx) => {
-  if (ctx.path === "/sign-in/email" && typeof ctx.body?.email === "string") {
-    const subject = await one<{ id: string }>(`select id from "user" where lower(email)=lower($1)`, [ctx.body.email])
-    if (subject && !await activeUser(subject.id)) throw new APIError("UNAUTHORIZED", { message: "Invalid email or password", code: "INVALID_EMAIL_OR_PASSWORD" })
+  const failedEmail = failedSignInSubject(ctx)
+  if (ctx.path === "/sign-in/email" && failedEmail !== undefined) {
+    const subject = await one<{ id: string }>(`select id from "user" where lower(email)=lower($1)`, [failedEmail])
+    if (subject && !await activeUser(subject.id)) {
+      await recordFailedSignIn(ctx, subject.id, failedEmail)
+      throw new APIError("UNAUTHORIZED", { message: "Invalid email or password", code: "INVALID_EMAIL_OR_PASSWORD" })
+    }
   }
   if (ctx.path === "/sign-in/magic-link") await restoreMagicOffer(ctx)
   const c = ctx as unknown as Ctx

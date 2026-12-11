@@ -79,13 +79,16 @@ const fields = {
   "registry.pull": registry,
   "registry.pull_error": { app: id, error: identifier },
   "registry.apply": { ...catalog, ...registry, unchanged: bool },
-  "audit.exported": { scope: (v: unknown) => v === "org" || v === "system" ? v : undefined, orgId: id, from: instant, to: instant, actionSet: bool, actorSet: bool, qSet: bool, rows: count },
+  "audit.exported": { scope: (v: unknown) => v === "org" || v === "system" ? v : undefined, orgId: id, from: instant, to: instant, actionSet: bool, actorSet: bool, qSet: bool, typeSet: bool, classSet: bool, subjectSet: bool, rows: count },
   "key_rotation.requested": { requestId: id, alg: identifier },
   "key_rotation.completed": { requestId: id, alg: identifier, kid: id },
   "key_rotation.failed": { requestId: id, alg: identifier, error: identifier },
   "audit.pii_erased": { userId: id, scope: (v: unknown) => v === "unlinked_email" ? v : undefined, auditIds: idList, rows: count, truncated: bool },
   "audit.split": { rows: count },
   "sink.reconciled": { sink: identifier, epoch: identifier, firstSeq: count, lastSeq: count },
+  "auth.login.failed": { userId: id },
+  "security.alert": { detection: identifier, detectionKey: identifier, userId: id, orgId: id, sink: identifier, epoch: identifier,
+    lagSeconds: count, firstSeq: count, lastSeq: count, rows: count, added: list },
 } satisfies Record<string, Record<string, Field>>
 export type AuditEvent = keyof typeof fields
 
@@ -102,6 +105,7 @@ const subjectFields: Partial<Record<AuditEvent, readonly (keyof typeof piiFields
   "member.add": ["email"], "member.remove": ["email"], "member.role": ["email"],
   "invitation.create": ["email"], "invitation.cancel": ["email"],
   "session.end_requested": ["ip"], "session.ended": ["ip"], "session.end_failed": ["ip"],
+  "auth.login.failed": ["email", "ip"],
 }
 
 /** Storage allowlist, including nested shapes. No arbitrary JSON reaches the durable evidence. */

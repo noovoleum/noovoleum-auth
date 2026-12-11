@@ -23,7 +23,8 @@ const AUDIT_KEYS = new Set([
   "key", "before", "after", "request_id", "alg", "kid", "scope", "rows", "error", "hash", "unchanged", "added", "removed", "restored", "restores",
   "custom_permissions", "approval_id", "risk", "audit_ids", "truncated", "table", "operation", "row_id", "audit_event_id", "version", "via", "actions",
   "affects_descendants", "session_id", "parent_id", "previous_parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
-  "sink", "epoch", "first_seq", "last_seq", "url", "expires_at", "change_id",
+  "sink", "epoch", "first_seq", "last_seq", "url", "expires_at", "change_id", "detection", "detection_key", "lag_seconds",
+  "type_set", "class_set", "subject_set",
 ])
 const CONTRACT_KEYS = new Set([
   "org_id", "user_id", "role", "permission", "permissions", "status", "previous_status", "affects_descendants", "session_id",
@@ -115,6 +116,12 @@ const valueRules: Record<string, ValueRule> = {
   url,
   expires_at: instant,
   change_id: text,
+  detection: text,
+  detection_key: text,
+  lag_seconds: count,
+  type_set: bool,
+  class_set: bool,
+  subject_set: bool,
 }
 
 type EventRule = { required?: string[]; values?: Record<string, ValueRule> }
@@ -156,6 +163,8 @@ const auditEventRules: Record<string, EventRule> = {
   "audit.pii_erased": { values: { rows: count, audit_ids: textList, truncated: bool } },
   "audit.split": { required: ["rows"] },
   "sink.reconciled": { required: ["sink", "epoch", "first_seq", "last_seq"] },
+  "auth.login.failed": {},
+  "security.alert": { required: ["detection", "detection_key"] },
 }
 const contractEventRules: Record<string, EventRule> = {
   "membership.added": memberEvent,
@@ -214,7 +223,9 @@ export async function writeOutboxEvent(c: Reader, input: OutboxEventInput) {
   )
 }
 
-const semanticType: Record<string, string> = {
+/** Evidence event name -> semantic outbox type. Events absent here keep their own name. The audit list's `type` filter and
+ *  column are generated from this one table (audit-log.ts), so the two can never disagree. */
+export const semanticType: Record<string, string> = {
   "ceiling": "org.ceiling.updated",
   "role.create": "org.role.created",
   "role.update": "org.role.updated",
@@ -237,7 +248,8 @@ const topLevelKey: Record<string, string> = {
   orgId: "org_id", userId: "user_id", requestId: "request_id", auditIds: "audit_ids", previousRole: "previous_role",
   previousRoles: "previous_roles", previousStatus: "previous_status", sessionId: "session_id", parentId: "parent_id",
   previousParentId: "previous_parent_id", actionSet: "action_set", actorSet: "actor_set", qSet: "q_set",
-  firstSeq: "first_seq", lastSeq: "last_seq",
+  firstSeq: "first_seq", lastSeq: "last_seq", detectionKey: "detection_key", lagSeconds: "lag_seconds",
+  typeSet: "type_set", classSet: "class_set", subjectSet: "subject_set",
 }
 const snakeData = (detail: Record<string, unknown>) => Object.fromEntries(Object.entries(detail).map(([key, value]) => [topLevelKey[key] ?? key, value]))
 
@@ -247,11 +259,14 @@ export function semanticAuditEvent(what: string, detail: Record<string, unknown>
   const orgId = typeof data.org_id === "string" ? data.org_id : undefined
   const userId = typeof data.user_id === "string" ? data.user_id : undefined
   const app = typeof data.app === "string" ? data.app : undefined
+  const type = semanticType[what] ?? what
+  const detection = type === "security.alert" && typeof data.detection === "string" && typeof data.detection_key === "string"
+    ? `detection:${data.detection}:${data.detection_key}` : undefined
   return {
     class: "audit",
-    type: semanticType[what] ?? what,
+    type,
     schema: 1,
-    subject: orgId ? `org:${orgId}` : userId ? `user:${userId}` : app ? `app:${app}` : "system:auth",
+    subject: detection ?? (orgId ? `org:${orgId}` : userId ? `user:${userId}` : app ? `app:${app}` : "system:auth"),
     subject_version: 1,
     org_path: orgId ? [orgId] : [],
     data,
@@ -260,6 +275,8 @@ export function semanticAuditEvent(what: string, detail: Record<string, unknown>
 
 type Connectable = { connect(): Promise<pg.PoolClient> }
 const numberOrNull = (v: unknown) => v === null || v === undefined ? null : Number(v)
+/** The audit sinks this replica runs (`AUDIT_SINKS`, comma list; `stdout` when unset). The sink watchdog watches the same list. */
+export const configuredSinks = () => (process.env.AUDIT_SINKS ?? "stdout").split(",").map((s) => s.trim()).filter(Boolean)
 
 /** One sequencer pass. Explicitly one transaction on the writable primary; no acl_revision lock participates. */
 export async function sequenceOutboxOnce(database: Connectable = pool, limit = 1000) {
@@ -350,7 +367,7 @@ export function startOutboxWorker(database: pg.Pool = pool) {
   const workerMode = process.env.OUTBOX_WORKER ?? "on"
   if (workerMode !== "on" && workerMode !== "off") throw new Error("OUTBOX_WORKER must be 'on' or 'off'")
   if (workerMode === "off") return async () => {}
-  const sinks = (process.env.AUDIT_SINKS ?? "stdout").split(",").map((s) => s.trim()).filter(Boolean)
+  const sinks = configuredSinks()
   const stdoutEnabled = sinks.includes("stdout")
   const otlpEnabled = sinks.includes("otlp")
   if (otlpEnabled) validateOtlpOperatorConfig()

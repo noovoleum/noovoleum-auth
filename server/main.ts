@@ -24,6 +24,7 @@ import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
 import { startRegistryRefresh } from "./registry.ts"
 import { startOutboxWorker } from "./outbox.ts"
+import { startDetectionWorker } from "./detections.ts"
 import { createHash } from "node:crypto"
 import { bootstrapEmail, checkOwnerInvite, createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
 
@@ -786,6 +787,7 @@ const boot = Effect.promise(async () => {
   })
   startRegistryRefresh()
   startOutboxWorker()
+  startDetectionWorker()
 })
 
 boot.pipe(Effect.andThen(Layer.launch(bootstrapEmail || setupPort === 0 ? Main : Layer.merge(Main, PrivateSetup))), NodeRuntime.runMain)
