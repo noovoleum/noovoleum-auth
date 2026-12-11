@@ -1,5 +1,5 @@
 import { betterAuth } from "better-auth"
-import { createAuthEndpoint, getOAuthState } from "better-auth/api"
+import { APIError, createAuthEndpoint, getOAuthState } from "better-auth/api"
 import { google } from "@better-auth/core/social-providers"
 import { verifyProviderIdToken } from "@better-auth/core/oauth2"
 import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context"
@@ -9,7 +9,7 @@ import { oauthProvider } from "@better-auth/oauth-provider"
 import { passkey } from "@better-auth/passkey"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { domainToASCII, domainToUnicode } from "node:url"
-import { pool } from "./db.ts"
+import { activeUser, pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
 import { afterHook, beforeHook, codeIssuance, hashSecret, organizationHooks, sessionAuthMethod, verifySecret } from "./guards.ts"
@@ -266,7 +266,17 @@ export const auth = betterAuth({
   session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600,
     additionalFields: { authMethod: { type: "string", required: false, input: false } } },
   databaseHooks: {
-    session: { create: { before: async (session, ctx) => ({ data: { ...session, authMethod: await sessionAuthMethod(ctx, session.userId) } }) } },
+    session: { create: { before: async (session, ctx) => {
+      // AUTH-13: the mapped refusal at the session-create choke point — a deleted subject never gets a session
+      // row. This hook is what refuses email-otp, passkey, the two-factor verify and the already-linked OAuth
+      // callback for a deleted subject; password is refused earlier by the guards hook, magic link by
+      // magic-link.ts, and an SSO link race by the auth bridge's inactive-session refusal. (A banned subject is
+      // refused earlier with BANNED_USER; the banned half here is defence in depth.) The read below and the
+      // insert are separate pool checkouts, so a deletion committing in between still reaches the trigger as a
+      // 500 — the trigger (engine-store.ts) stays as the database's last line.
+      if (!await activeUser(session.userId)) throw new APIError("UNAUTHORIZED", { message: "This account can no longer be used to sign in", code: "INACTIVE_SUBJECT" })
+      return { data: { ...session, authMethod: await sessionAuthMethod(ctx, session.userId) } }
+    } } },
   },
   advanced: {
     ...(env.COOKIE_DOMAIN && { crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN } }),

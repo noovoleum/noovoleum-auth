@@ -6,7 +6,7 @@ import {
   rowPaginationFeature, rowSortingFeature, sortFn_alphanumeric, sortFn_text, tableFeatures, useTable,
 } from "@tanstack/react-table"
 import {
-  AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, Bell, CheckCircle2, ChevronLeft, ChevronRight, ChevronsLeft,
+  AlertCircle, Bell, CheckCircle2, ChevronLeft, ChevronRight, ChevronsLeft,
   ChevronsRight, Copy, Download, Eye, Info, Loader2, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Settings,
   Trash2, Upload,
 } from "lucide-react"
@@ -50,9 +50,8 @@ import {
 import {
   Field, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldSet,
 } from "@/components/ui/field"
-import {
-  Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
-} from "@/components/ui/table"
+import { DataTable } from "../../components/data-table"
+import { EmptyState } from "@/components/ui/empty-state"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Page, Panel, StatusBadge, Sub } from "./shared"
@@ -554,7 +553,6 @@ export function DataTablePage() {
   const { globalFilter, sorting, pagination } = table.state
   const roleFilter = table.getColumn("role")?.getFilterValue()
   const matched = table.getFilteredRowModel().rows.length
-  const pageRows = table.getRowModel().rows
   const first = matched === 0 ? 0 : pagination.pageIndex * pagination.pageSize + 1
   const last = Math.min(matched, (pagination.pageIndex + 1) * pagination.pageSize)
 
@@ -582,70 +580,33 @@ export function DataTablePage() {
           <Button variant="outline" size="icon" aria-label="Import"><Upload className="size-4" /></Button>
           <Button className="ml-auto"><Plus className="mr-2 size-4" /> Invite</Button>
         </div>
-        <div className="rounded-md border">
-          <Table>
-            <TableHeader>
-              {table.getHeaderGroups().map((hg) => (
-                <TableRow key={hg.id}>
-                  {hg.headers.map((h) => {
-                    const sorted = h.column.getIsSorted()
-                    return (
-                      <TableHead key={h.id} className={h.column.columnDef.meta?.className}
-                        aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : undefined}>
-                        {h.isPlaceholder ? null : h.column.getCanSort() ? (
-                          <button type="button" onClick={h.column.getToggleSortingHandler()}
-                            className="-ml-2 inline-flex items-center gap-1 rounded px-2 py-1 hover:bg-muted hover:text-foreground">
-                            <table.FlexRender header={h} />
-                            {sorted === "asc" ? <ArrowUp className="size-3.5 text-primary" />
-                              : sorted === "desc" ? <ArrowDown className="size-3.5 text-primary" />
-                              : <ArrowUpDown className="size-3.5 opacity-40" />}
-                          </button>
-                        ) : (
-                          <table.FlexRender header={h} />
-                        )}
-                      </TableHead>
-                    )
-                  })}
-                </TableRow>
-              ))}
-            </TableHeader>
-            <TableBody>
-              {pageRows.map((row) => (
-                <TableRow key={row.id} className="hover:bg-muted/50">
-                  {row.getAllCells().map((cell) => (
-                    <TableCell key={cell.id} className={cell.column.columnDef.meta?.className}>
-                      <table.FlexRender cell={cell} />
-                    </TableCell>
-                  ))}
-                </TableRow>
-              ))}
-              {pageRows.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={memberColumns.length} className="h-20 text-center text-sm text-muted-foreground">
-                    No members match the current search and role filter.
-                  </TableCell>
-                </TableRow>
-              )}
-            </TableBody>
-          </Table>
-          <div className="flex flex-wrap items-center gap-2 border-t px-3 py-2 text-xs text-muted-foreground">
-            <span className="tabular-nums">{first}–{last} of {matched}{matched !== MEMBERS.length && ` (filtered from ${MEMBERS.length})`}</span>
-            <span className="font-mono text-[10px]">
-              sort: {sorting.length ? sorting.map((s) => `${s.id} ${s.desc ? "desc" : "asc"}`).join(", ") : "none"}
-            </span>
-            <div className="ml-auto flex items-center gap-1">
-              <Button variant="outline" size="icon" className="size-7" aria-label="First page"
-                onClick={() => table.firstPage()} disabled={!table.getCanPreviousPage()}><ChevronsLeft className="size-3.5" /></Button>
-              <Button variant="outline" size="icon" className="size-7" aria-label="Previous page"
-                onClick={() => table.previousPage()} disabled={!table.getCanPreviousPage()}><ChevronLeft className="size-3.5" /></Button>
-              <span className="px-2 tabular-nums">Page {matched === 0 ? 0 : pagination.pageIndex + 1} / {table.getPageCount()}</span>
-              <Button variant="outline" size="icon" className="size-7" aria-label="Next page"
-                onClick={() => table.nextPage()} disabled={!table.getCanNextPage()}><ChevronRight className="size-3.5" /></Button>
-              <Button variant="outline" size="icon" className="size-7" aria-label="Last page"
-                onClick={() => table.lastPage()} disabled={!table.getCanNextPage()}><ChevronsRight className="size-3.5" /></Button>
+        <DataTable
+          table={table}
+          columnCount={memberColumns.length}
+          empty={
+            <EmptyState tone="no-results" icon={Search} title="No members match"
+              description="Adjust the search or role filter to see more rows." />
+          }
+          footer={
+            <div className="flex flex-wrap items-center gap-2 border-t px-3 py-2 text-xs text-muted-foreground">
+              <span className="tabular-nums">{first}–{last} of {matched}{matched !== MEMBERS.length && ` (filtered from ${MEMBERS.length})`}</span>
+              <span className="font-mono text-[10px]">
+                sort: {sorting.length ? sorting.map((s) => `${s.id} ${s.desc ? "desc" : "asc"}`).join(", ") : "none"}
+              </span>
+              <div className="ml-auto flex items-center gap-1">
+                <Button variant="outline" size="icon" className="size-7" aria-label="First page"
+                  onClick={() => table.firstPage()} disabled={!table.getCanPreviousPage()}><ChevronsLeft className="size-3.5" /></Button>
+                <Button variant="outline" size="icon" className="size-7" aria-label="Previous page"
+                  onClick={() => table.previousPage()} disabled={!table.getCanPreviousPage()}><ChevronLeft className="size-3.5" /></Button>
+                <span className="px-2 tabular-nums">Page {matched === 0 ? 0 : pagination.pageIndex + 1} / {table.getPageCount()}</span>
+                <Button variant="outline" size="icon" className="size-7" aria-label="Next page"
+                  onClick={() => table.nextPage()} disabled={!table.getCanNextPage()}><ChevronRight className="size-3.5" /></Button>
+                <Button variant="outline" size="icon" className="size-7" aria-label="Last page"
+                  onClick={() => table.lastPage()} disabled={!table.getCanNextPage()}><ChevronsRight className="size-3.5" /></Button>
+              </div>
             </div>
-          </div>
-        </div>
+          }
+        />
         <Panel className="bg-muted/50">
           <Sub>Rules</Sub>
           <ul className="mt-2 space-y-1 text-sm text-muted-foreground">

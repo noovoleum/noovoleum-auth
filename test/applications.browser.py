@@ -1,4 +1,8 @@
-"""Exercise the built console with synthetic HTTP fixtures; no live accounts or secrets."""
+"""Exercise the built console with synthetic HTTP fixtures; no live accounts or secrets.
+
+Covers the org/user directory (list, re-parent, detail, member roles, suspend, delete → restore via the
+step-up dialog, including the organization delete/restore frames), app entitlement pulls and design polish.
+"""
 import base64
 import hashlib
 import json
@@ -379,6 +383,41 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert delete_calls == [{"method": "totp", "code": "000001"}], delete_calls
             expect(page.get_by_role("button", name="Restore user", exact=True)).to_be_visible()
             shot("user-detail-deleted")
+            # AUTH-13 D3: the organization delete → restore dialog on the org detail page (same step-up, never a password).
+            org_delete_calls = []
+            def delete_org(route):
+                org_delete_calls.append(route.request.post_data_json)
+                tenant["deleted_at"] = "2026-12-02T10:00:00Z"
+                route.fulfill(json={"ok": True})
+            page.route("**/v1/engine/orgs/willow/delete", delete_org)
+            page.goto(origin + "/system/organizations/willow")
+            expect(page.get_by_role("heading", name="Willow Services", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Delete organization", exact=True).click()
+            org_confirm = page.get_by_role("dialog", name="Delete Willow Services")
+            expect(org_confirm.get_by_text("no longer contribute access", exact=False)).to_be_visible()
+            expect(org_confirm.get_by_text("does not remove members", exact=False)).to_be_visible()
+            expect(org_confirm.get_by_label("Your password")).to_have_count(0)  # step-up is a code, never a password
+            shot("organization-delete-dialog")
+            org_confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000002")
+            expect(org_confirm).to_have_count(0)
+            assert org_delete_calls == [{"method": "totp", "code": "000002"}], org_delete_calls
+            expect(page.get_by_text("partner · Deleted", exact=False)).to_be_visible()
+            expect(page.get_by_role("button", name="Restore organization", exact=True)).to_be_visible()
+            shot("organization-detail-deleted")
+            def restore_org(route):
+                assert route.request.post_data_json == {"method": "totp", "code": "000003"}
+                del tenant["deleted_at"]
+                route.fulfill(json={"ok": True})
+            page.route("**/v1/engine/orgs/willow/restore", restore_org)
+            page.get_by_role("button", name="Restore organization", exact=True).click()
+            restore_confirm = page.get_by_role("dialog", name="Restore Willow Services")
+            expect(restore_confirm.get_by_text("Restores this organization", exact=False)).to_be_visible()
+            shot("organization-restore-dialog")
+            restore_confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000003")
+            expect(restore_confirm).to_have_count(0)
+            expect(page.get_by_text("partner · active", exact=False)).to_be_visible()
+            expect(page.get_by_role("button", name="Delete organization", exact=True)).to_be_visible()
+            shot("organization-detail-restored")
             authority["mfaEnabled"] = False  # the enrolment form below needs an account without an authenticator
             # A failed Google/Microsoft link lands back here with ?error=…; the page says so.
             page.goto(origin + "/account/security?error=account_already_linked_to_different_user")
@@ -851,7 +890,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("option", name="Allowed permissions", exact=True).click()
             expect(page).to_have_url(origin + "/orgs/cedar/ceiling")
             page.goto(origin + "/system/settings")
-            expect(page.get_by_role("heading", name="Security settings", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Security policy", exact=True)).to_be_visible()
             # The issuer row is visible in this viewport's layout only: configured + effective, not the hidden layout's copies.
             expect(page.get_by_text("https://auth.noovoleum.example/api/auth", exact=True).filter(visible=True)).to_have_count(2)
             shot("settings")

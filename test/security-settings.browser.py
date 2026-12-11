@@ -146,7 +146,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 1. One row per setting with configured, effective, when-it-applies and the source note: a dense table
             # on desktop, stacked rows showing all four labelled values on the phone.
             page.goto(origin + "/system/settings")
-            expect(page.get_by_role("heading", name="Security settings", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Security policy", exact=True)).to_be_visible()
             table = page.get_by_role("table")
             if phone:
                 expect(table).to_have_count(0)

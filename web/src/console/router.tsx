@@ -10,9 +10,7 @@ import { Members } from "./pages/members"
 import { Roles } from "./pages/roles"
 import { CeilingPage } from "./pages/ceiling"
 import { ApplicationsPage, ClientPage, RegisterApplication } from "./pages/applications"
-import { SystemOverview } from "./pages/system-overview"
-import { SystemSettings } from "./pages/system-settings"
-import { SystemPage } from "./pages/system"
+import { SystemSettingsPage, type SystemSection } from "./pages/system"
 import { AuditPage, OrgAuditPage } from "./pages/audit"
 import { PlatformStaff } from "./pages/staff"
 import { SessionsPage } from "./pages/sessions"
@@ -58,9 +56,17 @@ const organizations = createRoute({ getParentRoute: () => shell, path: "/system/
 const organization = createRoute({ getParentRoute: () => shell, path: "/system/organizations/$id", component: () => <DirectoryDetail key={organization.useParams().id} kind="orgs" id={organization.useParams().id} /> })
 const staff = createRoute({ getParentRoute: () => shell, path: "/system/staff", component: PlatformStaff })
 const sessions = createRoute({ getParentRoute: () => shell, path: "/system/sessions", component: SessionsPage })
-const systemOverview = createRoute({ getParentRoute: () => shell, path: "/system/overview", component: SystemOverview })
-const systemSettings = createRoute({ getParentRoute: () => shell, path: "/system/settings", component: SystemSettings })
-const system = createRoute({ getParentRoute: () => shell, path: "/system/system", component: SystemPage })
+// Merged System settings (CONSOLE §2 pages 1+10+11): one page, deep-linked by section.
+// The old /system/overview and /system/system paths keep working as redirects.
+const systemSearch = (search: Record<string, unknown>) => ({
+  section: (search.section === "overview" || search.section === "security" || search.section === "keys" ? search.section : undefined) as SystemSection | undefined,
+})
+const systemSettings = createRoute({ getParentRoute: () => shell, path: "/system/settings", validateSearch: systemSearch,
+  component: () => <SystemSettingsPage section={systemSettings.useSearch().section} /> })
+const systemOverview = createRoute({ getParentRoute: () => shell, path: "/system/overview",
+  component: () => <Navigate to="/system/settings" search={{ section: "overview" }} replace /> })
+const system = createRoute({ getParentRoute: () => shell, path: "/system/system",
+  component: () => <Navigate to="/system/settings" search={{ section: "keys" }} replace /> })
 // The App permissions catalog moved into each application's Permissions tab.
 const apps = createRoute({ getParentRoute: () => shell, path: "/registered-apps", component: () => <Navigate to="/applications" search={{ q: "" }} replace /> })
 const audit = createRoute({ getParentRoute: () => shell, path: "/audit", component: AuditPage })
