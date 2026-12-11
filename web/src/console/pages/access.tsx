@@ -355,9 +355,10 @@ function ReparentOrg({ item, begin }: { item: Detail; begin: (parentId: string |
   </form>
 }
 
-function StatusWord({ word }: { word: string }) {
-  const dot = word.toLowerCase() === "active" ? "bg-emerald-500" : word === "Deleted" ? "bg-destructive" : word === "Suspended" ? "bg-amber-500" : "bg-muted-foreground/60"
-  return <span className="inline-flex items-center gap-1.5 whitespace-nowrap"><span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", dot)} />{word}</span>
+function StatusWord({ word }: { word?: string }) {
+  const w = (word ?? "unknown").toLowerCase()
+  const dot = w === "active" ? "bg-emerald-500" : w === "deleted" ? "bg-destructive" : w === "suspended" ? "bg-amber-500" : "bg-muted-foreground/60"
+  return <span className="inline-flex items-center gap-1.5 whitespace-nowrap"><span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", dot)} />{word ?? "Unknown"}</span>
 }
 
 export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
@@ -400,9 +401,9 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
       </li>)}</ul>}
         </section>
         {org ? <section className="space-y-2"><h2 className="text-sm font-semibold">Custom roles</h2>
-          <div className="flex flex-wrap gap-1.5">{item.roles?.length ? item.roles.map((r) => <span key={r} className="rounded-md border bg-muted/40 px-2 py-0.5 text-xs text-muted-foreground">{r}</span>) : <p className="text-sm text-muted-foreground">None.</p>}</div>
+          <div className="flex min-w-0 flex-wrap gap-1.5">{item.roles?.length ? item.roles.map((r) => <span key={r} className="min-w-0 rounded-md border bg-muted/40 px-2 py-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">{r}</span>) : <p className="text-sm text-muted-foreground">None.</p>}</div>
         </section> : <>
-          <section className="space-y-2 overflow-hidden rounded-lg border"><header className="border-b bg-muted/40 px-4 py-2.5"><h2 className="text-sm font-semibold">App access</h2></header><div className="px-4 py-3"><AppAccessList apps={item.apps ?? []} /></div></section>
+          <section className="space-y-2"><h2 className="text-sm font-semibold">App access</h2><AppAccessList apps={item.apps ?? []} /></section>
           {me.sessionRead && item.sessions && <section className="overflow-hidden rounded-lg border"><header className="border-b bg-muted/40 px-4 py-2.5"><h2 className="text-sm font-semibold">Active sessions</h2></header>{item.sessions.length ? <ul className="divide-y">{item.sessions.map((s)=><li key={s.id} className="px-4 py-2.5 text-sm"><span>Started {new Date(s.created_at).toLocaleString()}</span><span className="block text-xs text-muted-foreground">Expires {new Date(s.expires_at).toLocaleString()}</span>
         {me.sessionRevoke && !item.protected_user && <Button size="sm" variant="outline" className="mt-2" onClick={()=>setAction({title:`End session for ${item.name}`,url:`${path(kind,id)}/sessions/${encodeURIComponent(s.id)}`,method:"POST",description:"Ends this Auth session. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire.",session:true})}>End session</Button>}</li>)}</ul> : <div className="px-4 py-3"><p className="text-sm text-muted-foreground">None.</p></div>}</section>}
         </>}
@@ -414,8 +415,8 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
             <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">{org ? "Type" : "Email"}</dt><dd className="min-w-0 text-right [overflow-wrap:anywhere]">{org ? item.kind : item.email}</dd></div>
             <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Status</dt><dd><StatusWord word={status} /></dd></div>
             {org && item.parent_id && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Parent</dt><dd><Link to="/system/organizations/$id" params={{id:item.parent_id}} className="underline underline-offset-4">Parent organization</Link></dd></div>}
-            {!org && item.protected_user && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Protection</dt><dd>Protected</dd></div>}
-            {!org && item.developer && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Developer access</dt><dd>Granted</dd></div>}
+            {me.staffManage && item.protected_user && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Protection</dt><dd>Protected</dd></div>}
+            {me.staffManage && item.developer && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Developer access</dt><dd>Granted</dd></div>}
           </dl>
         </section>
         {org && me.orgManage && !item.pinned && <section className="rounded-lg border p-4">
