@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { AppIcon } from "@noovoleum/ui"
+import { cn } from "@/lib/utils"
 import { ArrowUpRight, Building2, LayoutGrid, Mail, Plus, SearchX, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -340,18 +341,23 @@ function ReparentOrg({ item, begin }: { item: Detail; begin: (parentId: string |
         after = page.next
       }
     } })
-  return <form className="space-y-2 rounded-lg border p-4" onSubmit={(event) => { event.preventDefault(); begin(parent || null) }}>
-    <h2 className="font-semibold">Re-parent organization</h2>
+  return <form className="space-y-3 rounded-lg border p-4" onSubmit={(event) => { event.preventDefault(); begin(parent || null) }}>
+    <h2 className="text-sm font-semibold">Re-parent organization</h2>
     {options.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading organizations…</p>
       : options.isError ? <p role="alert" className="text-sm text-destructive">Could not load organizations. <Button type="button" size="sm" variant="outline" className="pointer-coarse:min-h-11 align-middle" onClick={() => void options.refetch()}>Retry</Button></p>
       : null}
-    <label className="block text-sm font-medium">New parent<select aria-label="New parent organization" className="mt-1 block max-w-full rounded border bg-background p-2" value={parent} disabled={options.isPending || options.isError} onChange={(event) => setParent(event.target.value)}>
+    <label className="block space-y-1.5 text-sm font-medium">New parent<select aria-label="New parent organization" className="block w-full rounded-md border bg-background px-3 py-2 text-sm" value={parent} disabled={options.isPending || options.isError} onChange={(event) => setParent(event.target.value)}>
       <option value="">No parent (root)</option>
       {(options.data?.items ?? []).filter((org) => org.id !== item.id && !org.deleted_at).map((org) => <option key={org.id} value={org.id}>{org.name} · {org.slug}</option>)}
     </select></label>
-    <p className="text-sm text-muted-foreground">The whole descendant tree moves. Memberships do not change.</p>
+    <p className="text-xs text-muted-foreground">The whole descendant tree moves. Memberships do not change.</p>
     <Button size="sm" variant="outline" disabled={options.isPending || options.isError}>Continue</Button>
   </form>
+}
+
+function StatusWord({ word }: { word: string }) {
+  const dot = word.toLowerCase() === "active" ? "bg-emerald-500" : word === "Deleted" ? "bg-destructive" : word === "Suspended" ? "bg-amber-500" : "bg-muted-foreground/60"
+  return <span className="inline-flex items-center gap-1.5 whitespace-nowrap"><span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", dot)} />{word}</span>
 }
 
 export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
@@ -365,43 +371,74 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
   if (query.isPending) return <p role="status">Loading…</p>
   if (query.isError) return <p role="alert">{query.error.message}</p>
   const item=query.data
-  return <>
+  const status = org ? (item.deleted_at ? "Deleted" : item.status) : (item.deleted_at ? "Deleted" : item.suspended ? "Suspended" : "Active")
+  const members = org ? item.members : item.memberships
+  const memberEmpty = !members?.length
+  return <div className="space-y-6">
     <Link className="text-sm text-muted-foreground underline-offset-4 hover:underline" to={org ? "/system/organizations" : "/system/users"}>{org ? "Organizations" : "Users"}</Link>
-    <PageHeader title={item.name} description={org ? `${item.kind} · ${item.deleted_at ? "Deleted" : item.status}${!item.eligible && item.status === "active" ? " · Access blocked by ancestry" : ""}` : `${item.email} · ${item.deleted_at ? "Deleted" : item.suspended ? "Suspended" : "Active"}`}
+    <PageHeader title={item.name} description={<span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">{org ? item.kind : item.email}{" · "}<StatusWord word={status} />{org && !item.eligible && item.status === "active" ? <span>· Access blocked by ancestry</span> : null}</span>}
       actions={org && me.orgManage && !item.pinned && !editing ? <Button variant="outline" onClick={()=>setEditing(true)}>Edit organization</Button> : null} />
     {action && <ConfirmUserAction action={action} close={()=>setAction(undefined)} refresh={()=>Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])} />}
-    {org && me.orgManage && !item.pinned && <div className="flex flex-wrap gap-2">
-      <Button variant={item.deleted_at ? "outline" : "destructive"} onClick={()=>setAction({title:`${item.deleted_at ? "Restore" : "Delete"} ${item.name}`,url:`${path(kind,id)}/${item.deleted_at ? "restore" : "delete"}`,method:"POST",description:item.deleted_at ? "Restores this organization. Its descendants become usable only when their own stored state and ancestry allow it." : "Soft-deletes this organization. Its stored status is kept, but the organization and its descendants no longer contribute access. This does not remove members."})}>{item.deleted_at ? "Restore organization" : "Delete organization"}</Button>
-    </div>}
-    {org && me.orgManage && !item.pinned && !item.deleted_at && <ReparentOrg item={item} begin={(parentId) => setAction({title:`Re-parent ${item.name}`,url:`${path(kind,id)}/reparent`,method:"POST",fields:{parent_id:parentId},description:"Moves this organization and its descendants under the chosen parent. Memberships do not change."})} />}
-    {!org && <div className="flex flex-wrap gap-2">
-      {me.userManage && !item.protected_user && <>
-        {(item.suspended || me.sessionRevoke) && <Button variant="outline" onClick={()=>setAction({title:item.suspended ? `Reactivate ${item.name}` : `Suspend ${item.name}`,url:path(kind,id),method:"PATCH",fields:{suspended:!item.suspended},description:item.suspended ? "The user can sign in again. Previous sessions will not be restored." : "Blocks sign-in and ends Auth sessions. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire."})}>{item.suspended ? "Reactivate user" : "Suspend user"}</Button>}
-        {item.suspended && me.sessionRevoke && <Button variant="outline" onClick={()=>setAction({title:`End remaining sessions for ${item.name}`,url:path(kind,id),method:"PATCH",fields:{suspended:true},description:"Keep this user suspended and retry ending any remaining Auth sessions."})}>End remaining sessions</Button>}
-        <Button variant={item.deleted_at ? "outline" : "destructive"} onClick={()=>setAction({title:`${item.deleted_at ? "Restore" : "Delete"} ${item.name}`,url:`${path(kind,id)}/${item.deleted_at ? "restore" : "delete"}`,method:"POST",description:item.deleted_at ? "Restores the account. Sessions ended by deletion are not restored." : "Soft-deletes the account and ends every Auth session in the same change. The user cannot sign in while deleted."})}>{item.deleted_at ? "Restore user" : "Delete user"}</Button>
-      </>}
-      {me.staffManage && item.developer_editable && <Button variant="outline" onClick={()=>setAction({title:`${item.developer ? "Remove" : "Grant"} Developer access for ${item.name}`,url:`${path(kind,id)}/developer`,method:"PATCH",fields:{enabled:!item.developer},description:"Only changes Developer access allowed by the platform permission ceiling. Does not grant System administration."})}>{item.developer ? "Remove Developer access" : "Grant Developer access"}</Button>}
-    </div>}
-    {editing && org && me.orgManage && <OrgEdit item={item} onDone={()=>setEditing(false)} />}
-    {org && item.parent_id && <Link to="/system/organizations/$id" params={{id:item.parent_id}} className="text-sm underline">Parent organization</Link>}
-    {org && !me.orgs.some((o) => o.id === id) && <p className="text-sm text-muted-foreground">Operator view · not a member of this organization</p>}
-    {org && me.orgs.some((o) => o.id === id) && <Link to="/orgs/$orgId/members" params={{orgId:id}} className="text-sm underline">Open member and role workspace</Link>}
-    <section className="space-y-2"><h2 className="font-semibold">{org ? "Members" : "Memberships"}</h2>
-      <ul className="divide-y rounded-lg border">{org ? item.members?.map((m) => <li key={m.member_id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm">
-        <span className="[overflow-wrap:anywhere]">{m.name} · {m.email}</span>
+    <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_17rem] lg:items-start">
+      <div className="min-w-0 space-y-6">
+        {editing && org && me.orgManage && <OrgEdit item={item} onDone={()=>setEditing(false)} />}
+        {org && me.orgManage && !item.pinned && !item.deleted_at && <ReparentOrg item={item} begin={(parentId) => setAction({title:`Re-parent ${item.name}`,url:`${path(kind,id)}/reparent`,method:"POST",fields:{parent_id:parentId},description:"Moves this organization and its descendants under the chosen parent. Memberships do not change."})} />}
+        <section className="overflow-hidden rounded-lg border">
+          <header className="flex items-center justify-between gap-2 border-b bg-muted/40 px-4 py-2.5">
+            <h2 className="text-sm font-semibold">{org ? "Members" : "Memberships"}</h2>
+            {!memberEmpty && (item.more_members || item.more_memberships) && <span className="text-xs text-muted-foreground">Showing the first 100.</span>}
+          </header>
+          {memberEmpty
+            ? <EmptyState icon={Users} headingLevel={3} tone="no-results" className="border-0" title={org ? "No members" : "No memberships"} description={org ? "People added to this organization appear here with their roles." : "This account belongs to no organization yet."} />
+            : <ul className="divide-y">{org ? item.members?.map((m) => <li key={m.member_id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-sm">
+        <span className="[overflow-wrap:anywhere]"><span className="font-medium">{m.name}</span> · <span className="text-muted-foreground">{m.email}</span></span>
         {me.orgManage && item.eligible && !item.pinned && m.id !== me.user.id && !m.role.split(",").some((r) => r === "owner" || r.toLowerCase().startsWith("platform_"))
           ? <MemberRole org={id} member={m} roles={item.roles ?? []} /> : <span className="text-muted-foreground">{m.role}</span>}
-      </li>) : item.memberships?.map((m) => <li key={m.id} className="flex flex-wrap justify-between gap-2 px-4 py-2 text-sm">
-        {me.orgRead ? <Link to="/system/organizations/$id" params={{id:m.id}} className="underline">{m.name}</Link> : <span>{m.name}</span>}
+      </li>) : item.memberships?.map((m) => <li key={m.id} className="flex flex-wrap justify-between gap-2 px-4 py-2.5 text-sm">
+        {me.orgRead ? <Link to="/system/organizations/$id" params={{id:m.id}} className="underline underline-offset-4">{m.name}</Link> : <span>{m.name}</span>}
         <span className="text-muted-foreground">{m.role}</span>
-      </li>)}</ul>
-      {!(org ? item.members : item.memberships)?.length && <p className="text-sm text-muted-foreground">None.</p>}
-      {(item.more_members || item.more_memberships) && <p className="text-sm text-muted-foreground">Showing the first 100.</p>}
-    </section>
-    {org ? <section><h2 className="font-semibold">Custom roles</h2><p className="text-sm text-muted-foreground">{item.roles?.join(", ") || "None."}</p></section> : <>
-      <section className="space-y-2"><h2 className="font-semibold">App access</h2><AppAccessList apps={item.apps ?? []} /></section>
-      {me.sessionRead && item.sessions && <section className="space-y-2"><h2 className="font-semibold">Active sessions</h2>{item.sessions.length ? <ul className="divide-y rounded-lg border">{item.sessions.map((s)=><li key={s.id} className="px-4 py-2 text-sm"><span>Started {new Date(s.created_at).toLocaleString()}</span><span className="block text-xs text-muted-foreground">Expires {new Date(s.expires_at).toLocaleString()}</span>
-        {me.sessionRevoke && !item.protected_user && <Button size="sm" variant="outline" className="mt-2" onClick={()=>setAction({title:`End session for ${item.name}`,url:`${path(kind,id)}/sessions/${encodeURIComponent(s.id)}`,method:"POST",description:"Ends this Auth session. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire.",session:true})}>End session</Button>}</li>)}</ul> : <p className="text-sm text-muted-foreground">None.</p>}</section>}
-    </>}
-  </>
+      </li>)}</ul>}
+        </section>
+        {org ? <section className="space-y-2"><h2 className="text-sm font-semibold">Custom roles</h2>
+          <div className="flex flex-wrap gap-1.5">{item.roles?.length ? item.roles.map((r) => <span key={r} className="rounded-md border bg-muted/40 px-2 py-0.5 text-xs text-muted-foreground">{r}</span>) : <p className="text-sm text-muted-foreground">None.</p>}</div>
+        </section> : <>
+          <section className="space-y-2 overflow-hidden rounded-lg border"><header className="border-b bg-muted/40 px-4 py-2.5"><h2 className="text-sm font-semibold">App access</h2></header><div className="px-4 py-3"><AppAccessList apps={item.apps ?? []} /></div></section>
+          {me.sessionRead && item.sessions && <section className="overflow-hidden rounded-lg border"><header className="border-b bg-muted/40 px-4 py-2.5"><h2 className="text-sm font-semibold">Active sessions</h2></header>{item.sessions.length ? <ul className="divide-y">{item.sessions.map((s)=><li key={s.id} className="px-4 py-2.5 text-sm"><span>Started {new Date(s.created_at).toLocaleString()}</span><span className="block text-xs text-muted-foreground">Expires {new Date(s.expires_at).toLocaleString()}</span>
+        {me.sessionRevoke && !item.protected_user && <Button size="sm" variant="outline" className="mt-2" onClick={()=>setAction({title:`End session for ${item.name}`,url:`${path(kind,id)}/sessions/${encodeURIComponent(s.id)}`,method:"POST",description:"Ends this Auth session. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire.",session:true})}>End session</Button>}</li>)}</ul> : <div className="px-4 py-3"><p className="text-sm text-muted-foreground">None.</p></div>}</section>}
+        </>}
+      </div>
+      <aside className="space-y-4">
+        <section className="rounded-lg border p-4">
+          <h2 className="text-sm font-semibold">Details</h2>
+          <dl className="mt-3 space-y-2.5 text-sm">
+            <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">{org ? "Type" : "Email"}</dt><dd className="min-w-0 text-right [overflow-wrap:anywhere]">{org ? item.kind : item.email}</dd></div>
+            <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Status</dt><dd><StatusWord word={status} /></dd></div>
+            {org && item.parent_id && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Parent</dt><dd><Link to="/system/organizations/$id" params={{id:item.parent_id}} className="underline underline-offset-4">Parent organization</Link></dd></div>}
+            {!org && item.protected_user && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Protection</dt><dd>Protected</dd></div>}
+            {!org && item.developer && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Developer access</dt><dd>Granted</dd></div>}
+          </dl>
+        </section>
+        {org && me.orgManage && !item.pinned && <section className="rounded-lg border p-4">
+          <h2 className={cn("text-sm font-semibold", !item.deleted_at && "text-destructive")}>{item.deleted_at ? "Restore" : "Danger zone"}</h2>
+          <p className="mt-1.5 text-xs text-muted-foreground">{item.deleted_at
+            ? "The stored state is kept while deleted. Restore brings the organization back once its own state and ancestry allow it."
+            : "Soft-deleting keeps the stored state. The organization and its descendants stop contributing access; members are not removed."}</p>
+          <Button variant={item.deleted_at ? "outline" : "destructive"} className="mt-3 w-full" onClick={()=>setAction({title:`${item.deleted_at ? "Restore" : "Delete"} ${item.name}`,url:`${path(kind,id)}/${item.deleted_at ? "restore" : "delete"}`,method:"POST",description:item.deleted_at ? "Restores this organization. Its descendants become usable only when their own stored state and ancestry allow it." : "Soft-deletes this organization. Its stored status is kept, but the organization and its descendants no longer contribute access. This does not remove members."})}>{item.deleted_at ? "Restore organization" : "Delete organization"}</Button>
+        </section>}
+        {!org && ((me.userManage && !item.protected_user) || (me.staffManage && item.developer_editable)) && <section className="rounded-lg border p-4">
+          <h2 className="text-sm font-semibold">Actions</h2>
+          <div className="mt-3 flex flex-col items-stretch gap-2">
+            {me.userManage && !item.protected_user && <>
+              {(item.suspended || me.sessionRevoke) && <Button variant="outline" onClick={()=>setAction({title:item.suspended ? `Reactivate ${item.name}` : `Suspend ${item.name}`,url:path(kind,id),method:"PATCH",fields:{suspended:!item.suspended},description:item.suspended ? "The user can sign in again. Previous sessions will not be restored." : "Blocks sign-in and ends Auth sessions. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire."})}>{item.suspended ? "Reactivate user" : "Suspend user"}</Button>}
+              {item.suspended && me.sessionRevoke && <Button variant="outline" onClick={()=>setAction({title:`End remaining sessions for ${item.name}`,url:path(kind,id),method:"PATCH",fields:{suspended:true},description:"Keep this user suspended and retry ending any remaining Auth sessions."})}>End remaining sessions</Button>}
+              <Button variant={item.deleted_at ? "outline" : "destructive"} onClick={()=>setAction({title:`${item.deleted_at ? "Restore" : "Delete"} ${item.name}`,url:`${path(kind,id)}/${item.deleted_at ? "restore" : "delete"}`,method:"POST",description:item.deleted_at ? "Restores the account. Sessions ended by deletion are not restored." : "Soft-deletes the account and ends every Auth session in the same change. The user cannot sign in while deleted."})}>{item.deleted_at ? "Restore user" : "Delete user"}</Button>
+            </>}
+            {me.staffManage && item.developer_editable && <Button variant="outline" onClick={()=>setAction({title:`${item.developer ? "Remove" : "Grant"} Developer access for ${item.name}`,url:`${path(kind,id)}/developer`,method:"PATCH",fields:{enabled:!item.developer},description:"Only changes Developer access allowed by the platform permission ceiling. Does not grant System administration."})}>{item.developer ? "Remove Developer access" : "Grant Developer access"}</Button>}
+          </div>
+        </section>}
+        {org && !me.orgs.some((o) => o.id === id) && <p className="text-xs text-muted-foreground">Operator view · not a member of this organization</p>}
+        {org && me.orgs.some((o) => o.id === id) && <Link to="/orgs/$orgId/members" params={{orgId:id}} className="text-sm underline underline-offset-4">Open member and role workspace</Link>}
+      </aside>
+    </div>
+  </div>
 }
