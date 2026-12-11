@@ -1,8 +1,8 @@
 import {test,expect,spyOn} from 'bun:test';
-import {NoovAuth} from './src/index';
-import vectors from '../../contract/vectors/vectors.json';
+import {NoovAuth} from './src/index.js';
+import vectors from '../../contract/vectors/vectors.json' with { type: 'json' };
 import {SignJWT,importJWK} from 'jose';
-import privateJWK from '../../contract/vectors/TEST-ONLY-private.jwk.json';
+import privateJWK from '../../contract/vectors/TEST-ONLY-private.jwk.json' with { type: 'json' };
 
 test('authenticated cursor reset drops old grants/floors and rejects late feed/fill responses',async()=>{
  const v=(vectors as any[]).find(v=>v.id==='C4.1-typ-accept'),claims=JSON.parse(Buffer.from(v.token.split('.')[1],'base64url').toString());

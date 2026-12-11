@@ -28,11 +28,12 @@ const claimedPorts = new Set<number>()
 // The probe binds the wildcard address exactly as the server does (":::port"): a 127.0.0.1-only probe passes for a port another
 // process holds it on IPv6 (an ipv6Only or [::1]-specific holder), and the server then dies with EADDRINUSE (seen in whole-file
 // runs; spawnServer now reports it).
-const freePort = async () => {
+type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+const freePort = async (): Promise<number> => {
   for (let attempt = 0, last = ""; ; attempt++) {
     const port = await new Promise<number>((resolvePort) => {
       const listener = createServer()
-      listener.once("error", (e) => { last = String((e as Error).code ?? e); resolvePort(0) })
+      listener.once("error", (e) => { last = String((e as NodeJS.ErrnoException).code ?? e); resolvePort(0) })
       listener.listen(0, () => {
         const address = listener.address()
         listener.close(() => resolvePort(typeof address === "object" && address ? address.port : 0))
@@ -75,9 +76,9 @@ const env: Record<string, string> = {
   // The main server has no mail sender, whatever the shell exports; lanes that need one set it.
   SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", AUTH_EMAIL_FROM: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", REGISTRY_REFRESH: "off",
 }
-const appUrl = () => env.DATABASE_URL.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
-const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
-  const p = Bun.spawn(cmd, { env: { ...env, ...extra }, stdout: "pipe", stderr: "pipe" })
+const appUrl = () => env.DATABASE_URL!.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
+const sh = async (cmd: string[], extra: Record<string, string | undefined> = {}) => {
+  const p = Bun.spawn(cmd, { env: Object.fromEntries(Object.entries({ ...env, ...extra }).filter((e): e is [string, string] => e[1] !== undefined)), stdout: "pipe", stderr: "pipe" })
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited])
   if (code !== 0) throw new Error(`${cmd.join(" ")} -> ${code}\n${out}\n${err}`)
   return out.trim().split("\n").at(-1)!
@@ -86,7 +87,7 @@ const sh = async (cmd: string[], extra: Record<string, string> = {}) => {
 const NODE = process.env.NODE_BIN ?? "node"
 const cli = (...args: string[]) => sh([NODE, "dist/server/server/cli.js", ...args])
 type Child = ReturnType<typeof Bun.spawn>
-const serverTail = new WeakMap<Child, { out: string; err: string }>(), serverDrained = new WeakMap<Child, Promise<void>>()
+const serverTail = new WeakMap<Child, { tail: { out: string; err: string }; stdoutFile?: string }>(), serverDrained = new WeakMap<Child, Promise<void>>()
 /** Every proof that runs a server spawns it here: stderr stays visible in the run log, and the last 4 KB of stdout and of stderr are
  *  kept, so a server that dies (or never opens its port) can say why (the untraced "server did not start" flake, PR #103).
  *  Pass `stdout` to send the server's stdout to a file instead (the tail then holds stderr only). */
@@ -313,7 +314,8 @@ beforeAll(async () => {
   server = spawnServer([NODE, "--import", jwksTransport, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", SETUP_PORT: String(MAIN_SETUP_PORT) }, Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`))
   await waitHealthy(BASE, "server", server, { every: 250 })
   // Apps register their permissions over the real machine-token path.
-  for (const [c, app, perms] of [[nexus, "nexus", { box: ["read", "command"] }], [warden, "warden", { run: ["read"] }]] as const) {
+  const appPerms: [Client, string, Record<string, string[]>][] = [[nexus, "nexus", { box: ["read", "command"] }], [warden, "warden", { run: ["read"] }]]
+  for (const [c, app, perms] of appPerms) {
     const t = await token(c, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
     const r = await register(app, t.body.access_token, perms)
     expect(r.status).toBe(200)
@@ -531,7 +533,7 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     expect((await fresh.query(`delete from acl_org_ceiling where resource in ('auth:developer.docs','auth:developer.design')`)).rowCount).toBe(2)
     await sh([NODE, "dist/server/server/cli.js", "migrate"], { ...config, DATABASE_URL: url.href, RUN_MIGRATIONS: "1" })
     const owner = { email: config.BOOTSTRAP_EMAIL, name: "Setup Owner", password: PW }
-    const send = (overrides: Record<string, string> = {}) => sh([NODE, "dist/server/server/cli.js", "setup-email"], {
+    const send = (overrides: Record<string, string | undefined> = {}) => sh([NODE, "dist/server/server/cli.js", "setup-email"], {
       ...config, DATABASE_URL: appUrl().replace(/\/[^/]+$/, `/${database}`), RUN_MIGRATIONS: "0", AWS_REGION: "ap-southeast-1",
       AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`, AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`,
       AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false", ...overrides,
@@ -1037,7 +1039,7 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
     let pending: Promise<Response> | undefined
     try {
       await lock.query("begin")
-      const {rows:[{pid}]} = await lock.query<{pid:number}>("select pg_backend_pid() pid")
+      const pid = (await lock.query<{pid:number}>("select pg_backend_pid() pid")).rows[0]!.pid
       await lock.query(`select id from "twoFactor" where "userId"=$1 for update`,[actorId])
       pending = write(user,{suspended:true,...expiryProof},actor,"PATCH",ORIGIN,AbortSignal.timeout(80_000))
       void pending.catch(() => {}) // Observed below after releasing the lock, including on fixture failure.
@@ -1074,7 +1076,7 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
       end $$`)
     try {
       // Quote the fixture ID as a PostgreSQL literal for the trigger argument.
-      const [{literal}] = await q<{literal:string}>(`select quote_literal($1::text) literal`,[blockedId])
+      const literal = (await q<{literal:string}>(`select quote_literal($1::text) literal`,[blockedId]))[0]!.literal
       await q(`create trigger proof_refuse_session_delete before delete on session
         for each row execute function proof_refuse_session_delete(${literal})`)
       const suspended = await write(user,{suspended:true,...(await fresh()).proof})
@@ -2257,7 +2259,7 @@ describe("P13 manifest protocol", () => {
 describe("P14 SDK/server interop", () => {
   test("real credentials, manifest registration, verification, overflow, facts, can and current decisions", async () => {
     const { NoovAuth, verifyAccessToken, resolveOrgs, orgFactsClient, can } = await import("../clients/ts/src/index.ts")
-    const wire: typeof fetch = async (input, init) => {
+    const wire: FetchLike = async (input, init) => {
       const u = new URL(String(input))
       expect(u.origin).toBe(ORIGIN)
       return req(u.host, u.pathname + u.search, init)
@@ -2354,7 +2356,7 @@ describe("P17 wakeup, replicas and bounded contention", () => {
       await qa(`update organization set name=name where id=$1`,[agr])
       expect(BigInt((await reconnected).body.revision)).toBeGreaterThan(BigInt(reconnectCursor));expect(performance.now()-reconnectStart).toBeLessThan(3000)
       let partition=false
-      const wire=(base:string):typeof fetch=>async(input,init)=>{if(partition)throw new Error("partition");const u=new URL(String(input));return fetch(base+u.pathname+u.search,{...init,headers:{...Object.fromEntries(new Headers(init?.headers)),host}})}
+      const wire=(base:string):FetchLike=>async(input,init)=>{if(partition)throw new Error("partition");const u=new URL(String(input));return fetch(base+u.pathname+u.search,{...init,headers:{...Object.fromEntries(new Headers(init?.headers)),host}})}
       const sdk=(base:string)=>NoovAuth.fromEnv({NOOV_AUTH_ISSUER:ISSUER,NOOV_AUTH_APP:"nexus",NOOV_AUTH_CLIENT_ID:nexus.id,NOOV_AUTH_CLIENT_SECRET:nexus.secret},{fetch:wire(base),jwks})
       const x=sdk(BASE),y=sdk(secondBase)
       // E01: both replicas booted before this new action; no role edit, restart or relogin.
@@ -2510,7 +2512,7 @@ describe("P16 engine vertical slices", () => {
         const op = p16Helpers[patchIdx++ % p16Helpers.length]!
         return { jar: op.jar, proof: await op.su.next() }
       }
-    const wire: typeof fetch = (input,init) => { const u=new URL(String(input)); return req(u.host,u.pathname+u.search,init) }
+    const wire: FetchLike = (input,init) => { const u=new URL(String(input)); return req(u.host,u.pathname+u.search,init) }
     const jwks = await (await req(host,"/api/auth/jwks")).json()
     const sdk = NoovAuth.fromEnv({ NOOV_AUTH_ISSUER:ISSUER,NOOV_AUTH_APP:"nexus",NOOV_AUTH_CLIENT_ID:nexus.id,NOOV_AUTH_CLIENT_SECRET:nexus.secret },{fetch:wire,jwks})
     const headers = (jar: Jar) => ({cookie:cookie(jar)})
@@ -3474,7 +3476,7 @@ describe("f3e-2 key rotation request: owner-materialised console rotation", () =
 
     const [pending] = await rowsFor(id)
     expect(pending).toMatchObject({ requester: operatorId, alg: "ES256", state: "pending", done_at: null, failed_at: null, error: null, kid: null })
-    expect(pending.step_up_proof).toMatch(/^totp:/)
+    expect(pending!.step_up_proof).toMatch(/^totp:/)
     const requested = await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='key_rotation.requested' and detail->>'requestId'=$1`, [id])
     expect(requested).toEqual([{ actor: `user:${operatorId}`, detail: { requestId: id, alg: "ES256" } }])
     const before = await req(host, "/v1/engine/system", { jar })
@@ -3489,7 +3491,7 @@ describe("f3e-2 key rotation request: owner-materialised console rotation", () =
     expect(await keyCount()).toBe(beforeKeys + 1)
     const [done] = await rowsFor(id)
     expect(done).toMatchObject({ state: "done", kid, error: null, failed_at: null })
-    expect(done.done_at).not.toBeNull()
+    expect(done!.done_at).not.toBeNull()
     expect(await q(`select kid from signing_key where kid=$1`, [kid])).toEqual([{ kid }])
     const completed = await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='key_rotation.completed' and detail->>'requestId'=$1`, [id])
     expect(completed).toEqual([{ actor: "system:cli", detail: { requestId: id, alg: "ES256", kid } }])
@@ -3545,7 +3547,7 @@ describe("f3e-2 key rotation request: owner-materialised console rotation", () =
       expect(created.status).toBe(201)
       const { id } = await created.json() as { id: string }
       const [pending] = await rowsFor(id)
-      expect(pending.step_up_proof).toMatch(/^email:/)
+      expect(pending!.step_up_proof).toMatch(/^email:/)
 
       const ecCount = async () => Number((await q(`select count(*)::int n from signing_key`))[0].n)
       const rsaCount = async () => Number((await q(`select count(*)::int n from signing_key_rsa`))[0].n)
@@ -3582,7 +3584,7 @@ describe("f3e-2 key rotation request: owner-materialised console rotation", () =
     expect(await ecCount()).toBe(afterDirect)
     const [sup] = await rowsFor(idSup)
     expect(sup).toMatchObject({ state: "failed", error: "superseded_out_of_band", done_at: null, kid: null })
-    expect(sup.failed_at).not.toBeNull()
+    expect(sup!.failed_at).not.toBeNull()
     expect(await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='key_rotation.failed' and detail->>'requestId'=$1`, [idSup]))
       .toEqual([{ actor: "system:cli", detail: { requestId: idSup, alg: "ES256", error: "superseded_out_of_band" } }])
 
@@ -3606,7 +3608,7 @@ describe("f3e-2 key rotation request: owner-materialised console rotation", () =
     }
     const [failed] = await rowsFor(idFail)
     expect(failed).toMatchObject({ state: "failed", error: "NO999", done_at: null, kid: null })
-    expect(failed.failed_at).not.toBeNull()
+    expect(failed!.failed_at).not.toBeNull()
     expect(await q<{ actor: string; detail: any }>(`select actor,detail from acl_audit where what='key_rotation.failed' and detail->>'requestId'=$1`, [idFail]))
       .toEqual([{ actor: "system:cli", detail: { requestId: idFail, alg: "ES256", error: "NO999" } }])
   }, 120_000)
@@ -4004,7 +4006,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
   /** A step-up server of its own, on the same database: the two connections of its pool are one proof's whole budget, and
    *  nothing a proof does to them reaches the other proofs. `stop` it when done. */
   const alone = async () => {
-    const at = await freePort(), base = `http://127.0.0.1:${at}`, own = stepUp(at, ses!.port)
+    const at = await freePort(), base = `http://127.0.0.1:${at}`, own = stepUp(at, ses!.port!)
     try {
       await waitHealthy(base, "a step-up server of its own", own)
       return { base, stop: () => stopServer(own) }
@@ -4060,7 +4062,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["manage"], "auth:session": ["revoke"] }))
     port = await freePort()
     base = `http://127.0.0.1:${port}`
-    srv = stepUp(port, ses.port)
+    srv = stepUp(port, ses.port!)
     await waitHealthy(`${base}`, "step-up email server", srv)
     jar = await signIn(A_HOST, operator)
     secondJar = await signIn(A_HOST, second)
@@ -4092,7 +4094,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     const [row] = await codeRows()
     expect(row!.value).toBe(`${createHmac("sha256", env.BETTER_AUTH_SECRET!).update(code).digest("base64url")}:0`)
     // It is a confirmation code, not a sign-in code.
-    expect((await auth("/sign-in/email-otp", { email: operator, otp: code })).status).toBe(400)
+    expect((await req(A_HOST, "/api/auth/sign-in/email-otp", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email: operator, otp: code }) })).status).toBe(400)
     const confirmed = await suspend({ suspended: true, method: "email", code })
     expect([confirmed.status, await confirmed.json(), confirmed.headers.getSetCookie()]).toEqual([200, { ok: true, failed: 0 }, []])
     expect(await banned()).toBe(true)
@@ -4349,7 +4351,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       action = suspend({ suspended: true, method: "email", code: codeIn() }, who)
       void action.catch(() => {})
       await blockedBy(pid, "select id from verification where id=%for update")
-      const [{ left }] = await q<{ left: number }>(`select extract(epoch from "expiresAt"-clock_timestamp())::float8 left from session where id=$1`, [own])
+      const left = (await q<{ left: number }>(`select extract(epoch from "expiresAt"-clock_timestamp())::float8 left from session where id=$1`, [own]))[0]!.left
       expect(left).toBeGreaterThan(0)
       await runOut(left, sessionLive, [own])
     } finally {
@@ -4536,7 +4538,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     const { confirm, factors, issuance, identifier, code } = await setup(42)
     // The code was locked before this request (three wrong tries earlier): its row keeps the hash and the count.
     await q(`update verification set value=split_part(value,':',1)||':3' where identifier=$1`, [identifier])
-    const before = [await factors(), await issuance()] as const
+    const before = [await factors(), await issuance()]
     expect(await outcome(await confirm(code))).toEqual([403, "enroll_code_locked"])
     expect([await factors(), await issuance()]).toEqual(before)
   })
@@ -4603,7 +4605,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       action = auth("/two-factor/verify-totp", { code: totp(new URL(totpURI).searchParams.get("secret")!) }, who, headers)
       void action.catch(() => {})
       await blockedBy(pid)
-      const [{ left }] = await q<{ left: number }>(`select extract(epoch from "expiresAt"-clock_timestamp())::float8 left from session where id=$1`, [own])
+      const left = (await q<{ left: number }>(`select extract(epoch from "expiresAt"-clock_timestamp())::float8 left from session where id=$1`, [own]))[0]!.left
       expect(left).toBeGreaterThan(0)
       await runOut(left, sessionLive, [own])
     } finally {
@@ -4654,7 +4656,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     const { totpURI, backupCodes } = await res.json() as { totpURI: string; backupCodes: string[] }
     const headers = { "x-auth-enrollment": binding(backupCodes), "x-auth-enroll-code": code }
     // The database itself refuses to verify this account's factor while its enrolment code is still there.
-    const [{ literal }] = await q<{ literal: string }>(`select quote_literal($1::text) literal`, [own])
+    const literal = (await q<{ literal: string }>(`select quote_literal($1::text) literal`, [own]))[0]!.literal
     await q(`create function noov_p25_bound() returns trigger language plpgsql as $$ begin
       if new.verified and old.verified is not true and exists (select 1 from verification where identifier = TG_ARGV[0]) then
         raise exception 'factor verified while its enrolment code is live'; end if; return new; end $$`)
@@ -4666,7 +4668,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       const [ok, refused] = [both.filter((r) => r.ok), both.filter((r) => !r.ok)]
       expect([ok.length, refused.length]).toEqual([1, 1])
       expect(ok[0]!.headers.get("x-auth-enrollment-confirmed")).toBe("true")
-      expect([[503, "enroll_busy"], [403, "totp_already_set_up"], [401, "UNAUTHORIZED"]]).toContainEqual(await outcome(refused[0]!))
+      expect([[503, "enroll_busy"], [403, "totp_already_set_up"], [401, "UNAUTHORIZED"]]).toContainEqual([...(await outcome(refused[0]!))])
       expect([await q(`select verified from "twoFactor" where "userId"=$1`, [id]), await q(`select 1 from verification where identifier=$1`, [own])]).toEqual([[{ verified: true }], []])
     } finally {
       await q(`drop trigger if exists noov_p25_bound on "twoFactor"`)
@@ -5708,7 +5710,8 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     const planted = { noov_fresh_after: "0", noov_local: "0", noov_max_age: "99999",
       noov_mark: createHmac("sha256", env.BETTER_AUTH_SECRET!).update("x").digest("base64url") }
     const before = await codeRows(), since = await lastAudit()
-    for (const extra of [{}, { prompt: "login" }, planted]) {
+    const extras: Record<string, string>[] = [{}, { prompt: "login" }, planted]
+    for (const extra of extras) {
       refused(await urlOf(await post("/sign-in/email", { email, password: PW, oauth_query: await signLegacy({ ...fields(nexus), ...extra }) }, {})))
       const jar = await signIn(A_HOST, email)
       refused(await urlOf(await post("/oauth2/continue", { postLogin: true, oauth_query: await signLegacy({ ...fields(nexus), ...extra }) }, jar)))
@@ -5922,7 +5925,7 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     let pending: Promise<Awaited<ReturnType<typeof go>>> | undefined
     try {
       await blocker.query(`begin`)
-      const { rows: [{ pid }] } = await blocker.query<{ pid: number }>(`select pg_backend_pid() pid`)
+      const pid = (await blocker.query<{ pid: number }>(`select pg_backend_pid() pid`)).rows[0]!.pid
       await blocker.query(`lock table verification in share mode`)
       await ageMs(id, 57_000)
       const [codes, since] = [await codeRows(), await lastAudit()]
@@ -6147,9 +6150,9 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
     const a = await mkUser("none-age")
     const jar = await signIn(A_HOST, a.email)
     await ageMs(a.id, 120_000)
-    const none = (set: Record<string, string> = {}) => {
+    const none = (set: Record<string, string | undefined> = {}) => {
       const qs = authorizeQs(nexus, pkce().challenge); qs.set("prompt", "none"); qs.set("max_age", "60")
-      for (const [k, v] of Object.entries(set)) qs.set(k, v)
+      for (const [k, v] of Object.entries(set)) if (v !== undefined) qs.set(k, v)
       return qs
     }
     const since = await lastAudit()
@@ -6596,7 +6599,7 @@ describe("F2A owner invariant", () => {
       expect(outcomes.filter((o) => o.status === "committed")).toHaveLength(1)
       const refused = outcomes.find((o) => o.status === "refused")
       expect(refused).toBeDefined()
-      expect(["NO001", "40001"]).toContain(refused!.code)
+      expect(["NO001", "40001"]).toContain(refused!.code!)
       const surviving = await q<{ id: string }>(`select id from passkey where id=any($1)`, [[a.factorId, b.factorId]])
       expect(surviving.map((r) => r.id)).toEqual([refused!.targetFactor])
       expect(await q(`select id from audit_event where tbl='passkey' and op='DELETE' and row_id=$1`, [refused!.targetFactor])).toEqual([])
@@ -6663,7 +6666,7 @@ describe("F2A owner invariant", () => {
         expect(outcomes.find((o) => o.kind === "handoff")?.status).toBe("committed")
         const refused = outcomes.find((o) => o.kind === "factor")
         expect(refused?.status).toBe("refused")
-        expect(["NO001", "40001"]).toContain(refused!.code)
+        expect(["NO001", "40001"]).toContain(refused!.code!)
         expect((await q<{ owners: number; usable: number }>(`select owners,usable from noov_count_platform_owners($1)`, [pin]))[0]!.usable).toBeGreaterThanOrEqual(1)
       } finally {
         for (const client of [handoff, factorDelete]) {
@@ -6718,7 +6721,7 @@ describe("F2A owner invariant", () => {
         expect(outcomes.find((o) => o.kind === "factor")?.status).toBe("committed")
         const refused = outcomes.find((o) => o.kind === "handoff")
         expect(refused?.status).toBe("refused")
-        expect(["NO001", "40001"]).toContain(refused!.code)
+        expect(["NO001", "40001"]).toContain(refused!.code!)
         expect((await q<{ owners: number; usable: number }>(`select owners,usable from noov_count_platform_owners($1)`, [pin]))[0]!.usable).toBeGreaterThanOrEqual(1)
       } finally {
         for (const client of [handoff, factorDelete]) {
@@ -7038,7 +7041,7 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     const machine = await token(mcp, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
     expect((await register("mcpagent", machine.body.access_token, { box: ["read"] })).status).toBe(200)
     await cli("ceiling", "agrinas", JSON.stringify({ "nexus:box": ["read", "command"], "warden:run": ["read"], "mcpagent:box": ["read"] }))
-    const siteManager = (await q<{ permission: string }>(`select permission from "organizationRole" where "organizationId"=$1 and role='site_manager'`, [agr]))[0]
+    const siteManager = (await q<{ permission: string }>(`select permission from "organizationRole" where "organizationId"=$1 and role='site_manager'`, [agr]))[0]!
     await qa(`update "organizationRole" set permission=$2 where "organizationId"=$1 and role='site_manager'`, [agr, JSON.stringify({ ...JSON.parse(siteManager.permission), "mcpagent:box": ["read"] })])
   })
 
@@ -7079,7 +7082,7 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     await qa(`update "oauthClient" set "userId"=null where "clientId"=$1`, [made.client_id])
     try { expect(await registeredBy()).toBeNull() }
     finally { await qa(`update "oauthClient" set "userId"=$2 where "clientId"=$1`, [made.client_id, ids["owner@noov.test"]]) }
-    const [created] = await q<{ actor: string; operation: string; xact: string }>(`select actor,operation,xact::text from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.created' order by id desc limit 1`, [made.client_id])
+    const created = (await q<{ actor: string; operation: string; xact: string }>(`select actor,operation,xact::text from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.created' order by id desc limit 1`, [made.client_id]))[0]!
     expect([created.actor, created.operation]).toEqual([`user:${ids["owner@noov.test"]}`, "oauth.client.agent.created"])
     expect(await q(`select tbl,op,actor,operation from audit_event where xact=(select xact from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.created' order by id desc limit 1) order by tbl`, [made.client_id]))
       .toEqual([{ tbl: "oauthClient", op: "INSERT", actor: created.actor, operation: created.operation }, { tbl: "oauthClientResource", op: "INSERT", actor: created.actor, operation: created.operation }])
@@ -7892,7 +7895,7 @@ describe("F1B org members", () => {
     expect(JSON.stringify(rows)).not.toContain(budi)
 
     const operatorJar = await signIn(host, "owner@noov.test")
-    const [platformMember] = await q<{id: string; role: string}>(`select m.id,m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email='owner@noov.test'`, [pin])
+    const platformMember = (await q<{id: string; role: string}>(`select m.id,m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email='owner@noov.test'`, [pin]))[0]!
     const ceilingRows = await q<{resource: string; action: string}>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
     await qaRepair(`update member set role='platform_owner' where id=$1`, [platformMember.id])
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["manage"] }))
@@ -8044,7 +8047,7 @@ describe("F3C sessions", () => {
         from generate_series(1,52) g`, [hex, targetId])
       await qa(`insert into session(id,token,"userId","expiresAt","createdAt","updatedAt") values($1,$2,$3,now()-interval '1 hour',now()+interval '2 hours',now()+interval '2 hours')`,
         [`f3c-expired-${hex}`, `f3c-expired-token-${hex}`, targetId])
-      expect((await q<{ n: number }>(`select count(distinct "createdAt")::int n from session where id like 'f3c-'||$1||'-%'`, [hex]))[0].n).toBe(1)
+      expect((await q<{ n: number }>(`select count(distinct "createdAt")::int n from session where id like 'f3c-'||$1||'-%'`, [hex]))[0]!.n).toBe(1)
       const targetJar = await signIn(host, targetEmail)
       const issued = await login(targetJar, nexus, host)
       const sid = decodeJwt(issued.id_token).sid as string
@@ -8114,7 +8117,7 @@ describe("F3C sessions", () => {
       const hiddenResult = findInPages(operatorJar, sid)
       const { row: hidden, page: hiddenPage } = await hiddenResult
       expect(hidden).toBeTruthy()
-      expect(hiddenPage.pii).toBe(false)
+      expect(hiddenPage!.pii).toBe(false)
       expect(hidden.user).toMatchObject({ id: targetId, name: "Budi Santoso" })
       expect(hidden.user).not.toHaveProperty("email")
       expect(hidden).not.toHaveProperty("ip_address")
@@ -8131,7 +8134,7 @@ describe("F3C sessions", () => {
 
       await role("platform_security")
       const { row: shown, page: shownPage } = await findInPages(operatorJar, sid)
-      expect(shownPage.pii).toBe(true)
+      expect(shownPage!.pii).toBe(true)
       expect(shown).toMatchObject({ ip_address: "203.0.113.8", user_agent: "F3C proof browser" })
 
       const end = (body: unknown, sessionId = sid) => write(`/v1/engine/sessions/${sessionId}/end`, body, operatorJar)
@@ -8507,8 +8510,8 @@ describe("F4 audit", () => {
   const addRows = async (rows: { at: string; actor: string; what: string; detail: unknown }[]) => {
     for (const row of rows) await qa(`insert into acl_audit(at,actor,what,detail) values($1,$2,$3,$4)`, [row.at, row.actor, row.what, JSON.stringify(row.detail)])
   }
-  const list = async (jar: Jar, path: string, params: Record<string, string> = {}) => {
-    const qs = new URLSearchParams(params).toString()
+  const list = async (jar: Jar, path: string, params: Record<string, string | undefined> = {}) => {
+    const qs = new URLSearchParams(Object.entries(params).filter((e): e is [string, string] => e[1] !== undefined)).toString()
     return req(host(), `${path}${qs ? `?${qs}` : ""}`, { jar, headers: { accept: "application/json" } })
   }
   const page = async (r: Response) => {
@@ -10563,7 +10566,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
   })
 
   test("A1 measurements: sequencer batch rate and PostgreSQL transaction_timeout bound", async () => {
-    const [version] = await q<{ server_version: string; server_version_num: number }>(`select current_setting('server_version') server_version, current_setting('server_version_num')::int server_version_num`)
+    const version = (await q<{ server_version: string; server_version_num: number }>(`select current_setting('server_version') server_version, current_setting('server_version_num')::int server_version_num`))[0]!
     const rowsToAdd = 3000
     await q(`insert into event_outbox(class,type,schema,subject,subject_version,org_path,data)
       select 'audit','measure.sequence',1,'measure:' || g,1,'{}','{}' from generate_series(1,$1::int) g`, [rowsToAdd])
@@ -12594,7 +12597,7 @@ describe("f7 detections: sign-in bursts, privilege widening and sink lag", () =>
       stop = startDetectionWorker(app)
       await Bun.sleep(1500)
       expect((await alerts("sink_lag", sink)).outbox).toEqual([])
-      await stop()
+      await stop!()
       process.env.OUTBOX_DETECTIONS = "sometimes"
       expect(() => startDetectionWorker(app)).toThrow("OUTBOX_DETECTIONS must be 'on' or 'off'")
       delete process.env.OUTBOX_DETECTIONS // unset is the shipped default: on, watching AUDIT_SINKS
@@ -12617,8 +12620,8 @@ describe("f7 audit page: exact filters stay scope-frozen, masked and exportable"
   let ownerJar: Jar, childJar: Jar, readerJar: Jar
   let savedCeiling: { resource: string; action: string }[] = []
   const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
-  const list = async (jar: Jar, path: string, params: Record<string, string> = {}) => {
-    const qs = new URLSearchParams(params).toString()
+  const list = async (jar: Jar, path: string, params: Record<string, string | undefined> = {}) => {
+    const qs = new URLSearchParams(Object.entries(params).filter((e): e is [string, string] => e[1] !== undefined)).toString()
     return req(host(), `${path}${qs ? `?${qs}` : ""}`, { jar, headers: { accept: "application/json" } })
   }
   const page = async (r: Response) => {

@@ -10,12 +10,13 @@
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "lib": [
-      "ES2023",
+      "ES2024",
       "DOM",
       "DOM.Iterable"
     ],
     "types": [
-      "node"
+      "node",
+      "bun"
     ],
         "paths": {
       "@/*": [
@@ -32,6 +33,7 @@
     "shared",
     "web/src",
     "packages/ui/src",
+    "test",
     "vite.config.ts"
   ]
 }

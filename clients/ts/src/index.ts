@@ -13,7 +13,7 @@ export type OrgSet = {claims:Claims;items:Org[];audience:string;expires_at:numbe
 const trusted = new WeakSet<object>();
 const orgSets = new WeakSet<object>();
 const remote = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
-const fail = (code:string):never => { throw new Error(code); };
+function fail(code:string):never { throw new Error(code); }
 const id = (x:unknown):x is string => typeof x==='string' && /^[A-Za-z0-9_-]{1,64}$/.test(x);
 const str = (x:unknown):x is string => typeof x==='string' && x.length>0;
 const integer = (x:unknown):x is number => Number.isSafeInteger(x);
@@ -25,12 +25,12 @@ const uri = (x:unknown) => typeof x==='string' && /^https:\/\/[^\s]+$/.test(x);
 // JSON.parse silently overwrites duplicate keys; scan every object before parsing.
 export function strictJSON(text:string):any {
   let i=0;
-  const ws=()=>{while(i<text.length&&/[ \t\r\n]/.test(text[i]))i++;};
+  const ws=()=>{while(i<text.length&&/[ \t\r\n]/.test(text[i]!))i++;};
   const string=():string=>{const start=i++;while(i<text.length){const c=text[i++];if(c==='\\'){i++;continue;}if(c==='"')return JSON.parse(text.slice(start,i));}return fail('json');};
   const value=():any=>{ws();const c=text[i];if(c==='"')return string();
     if(c==='{'){i++;ws();const result=Object.create(null),keys=new Set();if(text[i]==='}'){i++;return result;}while(true){ws();if(text[i]!=='"')fail('json');const key=string();if(keys.has(key))fail('duplicate_json');keys.add(key);ws();if(text[i++]!==':')fail('json');result[key]=value();ws();const end=text[i++];if(end==='}')return result;if(end!==',')fail('json');}}
     if(c==='['){i++;ws();const result:any[]=[];if(text[i]===']'){i++;return result;}while(true){result.push(value());ws();const end=text[i++];if(end===']')return result;if(end!==',')fail('json');}}
-    const start=i;while(i<text.length&&!/[\s,}\]]/.test(text[i]))i++;if(start===i)fail('json');const raw=text.slice(start,i),v=JSON.parse(raw);
+    const start=i;while(i<text.length&&!/[\s,}\]]/.test(text[i]!))i++;if(start===i)fail('json');const raw=text.slice(start,i),v=JSON.parse(raw);
     // Preserve non-integer lexical form for validators; unknown data is still ignored.
     return typeof v==='number'&&!/^-?(0|[1-9][0-9]*)$/.test(raw)?new Number(v):v;
   };
@@ -40,10 +40,10 @@ function pathOK(path:unknown, org:string, parent?:string|null):boolean {
   return strings(path) && path.length>=1 && path.length<=9 && path.every(id) && new Set(path).size===path.length && path.at(-1)===org && (parent===undefined || (path.length===1 ? parent===null : path.at(-2)===parent));
 }
 function orgOK(o:any):boolean {
-  return o && id(o.id) && typeof o.slug==='string' && /^[a-z0-9][a-z0-9-]{1,62}$/.test(o.slug) && typeof o.name==='string' && typeof o.kind==='string' && (o.parent_id===null || id(o.parent_id)) && pathOK(o.path,o.id,o.parent_id) && typeof o.scope==='string' && strings(o.roles) && o.roles.every((r:string)=>/^[a-z][a-z0-9_-]{0,63}$/.test(r)) && strings(o.permissions) && o.permissions.every(permission) && o.permissions.every((p:string,i:number,a:string[])=>i===0||a[i-1]<p);
+  return o && id(o.id) && typeof o.slug==='string' && /^[a-z0-9][a-z0-9-]{1,62}$/.test(o.slug) && typeof o.name==='string' && typeof o.kind==='string' && (o.parent_id===null || id(o.parent_id)) && pathOK(o.path,o.id,o.parent_id) && typeof o.scope==='string' && strings(o.roles) && o.roles.every((r:string)=>/^[a-z][a-z0-9_-]{0,63}$/.test(r)) && strings(o.permissions) && o.permissions.every(permission) && o.permissions.every((p:string,i:number,a:string[])=>i===0||a[i-1]!<p);
 }
 function orgsOK(items:unknown):items is Org[] {
-  return Array.isArray(items) && items.every(orgOK) && items.every((o,i)=>i===0 || items[i-1].id<o.id || (items[i-1].id===o.id && items[i-1].scope<o.scope));
+  return Array.isArray(items) && items.every(orgOK) && items.every((o,i)=>i===0 || items[i-1]!.id<o.id || (items[i-1]!.id===o.id && items[i-1]!.scope<o.scope));
 }
 function validate(c:any,machine:boolean) {
   for(const key of ['iss','sub','jti','nv','client_id','azp'])if(!str(c[key]))fail('claims');
@@ -61,17 +61,17 @@ function validate(c:any,machine:boolean) {
 async function verify(token:string, o:Options, machine:boolean):Promise<Claims> {
   if(Buffer.byteLength(token)>6144)fail('size');
   const parts=token.split('.');if(parts.length!==3)fail('compact');
-  const h=strictJSON(Buffer.from(parts[0],'base64url').toString('utf8'));
+  const h=strictJSON(Buffer.from(parts[0]!,'base64url').toString('utf8'));
   if(!h||h.typ!=='at+jwt')fail('typ');
   if(!['ES256','EdDSA'].includes(h.alg)||!(o.algorithms??['ES256']).includes(h.alg))fail('alg');
   if(!str(h.kid))fail('kid');
   let key;
   if(o.jwks instanceof URL){const url=o.jwks.href;if(!remote.has(url))remote.set(url,createRemoteJWKSet(o.jwks,{cooldownDuration:60000,timeoutDuration:10000}));key=remote.get(url)!;}
-  else {const keys=o.jwks.keys.filter(k=>k.kid===h.kid);if(keys.length!==1||keys[0].alg!==h.alg)fail('kid');key=createLocalJWKSet({keys});}
+  else {const keys=o.jwks.keys.filter(k=>k.kid===h.kid);if(keys.length!==1||keys[0]!.alg!==h.alg)fail('kid');key=createLocalJWKSet({keys});}
   await compactVerify(token,async(header,flattened)=>{const k=await key!(header,flattened); // jose also enforces key type / algorithm compatibility.
-    if(o.jwks instanceof URL){const keys=key!.jwks?.()?.keys?.filter((j:any)=>j.kid===h.kid);if(!keys||keys.length!==1||keys[0].alg!==h.alg)fail('alg');}return k;
+    if(o.jwks instanceof URL){const keys=key!.jwks?.()?.keys?.filter((j:any)=>j.kid===h.kid);if(!keys||keys.length!==1||keys[0]!.alg!==h.alg)fail('alg');}return k;
   },{algorithms:o.algorithms??['ES256']});
-  const c=strictJSON(Buffer.from(parts[1],'base64url').toString('utf8'));
+  const c=strictJSON(Buffer.from(parts[1]!,'base64url').toString('utf8'));
   if(c.iss!==o.issuer)fail('issuer');
   const aud=typeof c.aud==='string'?[c.aud]:c.aud;
   if(!Array.isArray(aud)||!aud.length||!aud.every(uri)||!aud.includes(o.audience)||aud.filter((a:string)=>a!==o.issuer+'/oauth2/userinfo').length!==1)fail('audience');
@@ -98,7 +98,9 @@ export function can(input:any, org:string, p:string, facts?:OrgFacts, now=Date.n
   });
 }
 export class HTTPError extends Error {constructor(public status:number,public code:string){super(`http_${status} ${code}`);}}
-export type Transport = {baseURL:string;token:string;fetch?:typeof fetch};
+/** Runtime-agnostic fetch: bun's `typeof fetch` requires `preconnect`, which mock transports never implement. */
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
+export type Transport = {baseURL:string;token:string;fetch?:FetchLike};
 async function boundedText(r:Response,limit:number):Promise<string>{
  const reader=r.body?.getReader();if(!reader)return '';let total=0;const chunks:Uint8Array[]=[];
  try{for(;;){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>limit){await reader.cancel();fail('body_limit');}chunks.push(value);}}finally{reader.releaseLock();}
@@ -111,7 +113,7 @@ export function sameChangeEvents(a:unknown,b:unknown):boolean {
 }
 export class NoovAuth {
   #env:Record<string,string|undefined>;
-  #config:{fetch?:typeof fetch;log?:(message:string)=>void;jwks?:JSONWebKeySet};
+  #config:{fetch?:FetchLike;log?:(message:string)=>void;jwks?:JSONWebKeySet};
   #tokens=new Map<string,{transport:Transport;until:number}>();
   #pending=new Map<string,Promise<Transport>>();
   #authorization=new Map<string,{permissions:readonly string[];until:number;monotonicUntil:number;revision:string}>();
@@ -119,10 +121,10 @@ export class NoovAuth {
   #revision:string|undefined;
   #generation=0;
   #syncVersion=0;
-  private constructor(env:Record<string,string|undefined>,config:{fetch?:typeof fetch;log?:(message:string)=>void;jwks?:JSONWebKeySet}){this.#env=env;this.#config=config;}
+  private constructor(env:Record<string,string|undefined>,config:{fetch?:FetchLike;log?:(message:string)=>void;jwks?:JSONWebKeySet}){this.#env=env;this.#config=config;}
   toJSON(){return {type:'NoovAuth',credentials:'[REDACTED]'};}
   [Symbol.for('nodejs.util.inspect.custom')](){return this.toJSON();}
-  static fromEnv(env:Record<string,string|undefined>=process.env,config:{fetch?:typeof fetch;log?:(message:string)=>void;jwks?:JSONWebKeySet}={}){
+  static fromEnv(env:Record<string,string|undefined>=process.env,config:{fetch?:FetchLike;log?:(message:string)=>void;jwks?:JSONWebKeySet}={}){
     for(const k of ['ISSUER','APP','CLIENT_ID'])if(!str(env['NOOV_AUTH_'+k]))fail('missing_NOOV_AUTH_'+k);
     if(!env.NOOV_AUTH_CLIENT_SECRET&&!env.NOOV_AUTH_CLIENT_KEY)fail('missing_NOOV_AUTH_CLIENT_SECRET_or_KEY');
     if(!uri(env.NOOV_AUTH_ISSUER)||!id(env.NOOV_AUTH_CLIENT_ID)||!/^[a-z][a-z0-9_-]{1,31}$/.test(env.NOOV_AUTH_APP!))fail('environment');
@@ -174,7 +176,7 @@ export class NoovAuth {
   protectedResourceMetadataUrl(audience:string){
     if(typeof audience!=='string'||!audience||audience.length>2048||audience.includes('#')||/[\u0000-\u0020\u007f\s\\"]/.test(audience))fail('audience');
     let u:URL;try{u=new URL(audience)}catch{fail('audience')}
-    const authority=audience.replace(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//,'').split(/[/?#]/,1)[0];
+    const authority=audience.replace(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//,'').split(/[/?#]/,1)[0]!;
     if(u!.protocol!=='https:'||u!.username||u!.password||authority.includes('@'))fail('audience');
     return `${u!.origin}/.well-known/oauth-protected-resource${u!.pathname==='/'?'':u!.pathname}${u!.search}`;
   }
@@ -288,7 +290,8 @@ export async function registerPermissions(t:Transport,app:string,manifest:any,et
 function strictBase64(s:string):Buffer|undefined {if(!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(s))return;const b=Buffer.from(s,'base64');return b.toString('base64')===s?b:undefined;}
 export function verifyWebhook(raw:string|Uint8Array,headers:Record<string,string>,secrets:string[],now=Date.now()/1000,seen?:(id:string)=>boolean):any {
   const id=headers['webhook-id'],stamp=headers['webhook-timestamp'],signatures=headers['webhook-signature'];
-  if(!str(id)||! /^(0|[1-9][0-9]*)$/.test(stamp??'')||!Number.isSafeInteger(Number(stamp))||Math.abs(now-Number(stamp))>300||!str(signatures))fail('webhook');
+  if(!str(id)||!str(signatures))fail('webhook');
+  if(!str(stamp)||!/^(0|[1-9][0-9]*)$/.test(stamp)||!Number.isSafeInteger(Number(stamp))||Math.abs(now-Number(stamp))>300)fail('webhook');
   let valid=false,usable=false;
   for(const secret of secrets){if(!secret.startsWith('whsec_'))continue;const key=strictBase64(secret.slice(6));if(!key||key.length<16)continue;usable=true;
     const expected=createHmac('sha256',key).update(id+'.'+stamp+'.').update(raw).digest();

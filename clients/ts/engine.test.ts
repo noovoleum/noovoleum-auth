@@ -1,8 +1,8 @@
 import {test,expect,spyOn} from 'bun:test';
-import {NoovAuth,sameChangeEvents} from './src/index';
-import vectors from '../../contract/vectors/vectors.json';
+import {NoovAuth,sameChangeEvents} from './src/index.js';
+import vectors from '../../contract/vectors/vectors.json' with { type: 'json' };
 import {SignJWT,importJWK} from 'jose';
-import privateJWK from '../../contract/vectors/TEST-ONLY-private.jwk.json';
+import privateJWK from '../../contract/vectors/TEST-ONLY-private.jwk.json' with { type: 'json' };
 
 for(const newerAllow of [false,true])test(`E03 newer ${newerAllow?'allow':'deny'} cannot be overwritten by older fill`,async()=>{
  const v=(vectors as any[]).find(v=>v.id==='C4.1-typ-accept'),claims=JSON.parse(Buffer.from(v.token.split('.')[1],'base64url').toString());

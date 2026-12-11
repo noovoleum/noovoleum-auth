@@ -4,7 +4,7 @@ import { FetchHttpClient } from "effect/http"
 import { AtomHttpApi, Atom } from "effect/reactivity"
 import { Api } from "../../../shared/api.ts"
 
-const problemAsJson: typeof fetch = async (input, init) => {
+const problemAsJson: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> = async (input, init) => {
   const r = await fetch(input, init)
   if (!r.headers.get("content-type")?.startsWith("application/problem+json")) return r
   const headers = new Headers(r.headers)
@@ -15,7 +15,7 @@ const problemAsJson: typeof fetch = async (input, init) => {
 export class AuthApi extends AtomHttpApi.Service<AuthApi>()("AuthApi", {
   api: Api,
   // /v1 errors are application/problem+json (contract §10) carrying `_tag`/`message`; the typed client decodes JSON.
-  httpClient: FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch)(problemAsJson))),
+  httpClient: FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch)(problemAsJson as typeof fetch))),
   baseUrl: location.origin,
 }) {}
 
