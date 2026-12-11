@@ -1,7 +1,7 @@
 // Contract §15 spike proofs P1..P7 against a real server + Postgres. Run: `bun run proofs`.
 // Starts PROOFS_PG_IMAGE (default postgres:18) on a unique port and the built server; removes both afterwards.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto"
+import { createHash, createHmac, generateKeyPairSync, randomBytes, randomUUID, sign as signDer } from "node:crypto"
 import { connect, createServer } from "node:net"
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, SignJWT } from "jose"
 import pg from "pg"
@@ -2731,6 +2731,8 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
         const r = await orgAudit(admin, org)
         expect(r.status).toBe(200)
         const items = (await r.json() as { items: { detail: { orgId?: string } }[] }).items
+        // D4: every() over an empty page passes vacuously — the subtree claim needs a non-empty page first.
+        expect(items.length).toBeGreaterThan(0)
         expect(await inOrgSubtree(items, org)).toBe(true)
       }
     } finally {
@@ -11850,6 +11852,103 @@ describe("f6 soft delete and re-parent", () => {
     const replayParent = await cli("org", `f6-replay-parent-${hex}`, "Bangchak Replay", emails.newAdmin)
     expect(await outcome(await act(`/v1/engine/orgs/${orgId}/reparent`, { parent_id: replayParent }))).toEqual([403, "step_up_required"])
   }, 120_000)
+
+  test("f6 isolating proofs: the sole usable owner refuses SQL soft-delete, the session trigger refuses a deleted subject by name, an incapable operator is refused before the target exists, and deleted orgs 404 on facts", async () => {
+    // D4, the runtime-role mirror of the F2A ban proof with deleted_at in place of banned: the owner invariant is a
+    // database rule, so the sole usable owner cannot be soft-deleted even by direct SQL with the actor set.
+    const runtime = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    const softDelete = async (id: string) => {
+      const c = await runtime.connect()
+      try {
+        await c.query("begin")
+        await c.query("select set_config('noov.actor','test:runtime',true)")
+        await c.query(`update "user" set deleted_at=now() where id=$1`, [id])
+        await c.query("commit")
+        return null
+      } catch (e) { await c.query("rollback").catch(() => {}); return e as pg.DatabaseError } finally { c.release() }
+    }
+    const secondEmail = `f6-owner-two-${hex}@noovoleum.test`
+    const secondOwner = await cli("user", secondEmail, "Kedua Owner")
+    const secondPasskey = randomUUID(), secondCredential = randomUUID()
+    // The sole-owner premise is suite-relative: whole-file, earlier describes leave factor-backed owners on the
+    // platform org (the F2A setup restores one in its afterAll). Snapshot every other owner, demote, restore below.
+    const savedOwners = await q<{ id: string; userId: string; role: string; "createdAt": Date }>(`select id,"userId",role,"createdAt" from member
+      where "organizationId"=$1 and "userId" <> $2
+        and exists (select 1 from unnest(string_to_array(role,',')) r where r='platform_owner')`, [pin, keeperId])
+    try {
+      if (savedOwners.length) await qaRepair(`delete from member where id=any($1)`, [savedOwners.map((r) => r.id)])
+      expect((await softDelete(keeperId))?.code).toBe("NO001")
+      expect((await user(keeperId)).deleted_at).toBeNull()
+      // With a second usable owner the same write is legal (going to one, not zero).
+      await cli("member", "noovoleum", secondEmail, "platform_owner")
+      await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`,
+        [secondPasskey, secondOwner, secondCredential])
+      expect(await softDelete(keeperId)).toBeNull()
+      expect((await user(keeperId)).deleted_at).not.toBeNull()
+      // D4: the trigger, not the engine, is the last line — a privileged session insert for a deleted subject is
+      // refused by name, while the same insert for a live subject still works.
+      const sessionInsert = (userId: string) => qa(`insert into session (id, "expiresAt", token, "createdAt", "updatedAt", "userId") values ($1, now() + interval '7 days', $2, now(), now(), $3)`,
+        [randomUUID(), `f6-iso-${randomBytes(12).toString("hex")}`, userId]).then(() => null).catch((e) => e as pg.DatabaseError)
+      const refused = await sessionInsert(keeperId)
+      expect(refused?.message).toContain("inactive session subject")
+      expect((await sessionInsert(secondOwner))).toBeNull()
+      await qa(`update "user" set deleted_at=null where id=$1`, [keeperId])
+      expect((await user(keeperId)).deleted_at).toBeNull()
+    } finally {
+      await runtime.end()
+      await qaRepair(`delete from session where "userId"=$1`, [secondOwner]).catch(() => {})
+      await qaRepair(`delete from passkey where id=$1`, [secondPasskey]).catch(() => {})
+      await qaRepair(`delete from member where "userId"=$1 and "organizationId"=$2`, [secondOwner, pin]).catch(() => {})
+      await qaRepair(`delete from "user" where id=$1`, [secondOwner]).catch(() => {})
+      await qa(`update "user" set deleted_at=null where id=$1`, [keeperId]).catch(() => {})
+      for (const row of savedOwners) await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`,
+        [row.id, pin, row.userId, row.role, row.createdAt]).catch(() => {})
+    }
+    // D4: an incapable operator is refused on capability before the (nonexistent) target is judged.
+    const incapable = await signIn(A_HOST, "staff@agrinas.test")
+    expect(await outcome(await act(`/v1/engine/users/${randomUUID()}/delete`, await step(), incapable))).toEqual([403, "forbidden"])
+    // D4: facts read the org only while it exists — the page answers 200 (and non-empty) before the delete, 404 after.
+    // The bearer is minted through the proven §3 agrinas/nexus pair; a fresh app carries no effective grants.
+    const factsEmail = `f6-facts-${hex}@agrinas.test`
+    await cli("user", factsEmail, "Fakta Admin")
+    await cli("member", "agrinas", factsEmail, "member")
+    // The builtin member role carries no app permission (nobody@ proves it); §3's custom site_manager role carries nexus:box:read.
+    await qa(`update member set role = 'site_manager' where "organizationId" = (select id from organization where slug = 'agrinas') and "userId" = (select id from "user" where email = $1)`, [factsEmail])
+    const factsOrg = await cli("org", `f6-facts-${hex}`, "Nusantara Fakta", factsEmail, "--parent", "agrinas")
+    const bearer = (await login(await signIn(host(), factsEmail), nexus)).access_token as string
+    const facts = () => req(new URL(ORIGIN).host, `/v1/orgs/${factsOrg}`, { headers: { authorization: `Bearer ${bearer}` } })
+    const before = await facts()
+    expect(before.status).toBe(200)
+    expect(Object.keys(await before.json()).length).toBeGreaterThan(0)
+    expect((await act(`/v1/engine/orgs/${factsOrg}/delete`, await step())).status).toBe(200)
+    expect((await facts()).status).toBe(404)
+    await act(`/v1/engine/orgs/${factsOrg}/restore`, await step())
+  }, 180_000)
+
+  test("f6 legacy audit rows: a pre-migration row without org_path stays visible to the moving org's own admin, and to nobody outside it", async () => {
+    // D5: rows written before the org_path column carry no path; the audit read resolves them from detail.orgId, so
+    // the org's own admin still sees its history while the new admin and an ancestor's admin do not.
+    const ga = `f6-gp-${hex}@nusantara.test`, oa = `f6-legacy-old-${hex}@nusantara.test`, na = `f6-legacy-new-${hex}@bangchak.test`
+    await cli("user", ga, "Nenek Admin"), await cli("user", oa, "Lama Admin"), await cli("user", na, "Baru Admin")
+    const grand = await cli("org", `f6-gp-${hex}`, "Nusantara Grand", ga)
+    const root = await cli("org", `f6-root-${hex}`, "Nusantara Legacy", oa, "--parent", `f6-gp-${hex}`)
+    const moving = await cli("org", `f6-move-${hex}`, "Nusantara Moved", oa, "--parent", `f6-root-${hex}`)
+    await cli("org", `f6-new-${hex}`, "Bangchak Legacy", na)
+    const [oaId] = await q<{ id: string }>(`select id from "user" where email=$1`, [oa])
+    await qa(`insert into acl_audit(actor,what,detail) values($1,'org.deleted',jsonb_build_object('orgId',$2::text))`, [`user:${oaId!.id}`, moving])
+    const audit = async (jar: Jar, org: string) => {
+      const r = await req(host(), `/v1/orgs/${org}/audit?limit=200`, { jar, headers: { accept: "application/json" } })
+      if (r.status !== 200) return null
+      return (await r.json() as { items: { detail: { orgId?: string } }[] }).items
+    }
+    const oldJar = await signIn(host(), oa), newJar = await signIn(host(), na), grandJar = await signIn(host(), ga)
+    expect((await audit(oldJar, moving))!.some((row) => row.detail.orgId === moving)).toBe(true)
+    expect((await audit(oldJar, root))!.some((row) => row.detail.orgId === moving)).toBe(false) // the null path does not resurface on the parent's page
+    expect(await audit(newJar, moving)).toBeNull() // the new admin is not a member of the moving org
+    expect((await audit(newJar, await ORG(`f6-new-${hex}`)))!.some((row) => row.detail.orgId === moving)).toBe(false)
+    expect(await audit(grandJar, moving)).toBeNull() // the old root's parent is not a member of the moving org
+    expect((await audit(grandJar, grand))!.some((row) => row.detail.orgId === moving)).toBe(false)
+  }, 120_000)
 })
 
 
@@ -12279,5 +12378,190 @@ describe("f7 proof harness: a server that dies on start says why", () => {
     const live = spawnServer([NODE, "-e", "setInterval(() => {}, 1000)"], env)
     await stopServer(live)
     expect(live.exitCode === null && live.signalCode === null).toBe(false)
+  })
+})
+
+describe("deleted sign-in: every refuted path answers with a mapped error, never the session trigger's 500", () => {
+  // A dedicated instance with a mail catch and an upstream IdP: the shared proof server has no sender, and the
+  // passkey/magic-link origin checks pin the canonical origin to this port.
+  let port = 0, base = "", upstream = ""
+  const mail: { to: string; text: string; html?: string }[] = []
+  let ses: ReturnType<typeof Bun.serve> | undefined, srv: ReturnType<typeof Bun.spawn> | undefined, up: ReturnType<typeof Bun.serve> | undefined
+  const B = () => `https://auth.localhost:${port}` // the spawned server's canonical origin
+  const profile = { sub: "", email: "", name: "Deleted Callback", verified: true }
+  const key = (encoded: string) => Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
+  const totp = (encoded: string, period = Math.floor(Date.now() / 30_000)) => {
+    const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(period))
+    const digest = createHmac("sha1", key(encoded)).update(counter).digest()
+    return String((digest.readUInt32BE(digest[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
+  }
+  const rq = (path: string, init: RequestInit & { jar?: Jar } = {}) => {
+    const h = new Headers(init.headers)
+    h.set("host", `auth.localhost:${port}`)
+    if (!h.has("origin")) h.set("origin", B())
+    if (init.jar) h.set("cookie", cookie(init.jar))
+    return fetch(`${base}${path}`, { ...init, headers: h, redirect: "manual" }).then((r) => (init.jar ? keep(init.jar, r) : r))
+  }
+  const post = (path: string, jar: Jar, body: object, headers: Record<string, string> = {}) =>
+    rq(path, { method: "POST", jar, headers: { ...json(0), ...headers }, body: JSON.stringify(body) })
+  const navigate = async (path: string, jar: Jar) => rq(path, { jar, headers: { accept: "text/html", "sec-fetch-mode": "navigate" } })
+  const startSocial = async (jar: Jar, body: object) => {
+    const start = await post("/api/auth/sign-in/social", jar, body, { accept: "application/json" })
+    expect(start.status).toBe(200)
+    return new URL(((await start.json()) as { url: string }).url)
+  }
+  const deleteUser = (id: string) => qa(`update "user" set deleted_at=now() where id=$1`, [id])
+  /** The plugin's own hashed sign-in-OTP storage (plain SHA-256, unlike the repo's confirm-code HMAC), so the refused code is a VALID code. */
+  const mintOtp = async (email: string, otp: string) => qa(`insert into verification (id, identifier, value, "expiresAt", "createdAt", "updatedAt")
+    values ($1, $2, $3, now() + interval '5 minutes', now(), now())`,
+    [randomUUID(), `sign-in-otp-${email}`, `${createHash("sha256").update(otp).digest("base64url")}:0`])
+
+  beforeAll(async () => {
+    ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
+      if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
+      const b = await r.json() as { Destination: { ToAddresses: string[] }; Content: { Simple: { Body: { Text: { Data: string } } } } }
+      mail.push({ to: b.Destination.ToAddresses[0]!, text: b.Content.Simple.Body.Text.Data })
+      return Response.json({ MessageId: "fixture" })
+    } })
+    up = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r) => {
+      const p = new URL(r.url).pathname
+      if (p === "/.well-known/openid-configuration") return Response.json({ issuer: upstream, authorization_endpoint: `${upstream}/authorize`,
+        token_endpoint: `${upstream}/token`, userinfo_endpoint: `${upstream}/userinfo` })
+      if (p === "/token") return Response.json({ access_token: "del-upstream-at", token_type: "Bearer", expires_in: 300 })
+      if (p === "/userinfo") return Response.json({ id: profile.sub, sub: profile.sub, email: profile.email, email_verified: profile.verified, name: profile.name })
+      return new Response("not found", { status: 404 })
+    } })
+    upstream = `http://127.0.0.1:${up.port}`
+    port = await freePort()
+    base = `http://127.0.0.1:${port}`
+    srv = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port),
+      BETTER_AUTH_URL: B(),
+      AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "",
+      AUTHENTIK_ISSUER: upstream, AUTHENTIK_CLIENT_ID: "del-authn", AUTHENTIK_CLIENT_SECRET: "del-authn-secret" })
+    await waitHealthy(base, "deleted-sign-in server", srv)
+    reqBase = base
+  })
+  afterAll(async () => { reqBase = BASE; await stopServer(srv); ses?.stop(true); up?.stop(true) })
+
+  test("email-otp refuses a deleted user's fresh valid code with a mapped 400, never the trigger's 500", async () => {
+    const email = `del-otp-${randomBytes(4).toString("hex")}@noov.test`
+    const id = await cli("user", email, "Deleted OTP")
+    const otp = "492713"
+    await mintOtp(email, otp)
+    const alive = await post("/api/auth/sign-in/email-otp", {}, { email, otp })
+    expect([alive.status, (await alive.json()).user?.email]).toEqual([200, email]) // control: a valid code signs in while alive (and consumes itself)
+    await deleteUser(id)
+    // A fresh code minted AFTER the delete proves the refusal is not the spent-code INVALID_OTP (a spent code
+    // would answer INVALID_OTP on any tree). The plugin answers a deleted subject's valid code with its own
+    // mapped 400 VALIDATION_ERROR instead of the hook's raw 401; on the pre-fix base the same request died in
+    // the session trigger's 500. The direct-SQL delete leaves the control's session row in place (only the
+    // engine's delete path clears sessions); what this pins is that the refusal itself adds no row.
+    const otp2 = "894520"
+    await mintOtp(email, otp2)
+    const sessionsBefore = (await q(`select id from session where "userId"=$1`, [id])).map((r: { id: string }) => r.id)
+    const refused = await post("/api/auth/sign-in/email-otp", {}, { email, otp2 })
+    expect([refused.status, (await refused.json()).code]).toEqual([400, "VALIDATION_ERROR"])
+    expect((await q(`select id from session where "userId"=$1`, [id])).map((r: { id: string }) => r.id)).toEqual(sessionsBefore)
+  })
+
+  test("the two-factor sign-in branch refuses a deleted user with 401 before any session exists", async () => {
+    const email = `del-mfa-${randomBytes(4).toString("hex")}@noov.test`
+    const id = await cli("user", email, "Deleted MFA")
+    const alive: Jar = {}
+    expect((await post("/api/auth/sign-in/email", alive, { email, password: PW })).status).toBe(200)
+    const enabled = await post("/api/auth/two-factor/enable", alive, { password: PW })
+    expect(enabled.status).toBe(200)
+    const enrolment = await enabled.json() as { totpURI: string; backupCodes: string[] }
+    const secret = new URL(enrolment.totpURI).searchParams.get("secret")!
+    const binding = createHash("sha256").update(JSON.stringify(enrolment.backupCodes)).digest("hex")
+    expect((await post("/api/auth/two-factor/verify-totp", alive, { code: totp(secret) }, { "x-auth-enrollment": binding })).status).toBe(200)
+    // A real challenge while alive (the password branch is guarded separately), deletion between challenge and verify.
+    const pending: Jar = {}
+    const challenge = await post("/api/auth/sign-in/email", pending, { email, password: PW })
+    expect([challenge.status, (await challenge.json()).twoFactorRedirect]).toEqual([200, true]) // the pending two-factor cookie is in the jar
+    await deleteUser(id)
+    const refused = await post("/api/auth/two-factor/verify-totp", pending, { code: totp(secret) })
+    expect([refused.status, (await refused.json()).code]).toEqual([401, "INACTIVE_SUBJECT"])
+  })
+
+  test("passkey authentication refuses a deleted user's valid assertion with the plugin's own failure shape", async () => {
+    const email = `del-pk-${randomBytes(4).toString("hex")}@noov.test`
+    const id = await cli("user", email, "Deleted Passkey")
+    const credentialId = randomBytes(32).toString("base64url")
+    const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+    const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string }
+    const cose = Buffer.concat([Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]),
+      Buffer.from(jwk.x, "base64url"), Buffer.from([0x22, 0x58, 0x20]), Buffer.from(jwk.y, "base64url")])
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,$2,$3,$4,0,'singleDevice',false,now())`,
+      [randomUUID(), cose.toString("base64"), id, credentialId])
+    const jar: Jar = {}
+    const options = await (await rq("/api/auth/passkey/generate-authenticate-options", { jar, headers: { accept: "application/json" } })).json() as { challenge: string }
+    expect(options.challenge).toMatch(/^[\w-]+$/)
+    const clientDataJSON = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge: options.challenge, origin: B(), crossOrigin: false }))
+    const authData = Buffer.concat([createHash("sha256").update("auth.localhost").digest(), Buffer.from([0x05, 0, 0, 0, 5])])
+    const signature = signDer("sha256", Buffer.concat([authData, createHash("sha256").update(clientDataJSON).digest()]), { key: privateKey, dsaEncoding: "der" })
+    await deleteUser(id)
+    const refused = await post("/api/auth/passkey/verify-authentication", jar, { response: {
+      id: credentialId, rawId: credentialId, type: "public-key", clientExtensionResults: {}, authenticatorAttachment: "platform",
+      response: { clientDataJSON: clientDataJSON.toString("base64url"), authenticatorData: authData.toString("base64url"), signature: signature.toString("base64url"), userHandle: null },
+    } })
+    // The choke-point refusal fires before the ceremony: the plugin's own 400 AUTHENTICATION_FAILED (its catch-all for
+    // the raw trigger error on main) becomes the uniform 401 INACTIVE_SUBJECT.
+    expect([refused.status, (await refused.json()).code]).toEqual([401, "INACTIVE_SUBJECT"])
+  })
+
+  test("an SSO callback for an already-linked deleted user is refused without creating a session", async () => {
+    const email = `del-sso-${randomBytes(4).toString("hex")}@noov.test`
+    const sub = `del-sso-${randomBytes(4).toString("hex")}`
+    const id = await cli("user", email, "Deleted SSO")
+    await qa(`update "user" set "emailVerified" = true where id = $1`, [id])
+    await qa(`insert into account (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") values ($1, $2, 'authentik', $3, now(), now())`,
+      [randomUUID(), sub, id])
+    profile.sub = sub; profile.email = email; profile.verified = true
+    await deleteUser(id)
+    const jar: Jar = {}
+    const authz = await startSocial(jar, { provider: "authentik", callbackURL: "/account/security" })
+    expect(`${authz.origin}${authz.pathname}`).toBe(`${upstream}/authorize`)
+    const cb = await navigate(`/api/auth/callback/authentik?code=del-upstream-code&state=${encodeURIComponent(authz.searchParams.get("state")!)}`, jar)
+    // RED on main: the plugin reaches the session create and the trigger turns it into a 500. Mapped: the callback's
+    // redirectOnError turns the choke-point's INACTIVE_SUBJECT APIError into a 302 to the error URL carrying the code,
+    // and no session row exists.
+    expect(cb.status).toBe(302)
+    expect(cb.headers.get("location")).toContain("error=INACTIVE_SUBJECT")
+    expect((await q(`select id from session where "userId"=$1`, [id])).length).toBe(0)
+  })
+
+  test("a link started by a user deleted before the callback is refused and writes nothing", async () => {
+    const email = `del-link-${randomBytes(4).toString("hex")}@noov.test`
+    const sub = `del-link-${randomBytes(4).toString("hex")}`
+    const id = await cli("user", email, "Deleted Link")
+    await qa(`update "user" set "emailVerified" = true where id = $1`, [id]) // otherwise the linking gate refuses before deletion is consulted
+    profile.sub = sub; profile.email = email; profile.verified = true
+    const jar: Jar = {}
+    expect((await post("/api/auth/sign-in/email", jar, { email, password: PW })).status).toBe(200)
+    const start = await post("/api/auth/link-social", jar, { provider: "authentik", callbackURL: "/account/security", errorCallbackURL: "/account/security" }, { accept: "application/json" })
+    expect(start.status).toBe(200)
+    const authz = new URL(((await start.json()) as { url: string }).url)
+    await deleteUser(id)
+    const cb = await navigate(`/api/auth/callback/authentik?code=del-link-code&state=${encodeURIComponent(authz.searchParams.get("state")!)}`, jar)
+    // The auth bridge's inactive-session refusal (main.ts) stops the callback before linking: 403, no redirect, no writes.
+    expect([cb.status, cb.headers.get("location")]).toEqual([403, null])
+    expect(await q(`select 1 from account where "providerId"='authentik' and "accountId"=$1`, [sub])).toEqual([])
+  })
+
+  test("magic-link redemption already refuses a deleted user with INVALID_MAGIC_LINK (regression control)", async () => {
+    const email = `del-ml-${randomBytes(4).toString("hex")}@noov.test`
+    const id = await cli("user", email, "Deleted Magic")
+    const browser: Jar = {}
+    const n = mail.length
+    expect((await post("/api/auth/sign-in/send-magic-link", browser, { email })).status).toBe(200)
+    for (let i = 0; i < 40 && mail.length === n; i++) await Bun.sleep(50)
+    const token = /magic=([\w-]{43})/.exec(mail[n]?.text ?? "")?.[1]
+    expect(token).toMatch(/^[\w-]{43}$/)
+    await deleteUser(id)
+    const refused = await post("/api/auth/sign-in/magic-link", { ...browser }, { token })
+    expect([refused.status, (await refused.json()).code]).toEqual([400, "INVALID_MAGIC_LINK"])
   })
 })
