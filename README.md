@@ -1,85 +1,58 @@
-# noovoleum-auth
+# PR #108: organization delete → restore, framed
 
-External identity provider for partner orgs (Agrinas, Bangchak, …). Better Auth + OAuth 2.1/OIDC provider plugin.
-Staff can also sign in with **Continue with SSO**, federated from Zitadel or Authentik (whichever is configured by env; Zitadel wins if both).
+Before: `test` (the merge-base, which is `main`). After: `0d0c15ee2b66bd7a52ed1d56913aff58c6ca6fe0`. Every frame is the built console answering synthetic fixture data: no real organization. The flow itself is unchanged by this PR — the before column is n/a because no pixel of the console changes; what is new is that the flow is now driven, asserted and framed by the suite. One script took all 20 frames in one run, at 1440 and 390, light and dark.
 
-Services (Nexus, Warden, ucoapp admin, …) are plain OIDC clients:
-- discovery: `$BETTER_AUTH_URL/api/auth/.well-known/openid-configuration` (also served at `/.well-known/openid-configuration`)
-- access tokens are ES256 JWTs (`typ: at+jwt`, `nv: "1"`), verified against `/api/auth/jwks`; `aud` names one application resource (plus optional canonical OIDC userinfo)
-- user claims include `sub`, `azp`, `client_id` and `orgs: [{id, slug, name, kind, parent_id, path, scope, roles, permissions}]`; authorize on permissions and immutable org ids, never role names
+## What changed
 
-## Env
-| var | |
-|---|---|
-| `DATABASE_URL` | Postgres; tables are auto-migrated on start |
-| `BETTER_AUTH_URL` | public origin, e.g. `https://auth.noovoleum.com` |
-| `BETTER_AUTH_SECRET` | `openssl rand -base64 32` |
-| `RESOURCES` | comma list of API audiences, e.g. `https://nexus-api.noovoleum.com` |
-| `TRUSTED_ORIGINS` | comma list of browser origins allowed to call the auth API |
-| `APP_DB_ROLE` / `RUN_MIGRATIONS` | runtime DB role granted DML only; `RUN_MIGRATIONS=0` when the server runs as it (`cli migrate` runs as the owner role) |
-| `ZITADEL_ISSUER`, `ZITADEL_CLIENT_ID`, `ZITADEL_CLIENT_SECRET` or `AUTHENTIK_ISSUER`, `AUTHENTIK_CLIENT_ID`, `AUTHENTIK_CLIENT_SECRET` | optional staff SSO (Zitadel takes precedence; issuer without id/secret fails boot). A first login creates the account when none exists, with the IdP's name and address, and only for an address the IdP asserts as verified; another is refused and creates nothing. An account that already exists, for example one created by invite, is **not** merged by email match: sign in with any method the account already has (email code, password, passkey or a linked provider) and link SSO under Account security, where it can be unlinked again like any other provider. The IdP must assert a verified address (`email_verified`). A link verifies an address that is not verified here yet: a rule in the database does it in the same commit as the link row, for the staff IdP only. A linked sign-in never rewrites the account's name or address. One case is refused once: a staff link that predates that rule, on an account whose address is not verified here, is refused on the first sign-in at which the IdP asserts the account's own address as verified, and signs in on the next; while the IdP asserts another address, each attempt is refused. Callback: `$BETTER_AUTH_URL/api/auth/callback/<provider>` |
-| `SSO_EMAIL_DOMAINS` | comma list of email domains that see **Continue with SSO** on sign-in and are offered the SSO row in Account security; a link that already exists stays listed there, so it can be unlinked (e.g. `noovoleum.com`); unset = shown for every address |
-| `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`, `MICROSOFT_CLIENT_ID`/`MICROSOFT_CLIENT_SECRET`/`MICROSOFT_TENANT_ID` | optional Google / Microsoft sign-in. Microsoft requires all three values and a single work or school Entra tenant GUID; shared and personal tenants are not supported. Each button appears only when configured. They never create an account. On first sign-in, they link to an existing account only when both sides verify the same email; Google must be authoritative for that address (Gmail or matching Workspace domain). Manual linking in Account security remains available. Callbacks: `$BETTER_AUTH_URL/api/auth/callback/google`, `/callback/microsoft` |
-| `AUTH_EMAIL_FROM` | verified SES sender (e.g. `noreply@auth.noovoleum.dev`) for sign-in codes, optional sign-in links, and email security confirmation. Needs `AWS_REGION` and a runtime role allowed `ses:SendEmail` from it. Unset disables email sign-in without falling back to a password. Keep SES click tracking off for sign-in links. |
-| `CLIENT_IP_HEADER` | client IP header for Better Auth rate limits. Behind Cloudflare Tunnel, set `cf-connecting-ip` only if the tunnel is the sole ingress and overwrites that header. Otherwise configure the trusted edge's header; unset uses Better Auth's default. Verify that clients get distinct rate-limit buckets before enabling traffic. |
+1. **Org detail, active.** The owner's action row offers **Delete organization**; the actor here has an authenticator enrolled, so the destructive path will step up with a code — never a password.
 
-Sign-in links expire in five minutes and must be confirmed on the same Auth origin and in the same browser profile that requested them. The same email also carries a one-time sign-in code, so another device or browser can finish with the code; whichever is used first, the other still works once until it expires. Serve `/sign-in` and `/api/auth` on each supported HTTPS origin; an alias must be configured in `ALLOWED_HOSTS` and mint its own links. Link requests return the same public status and body for known and unknown accounts; response timings can differ. Like a sign-in code, a link does not require an additional TOTP at sign-in. Critical approvals still require an email code or TOTP.
+2. **Delete organization: the step-up dialog.** Titled "Delete Willow Services". The copy says the organization will no longer contribute access and that deleting it does not remove members, so the consequence is scoped before the confirm. The only secret field is **Authenticator code** (the dialog has no "Your password" field — asserted).
 
-## First installation
+3. **Org detail, deleted.** The badge reads "partner · Deleted", the action row swaps to **Restore organization**.
 
-1. Run `cli migrate` as the schema owner (or use development auto-migration). On a fresh database it pins the `noovoleum` platform and seeds its system owner permissions. It does not create an account. Start the restricted runtime with `RUN_MIGRATIONS=0`.
-2. For email setup, set `BOOTSTRAP_EMAIL` to the first owner's unused email address in both the Auth runtime and operator CLI environment. Run `RUN_MIGRATIONS=0 node dist/server/server/cli.js setup-email` with the runtime DB role, `AWS_REGION` set to the verified SES identity's region, and an AWS role allowed to `ses:SendEmail` from `noreply@auth.noovoleum.dev`. Only the CLI needs AWS credentials. In the SES sandbox the recipient must also be verified. Use no click tracking on the sender. The CLI sends only while the installation is eligible (no platform owner, no completion receipt, full owner permissions); rerunning it replaces the link with a fresh 30-minute invite. The link opens the form on the normal Auth URL and binds the owner account to the configured mailbox. Opening the link doesn't consume it. Signed-out visitors without a link see instructions and can still choose **Go to sign in**.
-3. Sign in on the public Auth origin. The new account is the `platform_owner` (superadmin) of the default Noovoleum organization and can create additional organizations through `POST /api/auth/organization/create`. Verify `/v1/me` reports `platformAdmin: true`. Setup closes as soon as the account and its audit receipt commit; deleting the owner does not reopen it.
+4. **Restore organization: the restore dialog.** Titled "Restore Willow Services", copy "Restores this organization", again an authenticator code.
 
-Without `BOOTSTRAP_EMAIL`, the existing loopback installer is retained at `http://127.0.0.1:3997/` on the Auth host (set `SETUP_PORT=0` to disable it). Email setup disables that listener.
+5. **Org detail, restored.** The badge reads "partner · active" and **Delete organization** is back; the org left and returned through the same step-up.
 
-An existing pinned deployment with no owner or bootstrap receipt needs no database reset. Setup preserves its platform and permission ceiling and refuses to grant the role if any owner capability is missing. A missing pin on a populated database requires restoring the original configuration.
 
-## Admin
-No self sign-up. Passwords go via env, never argv.
-```sh
-PASSWORD=… node dist/server/server/cli.js user ops@partner.com "Partner Ops" [admin]
-node dist/server/server/cli.js org agrinas Agrinas ops@partner.com
-ADMIN_EMAIL=… PASSWORD=… RESOURCE=https://nexus-api… node dist/server/server/cli.js client nexus https://nexus…/callback   # prints {"client_id","client_secret"}
-```
-Org members/invites/roles afterwards: Better Auth organization + admin APIs.
+## 1440px, light
 
-## Access control (database-backed, spike)
-Effective permissions in a token = member's roles ∩ registered catalog ∩ org ceiling. No redeploy for any of it.
-- **Apps register** their permission list (desired state, replaces previous): `PUT /v1/apps/{app}` with a machine token (`client_credentials`, scope `apps:register`, resource `{origin}/v1/apps`) from the client `cli app create` issued,
-  body `{"manifest_version":1,"display_name":"Nexus","permissions":{"box":{"actions":["read","command"]}}}` with `If-None-Match: *` for the initial manifest. Read `GET /v1/apps/nexus` for its ETag; updates use `If-Match` plus an advancing numeric version. The audience is fixed by app onboarding, never accepted in PUT. Removal/restoration requires explicit confirmation when applicable.
-- **Org ceiling** (platform admin only): what an org may ever grant. `PUT /v1/orgs/<id>/ceiling` (`{"permissions":{…}}`) or `node dist/server/server/cli.js ceiling <slug> '<json>'`; `{"*":["*"]}` for the Noovoleum org.
-- **Roles** are per-org data (Better Auth dynamic access control): `/api/auth/organization/{create,update,delete,list}-role`. Writes outside the catalog → 400, outside the ceiling → 403, above the editor's own permissions → 403 (Better Auth).
-- **Tokens**: `orgs: [{id, slug, name, kind, parent_id, path, scope, roles, permissions}]`; `permissions` only for the app whose audience the token is for. Edits apply at next refresh.
-- **Console** at `/` (org overview, members, roles, ceiling, registered apps, audit). Audit: `GET /v1/audit` (platform admin) returns a keyset page `{items,next}` rather than a bare array; use `next` as the opaque `before` cursor for following pages.
-- `sh acl-smoke.sh` runs a fresh Postgres + server + 13 checks (`KEEP=1` leaves it up).
+| State | Before | After |
+|---|---|---|
+| Org detail, Willow Services active | n/a (new) | <img src="img/after-organization-detail-1440-light.png" width="400" alt="After: organization-detail-1440-light"> |
+| Delete organization: the step-up dialog | n/a (new) | <img src="img/after-organization-delete-dialog-1440-light.png" width="400" alt="After: organization-delete-dialog-1440-light"> |
+| Org detail, deleted | n/a (new) | <img src="img/after-organization-detail-deleted-1440-light.png" width="400" alt="After: organization-detail-deleted-1440-light"> |
+| Restore organization: the restore dialog | n/a (new) | <img src="img/after-organization-restore-dialog-1440-light.png" width="400" alt="After: organization-restore-dialog-1440-light"> |
+| Org detail, restored | n/a (new) | <img src="img/after-organization-detail-restored-1440-light.png" width="400" alt="After: organization-detail-restored-1440-light"> |
 
-## Stack and layout
-Effect 4 `HttpApi` server on Node (bundled by bun), Better Auth mounted at `/api/auth/*`, React 19 + TanStack Router + shadcn/Tailwind v4 console, Scalar API docs.
-- `shared/api.ts`: the `/v1` contract. Server handlers, the console's typed client (AtomHttpApi) and `/v1/openapi.json` all come from it.
-- `shared/guide.ts`: the integration guide shown at the top of `/docs` (login, session renewal, logout, which flow to use).
-- `server/`: `main.ts` (HTTP), `auth.ts` (Better Auth config), `acl.ts` (catalog, ceiling, role guard, token claims), `cli.ts`.
-- `web/`: the Auth console (`index.html`). OAuth integration fixtures run in tests; the image does not ship a demo service.
+## 1440px, dark
 
-## Package versions and publishing
+| State | Before | After |
+|---|---|---|
+| Org detail, Willow Services active | n/a (new) | <img src="img/after-organization-detail-1440-dark.png" width="400" alt="After: organization-detail-1440-dark"> |
+| Delete organization: the step-up dialog | n/a (new) | <img src="img/after-organization-delete-dialog-1440-dark.png" width="400" alt="After: organization-delete-dialog-1440-dark"> |
+| Org detail, deleted | n/a (new) | <img src="img/after-organization-detail-deleted-1440-dark.png" width="400" alt="After: organization-detail-deleted-1440-dark"> |
+| Restore organization: the restore dialog | n/a (new) | <img src="img/after-organization-restore-dialog-1440-dark.png" width="400" alt="After: organization-restore-dialog-1440-dark"> |
+| Org detail, restored | n/a (new) | <img src="img/after-organization-detail-restored-1440-dark.png" width="400" alt="After: organization-detail-restored-1440-dark"> |
 
-Contract tags (`contract-vX.Y.Z`) describe wire compatibility and never publish SDKs. TS packages use `clients/ts/vX.Y.Z`, with a version-match guard and full verification before publication; Go module releases use `clients/go/vX.Y.Z`. Do not tag or publish until the conformance release gates and user approval are complete.
+## 390px, light
 
-## CI and deployment
+| State | Before | After |
+|---|---|---|
+| Org detail, Willow Services active | n/a (new) | <img src="img/after-organization-detail-390-light.png" width="400" alt="After: organization-detail-390-light"> |
+| Delete organization: the step-up dialog | n/a (new) | <img src="img/after-organization-delete-dialog-390-light.png" width="400" alt="After: organization-delete-dialog-390-light"> |
+| Org detail, deleted | n/a (new) | <img src="img/after-organization-detail-deleted-390-light.png" width="400" alt="After: organization-detail-deleted-390-light"> |
+| Restore organization: the restore dialog | n/a (new) | <img src="img/after-organization-restore-dialog-390-light.png" width="400" alt="After: organization-restore-dialog-390-light"> |
+| Org detail, restored | n/a (new) | <img src="img/after-organization-detail-restored-390-light.png" width="400" alt="After: organization-detail-restored-390-light"> |
 
-`CI` (`.github/workflows/ci.yml`) runs on pull requests and as a reusable gate. `Deploy dev` runs on pushes to `main` and can be manually dispatched from `main` to redeploy it: CI → publish the arm64 ECR image tagged with the commit SHA → update the nonprod GitOps values. `Deploy prod` is a manual, production-disabled placeholder until a production target exists. SDK and UI publish workflows reuse `CI`.
+## 390px, dark
 
-## Build and run
-`bun install && bun run build`, then `node dist/server/server/main.js` (or the Dockerfile). Docs at `/docs`.
+| State | Before | After |
+|---|---|---|
+| Org detail, Willow Services active | n/a (new) | <img src="img/after-organization-detail-390-dark.png" width="400" alt="After: organization-detail-390-dark"> |
+| Delete organization: the step-up dialog | n/a (new) | <img src="img/after-organization-delete-dialog-390-dark.png" width="400" alt="After: organization-delete-dialog-390-dark"> |
+| Org detail, deleted | n/a (new) | <img src="img/after-organization-detail-deleted-390-dark.png" width="400" alt="After: organization-detail-deleted-390-dark"> |
+| Restore organization: the restore dialog | n/a (new) | <img src="img/after-organization-restore-dialog-390-dark.png" width="400" alt="After: organization-restore-dialog-390-dark"> |
+| Org detail, restored | n/a (new) | <img src="img/after-organization-detail-restored-390-dark.png" width="400" alt="After: organization-detail-restored-390-dark"> |
 
-## Company nonprod foundation (not live)
-`https://auth.noovoleum.dev` is the planned company target, not a deployed endpoint.
-See [foundation and release holds](contract/NONPROD-FOUNDATION.md). Bun 1.4.5 builds
-standalone Node 24 server/CLI and web assets. The container runs as `node`.
-`DB_POOL_MAX` defaults to 10 and accepts integers 1–100; the planned nonprod runtime
-uses 2 plus one dedicated LISTEN connection plus up to 2 discovery connections (`/v1/meta`), so 5 per replica. Owner migrations use pool 1 while runtime is quiesced.
-
-No development runtime is permitted on Terminus;
-fxbuilder/fxcompute remain suspended. Existing private runtime configuration must
-not be overwritten with examples or the planned company issuer. UI mockups remain
-unapproved concepts; dev API/design-board delivery is separate scope.
+The flow and its copy are asserted by `test/applications.browser.py` (AUTH-13 D3); the frames show the state.
