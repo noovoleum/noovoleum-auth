@@ -12734,6 +12734,8 @@ describe("f7 audit page: exact filters stay scope-frozen, masked and exportable"
     expect(await scoped.text()).toBe("id,at,actor,what,detail\n")
     expect(await receipt("detail->>'orgId'=$1", [child])).toMatchObject({ actor: `user:${readerId}`, detail: { scope: "org", orgId: child, typeSet: true, classSet: false, subjectSet: true, rows: 0 } })
   }, 60_000)
+})
+
 describe("deleted sign-in: every refuted path answers with a mapped error, never the session trigger's 500", () => {
   // A dedicated instance with a mail catch and an upstream IdP: the shared proof server has no sender, and the
   // passkey/magic-link origin checks pin the canonical origin to this port.
