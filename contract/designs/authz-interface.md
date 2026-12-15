@@ -8,6 +8,8 @@
 
 Explicitly rejected (measured, r1): a Zanzibar engine (OpenFGA/SpiceDB/Keto), an all-in-one IdP swap, OPA/Cerbos sidecars, and a parallel `/v1/authz/*` decision path next to `/v1/decisions`.
 
+**Standards posture (owner, 2026-12-11): these standards are references, not conformance targets.** We adopt their shapes and vocabulary so integrators meet a familiar contract, and we deviate wherever our own contract or security model requires it — every deliberate deviation in this doc (the `execute_all`-only profile, the `context.token` subject binding, coarse denials without `reason_admin`) is called out inline. Passing a spec-conformance suite is not a goal; matching the AuthZEN/RFC 9396 *shapes* is.
+
 ## Measured today (what already exists)
 
 - **`POST /v1/decisions`** (server/main.ts:443–466; CONTRACT §7.4, :356–374): the calling app's machine token (aud exactly `{origin}/v1/decisions`, scope `decisions`) authenticates the PEP; the body carries the **user's current access token** plus `{org, permission}`; the server binds `token.azp === clientId`, requires a live `sid` session and `activeUser`, then evaluates with current data. Deny is `200 {allow:false, revision}` with a coarse reason code (`token`/`sid`/`client`/`session`/`user`); an outage means deny (fail closed).
