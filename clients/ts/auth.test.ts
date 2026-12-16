@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { can, NoovAuth, verifyAccessToken } from './src/index';
+import { can, NoovAuth, verifyAccessToken } from './src/index.js';
 test('unverified input never grants access', () => {
   expect(can({orgs:[{id:'o',scope:'org',permissions:['dashboard:box:read']}]}, 'o', 'dashboard:box:read')).toBe(false);
 });

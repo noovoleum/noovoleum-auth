@@ -1,6 +1,6 @@
 import {test,expect} from 'bun:test';
-import {NoovAuth,orgFactsClient,verifyAccessToken} from './src/index';
-import vectors from '../../contract/vectors/vectors.json';
+import {NoovAuth,orgFactsClient,verifyAccessToken} from './src/index.js';
+import vectors from '../../contract/vectors/vectors.json' with { type: 'json' };
 const env={NOOV_AUTH_ISSUER:'https://issuer.example/api/auth',NOOV_AUTH_APP:'dashboard',NOOV_AUTH_CLIENT_ID:'client1',NOOV_AUTH_CLIENT_SECRET:'s'};
 test('cache stops at token exp minus thirty seconds',async()=>{const real=Date.now;let now=1800000000,calls=0;Date.now=()=>now*1000;try{const c=NoovAuth.fromEnv(env,{fetch:async(input,init)=>{if(String(input).endsWith('/oauth2/token')){calls++;return Response.json({access_token:'e30.'+Buffer.from(JSON.stringify({exp:now+60})).toString('base64url')+'.sig',token_type:'Bearer',expires_in:600});}return Response.json({allow:true,revision:'r'});}});await c.decide('u','o_1','dashboard:box:read');now+=29;await c.decide('u','o_1','dashboard:box:read');expect(calls).toBe(1);now++;await c.decide('u','o_1','dashboard:box:read');expect(calls).toBe(2);}finally{Date.now=real;}});
 test('org facts expire within five minutes of fetch',async()=>{const v=(vectors as any[]).find(v=>v.id==='C4.1-typ-accept');const c=await verifyAccessToken(v.token,v),real=Date.now;Date.now=()=>v.now*1000;try{const get=orgFactsClient({baseURL:v.issuer,token:v.token,fetch:async()=>Response.json({id:'o_1',audience:v.audience,path:['o_1'],status:'active',eligible:true,ceiling:[],revision:'r',expires_at:v.now+1000})},c);expect((await get('o_1')).expires_at).toBe(v.now+300);}finally{Date.now=real;}});

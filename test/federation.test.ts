@@ -34,7 +34,7 @@ function fixture(local = user) {
   const context = {
     // Mirrors the server: account.accountLinking.trustedProviders is not configured, so Better Auth's getTrustedProviders
     // returns an empty list and nothing here is a trusted provider.
-    options: auth.options, trustedProviders: (auth.options.account?.accountLinking?.trustedProviders ?? []) as never[], socialProviders: [],
+    options: auth.options, trustedProviders: ((auth.options.account?.accountLinking as { trustedProviders?: string[] } | undefined)?.trustedProviders ?? []) as never[], socialProviders: [],
     logger: { error() {}, warn() {} },
     internalAdapter: {
       async findAccountOwnerByKey(key: typeof account) {
@@ -63,7 +63,7 @@ test("staff SSO cannot implicitly link an existing account", async () => {
 
 test("a signed-in user links the staff SSO identity explicitly, and only with a provider-verified address", async () => {
   const f = fixture(), link = { userId: user.id, email: user.email }
-  const previous = structuredClone(f.accounts[0])
+  const previous = structuredClone(f.accounts[0]!)
   const staff = { providerId: "authentik", accountId: "staff-sub" }
   f.ctx.body = { callbackURL: "/account/security" }
   f.ctx.setSignedCookie = async () => {}
@@ -112,7 +112,7 @@ test("an explicit link makes no write of its own on the account, for the staff I
     await generateState(f.ctx, { link })
     for (const providerId of ["authentik", "google"]) {
       const account = { providerId, accountId: `${providerId}-sub` }
-      expect(await linkOAuth(f.ctx, { link, userInfo: { ...user, id: `${providerId}-upstream-id` }, account, profile: {} })).toEqual({ linked: true })
+      expect(await linkOAuth(f.ctx, { link, userInfo: user, account, profile: {} })).toEqual({ linked: true })
       await refused(account, { ...user, email: "other@noovoleum.test" })
       await refused(account, { ...user, emailVerified: false })
     }
@@ -125,7 +125,7 @@ test("an explicit link makes no write of its own on the account, for the staff I
 test("a first login through the staff IdP creates an account only for an address the IdP asserts as verified", async () => {
   const validate = auth.options.user!.validateUserInfo!
   const firstLogin = (emailVerified: boolean, providerId: string) =>
-    validate({ user: { ...user, emailVerified }, source: { action: "create-user", method: "oauth", oauth: { providerId } } } as never, fixture().ctx as never)
+    validate({ user: { ...user, emailVerified }, source: { action: "create-user", method: "oauth", oauth: { providerId } } } as never)
   // Refused before any row is written, with the code Better Auth uses for the same refusal after it has written them.
   expect(await firstLogin(false, "authentik")).toEqual({ error: "email_not_verified" })
   expect(await firstLogin(true, "authentik")).toBeUndefined()
@@ -195,7 +195,7 @@ test("Microsoft reads only verified identity claims from the configured client a
     const f = fixture(), before = structuredClone(f.accounts)
     const link = { userId: user.id, email: user.email }
     const signIn = (identity: NonNullable<typeof info>) => handleOAuthUserInfo(f.ctx, {
-      userInfo: identity.user, account: identity.account, disableSignUp: provider.options.disableSignUp,
+      userInfo: identity.user as never, account: identity.account, disableSignUp: provider.options.disableSignUp,
     })
     const unknown = await read({ email: "unknown@noovoleum.test", verified_primary_email: ["unknown@noovoleum.test"] })
     expect((await signIn(unknown!)).error).toBe("signup disabled")
@@ -250,8 +250,8 @@ test("Google auto-links only where Google and Auth both verify the address", asy
       const info = await provider.getUserInfo({ idToken })
       expect(info?.user.emailVerified).toBe(true)
       const result = await handleOAuthUserInfo(f.ctx, {
-        userInfo: info!.user, account: { providerId: "google", accountId: "google-subject" }, disableSignUp: true,
-        source: { method: "oauth", oauth: { providerId: "google", profile: info!.data } },
+        userInfo: info!.user as never, account: { providerId: "google", accountId: "google-subject" }, disableSignUp: true,
+        source: { method: "oauth", oauth: { providerId: "google", profile: { ...info!.data } } },
       }).catch((e) => ({ error: e.body?.code, data: null }))
       expect(result.error).toBe(allowed ? null : localVerified ? "account_not_linked" : "account not linked")
       expect(f.calls).toEqual(allowed ? ["link", "session"] : [])
@@ -261,7 +261,7 @@ test("Google auto-links only where Google and Auth both verify the address", asy
 
 test("a signed-in user can explicitly link a matching third-party address on Google", async () => {
   const f = fixture(), link = { userId: user.id, email: user.email }
-  const previous = structuredClone(f.accounts[0])
+  const previous = structuredClone(f.accounts[0]!)
   f.ctx.body = { callbackURL: "/account/security" }
   f.ctx.setSignedCookie = async () => {}
   Object.assign(f.ctx.context, {

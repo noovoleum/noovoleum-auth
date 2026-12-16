@@ -106,13 +106,13 @@ test("audit PII masker does not overwrite colliding masked object keys", () => {
 })
 
 test("CSV export uses the same masker", () => {
-  const csv = auditCsv([{ id: "1", at: "2026-10-15T10:00:00.000000Z", actor: "user:raisal", what: "member.role", detail: { note: "ip:2001:db8::1" } }], false)
+  const csv = auditCsv([{ id: "1", at: "2026-10-15T10:00:00.000000Z", actor: "user:raisal", what: "member.role", type: "acl", class: "member", subject: "user:raisal", detail: { note: "ip:2001:db8::1" } }], false)
   expect(csv).toContain("ip:2001:x")
   expect(csv).not.toContain("2001:db8")
 })
 
 test("one response shares one masking budget: once spent, later values are redacted unread", () => {
-  const row = (id: number) => ({ id: String(id), at: "2026-10-15T10:00:00.000000Z", actor: "user:x", what: "member.role", detail: { n: "1:".repeat(1000) } })
+  const row = (id: number) => ({ id: String(id), at: "2026-10-15T10:00:00.000000Z", actor: "user:x", what: "member.role", type: "acl", class: "member", subject: "user:x", detail: { n: "1:".repeat(1000) } })
   const lines = auditCsv(Array.from({ length: 400 }, (_, i) => row(i)), false).trim().split("\n").slice(1)
   expect(lines[0]).not.toContain("[redacted]")
   expect(lines.at(-1)).toContain("[redacted]")

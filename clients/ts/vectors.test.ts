@@ -1,6 +1,6 @@
 import {test,expect} from 'bun:test';
-import vectors from '../../contract/vectors/vectors.json';
-import {verifyAccessToken,verifyMachineToken,verifyWebhook,can,resolveOrgs} from './src/index';
+import vectors from '../../contract/vectors/vectors.json' with { type: 'json' };
+import {verifyAccessToken,verifyMachineToken,verifyWebhook,can,resolveOrgs} from './src/index.js';
 for(const v of vectors as any[]) test(v.id,async()=>{
  let claims:any;let valid=true;
  try{claims=v.profile==='webhook'?verifyWebhook(v.raw_body,v.headers,v.secrets,v.now):await (v.profile==='machine'?verifyMachineToken:verifyAccessToken)(v.token,v);}catch{valid=false;}

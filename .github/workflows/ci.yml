@@ -30,6 +30,8 @@ jobs:
         run: python3 contract/build/gate-check.py
       - name: Install TS package
         run: cd clients/ts && bun install --frozen-lockfile
+      - name: Typecheck TS package sources and tests
+        run: cd clients/ts && timeout 120 bun run typecheck
       - name: TS full package suite
         shell: bash
         run: set -euo pipefail; cd clients/ts; timeout 180 bun test 2>&1 | tee ../../ts-results.log

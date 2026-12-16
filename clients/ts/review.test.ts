@@ -1,7 +1,7 @@
 import {test,expect} from 'bun:test';
 import {inspect} from 'node:util';
-import {NoovAuth,verifyWebhook,orgFactsClient,verifyAccessToken} from './src/index';
-import vectors from '../../contract/vectors/vectors.json';
+import {NoovAuth,verifyWebhook,orgFactsClient,verifyAccessToken} from './src/index.js';
+import vectors from '../../contract/vectors/vectors.json' with { type: 'json' };
 const env={NOOV_AUTH_ISSUER:'https://issuer.example/api/auth',NOOV_AUTH_APP:'dashboard',NOOV_AUTH_CLIENT_ID:'client1',NOOV_AUTH_CLIENT_SECRET:'DO_NOT_LEAK',UNRELATED_SECRET:'UNRELATED_LEAK'};
 test('client serialization redacts all credentials',()=>{const c=NoovAuth.fromEnv(env);for(const s of [inspect(c),inspect(c,{showHidden:true}),JSON.stringify(c)]){expect(s).not.toContain('DO_NOT_LEAK');expect(s).not.toContain('UNRELATED_LEAK');}});
 test('per-resource tokens cached and registration retries concurrent 412',async()=>{const resources:string[]=[];let put=0;let stored=false;const c=NoovAuth.fromEnv(env,{fetch:async(input,init)=>{const u=String(input);if(u.endsWith('/oauth2/token')){resources.push(new URLSearchParams(String(init?.body)).get('resource')!);return Response.json({access_token:'machine',token_type:'Bearer',expires_in:600});}if(u.endsWith('/decisions'))return Response.json({allow:true,revision:'r'});if(init?.method==='GET')return stored?Response.json({manifest_version:1},{headers:{etag:'"1"'}}):Response.json({code:'not_found'},{status:404});put++;stored=true;return Response.json({code:'precondition_failed'},{status:412});}});await Promise.all([c.registerPermissions({manifest_version:1}),c.registerPermissions({manifest_version:1})]);await c.decide('user','o_1','dashboard:box:read');await c.decide('user','o_1','dashboard:box:read');expect(put).toBeGreaterThan(0);expect(resources.sort()).toEqual(['https://issuer.example/v1/apps','https://issuer.example/v1/decisions']);});

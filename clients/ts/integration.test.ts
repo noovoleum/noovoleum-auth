@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test';
-import {NoovAuth} from './src/index';
+import {NoovAuth} from './src/index.js';
 const env={NOOV_AUTH_ISSUER:'https://issuer.example/api/auth',NOOV_AUTH_APP:'dashboard',NOOV_AUTH_CLIENT_ID:'client1',NOOV_AUTH_CLIENT_SECRET:'secret'};
 test('environment missing variable fails at startup',()=>{expect(()=>NoovAuth.fromEnv({})).toThrow();});
 test('integration obtains registration resource then GET and create PUT',async()=>{

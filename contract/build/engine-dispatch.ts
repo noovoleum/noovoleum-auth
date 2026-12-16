@@ -361,6 +361,7 @@ function scanFunction(fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.Ar
 
   const record = (states: State[], env: Env, response: string) => {
     const state = states[states.length - 1]
+    if (!state) return
     if (!consistent(state.assumptions, parts, method, env)) return
     const covered = new Set<number>()
     const branchEnv: Env = new Map(env)
