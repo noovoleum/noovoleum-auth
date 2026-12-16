@@ -16,10 +16,10 @@ Engine extension namespace `/v1/engine` (all responses `no-store`):
 | Method/path | Input/output | Authority |
 |---|---|---|
 | GET `/apps` | `{items: App[]}` without secrets | Current platform `auth:app:read` |
-| POST `/apps/{app}` | `{audience,redirects,registry_url?}` → `{app,audience,client_id,client_secret}` once | Current platform capability, transaction |
+| POST `/apps/{app}` | `{audience,redirects,registry_url?}` plus step-up `{method,code}` → `{app,audience,client_id,client_secret}` once. The static shape and the app/audience conflict are decided before step-up, so a malformed or conflicting create spends no code. | Current platform `auth:app:manage` + step-up, transaction |
 | GET/PATCH `/apps/{app}` | Read metadata; patch `{disabled?,redirects?,registry_url?,launch_url?,display_name?,scopes?,audience?}` with step-up `{method,code}`. Set `launch_url` to an HTTPS URL or `null` to hide the launcher entry; changing `audience` re-points the client binding and drops old-audience agent bindings. | Current platform `auth:app:manage` + step-up; client ID immutable |
-| POST `/apps/{app}/rotate-secret` | `{}` → new secret once; previous remains valid | Current platform capability; serialized, pending rotation rejects |
-| POST `/apps/{app}/revoke-old` | `{}` → `{ok:true}` | Current platform capability |
+| POST `/apps/{app}/rotate-secret` | `{}` plus step-up `{method,code}` → new secret once; previous remains valid | Current platform `auth:app:manage` + step-up; serialized, pending rotation rejects |
+| POST `/apps/{app}/revoke-old` | `{}` plus step-up `{method,code}` → `{ok:true}` | Current platform `auth:app:manage` + step-up |
 | POST `/apps/{app}/pull` | `{}` → `{ok:true,hash}` after fetching and staging (or recording) the registry candidate. Single-flight per app; concurrent pull → `409 registry_pull_in_progress` | Current platform `auth:app:manage` |
 | POST `/apps/{app}/pull/apply` | `{candidate_hash,base_etag,confirm_removals?,confirm_restores?}` → `{body,etag}`. `base_etag` is the reviewed diff's current-manifest etag (`null` before first apply); any direct write or newer staged candidate makes it `409 staged_candidate_stale`; audited as `registry.apply` | Current platform `auth:app:manage` rechecked under write lock |
 | PUT `/apps/{app}/custom-permissions` | `{permissions:{resource:{actions,description?}},confirm_removals?,confirm_restores?}` → `{app,permissions,manifest_permissions,custom_permissions}`. Effective catalog = app manifest ∪ custom; registration and refetch never remove custom permissions | Same; audited as `app.custom_permissions` |

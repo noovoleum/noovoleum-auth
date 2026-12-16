@@ -2529,7 +2529,8 @@ describe("P16 engine vertical slices", () => {
     // Failed creations leave neither a client nor an app binding.
     expect((await q(`select count(*)::int n from "oauthClient" where name in ('duplicated','duplicatecli','badaudience','badhttp')`))[0].n).toBe(0)
     expect((await call(admin,"/apps/engineapp","POST",{audience:"https://engine-app.test",redirects:["http://evil.test/cb"]})).status).toBe(400)
-    const app = await sdk.administer(headers(admin),"/apps/engineapp","POST",{audience:"https://engine-app.test",redirects:["https://engine-app.test/cb"]})
+    const creator = await nextPatchActor()
+    const app = await sdk.administer(headers(creator.jar),"/apps/engineapp","POST",{audience:"https://engine-app.test",redirects:["https://engine-app.test/cb"],...creator.proof})
     expect(app.app).toBe("engineapp")
     // Redirect lifecycle is atomic across login grants, response type and logout allow-list.
     const clientShape = async () => (await q(`select "redirectUris", "grantTypes", "responseTypes", "postLogoutRedirectUris" from "oauthClient" where "clientId"=$1`, [app.client_id]))[0]
@@ -2593,10 +2594,13 @@ describe("P16 engine vertical slices", () => {
     const creds={id:app.client_id,secret:app.client_secret}
     const m2m = () => token(creds,{grant_type:"client_credentials",scope:"apps:register",resource:`${ORIGIN}/v1/apps`})
     expect((await m2m()).status).toBe(200)
-    const rotated = await sdk.administer(headers(admin),"/apps/engineapp/rotate-secret","POST",{})
+    const rotator = await nextPatchActor()
+    const rotated = await sdk.administer(headers(rotator.jar),"/apps/engineapp/rotate-secret","POST",{...rotator.proof})
     expect((await m2m()).status).toBe(200)
-    expect((await call(admin,"/apps/engineapp/rotate-secret","POST",{})).status).toBe(409)
-    await sdk.administer(headers(admin),"/apps/engineapp/revoke-old","POST",{})
+    const stillPending = await nextPatchActor()
+    expect((await call(stillPending.jar,"/apps/engineapp/rotate-secret","POST",{...stillPending.proof})).status).toBe(409)
+    const revoker = await nextPatchActor()
+    await sdk.administer(headers(revoker.jar),"/apps/engineapp/revoke-old","POST",{...revoker.proof})
     expect((await m2m()).status).toBe(401)
     creds.secret=rotated.client_secret
     expect((await m2m()).status).toBe(200)
@@ -12922,4 +12926,117 @@ describe("deleted sign-in: every refuted path answers with a mapped error, never
     const refused = await post("/api/auth/sign-in/magic-link", { ...browser }, { token })
     expect([refused.status, (await refused.json()).code]).toEqual([400, "INVALID_MAGIC_LINK"])
   })
+})
+
+describe("apps step-up: client create, secret rotation and revoke-old", () => {
+  test("one step-up code gates creation, rotation and revoking the old secret", async () => {
+    const host = new URL(ORIGIN).host
+    const tag = randomBytes(4).toString("hex")
+    const app = `screate${tag}`
+    const replayApp = `sreplay${tag}`
+    const aud = `https://${app}.noovoleum.test/api`
+    const replayAud = `https://${replayApp}.noovoleum.test/api`
+    const viewerEmail = `sari-su-${tag}@noovoleum.test`
+    const pin = await ORG("noovoleum")
+    const [ownerMember] = await q<{ id: string; role: string }>(
+      `select m.id, m.role from member m where m."organizationId"=$1 and m."userId"=$2`,
+      [pin, ids["owner@noov.test"]],
+    )
+    const savedCeiling = JSON.stringify(
+      Object.fromEntries(
+        Object.entries(
+          Object.groupBy(
+            await q<{ resource: string; action: string }>(`select resource, action from acl_org_ceiling where org_id=$1`, [pin]),
+            (r) => r.resource,
+          ),
+        ).map(([resource, rows]) => [resource, rows!.map((r) => r.action)]),
+      ),
+    )
+    const write = (jar: Jar, target: string, path: string, body: unknown) =>
+      req(host, `/v1/engine/apps/${target}${path}`, {
+        jar, method: "POST", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body),
+      })
+
+    let su: Awaited<ReturnType<typeof enrollStepUp>> | undefined
+    try {
+      await ensureUsableOwner(pin)
+      await qa(`update member set role='platform_owner' where id=$1`, [ownerMember!.id])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
+
+      const viewerId = await cli("user", viewerEmail, "Sari Viewer")
+      await cli("member", "noovoleum", viewerEmail, "member")
+      await qa(
+        `update member m set role='platform_auditor' from "user" u where u.id=m."userId" and u.email=$1 and m."organizationId"=$2`,
+        [viewerEmail, pin],
+      )
+
+      const admin = await signIn(host, "owner@noov.test")
+      const viewer = await signIn(host, viewerEmail)
+      su = await enrollStepUp(host, admin, ids["owner@noov.test"]!)
+      const attemptsFor = (uid: string) => q(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${uid}`])
+      const secret = async (target: string) => (await q<{ secret: string }>(
+        `select c."clientSecret" secret from "oauthClient" c join acl_app a on a.client_id=c."clientId" where a.app=$1`, [target],
+      ))[0]?.secret
+
+      // Read-only actor: refused by the capability check, and never spends an attempt.
+      for (const [target, path, body] of [
+        [app, "", { audience: aud }],
+        [app, "/rotate-secret", {}],
+        [app, "/revoke-old", {}],
+      ] as const) {
+        const refused = await write(viewer, target, path, { ...body, method: "totp", code: "123456" })
+        expect([refused.status, (await refused.json()).code]).toEqual([403, "forbidden"])
+      }
+      expect(await attemptsFor(viewerId)).toEqual([])
+
+      // Missing code is refused before any write, on every route.
+      const noCode = await write(admin, app, "", { audience: aud })
+      expect([noCode.status, (await noCode.json()).code]).toEqual([403, "step_up_required"])
+      expect(await q(`select 1 from acl_app where app=$1`, [app])).toEqual([])
+      expect(await attemptsFor(ids["owner@noov.test"]!)).toEqual([])
+
+      // A valid code creates the client once.
+      const createProof = await su.next()
+      const created = await write(admin, app, "", { audience: aud, redirects: [`https://${app}.noovoleum.test/cb`], ...createProof })
+      const createdBody = await created.json() as { app: string; client_id: string; client_secret: string }
+      expect([created.status, createdBody.app]).toEqual([201, app])
+      expect(createdBody.client_secret).toMatch(/^[\w-]{43}$/)
+
+      // The same code cannot create a second client.
+      const replayed = await write(admin, replayApp, "", { audience: replayAud, ...createProof })
+      expect([replayed.status, (await replayed.json()).code]).toEqual([409, "step_up_replayed"])
+      expect(await q(`select 1 from acl_app where app=$1`, [replayApp])).toEqual([])
+
+      const beforeRotate = await secret(app)
+      const noCodeRotate = await write(admin, app, "/rotate-secret", {})
+      expect([noCodeRotate.status, (await noCodeRotate.json()).code]).toEqual([403, "step_up_required"])
+      expect(await secret(app)).toBe(beforeRotate)
+
+      // Rotation hands back one new secret and leaves the old one valid until revoked.
+      const rotateProof = await su.next()
+      const rotated = await write(admin, app, "/rotate-secret", rotateProof)
+      const rotatedBody = await rotated.json() as { client_secret: string }
+      expect([rotated.status, rotatedBody.client_secret]).toEqual([200, expect.stringMatching(/^[\w-]{43}$/)])
+      expect(rotatedBody.client_secret).not.toBe(createdBody.client_secret)
+      expect((await secret(app))!.split(" ")[1]).toBe(beforeRotate)
+
+      // One code per action: the rotation proof cannot revoke the old secret.
+      const reusedForRevoke = await write(admin, app, "/revoke-old", rotateProof)
+      expect([reusedForRevoke.status, (await reusedForRevoke.json()).code]).toEqual([409, "step_up_replayed"])
+
+      const noCodeRevoke = await write(admin, app, "/revoke-old", {})
+      expect([noCodeRevoke.status, (await noCodeRevoke.json()).code]).toEqual([403, "step_up_required"])
+
+      const revokeProof = await su.next()
+      const revoked = await write(admin, app, "/revoke-old", revokeProof)
+      expect([revoked.status, await revoked.json()]).toEqual([200, { ok: true }])
+      // Revoke drops the previous secret and keeps the rotated one: exactly one secret remains active.
+      expect((await secret(app))!.includes(" ")).toBe(false)
+      expect(await secret(app)).not.toBe(beforeRotate)
+    } finally {
+      await su?.cleanup()
+      if (ownerMember) await qa(`update member set role=$2 where id=$1`, [ownerMember.id, ownerMember.role]).catch(() => {})
+      await cli("ceiling", "noovoleum", savedCeiling).catch(() => {})
+    }
+  }, 90_000)
 })

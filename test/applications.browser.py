@@ -68,6 +68,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     for i, name in enumerate(("dispatch-console", "inventory-sync", "partner-portal", "reporting-export"))}
             writes = []
             pending_registration = []
+            register_probes = []
             flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409]}
             rotation_refreshes = []
             registry_pulls = []
@@ -151,10 +152,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         apps["partner-portal"]["agent_clients"][0]["disabled"] = True
                         return r.fulfill(json={"ok": True})
                     if app == "partner-portal/rotate-secret":
-                        assert method == "POST" and payload == {} and not apps["partner-portal"].get("rotation_pending")
+                        assert method == "POST" and not apps["partner-portal"].get("rotation_pending")
+                        if not payload.get("code"):
+                            return r.fulfill(status=403, json={"code": "step_up_required"})
+                        assert payload == {"method": "totp", "code": "000000"}, payload
                         apps["partner-portal"]["rotation_pending"] = True
                         flags["rotation_refresh_status"] = rotation_failure
                         return r.fulfill(json={"client_secret": rotated_placeholder})
+                    if app == "partner-portal/revoke-old":
+                        assert method == "POST"
+                        if not payload.get("code"):
+                            return r.fulfill(status=403, json={"code": "step_up_required"})
+                        assert payload == {"method": "totp", "code": "000000"}, payload
+                        # rotation_pending stays set: the read-only section below pins the two-secrets copy on a later visit.
+                        return r.fulfill(json={"ok": True})
                     if app == "partner-portal/pull":
                         assert method == "POST" and payload == {}
                         registry_pulls.append(payload)
@@ -197,8 +208,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(json={"etag": "fixture-etag"})
                     if flags["uncertain"]:
                         return r.fulfill(status=503, json={"error": "fixture_unavailable"})
-                    apps[app] = {"app": app, "client_id": "fixture-client-id", "disabled": False, **payload}
-                    result = {"app": app, "audience": payload["audience"], "client_id": "fixture-client-id", "client_secret": placeholder}
+                    if not payload.get("code"):
+                        # Held, not answered: the test asserts the in-flight guard before it lets the code prompt appear.
+                        register_probes.append(r)
+                        return
+                    assert payload.get("method") in ("totp", "email") and len(str(payload.get("code", ""))) == 6, payload
+                    fields = {k: v for k, v in payload.items() if k not in ("method", "code")}
+                    apps[app] = {"app": app, "client_id": "fixture-client-id", "disabled": False, **fields}
+                    result = {"app": app, "audience": fields["audience"], "client_id": "fixture-client-id", "client_secret": placeholder}
                     pending_registration.append((r, result))
                     return
                 if not authority["appRead"]:
@@ -648,8 +665,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.evaluate(reconnect)
             assert len(held_reads) == 1, "Reconnect must start an independent detail read before rotation"
             hold(credentials.get_by_role("button", name="Confirm", exact=True))
+            rotate_step_up = page.get_by_role("dialog", name="Rotate the secret for Partner Portal")
+            expect(rotate_step_up).to_be_visible()
+            shot("app-rotate-step-up", allow_animations=True)
+            rotate_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(rotate_step_up).to_have_count(0)
             expect(credentials.get_by_text(rotated_placeholder, exact=True)).to_be_visible()
-            assert writes[-1] == ("POST", "partner-portal/rotate-secret", {})
+            assert writes[-2] == ("POST", "partner-portal/rotate-secret", {}), writes[-2]
+            assert writes[-1] == ("POST", "partner-portal/rotate-secret", {"method": "totp", "code": "000000"}), writes[-1]
             held_reads[0].fulfill(status=403, json={"error": "fixture_late_read"})
             page.evaluate(reconnect)
             assert len(held_reads) == 1, "Reconnect started a detail read during the secret handoff"
@@ -662,7 +685,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             dismiss_toasts()
             credentials.get_by_role("button", name="Done", exact=True).click()
             expect(page.get_by_text(rotated_placeholder, exact=True)).to_have_count(0)
-            assert [action for _, action, _ in writes if action.endswith(('/rotate-secret', '/revoke-old'))] == ["partner-portal/rotate-secret"]
+            assert [action for _, action, _ in writes if action.endswith(('/rotate-secret', '/revoke-old'))] == ["partner-portal/rotate-secret", "partner-portal/rotate-secret"]
             if rotation_failure == 503:
                 warning = page.get_by_role("alert").filter(has_text="Could not refresh this application.")
                 expect(warning).to_be_visible()
@@ -679,6 +702,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.reload()
             assert rotation_refreshes == [rotation_failure]
             expect(credentials.get_by_role("button", name="Revoke previous secret", exact=True)).to_be_visible()
+            credentials.get_by_role("button", name="Revoke previous secret", exact=True).click()
+            revoke_confirm = credentials.get_by_role("group", name="Confirm credential change")
+            expect(revoke_confirm.get_by_text("Integrations still using it will stop authenticating.", exact=False)).to_be_visible()
+            hold(revoke_confirm.get_by_role("button", name="Confirm", exact=True))
+            revoke_step_up = page.get_by_role("dialog", name="Revoke the previous secret for Partner Portal")
+            expect(revoke_step_up).to_be_visible()
+            shot("app-revoke-step-up", allow_animations=True)
+            revoke_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(revoke_step_up).to_have_count(0)
+            expect(page.get_by_text("Previous secret revoked", exact=True)).to_be_visible()
+            assert writes[-2] == ("POST", "partner-portal/revoke-old", {}), writes[-2]
+            assert writes[-1] == ("POST", "partner-portal/revoke-old", {"method": "totp", "code": "000000"}), writes[-1]
+            dismiss_toasts()
             page.get_by_role("link", name="Redirect URIs", exact=True).click()
             edit = page.get_by_role("button", name="Edit redirect URIs", exact=True)
             expect(edit).to_be_visible()
@@ -871,11 +907,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page).to_have_url(registration_url)
             expect(page.get_by_text("Wait for registration to finish so you can copy the client secret.")).to_be_visible()
             assert page.evaluate("!window.dispatchEvent(new Event('beforeunload', { cancelable: true }))")
+            register_probes.pop().fulfill(status=403, json={"code": "step_up_required"})
+            register_step_up = page.get_by_role("dialog", name="Register sample-oauth")
+            expect(register_step_up).to_be_visible()
+            shot("register-step-up", allow_animations=True)
+            with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/apps/sample-oauth")):
+                register_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             route, result = pending_registration.pop()
             route.fulfill(status=201, json=result)
+            expect(register_step_up).to_have_count(0)
             expect(page.get_by_text("It won’t be shown again.", exact=True)).to_be_visible()
             expect(page.get_by_text(placeholder, exact=True)).to_be_visible()
-            assert writes[-1] == ("POST", "sample-oauth", {"audience": "https://api.onboarding.example", "redirects": ["https://sample.example/callback"]})
+            assert writes[-1] == ("POST", "sample-oauth", {"audience": "https://api.onboarding.example", "redirects": ["https://sample.example/callback"], "method": "totp", "code": "000000"})
             verify_copy(page.get_by_role("button", name="Copy client secret", exact=True), placeholder)
             shot("registered")
             page.get_by_role("link", name="Open client", exact=True).click()
@@ -989,7 +1032,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("design-playground")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (26 if theme == "light" else 25), writes  # +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects
+            assert len(writes) == (30 if theme == "light" else 29), writes  # +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +4: preflight on rotate/register, preflight+confirm on revoke-old
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

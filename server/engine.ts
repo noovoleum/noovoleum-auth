@@ -429,8 +429,9 @@ async function provisionAgentClient(c: Reader, user: string, app: string, audien
   return { client_id: id, name, redirects: rs }
 }
 
-/** Shared CLI/HTTP onboarding: caller holds revision lock; no partial resource/client/binding. */
-export async function provisionApp(c: Reader,user: string,app: string,b: Record<string,any>) {
+/** A create's body shape and current state, decided before step-up so a malformed or conflicting create spends no
+ *  code or attempt, and again under the write lock before any row is written (CONTRACT §8.1.2's rule for app writes). */
+async function provisionCheck(c: Reader, app: string, b: Record<string,any>) {
   if (!APP.test(app) || ["auth","system","platform"].includes(app)) return err(400,"invalid_app")
   const aud = safeURL(b.audience), rs = redirects(b.redirects ?? [])
   if (new URL(aud).origin === new URL(issuer).origin) return err(400,"invalid_audience")
@@ -440,6 +441,12 @@ export async function provisionApp(c: Reader,user: string,app: string,b: Record<
   if (resource?.disabled) return err(409,"resource_disabled")
   const source = b.registry_url == null ? null : String(b.registry_url)
   if (source) registryTarget(source)
+  return { aud, rs, source }
+}
+
+/** Shared CLI/HTTP onboarding: caller holds revision lock; no partial resource/client/binding. */
+export async function provisionApp(c: Reader,user: string,app: string,b: Record<string,any>) {
+  const { aud, rs, source } = await provisionCheck(c, app, b)
   const id = randomUUID(), secret = randomBytes(32).toString("base64url")
   await c.query(`insert into "oauthResource"(id,identifier,name,disabled,"dpopBoundAccessTokensRequired","policyVersion","createdAt","updatedAt") values($1,$2,$3,false,false,1,now(),now()) on conflict(identifier) do nothing`,[randomUUID(),aud,app])
   await c.query(`insert into "oauthClient"(id,"clientId","clientSecret","userId",name,"redirectUris","postLogoutRedirectUris",scopes,"clientCredentialsScopes","grantTypes","responseTypes","tokenEndpointAuthMethod","requirePKCE","skipConsent","enableEndSession",disabled,"createdAt","updatedAt")
@@ -522,6 +529,8 @@ const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((meth
   || (p[0] === "staff" && method === "PATCH" && p.length === 2)
   || (p[0] === "system" && method === "POST" && p.length === 2 && p[1] === "key-rotation-requests")
   || (p[0] === "apps" && method === "PATCH" && p.length === 2)
+  || (p[0] === "apps" && method === "POST" && (p.length === 2
+    || (p.length === 3 && ["rotate-secret", "revoke-old"].includes(p[2] ?? ""))))
 
 
 type TreeRow = { id: string; parent: string | null; deleted_at: Date | null }
@@ -870,8 +879,15 @@ export async function engine(r: Request) {
             return reply({ ok:true })
           })
         }
+        // Capability first (above), then the decision, then the code for the three client writes. A malformed or
+        // conflicting create and a read-only actor are refused before stepUp and never spend an attempt; rotate and
+        // revoke carry no body to validate. The session read for these shapes is the non-renewing one (stepUpRoute).
+        if (r.method === "POST" && !p[2]) await readSnapshot((c) => provisionCheck(c, app, b))
+        const stepped = r.method === "POST" && (!p[2] || ["rotate-secret", "revoke-old"].includes(p[2]!))
+        const verify = stepped ? await stepUp(s.userId,s.id,"auth:app:manage",b.method,b.code) : undefined
         return transaction(async (c) => {
           if (!await platform(s.userId,c,r.method==="GET")) return err(403,"forbidden")
+          if (verify) await verify(c)
           const a = (await c.query<{ client_id: string | null; audience: string }>(`select client_id,audience from acl_app where app=$1 for update`,[app])).rows[0]
           if (r.method === "POST" && !p[2]) {
             if (a) return err(409,"conflict")

@@ -86,6 +86,10 @@ const APP_DRAFT_REFUSALS = [
   "invalid_display_name", "invalid_scopes", "scope_policy_unset", "invalid_redirects",
   "unsafe_registry", "invalid_request", "not_found",
 ] as const
+/** A create's nameable refusals, taken over by the register form when the confirmation dialog's retry hits one. */
+const APP_CREATE_REFUSALS = [
+  "invalid_app", "invalid_url", "invalid_audience", "invalid_redirects", "unsafe_registry", "conflict", "resource_disabled",
+] as const
 
 type PatchOptions = {
   title: string
@@ -94,6 +98,9 @@ type PatchOptions = {
   onError?: (error: unknown) => void
 }
 type PatchApp = (body: Record<string, unknown>, options: PatchOptions) => Promise<boolean>
+type StepMeta = { title: string; description: string; onSuccess?: (result: Record<string, unknown>) => void }
+/** One engine POST that carries a step-up code: the plain call first, or the confirmation dialog when the server asks. */
+type PostApp = <A>(path: string, schema: Schema.Decoder<A>, meta: StepMeta) => Promise<{ result: A } | { stepUp: true }>
 
 function useAccessTokenTtl() {
   const meta = useAtomValue(metaAtom)
@@ -261,6 +268,18 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
       throw e
     }
   }, [app, cache])
+  const postApp: PostApp = useCallback(async (path, schema, meta) => {
+    try {
+      return { result: await request(schema, app, { method: "POST", body: "{}" }, path) }
+    } catch (e) {
+      if (e instanceof AppRequestError && e.status === 403 && e.code === "step_up_required") {
+        setStepUp({ title: meta.title, description: meta.description, url: engineUrl(app) + path, method: "POST", fields: {},
+          onSuccess: (result) => meta.onSuccess?.(result) })
+        return { stepUp: true }
+      }
+      throw e
+    }
+  }, [app])
   useEffect(() => {
     sections.current?.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "center" })
   }, [current, client?.app])
@@ -288,7 +307,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
         </div>
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]"><dt className="font-medium">API audience</dt><dd className="text-muted-foreground [overflow-wrap:anywhere]">{client.audience}</dd></div>
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]"><dt className="font-medium">Status</dt><dd className="text-muted-foreground">{client.disabled ? "Disabled" : "Enabled"}</dd></div>
-      </dl>}<ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} patchApp={patchApp} /></>}
+      </dl>}<ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} patchApp={patchApp} postApp={postApp} /></>}
   </>
 }
 
@@ -372,7 +391,7 @@ function OverviewEditForm({ client, locked, save, setError }: {
 
 type RunOutcome = void | typeof Rotation.Type | "step_up"
 
-function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchApp }: { section: "overview" | "oauth"; client: Client; canEdit: boolean; stale: boolean; pauseDetail: (paused: boolean) => void; patchApp: PatchApp }) {
+function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchApp, postApp }: { section: "overview" | "oauth"; client: Client; canEdit: boolean; stale: boolean; pauseDetail: (paused: boolean) => void; patchApp: PatchApp; postApp: PostApp }) {
   const cache = useQueryClient()
   const id = useId()
   const pending = useRef(false)
@@ -414,10 +433,23 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
     // Pause synchronously before cancelling so an online event cannot start another read.
     pauseDetail(true)
     await cache.cancelQueries({ queryKey: [...registryKey, client.app], exact: true })
-    return request(Rotation, client.app, { method: "POST", body: "{}" }, "/rotate-secret")
+    const out = await postApp("/rotate-secret", Rotation, {
+      title: `Rotate the secret for ${client.display_name ?? client.app}`,
+      description: "A confirmation code is needed to issue a new client secret. The previous secret stays valid until you revoke it.",
+      onSuccess: (result) => { if (typeof result.client_secret === "string") setSecret(result.client_secret) },
+    })
+    return "stepUp" in out ? "step_up" : out.result
   })
   const rotationPending = secret !== null || client.rotation_pending
-  const revoke = () => run(async () => { await request(Saved, client.app, { method: "POST", body: "{}" }, "/revoke-old"); toast.success("Previous secret revoked") })
+  const revoke = () => run(async () => {
+    const out = await postApp("/revoke-old", Saved, {
+      title: `Revoke the previous secret for ${client.display_name ?? client.app}`,
+      description: "A confirmation code is needed to revoke the previous client secret. Integrations still using it will stop authenticating.",
+      onSuccess: () => toast.success("Previous secret revoked"),
+    })
+    if ("stepUp" in out) return "step_up"
+    toast.success("Previous secret revoked")
+  })
   const scopes = client.scopes ?? []
   return <div className="space-y-6">
     {section === "oauth" && <section className="space-y-3 rounded-lg border p-4" aria-labelledby={`${id}-oauth`}>
@@ -946,6 +978,7 @@ export function RegisterApplication({ q }: { q: string }) {
   const id = useId()
   const pending = useRef(false)
   const [saving, setSaving] = useState(false)
+  const [stepUp, setStepUp] = useState<UserAction>()
   const isPending = useCallback(() => pending.current, [])
   const blockNavigation = useCallback(() => {
     if (!isPending()) return false
@@ -973,26 +1006,45 @@ export function RegisterApplication({ q }: { q: string }) {
     pending.current = true
     setSaving(true)
     setError(undefined)
-    try {
-      const result = await request(IssuedClient, app, { method: "POST", body: JSON.stringify({ audience, redirects }) })
+    const finish = (result: IssuedClient) => {
       if (result.app !== app || !result.client_id || !result.client_secret) throw new Error("Invalid registration response")
       setIssued(result)
       void cache.invalidateQueries({ queryKey: registryKey })
+    }
+    const refuse = (e: AppRequestError) => {
+      if (e.code === "invalid_audience") setError({ field: "audience", message: "Use an API audience on a different origin from the issuer." })
+      else setError({ message: appError(e, e.code === "resource_disabled" ? "This API resource is disabled." : e.status === 409 ? "An application already uses this app ID or API audience." : "Check the app ID, audience and redirect URIs.") })
+    }
+    let handedOff = false
+    try {
+      finish(await request(IssuedClient, app, { method: "POST", body: JSON.stringify({ audience, redirects }) }))
     } catch (e) {
-      if (e instanceof AppRequestError && [400, 401, 403, 409].includes(e.status)) {
-        if (e.code === "invalid_audience") setError({ field: "audience", message: "Use an API audience on a different origin from the issuer." })
-        else setError({ message: appError(e, e.code === "resource_disabled" ? "This API resource is disabled." : e.status === 409 ? "An application already uses this app ID or API audience." : "Check the app ID, audience and redirect URIs.") })
+      if (e instanceof AppRequestError && e.status === 403 && e.code === "step_up_required") {
+        // The create needs a code: the dialog retries this exact body and takes over any refusal it can name. The
+        // pending state stays on through the dialog so the blocker still guards the in-flight registration.
+        handedOff = true
+        setStepUp({ title: `Register ${app}`, description: "Creating a client and its secret needs a confirmation code.", url: engineUrl(app),
+          method: "POST", fields: { audience, redirects }, onSuccess: (result) => finish(result as IssuedClient),
+          back: (err) => {
+            const code = err.code ?? ""
+            if (!(err instanceof ApiError) || !(APP_CREATE_REFUSALS as readonly string[]).includes(code)) return false
+            refuse(new AppRequestError(err.status, code))
+            return true
+          } })
+      } else if (e instanceof AppRequestError && [400, 401, 403, 409].includes(e.status)) {
+        refuse(e)
       } else {
         setUncertain(app)
         void cache.invalidateQueries({ queryKey: registryKey })
       }
-    } finally { pending.current = false; setSaving(false) }
+    } finally { if (!handedOff) { pending.current = false; setSaving(false) } }
   }
   const description = (field: "app" | "audience" | "redirects") => ({
     "aria-invalid": error?.field === field,
     "aria-describedby": `${id}-${field}-help${error?.field === field ? ` ${id}-error` : ""}`,
   })
   return <>
+    {stepUp && <ConfirmUserAction action={stepUp} close={() => { pending.current = false; setSaving(false); setStepUp(undefined) }} refresh={() => cache.invalidateQueries({ queryKey: registryKey })} />}
     <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm"><ApplicationsBack q={q} /><ChevronRight className="size-3.5 text-muted-foreground" aria-hidden="true" /><span>{issued?.app ?? "Register"}</span></nav>
     {issued ? <>
       <PageHeader title="Application registered" description={issued.app} />
