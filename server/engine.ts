@@ -12,7 +12,7 @@ import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
 import { SSO_DOMAINS_KEY, normalizeSsoDomains, securitySettings, writeSsoDomains } from "./settings.ts"
-import { CONNECTION_ID, RESERVED_PROVIDER_IDS, completeOidcConfig, domainClaimable, linkCount, normalizeDomain, presentConnection, requestChallengeToken, ssoCapable, ssoReadable, strandedAccounts, verifyChallenge } from "./sso.ts"
+import { CONNECTION_ID, RESERVED_PROVIDER_IDS, beginLink, completeOidcConfig, configHash, domainClaimable, idpLinkRefusal, linkCount, normalizeDomain, presentConnection, readLinkState, requestChallengeToken, ssoCapable, ssoReadable, strandedAccounts, verifyChallenge, verifyLinkIdToken } from "./sso.ts"
 import { socialSignIn } from "./auth.ts"
 import { PNG } from "pngjs"
 import { z } from "zod"
@@ -32,6 +32,12 @@ const APP = /^[a-z][a-z0-9_-]{1,31}$/
 const PERM = /^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$/
 const err = (s: number, code: string): never => { throw new ManifestError(s, code) }
 const reply = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } })
+// §3 row 2 / §5: the signed-in link's own callback (a browser GET from the IdP) and where its outcome lands — the
+// console's Account security page, ?sso=linked or a refusal code. Nothing is echoed but that code.
+// The callback is served at `${origin}/v1/engine/...`: `issuer` carries the /api/auth base path (keys.ts), which
+// main.ts routes to Better Auth, not here.
+const LINK_CALLBACK = `${origin}/v1/engine/sso/link/callback`
+const linkReturn = (sso: string) => new Response(null, { status: 302, headers: { location: `${origin}/account/security?sso=${encodeURIComponent(sso)}`, "cache-control": "no-store" } })
 const appRevision = async (c: Reader, app: string) => String((await c.query(`select coalesce(max(revision),0)::text r from acl_change where app=$1`, [app])).rows[0].r)
 const boundedBody = async (r: Request) => {
   const reader = r.body?.getReader()
@@ -898,6 +904,110 @@ export async function engine(r: Request) {
               links: removed.map((r) => r.userId),
             })
             return reply({ ok: true, links: removed.length })
+          })
+        }
+        return err(404, "not_found")
+      }
+      if (p[0] === "sso" && p[1] === "link") {
+        // §3 row 2 / §5: the signed-in user links an existing account to a verified connection (OIDC only this phase).
+        // Nothing is discovered here: the authorization URL comes from the stored config the connection created.
+        if (p.length === 2 && r.method === "POST") {
+          if (Object.keys(b).some((k) => k !== "providerId")) return err(400, "invalid_request")
+          if (typeof b.providerId !== "string" || !CONNECTION_ID.test(b.providerId)) return err(400, "invalid_request")
+          const providerId = b.providerId
+          const row = (await pool.query<{ oidcConfig: string | null; domainVerified: boolean }>(
+            `select "oidcConfig", "domainVerified" from "ssoProvider" where "providerId"=$1`, [providerId])).rows[0]
+          // §3: a missing connection, or one whose domain nobody has proved yet, signs nobody in and links nobody.
+          if (!row?.oidcConfig || row.domainVerified !== true) return err(404, "not_found")
+          let parsed: unknown
+          try { parsed = JSON.parse(row.oidcConfig) } catch { return err(409, "sso_provider_changed") }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return err(409, "sso_provider_changed")
+          const cfg = parsed as Record<string, unknown>
+          if (typeof cfg.authorizationEndpoint !== "string" || typeof cfg.clientId !== "string") return err(409, "sso_provider_changed")
+          let authorize: URL
+          try { authorize = new URL(cfg.authorizationEndpoint) } catch { return err(409, "sso_provider_changed") }
+          const link = beginLink((await auth.$context).secret, { providerId, userId: s.userId, sessionId: s.id, cfgHash: configHash(row.oidcConfig) })
+          authorize.searchParams.set("response_type", "code")
+          authorize.searchParams.set("client_id", cfg.clientId)
+          authorize.searchParams.set("redirect_uri", LINK_CALLBACK)
+          authorize.searchParams.set("scope", "openid email profile")
+          authorize.searchParams.set("state", link.state)
+          authorize.searchParams.set("nonce", link.nonce)
+          authorize.searchParams.set("code_challenge", link.challenge)
+          authorize.searchParams.set("code_challenge_method", "S256")
+          return reply({ authorizeUrl: authorize.toString() })
+        }
+        if (p.length === 3 && p[2] === "callback" && r.method === "GET") {
+          // The IdP's own refusal (error/error_description) becomes one of our codes; the description is dropped.
+          if (u.searchParams.has("error")) return linkReturn(idpLinkRefusal(u.searchParams.get("error")))
+          const secret = (await auth.$context).secret
+          const state = readLinkState(secret, u.searchParams.get("state"))
+          if (!state.ok) return linkReturn(state.code)
+          const link = state.payload
+          // §3 row 2 / §5: the callback belongs to the session that started the link. Absent = the engine's 401;
+          // a switched or ended session writes nothing.
+          const { active: live } = await auth.api.noovLiveSession({ headers: r.headers })
+          if (!live) return err(401, "unauthorized")
+          if (live.user.id !== link.userId || live.session.id !== link.sessionId) return linkReturn("session_changed")
+          const code = u.searchParams.get("code")
+          if (!code) return linkReturn("missing_code")
+          // §5: the same stored config the authorization was built against; a changed or deleted connection stops here.
+          const row = (await pool.query<{ oidcConfig: string | null }>(
+            `select "oidcConfig" from "ssoProvider" where "providerId"=$1`, [link.providerId])).rows[0]
+          if (!row?.oidcConfig || configHash(row.oidcConfig) !== link.cfgHash) return linkReturn("sso_provider_changed")
+          let parsed: unknown
+          try { parsed = JSON.parse(row.oidcConfig) } catch { return linkReturn("sso_provider_changed") }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return linkReturn("sso_provider_changed")
+          const { tokenEndpoint, clientId, clientSecret, issuer: expectedIssuer, jwksEndpoint } = parsed as Record<string, unknown>
+          if (typeof tokenEndpoint !== "string" || !tokenEndpoint || typeof clientId !== "string" || !clientId
+            || typeof clientSecret !== "string" || !clientSecret || typeof expectedIssuer !== "string" || !expectedIssuer
+            || typeof jwksEndpoint !== "string" || !jwksEndpoint) return linkReturn("sso_provider_changed")
+          // §3: code exchange (form POST, PKCE verifier, same redirect_uri as the authorization; JSON or form answer).
+          let tokens: Record<string, unknown> | null = null
+          try {
+            const res = await fetch(tokenEndpoint, {
+              method: "POST",
+              headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+              body: new URLSearchParams({
+                grant_type: "authorization_code", code, redirect_uri: LINK_CALLBACK, client_id: clientId,
+                client_secret: clientSecret, code_verifier: link.verifier,
+              }),
+              signal: AbortSignal.timeout(10_000),
+            })
+            if (res.ok) {
+              const text = await res.text()
+              let body: unknown
+              try { body = JSON.parse(text) } catch { body = Object.fromEntries(new URLSearchParams(text)) }
+              if (body && typeof body === "object" && !Array.isArray(body)) tokens = body as Record<string, unknown>
+            }
+          } catch { tokens = null }
+          if (!tokens) return linkReturn("token_exchange_failed")
+          if (typeof tokens.id_token !== "string" || !tokens.id_token) return linkReturn("id_token_invalid")
+          // §3: signature, issuer, audience, expiry and nonce are verified against the stored JWKS and config before any
+          // claim is read. Then OUR OWN read of the address (never trustEmailVerified): it must be this account's
+          // address, case-insensitively, and the IdP must assert it verified — otherwise email_not_verified.
+          const claims = await verifyLinkIdToken({ jwksEndpoint, issuer: expectedIssuer, clientId, idToken: tokens.id_token, nonce: link.nonce })
+          if (!claims) return linkReturn("id_token_invalid")
+          const sub = claims.sub
+          if (typeof sub !== "string" || !sub) return linkReturn("id_token_invalid")
+          if (typeof claims.email !== "string" || claims.email.toLowerCase() !== live.user.email.toLowerCase() || claims.email_verified !== true)
+            return linkReturn("email_not_verified")
+          // §5: bind under the connection's lock in one transaction — lock order acl_revision (transaction) then the row,
+          // the sign-in callbacks' own no-op update; compare against the config the link was prepared for; then the
+          // link row and its audit row commit together.
+          return transaction(async (c) => {
+            const locked = (await c.query<{ organizationId: string; oidcConfig: string | null }>(
+              `update "ssoProvider" set "providerId"=$1 where "providerId"=$1 returning *`, [link.providerId])).rows[0]
+            if (!locked?.oidcConfig || configHash(locked.oidcConfig) !== link.cfgHash) return linkReturn("sso_provider_changed")
+            const existing = (await c.query<{ userId: string }>(
+              `select "userId" from account where "providerId"=$1 and "accountId"=$2`, [link.providerId, sub])).rows[0]
+            if (existing) return existing.userId === live.user.id ? linkReturn("linked") : linkReturn("account_taken")
+            await c.query(
+              `insert into account (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") values ($1,$2,$3,$4,now(),now())`,
+              [randomUUID(), sub, link.providerId, live.user.id])
+            await writeAudit(c, `user:${live.user.id}`, "sso.connection.linked",
+              { providerId: link.providerId, organizationId: locked.organizationId, accountSubject: sub })
+            return linkReturn("linked")
           })
         }
         return err(404, "not_found")
