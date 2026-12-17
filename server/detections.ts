@@ -29,6 +29,8 @@ const DEDUP_WINDOW = "10 minutes"
 const BURST_WINDOW = "5 minutes"
 const BURST_THRESHOLD = 6
 const SCAN_LIMIT = 200
+/** Per-subject candidate cap for the window scans: bounds a single flooding org/user without hiding other subjects. */
+const EVENT_LIMIT = 50
 const SINK_LAG_SECONDS = 10 * 60
 /** APPROVALS §8.3 keeps hot spool rows for a lagging sink up to 7 days or 2 GiB and has the watchdog alert at 50 %. */
 const RETENTION_BYTES = 2 * 1024 ** 3
@@ -93,11 +95,23 @@ async function failedSigninBursts(c: pg.PoolClient, secret: string) {
   })
 }
 
-/** A `platform_*` role the staff member did not hold before. Removals and tenant roles are not grants. */
+/** A `platform_*` role the staff member did not hold before. Removals and tenant roles are not grants. Every in-window
+ *  update is a candidate (EVENT_LIMIT per user, users capped most-recent-first by SCAN_LIMIT) - never a global row cap
+ *  (that keeps the OLDEST rows and drops the newest, the 2026-12-15..17 hosted-shard silence) and never only the
+ *  newest update per user (a follow-up tenant-role update in the window would hide the grant that precedes it). */
 async function platformRoleGrants(c: pg.PoolClient) {
   const { rows } = await c.query<{ data: Record<string, unknown> }>(
-    `select data from event_outbox where type='platform.staff.roles_updated'
-      and at >= clock_timestamp() - $1::interval order by at, event_id limit $2`, [DEDUP_WINDOW, SCAN_LIMIT])
+    `with windowed as (
+       select data, at, event_id from event_outbox where type='platform.staff.roles_updated'
+         and data->>'user_id' is not null and at >= clock_timestamp() - $1::interval
+     ), users as (
+       select data->>'user_id' uid from windowed group by 1 order by max(at) desc limit $2
+     )
+     select w.data from users u
+     join lateral (
+       select data, at, event_id from windowed w where w.data->>'user_id' = u.uid
+       order by at, event_id limit $3
+     ) w on true`, [DEDUP_WINDOW, SCAN_LIMIT, EVENT_LIMIT])
   return rows.flatMap(({ data }) => {
     const userId = typeof data.user_id === "string" ? data.user_id : undefined
     const orgId = typeof data.org_id === "string" ? data.org_id : undefined
@@ -109,21 +123,35 @@ async function platformRoleGrants(c: pg.PoolClient) {
   })
 }
 
-/** Permissions the previous ceiling event for the same org did not have. The first known ceiling is the baseline. */
+/** Permissions the previous ceiling event for the same org did not have. The first known ceiling is the baseline; the
+ *  predecessor is looked up in the FULL history (it may be older than the dedup window). Every in-window event is a
+ *  candidate (EVENT_LIMIT per org, orgs capped most-recent-first by SCAN_LIMIT) - never a global row cap (that keeps
+ *  the OLDEST rows and drops the newest, the 2026-12-15..17 hosted-shard silence) and never only the newest event per
+ *  org (a narrowing after a widening in the window would hide the widening that precedes it). */
 async function widenedCeilings(c: pg.PoolClient) {
-  const { rows } = await c.query<{ event_id: string; at: string; subject: string; data: Record<string, unknown> }>(
-    `select event_id::text, at, subject, data from event_outbox where type='org.ceiling.updated'
-      and at >= clock_timestamp() - $1::interval order by at, event_id limit $2`, [DEDUP_WINDOW, SCAN_LIMIT])
+  const { rows } = await c.query<{ data: Record<string, unknown>; previous: Record<string, unknown> }>(
+    `with windowed as (
+       select subject, data, at, event_id from event_outbox where type='org.ceiling.updated'
+         and at >= clock_timestamp() - $1::interval
+     ), subjects as (
+       select subject from windowed group by subject order by max(at) desc limit $2
+     )
+     select candidate.data, previous.data previous
+     from subjects s
+     join lateral (
+       select data, at, event_id from windowed w where w.subject = s.subject
+       order by at, event_id limit $3
+     ) candidate on true
+     join lateral (
+       select data from event_outbox p where p.type = 'org.ceiling.updated' and p.subject = s.subject
+         and (p.at < candidate.at or (p.at = candidate.at and p.event_id < candidate.event_id))
+       order by at desc, event_id desc limit 1
+     ) previous on true`, [DEDUP_WINDOW, SCAN_LIMIT, EVENT_LIMIT])
   const out: DetectionInput[] = []
   for (const row of rows) {
     const orgId = typeof row.data.org_id === "string" ? row.data.org_id : undefined
     if (!orgId) continue
-    const previous = await c.query<{ data: Record<string, unknown> }>(
-      `select data from event_outbox where type='org.ceiling.updated' and subject=$1
-        and (at < $2::timestamptz or (at = $2::timestamptz and event_id < $3::uuid))
-        order by at desc, event_id desc limit 1`, [row.subject, row.at, row.event_id])
-    if (!previous.rowCount) continue
-    const before = new Set(actions(previous.rows[0]!.data.permissions))
+    const before = new Set(actions(row.previous.permissions))
     const added = [...new Set(actions(row.data.permissions).filter((action) => !before.has(action)))].sort()
     if (added.length) out.push({ detection: "ceiling_widened", detectionKey: orgId, orgId, added })
   }

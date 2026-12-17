@@ -227,7 +227,7 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
   </form>
 }
 export type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: React.ReactNode; session?: boolean
-  onSuccess?: (result: { id?: string }) => void
+  onSuccess?: (result: { ok?: boolean; id?: string; [key: string]: unknown }) => void
   /** Takes over a refusal (returns true): the confirmation closes without showing it. */
   back?: (error: Error & { code?: string }) => boolean }
 const FIELD_ERRORS = ["invalid_email", "invalid_name", "email_taken"]
@@ -302,7 +302,8 @@ export function ConfirmUserAction({ action, close, refresh, refreshConflict, blo
       .catch((e: Error & { code?: string }) => { if (action.back?.(e)) { close(); return null } throw e })
     if (!result) return
     await refresh()
-    if (!result.ok) setError("Some sessions could not be ended. Check the current state before retrying.")
+    // The bulk session-end response reports partial failure; an action that returns its own body says nothing about `ok`.
+    if (result.ok === false) setError("Some sessions could not be ended. Check the current state before retrying.")
     else { close(); action.onSuccess?.(result) }
   })
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
