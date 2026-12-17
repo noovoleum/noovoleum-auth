@@ -125,6 +125,10 @@ export async function migrate(backfillAudit = false) {
     -- one domain per connection, and domains compare case-insensitively because our endpoints store them lowercase.
     create unique index if not exists sso_provider_one_per_org on "ssoProvider"("organizationId") where "organizationId" is not null;
     create unique index if not exists sso_provider_one_per_domain on "ssoProvider"(lower("domain"));
+    -- The challenge token column is ours (the plugin's schema carries domainVerified only); without it the
+    -- challenge/verify routes have nothing to write (found by the f-sso proof lane).
+    alter table "ssoProvider" add column if not exists "domainVerified" boolean;
+    alter table "ssoProvider" add column if not exists "domainVerificationToken" text not null default '';
     create table if not exists noov_platform (one boolean primary key default true check (one), org_id text not null unique);
     create table if not exists noov_schema_version (one boolean primary key default true check (one), version integer not null, updated_at timestamptz not null default now());
     insert into noov_schema_version (one, version) values (true, ${MIGRATION_VERSION})
@@ -440,8 +444,11 @@ export async function migrate(backfillAudit = false) {
     await client.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin])
     for (const p of PLATFORM_ROLES.platform_owner!) await client.query(`insert into acl_permission(app,resource,action) values('auth',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
     // SSO §5: connection capabilities are grantable to organization roles through the role editor, inside the org
-    // ceiling, and held by no role by default (owner decision 2's fail-closed shape).
-    for (const p of ["sso:connection:read", "sso:connection:manage"]) await client.query(`insert into acl_permission(app,resource,action) values('auth',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
+    // ceiling, and held by no role by default (owner decision 2's fail-closed shape). They live under their own 'sso'
+    // app because orgAccess resolves effective permissions by app prefix — under 'auth' they would never reach an
+    // org role (found by the f-sso proof lane).
+    await client.query(`insert into acl_app(app,audience) values('sso',$1) on conflict(app) do nothing`, [`${new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin}/sso`])
+    for (const p of ["sso:connection:read", "sso:connection:manage"]) await client.query(`insert into acl_permission(app,resource,action) values('sso',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
     // §3.4 org tree columns (Better Auth additionalFields, input: false): DB defaults + backfill for pre-existing rows.
     await client.query(`alter table organization alter column kind set default 'partner', alter column status set default 'active'`)
     await client.query(`update organization set kind = 'partner' where kind is null`)
