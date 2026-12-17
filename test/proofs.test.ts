@@ -13033,6 +13033,12 @@ describe("apps step-up: client create, secret rotation and revoke-old", () => {
       // Revoke drops the previous secret and keeps the rotated one: exactly one secret remains active.
       expect((await secret(app))!.includes(" ")).toBe(false)
       expect(await secret(app)).not.toBe(beforeRotate)
+
+      // Extra path segments are not engine routes: refused without spending a code or touching the client,
+      // and the session read for the refused shape must not be the step-up action's non-renewing contract.
+      const extra = await write(admin, app, "/rotate-secret/extra", {})
+      expect([extra.status, (await extra.json()).code]).toEqual([404, "not_found"])
+      expect((await secret(app))!.includes(" ")).toBe(false)
     } finally {
       await su?.cleanup()
       if (ownerMember) await qa(`update member set role=$2 where id=$1`, [ownerMember.id, ownerMember.role]).catch(() => {})

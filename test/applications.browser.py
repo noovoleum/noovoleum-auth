@@ -164,7 +164,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         if not payload.get("code"):
                             return r.fulfill(status=403, json={"code": "step_up_required"})
                         assert payload == {"method": "totp", "code": "000000"}, payload
-                        # rotation_pending stays set: the read-only section below pins the two-secrets copy on a later visit.
+                        # The revoke leaves one valid secret: a refreshed view must drop the pending-rotation copy.
+                        apps["partner-portal"]["rotation_pending"] = False
                         return r.fulfill(json={"ok": True})
                     if app == "partner-portal/pull":
                         assert method == "POST" and payload == {}
@@ -714,6 +715,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Previous secret revoked", exact=True)).to_be_visible()
             assert writes[-2] == ("POST", "partner-portal/revoke-old", {}), writes[-2]
             assert writes[-1] == ("POST", "partner-portal/revoke-old", {"method": "totp", "code": "000000"}), writes[-1]
+            # The refresh after the revoke must land: one valid secret left, so the pending-rotation copy is gone.
+            expect(credentials.get_by_text("No rotation in progress.", exact=True)).to_be_visible()
             dismiss_toasts()
             page.get_by_role("link", name="Redirect URIs", exact=True).click()
             edit = page.get_by_role("button", name="Edit redirect URIs", exact=True)
@@ -988,6 +991,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_label("Organization name", exact=True)).to_be_visible()
             page.unroute("**/v1/engine/orgs?*", empty_orgs)
             authority.update(platformOwner=False, appManage=False)
+            # Fresh pending rotation for the read-only visit: its two-secrets copy must come from current state.
+            apps["partner-portal"]["rotation_pending"] = True
             page.goto(origin + "/applications")
             expect(partner).to_be_visible()
             expect(page.get_by_role("link", name="Register application", exact=True)).to_have_count(0)

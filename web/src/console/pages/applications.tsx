@@ -307,7 +307,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
         </div>
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]"><dt className="font-medium">API audience</dt><dd className="text-muted-foreground [overflow-wrap:anywhere]">{client.audience}</dd></div>
         <div className="grid gap-2 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]"><dt className="font-medium">Status</dt><dd className="text-muted-foreground">{client.disabled ? "Disabled" : "Enabled"}</dd></div>
-      </dl>}<ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} patchApp={patchApp} postApp={postApp} /></>}
+      </dl>}<ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} patchApp={patchApp} postApp={postApp} steppingUp={stepUp !== undefined} /></>}
   </>
 }
 
@@ -391,7 +391,7 @@ function OverviewEditForm({ client, locked, save, setError }: {
 
 type RunOutcome = void | typeof Rotation.Type | "step_up"
 
-function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchApp, postApp }: { section: "overview" | "oauth"; client: Client; canEdit: boolean; stale: boolean; pauseDetail: (paused: boolean) => void; patchApp: PatchApp; postApp: PostApp }) {
+function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchApp, postApp, steppingUp }: { section: "overview" | "oauth"; client: Client; canEdit: boolean; stale: boolean; pauseDetail: (paused: boolean) => void; patchApp: PatchApp; postApp: PostApp; steppingUp: boolean }) {
   const cache = useQueryClient()
   const id = useId()
   const pending = useRef(false)
@@ -400,7 +400,9 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
   const [iconRevision, setIconRevision] = useState(0)
   const [error, setError] = useState("")
   const [confirm, setConfirm] = useState<"disable" | "rotate" | "revoke" | null>(null)
-  const block = useCallback(() => pending.current || secret !== null, [secret])
+  // The navigation guard also covers a live step-up dialog: from its open through the confirmed POST until the issued
+  // secret is stored (cancel releases it), so navigation can never unmount the one-time handoff target.
+  const block = useCallback(() => pending.current || steppingUp || secret !== null, [steppingUp, secret])
   useBlocker({ shouldBlockFn: block, enableBeforeUnload: block })
   const locked = busy || stale || secret !== null
   async function run(work?: () => Promise<RunOutcome>) {

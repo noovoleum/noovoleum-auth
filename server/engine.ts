@@ -883,7 +883,7 @@ export async function engine(r: Request) {
         // conflicting create and a read-only actor are refused before stepUp and never spend an attempt; rotate and
         // revoke carry no body to validate. The session read for these shapes is the non-renewing one (stepUpRoute).
         if (r.method === "POST" && !p[2]) await readSnapshot((c) => provisionCheck(c, app, b))
-        const stepped = r.method === "POST" && (!p[2] || ["rotate-secret", "revoke-old"].includes(p[2]!))
+        const stepped = r.method === "POST" && (p.length === 2 || (p.length === 3 && ["rotate-secret", "revoke-old"].includes(p[2]!)))
         const verify = stepped ? await stepUp(s.userId,s.id,"auth:app:manage",b.method,b.code) : undefined
         return transaction(async (c) => {
           if (!await platform(s.userId,c,r.method==="GET")) return err(403,"forbidden")
@@ -895,7 +895,7 @@ export async function engine(r: Request) {
           }
           if (!a) return err(404,"not_found")
           if (r.method === "GET" && !p[2]) return reply({ ...(await withRegistryDiff(c,(await c.query(`select ${appFields} from ${appJoin} where a.app=$1`,[app])).rows[0])), agent_clients: await agentClients(c,app) })
-          if (r.method === "POST" && ["rotate-secret","revoke-old"].includes(p[2]!)) {
+          if (r.method === "POST" && p.length === 3 && ["rotate-secret","revoke-old"].includes(p[2]!)) {
             const row = (await c.query(`select "clientSecret" secret from "oauthClient" where "clientId"=$1 for update`,[a.client_id])).rows[0]
             const current = row.secret.split(" ")[0]
             if (p[2] === "rotate-secret" && row.secret.includes(" ")) return err(409,"rotation_pending")
