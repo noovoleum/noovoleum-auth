@@ -1,5 +1,6 @@
 name: CI
-# workflow_dispatch: manual re-fire so a stalled PR can get the full gate without a no-op push.
+# workflow_dispatch: manual re-fire (stalled pull_request delivery). Its runs are NOT PR-rollup-eligible:
+# read them via the workflow-runs API for the head SHA (gh run list --commit <sha>).
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
