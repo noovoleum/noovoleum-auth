@@ -30,7 +30,7 @@ def check_workflows(ci, dev, prod):
     # Whole lines at the mapping's indent (not a key shape): a quoted key, trailing comment or inline value is still seen.
     on_keys = lambda t: re.findall(r'(?m)^  (\S.*)$', t[t.index('\non:\n'):].partition('\npermissions:')[0])
     job_ids = lambda t: re.findall(r'(?m)^  (\S.*)$', t[t.index('\njobs:\n') + 7:])
-    assert on_keys(ci) == ['pull_request:', 'workflow_call:'] and on_keys(dev) == ['push:', 'workflow_dispatch:'] and on_keys(prod) == ['workflow_dispatch:']
+    assert on_keys(ci) == ['pull_request:', 'workflow_call:', 'workflow_dispatch:'] and on_keys(dev) == ['push:', 'workflow_dispatch:'] and on_keys(prod) == ['workflow_dispatch:']
     assert 'id-token' not in ci and 'write-all' not in ci and 'secrets' not in ci.lower()  # any spelling: secrets.X, SECRETS.X, secrets['X']
     assert ci.count('\npermissions:\n  contents: read\n') == 1 and ci.count('permissions:') == 1  # no job-level grants
     assert job_ids(ci) == ['consumers:', 'server-web:', 'server-proofs:', 'container:', 'hygiene:']
@@ -85,7 +85,7 @@ def check_workflows(ci, dev, prod):
     assert 'ACTIONS_ID_TOKEN_REQUEST_TOKEN' in prod and 'ACTIONS_ID_TOKEN_REQUEST_URL' in prod
     assert 'aws sts assume-role-with-web-identity' in prod
     assert 'branches: [main]' in dev
-    assert 'branches: [main]' not in ci and 'workflow_dispatch:' not in ci
+    assert 'branches: [main]' not in ci and '  workflow_dispatch:' in ci  # manual re-fire for stalled pull_request delivery (2026-12-17 incident)
     assert '  workflow_dispatch:' in prod and 'branches:' not in prod
     assert 'needs: [publish]' in dev
     assert 'if: (github.event_name == \'push\' || github.event_name == \'workflow_dispatch\')' in dev
