@@ -119,6 +119,12 @@ const valueRules: Record<string, ValueRule> = {
   detection: text,
   detection_key: text,
   lag_seconds: count,
+  provider_id: text,
+  domain: text,
+  previous_domain: text,
+  domain_verified: bool,
+  secret_rotated: bool,
+  links: textList,
   type_set: bool,
   class_set: bool,
   subject_set: bool,
@@ -163,6 +169,11 @@ const auditEventRules: Record<string, EventRule> = {
   "audit.pii_erased": { values: { rows: count, audit_ids: textList, truncated: bool } },
   "audit.split": { required: ["rows"] },
   "sink.reconciled": { required: ["sink", "epoch", "first_seq", "last_seq"] },
+  "sso.connection.created": { required: ["provider_id", "org_id", "domain", "issuer"] },
+  "sso.connection.updated": { required: ["provider_id", "org_id", "domain", "secret_rotated"] },
+  "sso.connection.challenge": { required: ["provider_id", "domain"] },
+  "sso.connection.verified": { required: ["provider_id", "domain"] },
+  "sso.connection.deleted": { required: ["provider_id", "org_id", "domain"], values: { links: textList } },
   "auth.login.failed": {},
   "security.alert": { required: ["detection", "detection_key"] },
 }
@@ -250,6 +261,7 @@ const topLevelKey: Record<string, string> = {
   previousParentId: "previous_parent_id", actionSet: "action_set", actorSet: "actor_set", qSet: "q_set",
   firstSeq: "first_seq", lastSeq: "last_seq", detectionKey: "detection_key", lagSeconds: "lag_seconds",
   typeSet: "type_set", classSet: "class_set", subjectSet: "subject_set",
+  providerId: "provider_id", previousDomain: "previous_domain", domainVerified: "domain_verified", secretRotated: "secret_rotated",
 }
 const snakeData = (detail: Record<string, unknown>) => Object.fromEntries(Object.entries(detail).map(([key, value]) => [topLevelKey[key] ?? key, value]))
 

@@ -120,6 +120,11 @@ export async function migrate(backfillAudit = false) {
     alter table acl_app add column if not exists icon_png bytea;
     alter table acl_app add column if not exists custom_permissions jsonb;
     create table if not exists acl_tombstone (app text not null references acl_app, permission text not null, primary key (app, permission));
+    -- SSO §2: the connection table itself is Better Auth's (runMigrations creates it from the mounted sso plugin,
+    -- before this block, with providerId unique). These are the house constraints: one connection per organization,
+    -- one domain per connection, and domains compare case-insensitively because our endpoints store them lowercase.
+    create unique index if not exists sso_provider_one_per_org on "ssoProvider"("organizationId") where "organizationId" is not null;
+    create unique index if not exists sso_provider_one_per_domain on "ssoProvider"(lower("domain"));
     create table if not exists noov_platform (one boolean primary key default true check (one), org_id text not null unique);
     create table if not exists noov_schema_version (one boolean primary key default true check (one), version integer not null, updated_at timestamptz not null default now());
     insert into noov_schema_version (one, version) values (true, ${MIGRATION_VERSION})
@@ -434,6 +439,9 @@ export async function migrate(backfillAudit = false) {
   // System-owned capabilities are code-defined, never an application-supplied manifest.
     await client.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin])
     for (const p of PLATFORM_ROLES.platform_owner!) await client.query(`insert into acl_permission(app,resource,action) values('auth',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
+    // SSO §5: connection capabilities are grantable to organization roles through the role editor, inside the org
+    // ceiling, and held by no role by default (owner decision 2's fail-closed shape).
+    for (const p of ["sso:connection:read", "sso:connection:manage"]) await client.query(`insert into acl_permission(app,resource,action) values('auth',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
     // §3.4 org tree columns (Better Auth additionalFields, input: false): DB defaults + backfill for pre-existing rows.
     await client.query(`alter table organization alter column kind set default 'partner', alter column status set default 'active'`)
     await client.query(`update organization set kind = 'partner' where kind is null`)
@@ -456,6 +464,7 @@ const AUDITED: Record<string, "privileged" | "open"> = {
   oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", key_rotation_request: "privileged", noov_platform: "privileged",
   acl_template: "privileged", acl_attachment: "privileged", auth_settings: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged", acl_registry: "privileged",
+  ssoProvider: "privileged",
   passkey: "open",
 }
 const AUDIT_TRIGGERS = `
@@ -538,6 +547,10 @@ const AUDIT_TRIGGERS = `
   declare j jsonb; rid text; audit_id bigint; subj text; opath text[]; orgref text;
   declare ctype text; csubject text; cdata jsonb; perms jsonb; otype text; odata jsonb; op text;
   begin
+    -- SSO §5: the sign-in callbacks serialize on the connection row with an UPDATE that sets one column to the value
+    -- it already holds. An update that leaves the row exactly as it was is a lock: no audit row, and not refused when
+    -- unattributed (a sign-in callback carries no actor until it has a session). A real change is audited as before.
+    if TG_TABLE_NAME = 'ssoProvider' and TG_OP = 'UPDATE' and to_jsonb(OLD) = to_jsonb(NEW) then return null; end if;
     if a = '' and TG_ARGV[0] = 'privileged' then raise exception 'unattributed write to %', TG_TABLE_NAME; end if;
     j := case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end;
     rid := coalesce(j->>'id', j->>'approval_id', j->>'subject', j->>'org_id', j->>'app', j->>'kid');
