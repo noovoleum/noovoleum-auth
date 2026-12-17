@@ -91,6 +91,8 @@ const fields = {
   "sso.connection.challenge": { providerId: id, domain: identifier },
   "sso.connection.verified": { providerId: id, domain: identifier },
   "sso.connection.deleted": { providerId: id, organizationId: id, domain: identifier, links: idList },
+  // §3 row 2: the signed-in link binds an account row; the subject is opaque and may be any bounded safe text.
+  "sso.connection.linked": { providerId: id, organizationId: id, accountSubject: text },
   "auth.login.failed": { userId: id },
   "security.alert": { detection: identifier, detectionKey: identifier, userId: id, orgId: id, sink: identifier, epoch: identifier,
     lagSeconds: count, firstSeq: count, lastSeq: count, rows: count, added: list },

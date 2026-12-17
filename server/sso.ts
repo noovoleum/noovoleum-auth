@@ -2,8 +2,10 @@
 // /v1/engine/sso/connections routes. The route bodies live in engine.ts's dispatcher so capability, step-up,
 // the connection lock and the audit row stay in one visible order with every other engine action.
 import { resolveTxt } from "node:dns/promises"
-import { randomBytes } from "node:crypto"
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { domainToASCII } from "node:url"
+import { createRemoteJWKSet, decodeJwt } from "jose"
+import { verifyProviderIdToken } from "@better-auth/core/oauth2"
 import { chains, orgAccess, platformCapability } from "./acl.ts"
 import { effectiveSsoDomains } from "./settings.ts"
 import type { Reader } from "./db.ts"
@@ -124,4 +126,57 @@ export function presentConnection(row: Record<string, any>, links: number) {
 
 export async function linkCount(c: Reader, providerId: string): Promise<number> {
   return Number((await c.query<{ n: string }>(`select count(*) n from account where "providerId"=$1`, [providerId])).rows[0]?.n ?? 0)
+}
+
+// ---- §3 row 2 / §5: the signed-in link flow -----------------------------------------------------------------------
+// The IdP round trip has no row of ours to resume from, so the state is a self-contained HMAC carrier binding the
+// callback to this session, this user and the exact stored config the authorization was built against.
+export type LinkState = { v: 1; providerId: string; userId: string; sessionId: string; cfgHash: string; verifier: string; nonce: string; at: number }
+const LINK_STATE_TTL_MS = 10 * 60_000
+/** §5: sha256 of the stored oidcConfig text as stored, so any edit of the connection changes what a pending link expects. */
+export const configHash = (oidcConfig: string) => createHash("sha256").update(oidcConfig).digest("hex")
+export function beginLink(secret: string, input: { providerId: string; userId: string; sessionId: string; cfgHash: string }, now = Date.now()) {
+  const verifier = randomBytes(32).toString("base64url")
+  const nonce = randomBytes(32).toString("base64url")
+  const payload: LinkState = { v: 1, ...input, verifier, nonce, at: now }
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url")
+  return {
+    state: `${body}.${createHmac("sha256", secret).update(body).digest("base64url")}`,
+    nonce, verifier, challenge: createHash("sha256").update(verifier).digest("base64url"),
+  }
+}
+export function readLinkState(secret: string, raw: string | null, now = Date.now()): { ok: true; payload: LinkState } | { ok: false; code: "invalid_state" | "expired_state" } {
+  const [body, sig, extra] = (raw ?? "").split(".")
+  if (!body || !sig || extra !== undefined) return { ok: false, code: "invalid_state" }
+  const want = createHmac("sha256", secret).update(body).digest("base64url")
+  if (sig.length !== want.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(want))) return { ok: false, code: "invalid_state" }
+  let payload: Partial<LinkState>
+  try { payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as Partial<LinkState> } catch { return { ok: false, code: "invalid_state" } }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) || payload.v !== 1
+    || typeof payload.providerId !== "string" || typeof payload.userId !== "string" || typeof payload.sessionId !== "string"
+    || typeof payload.cfgHash !== "string" || typeof payload.verifier !== "string" || typeof payload.nonce !== "string"
+    || typeof payload.at !== "number" || !Number.isFinite(payload.at)) return { ok: false, code: "invalid_state" }
+  // Ten minutes from issuance; a future timestamp is refused unless within a minute of clock drift.
+  if (now - payload.at > LINK_STATE_TTL_MS || payload.at - now > 60_000) return { ok: false, code: "expired_state" }
+  return { ok: true, payload: payload as LinkState }
+}
+/** §3 row 2: an IdP refusal redirect becomes one of our codes; its `error_description` is never echoed or stored. */
+export const idpLinkRefusal = (error: string | null): string => error === "access_denied" ? "access_denied" : "sso_refused"
+/** §3 row 2 / §5: the ID token against the stored JWKS and the config the link was prepared for — signature, issuer,
+ *  audience, expiry and the link's nonce — before any claim is read (mirrors microsoft.ts's provider verifier). */
+export async function verifyLinkIdToken(input: { jwksEndpoint: string; issuer: string; clientId: string; idToken: string; nonce: string }): Promise<Record<string, unknown> | null> {
+  let jwks: ReturnType<typeof createRemoteJWKSet>
+  try { jwks = createRemoteJWKSet(new URL(input.jwksEndpoint)) } catch { return null }
+  const ok = await verifyProviderIdToken({
+    id: "sso-link",
+    idToken: {
+      jwks,
+      issuer: input.issuer,
+      audience: input.clientId,
+      verifyClaims: (claims: Record<string, unknown>) => claims.iss === input.issuer
+        && (Array.isArray(claims.aud) ? claims.aud.includes(input.clientId) : claims.aud === input.clientId),
+    },
+  }, input.idToken, input.nonce)
+  if (!ok) return null
+  try { return decodeJwt(input.idToken) as Record<string, unknown> } catch { return null }
 }
