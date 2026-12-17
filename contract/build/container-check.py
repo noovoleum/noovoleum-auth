@@ -50,6 +50,9 @@ def check_console(base, origin, app):
     # image has no step-up path (no SES sender, no enrolled authenticator). The refusal is the shipped contract;
     # provision the fixture app through the operator CLI instead, then exercise the session-gated icon flow.
     request('/v1/engine/apps/image-fixture', 403, 'POST', {'audience': 'https://image-fixture.test'}, cookie)
+    # The refusal must be the step-up gate itself, not some other 403: decode the problem body and pin the code.
+    _, refused = request('/v1/engine/apps/image-fixture', 403, 'POST', {'audience': 'https://image-fixture.test'}, cookie)
+    assert json.loads(refused)['code'] == 'step_up_required', refused[:200]
     created = run('docker', 'exec', '-e', 'ADMIN_EMAIL=' + credentials['email'],
                   '-e', 'PASSWORD=' + credentials['password'], app, 'node', 'dist/server/server/cli.js',
                   'app', 'create', 'image-fixture', '--audience', 'https://image-fixture.test')
