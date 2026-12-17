@@ -1,9 +1,11 @@
 name: CI
+# workflow_dispatch: manual re-fire so a stalled PR can get the full gate without a no-op push.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore: ['**.md', 'docs/**']
   workflow_call:
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:

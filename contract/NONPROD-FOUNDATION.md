@@ -8,7 +8,8 @@ Nothing in this source work changes a database, IdP, DNS, deployed runtime or in
 
 ## CI and image interface
 
-`.github/workflows/ci.yml` (**CI**) runs for pull requests and `workflow_call`;
+`.github/workflows/ci.yml` (**CI**) runs for pull requests, `workflow_call`, and
+manual `workflow_dispatch` (re-fire a stalled gate without a no-op push);
 it contains the consumers, server-web, server-proofs, container and hygiene jobs.
 `.github/workflows/deploy-dev.yml` (**Deploy dev**) runs on main pushes or a
 manual dispatch from main, calls CI, publishes the arm64 ECR image and updates
