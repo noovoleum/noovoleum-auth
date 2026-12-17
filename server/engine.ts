@@ -116,7 +116,11 @@ export async function stepUp(actor: string, sid: string, required: string | stri
   const permissions = Array.isArray(required) ? required : [required]
   // The platform path (platformPermissions) or an org-scoped gate supplied by the route: a connection action's
   // sso:connection:manage lives in an organization role, so its step-up checks that org's entries instead (SSO §5).
-  const check = authorized ?? (async (c: Reader) => (await platformPermissions(actor, c)).every((p) => permissions.includes(p)))
+  // The user must hold EVERY required permission — not the reverse (D8 lane caught the inversion in the sso refactor).
+  const check = authorized ?? (async (c: Reader) => {
+    const actual = await platformPermissions(actor, c)
+    return permissions.every((permission) => actual.includes(permission))
+  })
   if (!await readSnapshot(check)) return err(403,"forbidden")
   if ((method !== "totp" && method !== "email") || typeof code !== "string" || !/^\d{6}$/.test(code)) return err(403,"step_up_required")
   if (method === "email" && !emailFrom) return err(403,"step_up_email_unavailable")
