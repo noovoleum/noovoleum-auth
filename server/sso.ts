@@ -117,11 +117,12 @@ export async function strandedAccounts(c: Reader, providerId: string, configured
   return rows
 }
 
-/** §4 public shape for the console: the stored record minus the secret (write-only, §2) plus the link count. */
-export function presentConnection(row: Record<string, any>, links: number) {
+/** §4 public shape for the console: the stored record minus the secret (write-only, §2) plus the link count, and the
+ *  redirect URI the org admin must register at their IdP (review: nothing else shows it). */
+export function presentConnection(row: Record<string, any>, links: number, linkCallbackUrl?: string) {
   const { oidcConfig, ...rest } = row
   const oidc = oidcConfig ? JSON.parse(oidcConfig) : null
-  return { ...rest, links, ...(oidc ? { oidcConfig: { ...oidc, clientSecret: undefined } } : { oidcConfig: null }) }
+  return { ...rest, links, ...(linkCallbackUrl ? { linkCallbackUrl } : {}), ...(oidc ? { oidcConfig: { ...oidc, clientSecret: undefined } } : { oidcConfig: null }) }
 }
 
 export async function linkCount(c: Reader, providerId: string): Promise<number> {
@@ -130,35 +131,43 @@ export async function linkCount(c: Reader, providerId: string): Promise<number> 
 
 // ---- §3 row 2 / §5: the signed-in link flow -----------------------------------------------------------------------
 // The IdP round trip has no row of ours to resume from, so the state is a self-contained HMAC carrier binding the
-// callback to this session, this user and the exact stored config the authorization was built against.
-export type LinkState = { v: 1; providerId: string; userId: string; sessionId: string; cfgHash: string; verifier: string; nonce: string; at: number }
+// callback to this session, this user, this row and the exact stored config the authorization was built against.
+// The PKCE verifier never travels: it is derived from the signed body, so intercepting code+state buys nothing
+// (review F3/F8) and the state carries no ids a third-party IdP could read beyond the config hash.
+export type LinkState = { v: 1; providerId: string; rowId: string; userId: string; sessionId: string; cfgHash: string; nonce: string; at: number }
 const LINK_STATE_TTL_MS = 10 * 60_000
 /** §5: sha256 of the stored oidcConfig text as stored, so any edit of the connection changes what a pending link expects. */
 export const configHash = (oidcConfig: string) => createHash("sha256").update(oidcConfig).digest("hex")
-export function beginLink(secret: string, input: { providerId: string; userId: string; sessionId: string; cfgHash: string }, now = Date.now()) {
-  const verifier = randomBytes(32).toString("base64url")
+// Labelled key derivations: the cookie-signing secret never signs state directly (F8), and the PKCE verifier is
+// recomputed from the signed body instead of riding in it (F3).
+const linkStateKey = (secret: string) => createHmac("sha256", secret).update("noov:sso-link-state").digest()
+const linkVerifier = (secret: string, body: string) => createHmac("sha256", secret).update(`noov:sso-link-pkce.${body}`).digest("base64url")
+export function beginLink(secret: string, input: { providerId: string; rowId: string; userId: string; sessionId: string; cfgHash: string }, now = Date.now()) {
   const nonce = randomBytes(32).toString("base64url")
-  const payload: LinkState = { v: 1, ...input, verifier, nonce, at: now }
+  const payload: LinkState = { v: 1, ...input, nonce, at: now }
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url")
+  const verifier = linkVerifier(secret, body)
   return {
-    state: `${body}.${createHmac("sha256", secret).update(body).digest("base64url")}`,
+    state: `${body}.${createHmac("sha256", linkStateKey(secret)).update(body).digest("base64url")}`,
     nonce, verifier, challenge: createHash("sha256").update(verifier).digest("base64url"),
   }
 }
-export function readLinkState(secret: string, raw: string | null, now = Date.now()): { ok: true; payload: LinkState } | { ok: false; code: "invalid_state" | "expired_state" } {
+export function readLinkState(secret: string, raw: string | null, now = Date.now()): { ok: true; payload: LinkState; verifier: string } | { ok: false; code: "invalid_state" | "expired_state" } {
   const [body, sig, extra] = (raw ?? "").split(".")
   if (!body || !sig || extra !== undefined) return { ok: false, code: "invalid_state" }
-  const want = createHmac("sha256", secret).update(body).digest("base64url")
-  if (sig.length !== want.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(want))) return { ok: false, code: "invalid_state" }
+  const want = createHmac("sha256", linkStateKey(secret)).update(body).digest("base64url")
+  // Byte lengths first: a same-character-length multi-byte signature would make timingSafeEqual throw (F7).
+  const got = Buffer.from(sig), expected = Buffer.from(want)
+  if (got.length !== expected.length || !timingSafeEqual(got, expected)) return { ok: false, code: "invalid_state" }
   let payload: Partial<LinkState>
   try { payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as Partial<LinkState> } catch { return { ok: false, code: "invalid_state" } }
   if (!payload || typeof payload !== "object" || Array.isArray(payload) || payload.v !== 1
-    || typeof payload.providerId !== "string" || typeof payload.userId !== "string" || typeof payload.sessionId !== "string"
-    || typeof payload.cfgHash !== "string" || typeof payload.verifier !== "string" || typeof payload.nonce !== "string"
+    || typeof payload.providerId !== "string" || typeof payload.rowId !== "string" || typeof payload.userId !== "string" || typeof payload.sessionId !== "string"
+    || typeof payload.cfgHash !== "string" || typeof payload.nonce !== "string"
     || typeof payload.at !== "number" || !Number.isFinite(payload.at)) return { ok: false, code: "invalid_state" }
   // Ten minutes from issuance; a future timestamp is refused unless within a minute of clock drift.
   if (now - payload.at > LINK_STATE_TTL_MS || payload.at - now > 60_000) return { ok: false, code: "expired_state" }
-  return { ok: true, payload: payload as LinkState }
+  return { ok: true, payload: payload as LinkState, verifier: linkVerifier(secret, body) }
 }
 /** §3 row 2: an IdP refusal redirect becomes one of our codes; its `error_description` is never echoed or stored. */
 export const idpLinkRefusal = (error: string | null): string => error === "access_denied" ? "access_denied" : "sso_refused"

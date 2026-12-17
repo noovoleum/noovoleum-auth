@@ -86,7 +86,7 @@ const fields = {
   "audit.pii_erased": { userId: id, scope: (v: unknown) => v === "unlinked_email" ? v : undefined, auditIds: idList, rows: count, truncated: bool },
   "audit.split": { rows: count },
   "sink.reconciled": { sink: identifier, epoch: identifier, firstSeq: count, lastSeq: count },
-  "sso.connection.created": { providerId: id, organizationId: id, domain: identifier, issuer: identifier },
+  "sso.connection.created": { providerId: id, organizationId: id, domain: identifier, issuer: text },
   "sso.connection.updated": { providerId: id, organizationId: id, domain: identifier, previousDomain: identifier, domainVerified: bool, secretRotated: bool },
   "sso.connection.challenge": { providerId: id, domain: identifier },
   "sso.connection.verified": { providerId: id, domain: identifier },
