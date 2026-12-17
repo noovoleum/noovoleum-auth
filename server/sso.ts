@@ -93,7 +93,7 @@ export async function requestChallengeToken(): Promise<string> {
 
 export async function verifyChallenge(domain: string, token: string): Promise<boolean> {
   try {
-    const records: string[] = await resolveTxt(`${TXT_HOST}.${domain}`).then((r: string[][]) => r.map(([entry]) => entry))
+    const records = await resolveTxt(`${TXT_HOST}.${domain}`).then((r) => r.flat())
     return records.includes(token)
   } catch {
     return false
