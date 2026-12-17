@@ -12504,6 +12504,12 @@ describe("f7 detections: sign-in bursts, privilege widening and sink lag", () =>
     const wide = await cli("org", `f7wide${tag}`, "Bangchak Detection", wideOwnerEmail)
     const grants = async () => (await alerts("platform_role_granted", userId)).outbox
     const ceilings = async (org: string) => (await alerts("ceiling_widened", org)).outbox
+    // Saturation regression (the 2026-12-15..17 hosted rest shard, four red runs, green locally): the detections
+    // scan kept the OLDEST 200 in-window events, so whenever a shard's whole ceiling history fit inside one dedup
+    // window the scan silently dropped the newest - the events under test - and the widening alert went dark.
+    // Plant past the cap first: the per-org scan must still see this test's own events.
+    await q(`insert into event_outbox(class,type,schema,subject,subject_version,org_path,data)
+      select 'audit','org.ceiling.updated',1,'f7-sat-' || g,1,'{}','{}' from generate_series(1,220) g`)
     await write("system:cli", "ceiling", { orgId, permissions: { "nexus:box": ["read"] } })
     await write("system:cli", "staff.roles", { orgId: platform, userId, previousRoles: ["platform_admin", "platform_support"], roles: ["platform_admin"] })
     await write("system:cli", "staff.roles", { orgId, userId, previousRoles: [], roles: ["admin"] })

@@ -93,11 +93,23 @@ async function failedSigninBursts(c: pg.PoolClient, secret: string) {
   })
 }
 
-/** A `platform_*` role the staff member did not hold before. Removals and tenant roles are not grants. */
+/** A `platform_*` role the staff member did not hold before. Removals and tenant roles are not grants. The scan is
+ *  bounded per user (SCAN_LIMIT users, most recent first), never by a global row cap: a global cap keeps the OLDEST
+ *  window rows and silently drops the newest - exactly the events an alert exists for (the 2026-12-15..17 hosted
+ *  shard silence, where one window held a whole shard's history and the cap hid the events under test). */
 async function platformRoleGrants(c: pg.PoolClient) {
   const { rows } = await c.query<{ data: Record<string, unknown> }>(
-    `select data from event_outbox where type='platform.staff.roles_updated'
-      and at >= clock_timestamp() - $1::interval order by at, event_id limit $2`, [DEDUP_WINDOW, SCAN_LIMIT])
+    `with windowed as (
+       select data, at, event_id from event_outbox where type='platform.staff.roles_updated'
+         and data->>'user_id' is not null and at >= clock_timestamp() - $1::interval
+     ), users as (
+       select data->>'user_id' uid from windowed group by 1 order by max(at) desc limit $2
+     )
+     select w.data from users u
+     join lateral (
+       select data, at, event_id from windowed w where w.data->>'user_id' = u.uid
+       order by at desc, event_id desc limit 1
+     ) w on true`, [DEDUP_WINDOW, SCAN_LIMIT])
   return rows.flatMap(({ data }) => {
     const userId = typeof data.user_id === "string" ? data.user_id : undefined
     const orgId = typeof data.org_id === "string" ? data.org_id : undefined
@@ -109,21 +121,35 @@ async function platformRoleGrants(c: pg.PoolClient) {
   })
 }
 
-/** Permissions the previous ceiling event for the same org did not have. The first known ceiling is the baseline. */
+/** Permissions the previous ceiling event for the same org did not have, on the org's NEWEST in-window event. The
+ *  first known ceiling is the baseline. Bounded per org (SCAN_LIMIT orgs, most recent first), never by a global row
+ *  cap: a global cap keeps the OLDEST window rows and drops the newest - exactly the events an alert exists for
+ *  (the 2026-12-15..17 hosted shard silence, where one window held a whole shard's history and the cap hid the
+ *  widening under test). */
 async function widenedCeilings(c: pg.PoolClient) {
-  const { rows } = await c.query<{ event_id: string; at: string; subject: string; data: Record<string, unknown> }>(
-    `select event_id::text, at, subject, data from event_outbox where type='org.ceiling.updated'
-      and at >= clock_timestamp() - $1::interval order by at, event_id limit $2`, [DEDUP_WINDOW, SCAN_LIMIT])
+  const { rows } = await c.query<{ data: Record<string, unknown>; previous: Record<string, unknown> }>(
+    `with windowed as (
+       select subject, data, at, event_id from event_outbox where type='org.ceiling.updated'
+         and at >= clock_timestamp() - $1::interval
+     ), subjects as (
+       select subject from windowed group by subject order by max(at) desc limit $2
+     )
+     select latest.data, previous.data previous
+     from subjects s
+     join lateral (
+       select data, at, event_id from windowed w where w.subject = s.subject
+       order by at desc, event_id desc limit 1
+     ) latest on true
+     join lateral (
+       select data from windowed w where w.subject = s.subject
+         and (w.at < latest.at or (w.at = latest.at and w.event_id < latest.event_id))
+       order by at desc, event_id desc limit 1
+     ) previous on true`, [DEDUP_WINDOW, SCAN_LIMIT])
   const out: DetectionInput[] = []
   for (const row of rows) {
     const orgId = typeof row.data.org_id === "string" ? row.data.org_id : undefined
     if (!orgId) continue
-    const previous = await c.query<{ data: Record<string, unknown> }>(
-      `select data from event_outbox where type='org.ceiling.updated' and subject=$1
-        and (at < $2::timestamptz or (at = $2::timestamptz and event_id < $3::uuid))
-        order by at desc, event_id desc limit 1`, [row.subject, row.at, row.event_id])
-    if (!previous.rowCount) continue
-    const before = new Set(actions(previous.rows[0]!.data.permissions))
+    const before = new Set(actions(row.previous.permissions))
     const added = [...new Set(actions(row.data.permissions).filter((action) => !before.has(action)))].sort()
     if (added.length) out.push({ detection: "ceiling_widened", detectionKey: orgId, orgId, added })
   }

@@ -46,7 +46,14 @@ def check_console(base, origin, app):
     headers, _ = request('/api/auth/sign-in/email', 200, 'POST', credentials)
     cookie = '; '.join(value.split(';', 1)[0] for value in headers.get_all('Set-Cookie', []))
     assert cookie, 'fixture sign-in sent no cookie'
-    request('/v1/engine/apps/image-fixture', 201, 'POST', {'audience': 'https://image-fixture.test'}, cookie)
+    # App creation is a step-up critical action: a session without a fresh code is refused, and this mail-less
+    # image has no step-up path (no SES sender, no enrolled authenticator). The refusal is the shipped contract;
+    # provision the fixture app through the operator CLI instead, then exercise the session-gated icon flow.
+    request('/v1/engine/apps/image-fixture', 403, 'POST', {'audience': 'https://image-fixture.test'}, cookie)
+    created = run('docker', 'exec', '-e', 'ADMIN_EMAIL=' + credentials['email'],
+                  '-e', 'PASSWORD=' + credentials['password'], app, 'node', 'dist/server/server/cli.js',
+                  'app', 'create', 'image-fixture', '--audience', 'https://image-fixture.test')
+    assert json.loads(created)['app'] == 'image-fixture'
 
     def chunk(kind, data):
         return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
