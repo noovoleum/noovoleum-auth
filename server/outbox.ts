@@ -25,6 +25,7 @@ const AUDIT_KEYS = new Set([
   "affects_descendants", "session_id", "parent_id", "previous_parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
   "sink", "epoch", "first_seq", "last_seq", "url", "expires_at", "change_id", "detection", "detection_key", "lag_seconds",
   "type_set", "class_set", "subject_set", "provider_id", "domain", "issuer", "previous_domain", "domain_verified", "secret_rotated", "links", "account_subject",
+  "decision_deadline",
 ])
 const CONTRACT_KEYS = new Set([
   "org_id", "user_id", "role", "permission", "permissions", "status", "previous_status", "affects_descendants", "session_id",
@@ -127,6 +128,7 @@ const valueRules: Record<string, ValueRule> = {
   secret_rotated: bool,
   links: textList,
   account_subject: text,
+  decision_deadline: instant,
   type_set: bool,
   class_set: bool,
   subject_set: bool,
@@ -179,6 +181,12 @@ const auditEventRules: Record<string, EventRule> = {
   // §3 row 2: account_subject is not required — writeAudit drops address-shaped values from detail, so an IdP using the
   // address as its subject still links; the connection and organization are always recorded.
   "sso.connection.linked": { required: ["provider_id", "org_id"] },
+  "platform.elevation.requested": { required: ["request_id", "org_id", "user_id", "roles", "decision_deadline"], values: { decision_deadline: instant } },
+  "platform.elevation.approved": { required: ["request_id", "org_id", "user_id", "roles", "previous_roles"] },
+  "platform.elevation.self_approved": { required: ["request_id", "org_id", "user_id", "roles", "previous_roles"] },
+  "platform.elevation.denied": { required: ["request_id", "org_id", "user_id", "roles"] },
+  "platform.elevation.cancelled": { required: ["request_id", "org_id", "user_id", "roles"] },
+  "platform.elevation.expired": { required: ["request_id", "org_id", "user_id", "roles"] },
   "auth.login.failed": {},
   "security.alert": { required: ["detection", "detection_key"] },
 }
@@ -267,7 +275,7 @@ const topLevelKey: Record<string, string> = {
   firstSeq: "first_seq", lastSeq: "last_seq", detectionKey: "detection_key", lagSeconds: "lag_seconds",
   typeSet: "type_set", classSet: "class_set", subjectSet: "subject_set",
   providerId: "provider_id", organizationId: "org_id", previousDomain: "previous_domain", domainVerified: "domain_verified", secretRotated: "secret_rotated",
-  accountSubject: "account_subject",
+  accountSubject: "account_subject", decisionDeadline: "decision_deadline",
 }
 const snakeData = (detail: Record<string, unknown>) => Object.fromEntries(Object.entries(detail).map(([key, value]) => [topLevelKey[key] ?? key, value]))
 

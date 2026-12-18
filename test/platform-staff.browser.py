@@ -94,6 +94,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                            "owners": sum("platform_owner" in m["roles"] for m in state["staff"]), "usable_owners": 2})
 
                 page.route("**/v1/engine/staff", staff_read)
+                page.route("**/v1/engine/elevation-requests", lambda r: r.fulfill(json={"can_request": True, "items": []}))
 
                 def change(r):
                     body = r.request.post_data_json

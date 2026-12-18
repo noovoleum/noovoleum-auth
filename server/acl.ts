@@ -9,6 +9,7 @@ import { migrateEngine } from "./engine-store.ts"
 import { ManifestError } from "./manifest-error.ts"
 import { FLUSH_OUTBOX_NOW, migrateAudit, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { migrateKeyRotationRequests } from "./key-rotation-requests.ts"
+import { migrateElevationRequests } from "./elevation-requests.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
@@ -34,6 +35,8 @@ export const roleTokens = (role: string) => role.split(",").filter(Boolean)
 
 // ---- platform org + platform roles (CONSOLE §0, M7/B1) -------------------------------------------------------------
 /** Platform roles are code constants: their exact permission strings, never organizationRole rows. */
+export const ELEVATION_REQUEST = "auth:remote.elevation:request"
+export const ELEVATION_DECIDE = "auth:remote.elevation:decide"
 export const PLATFORM_ROLES: Record<string, string[]> = {
   platform_owner: [], // derived below; never maintain a second permission list
   platform_developer: ["auth:developer.docs:read", "auth:developer.design:read"],
@@ -42,7 +45,7 @@ export const PLATFORM_ROLES: Record<string, string[]> = {
   platform_auditor: ["auth:platform:read", "auth:org:read", "auth:user:read", "auth:app:read", "auth:session:read", "auth:audit:read", "auth:settings:read", "auth:system:read"],
   platform_support: ["auth:user:read", "auth:org:read", "auth:invitation:resend", "auth:session:revoke"],
 }
-PLATFORM_ROLES.platform_owner = [...new Set(["auth:platform.staff:manage", ...Object.values(PLATFORM_ROLES).flat()])].sort()
+PLATFORM_ROLES.platform_owner = [...new Set(["auth:platform.staff:manage", ELEVATION_REQUEST, ELEVATION_DECIDE, ...Object.values(PLATFORM_ROLES).flat()])].sort()
 /** CONSOLE §1: the application precheck uses the same SQL usability predicate as the deferred database trigger;
  *  the trigger remains the final serialized authority at commit. */
 export async function assertPlatformOwners(c: Reader) {
@@ -440,11 +443,18 @@ export async function migrate(backfillAudit = false) {
     -- Review B1: no runtime-executable key writer. Drop the one an earlier build of this release line created.
     drop function if exists public.noov_write_signing_key(text,text,jsonb,text,integer);`)
     await migrateKeyRotationRequests(client)
+    await migrateElevationRequests(client)
     await asActor({ actor: "system:migration", op: "db.migrate" }, () => migrateEngine(client))
     await client.query(AUDIT_TRIGGERS)
     await migrateAudit(client, backfillAudit)
   // System-owned capabilities are code-defined, never an application-supplied manifest.
-    await client.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin])
+    const systemOrigin = new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin
+    await client.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [systemOrigin])
+    // Decision 1(a): the elevation capabilities live under their own 'elevation' app row (orgAccess resolves by app
+    // prefix) and are granted to no organization role; the owner union carries them and a deployment's ceiling must
+    // widen before they take effect.
+    await client.query(`insert into acl_app(app,audience) values('elevation',$1) on conflict(app) do nothing`, [`${systemOrigin}/elevation`])
+    for (const p of [ELEVATION_REQUEST, ELEVATION_DECIDE]) await client.query(`insert into acl_permission(app,resource,action) values('elevation',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
     for (const p of PLATFORM_ROLES.platform_owner!) await client.query(`insert into acl_permission(app,resource,action) values('auth',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
     // SSO §5: connection capabilities are grantable to organization roles through the role editor, inside the org
     // ceiling, and held by no role by default (owner decision 2's fail-closed shape). They live under their own 'sso'
@@ -471,7 +481,7 @@ export async function migrate(backfillAudit = false) {
 const AUDITED: Record<string, "privileged" | "open"> = {
   user: "open", session: "open", account: "open", organization: "privileged", member: "privileged", invitation: "privileged",
   organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthResource: "privileged",
-  oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", key_rotation_request: "privileged", noov_platform: "privileged",
+  oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", key_rotation_request: "privileged", elevation_request: "privileged", noov_platform: "privileged",
   acl_template: "privileged", acl_attachment: "privileged", auth_settings: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged", acl_registry: "privileged",
   ssoProvider: "privileged",
@@ -696,6 +706,7 @@ export async function grantRuntime(c: Reader = pool) {
     revoke update, delete, truncate on audit_event, acl_audit, acl_audit_pii, acl_change from ${role};
     revoke insert, delete, truncate on acl_revision from ${role};
     revoke update, delete, truncate on key_rotation_request from ${role};
+    revoke delete, truncate on elevation_request from ${role};
     revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa, noov_schema_version from ${role};
     revoke update, delete, truncate on event_outbox from ${role};
     revoke all on outbox_counter, outbox_cursor, outbox_sink_hold, outbox_storage_reserve from ${role};

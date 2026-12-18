@@ -4,10 +4,11 @@ import { auth, emailFrom, sendCode, sendMail, ssoEnabled } from "./auth.ts"
 import { addressInUrl, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { ownerAddedEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
-import { approvalOwnedWrite, assertPlatformOwners, chains, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
+import { approvalOwnedWrite, assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { cleanRedirect, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
 import { insertKeyRotationRequest, listKeyRotationRequests } from "./key-rotation-requests.ts"
+import type { ElevationRequestRow } from "./elevation-requests.ts"
 import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
@@ -111,7 +112,7 @@ const pinnedRole = async (c: Reader, user: string) => {
 // One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
 // POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
 // step-up token or a trusted-device cookie.
-const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage", "auth:org:manage", "sso:connection:manage"]
+const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage", "auth:org:manage", "sso:connection:manage", "auth:remote.elevation:request", "auth:remote.elevation:decide"]
 export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown, authorized?: (c: Reader) => Promise<boolean>) {
   const permissions = Array.isArray(required) ? required : [required]
   // The platform path (platformPermissions) or an org-scoped gate supplied by the route: a connection action's
@@ -347,27 +348,123 @@ const isPlatformRole = (role: string) => Object.hasOwn(PLATFORM_ROLES, role)
 const STAFF_ROLES = Object.keys(PLATFORM_ROLES).filter((role) => role !== "platform_developer")
 /** CONSOLE §0.3 for a staff role change, read in the caller's snapshot or transaction: the change's capability, an active
  *  target for any grant, nobody adding a role to themselves (removing one's own is allowed, so a sole owner who also holds
- *  security can drop it and add a second owner), a second owner's approval for a new owner while two exist (not built:
- *  refused), and owner and security never on one person while two or more owners remain. Returns the member row to write. */
-async function staffChange(c: Reader, actor: string, id: string, roles: string[]) {
-  if (!await platformCapability(actor,"auth:platform.staff:manage",c)) return err(403,"forbidden")
+ *  security can drop it and add a second owner), a second owner's approval for a new owner while two exist (the direct
+ *  path refuses; an approved elevation request lifts it), and owner and security never on one person while two or more
+ *  owners remain. Returns the member row to write. */
+const staffOwnerCounts = async (c: Reader, pin: string, id: string, role: string) => {
+  const { rows: [n] } = await c.query<{ before: number; after: number; both: number }>(`with m as (
+      select role from member where "organizationId"=$1 and "userId"<>$2 union all select $3::text where $3::text<>'')
+    select (select count(*) from member where "organizationId"=$1 and 'platform_owner'=any(string_to_array(role,',')))::int before,
+      count(*) filter (where 'platform_owner'=any(string_to_array(role,',')))::int after,
+      count(*) filter (where string_to_array(role,',') @> array['platform_owner','platform_security'])::int both from m`,[pin,id,role])
+  return n!
+}
+const staffProjectedRole = (currentRole: string | undefined, roles: string[]) =>
+  [...roleTokens(currentRole ?? "").filter((r) => !STAFF_ROLES.includes(r)), ...roles].join(",")
+async function staffChange(c: Reader, actor: string, id: string, roles: string[], options: { capability?: string; approvedRequest?: boolean } = {}) {
+  if (!await platformCapability(actor, options.capability ?? "auth:platform.staff:manage", c)) return err(403,"forbidden")
   const pin = await platformOrgId(c)
   if (!pin) return err(409,"pinned_org_missing")
   const target = await pinnedRole(c,id)
   const current = roleTokens(target?.role ?? "").filter((r) => STAFF_ROLES.includes(r))
   const added = roles.filter((r) => !current.includes(r)), removed = current.filter((r) => !roles.includes(r))
-  if (id===actor && (added.length || !removed.length)) return err(403,"self_grant")
+  if (!options.approvedRequest && id===actor && (added.length || !removed.length)) return err(403,"self_grant")
   if (added.length && !await activeUser(id,c)) return err(409,"inactive_user")
-  const role = [...roleTokens(target?.role ?? "").filter((r) => !STAFF_ROLES.includes(r)), ...roles].join(",")
-  const {rows:[n]} = await c.query<{before: number; after: number; both: number}>(`with m as (
-      select role from member where "organizationId"=$1 and "userId"<>$2 union all select $3::text where $3::text<>'')
-    select (select count(*) from member where "organizationId"=$1 and 'platform_owner'=any(string_to_array(role,',')))::int before,
-      count(*) filter (where 'platform_owner'=any(string_to_array(role,',')))::int after,
-      count(*) filter (where string_to_array(role,',') @> array['platform_owner','platform_security'])::int both from m`,[pin,id,role])
-  if (added.includes("platform_owner") && n!.before >= 2) return err(409,"owner_approval_required")
+  const role = staffProjectedRole(target?.role, roles)
+  const n = await staffOwnerCounts(c, pin, id, role)
+  if (!options.approvedRequest && added.includes("platform_owner") && n.before >= 2) return err(409,"owner_approval_required")
   // Only a change that touches owner or security answers for the pair, so an older state never blocks unrelated roles.
-  if (n!.after >= 2 && n!.both && [...added, ...removed].some((r) => r === "platform_owner" || r === "platform_security")) return err(409,"separation_of_duties")
-  return { pin, target, role, current, changed: added.length + removed.length > 0, secondOwner: added.includes("platform_owner") && n!.before === 1 }
+  if (n.after >= 2 && n.both && [...added, ...removed].some((r) => r === "platform_owner" || r === "platform_security")) return err(409,"separation_of_duties")
+  return { pin, target, role, current, changed: added.length + removed.length > 0, secondOwner: added.includes("platform_owner") && n.before === 1 }
+}
+/** §6 step 3: the F2b usability predicate plus platform ownership, one row per user. */
+const isUsableOwner = async (c: Reader, userId: string) => !!(await c.query(
+  `select 1 from member m join noov_platform p on p.org_id=m."organizationId" and p.one
+   where m."userId"=$1 and exists(select 1 from unnest(string_to_array(m.role,',')) r where r='platform_owner')
+     and noov_user_usable($1) limit 1`, [userId])).rowCount
+const elevationRoles = (v: unknown): string[] => {
+  if (!Array.isArray(v) || !v.length || v.length > STAFF_ROLES.length
+    || !v.every((r) => typeof r === "string" && STAFF_ROLES.includes(r)) || new Set(v).size !== v.length) return err(400, "invalid_roles")
+  const roles = STAFF_ROLES.filter((r) => (v as string[]).includes(r))
+  if (roles.includes("platform_owner") && roles.length !== 1) return err(400, "invalid_roles")
+  return roles
+}
+/** Request-time checks (§2, §3), run in a read-only snapshot and again under the fence. */
+async function elevationRequestCheck(c: Reader, actor: string, subjectId: string, roles: string[]) {
+  const pin = await platformOrgId(c)
+  if (!pin) return err(409, "pinned_org_missing")
+  if (!await platformCapability(actor, ELEVATION_REQUEST, c)) return err(403, "forbidden")
+  const target = await pinnedRole(c, subjectId)
+  const current = roleTokens(target?.role ?? "").filter((r) => STAFF_ROLES.includes(r))
+  if (!await activeUser(subjectId, c)) return err(409, "inactive_user")
+  if (roles.some((r) => current.includes(r))) return err(409, "no_change")
+  if ((await c.query(`select 1 from elevation_request where subject_id=$1 and status='pending' limit 1`, [subjectId])).rowCount) return err(409, "request_pending")
+  if (roles.includes("platform_owner")) {
+    const { rows: [count] } = await c.query<{ owners: number }>(`select owners from noov_count_platform_owners($1)`, [pin])
+    if ((count?.owners ?? 0) < 2) return err(409, "no_approval_needed")
+    if (!roleTokens((await pinnedRole(c, actor))?.role ?? "").includes("platform_owner")) return err(403, "forbidden")
+    if (!await isUsableOwner(c, actor)) return err(409, "requester_ineligible")
+  }
+  const desired = STAFF_ROLES.filter((r) => current.includes(r) || roles.includes(r))
+  const role = staffProjectedRole(target?.role, desired)
+  const n = await staffOwnerCounts(c, pin, subjectId, role)
+  if (n.after >= 2 && n.both && roles.some((r) => r === "platform_owner" || r === "platform_security")) return err(409, "separation_of_duties")
+  return { pin, target, current, role }
+}
+/** Decide-time checks (§6 step 3), run in a read-only snapshot and again under the fence. */
+async function elevationDecideCheck(c: Reader, actor: string, row: ElevationRequestRow) {
+  if (!await platformCapability(actor, ELEVATION_DECIDE, c)) return err(403, "forbidden")
+  if (row.status !== "pending") return err(409, "request_closed")
+  if ((await c.query<{ expired: boolean }>(`select clock_timestamp() >= decision_deadline expired from elevation_request where id=$1`, [row.id])).rows[0]?.expired)
+    return err(409, "request_expired")
+  if (row.roles.includes("platform_owner")) {
+    if (actor === row.requester_id || !await isUsableOwner(c, actor)) return err(409, "second_owner_required")
+    if (!await isUsableOwner(c, row.requester_id)) return err(409, "requester_ineligible")
+  } else if (!await platformCapability(row.requester_id, ELEVATION_REQUEST, c)) return err(409, "requester_ineligible")
+}
+async function elevationList(c: Reader, actor: string) {
+  if (!await platformCapability(actor, "auth:platform:read", c)) return err(403, "forbidden")
+  const canDecide = await platformCapability(actor, ELEVATION_DECIDE, c)
+  const canRequest = await platformCapability(actor, ELEVATION_REQUEST, c)
+  const callerUsable = canDecide && await isUsableOwner(c, actor)
+  const pending = (await c.query<ElevationRequestRow>(`select * from elevation_request where status='pending' order by created_at, id`)).rows
+  const closed = (await c.query<ElevationRequestRow>(`select * from elevation_request where status<>'pending'
+    order by coalesce(closed_at, decided_at, created_at) desc, id desc limit 20`)).rows
+  const rows = [...pending, ...closed]
+  const ids = [...new Set(rows.flatMap((row) => [row.subject_id, row.requester_id, ...(row.decided_by ? [row.decided_by] : []), ...(row.closed_by ? [row.closed_by] : [])]))]
+  const users = ids.length ? (await c.query<{ id: string; name: string; email: string }>(
+    `select id,name,email from "user" where id=any($1::text[])`, [ids])).rows : []
+  const byId = new Map<string, { id: string; name: string; email: string }>(users.map((u) => [u.id, u]))
+  const person = (uid: string | null, withEmail = false) => {
+    if (!uid) return null
+    const u = byId.get(uid)
+    return u ? (withEmail ? { id: u.id, name: u.name, email: u.email } : { id: u.id, name: u.name }) : { id: uid, name: uid }
+  }
+  return {
+    can_request: canRequest,
+    items: rows.map((row) => {
+      const pendingRow = row.status === "pending"
+      const ownerRow = row.roles.includes("platform_owner")
+      const canApprove = pendingRow && canDecide && (!ownerRow || (row.requester_id !== actor && callerUsable))
+      return {
+        id: row.id,
+        subject: person(row.subject_id, true),
+        requester: person(row.requester_id),
+        roles: row.roles,
+        status: row.status,
+        created_at: row.created_at,
+        decision_deadline: row.decision_deadline,
+        decided_by: person(row.decided_by),
+        decided_at: row.decided_at,
+        self_approved: row.self_approved,
+        closed_by: row.closed_by === "system:elevation" ? { id: "system:elevation", name: "System" } : person(row.closed_by),
+        closed_at: row.closed_at,
+        can_approve: canApprove,
+        can_deny: pendingRow && canDecide,
+        can_cancel: pendingRow && row.requester_id === actor,
+      }
+    }),
+  }
 }
 const MEMBER_ROLE = /^[a-z][a-z0-9_-]{0,63}$/
 const MEMBER_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -539,6 +636,7 @@ const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((meth
   || (p[0] === "sessions" && method === "POST" && p.length === 3 && p[2] === "end")
   || (p[0] === "settings" && method === "PATCH" && p.length === 1)
   || (p[0] === "staff" && method === "PATCH" && p.length === 2)
+  || (p[0] === "elevation-requests" && method === "POST" && (p.length === 1 || (p.length === 3 && p[2] === "approve")))
   || (p[0] === "system" && method === "POST" && p.length === 2 && p[1] === "key-rotation-requests")
   || (p[0] === "sso" && p[1] === "connections" && method === "POST" && (p.length === 2 || p.length === 3 || p.length === 4))
   || (p[0] === "apps" && method === "PATCH" && p.length === 2)
@@ -1359,6 +1457,105 @@ export async function engine(r: Request) {
             for (const o of owners) void sendMail(o.email, () => ownerAddedEmail(added?.name ?? "", added?.email ?? "", by?.name ?? "")) })
           .catch(() => console.error("Owner alert failed"))
         return reply({ok:true})
+      }
+      if (p[0] === "elevation-requests" && p.length === 1 && r.method === "GET") return readSnapshot(async (c) => {
+        const list = await elevationList(c, s.userId)
+        return reply(list)
+      })
+      if (p[0] === "elevation-requests" && p.length === 1 && r.method === "POST") {
+        const actor = s.userId, subjectId = b.user_id
+        // Decision 4(c): no time-bound elevation, so a duration is an invalid body key (any unknown key is 400).
+        if (Object.keys(b).some((k) => !["user_id","roles","method","code"].includes(k))) return err(400,"invalid_request")
+        if (typeof subjectId !== "string" || !ID.test(subjectId)) return err(400,"invalid_request")
+        const roles = elevationRoles(b.roles)
+        await readSnapshot((c) => elevationRequestCheck(c, actor, subjectId, roles))
+        const verify = await stepUp(actor, s.id, ELEVATION_REQUEST, b.method, b.code)
+        return transaction(async (c) => {
+          await verify(c)
+          const checked = await elevationRequestCheck(c, actor, subjectId, roles)
+          const id = randomUUID()
+          const inserted = await c.query<{ decision_deadline: Date }>(
+            `insert into elevation_request(id,subject_id,requester_id,roles) values($1,$2,$3,$4::text[]) returning decision_deadline`,
+            [id, subjectId, actor, roles]).catch((e: unknown) => {
+              if ((e as { code?: string }).code === "23505") return err(409, "request_pending")
+              throw e
+            })
+          await writeAudit(c, `user:${actor}`, "platform.elevation.requested",
+            { requestId: id, orgId: checked.pin, userId: subjectId, roles, decisionDeadline: inserted.rows[0]!.decision_deadline.toISOString() })
+          return reply({ ok: true, id }, 201)
+        })
+      }
+      if (p[0] === "elevation-requests" && p.length === 3 && p[2] === "approve" && r.method === "POST") {
+        const id = p[1]!, actor = s.userId
+        if (!id || !ID.test(id) || Object.keys(b).some((k) => !["method","code"].includes(k))) return err(400,"invalid_request")
+        await readSnapshot(async (c) => {
+          if (!await platformCapability(actor, ELEVATION_DECIDE, c)) return err(403, "forbidden")
+          const row = (await c.query<ElevationRequestRow>(`select * from elevation_request where id=$1`, [id])).rows[0]
+          if (!row) return err(404, "not_found")
+          await elevationDecideCheck(c, actor, row)
+        })
+        const verify = await stepUp(actor, s.id, ELEVATION_DECIDE, b.method, b.code)
+        return transaction(async (c) => {
+          await verify(c)
+          const row = (await c.query<ElevationRequestRow>(`select * from elevation_request where id=$1 for update`, [id])).rows[0]
+          if (!row) return err(404, "not_found")
+          await elevationDecideCheck(c, actor, row)
+          const requested = STAFF_ROLES.filter((r) => row.roles.includes(r))
+          const target = await pinnedRole(c, row.subject_id)
+          const held = roleTokens(target?.role ?? "").filter((r) => STAFF_ROLES.includes(r))
+          if (requested.every((r) => held.includes(r))) return err(409, "no_change")
+          const desired = STAFF_ROLES.filter((r) => held.includes(r) || requested.includes(r))
+          const change = await staffChange(c, actor, row.subject_id, desired, { capability: ELEVATION_DECIDE, approvedRequest: true })
+          if (change.changed) {
+            if (!change.target) await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`,[randomUUID(),change.pin,row.subject_id,change.role])
+            else if (change.role) await c.query(`update member set role=$2 where id=$1`,[change.target.id,change.role])
+            else {
+              await c.query(`update session set "activeOrganizationId"=null where "userId"=$1 and "activeOrganizationId"=$2`,[row.subject_id,change.pin])
+              await c.query(`delete from member where id=$1`,[change.target.id])
+            }
+          }
+          const decided = (await c.query<{ self_approved: boolean }>(
+            `update elevation_request set status='approved', decided_by=$2, decided_at=clock_timestamp()
+             where id=$1 and status='pending' returning self_approved`, [row.id, actor])).rows[0]
+          if (!decided) return err(409, "request_closed")
+          await writeAudit(c, `user:${actor}`, decided.self_approved ? "platform.elevation.self_approved" : "platform.elevation.approved",
+            { requestId: row.id, orgId: change.pin, userId: row.subject_id, roles: requested, previousRoles: change.current })
+          // CONSOLE §1 through the F2a invariant: the owner quorum is checked after the write and before commit.
+          await assertPlatformOwners(c)
+          return reply({ ok: true })
+        })
+      }
+      if (p[0] === "elevation-requests" && p.length === 3 && p[2] === "deny" && r.method === "POST") {
+        const id = p[1]!, actor = s.userId
+        if (!id || !ID.test(id) || Object.keys(b).length) return err(400,"invalid_request")
+        return transaction(async (c) => {
+          if (!await platformCapability(actor, ELEVATION_DECIDE, c)) return err(403, "forbidden")
+          const pin = await platformOrgId(c)
+          if (!pin) return err(409, "pinned_org_missing")
+          const row = (await c.query<ElevationRequestRow>(`select * from elevation_request where id=$1 for update`, [id])).rows[0]
+          if (!row) return err(404, "not_found")
+          if (row.status !== "pending") return err(409, "request_closed")
+          const done = await c.query(`update elevation_request set status='denied', decided_by=$2, decided_at=clock_timestamp() where id=$1 and status='pending'`, [row.id, actor])
+          if (done.rowCount !== 1) return err(409, "request_closed")
+          await writeAudit(c, `user:${actor}`, "platform.elevation.denied", { requestId: row.id, orgId: pin, userId: row.subject_id, roles: row.roles })
+          return reply({ ok: true })
+        })
+      }
+      if (p[0] === "elevation-requests" && p.length === 3 && p[2] === "cancel" && r.method === "POST") {
+        const id = p[1]!, actor = s.userId
+        if (!id || !ID.test(id) || Object.keys(b).length) return err(400,"invalid_request")
+        return transaction(async (c) => {
+          const pin = await platformOrgId(c)
+          if (!pin) return err(409, "pinned_org_missing")
+          const row = (await c.query<ElevationRequestRow>(`select * from elevation_request where id=$1 for update`, [id])).rows[0]
+          if (!row) return err(404, "not_found")
+          if (row.requester_id !== actor) return err(403, "forbidden")
+          if (row.status !== "pending") return err(409, "request_closed")
+          const done = await c.query(`update elevation_request set status='cancelled', closed_by=$2, closed_at=clock_timestamp() where id=$1 and status='pending'`, [row.id, actor])
+          if (done.rowCount !== 1) return err(409, "request_closed")
+          await writeAudit(c, `user:${actor}`, "platform.elevation.cancelled", { requestId: row.id, orgId: pin, userId: row.subject_id, roles: row.roles })
+          return reply({ ok: true })
+        })
       }
       if (p[0] === "users" && p.length === 3 && ["delete","restore"].includes(p[2] ?? "") && r.method === "POST") {
         const [,id,action] = p, actor = s.userId, deleting = action === "delete"

@@ -102,7 +102,8 @@ async function failedSigninBursts(c: pg.PoolClient, secret: string) {
 async function platformRoleGrants(c: pg.PoolClient) {
   const { rows } = await c.query<{ data: Record<string, unknown> }>(
     `with windowed as (
-       select data, at, event_id from event_outbox where type='platform.staff.roles_updated'
+       select data, at, event_id from event_outbox
+         where type in ('platform.staff.roles_updated','platform.elevation.approved','platform.elevation.self_approved')
          and data->>'user_id' is not null and at >= clock_timestamp() - $1::interval
      ), users as (
        select data->>'user_id' uid from windowed group by 1 order by max(at) desc limit $2
