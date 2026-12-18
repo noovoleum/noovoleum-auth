@@ -13305,12 +13305,12 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
     }
   }
 
-  test("f sso catalog: sso:connection read and manage are registered to the auth app and held by no role", async () => {
+  test("f sso catalog: sso:connection read and manage are registered under the sso app and held by no role", async () => {
     const rows = await q<{ app: string; resource: string; action: string }>(
       `select app, resource, action from acl_permission where resource='sso:connection' order by action`)
     expect(rows).toEqual([
-      { app: "auth", resource: "sso:connection", action: "manage" },
-      { app: "auth", resource: "sso:connection", action: "read" },
+      { app: "sso", resource: "sso:connection", action: "manage" },
+      { app: "sso", resource: "sso:connection", action: "read" },
     ])
     expect(await q(`select 1 from "organizationRole" where permission::text like '%sso:connection%'`)).toEqual([])
   })
