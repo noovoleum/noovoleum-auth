@@ -156,7 +156,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def touch_targets(scope, names):
                 if phone:
                     for name in names:
-                        assert scope.get_by_role("button", name=name, exact=True).bounding_box()["height"] >= 44, name
+                        h = scope.get_by_role("button", name=name, exact=True).bounding_box()["height"]
+                        assert h >= 44, f"{name}: {h}px"
 
             page.goto(origin + "/orgs/nusantara/sso")
 
@@ -175,8 +176,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(create).to_be_disabled()  # nothing to confirm until every field is filled
             expect(form.get_by_role("switch", name="Use PKCE", exact=True)).to_be_checked()  # PKCE is on by default
             if phone:
+                shot("create-dialog")  # settle the dialog's entry animation before measuring
                 touch_targets(form, ["Cancel", "Create connection"])  # the 44px rule is a coarse-pointer rule
-            shot("create-dialog")
             form.get_by_label("Provider ID", exact=True).fill("acme-sso")
             form.get_by_label("Email domain", exact=True).fill("nusantara.example")
             form.get_by_label("Discovery URL", exact=True).fill(DISCOVERY)
