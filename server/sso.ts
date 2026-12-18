@@ -2,11 +2,13 @@
 // /v1/engine/sso/connections routes. The route bodies live in engine.ts's dispatcher so capability, step-up,
 // the connection lock and the audit row stay in one visible order with every other engine action.
 import { resolveTxt } from "node:dns/promises"
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto"
+import { X509Certificate, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { domainToASCII } from "node:url"
 import { createRemoteJWKSet, decodeJwt } from "jose"
 import { verifyProviderIdToken } from "@better-auth/core/oauth2"
+import { DEFAULT_MAX_SAML_METADATA_SIZE, deriveSAMLIdentityProviderEntityID, deriveSAMLServiceProviderPolicy, type SAMLConfig } from "@better-auth/sso"
 import { chains, orgAccess, platformCapability } from "./acl.ts"
+import { issuer } from "./keys.ts"
 import { effectiveSsoDomains } from "./settings.ts"
 import type { Reader } from "./db.ts"
 
@@ -120,12 +122,132 @@ export async function strandedAccounts(c: Reader, providerId: string, configured
 }
 
 /** §4 public shape for the console: the stored record minus the secret (write-only, §2) plus the link count, the
- *  redirect URI the org admin must register at their IdP, and the TXT host so the page never hardcodes it. */
+ *  redirect URI the org admin must register at their IdP, and the TXT host so the page never hardcodes it. A SAML
+ *  connection carries no secret, but any private key a plugin-shaped row might hold is dropped the same way (§2). */
 export function presentConnection(row: Record<string, any>, links: number, linkCallbackUrl?: string) {
-  const { oidcConfig, ...rest } = row
+  const { oidcConfig, samlConfig, ...rest } = row
   const oidc = oidcConfig ? JSON.parse(oidcConfig) : null
-  return { ...rest, links, txtHost: `_noovoleum-auth.${row.domain}`, ...(linkCallbackUrl ? { linkCallbackUrl } : {}),
-    ...(oidc ? { oidcConfig: { ...oidc, clientSecret: undefined } } : { oidcConfig: null }) }
+  const saml: SAMLConfig | null = samlConfig ? withoutPrivateKeys(JSON.parse(samlConfig)) : null
+  return { ...rest, protocol: saml ? "saml" : "oidc", links, txtHost: `_noovoleum-auth.${row.domain}`,
+    ...(linkCallbackUrl && !saml ? { linkCallbackUrl } : {}),
+    ...(oidc ? { oidcConfig: { ...oidc, clientSecret: undefined } } : { oidcConfig: null }),
+    samlConfig: saml,
+    ...(saml ? { saml: { spEntityId: saml.issuer, acsUrl: spAcsUrl(saml), idpEntityId: samlIdpEntityId(saml), ssoUrl: saml.entryPoint } } : {}) }
+}
+
+// ---- §2 / §4 / §6.3: SAML connections ------------------------------------------------------------------------------
+// The stored samlConfig is the plugin's own shape (SAMLConfig, what /sso/register writes and the ACS reads back). Our
+// SP metadata is stored with it, so the SP entity ID and the ACS are pinned to the Better Auth mount (`issuer`, the
+// same base the link callback lesson taught) whatever host a request arrives on, and the public metadata route, the
+// download route and the ACS validation all read the one stored document.
+const SAML_POST = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
+const SAML_REDIRECT = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect"
+/** A persistent NameID: the link is keyed by it, so it must not be an address that can change. */
+export const SAML_NAMEID_FORMAT = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent"
+export const SAML_KEYS = ["metadataUrl", "metadataXml", "idpEntityId", "ssoUrl", "certificate"]
+export const OIDC_KEYS = ["discoveryUrl", "clientId", "clientSecret", "pkce"]
+const xmlAttr = (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;")
+
+/** §4: a SAML connection's own SP entity ID (never the IdP's issuer) and its ACS, on the Better Auth mount. */
+export function samlServiceProvider(providerId: string) {
+  const entityId = `${issuer}/sso/saml2/sp/metadata?providerId=${providerId}`
+  const acsUrl = `${issuer}/sso/saml2/sp/acs/${providerId}`
+  const metadata = `<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="${xmlAttr(entityId)}">`
+    + `<md:SPSSODescriptor AuthnRequestsSigned="false" WantAssertionsSigned="true" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">`
+    + `<md:NameIDFormat>${SAML_NAMEID_FORMAT}</md:NameIDFormat>`
+    + `<md:AssertionConsumerService Binding="${SAML_POST}" Location="${xmlAttr(acsUrl)}" index="0" isDefault="true"/>`
+    + `</md:SPSSODescriptor></md:EntityDescriptor>`
+  return { entityId, acsUrl, metadata }
+}
+
+/** Attributes of every `<prefix:local …>` start tag. Read-only display/extraction over metadata the plugin itself
+ *  validates (deriveSAMLIdentityProviderEntityID); never a trust decision on its own. */
+const tagAttrs = (xml: string, local: string) => [...xml.matchAll(new RegExp(`<(?:[\\w.-]+:)?${local}\\b([^>]*)>`, "g"))]
+  .map((m) => Object.fromEntries([...m[1]!.matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)].map((a) => [a[1]!, a[2] ?? a[3] ?? ""])))
+const httpUrl = (v: unknown): v is string => {
+  if (typeof v !== "string") return false
+  try { return [ "https:", "http:" ].includes(new URL(v).protocol) } catch { return false }
+}
+const spAcsUrl = (cfg: SAMLConfig) => tagAttrs(cfg.spMetadata?.metadata ?? "", "AssertionConsumerService")[0]?.Location ?? null
+export const spMetadataXml = (samlConfig: string | null) => {
+  try { return samlConfig ? (JSON.parse(samlConfig) as SAMLConfig).spMetadata?.metadata ?? null : null } catch { return null }
+}
+/** The IdP's effective entity ID, read the way the plugin reads it at sign-in; null when the config cannot say. */
+export const samlIdpEntityId = (cfg: SAMLConfig): string | null => {
+  try { return deriveSAMLIdentityProviderEntityID(cfg) || null } catch { return null }
+}
+/** The signing certificate set the verifier uses: idpMetadata.cert (wins), cert, or the metadata document's own. */
+export const samlSigningCerts = (cfg: Record<string, any>): string[] => {
+  const listed = cfg.idpMetadata?.cert ?? cfg.cert
+  const raw = listed !== undefined ? [listed].flat()
+    : [...(cfg.idpMetadata?.metadata ?? "").matchAll(/<(?:[\w.-]+:)?X509Certificate\b[^>]*>([^<]+)</g)].map((m) => m[1]!)
+  return raw.map((c) => c.replace(/-----(BEGIN|END) CERTIFICATE-----|\s+/g, "")).sort()
+}
+/** §5: the fields that name the IdP (and, for SAML, our SP side). Equal before and after, or the update is another
+ *  IdP's under the same links. OIDC: issuer, every stored endpoint, discovery URL, client id. SAML: the IdP's effective
+ *  entity id and sign-on URL, the SP entity id, ACS, NameID format and the signed-assertion rule (never the certificate
+ *  set, which may rotate). */
+export const connectionIdentity = (cfg: Record<string, any>, saml: boolean) => JSON.stringify(saml
+  ? [samlIdpEntityId(cfg as SAMLConfig), cfg.entryPoint, cfg.issuer, spAcsUrl(cfg as SAMLConfig), cfg.identifierFormat, cfg.wantAssertionsSigned]
+  : ["issuer", "discoveryEndpoint", "authorizationEndpoint", "tokenEndpoint", "jwksEndpoint", "userInfoEndpoint", "clientId"].map((k) => cfg[k]))
+const PRIVATE = ["privateKey", "privateKeyPass", "encPrivateKey", "encPrivateKeyPass"]
+function withoutPrivateKeys(cfg: Record<string, any>): any {
+  const strip = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([k]) => !PRIVATE.includes(k)))
+  return { ...strip(cfg), ...(cfg.spMetadata ? { spMetadata: strip(cfg.spMetadata) } : {}), ...(cfg.idpMetadata ? { idpMetadata: strip(cfg.idpMetadata) } : {}) }
+}
+/** A pasted signing certificate (PEM or bare base64 DER) as PEM, or null when it is not one X.509 certificate. */
+function pemCertificate(raw: unknown): string | null {
+  if (typeof raw !== "string") return null
+  const body = raw.replace(/-----(BEGIN|END) CERTIFICATE-----|\s+/g, "")
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(body)) return null
+  try { new X509Certificate(Buffer.from(body, "base64")) } catch { return null }
+  return `-----BEGIN CERTIFICATE-----\n${body.match(/.{1,64}/g)!.join("\n")}\n-----END CERTIFICATE-----`
+}
+
+/** §2 / §6.3: IdP metadata (by URL, fetched once, or pasted XML) or a manual entity ID + SSO URL + signing
+ *  certificate, mapped into the plugin's SAMLConfig. Fail closed: assertions must be signed (wantAssertionsSigned, and
+ *  the stored SP metadata says so too), AuthnRequests are unsigned (no SP private key is ever stored), no IdP-initiated
+ *  callback is configured. The plugin's own parser has the last word on whether the IdP side is usable. */
+export async function completeSamlConfig(input: Record<string, unknown>, providerId: string): Promise<
+  { ok: true; config: SAMLConfig; idpEntityId: string } | { ok: false; code: string }> {
+  const fail = (code: string) => ({ ok: false as const, code })
+  const { metadataUrl, metadataXml, idpEntityId, ssoUrl, certificate } = input
+  const manual = idpEntityId !== undefined || ssoUrl !== undefined || certificate !== undefined
+  if ([metadataUrl !== undefined, metadataXml !== undefined, manual].filter(Boolean).length !== 1) return fail("invalid_saml_source")
+  let idpMetadata: SAMLConfig["idpMetadata"], entryPoint: string | undefined
+  if (manual) {
+    if (typeof idpEntityId !== "string" || !idpEntityId.trim()) return fail("invalid_idp_entity_id")
+    if (!httpUrl(ssoUrl)) return fail("invalid_sso_url")
+    const cert = pemCertificate(certificate)
+    if (!cert) return fail("invalid_certificate")
+    entryPoint = ssoUrl
+    idpMetadata = { entityID: idpEntityId.trim(), cert, singleSignOnService: [{ Binding: SAML_REDIRECT, Location: ssoUrl }] }
+  } else {
+    let xml = metadataXml
+    if (metadataUrl !== undefined) {
+      if (!httpUrl(metadataUrl)) return fail("invalid_metadata_url")
+      try {
+        const res = await fetch(metadataUrl, { signal: AbortSignal.timeout(10_000) })
+        if (!res.ok) return fail("metadata_fetch_failed")
+        xml = await res.text()
+      } catch { return fail("metadata_fetch_failed") }
+    }
+    if (typeof xml !== "string" || !xml.trim() || Buffer.byteLength(xml) > DEFAULT_MAX_SAML_METADATA_SIZE) return fail("invalid_saml_metadata")
+    // Sign-in sends the AuthnRequest by redirect; a document without that service or a signing certificate cannot work.
+    entryPoint = tagAttrs(xml, "SingleSignOnService").find((a) => a.Binding === SAML_REDIRECT)?.Location
+    if (!httpUrl(entryPoint) || !/<(?:[\w.-]+:)?X509Certificate\b/.test(xml)) return fail("saml_metadata_incomplete")
+    idpMetadata = { metadata: xml }
+  }
+  const sp = samlServiceProvider(providerId)
+  const config: SAMLConfig = {
+    issuer: sp.entityId, entryPoint, idpMetadata, spMetadata: { metadata: sp.metadata },
+    wantAssertionsSigned: true, authnRequestsSigned: false, identifierFormat: SAML_NAMEID_FORMAT,
+  }
+  const entity = samlIdpEntityId(config)
+  let signed = false
+  try { signed = deriveSAMLServiceProviderPolicy(config).wantAssertionsSigned } catch { /* refused below */ }
+  if (!entity || !signed) return fail("invalid_saml_metadata")
+  return { ok: true, config, idpEntityId: entity }
 }
 
 export async function linkCount(c: Reader, providerId: string): Promise<number> {

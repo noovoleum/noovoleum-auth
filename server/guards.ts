@@ -693,11 +693,17 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
 })
 
 export const beforeHook = createAuthMiddleware(async (ctx) => {
-  // SSO §5: the plugin's own connection-management routes are refused outright (providersLimit: 0 answers
+  // SSO §5 / §6.3: the plugin's own connection-management routes are refused outright (providersLimit: 0 answers
   // registration with "disabled"; the exact-path ones sit in disabledPaths too, and the parameterized ones are cut
-  // here because disabledPaths compares literal paths). SAML routes stay disabled this phase (§6.2) — phase 3
-  // lands the ACS route and its origin rules and un-refuses exactly what it needs.
-  if (ctx.path.startsWith("/sso/saml2/") || ctx.path.startsWith("/sso/logout/"))
+  // here because disabledPaths compares literal paths). Of the SAML routes only the ACS and the SP metadata answer,
+  // and only for a SAML connection whose domain is verified: anything else is a plain 404 before the plugin runs —
+  // no redirect, no request state consumed. Single logout stays off (§5: not offered). The provider id is the
+  // router's own param (ACS) or query (metadata); a missing one is refused like an unknown one.
+  if (ctx.path.startsWith("/sso/saml2/sp/acs/") || ctx.path === "/sso/saml2/sp/metadata") {
+    const providerId = ctx.path === "/sso/saml2/sp/metadata" ? ctx.query?.providerId : ctx.params?.providerId
+    if (typeof providerId !== "string" || !await one(`select 1 from "ssoProvider" where "providerId" = $1 and "samlConfig" is not null and "domainVerified" is true`, [providerId]))
+      throw new APIError("NOT_FOUND", { message: "Not Found" })
+  } else if (ctx.path.startsWith("/sso/saml2/") || ctx.path.startsWith("/sso/logout/"))
     throw new APIError("NOT_FOUND", { message: "Not Found" })
   const failedEmail = failedSignInSubject(ctx)
   if (ctx.path === "/sign-in/email" && failedEmail !== undefined) {
