@@ -75,19 +75,51 @@ if (matched.length === 1 && matched[0]!.kind === "describe") {
       })
     }
   }
-  // Only split inner tests when every test() in the block is a literal top-level inner test (no dynamic loops).
-  const hasLoopTest = blockLines.some((l) => /^\s*for\s*\(/.test(l) && blockLines.slice(blockLines.indexOf(l), blockLines.indexOf(l) + 5).some((x) => /\btest\(/.test(x)))
+  // Only split inner tests when no describe-body loop dynamically registers test() calls
+  // (e.g. `  for (...) { test(...) }`; loops inside a test body are indented >= 4 spaces).
+  const hasLoopTest = blockLines.some(
+    (l, idx) => /^  for\s*\(/.test(l) && blockLines.slice(idx, idx + 5).some((x) => /^\s+test\(/.test(x)),
+  )
   if (innerTests.length > 1 && !hasLoopTest) {
     targets = innerTests
   }
 }
 
+// Legacy units through P19 (plus `app audience edit`, which relies on the seeded platform owner
+// state established by the prelude) share cumulative DB fixtures in file order. Keep them together
+// in one ordered bucket while parallelizing all independent P20+ feature suites across the rest.
+const SEQUENTIAL_PRELUDE_CUTOFF = "P20 OIDC parity:"
+const preludeStartIdx = allUnits.findIndex((u) => u.name.startsWith(SEQUENTIAL_PRELUDE_CUTOFF))
+const sequentialNames = new Set<string>(
+  preludeStartIdx > 0 ? allUnits.slice(0, preludeStartIdx).map((u) => u.name) : [],
+)
+sequentialNames.add("app audience edit")
+
 if (targets.length === 0) {
-  targets = matched.map((u) => ({
-    label: u.name,
-    pattern: u.kind === "test" ? `^${escapeRe(u.name)}$` : `^${escapeRe(u.name)} `,
-    weight: u.weight,
-  }))
+  const seqMatched = matched.filter((u) => sequentialNames.has(u.name))
+  const parMatched = matched.filter((u) => !sequentialNames.has(u.name))
+  if (seqMatched.length > 0 && parMatched.length > 0) {
+    targets.push({
+      label: `prelude (${seqMatched.length} sequential units)`,
+      pattern: seqMatched
+        .map((u) => `(?:${u.kind === "test" ? `^${escapeRe(u.name)}$` : `^${escapeRe(u.name)} `})`)
+        .join("|"),
+      weight: seqMatched.reduce((sum, u) => sum + u.weight, 0),
+    })
+    for (const u of parMatched) {
+      targets.push({
+        label: u.name,
+        pattern: u.kind === "test" ? `^${escapeRe(u.name)}$` : `^${escapeRe(u.name)} `,
+        weight: u.weight,
+      })
+    }
+  } else {
+    targets = matched.map((u) => ({
+      label: u.name,
+      pattern: u.kind === "test" ? `^${escapeRe(u.name)}$` : `^${escapeRe(u.name)} `,
+      weight: u.weight,
+    }))
+  }
 }
 
 const maxWorkers = Math.max(1, Number(process.env.PROOFS_WORKERS ?? "8") || 8)
