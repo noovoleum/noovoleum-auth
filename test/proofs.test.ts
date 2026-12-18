@@ -29,12 +29,15 @@ const claimedPorts = new Set<number>()
 // process holds it on IPv6 (an ipv6Only or [::1]-specific holder), and the server then dies with EADDRINUSE (seen in whole-file
 // runs; spawnServer now reports it).
 type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+const portBase = Number(process.env.PROOFS_PORT_BASE ?? "0")
+let nextAssignedPort = portBase
 const freePort = async (): Promise<number> => {
   for (let attempt = 0, last = ""; ; attempt++) {
+    const candidate = portBase ? nextAssignedPort++ : 0
     const port = await new Promise<number>((resolvePort) => {
       const listener = createServer()
       listener.once("error", (e) => { last = String((e as NodeJS.ErrnoException).code ?? e); resolvePort(0) })
-      listener.listen(0, () => {
+      listener.listen(candidate, () => {
         const address = listener.address()
         listener.close(() => resolvePort(typeof address === "object" && address ? address.port : 0))
       })

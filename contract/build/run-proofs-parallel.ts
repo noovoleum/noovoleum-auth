@@ -153,7 +153,7 @@ const results = await Promise.all(
     const proc = Bun.spawn(
       ["bun", "test", "test/proofs.test.ts", "--timeout", "60000", "--test-name-pattern", pattern],
       {
-        env: { ...process.env, TMPDIR: wTmp },
+        env: { ...process.env, TMPDIR: wTmp, PROOFS_PORT_BASE: String(20000 + idx * 1000) },
         stdout: "pipe",
         stderr: "pipe",
       },
