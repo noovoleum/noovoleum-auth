@@ -126,9 +126,12 @@ export async function migrate(backfillAudit = false) {
     create unique index if not exists sso_provider_one_per_org on "ssoProvider"("organizationId") where "organizationId" is not null;
     create unique index if not exists sso_provider_one_per_domain on "ssoProvider"(lower("domain"));
     -- The challenge token column is ours (the plugin's schema carries domainVerified only); without it the
-    -- challenge/verify routes have nothing to write (found by the f-sso proof lane).
+    -- challenge/verify routes have nothing to write (found by the f-sso proof lane). The plugin's migration makes
+    -- userId NOT NULL (it assumes the registrar is always a signed-in user); org connections have no owning user,
+    -- so the column is nullable here — sign-in resolves by providerId alone.
     alter table "ssoProvider" add column if not exists "domainVerified" boolean;
     alter table "ssoProvider" add column if not exists "domainVerificationToken" text not null default '';
+    alter table "ssoProvider" alter column "userId" drop not null;
     create table if not exists noov_platform (one boolean primary key default true check (one), org_id text not null unique);
     create table if not exists noov_schema_version (one boolean primary key default true check (one), version integer not null, updated_at timestamptz not null default now());
     insert into noov_schema_version (one, version) values (true, ${MIGRATION_VERSION})

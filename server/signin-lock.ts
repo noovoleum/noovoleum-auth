@@ -36,7 +36,7 @@ async function keepSignIn(tx: Reader, unlink: boolean, context: { socialProvider
   // (SSO §5: a link to a standing connection is a way in); the password only if set.
   const live = (context.socialProviders ?? []).map((p) => p.id)
   const left = await one<{ ok: boolean }>(tx,
-    `select exists(select 1 from account where "userId"=$1 and id<>$2 and ("providerId"=any($4) or exists(select 1 from ssoProvider sp where sp."providerId"=account."providerId") or ("providerId"='credential' and password is not null)))
+    `select exists(select 1 from account where "userId"=$1 and id<>$2 and ("providerId"=any($4) or exists(select 1 from "ssoProvider" sp where sp."providerId"=account."providerId") or ("providerId"='credential' and password is not null)))
          or exists(select 1 from passkey where "userId"=$1 and id<>$3) ok`, [uid, unlink ? id : "", unlink ? "" : id, live])
   if (!left?.ok) throw new APIError("FORBIDDEN", { code: "last_sign_in_method", message: "This is your only way to sign in. Add another sign-in method first." })
 }
