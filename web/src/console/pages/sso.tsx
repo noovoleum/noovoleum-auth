@@ -27,7 +27,8 @@ const url = (providerId?: string, action = "") => `/v1/engine/sso/connections${p
 
 type Connection = {
   providerId: string; organizationId: string; domain: string; domainVerified: boolean; domainVerificationToken?: string | null
-  issuer: string; links: number; oidcConfig: { discoveryEndpoint?: string; clientId?: string; pkce?: boolean } | null
+  issuer: string; links: number; txtHost?: string; linkCallbackUrl?: string
+  oidcConfig: { discoveryEndpoint?: string; clientId?: string; pkce?: boolean } | null
 }
 type Refused = Error & { code?: string }
 
@@ -53,25 +54,30 @@ const REFUSALS: Record<string, string> = {
   account_stranded: "Some accounts would keep no way to sign in.",
   forbidden: "You don’t have permission to change this connection.",
   not_found: "This connection no longer exists.",
+  step_up_replayed: "That code was already used. Wait for the next one and enter it fresh.",
+  step_up_rate_limit: "Too many attempts. Wait a few minutes, then request a new code.",
 }
 
 function refusal(e: Refused) {
   const code = e.code ?? ""
   if (code === "account_stranded" && e instanceof ApiError) {
-    // The server returns the names top-level; `detail.accounts` is accepted too.
-    const found = e.body.accounts ?? (e.body.detail as { accounts?: unknown } | undefined)?.accounts
+    // The server returns the names top-level; `detail.accounts` is accepted too. Body may be JSON null (F7).
+    const found = e.body?.accounts ?? (typeof e.body?.detail === "object" ? (e.body.detail as { accounts?: unknown })?.accounts : undefined)
     const emails = Array.isArray(found) ? found.filter((a): a is string => typeof a === "string") : []
     if (emails.length) return `These accounts would keep no way to sign in: ${emails.join(", ")}.`
   }
   return REFUSALS[code] ?? e.message
 }
 
-/** `back` handler for ConfirmUserAction: a nameable refusal closes the code dialog and is shown by the caller. The
- *  step-up family stays inside the dialog, which words it itself and lets the operator retry. */
-const take = (show: (message: string) => void) => (e: Refused) => {
+/** `back` handler for ConfirmUserAction: a nameable refusal closes the code dialog, shows the caller's message and
+ *  refreshes the list — a refusal like not_found or identity_conflict reflects server state another actor changed
+ *  (review F8), so the stale row must not sit there inviting a repeat. The step-up family stays inside the dialog,
+ *  which words it itself and lets the operator retry. */
+const take = (show: (message: string) => void, refresh?: () => void) => (e: Refused) => {
   const code = e.code ?? ""
   if (code === "step_up_required" || !Object.hasOwn(REFUSALS, code)) return false
   show(refusal(e))
+  refresh?.()
   return true
 }
 
@@ -104,7 +110,7 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
         : "Creating checks the discovery URL once and stores what it finds. The domain signs nobody in until its TXT record is proved.",
       url: url(existing?.providerId), method: "POST",
       fields: { ...(existing ? {} : { organizationId: orgId, providerId }), domain: domain.trim(), discoveryUrl: discoveryUrl.trim(), clientId: clientId.trim(), clientSecret, pkce, confirm: true },
-      back: take((message) => { setError(message); setStep(undefined) }),
+      back: take((message) => { setError(message); setStep(undefined) }, () => void refresh()),
       onSuccess: () => { toast.success(existing ? "Connection saved" : "Connection created. Challenge the domain next."); close() },
     })
   }
@@ -151,7 +157,7 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 }
 
 function TxtPanel({ c }: { c: Connection }) {
-  const host = `_noovoleum-auth.${c.domain}`
+  const host = c.txtHost ?? `_noovoleum-auth.${c.domain}`
   const value = c.domainVerificationToken ?? ""
   return <div role="group" aria-label={`DNS record for ${c.providerId}`} className="mx-4 mb-3 grid gap-2 rounded-md border border-tone-warning/40 bg-muted/40 p-3 text-sm">
     <p className="font-medium">Add this TXT record at your DNS provider, then press Verify domain.</p>
@@ -182,13 +188,14 @@ export function SsoPage({ orgId }: { orgId: string }) {
   const items = query.data?.items ?? []
   const act = (title: string, description: ReactNode, c: Connection, action: string, fields: Record<string, unknown>, done: string) => {
     setNotice("")
-    setStep({ title, description, url: url(c.providerId, action), method: "POST", fields, back: take(setNotice), onSuccess: () => toast.success(done) })
+    setStep({ title, description, url: url(c.providerId, action), method: "POST", fields, back: take(setNotice, () => void refresh()), onSuccess: () => toast.success(done) })
   }
+  // One connection per organization (server-enforced): creation lives in the empty state only, so the header carries
+  // no add action that could only ever end in a conflict refusal (review F2).
   const add = <Button className={touch} onClick={() => { setNotice(""); setDialog("create") }}><Plus aria-hidden />Add connection</Button>
   const denied = query.error instanceof ApiError && (query.error.status === 401 || query.error.status === 403)
   return <>
-    <PageHeader title="Single sign-on" description="Let people at your email domain sign in with your own identity provider (OpenID Connect)."
-      actions={canManage && !query.isPending && !query.isError && items.length > 0 ? add : null} />
+    <PageHeader title="Single sign-on" description="Let people at your email domain sign in with your own identity provider (OpenID Connect)." />
     {!canManage && !query.isError && <Alert><AlertDescription>You can view this organization’s connection. Changing it needs the <code className="font-mono text-xs">{MANAGE}</code> permission.</AlertDescription></Alert>}
     {notice && <Alert variant="destructive"><AlertDescription>{notice}</AlertDescription></Alert>}
     {query.isPending ? <Skeleton className="h-36 w-full" aria-label="Loading connections" />
@@ -212,6 +219,10 @@ export function SsoPage({ orgId }: { orgId: string }) {
             <dl className="grid gap-x-6 gap-y-2 px-4 py-3 text-sm sm:grid-cols-2">
               <Field label="Domain">{c.domain}</Field>
               <Field label="Issuer"><code className="text-xs">{c.issuer}</code></Field>
+              {c.linkCallbackUrl && <Field label="Redirect URI at your identity provider">
+                <span className="flex min-w-0 items-center gap-2"><code className="min-w-0 text-xs [overflow-wrap:anywhere]">{c.linkCallbackUrl}</code>
+                <Button type="button" variant="outline" size="sm" className={touch} aria-label={`Copy redirect URI for ${c.providerId}`} onClick={() => void copy(c.linkCallbackUrl!)}><Copy aria-hidden /> Copy</Button></span>
+                <span className="text-xs text-muted-foreground">Register this URL at your identity provider or sign-in and linking fail with redirect_uri_mismatch.</span></Field>}
               <Field label="Linked accounts">{c.links}</Field>
               <Field label="Sign-in">{c.domainVerified
                 ? <span className="text-positive">Open: people at {c.domain} can sign in through this connection.</span>

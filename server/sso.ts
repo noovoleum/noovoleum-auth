@@ -35,10 +35,12 @@ export async function ssoCapable(c: Reader, userId: string, orgId: string, permi
     (e.id === orgId || (e.scope === "subtree" && chain.path.includes(e.id))))
 }
 
-/** §5 read gate: org member with sso:connection:read, or a platform role with auth:org:read. */
-export function ssoReadable(c: Reader, userId: string, orgId: string): Promise<boolean> {
-  return ssoCapable(c, userId, orgId, "sso:connection:read")
-    .then((yes) => yes || platformCapability(userId, "auth:org:read", c))
+/** §5 read gate: org member with sso:connection:read, or platform auth:org:read. Manage implies read: an operator
+ *  allowed to change a connection is allowed to see it (review F3 — otherwise manage-without-read is a dead end). */
+export async function ssoReadable(c: Reader, userId: string, orgId: string): Promise<boolean> {
+  return (await ssoCapable(c, userId, orgId, "sso:connection:read"))
+    || (await ssoCapable(c, userId, orgId, "sso:connection:manage"))
+    || platformCapability(userId, "auth:org:read", c)
 }
 
 /** §5: ids of every other sign-in path — built-in account providers and every configured provider, the staff IdP
@@ -117,12 +119,13 @@ export async function strandedAccounts(c: Reader, providerId: string, configured
   return rows
 }
 
-/** §4 public shape for the console: the stored record minus the secret (write-only, §2) plus the link count, and the
- *  redirect URI the org admin must register at their IdP (review: nothing else shows it). */
+/** §4 public shape for the console: the stored record minus the secret (write-only, §2) plus the link count, the
+ *  redirect URI the org admin must register at their IdP, and the TXT host so the page never hardcodes it. */
 export function presentConnection(row: Record<string, any>, links: number, linkCallbackUrl?: string) {
   const { oidcConfig, ...rest } = row
   const oidc = oidcConfig ? JSON.parse(oidcConfig) : null
-  return { ...rest, links, ...(linkCallbackUrl ? { linkCallbackUrl } : {}), ...(oidc ? { oidcConfig: { ...oidc, clientSecret: undefined } } : { oidcConfig: null }) }
+  return { ...rest, links, txtHost: `_noovoleum-auth.${row.domain}`, ...(linkCallbackUrl ? { linkCallbackUrl } : {}),
+    ...(oidc ? { oidcConfig: { ...oidc, clientSecret: undefined } } : { oidcConfig: null }) }
 }
 
 export async function linkCount(c: Reader, providerId: string): Promise<number> {

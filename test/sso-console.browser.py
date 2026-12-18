@@ -94,10 +94,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 row = conns[0] if conns else None
                 if tail == "":
                     assert set(body) == CREATE_KEYS, body
+                    # Table-driven refusal pass (review F10): one code per loop iteration, answered here.
+                    if state.get("refusal"):
+                        return r.fulfill(**problem(409, state.pop("refusal")))
                     if not state["claimable"]:
                         return r.fulfill(**problem(409, "domain_unclaimable"))
                     conns.append({"providerId": body["providerId"], "organizationId": "nusantara", "domain": body["domain"], "domainVerified": False,
                                   "domainVerificationToken": "", "issuer": ISSUER, "links": 2,
+                                  "linkCallbackUrl": ISSUER + "/v1/engine/sso/link/callback",
                                   "oidcConfig": {"discoveryEndpoint": body["discoveryUrl"], "clientId": body["clientId"], "pkce": body["pkce"]}})
                     return r.fulfill(status=201, json={"ok": True, "providerId": body["providerId"]})
                 assert row and tail.split("/")[0] == row["providerId"], tail
@@ -198,6 +202,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             item = page.get_by_role("listitem", name="acme-sso", exact=True)
             expect(item).to_contain_text("Domain not verified")
             expect(item).to_contain_text("2 linked accounts")
+            # The redirect URI the org admin must register at their IdP (review F1/MAJOR): shown and copyable.
+            expect(item).to_contain_text("/v1/engine/sso/link/callback")
             expect(item).to_contain_text(ISSUER)
             expect(item).to_contain_text("Closed: nobody can sign in through this connection until the domain is proved.")
             expect(item.get_by_role("group")).to_have_count(0)  # no challenge yet, so no TXT record to show
@@ -293,6 +299,35 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             enter_code("Delete acme-sso")
             expect(page.get_by_text("No single sign-on connection yet", exact=True)).to_be_visible()
             expect(page.get_by_role("listitem", name="acme-sso", exact=True)).to_have_count(0)
+
+            # F10: every remaining refusal the create dialog can show, table-driven — the sentence must be the
+            # mapped one, never the generic 409 wording or a raw code.
+            REFUSAL_TEXT = {
+                "conflict": "already has a connection", "discovery_failed": "couldn’t fetch the discovery URL",
+                "discovery_incomplete": "missing endpoints", "invalid_domain": "bare name",
+                "invalid_discovery_url": "starting with https://", "invalid_client_id": "client ID from your identity",
+                "invalid_client_secret": "never shown again", "provider_id_reserved": "reserved for another sign-in method",
+                "confirm_required": "press-and-hold button", "no_challenge": "Challenge the domain first",
+                "challenge_changed": "challenge changed while verifying"}
+            def fill_create(form):
+                form.get_by_label("Provider ID", exact=True).fill("acme-sso")
+                form.get_by_label("Email domain", exact=True).fill("nusantara.example")
+                form.get_by_label("Discovery URL", exact=True).fill(DISCOVERY)
+                form.get_by_label("Client ID", exact=True).fill("noovoleum-auth")
+                form.get_by_label("Client secret", exact=True).fill("DEMO ONLY — NOT A CREDENTIAL")
+            for code, fragment in REFUSAL_TEXT.items():
+                state["refusal"] = code
+                page.get_by_role("button", name="Add connection", exact=True).click()
+                loop_form = page.get_by_role("dialog", name="Add connection", exact=True)
+                fill_create(loop_form)
+                hold(loop_form.get_by_role("button", name="Create connection", exact=True))
+                enter_code("Create connection")
+                alert = loop_form.get_by_role("alert")
+                expect(alert).to_be_visible()
+                text = alert.inner_text()
+                assert fragment in text and code not in text, (code, text)
+                loop_form.get_by_role("button", name="Cancel", exact=True).click()
+                expect(loop_form).to_have_count(0)
 
             assert not errors, errors
             context.close()

@@ -35,7 +35,7 @@ const overview = createRoute({ getParentRoute: () => org, path: "/overview", com
 const members = createRoute({ getParentRoute: () => org, path: "/members", component: () => <Members orgId={org.useParams().orgId} /> })
 const roles = createRoute({ getParentRoute: () => org, path: "/roles", component: () => <Roles orgId={org.useParams().orgId} /> })
 const ceiling = createRoute({ getParentRoute: () => org, path: "/ceiling", component: () => <CeilingPage orgId={org.useParams().orgId} /> })
-const sso = createRoute({ getParentRoute: () => org, path: "/sso", component: () => <SsoPage orgId={org.useParams().orgId} /> })
+const sso = createRoute({ getParentRoute: () => org, path: "/sso", component: () => { const orgId = org.useParams().orgId; return <SsoPage key={orgId} orgId={orgId} /> } })
 const orgAudit = createRoute({ getParentRoute: () => org, path: "/audit", component: () => <OrgAuditPage orgId={org.useParams().orgId} /> })
 const appSearch = (search: Record<string, unknown>) => ({ q: typeof search.q === "string" ? search.q.slice(0, 100) : "" })
 const applications = createRoute({ getParentRoute: () => shell, path: "/applications", validateSearch: appSearch,

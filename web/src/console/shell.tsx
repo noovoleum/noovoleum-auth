@@ -92,6 +92,8 @@ const ORG_PAGES = [
 type OrgPage = (typeof ORG_PAGES)[number]["page"]
 const orgPath = (page: OrgPage) => `/orgs/$orgId/${page}` as "/orgs/$orgId/overview"
 // Single sign-on: a member holding a connection capability, or platform staff who can read organizations (SSO §5).
+// ponytail: visibility, like the page's own gating, reads this member's own org entry only — an ancestor's
+// subtree grant is invisible in the shell though the server allows it (review F4). Surface through /v1/me if used.
 const canSeeSso = (me: Me, org: Org) => !!me.orgRead || org.permissions.some((p) => p === "sso:connection:read" || p === "sso:connection:manage")
 const orgPageVisible = (me: Me, org: Org, page: OrgPage) => page === "audit" ? canReadOrgAudit(me, org) : page === "sso" ? canSeeSso(me, org) : true
 const orgPages = (me: Me, org: Org) => ORG_PAGES.filter((p) => orgPageVisible(me, org, p.page))

@@ -15,8 +15,10 @@ export const path = (kind: string, id?: string) => `/v1/engine/${kind}${id ? `/$
 export async function json<A>(url: string, options?: RequestInit): Promise<A> {
   const res = await fetch(url, { ...options, cache: "no-store", redirect: "error", headers: { accept: "application/json", ...(options?.body ? {"content-type":"application/json"} : {}) } })
   if (!res.ok) {
-    const body = await res.json().catch(() => ({})) as Record<string, unknown>, code = typeof body.code === "string" ? body.code : undefined
-    const fail = (message: string) => new ApiError(message, res.status, code, body)
+    // The body can be valid JSON `null` (only parse failures are caught above) — guard before reading .code (review F7).
+    const body = await res.json().catch(() => ({})) as Record<string, unknown> | null
+    const code = body !== null && typeof body === "object" && typeof body.code === "string" ? body.code : undefined
+    const fail = (message: string) => new ApiError(message, res.status, code, body ?? undefined)
     if (code === "step_up_required") throw fail("This needs a fresh code. Enter one from your authenticator app, or ask for an email code.")
     if (code === "step_up_failed") throw fail("That code isn’t right. Check it and try again.")
     // A locked mailed code cannot be retried: only a new one works.
