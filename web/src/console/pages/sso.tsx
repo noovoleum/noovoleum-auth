@@ -142,8 +142,8 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
           </div>
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <DialogFooter>
-            <Button type="button" variant="outline" className={touch} onClick={close}>Cancel</Button>
-            <ConfirmButton mode="hold" label={label} disabled={!valid} className={touch} description="Then confirm with a code." onConfirm={begin} />
+            <Button type="button" variant="outline" className={`${touch} h-11`} onClick={close}>Cancel</Button>
+            <ConfirmButton mode="hold" label={label} disabled={!valid} className={`${touch} h-11`} description="Then confirm with a code." onConfirm={begin} />
           </DialogFooter>
         </form>
       </DialogContent>

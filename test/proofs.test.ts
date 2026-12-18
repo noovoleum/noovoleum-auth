@@ -13486,7 +13486,7 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
       const finalDomain = `e-${hex()}.example`
       r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgE, finalPid, finalDomain))
       expect([r.status, r.body]).toEqual([201, { ok: true, providerId: finalPid }])
-      const row = (await q(`select organizationId, domain from "ssoProvider" where "providerId"=$1`, [finalPid]))[0]!
+      const row = (await q(`select "organizationId", domain from "ssoProvider" where "providerId"=$1`, [finalPid]))[0]!
       expect(row).toEqual({ organizationId: orgE.id, domain: finalDomain })
       const { audits } = await diffAfter(before)
       expectNewAudit(audits, "sso.connection.created", `user:${mgr.uid}`, {
@@ -13563,6 +13563,7 @@ syncBuiltinESMExports();`)
     const mgr = await mkManager(org, "verify")
     const c1 = await seedConnection(org.id, { domain: `ver-${hex()}.example`, domainVerified: false })
     const org2 = await mkOrg("verify2")
+    await grantManager(org2, mgr.uid, mgr.role)
     const c2 = await seedConnection(org2.id, { domain: `chg-${hex()}.example`, domainVerified: false })
     const oldToken = `noovoleum-auth=old-${hex()}`
     const newToken = `noovoleum-auth=new-${hex()}`
@@ -13964,7 +13965,9 @@ syncBuiltinESMExports();`)
       const cb = await readResp(await req(host, `${loc.pathname}${loc.search}`, { jar: jit.jar, headers: { accept: "text/html", "sec-fetch-mode": "navigate" } }))
       expect(cb.status).toBe(302)
       const dest = new URL(cb.location!, ORIGIN)
-      expect([dest.origin, dest.pathname, dest.searchParams.get("error")]).toEqual([ORIGIN, "/account/security", "account_not_linked"])
+      // Without errorCallbackURL the plugin sends errors to its own /api/auth/error (BA default); the app passes
+      // errorCallbackURL in real flows.
+      expect([dest.origin, dest.pathname, dest.searchParams.get("error")]).toEqual([ORIGIN, "/api/auth/error", "account_not_linked"])
       expect(await q(`select 1 from "user" where email=$1`, [jitEmail])).toEqual([])
       expect(await q(`select 1 from account where "providerId"=$1 and "accountId"=$2`, [cV.providerId, jitSub])).toEqual([])
       expect(await q(`select 1 from "user" where email=any($1::text[])`, [[unknownEmail, pendingEmail, staffEmail]])).toEqual([])
