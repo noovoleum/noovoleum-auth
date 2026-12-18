@@ -8,6 +8,10 @@ import { writeAudit } from "./audit-write.ts"
 import { hashSecret } from "./guards.ts"
 
 const ownerPermissions = PLATFORM_ROLES.platform_owner!
+// The connection catalog rides its own 'sso' acl_app row (orgAccess resolves by app prefix); prepareInstallation's
+// fresh-install check must know this seed exactly, or no fresh deployment can ever bootstrap.
+const ssoPermissions = ["sso:connection:read", "sso:connection:manage"]
+const ssoAudience = `${origin}/sso`
 const emailField = z.string().trim().toLowerCase().max(254).email()
 const input = z.strictObject({
   name: z.string().trim().min(1).max(128),
@@ -50,18 +54,19 @@ export async function prepareInstallation() {
     // Run after schema/catalog creation, before seeding OAuth resources or signing keys.
     // Everything except the revision and schema-version singletons, system catalog and its insert audit must be empty.
     if ((await c.query(`select 1 where
-      exists (select 1 from acl_app where app <> 'auth' or audience <> $1 or
-        client_id is not null or manifest is not null or launch_url is not null or registry_url is not null or
-        registry_hash is not null or registry_fetched_at is not null) or
-      exists (select 1 from acl_permission where app <> 'auth' or not (resource||':'||action=any($2))) or
-      exists (select 1 from audit_event where tbl not in ('acl_app','acl_permission') or op <> 'INSERT' or row_id is distinct from 'auth') or
+      exists (select 1 from acl_app where not ((app = 'auth' and audience = $1 or app = 'sso' and audience = $3)
+        and client_id is null and manifest is null and launch_url is null and registry_url is null and
+        registry_hash is null and registry_fetched_at is null)) or
+      exists (select 1 from acl_permission where not ((app = 'auth' and resource||':'||action = any($2))
+        or (app = 'sso' and resource||':'||action = any($4)))) or
+      exists (select 1 from audit_event where tbl not in ('acl_app','acl_permission') or op <> 'INSERT' or row_id not in ('auth','sso')) or
       exists (select 1 from event_outbox where (
-        class = 'audit' and data->>'operation' = 'insert' and data->>'row_id' = 'auth' and data ? 'audit_event_id' and (
+        class = 'audit' and data->>'operation' = 'insert' and data->>'row_id' in ('auth','sso') and data ? 'audit_event_id' and (
           (type = 'audit.acl_app.insert' and data->>'table' = 'acl_app') or
           (type = 'audit.acl_permission.insert' and data->>'table' = 'acl_permission')
         )
       ) is not true)`,
-      [origin, ownerPermissions])).rowCount) throw populated()
+      [origin, ownerPermissions, ssoAudience, ssoPermissions])).rowCount) throw populated()
     const { rows: tables } = await c.query<{ relation: string }>(`select format('%I.%I',schemaname,tablename) as relation
       from pg_tables where schemaname='public' and tablename not in ('acl_revision','noov_schema_version','acl_app','acl_permission','audit_event','event_outbox')`)
     for (const { relation } of tables) {
