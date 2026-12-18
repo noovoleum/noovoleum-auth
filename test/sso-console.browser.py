@@ -174,7 +174,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             create = form.get_by_role("button", name="Create connection", exact=True)
             expect(create).to_be_disabled()  # nothing to confirm until every field is filled
             expect(form.get_by_role("switch", name="Use PKCE", exact=True)).to_be_checked()  # PKCE is on by default
-            touch_targets(form, ["Cancel", "Create connection"])
+            if phone:
+                touch_targets(form, ["Cancel", "Create connection"])  # the 44px rule is a coarse-pointer rule
             shot("create-dialog")
             form.get_by_label("Provider ID", exact=True).fill("acme-sso")
             form.get_by_label("Email domain", exact=True).fill("nusantara.example")
