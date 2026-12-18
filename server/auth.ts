@@ -7,6 +7,7 @@ import { z } from "zod"
 import { admin, emailOTP, genericOAuth, jwt, openAPI, organization } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
 import { passkey } from "@better-auth/passkey"
+import { sso } from "@better-auth/sso"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { domainToASCII, domainToUnicode } from "node:url"
 import { activeUser, pool } from "./db.ts"
@@ -217,11 +218,16 @@ export const auth = betterAuth({
   // allowUnlinkingAll: its last-account rule only counts accounts; server/signin-lock.ts counts passkeys and the email code in the delete's own transaction.
   account: { accountLinking: { requireLocalEmailVerified: true, allowUnlinkingAll: true } },
   user: { additionalFields: { deletedAt: { type: "date", required: false, input: false, fieldName: "deleted_at" } }, async validateUserInfo({ user, source }) {
+    const sso = (source as { sso?: { providerId?: string } }).sso
     if (source.action === "create-user") {
       // A first login through the staff IdP creates the account only for an address the IdP asserts as verified. Better Auth
       // writes the user and the link row before it refuses an unverified address (oauth2/link-account.mjs:317-370), and the
       // database's link rule would then verify it. A refusal here writes nothing.
       if (source.oauth?.providerId === ssoProvider && user.emailVerified !== true) return { error: "email_not_verified" }
+      // SSO §3: a connection starts no first login this phase — JIT stays off for everyone (owner default), so every
+      // create-user a connection starts is refused here, whatever the request says (requestSignUp bypasses
+      // disableImplicitSignUp in the OIDC callback and the SAML callback never reads it).
+      if (sso?.providerId) return { error: "sso_sign_up_refused" }
       return
     }
     if (source.action !== "link-account") return
@@ -229,6 +235,9 @@ export const auth = betterAuth({
     // the staff IdP verifies an address that is not verified here yet by a rule in the database, with the link row itself
     // (engine-store.ts, noov_sso_link_verifies).
     if ((await getOAuthState())?.link) return
+    // SSO §3: implicit link is off for every connection this phase — a same-email unlinked match is refused and the
+    // user links it from Account security. (source.oauth is unset on a connection sign-in; the plugin passes source.sso.)
+    if (sso?.providerId) return { error: "account_not_linked" }
     const provider = source.oauth?.providerId
     if (!provider || !socialSignIn.includes(provider) || user.emailVerified !== true) return { error: "account_not_linked" }
     // Google is authoritative for Gmail and Workspace, not third-party addresses on consumer Google accounts.
@@ -257,6 +266,10 @@ export const auth = betterAuth({
     // Email codes are for sign-in only: no email verification, password reset or email change by code.
     "/email-otp/check-verification-otp", "/email-otp/verify-email", "/email-otp/request-password-reset",
     "/forget-password/email-otp", "/email-otp/reset-password", "/email-otp/request-email-change", "/email-otp/change-email",
+    // SSO §5: only our /v1 endpoints write connections. providersLimit: 0 answers native registration; these are the
+    // remaining exact-path management routes. The parameterized logout and SAML routes are refused in guards.ts.
+    "/sso/register", "/sso/update-provider", "/sso/delete-provider", "/sso/request-domain-verification",
+    "/sso/verify-domain", "/sso/providers", "/sso/get-provider",
   ],
   // Fail closed: no self sign-up. Accounts come from admins (cli) or Authentik.
   emailAndPassword: { enabled: true, disableSignUp: true, minPasswordLength: 12 },
@@ -334,6 +347,27 @@ export const auth = betterAuth({
     ...emailCodes,
     ...(emailFrom ? [emailMagicLinks(sendSignInLink)] : []),
     ...federation,
+    // SSO §2–§5: self-serve OIDC connections. providersLimit: 0 — only our /v1 endpoints write connections;
+    // the domain-verification gate is on; provisioning and implicit sign-up are off. resolveUser implements the
+    // account policy (§3) inside the callback's lock transaction: a linked account signs in, everyone else is
+    // refused (implicit link and JIT stay off this phase). The OIDC callback requires a verified ID token when a
+    // resolver is set (id_token_required_for_user_resolution), so the claims we read are the verified ones.
+    sso({
+      providersLimit: 0,
+      disableImplicitSignUp: true,
+      domainVerification: { enabled: true },
+      organizationProvisioning: { disabled: true },
+      resolveUser: async (input, cx) => {
+        // SAML stays disabled this phase (§6.2); a SAML connection cannot be created, and its routes are refused.
+        if (input.protocol !== "oidc") return { action: "reject", code: "sso_provider_disabled" }
+        const linked = await cx.database.findOne<{ userId: string }>({ model: "account", where: [
+          { field: "providerId", value: input.providerId },
+          { field: "accountId", value: input.accountKey.accountId },
+        ] })
+        if (!linked) return { action: "reject", code: "account_not_linked" }
+        return { action: "continue" }
+      },
+    }),
   ],
 })
 

@@ -32,10 +32,11 @@ async function keepSignIn(tx: Reader, unlink: boolean, context: { socialProvider
   if (unlink && await one(tx, `select 1 from account where id=$1 and "userId"=$2 and "providerId"='credential'`, [id, uid]))
     throw new APIError("FORBIDDEN", { code: "credential_unlink_refused", message: "The password sign-in of this account cannot be removed." })
   if (process.env.AUTH_EMAIL_FROM) return
-  // A link is a way in only while its provider is configured (Google/Microsoft by env, the SSO provider); the password only if set.
+  // A link is a way in only while its provider is configured (Google/Microsoft by env) or its connection stands
+  // (SSO §5: a link to a standing connection is a way in); the password only if set.
   const live = (context.socialProviders ?? []).map((p) => p.id)
   const left = await one<{ ok: boolean }>(tx,
-    `select exists(select 1 from account where "userId"=$1 and id<>$2 and ("providerId"=any($4) or ("providerId"='credential' and password is not null)))
+    `select exists(select 1 from account where "userId"=$1 and id<>$2 and ("providerId"=any($4) or exists(select 1 from "ssoProvider" sp where sp."providerId"=account."providerId") or ("providerId"='credential' and password is not null)))
          or exists(select 1 from passkey where "userId"=$1 and id<>$3) ok`, [uid, unlink ? id : "", unlink ? "" : id, live])
   if (!left?.ok) throw new APIError("FORBIDDEN", { code: "last_sign_in_method", message: "This is your only way to sign in. Add another sign-in method first." })
 }
@@ -68,6 +69,10 @@ async function transact<A>(context: AuthContext, key: string, f: (tx: Reader, ad
           await reader.query(`set local lock_timeout = '5s'`)
           await reader.query(`set local statement_timeout = '10s'`)
           await reader.query(`select pg_advisory_xact_lock(hashtext($1))`, [key])
+          // SSO §5: the removal's what-would-remain check is serialized against connection deletions by the fence they
+          // hold, taken right after the account's own sign-in lock, so a removal and a deletion started together end
+          // one after the other and each check sees what the other committed.
+          await reader.query(`select revision from acl_revision where one for update`)
           return fn(adapter)
         }),
       }, async () => {

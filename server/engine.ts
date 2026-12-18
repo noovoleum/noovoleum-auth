@@ -12,6 +12,8 @@ import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
 import { SSO_DOMAINS_KEY, normalizeSsoDomains, securitySettings, writeSsoDomains } from "./settings.ts"
+import { CONNECTION_ID, RESERVED_PROVIDER_IDS, beginLink, completeOidcConfig, configHash, domainClaimable, idpLinkRefusal, linkCount, normalizeDomain, presentConnection, readLinkState, requestChallengeToken, ssoCapable, ssoReadable, strandedAccounts, verifyChallenge, verifyLinkIdToken } from "./sso.ts"
+import { socialSignIn } from "./auth.ts"
 import { PNG } from "pngjs"
 import { z } from "zod"
 
@@ -30,6 +32,12 @@ const APP = /^[a-z][a-z0-9_-]{1,31}$/
 const PERM = /^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$/
 const err = (s: number, code: string): never => { throw new ManifestError(s, code) }
 const reply = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } })
+// §3 row 2 / §5: the signed-in link's own callback (a browser GET from the IdP) and where its outcome lands — the
+// console's Account security page, ?sso=linked or a refusal code. Nothing is echoed but that code.
+// The callback is served at `${origin}/v1/engine/...`: `issuer` carries the /api/auth base path (keys.ts), which
+// main.ts routes to Better Auth, not here.
+const LINK_CALLBACK = `${origin}/v1/engine/sso/link/callback`
+const linkReturn = (sso: string) => new Response(null, { status: 302, headers: { location: `${origin}/account/security?sso=${encodeURIComponent(sso)}`, "cache-control": "no-store" } })
 const appRevision = async (c: Reader, app: string) => String((await c.query(`select coalesce(max(revision),0)::text r from acl_change where app=$1`, [app])).rows[0].r)
 const boundedBody = async (r: Request) => {
   const reader = r.body?.getReader()
@@ -103,14 +111,17 @@ const pinnedRole = async (c: Reader, user: string) => {
 // One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
 // POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
 // step-up token or a trusted-device cookie.
-const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage", "auth:org:manage"]
-export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown) {
+const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage", "auth:org:manage", "sso:connection:manage"]
+export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown, authorized?: (c: Reader) => Promise<boolean>) {
   const permissions = Array.isArray(required) ? required : [required]
-  const authorized = async (c: Reader) => {
-    const actual = await platformPermissions(actor,c)
+  // The platform path (platformPermissions) or an org-scoped gate supplied by the route: a connection action's
+  // sso:connection:manage lives in an organization role, so its step-up checks that org's entries instead (SSO §5).
+  // The user must hold EVERY required permission — not the reverse (D8 lane caught the inversion in the sso refactor).
+  const check = authorized ?? (async (c: Reader) => {
+    const actual = await platformPermissions(actor, c)
     return permissions.every((permission) => actual.includes(permission))
-  }
-  if (!await readSnapshot(authorized)) return err(403,"forbidden")
+  })
+  if (!await readSnapshot(check)) return err(403,"forbidden")
   if ((method !== "totp" && method !== "email") || typeof code !== "string" || !/^\d{6}$/.test(code)) return err(403,"step_up_required")
   if (method === "email" && !emailFrom) return err(403,"step_up_email_unavailable")
   const mailed = `noov:step-up-email:${actor}:${sid}`
@@ -152,7 +163,7 @@ export async function stepUp(actor: string, sid: string, required: string | stri
   const started = Date.now(), replay = `noov:step-up-used:${actor}:${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}`
   return Object.assign(async (c: Reader) => {
     const [row, extra] = await factor(c,true)
-    if (!row || extra || checked.proof!==row.proof || !await authorized(c)) return err(403,"step_up_required")
+    if (!row || extra || checked.proof!==row.proof || !await check(c)) return err(403,"step_up_required")
     const fresh = async () => {
       if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [sid, actor])).rowCount
         || Date.now()-started>60_000) return err(403,"step_up_required")
@@ -212,6 +223,7 @@ async function mailStepUpCode(r: Request) {
       const allowed = enroll
         ? !await hasPassword(userId,c) && !(await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true`,[userId])).rowCount
         : (await platformPermissions(userId,c)).some((p) => STEP_UP_ACTIONS.includes(p))
+          || (await orgAccess(userId,null,c)).some((e) => e.permissions.includes("sso:connection:manage"))
       if (!allowed) return err(403,"forbidden")
       // Still this live session when it spends its budget (r2 C5): the lookup above ran before the body arrived.
       if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [sid, userId])).rowCount) return err(401, "unauthorized")
@@ -528,6 +540,7 @@ const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((meth
   || (p[0] === "settings" && method === "PATCH" && p.length === 1)
   || (p[0] === "staff" && method === "PATCH" && p.length === 2)
   || (p[0] === "system" && method === "POST" && p.length === 2 && p[1] === "key-rotation-requests")
+  || (p[0] === "sso" && p[1] === "connections" && method === "POST" && (p.length === 2 || p.length === 3 || p.length === 4))
   || (p[0] === "apps" && method === "PATCH" && p.length === 2)
   || (p[0] === "apps" && method === "POST" && (p.length === 2
     || (p.length === 3 && ["rotate-secret", "revoke-old"].includes(p[2] ?? ""))))
@@ -639,7 +652,12 @@ export async function engine(r: Request) {
         cookies.push(...(headers?.getSetCookie() ?? []))
         return response && { id: response.session.id, userId: response.user.id }
       })
-    if (!s || !await activeUser(s.userId)) return err(401, "unauthorized")
+    if (!s || !await activeUser(s.userId)) {
+      // Review F11: the link callback is a browser redirect mid-handshake — an expired session redirects like every
+      // other refusal of that flow instead of answering JSON.
+      if (p[0] === "sso" && p[1] === "link" && p[2] === "callback" && r.method === "GET") return respond(linkReturn("unauthorized"))
+      return err(401, "unauthorized")
+    }
     return respond(await asActor({ actor: `user:${s.userId}`, userId: s.userId, op: `engine:${r.method}:${u.pathname}` }, async () => {
       if (p[0] === "apps" && p[2] === "icon" && p.length === 3 && APP.test(p[1] ?? "")) {
         const app = p[1]!
@@ -731,6 +749,297 @@ export async function engine(r: Request) {
           await writeAudit(c, `user:${s.userId}`, "settings.updated", { key: SSO_DOMAINS_KEY, before, after: value })
           return reply({ ok:true })
         })
+      }
+      if (p[0] === "sso" && p[1] === "connections") {
+        // SSO §5: only these routes write connections (providersLimit: 0 refuses the plugin's own). Critical actions
+        // carry sso:connection:manage with step-up; the org gate rides the route (ssoCapable), the capability is
+        // re-checked under the lock by the step-up closure, and every write is attributed and audited as usual.
+        const configuredIds = socialSignIn
+        // READ: one organization's connections, or one row. The client secret is write-only (§2): the present shape
+        // drops it; the domain verification token is a protected management read (§4) and stays behind the same gate.
+        if (r.method === "GET" && p.length === 2) {
+          const orgId = u.searchParams.get("orgId") ?? ""
+          if (!orgId) return err(400, "invalid_request")
+          return readSnapshot(async (c) => {
+            if (!await ssoReadable(c, s.userId, orgId)) return err(403, "forbidden")
+            const { rows } = await c.query<Record<string, any>>(`select * from "ssoProvider" where "organizationId"=$1 order by "providerId"`, [orgId])
+            return reply({ items: await Promise.all(rows.map(async (row) => presentConnection(row, await linkCount(c, row.providerId), LINK_CALLBACK))) })
+          })
+        }
+        const pid = p[2]
+        if (r.method === "GET" && p.length === 3 && pid) {
+          return readSnapshot(async (c) => {
+            const row = (await c.query(`select * from "ssoProvider" where "providerId"=$1`, [pid])).rows[0]
+            if (!row) return err(404, "not_found")
+            if (!await ssoReadable(c, s.userId, row.organizationId)) return err(403, "forbidden")
+            return reply(await presentConnection(row, await linkCount(c, pid), LINK_CALLBACK))
+          })
+        }
+        if (r.method !== "POST") return err(404, "not_found")
+        // CREATE — critical (§5): manage + step-up + confirm gesture. The body is validated, and discovery (network
+        // I/O) is resolved, before step-up, so a bad request or a dead IdP never spends a code or an attempt.
+        if (p.length === 2) {
+          if (Object.keys(b).some((k) => !["organizationId", "providerId", "domain", "discoveryUrl", "clientId", "clientSecret", "pkce", "confirm", "method", "code"].includes(k))) return err(400, "invalid_request")
+          const orgId = b.organizationId, providerId = b.providerId
+          if (typeof orgId !== "string" || !orgId || typeof providerId !== "string" || !CONNECTION_ID.test(providerId)) return err(400, "invalid_request")
+          if (b.confirm !== true) return err(400, "confirm_required")
+          if (RESERVED_PROVIDER_IDS(configuredIds).includes(providerId)) return err(409, "provider_id_reserved")
+          const domain = normalizeDomain(b.domain)
+          if (!domain) return err(400, "invalid_domain")
+          if (!await ssoCapable(pool, s.userId, orgId, "sso:connection:manage")) return err(403, "forbidden")
+          const complete = await completeOidcConfig({ discoveryUrl: b.discoveryUrl, clientId: b.clientId, clientSecret: b.clientSecret, pkce: b.pkce })
+          if (!complete.ok) return err(400, complete.code)
+          const verify = await stepUp(s.userId, s.id, "sso:connection:manage", b.method, b.code, (c) => ssoCapable(c, s.userId, orgId, "sso:connection:manage"))
+          return transaction(async (c) => {
+            await verify(c)
+            if (!await domainClaimable(c, domain)) return err(409, "domain_unclaimable")
+            // One connection per organization, one domain per connection, unique provider id (§2). The serialized
+            // fence makes the pre-reads honest; the unique indexes backstop a create racing a create.
+            if ((await c.query(`select 1 from "ssoProvider" where "organizationId"=$1 or lower("domain")=$2 or "providerId"=$3 limit 1`, [orgId, domain, providerId])).rowCount)
+              return err(409, "conflict")
+            const id = randomUUID()
+            await c.query(
+              `insert into "ssoProvider" (id, "issuer", "oidcConfig", "providerId", "organizationId", "domain", "domainVerified", "domainVerificationToken")
+               values ($1,$2,$3,$4,$5,$6,false,'')`,
+              [id, complete.config.issuer, JSON.stringify(complete.config), providerId, orgId, domain])
+            await writeAudit(c, `user:${s.userId}`, "sso.connection.created", { providerId, organizationId: orgId, domain, issuer: complete.config.issuer })
+            return reply({ ok: true, providerId }, 201)
+          })
+        }
+        if (!pid) return err(404, "not_found")
+        // The row's organization decides the gate: read it before step-up for the decision, re-check it under the
+        // lock through the step-up closure. The no-op update is the same lock statement the sign-in callbacks use.
+        const outside = (await pool.query(`select "organizationId" org_id, "domainVerified" verified from "ssoProvider" where "providerId"=$1`, [pid])).rows[0]
+        if (!outside) return err(404, "not_found")
+        if (!await ssoCapable(pool, s.userId, outside.org_id, "sso:connection:manage")) return err(403, "forbidden")
+        const gate = (c: Reader) => ssoCapable(c, s.userId, outside.org_id, "sso:connection:manage")
+        // UPDATE — critical (§5). Identity fields under links are refused with CONFLICT; the domain may change but
+        // unverified until its own TXT proof; a protocol the connection did not have, or organizationId/providerId
+        // in the body, is refused outright (§5, §3 overrideUserInfo rule).
+        if (p.length === 3) {
+          if (Object.keys(b).some((k) => !["domain", "discoveryUrl", "clientId", "clientSecret", "pkce", "confirm", "method", "code"].includes(k))) return err(400, "invalid_request")
+          if (b.confirm !== true) return err(400, "confirm_required")
+          const nextDomain = b.domain === undefined ? null : normalizeDomain(b.domain)
+          if (b.domain !== undefined && !nextDomain) return err(400, "invalid_domain")
+          const complete = await completeOidcConfig({ discoveryUrl: b.discoveryUrl, clientId: b.clientId, clientSecret: b.clientSecret, pkce: b.pkce })
+          if (!complete.ok) return err(400, complete.code)
+          const verify = await stepUp(s.userId, s.id, "sso:connection:manage", b.method, b.code, gate)
+          return transaction(async (c) => {
+            const locked = (await c.query(`update "ssoProvider" set "providerId"=$1 where "providerId"=$1 returning *`, [pid])).rows[0]
+            if (!locked) return err(404, "not_found")
+            await verify(c)
+            const stored = JSON.parse(locked.oidcConfig) as Record<string, unknown>
+            const links = await linkCount(c, pid)
+            // §5: the IdP's identity does not change under links — issuer, any stored endpoint, the discovery URL or
+            // the client id is an update of a different IdP: deletion and a new registration, never an update.
+            const identity = ["issuer", "discoveryEndpoint", "authorizationEndpoint", "tokenEndpoint", "jwksEndpoint", "userInfoEndpoint", "clientId"] as const
+            if (links > 0 && identity.some((k) => stored[k] !== (complete.config as Record<string, unknown>)[k])) return err(409, "identity_conflict")
+            if (!await domainClaimable(c, nextDomain ?? locked.domain)) return err(409, "domain_unclaimable")
+            const domainChanged = nextDomain !== null && nextDomain !== locked.domain
+            if (domainChanged && (await c.query(`select 1 from "ssoProvider" where "organizationId"=$1 and "providerId"<>$2 or lower("domain")=$3 and "providerId"<>$2 limit 1`, [locked.organizationId, pid, nextDomain])).rowCount)
+              return err(409, "conflict")
+            // The secret rotates without a conflict (it is no identity field, §5). A domain change unverified the
+            // connection and voids the old challenge: the token is re-issued for the new domain.
+            const token = domainChanged ? await requestChallengeToken() : locked.domainVerificationToken
+            await c.query(
+              `update "ssoProvider" set "issuer"=$2, "oidcConfig"=$3, "domain"=$4, "domainVerified"=$5, "domainVerificationToken"=$6 where "providerId"=$1`,
+              [pid, complete.config.issuer, JSON.stringify(complete.config), nextDomain ?? locked.domain, domainChanged ? false : locked.domainVerified, token])
+            await writeAudit(c, `user:${s.userId}`, "sso.connection.updated", {
+              providerId: pid, organizationId: locked.organizationId,
+              domain: nextDomain ?? locked.domain, ...(domainChanged ? { previousDomain: locked.domain, domainVerified: false } : {}),
+              secretRotated: stored.clientSecret !== complete.config.clientSecret,
+            })
+            return reply({ ok: true, providerId: pid, domainVerified: domainChanged ? false : locked.domainVerified })
+          })
+        }
+        // DOMAIN CHALLENGE — critical (§5). Re-issuing the token under links is allowed: it proves the same domain,
+        // only fresher. The proof binds to this row and its current domain (§5, re-registration rule).
+        if (p[3] === "challenge" && p.length === 4) {
+          if (Object.keys(b).some((k) => !["method", "code", "confirm"].includes(k))) return err(400, "invalid_request")
+          if (b.confirm !== true) return err(400, "confirm_required")
+          const verify = await stepUp(s.userId, s.id, "sso:connection:manage", b.method, b.code, gate)
+          const token = await requestChallengeToken()
+          return transaction(async (c) => {
+            const locked = (await c.query(`update "ssoProvider" set "providerId"=$1 where "providerId"=$1 returning "domain"`, [pid])).rows[0]
+            if (!locked) return err(404, "not_found")
+            await verify(c)
+            await c.query(`update "ssoProvider" set "domainVerificationToken"=$2 where "providerId"=$1`, [pid, token])
+            await writeAudit(c, `user:${s.userId}`, "sso.connection.challenge", { providerId: pid, domain: locked.domain })
+            return reply({ ok: true, domain: locked.domain, txtHost: `_noovoleum-auth.${locked.domain}`, token })
+          })
+        }
+        // DOMAIN VERIFY — critical (§5). DNS is read outside the lock (network I/O, like every other provider call);
+        // the locked transaction re-checks the row and the token it was issued for before the flag flips.
+        if (p[3] === "verify" && p.length === 4) {
+          if (Object.keys(b).some((k) => !["method", "code"].includes(k))) return err(400, "invalid_request")
+          const row = (await pool.query(`select "domain", "domainVerificationToken" token from "ssoProvider" where "providerId"=$1`, [pid])).rows[0]
+          if (!row) return err(404, "not_found")
+          if (!row.token) return err(409, "no_challenge")
+          if (!await verifyChallenge(row.domain, row.token)) return err(409, "domain_not_proved")
+          const verify = await stepUp(s.userId, s.id, "sso:connection:manage", b.method, b.code, gate)
+          return transaction(async (c) => {
+            const locked = (await c.query(`update "ssoProvider" set "providerId"=$1 where "providerId"=$1 returning "domain","domainVerificationToken"`, [pid])).rows[0]
+            if (!locked) return err(404, "not_found")
+            await verify(c)
+            if (!locked.domainVerificationToken || locked.domainVerificationToken !== row.token) return err(409, "challenge_changed")
+            await c.query(`update "ssoProvider" set "domainVerified"=true where "providerId"=$1`, [pid])
+            await writeAudit(c, `user:${s.userId}`, "sso.connection.verified", { providerId: pid, domain: locked.domain })
+            return reply({ ok: true, providerId: pid, domainVerified: true })
+          })
+        }
+        // DELETE — critical (§5): step-up, and the organization's name typed. One transaction takes the fence and the
+        // row (the lock statement), then: the keepSignIn rule refuses when an account would keep no way in (owner
+        // decision 6, unanswered, so refuse and name them); the links are deleted with their rows read from the
+        // delete itself; the row goes last. Sessions stay valid; nothing else is revoked (§5).
+        if (p[3] === "delete" && p.length === 4) {
+          if (Object.keys(b).some((k) => !["confirm", "method", "code"].includes(k))) return err(400, "invalid_request")
+          if (typeof b.confirm !== "string" || !b.confirm) return err(400, "confirm_required")
+          const verify = await stepUp(s.userId, s.id, "sso:connection:manage", b.method, b.code, gate)
+          return transaction(async (c) => {
+            const locked = (await c.query(`update "ssoProvider" set "providerId"=$1 where "providerId"=$1 returning *`, [pid])).rows[0]
+            if (!locked) return err(404, "not_found")
+            await verify(c)
+            const org = (await c.query(`select name from organization where id=$1`, [locked.organizationId])).rows[0]
+            if (!org || b.confirm !== org.name) return err(409, "confirm_mismatch")
+            // Accounts whose only way in was this link: the deletion is refused until each has another way (§5).
+            if (!emailFrom) {
+              const stranded = await strandedAccounts(c, pid, configuredIds)
+              if (stranded.length) throw new ManifestError(409, "account_stranded", "account_stranded", { accounts: stranded.map((a) => a.email) })
+            }
+            const removed = (await c.query<{ userId: string }>(`delete from account where "providerId"=$1 returning "userId"`, [pid])).rows
+            await c.query(`delete from "ssoProvider" where "providerId"=$1`, [pid])
+            await writeAudit(c, `user:${s.userId}`, "sso.connection.deleted", {
+              providerId: pid, organizationId: locked.organizationId, domain: locked.domain,
+              links: removed.map((r) => r.userId),
+            })
+            return reply({ ok: true, links: removed.length })
+          })
+        }
+        return err(404, "not_found")
+      }
+      if (p[0] === "sso" && p[1] === "link") {
+        // §3 row 2 / §5: the signed-in user links an existing account to a verified connection (OIDC only this phase).
+        // Nothing is discovered here: the authorization URL comes from the stored config the connection created.
+        if (p.length === 2 && r.method === "POST") {
+          if (Object.keys(b).some((k) => k !== "providerId")) return err(400, "invalid_request")
+          if (typeof b.providerId !== "string" || !CONNECTION_ID.test(b.providerId)) return err(400, "invalid_request")
+          const providerId = b.providerId
+          const row = (await pool.query<{ id: string; oidcConfig: string | null; domainVerified: boolean }>(
+            `select id, "oidcConfig", "domainVerified" from "ssoProvider" where "providerId"=$1`, [providerId])).rows[0]
+          // §3: a missing connection, or one whose domain nobody has proved yet, signs nobody in and links nobody.
+          if (!row?.oidcConfig || row.domainVerified !== true) return err(404, "not_found")
+          let parsed: unknown
+          try { parsed = JSON.parse(row.oidcConfig) } catch { return err(409, "sso_provider_changed") }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return err(409, "sso_provider_changed")
+          const cfg = parsed as Record<string, unknown>
+          if (typeof cfg.authorizationEndpoint !== "string" || typeof cfg.clientId !== "string") return err(409, "sso_provider_changed")
+          let authorize: URL
+          try { authorize = new URL(cfg.authorizationEndpoint) } catch { return err(409, "sso_provider_changed") }
+          const link = beginLink((await auth.$context).secret, { providerId, rowId: row.id, userId: s.userId, sessionId: s.id, cfgHash: configHash(row.oidcConfig) })
+          authorize.searchParams.set("response_type", "code")
+          authorize.searchParams.set("client_id", cfg.clientId)
+          authorize.searchParams.set("redirect_uri", LINK_CALLBACK)
+          authorize.searchParams.set("scope", "openid email profile")
+          authorize.searchParams.set("state", link.state)
+          authorize.searchParams.set("nonce", link.nonce)
+          authorize.searchParams.set("code_challenge", link.challenge)
+          authorize.searchParams.set("code_challenge_method", "S256")
+          return reply({ authorizeUrl: authorize.toString() })
+        }
+        if (p.length === 3 && p[2] === "callback" && r.method === "GET") {
+          // The IdP's own refusal (error/error_description) becomes one of our codes; the description is dropped.
+          if (u.searchParams.has("error")) return linkReturn(idpLinkRefusal(u.searchParams.get("error")))
+          const secret = (await auth.$context).secret
+          const state = readLinkState(secret, u.searchParams.get("state"))
+          if (!state.ok) return linkReturn(state.code)
+          const link = state.payload, linkVerifier = state.verifier
+          // §3 row 2 / §5: the callback belongs to the session that started the link. Absent = the engine's 401;
+          // a switched or ended session writes nothing.
+          const { active: live } = await auth.api.noovLiveSession({ headers: r.headers })
+          // A browser redirect mid-handshake lands here with no session when it expired: every other refusal of this
+          // flow is a redirect, so is this one (review F11) — the engine prologue's own 401 is bypassed for this GET
+          // by the early return below, and the arm-level check almost never fires.
+          if (!live) return linkReturn("unauthorized")
+          if (live.user.id !== link.userId || live.session.id !== link.sessionId) return linkReturn("session_changed")
+          const code = u.searchParams.get("code")
+          if (!code) return linkReturn("missing_code")
+          // §5: the same stored row and config the authorization was built against — id, verified domain and config
+          // hash together (review F1): a domain change un-verifies the row, and a delete-and-re-register under the
+          // same providerId is a different row. A changed or deleted connection stops here before any network call.
+          const row = (await pool.query<{ id: string; oidcConfig: string | null; domainVerified: boolean }>(
+            `select id, "oidcConfig", "domainVerified" from "ssoProvider" where "providerId"=$1`, [link.providerId])).rows[0]
+          if (!row?.oidcConfig || row.id !== link.rowId || row.domainVerified !== true || configHash(row.oidcConfig) !== link.cfgHash)
+            return linkReturn("sso_provider_changed")
+          let parsed: unknown
+          try { parsed = JSON.parse(row.oidcConfig) } catch { return linkReturn("sso_provider_changed") }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return linkReturn("sso_provider_changed")
+          const { tokenEndpoint, clientId, clientSecret, issuer: expectedIssuer, jwksEndpoint } = parsed as Record<string, unknown>
+          if (typeof tokenEndpoint !== "string" || !tokenEndpoint || typeof clientId !== "string" || !clientId
+            || typeof clientSecret !== "string" || !clientSecret || typeof expectedIssuer !== "string" || !expectedIssuer
+            || typeof jwksEndpoint !== "string" || !jwksEndpoint) return linkReturn("sso_provider_changed")
+          // §3: code exchange (form POST, PKCE verifier, same redirect_uri as the authorization; JSON or form answer).
+          let tokens: Record<string, unknown> | null = null
+          try {
+            const res = await fetch(tokenEndpoint, {
+              method: "POST",
+              redirect: "error", // F9: a 307/308 from the token endpoint would resend the secret, code and verifier elsewhere.
+              headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+              body: new URLSearchParams({
+                grant_type: "authorization_code", code, redirect_uri: LINK_CALLBACK, client_id: clientId,
+                client_secret: clientSecret, code_verifier: linkVerifier,
+              }),
+              signal: AbortSignal.timeout(10_000),
+            })
+            if (res.ok) {
+              const text = await res.text()
+              let body: unknown
+              try { body = JSON.parse(text) } catch { body = Object.fromEntries(new URLSearchParams(text)) }
+              if (body && typeof body === "object" && !Array.isArray(body)) tokens = body as Record<string, unknown>
+            }
+          } catch { tokens = null }
+          if (!tokens) return linkReturn("token_exchange_failed")
+          if (typeof tokens.id_token !== "string" || !tokens.id_token) return linkReturn("id_token_invalid")
+          // §3: signature, issuer, audience, expiry and nonce are verified against the stored JWKS and config before any
+          // claim is read. Then OUR OWN read of the address (never trustEmailVerified): it must be this account's
+          // address, case-insensitively, and the IdP must assert it verified — otherwise email_not_verified.
+          const claims = await verifyLinkIdToken({ jwksEndpoint, issuer: expectedIssuer, clientId, idToken: tokens.id_token, nonce: link.nonce })
+          if (!claims) return linkReturn("id_token_invalid")
+          const sub = claims.sub
+          if (typeof sub !== "string" || !sub) return linkReturn("id_token_invalid")
+          if (typeof claims.email !== "string" || claims.email.toLowerCase() !== live.user.email.toLowerCase() || claims.email_verified !== true)
+            return linkReturn("email_not_verified")
+          // §5: bind under the connection's lock in one transaction — lock order acl_revision (transaction) then the row,
+          // the sign-in callbacks' own no-op update; compare against the config the link was prepared for; then the
+          // link row and its audit row commit together.
+          return transaction(async (c) => {
+            // Review F1: the fence is row id + verified flag + config hash together — a delete-and-re-register under
+            // the same providerId is a different row, and a domain change un-verifies the row; both refuse here.
+            const locked = (await c.query<{ id: string; organizationId: string; oidcConfig: string | null; domainVerified: boolean; domain: string }>(
+              `update "ssoProvider" set "providerId"=$1 where "providerId"=$1 returning *`, [link.providerId])).rows[0]
+            if (!locked?.oidcConfig || locked.id !== link.rowId || locked.domainVerified !== true || configHash(locked.oidcConfig) !== link.cfgHash)
+              return linkReturn("sso_provider_changed")
+            // Review F2: the connection's trust extends only to its own verified domain — the account's address must
+            // live there, or an org admin's IdP could assert a victim's address and link it with one click.
+            if ((live.user.email.split("@")[1] ?? "").toLowerCase() !== locked.domain) return linkReturn("email_domain_mismatch")
+            const existing = (await c.query<{ userId: string }>(
+              `select "userId" from account where "providerId"=$1 and "accountId"=$2`, [link.providerId, sub])).rows[0]
+            if (existing) return existing.userId === live.user.id ? linkReturn("linked") : linkReturn("account_taken")
+            // Review F10: one link per (connection, user) — a second IdP subject with the same verified address does
+            // not add a second row.
+            if ((await c.query(`select 1 from account where "providerId"=$1 and "userId"=$2`, [link.providerId, live.user.id])).rowCount)
+              return linkReturn("link_conflict")
+            await c.query(
+              `insert into account (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") values ($1,$2,$3,$4,now(),now())`,
+              [randomUUID(), sub, link.providerId, live.user.id])
+            // §3 row 5: the link stores its own row and marks the address verified when the IdP asserted it (we only
+            // reach the insert after our own email_verified read).
+            await c.query(`update "user" set "emailVerified"=true, "updatedAt"=now() where id=$1 and "emailVerified" is distinct from true`, [live.user.id])
+            await writeAudit(c, `user:${live.user.id}`, "sso.connection.linked",
+              { providerId: link.providerId, organizationId: locked.organizationId, accountSubject: sub })
+            return linkReturn("linked")
+          })
+        }
+        return err(404, "not_found")
       }
       if (p[0] === "apps") {
         if (!await platform(s.userId, pool,r.method==="GET")) return err(403, "forbidden")

@@ -24,7 +24,7 @@ const AUDIT_KEYS = new Set([
   "custom_permissions", "approval_id", "risk", "audit_ids", "truncated", "table", "operation", "row_id", "audit_event_id", "version", "via", "actions",
   "affects_descendants", "session_id", "parent_id", "previous_parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
   "sink", "epoch", "first_seq", "last_seq", "url", "expires_at", "change_id", "detection", "detection_key", "lag_seconds",
-  "type_set", "class_set", "subject_set",
+  "type_set", "class_set", "subject_set", "provider_id", "domain", "issuer", "previous_domain", "domain_verified", "secret_rotated", "links", "account_subject",
 ])
 const CONTRACT_KEYS = new Set([
   "org_id", "user_id", "role", "permission", "permissions", "status", "previous_status", "affects_descendants", "session_id",
@@ -119,6 +119,14 @@ const valueRules: Record<string, ValueRule> = {
   detection: text,
   detection_key: text,
   lag_seconds: count,
+  provider_id: text,
+  domain: text,
+  issuer: text,
+  previous_domain: text,
+  domain_verified: bool,
+  secret_rotated: bool,
+  links: textList,
+  account_subject: text,
   type_set: bool,
   class_set: bool,
   subject_set: bool,
@@ -163,6 +171,14 @@ const auditEventRules: Record<string, EventRule> = {
   "audit.pii_erased": { values: { rows: count, audit_ids: textList, truncated: bool } },
   "audit.split": { required: ["rows"] },
   "sink.reconciled": { required: ["sink", "epoch", "first_seq", "last_seq"] },
+  "sso.connection.created": { required: ["provider_id", "org_id", "domain", "issuer"] },
+  "sso.connection.updated": { required: ["provider_id", "org_id", "domain", "secret_rotated"] },
+  "sso.connection.challenge": { required: ["provider_id", "domain"] },
+  "sso.connection.verified": { required: ["provider_id", "domain"] },
+  "sso.connection.deleted": { required: ["provider_id", "org_id", "domain"], values: { links: textList } },
+  // §3 row 2: account_subject is not required — writeAudit drops address-shaped values from detail, so an IdP using the
+  // address as its subject still links; the connection and organization are always recorded.
+  "sso.connection.linked": { required: ["provider_id", "org_id"] },
   "auth.login.failed": {},
   "security.alert": { required: ["detection", "detection_key"] },
 }
@@ -250,6 +266,8 @@ const topLevelKey: Record<string, string> = {
   previousParentId: "previous_parent_id", actionSet: "action_set", actorSet: "actor_set", qSet: "q_set",
   firstSeq: "first_seq", lastSeq: "last_seq", detectionKey: "detection_key", lagSeconds: "lag_seconds",
   typeSet: "type_set", classSet: "class_set", subjectSet: "subject_set",
+  providerId: "provider_id", organizationId: "org_id", previousDomain: "previous_domain", domainVerified: "domain_verified", secretRotated: "secret_rotated",
+  accountSubject: "account_subject",
 }
 const snakeData = (detail: Record<string, unknown>) => Object.fromEntries(Object.entries(detail).map(([key, value]) => [topLevelKey[key] ?? key, value]))
 

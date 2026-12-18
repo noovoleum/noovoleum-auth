@@ -651,6 +651,11 @@
   },
   {
     "method": "POST",
+    "path": "/api/auth/sign-in/sso",
+    "class": "public-alias"
+  },
+  {
+    "method": "POST",
     "path": "/api/auth/sign-out",
     "class": "public-alias"
   },
@@ -658,6 +663,81 @@
     "method": "POST",
     "path": "/api/auth/sign-up/email",
     "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/sso/callback",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/sso/callback/:providerId",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sso/delete-provider",
+    "class": "disabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/sso/get-provider",
+    "class": "disabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/sso/providers",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sso/register",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sso/request-domain-verification",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sso/saml2/logout/:providerId",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/sso/saml2/sp/acs/:providerId",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sso/saml2/sp/acs/:providerId",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/sso/saml2/sp/metadata",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
+    "path": "/api/auth/sso/saml2/sp/slo/:providerId",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sso/saml2/sp/slo/:providerId",
+    "class": "public-canonical"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sso/update-provider",
+    "class": "disabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/sso/verify-domain",
+    "class": "disabled"
   },
   {
     "method": "GET",
@@ -982,6 +1062,51 @@
   {
     "method": "PATCH",
     "path": "/v1/engine/settings",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/sso/connections",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/sso/connections",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/sso/connections/:providerId",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/sso/connections/:providerId",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/sso/connections/:providerId/challenge",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/sso/connections/:providerId/delete",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/sso/connections/:providerId/verify",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/sso/link",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/sso/link/callback",
     "class": "public-v1"
   },
   {

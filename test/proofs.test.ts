@@ -13052,3 +13052,1015 @@ describe("apps step-up: client create, secret rotation and revoke-old", () => {
     }
   }, 90_000)
 })
+
+// ---- f sso: self-serve OIDC connections (§2–§5 Proofs) ------------------------------------------------------------
+describe("f sso self-serve OIDC connections and the signed-in link", () => {
+  const host = new URL(ORIGIN).host
+  const hex = () => randomBytes(4).toString("hex")
+  type Resp = { status: number; body: any; text: string; location: string | null }
+  const readResp = async (r: Response): Promise<Resp> => {
+    const text = await r.text()
+    let body: any = null
+    try { body = JSON.parse(text) } catch { /* non-JSON body */ }
+    return { status: r.status, body, text, location: r.headers.get("location") }
+  }
+  const engineReq = (jar: Jar | undefined, method: "GET" | "POST", path: string, body?: unknown) =>
+    req(host, `/v1/engine/${path}`, {
+      method,
+      ...(jar ? { jar } : {}),
+      headers: method === "GET" ? { accept: "application/json" } : { "content-type": "application/json", origin: ORIGIN },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+  const engineCall = async (jar: Jar | undefined, method: "GET" | "POST", path: string, body?: unknown) =>
+    readResp(await engineReq(jar, method, path, body))
+  const authPost = (path: string, body: unknown, jar?: Jar) =>
+    req(host, `/api/auth${path}`, {
+      method: "POST",
+      ...(jar ? { jar } : {}),
+      headers: { "content-type": "application/json", origin: `http://${host}` },
+      body: JSON.stringify(body),
+    })
+  const ssoOfRedirect = (r: Resp) => {
+    expect(r.status).toBe(302)
+    expect(r.location).toBeTruthy()
+    const loc = new URL(r.location!, ORIGIN)
+    expect(loc.origin).toBe(ORIGIN)
+    expect(loc.pathname).toBe("/account/security")
+    return loc.searchParams.get("sso")
+  }
+  const maxId = (rows: any[]) => rows.reduce((m, row) => Math.max(m, Number(row.id)), 0)
+  const newRows = (before: any[], after: any[]) => {
+    const m = maxId(before)
+    return after.filter((row) => Number(row.id) > m)
+  }
+  /** Whole rows that every proof compares before and after: connections, links, users, sessions, audit and change trails. */
+  const snapshot = async () => ({
+    providers: await q(`select * from "ssoProvider" order by id`),
+    accounts: await q(`select id, "accountId", "providerId", "userId", password, "createdAt", "updatedAt" from account order by id`),
+    users: await q(`select id, email, name, "emailVerified", "updatedAt" from "user" order by id`),
+    sessions: await q(`select id, "userId", "createdAt", "updatedAt" from session order by id`),
+    audits: await q(`select id, actor, what, detail, org_path from acl_audit order by id`),
+    events: await q(`select id, tbl, op, actor, operation, row_id from audit_event order by id`),
+    changes: await q(`select app, revision, kind from acl_change order by app, revision`),
+  })
+  type Snap = Awaited<ReturnType<typeof snapshot>>
+  const diffAfter = async (before: Snap) => {
+    const after = await snapshot()
+    return {
+      after,
+      audits: newRows(before.audits, after.audits),
+      events: newRows(before.events, after.events),
+      changes: after.changes.slice(before.changes.length),
+    }
+  }
+  const expectNewAudit = (audits: any[], what: string, actor: string, detail: Record<string, unknown>) => {
+    const rows = audits.filter((r) => r.what === what)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.actor).toBe(actor)
+    expect(rows[0]!.detail).toEqual(detail)
+    return rows[0]!
+  }
+  const attemptRows = (uid: string) => q(`select 1 from verification where identifier=$1`, [`noov:step-up-attempt:${uid}`])
+  const usedRows = (uid: string) => q(`select 1 from verification where starts_with(identifier,$1)`, [`noov:step-up-used:${uid}:`])
+  const resetAttempts = (uid: string) => qa(`delete from verification where identifier=$1`, [`noov:step-up-attempt:${uid}`])
+
+  type Org = { id: string; slug: string; name: string }
+  const mkOrg = async (tag: string): Promise<Org> => {
+    const suffix = hex()
+    const id = randomUUID()
+    const slug = `sso-${tag}-${suffix}`.toLowerCase()
+    const name = `SSO ${tag} ${suffix}`
+    await qa(`insert into organization (id, name, slug, "createdAt", kind, status) values ($1,$2,$3,now(),'partner','active')`, [id, name, slug])
+    await qa(`insert into acl_org_ceiling (org_id, resource, action) values ($1,'sso:connection','read'),($1,'sso:connection','manage')`, [id])
+    return { id, slug, name }
+  }
+  const mkMember = async (org: Org, tag: string, permission: Record<string, string[]> | null = null) => {
+    const suffix = hex()
+    const email = `sso-${tag}-${suffix}@noov.test`
+    const uid = await cli("user", email, `SSO ${tag}`)
+    let role = "member"
+    if (permission) {
+      role = `sso_${tag}_${suffix}`
+      await qa(`insert into "organizationRole" (id, "organizationId", role, permission, "createdAt") values ($1,$2,$3,$4,now())`,
+        [randomUUID(), org.id, role, JSON.stringify(permission)])
+    }
+    await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1,$2,$3,$4,now())`,
+      [randomUUID(), org.id, uid, role])
+    const jar = await signIn(host, email)
+    return { uid, email, role, jar }
+  }
+  const mkManager = async (org: Org, tag: string) => {
+    const m = await mkMember(org, tag, { "sso:connection": ["read", "manage"] })
+    const su = await enrollStepUp(host, m.jar, m.uid)
+    return { ...m, su }
+  }
+  const grantManager = async (org: Org, uid: string, role: string) => {
+    await qa(`insert into "organizationRole" (id, "organizationId", role, permission, "createdAt") values ($1,$2,$3,$4,now())`,
+      [randomUUID(), org.id, role, JSON.stringify({ "sso:connection": ["read", "manage"] })])
+    await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1,$2,$3,$4,now())`,
+      [randomUUID(), org.id, uid, role])
+  }
+  const mkUser = async (tag: string, email: string, verified = false) => {
+    const uid = await cli("user", email, `SSO ${tag}`)
+    await qa(`update "user" set "emailVerified"=$2 where id=$1`, [uid, verified])
+    const jar = await signIn(host, email)
+    return { uid, email, jar }
+  }
+  const seedConnection = async (orgId: string, opts: { providerId?: string; domain?: string; config?: Record<string, any>; domainVerified?: boolean } = {}) => {
+    const providerId = opts.providerId ?? `sso-${hex()}`
+    const id = randomUUID()
+    const config = opts.config ?? {
+      issuer: `https://idp-${providerId}.example`,
+      discoveryEndpoint: `https://idp-${providerId}.example/.well-known/openid-configuration`,
+      authorizationEndpoint: `https://idp-${providerId}.example/authorize`,
+      tokenEndpoint: `https://idp-${providerId}.example/token`,
+      jwksEndpoint: `https://idp-${providerId}.example/jwks`,
+      userInfoEndpoint: `https://idp-${providerId}.example/userinfo`,
+      clientId: `client-${providerId}`,
+      clientSecret: `secret-${providerId}`,
+      pkce: true,
+      scopes: ["openid", "email", "profile"],
+    }
+    const domain = (opts.domain ?? `${providerId}.example`).toLowerCase()
+    await qa(`insert into "ssoProvider" (id, issuer, "oidcConfig", "providerId", "organizationId", domain, "domainVerified") values ($1,$2,$3,$4,$5,$6,$7)`,
+      [id, config.issuer, JSON.stringify(config), providerId, orgId, domain, opts.domainVerified ?? false])
+    return { id, providerId, domain, config }
+  }
+  const seedLink = (providerId: string, accountId: string, userId: string) =>
+    qa(`insert into account (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") values ($1,$2,$3,$4,now(),now())`,
+      [randomUUID(), accountId, providerId, userId])
+  const setVerificationToken = (providerId: string, token: string) =>
+    qa(`update "ssoProvider" set "domainVerificationToken"=$2 where "providerId"=$1`, [providerId, token])
+  const startLink = async (jar: Jar, providerId: string) => {
+    const r = await engineCall(jar, "POST", "sso/link", { providerId })
+    expect([r.status, typeof r.body?.authorizeUrl]).toEqual([200, "string"])
+    return new URL(r.body.authorizeUrl)
+  }
+  const craftState = (payload: Record<string, unknown>) => {
+    const body = Buffer.from(JSON.stringify({ v: 1, providerId: "p", rowId: "r", userId: "u", sessionId: "s", cfgHash: "h", nonce: "n", ...payload })).toString("base64url")
+    const key = createHmac("sha256", env.BETTER_AUTH_SECRET!).update("noov:sso-link-state").digest()
+    const sig = createHmac("sha256", key).update(body).digest("base64url")
+    return `${body}.${sig}`
+  }
+  const spawnAlt = async (port: number, extra: Record<string, string>) => {
+    const srv = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"],
+      { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), ...extra })
+    try { await waitHealthy(`http://127.0.0.1:${port}`, "server", srv) } catch (e) { await stopServer(srv); throw e }
+    return srv
+  }
+
+  /** A local OIDC identity provider: discovery, JWKS, authorize, token (PKCE-checked) and userinfo; ES256 ID tokens. */
+  const stubIdp = async () => {
+    const KID = "stub-kid"
+    const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+    const publicJwk = publicKey.export({ format: "jwk" }) as any
+    const privateJwk = privateKey.export({ format: "jwk" }) as any
+    const signingKey = await importJWK({ ...privateJwk, kid: KID, alg: "ES256" }, "ES256")
+    type Claims = { sub: string; email: string; emailVerified: boolean; name: string }
+    let claims: Claims = { sub: `sub-${hex()}`, email: `stub-${hex()}@idp.example`, emailVerified: true, name: "Stub User" }
+    const clientId = "stub-client"
+    const clientSecret = "stub-client-secret"
+    let doc: Record<string, unknown> = {}
+    const codes = new Map<string, { challenge?: string; nonce?: string; clientId: string; claims: Claims }>()
+    const accessTokens = new Map<string, Claims>()
+    let baseUrl = ""
+    const resetDoc = () => {
+      doc = {
+        issuer: `${baseUrl}/issuer`,
+        authorization_endpoint: `${baseUrl}/authorize`,
+        token_endpoint: `${baseUrl}/token`,
+        jwks_uri: `${baseUrl}/jwks`,
+        userinfo_endpoint: `${baseUrl}/userinfo`,
+      }
+    }
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (r: Request) => {
+        const u = new URL(r.url)
+        if (u.pathname === "/.well-known/openid-configuration" || u.pathname === "/.well-known/openid-configuration-alt") return Response.json(doc)
+        if (u.pathname === "/jwks") return Response.json({ keys: [{ ...publicJwk, kid: KID, alg: "ES256", use: "sig" }] })
+        if (u.pathname === "/authorize") {
+          const code = `code-${randomBytes(8).toString("hex")}`
+          const challenge = u.searchParams.get("code_challenge")
+          const nonce = u.searchParams.get("nonce")
+          codes.set(code, {
+            ...(challenge ? { challenge } : {}),
+            ...(nonce ? { nonce } : {}),
+            clientId: u.searchParams.get("client_id") ?? clientId,
+            claims: { ...claims },
+          })
+          const to = new URL(u.searchParams.get("redirect_uri") ?? "")
+          to.searchParams.set("code", code)
+          const state = u.searchParams.get("state")
+          if (state) to.searchParams.set("state", state)
+          return new Response(null, { status: 302, headers: { location: to.toString() } })
+        }
+        if (u.pathname === "/token" && r.method === "POST") {
+          const form = new URLSearchParams(await r.text())
+          const rec = codes.get(form.get("code") ?? "")
+          if (!rec) return Response.json({ error: "invalid_grant" }, { status: 400 })
+          const verifier = form.get("code_verifier")
+          if (rec.challenge && (!verifier || createHash("sha256").update(verifier).digest("base64url") !== rec.challenge))
+            return Response.json({ error: "invalid_grant", error_description: "pkce" }, { status: 400 })
+          const payload: Record<string, unknown> = {
+            iss: doc.issuer, aud: rec.clientId || clientId, sub: rec.claims.sub,
+            email: rec.claims.email, email_verified: rec.claims.emailVerified, name: rec.claims.name,
+          }
+          if (rec.nonce) payload.nonce = rec.nonce
+          const idToken = await new SignJWT(payload).setProtectedHeader({ alg: "ES256", kid: KID })
+            .setIssuedAt().setExpirationTime("10m").sign(signingKey)
+          const at = `at-${randomBytes(8).toString("hex")}`
+          accessTokens.set(at, rec.claims)
+          return Response.json({ token_type: "Bearer", access_token: at, expires_in: 300, id_token: idToken })
+        }
+        if (u.pathname === "/userinfo") {
+          const tok = (r.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "")
+          const c = accessTokens.get(tok)
+          if (!c) return Response.json({ error: "invalid_token" }, { status: 401 })
+          return Response.json({ sub: c.sub, email: c.email, email_verified: c.emailVerified, name: c.name })
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+    baseUrl = `http://127.0.0.1:${srv.port}`
+    resetDoc()
+    const currentConfig = (over: { clientId?: string; clientSecret?: string; discoveryUrl?: string; pkce?: boolean } = {}) => ({
+      issuer: doc.issuer as string,
+      discoveryEndpoint: over.discoveryUrl ?? `${baseUrl}/.well-known/openid-configuration`,
+      authorizationEndpoint: doc.authorization_endpoint as string,
+      tokenEndpoint: doc.token_endpoint as string,
+      jwksEndpoint: doc.jwks_uri as string,
+      ...(typeof doc.userinfo_endpoint === "string" ? { userInfoEndpoint: doc.userinfo_endpoint } : {}),
+      clientId: over.clientId ?? clientId,
+      clientSecret: over.clientSecret ?? clientSecret,
+      pkce: over.pkce ?? true,
+      scopes: ["openid", "email", "profile"],
+    })
+    return {
+      base: baseUrl, docUrl: `${baseUrl}/.well-known/openid-configuration`, clientId, clientSecret, currentConfig, resetDoc,
+      setDoc: (patch: Record<string, unknown>) => { doc = { ...doc, ...patch } },
+      setClaims: (c: Partial<Claims>) => { claims = { ...claims, ...c } },
+      close: () => { srv.stop(true) },
+    }
+  }
+
+  test("f sso catalog: sso:connection read and manage are registered under the sso app and held by no role", async () => {
+    const rows = await q<{ app: string; resource: string; action: string }>(
+      `select app, resource, action from acl_permission where resource='sso:connection' order by action`)
+    expect(rows).toEqual([
+      { app: "sso", resource: "sso:connection", action: "manage" },
+      { app: "sso", resource: "sso:connection", action: "read" },
+    ])
+    expect(await q(`select 1 from "organizationRole" where permission::text like '%sso:connection%'`)).toEqual([])
+  })
+
+  test("f sso create: discovery resolves once into the complete stored OIDC config and no response carries the client secret", async () => {
+    const idp = await stubIdp()
+    const org = await mkOrg("create")
+    const mgr = await mkManager(org, "create")
+    const providerId = `sso-${hex()}`
+    const domainInput = `Tenant-${hex()}.Example`
+    const domain = domainInput.toLowerCase()
+    const clientId = `client-${hex()}`
+    const secret = `secret-${hex()}`
+    try {
+      const before = await snapshot()
+      const proof = await mgr.su.next()
+      const r = await engineCall(mgr.jar, "POST", "sso/connections", {
+        organizationId: org.id, providerId, domain: domainInput, discoveryUrl: idp.docUrl,
+        clientId, clientSecret: secret, pkce: true, confirm: true, ...proof,
+      })
+      expect(r.status).toBe(201)
+      expect(r.body).toEqual({ ok: true, providerId })
+      expect(r.text).not.toContain(secret)
+      const row = (await q(`select * from "ssoProvider" where "providerId"=$1`, [providerId]))[0]!
+      expect([row.issuer, row.organizationId, row.domain, row.domainVerified, row.providerId]).toEqual([`${idp.base}/issuer`, org.id, domain, false, providerId])
+      const expectedConfig = idp.currentConfig({ clientId, clientSecret: secret })
+      expect(JSON.parse(row.oidcConfig)).toEqual(expectedConfig)
+      const { audits, events, changes } = await diffAfter(before)
+      expectNewAudit(audits, "sso.connection.created", `user:${mgr.uid}`, {
+        providerId, organizationId: org.id, domain, issuer: `${idp.base}/issuer`,
+      })
+      const inserted = events.find((e) => e.tbl === "ssoProvider" && e.op === "INSERT")
+      expect(inserted).toMatchObject({ actor: `user:${mgr.uid}`, operation: "engine:POST:/v1/engine/sso/connections", row_id: row.id })
+      expect(changes.some((c) => c.kind === "ssoProvider")).toBe(true)
+      const afterCreate = await snapshot()
+      const list = await engineCall(mgr.jar, "GET", `sso/connections?orgId=${encodeURIComponent(org.id)}`)
+      expect(list.status).toBe(200)
+      expect(list.text).not.toContain(secret)
+      expect(list.body.items).toHaveLength(1)
+      const item = list.body.items[0]
+      expect(item).toMatchObject({
+        providerId, organizationId: org.id, domain, domainVerified: false, links: 0,
+        linkCallbackUrl: `${ORIGIN}/v1/engine/sso/link/callback`,
+      })
+      expect(item.domainVerificationToken).toBe(row.domainVerificationToken)
+      const { clientSecret: _hidden, ...publicConfig } = expectedConfig
+      expect(item.oidcConfig).toEqual(publicConfig)
+      expect(item.oidcConfig).not.toHaveProperty("clientSecret")
+      const single = await engineCall(mgr.jar, "GET", `sso/connections/${providerId}`)
+      expect(single.status).toBe(200)
+      expect(single.text).not.toContain(secret)
+      expect(single.body).toEqual(item)
+      expect(await snapshot()).toEqual(afterCreate)
+    } finally {
+      await mgr.su.cleanup()
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso read gate: the record and its token are readable only by a reader, and the client secret is in no response", async () => {
+    const org = await mkOrg("read")
+    const reader = await mkMember(org, "read", { "sso:connection": ["read"] })
+    const plain = await mkMember(org, "plain", null)
+    const c = await seedConnection(org.id, {})
+    await setVerificationToken(c.providerId, "noovoleum-auth=read-fixture")
+    const linked = await mkUser("readlink", `read-${hex()}@${c.domain}`, true)
+    await seedLink(c.providerId, `sub-${hex()}`, linked.uid)
+    const before = await snapshot()
+    const secret = c.config.clientSecret as string
+    const unauthList = await engineCall(undefined, "GET", `sso/connections?orgId=${encodeURIComponent(org.id)}`)
+    expect([unauthList.status, unauthList.body.code]).toEqual([401, "unauthorized"])
+    const unauthOne = await engineCall(undefined, "GET", `sso/connections/${c.providerId}`)
+    expect([unauthOne.status, unauthOne.body.code]).toEqual([401, "unauthorized"])
+    for (const path of [`sso/connections?orgId=${encodeURIComponent(org.id)}`, `sso/connections/${c.providerId}`]) {
+      const denied = await engineCall(plain.jar, "GET", path)
+      expect([denied.status, denied.body.code]).toEqual([403, "forbidden"])
+      expect(denied.text).not.toContain("noovoleum-auth=read-fixture")
+    }
+    const list = await engineCall(reader.jar, "GET", `sso/connections?orgId=${encodeURIComponent(org.id)}`)
+    expect(list.status).toBe(200)
+    expect(list.body.items).toHaveLength(1)
+    const item = list.body.items[0]
+    expect(item).toMatchObject({
+      providerId: c.providerId, organizationId: org.id, domain: c.domain, domainVerified: false, links: 1,
+      domainVerificationToken: "noovoleum-auth=read-fixture", linkCallbackUrl: `${ORIGIN}/v1/engine/sso/link/callback`,
+    })
+    const { clientSecret: _secret, ...publicConfig } = c.config
+    expect(item.oidcConfig).toEqual(publicConfig)
+    expect(list.text).not.toContain(secret)
+    const single = await engineCall(reader.jar, "GET", `sso/connections/${c.providerId}`)
+    expect(single.status).toBe(200)
+    expect(single.body).toEqual(item)
+    expect(single.text).not.toContain(secret)
+    const readerCreate = await engineCall(reader.jar, "POST", "sso/connections", {
+      organizationId: org.id, providerId: `sso-${hex()}`, domain: `r-${hex()}.example`,
+      discoveryUrl: "http://127.0.0.1:1/.well-known/openid-configuration", clientId: "cid", clientSecret: "csecret",
+      confirm: true, method: "totp", code: "000000",
+    })
+    expect([readerCreate.status, readerCreate.body.code]).toEqual([403, "forbidden"])
+    expect(await snapshot()).toEqual(before)
+    expect(await attemptRows(plain.uid)).toEqual([])
+    expect(await attemptRows(reader.uid)).toEqual([])
+  })
+
+  test("f sso create refusals: confirm, reserved ids, incomplete discovery and a missing step-up code change nothing and cost no attempt", async () => {
+    const idp = await stubIdp()
+    const org = await mkOrg("refuse")
+    const mgr = await mkManager(org, "refuse")
+    const good = (over: Record<string, unknown> = {}) => ({
+      organizationId: org.id, providerId: `sso-${hex()}`, domain: `c-${hex()}.example`, discoveryUrl: idp.docUrl,
+      clientId: idp.clientId, clientSecret: idp.clientSecret, pkce: true, confirm: true, ...over,
+    })
+    try {
+      const before = await snapshot()
+      let r = await engineCall(mgr.jar, "POST", "sso/connections", good({ confirm: false }))
+      expect([r.status, r.body.code]).toEqual([400, "confirm_required"])
+      r = await engineCall(mgr.jar, "POST", "sso/connections", good({ confirm: undefined, method: "totp", code: "000000" }))
+      expect([r.status, r.body.code]).toEqual([400, "confirm_required"])
+      for (const providerId of ["credential", "passkey", "google", "microsoft", "authentik", "zitadel"]) {
+        r = await engineCall(mgr.jar, "POST", "sso/connections", good({ providerId, method: "totp", code: "000000" }))
+        expect([providerId, r.status, r.body.code]).toEqual([providerId, 409, "provider_id_reserved"])
+      }
+      idp.setDoc({ token_endpoint: "" })
+      r = await engineCall(mgr.jar, "POST", "sso/connections", good({ method: "totp", code: "000000" }))
+      expect([r.status, r.body.code]).toEqual([400, "discovery_incomplete"])
+      idp.resetDoc()
+      r = await engineCall(mgr.jar, "POST", "sso/connections", good({ samlConfig: {}, method: "totp", code: "000000" }))
+      expect([r.status, r.body.code]).toEqual([400, "invalid_request"])
+      r = await engineCall(mgr.jar, "POST", "sso/connections", good())
+      expect([r.status, r.body.code]).toEqual([403, "step_up_required"])
+      expect(await snapshot()).toEqual(before)
+      expect(await attemptRows(mgr.uid)).toEqual([])
+      expect(await usedRows(mgr.uid)).toEqual([])
+    } finally {
+      await mgr.su.cleanup()
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso create conflicts: duplicate org, domain and providerId and an unclaimable staff domain leave the rows untouched and do not consume the proof", async () => {
+    const idp = await stubIdp()
+    const orgA = await mkOrg("confa")
+    const mgr = await mkManager(orgA, "confa")
+    const existingDomain = `existing-${hex()}.example`
+    const existing = await seedConnection(orgA.id, { domain: existingDomain })
+    const orgB = await mkOrg("confb"), orgC = await mkOrg("confc"), orgD = await mkOrg("confd"), orgE = await mkOrg("confe")
+    for (const org of [orgB, orgC, orgD, orgE]) await grantManager(org, mgr.uid, mgr.role)
+    const staffDomain = `staff-${hex()}.example`
+    const key = "signin.sso_email_domains"
+    const savedSetting = await q(`select value from auth_settings where key=$1`, [key])
+    await qa(`insert into auth_settings(key, value, updated_at, updated_by) values($1,$2::jsonb,now(),'test:fixture')
+      on conflict(key) do update set value=excluded.value, updated_at=now(), updated_by=excluded.updated_by`, [key, JSON.stringify([staffDomain])])
+    try {
+      const before = await snapshot()
+      const proof = await mgr.su.next()
+      const body = (org: Org, providerId: string, domain: string) => ({
+        organizationId: org.id, providerId, domain, discoveryUrl: idp.docUrl, clientId: idp.clientId,
+        clientSecret: idp.clientSecret, pkce: true, confirm: true, ...proof,
+      })
+      let r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgA, `sso-${hex()}`, `a-${hex()}.example`))
+      expect([r.status, r.body.code]).toEqual([409, "conflict"])
+      expect(await snapshot()).toEqual(before)
+      r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgB, `sso-${hex()}`, existingDomain.toUpperCase()))
+      expect([r.status, r.body.code]).toEqual([409, "conflict"])
+      expect(await snapshot()).toEqual(before)
+      r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgC, existing.providerId, `c-${hex()}.example`))
+      expect([r.status, r.body.code]).toEqual([409, "conflict"])
+      expect(await snapshot()).toEqual(before)
+      r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgD, `sso-${hex()}`, staffDomain))
+      expect([r.status, r.body.code]).toEqual([409, "domain_unclaimable"])
+      expect(await snapshot()).toEqual(before)
+      const finalPid = `sso-${hex()}`
+      const finalDomain = `e-${hex()}.example`
+      r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgE, finalPid, finalDomain))
+      expect([r.status, r.body]).toEqual([201, { ok: true, providerId: finalPid }])
+      const row = (await q(`select "organizationId", domain from "ssoProvider" where "providerId"=$1`, [finalPid]))[0]!
+      expect(row).toEqual({ organizationId: orgE.id, domain: finalDomain })
+      const { audits } = await diffAfter(before)
+      expectNewAudit(audits, "sso.connection.created", `user:${mgr.uid}`, {
+        providerId: finalPid, organizationId: orgE.id, domain: finalDomain, issuer: `${idp.base}/issuer`,
+      })
+      expect(await attemptRows(mgr.uid)).toEqual([])
+      expect((await usedRows(mgr.uid)).length).toBe(1)
+    } finally {
+      if (savedSetting.length) await qa(`update auth_settings set value=$2::jsonb where key=$1`, [key, JSON.stringify(savedSetting[0]!.value)])
+      else await qa(`delete from auth_settings where key=$1`, [key])
+      await mgr.su.cleanup()
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso capability gate: a member without sso:connection:manage gets 403 from every management route", async () => {
+    const org = await mkOrg("gate")
+    const plain = await mkMember(org, "gate", null)
+    const c = await seedConnection(org.id, { domain: `gate-${hex()}.example` })
+    const before = await snapshot()
+    const calls: Array<["GET" | "POST", string, unknown?]> = [
+      ["GET", `sso/connections?orgId=${encodeURIComponent(org.id)}`],
+      ["GET", `sso/connections/${c.providerId}`],
+      ["POST", "sso/connections", {
+        organizationId: org.id, providerId: `sso-${hex()}`, domain: `g-${hex()}.example`,
+        discoveryUrl: "http://127.0.0.1:1/.well-known/openid-configuration", clientId: "cid", clientSecret: "csecret",
+        confirm: true, method: "totp", code: "000000",
+      }],
+      ["POST", `sso/connections/${c.providerId}`, {
+        discoveryUrl: "http://127.0.0.1:1/.well-known/openid-configuration", clientId: "cid", clientSecret: "csecret", confirm: true, method: "totp", code: "000000",
+      }],
+      ["POST", `sso/connections/${c.providerId}/challenge`, { confirm: true, method: "totp", code: "000000" }],
+      ["POST", `sso/connections/${c.providerId}/verify`, { method: "totp", code: "000000" }],
+      ["POST", `sso/connections/${c.providerId}/delete`, { confirm: org.name, method: "totp", code: "000000" }],
+    ]
+    for (const [method, path, body] of calls) {
+      const r = await engineCall(plain.jar, method, path, body)
+      expect([path, r.status, r.body.code]).toEqual([path, 403, "forbidden"])
+    }
+    expect(await snapshot()).toEqual(before)
+    expect(await attemptRows(plain.uid)).toEqual([])
+  })
+
+  test("f sso domain challenge and verify: TXT host and token issue, an unproved domain is refused, a re-issued token refuses verify, and a proved domain verifies", async () => {
+    const txtFile = `${REG_DIR}/sso-txt-${hex()}.json`
+    await Bun.write(txtFile, "{}")
+    let hookAction: (() => Promise<void>) | undefined
+    const hookLog: string[] = []
+    const hook = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch: async (r: Request) => {
+        const b = await r.json().catch(() => ({})) as { host?: string }
+        hookLog.push(String(b.host ?? ""))
+        if (hookAction) await hookAction()
+        return new Response("ok")
+      },
+    })
+    const jwksUrl = pathToFileURL(`${REG_DIR}/jwks-transport.mjs`).href
+    await Bun.write(`${REG_DIR}/sso-dns-transport.mjs`, `import ${JSON.stringify(jwksUrl)};
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { readFileSync } from "node:fs";
+const require = createRequire(import.meta.url);
+const dns = require("node:dns/promises");
+dns.resolveTxt = async (name) => {
+  const hookUrl = process.env.SSO_TXT_HOOK;
+  if (hookUrl) await fetch(hookUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ host: name }) }).catch(() => {});
+  let map = {};
+  try { map = JSON.parse(readFileSync(process.env.SSO_TXT_FILE, "utf8")); } catch {}
+  if (Object.prototype.hasOwnProperty.call(map, name)) return map[name].map((value) => [value]);
+  return [];
+};
+syncBuiltinESMExports();`)
+    const org = await mkOrg("verify")
+    const mgr = await mkManager(org, "verify")
+    const c1 = await seedConnection(org.id, { domain: `ver-${hex()}.example`, domainVerified: false })
+    const org2 = await mkOrg("verify2")
+    await grantManager(org2, mgr.uid, mgr.role)
+    const c2 = await seedConnection(org2.id, { domain: `chg-${hex()}.example`, domainVerified: false })
+    const oldToken = `noovoleum-auth=old-${hex()}`
+    const newToken = `noovoleum-auth=new-${hex()}`
+    await setVerificationToken(c2.providerId, oldToken)
+    const port = await freePort()
+    const srv = spawnServer([NODE, "--import", `${REG_DIR}/sso-dns-transport.mjs`, "dist/server/server/main.js"],
+      { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), SSO_TXT_FILE: txtFile, SSO_TXT_HOOK: `http://127.0.0.1:${hook.port}/hook` })
+    try {
+      await waitHealthy(`http://127.0.0.1:${port}`, "server", srv)
+      reqBase = `http://127.0.0.1:${port}`
+      const p1 = await mgr.su.next()
+      const ch = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/challenge`, { confirm: true, ...p1 })
+      expect(ch.status).toBe(200)
+      expect(ch.body).toMatchObject({ ok: true, domain: c1.domain, txtHost: `_noovoleum-auth.${c1.domain}` })
+      expect(ch.body.token).toMatch(/^noovoleum-auth=[\w-]+$/)
+      const token1 = ch.body.token as string
+      const [row1] = await q(`select "domainVerificationToken" from "ssoProvider" where "providerId"=$1`, [c1.providerId])
+      expect(row1.domainVerificationToken).toBe(token1)
+      const chalAudit = (await q(`select actor, detail from acl_audit where what='sso.connection.challenge' and detail->>'providerId'=$1 order by id`, [c1.providerId])).at(-1)
+      expect(chalAudit).toEqual({ actor: `user:${mgr.uid}`, detail: { providerId: c1.providerId, domain: c1.domain } })
+      await Bun.write(txtFile, "{}")
+      const beforeNoTxt = await snapshot()
+      const noTxt = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/verify`, { method: "totp", code: "000000" })
+      expect([noTxt.status, noTxt.body.code]).toEqual([409, "domain_not_proved"])
+      expect(await snapshot()).toEqual(beforeNoTxt)
+      expect(await attemptRows(mgr.uid)).toEqual([])
+      await Bun.write(txtFile, JSON.stringify({ [`_noovoleum-auth.${c1.domain}`]: [token1] }))
+      const p2 = await mgr.su.next()
+      const proved = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/verify`, { ...p2 })
+      expect([proved.status, proved.body]).toEqual([200, { ok: true, providerId: c1.providerId, domainVerified: true }])
+      const [row1b] = await q(`select "domainVerified" from "ssoProvider" where "providerId"=$1`, [c1.providerId])
+      expect(row1b.domainVerified).toBe(true)
+      const verAudit = (await q(`select actor, detail from acl_audit where what='sso.connection.verified' and detail->>'providerId'=$1 order by id`, [c1.providerId])).at(-1)
+      expect(verAudit).toEqual({ actor: `user:${mgr.uid}`, detail: { providerId: c1.providerId, domain: c1.domain } })
+      await Bun.write(txtFile, JSON.stringify({ [`_noovoleum-auth.${c2.domain}`]: [oldToken] }))
+      let hookCalls = 0
+      hookAction = async () => {
+        hookCalls++
+        await qa(`update "ssoProvider" set "domainVerificationToken"=$2 where "providerId"=$1`, [c2.providerId, newToken])
+      }
+      const p3 = await mgr.su.next()
+      const changed = await engineCall(mgr.jar, "POST", `sso/connections/${c2.providerId}/verify`, { ...p3 })
+      expect([changed.status, changed.body.code]).toEqual([409, "challenge_changed"])
+      expect(hookCalls).toBe(1)
+      expect(hookLog).toContain(`_noovoleum-auth.${c2.domain}`)
+      const [row2] = await q(`select "domainVerificationToken", "domainVerified" from "ssoProvider" where "providerId"=$1`, [c2.providerId])
+      expect(row2).toEqual({ domainVerificationToken: newToken, domainVerified: false })
+      expect(await q(`select 1 from acl_audit where what='sso.connection.verified' and detail->>'providerId'=$1`, [c2.providerId])).toEqual([])
+    } finally {
+      hookAction = undefined
+      reqBase = BASE
+      await stopServer(srv)
+      hook.stop(true)
+      await mgr.su.cleanup()
+    }
+  }, 120_000)
+
+  test("f sso update: every identity boundary under links is refused and changes nothing; the same change without links is allowed and attributed", async () => {
+    const idp = await stubIdp()
+    const org = await mkOrg("update")
+    const mgr = await mkManager(org, "update")
+    const c = await seedConnection(org.id, { config: idp.currentConfig(), domain: `id-${hex()}.example`, domainVerified: true })
+    const linked = await mkUser("idlink", `idlink-${hex()}@${c.domain}`, true)
+    await seedLink(c.providerId, `sub-${hex()}`, linked.uid)
+    const baseBody = { discoveryUrl: idp.docUrl, clientId: idp.clientId, clientSecret: idp.clientSecret, pkce: true, confirm: true }
+    try {
+      const before = await snapshot()
+      const proof = await mgr.su.next()
+      const cases: Array<{ name: string; doc?: Record<string, unknown>; body?: Record<string, unknown> }> = [
+        { name: "issuer", doc: { issuer: `${idp.base}/issuer-2` } },
+        { name: "authorizationEndpoint", doc: { authorization_endpoint: `${idp.base}/authorize-2` } },
+        { name: "tokenEndpoint", doc: { token_endpoint: `${idp.base}/token-2` } },
+        { name: "jwksEndpoint", doc: { jwks_uri: `${idp.base}/jwks-2` } },
+        { name: "userInfoEndpoint", doc: { userinfo_endpoint: `${idp.base}/userinfo-2` } },
+        { name: "clientId", body: { clientId: "other-client" } },
+        { name: "discoveryUrl", body: { discoveryUrl: `${idp.base}/.well-known/openid-configuration-alt` } },
+      ]
+      for (const item of cases) {
+        idp.resetDoc()
+        if (item.doc) idp.setDoc(item.doc)
+        await resetAttempts(mgr.uid)
+        const r = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, { ...baseBody, ...(item.body ?? {}), ...proof })
+        expect([item.name, r.status, r.body.code]).toEqual([item.name, 409, "identity_conflict"])
+        expect(await snapshot()).toEqual(before)
+      }
+      expect(await usedRows(mgr.uid)).toEqual([])
+      await qa(`delete from account where "providerId"=$1`, [c.providerId])
+      const beforeAllowed = await snapshot()
+      idp.resetDoc()
+      idp.setDoc({ issuer: `${idp.base}/issuer-2` })
+      await resetAttempts(mgr.uid)
+      const allowed = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, { ...baseBody, ...proof })
+      expect([allowed.status, allowed.body, allowed.text.includes(c.config.clientSecret as string)]).toEqual([200, { ok: true, providerId: c.providerId, domainVerified: true }, false])
+      const expected = idp.currentConfig()
+      const [row] = await q(`select * from "ssoProvider" where "providerId"=$1`, [c.providerId])
+      expect(JSON.parse(row.oidcConfig)).toEqual(expected)
+      expect(row.issuer).toBe(expected.issuer)
+      const { audits, events, changes, after } = await diffAfter(beforeAllowed)
+      expectNewAudit(audits, "sso.connection.updated", `user:${mgr.uid}`, {
+        providerId: c.providerId, organizationId: org.id, domain: c.domain, secretRotated: false,
+      })
+      const event = events.find((e) => e.tbl === "ssoProvider" && e.op === "UPDATE")
+      expect(event).toMatchObject({ actor: `user:${mgr.uid}`, operation: `engine:POST:/v1/engine/sso/connections/${c.providerId}`, row_id: c.id })
+      expect(changes.some((ch) => ch.kind === "ssoProvider")).toBe(true)
+      expect(newRows(beforeAllowed.accounts, after.accounts)).toEqual([])
+    } finally {
+      await mgr.su.cleanup()
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso update: secret rotation and domain change keep links; organizationId, providerId and samlConfig keys in the body are refused", async () => {
+    const idp = await stubIdp()
+    const org = await mkOrg("rotate")
+    const mgr = await mkManager(org, "rotate")
+    const c = await seedConnection(org.id, { config: idp.currentConfig(), domain: `rot-${hex()}.example`, domainVerified: true })
+    const oldToken = `noovoleum-auth=old-${hex()}`
+    await setVerificationToken(c.providerId, oldToken)
+    const linked = await mkUser("rotlink", `rotlink-${hex()}@${c.domain}`, true)
+    await seedLink(c.providerId, `sub-${hex()}`, linked.uid)
+    try {
+      const beforeRotate = await snapshot()
+      const newSecret = `rotated-${hex()}`
+      const p1 = await mgr.su.next()
+      const rotated = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, {
+        discoveryUrl: idp.docUrl, clientId: idp.clientId, clientSecret: newSecret, pkce: true, confirm: true, ...p1,
+      })
+      expect([rotated.status, rotated.body]).toEqual([200, { ok: true, providerId: c.providerId, domainVerified: true }])
+      expect(rotated.text).not.toContain(newSecret)
+      expect(rotated.text).not.toContain(idp.clientSecret)
+      const [rowRotated] = await q(`select * from "ssoProvider" where "providerId"=$1`, [c.providerId])
+      expect(JSON.parse(rowRotated.oidcConfig)).toEqual(idp.currentConfig({ clientSecret: newSecret }))
+      expect(rowRotated.domainVerified).toBe(true)
+      expect(rowRotated.domainVerificationToken).toBe(oldToken)
+      expect(await q(`select 1 from account where "providerId"=$1`, [c.providerId])).toHaveLength(1)
+      const diffRotate = await diffAfter(beforeRotate)
+      expectNewAudit(diffRotate.audits, "sso.connection.updated", `user:${mgr.uid}`, {
+        providerId: c.providerId, organizationId: org.id, domain: c.domain, secretRotated: true,
+      })
+      const beforeMove = await snapshot()
+      const newDomain = `moved-${hex()}.example`
+      const p2 = await mgr.su.next()
+      const moved = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, {
+        domain: newDomain, discoveryUrl: idp.docUrl, clientId: idp.clientId, clientSecret: newSecret, pkce: true, confirm: true, ...p2,
+      })
+      expect([moved.status, moved.body]).toEqual([200, { ok: true, providerId: c.providerId, domainVerified: false }])
+      const [rowMoved] = await q(`select * from "ssoProvider" where "providerId"=$1`, [c.providerId])
+      expect(rowMoved.domain).toBe(newDomain)
+      expect(rowMoved.domainVerified).toBe(false)
+      expect(rowMoved.domainVerificationToken).toMatch(/^noovoleum-auth=/)
+      expect(rowMoved.domainVerificationToken).not.toBe(oldToken)
+      expect(await q(`select 1 from account where "providerId"=$1`, [c.providerId])).toHaveLength(1)
+      const diffMove = await diffAfter(beforeMove)
+      expectNewAudit(diffMove.audits, "sso.connection.updated", `user:${mgr.uid}`, {
+        providerId: c.providerId, organizationId: org.id, domain: newDomain, previousDomain: c.domain, domainVerified: false, secretRotated: false,
+      })
+      const beforeBad = await snapshot()
+      for (const extra of [{ organizationId: org.id }, { providerId: c.providerId }, { samlConfig: {} }]) {
+        const r = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, {
+          discoveryUrl: idp.docUrl, clientId: idp.clientId, clientSecret: newSecret, pkce: true, confirm: true, method: "totp", code: "000000", ...extra,
+        })
+        expect([r.status, r.body.code]).toEqual([400, "invalid_request"])
+      }
+      expect(await snapshot()).toEqual(beforeBad)
+      expect(await attemptRows(mgr.uid)).toEqual([])
+    } finally {
+      await mgr.su.cleanup()
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso delete: wrong org name and a stranded account refuse, and an empty connection is deleted with a zero-link audit row", async () => {
+    const org1 = await mkOrg("del")
+    const mgr = await mkManager(org1, "del")
+    const org2 = await mkOrg("del2")
+    await grantManager(org2, mgr.uid, `sso_del2_${hex()}`)
+    const c1 = await seedConnection(org1.id, { domain: `del-${hex()}.example` })
+    try {
+      const beforeWrong = await snapshot()
+      const proof = await mgr.su.next()
+      const wrong = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/delete`, { confirm: `${org1.name}-wrong`, ...proof })
+      expect([wrong.status, wrong.body.code]).toEqual([409, "confirm_mismatch"])
+      expect(await snapshot()).toEqual(beforeWrong)
+      const ok = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/delete`, { confirm: org1.name, ...proof })
+      expect([ok.status, ok.body]).toEqual([200, { ok: true, links: 0 }])
+      expect(await q(`select 1 from "ssoProvider" where "providerId"=$1`, [c1.providerId])).toEqual([])
+      const { audits, events } = await diffAfter(beforeWrong)
+      expectNewAudit(audits, "sso.connection.deleted", `user:${mgr.uid}`, {
+        providerId: c1.providerId, organizationId: org1.id, domain: c1.domain, links: [],
+      })
+      expect(events.find((e) => e.tbl === "ssoProvider" && e.op === "DELETE")).toMatchObject({
+        actor: `user:${mgr.uid}`, operation: `engine:POST:/v1/engine/sso/connections/${c1.providerId}/delete`, row_id: c1.id,
+      })
+      const c2 = await seedConnection(org2.id, { domain: `stranded-${hex()}.example` })
+      const email = `onlylink-${hex()}@${c2.domain}`
+      const only = await cli("user", email, "SSO Only Link")
+      await qa(`delete from account where "userId"=$1`, [only])
+      await seedLink(c2.providerId, `sub-${hex()}`, only)
+      const beforeStranded = await snapshot()
+      const p2 = await mgr.su.next()
+      const stranded = await engineCall(mgr.jar, "POST", `sso/connections/${c2.providerId}/delete`, { confirm: org2.name, ...p2 })
+      expect([stranded.status, stranded.body.code, stranded.body.accounts]).toEqual([409, "account_stranded", [email]])
+      expect(await snapshot()).toEqual(beforeStranded)
+      expect(await q(`select 1 from acl_audit where what='sso.connection.deleted' and detail->>'providerId'=$1`, [c2.providerId])).toEqual([])
+    } finally {
+      await mgr.su.cleanup()
+    }
+  }, 120_000)
+
+  test("f sso delete: exactly the connection's links are removed and named, and unrelated links and users stay", async () => {
+    const org1 = await mkOrg("scope")
+    const mgr = await mkManager(org1, "scope")
+    const org2 = await mkOrg("scope2")
+    const c1 = await seedConnection(org1.id, { domain: `scope-${hex()}.example`, domainVerified: true })
+    const c2 = await seedConnection(org2.id, { domain: `other-${hex()}.example`, domainVerified: true })
+    const ua = await mkUser("scopea", `a-${hex()}@${c1.domain}`, true)
+    const ub = await mkUser("scopeb", `b-${hex()}@${c1.domain}`, true)
+    const uc = await mkUser("scopec", `c-${hex()}@${c2.domain}`, true)
+    await seedLink(c1.providerId, `sub-a-${hex()}`, ua.uid)
+    await seedLink(c1.providerId, `sub-b-${hex()}`, ub.uid)
+    await seedLink(c2.providerId, `sub-c-${hex()}`, uc.uid)
+    try {
+      const before = await snapshot()
+      const proof = await mgr.su.next()
+      const r = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/delete`, { confirm: org1.name, ...proof })
+      expect([r.status, r.body]).toEqual([200, { ok: true, links: 2 }])
+      const { audits, after } = await diffAfter(before)
+      const deleted = audits.filter((row) => row.what === "sso.connection.deleted")
+      expect(deleted).toHaveLength(1)
+      expect(deleted[0]!.actor).toBe(`user:${mgr.uid}`)
+      const detail = deleted[0]!.detail
+      expect({ ...detail, links: [...detail.links].sort() }).toEqual({
+        providerId: c1.providerId, organizationId: org1.id, domain: c1.domain, links: [ua.uid, ub.uid].sort(),
+      })
+      expect(await q(`select 1 from account where "providerId"=$1`, [c1.providerId])).toEqual([])
+      expect(await q(`select 1 from account where "providerId"=$1`, [c2.providerId])).toHaveLength(1)
+      expect(await q(`select 1 from account where "userId"=any($1::text[]) and "providerId"='credential'`, [[ua.uid, ub.uid, uc.uid]])).toHaveLength(3)
+      expect(await q(`select 1 from "user" where id=any($1::text[])`, [[ua.uid, ub.uid, uc.uid]])).toHaveLength(3)
+      expect(await q(`select 1 from "ssoProvider" where "providerId"=$1`, [c2.providerId])).toHaveLength(1)
+      const removedAccounts = before.accounts.filter((row) => row.providerId === c1.providerId).map((row) => row.id).sort()
+      const nowAccounts = after.accounts.map((row) => row.id)
+      expect(removedAccounts.every((id) => !nowAccounts.includes(id))).toBe(true)
+    } finally {
+      await mgr.su.cleanup()
+    }
+  }, 120_000)
+
+  test("f sso link flow: an unverified connection, bad or expired state, IdP error and switched or expired sessions are refused without writing", async () => {
+    const org = await mkOrg("lk")
+    const c = await seedConnection(org.id, { domain: `lk-${hex()}.example`, domainVerified: true })
+    const orgU = await mkOrg("lku")
+    const cU = await seedConnection(orgU.id, { domain: `lku-${hex()}.example`, domainVerified: false })
+    const ua = await mkUser("lka", `lka-${hex()}@${c.domain}`, true)
+    const ub = await mkUser("lkb", `lkb-${hex()}@${c.domain}`, true)
+    const before = await snapshot()
+    const unverified = await engineCall(ua.jar, "POST", "sso/link", { providerId: cU.providerId })
+    expect([unverified.status, unverified.body.code]).toEqual([404, "not_found"])
+    const badBody = await engineCall(ua.jar, "POST", "sso/link", { providerId: c.providerId, extra: true })
+    expect([badBody.status, badBody.body.code]).toEqual([400, "invalid_request"])
+    const badState = await engineCall(ua.jar, "GET", "sso/link/callback?code=c&state=bogus.sig")
+    expect(ssoOfRedirect(badState)).toBe("invalid_state")
+    const expired = craftState({ at: Date.now() - 11 * 60_000 })
+    const expiredState = await engineCall(ua.jar, "GET", `sso/link/callback?code=c&state=${encodeURIComponent(expired)}`)
+    expect(ssoOfRedirect(expiredState)).toBe("expired_state")
+    const authz = await startLink(ua.jar, c.providerId)
+    const state = authz.searchParams.get("state")!
+    expect(state).toBeTruthy()
+    const tampered = state.slice(0, -1) + (state.endsWith("A") ? "B" : "A")
+    const tamperedState = await engineCall(ua.jar, "GET", `sso/link/callback?code=c&state=${encodeURIComponent(tampered)}`)
+    expect(ssoOfRedirect(tamperedState)).toBe("invalid_state")
+    const denied = await engineCall(ua.jar, "GET", "sso/link/callback?error=access_denied&error_description=not-echoed-secret")
+    expect(ssoOfRedirect(denied)).toBe("access_denied")
+    expect(denied.location).not.toContain("not-echoed-secret")
+    const refused = await engineCall(ua.jar, "GET", "sso/link/callback?error=server_error&error_description=not-echoed-either")
+    expect(ssoOfRedirect(refused)).toBe("sso_refused")
+    expect(refused.location).not.toContain("not-echoed-either")
+    const switched = await engineCall(ub.jar, "GET", `sso/link/callback?code=c&state=${encodeURIComponent(state)}`)
+    expect(ssoOfRedirect(switched)).toBe("session_changed")
+    const noSession = await engineCall(undefined, "GET", `sso/link/callback?code=c&state=${encodeURIComponent(state)}`)
+    expect(noSession.status).toBe(302)
+    expect(ssoOfRedirect(noSession)).toBe("unauthorized")
+    expect(await snapshot()).toEqual(before)
+  })
+
+  test("f sso link flow: a changed row, verified flag or config hash refuses the bind with sso_provider_changed and writes nothing", async () => {
+    const user = await mkUser("chg", `chg-${hex()}@noov.test`, true)
+    for (const mutate of ["id", "domainVerified", "config"] as const) {
+      const org = await mkOrg(`chg${mutate}`)
+      const c = await seedConnection(org.id, { domain: `chg-${mutate}-${hex()}.example`, domainVerified: true })
+      const authz = await startLink(user.jar, c.providerId)
+      const state = authz.searchParams.get("state")!
+      if (mutate === "id") await qa(`update "ssoProvider" set id=$2 where "providerId"=$1`, [c.providerId, randomUUID()])
+      else if (mutate === "domainVerified") await qa(`update "ssoProvider" set "domainVerified"=false where "providerId"=$1`, [c.providerId])
+      else await qa(`update "ssoProvider" set "oidcConfig"=$2 where "providerId"=$1`, [c.providerId, JSON.stringify({ ...c.config, clientSecret: `changed-${hex()}` })])
+      const before = await snapshot()
+      const r = await engineCall(user.jar, "GET", `sso/link/callback?code=dummy&state=${encodeURIComponent(state)}`)
+      expect([mutate, ssoOfRedirect(r)]).toEqual([mutate, "sso_provider_changed"])
+      expect(await snapshot()).toEqual(before)
+    }
+  })
+
+  test("f sso link flow: bind marks the address verified and audits the link; account_taken, a second subject and a foreign address write nothing", async () => {
+    const idp = await stubIdp()
+    const org = await mkOrg("bind")
+    const c = await seedConnection(org.id, { config: idp.currentConfig(), domain: `bind-${hex()}.example`, domainVerified: true })
+    const alice = await mkUser("alice", `alice-${hex()}@${c.domain}`, false)
+    const idpAuthz = async (authorizeUrl: URL) => {
+      expect(`${authorizeUrl.origin}${authorizeUrl.pathname}`).toBe(`${idp.base}/authorize`)
+      const r = await fetch(authorizeUrl, { redirect: "manual" })
+      expect(r.status).toBe(302)
+      const loc = new URL(r.headers.get("location")!)
+      expect(loc.origin).toBe(ORIGIN)
+      expect(loc.pathname).toBe("/v1/engine/sso/link/callback")
+      return loc
+    }
+    try {
+      expect((await q(`select "emailVerified" from "user" where id=$1`, [alice.uid]))[0]!.emailVerified).toBe(false)
+      const sub1 = `sub-${hex()}`
+      idp.setClaims({ sub: sub1, email: alice.email, emailVerified: true, name: "Alice" })
+      const before = await snapshot()
+      const authz1 = await startLink(alice.jar, c.providerId)
+      expect(authz1.searchParams.get("nonce")).toBeTruthy()
+      const loc1 = await idpAuthz(authz1)
+      const cb1 = await engineCall(alice.jar, "GET", `sso/link/callback${loc1.search}`)
+      expect(ssoOfRedirect(cb1)).toBe("linked")
+      const linkedRow = (await q(`select "accountId", "providerId", "userId" from account where "providerId"=$1 and "accountId"=$2`, [c.providerId, sub1]))[0]!
+      expect(linkedRow).toEqual({ accountId: sub1, providerId: c.providerId, userId: alice.uid })
+      expect((await q(`select "emailVerified" from "user" where id=$1`, [alice.uid]))[0]!.emailVerified).toBe(true)
+      const diff = await diffAfter(before)
+      expectNewAudit(diff.audits, "sso.connection.linked", `user:${alice.uid}`, {
+        providerId: c.providerId, organizationId: org.id, accountSubject: sub1,
+      })
+      const sub2 = `sub-${hex()}`
+      idp.setClaims({ sub: sub2, email: alice.email, emailVerified: true, name: "Alice" })
+      const beforeSecond = await snapshot()
+      const authz2 = await startLink(alice.jar, c.providerId)
+      const loc2 = await idpAuthz(authz2)
+      const cb2 = await engineCall(alice.jar, "GET", `sso/link/callback${loc2.search}`)
+      expect(ssoOfRedirect(cb2)).toBe("link_conflict")
+      expect(await snapshot()).toEqual(beforeSecond)
+      const bob = await mkUser("bob", `bob-${hex()}@${c.domain}`, false)
+      idp.setClaims({ sub: sub1, email: bob.email, emailVerified: true, name: "Bob" })
+      const beforeTaken = await snapshot()
+      const authz3 = await startLink(bob.jar, c.providerId)
+      const loc3 = await idpAuthz(authz3)
+      const cb3 = await engineCall(bob.jar, "GET", `sso/link/callback${loc3.search}`)
+      expect(ssoOfRedirect(cb3)).toBe("account_taken")
+      expect(await snapshot()).toEqual(beforeTaken)
+      const carol = await mkUser("carol", `carol-${hex()}@other-${hex()}.example`, false)
+      idp.setClaims({ sub: `sub-${hex()}`, email: carol.email, emailVerified: true, name: "Carol" })
+      const beforeMismatch = await snapshot()
+      const authz4 = await startLink(carol.jar, c.providerId)
+      const loc4 = await idpAuthz(authz4)
+      const cb4 = await engineCall(carol.jar, "GET", `sso/link/callback${loc4.search}`)
+      expect(ssoOfRedirect(cb4)).toBe("email_domain_mismatch")
+      expect(await snapshot()).toEqual(beforeMismatch)
+    } finally {
+      idp.close()
+    }
+  })
+
+  test("f sso sign-in by domain: unknown, unverified and staff-domain addresses refuse without redirect, and JIT creates no user", async () => {
+    const idp = await stubIdp()
+    const orgV = await mkOrg("signv")
+    const cV = await seedConnection(orgV.id, { config: idp.currentConfig(), domain: `verified-${hex()}.example`, domainVerified: true })
+    const orgU = await mkOrg("signu")
+    const cU = await seedConnection(orgU.id, { config: idp.currentConfig(), domain: `pending-${hex()}.example`, domainVerified: false })
+    const staffDomain = `staff-${hex()}.example`
+    const port = await freePort()
+    const srv = await spawnAlt(port, { SSO_EMAIL_DOMAINS: staffDomain, TRUSTED_ORIGINS: `${env.TRUSTED_ORIGINS},${idp.base}` })
+    try {
+      reqBase = `http://127.0.0.1:${port}`
+      const signInSso = async (email: string) => {
+        const jar: Jar = {}
+        const r = await readResp(await authPost("/sign-in/sso", { email, callbackURL: "/account/security" }, jar))
+        return { r, jar }
+      }
+      const sessionsBefore = Number((await q(`select count(*)::int n from session`))[0]!.n)
+      const unknownEmail = `nobody-${hex()}@unclaimed-${hex()}.example`
+      const unknown = await signInSso(unknownEmail)
+      expect([unknown.r.status, unknown.r.location, unknown.r.body?.url]).toEqual([404, null, undefined])
+      const pendingEmail = `pending-${hex()}@${cU.domain}`
+      const pending = await signInSso(pendingEmail)
+      expect([pending.r.status, pending.r.location, pending.r.body?.url]).toEqual([401, null, undefined])
+      const staffEmail = `staff-${hex()}@${staffDomain}`
+      const staff = await signInSso(staffEmail)
+      expect([staff.r.status, staff.r.location, staff.r.body?.url]).toEqual([404, null, undefined])
+      const jitEmail = `new-${hex()}@${cV.domain}`
+      const jitSub = `jit-${hex()}`
+      idp.setClaims({ sub: jitSub, email: jitEmail, emailVerified: true, name: "New Person" })
+      const jit = await signInSso(jitEmail)
+      expect([jit.r.status, jit.r.body?.redirect]).toEqual([200, true])
+      const authzUrl = new URL(jit.r.body.url as string)
+      expect(`${authzUrl.origin}${authzUrl.pathname}`).toBe(`${idp.base}/authorize`)
+      const idpRes = await fetch(authzUrl, { redirect: "manual" })
+      expect(idpRes.status).toBe(302)
+      const loc = new URL(idpRes.headers.get("location")!)
+      expect(loc.pathname).toContain(`/sso/callback/${cV.providerId}`)
+      const cb = await readResp(await req(host, `${loc.pathname}${loc.search}`, { jar: jit.jar, headers: { accept: "text/html", "sec-fetch-mode": "navigate" } }))
+      expect(cb.status).toBe(302)
+      const dest = new URL(cb.location!, ORIGIN)
+      // Without errorCallbackURL the plugin sends errors to its own /api/auth/error (BA default); the app passes
+      // errorCallbackURL in real flows.
+      expect([dest.origin, dest.pathname, dest.searchParams.get("error")]).toEqual([ORIGIN, "/api/auth/error", "account_not_linked"])
+      expect(await q(`select 1 from "user" where email=$1`, [jitEmail])).toEqual([])
+      expect(await q(`select 1 from account where "providerId"=$1 and "accountId"=$2`, [cV.providerId, jitSub])).toEqual([])
+      expect(await q(`select 1 from "user" where email=any($1::text[])`, [[unknownEmail, pendingEmail, staffEmail]])).toEqual([])
+      expect(Number((await q(`select count(*)::int n from session`))[0]!.n)).toBe(sessionsBefore)
+    } finally {
+      reqBase = BASE
+      await stopServer(srv)
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso sign-in through a link: a session made through the connection stays valid after the connection is deleted", async () => {
+    const idp = await stubIdp()
+    const org = await mkOrg("sess")
+    const mgr = await mkManager(org, "sess")
+    const c = await seedConnection(org.id, { config: idp.currentConfig(), domain: `sess-${hex()}.example`, domainVerified: true })
+    const email = `linked-${hex()}@${c.domain}`
+    const uid = await cli("user", email, "SSO Linked")
+    const sub = `sub-${hex()}`
+    await seedLink(c.providerId, sub, uid)
+    idp.setClaims({ sub, email, emailVerified: true, name: "Linked User" })
+    const port = await freePort()
+    const srv = await spawnAlt(port, { TRUSTED_ORIGINS: `${env.TRUSTED_ORIGINS},${idp.base}` })
+    try {
+      reqBase = `http://127.0.0.1:${port}`
+      const jar: Jar = {}
+      const started = await readResp(await authPost("/sign-in/sso", { email, callbackURL: "/account/security" }, jar))
+      expect([started.status, started.body?.redirect]).toEqual([200, true])
+      const authzUrl = new URL(started.body.url as string)
+      const idpRes = await fetch(authzUrl, { redirect: "manual" })
+      expect(idpRes.status).toBe(302)
+      const loc = new URL(idpRes.headers.get("location")!)
+      const ssoEvents = async () => Number((await q(`select count(*)::int n from audit_event where tbl='ssoProvider'`))[0]!.n)
+      const ssoChanges = async () => Number((await q(`select count(*)::int n from acl_change where kind='ssoProvider'`))[0]!.n)
+      const [evBefore, chBefore] = [await ssoEvents(), await ssoChanges()]
+      const cb = await readResp(await req(host, `${loc.pathname}${loc.search}`, { jar, headers: { accept: "text/html", "sec-fetch-mode": "navigate" } }))
+      expect(cb.status).toBe(302)
+      const dest = new URL(cb.location!, ORIGIN)
+      expect([dest.origin, dest.pathname, dest.searchParams.get("error")]).toEqual([ORIGIN, "/account/security", null])
+      expect(await ssoEvents()).toBe(evBefore)
+      expect(await ssoChanges()).toBe(chBefore)
+      const rows = await q(`select id from session where "userId"=$1`, [uid])
+      expect(rows.length).toBeGreaterThan(0)
+      const sessionId = rows[0]!.id as string
+      reqBase = BASE
+      const gs = await req(host, "/api/auth/get-session", { jar })
+      expect([gs.status, ((await gs.json()) as any)?.user?.id]).toEqual([200, uid])
+      const proof = await mgr.su.next()
+      const del = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}/delete`, { confirm: org.name, ...proof })
+      expect([del.status, del.body]).toEqual([200, { ok: true, links: 1 }])
+      expect(await q(`select 1 from account where "providerId"=$1`, [c.providerId])).toEqual([])
+      expect(await q(`select 1 from "user" where id=$1`, [uid])).toHaveLength(1)
+      expect(await q(`select 1 from session where id=$1`, [sessionId])).toHaveLength(1)
+      const still = await req(host, "/api/auth/get-session", { jar })
+      expect([still.status, ((await still.json()) as any)?.user?.id]).toEqual([200, uid])
+      const deletedAudit = (await q(`select actor, detail from acl_audit where what='sso.connection.deleted' and detail->>'providerId'=$1`, [c.providerId]))[0]!
+      expect([deletedAudit.actor, deletedAudit.detail.links]).toEqual([`user:${mgr.uid}`, [uid]])
+    } finally {
+      reqBase = BASE
+      await stopServer(srv)
+      await mgr.su.cleanup()
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso DB invariants: an unattributed connection change refuses, a no-op update is silent, attributed changes carry actor and operation, and unique indexes reject duplicate org and domain", async () => {
+    const org = await mkOrg("db")
+    const org2 = await mkOrg("db2")
+    const c = await seedConnection(org.id, { domain: `db-${hex()}.example` })
+    const before = await snapshot()
+    await expect(db.query(`update "ssoProvider" set domain=$2 where "providerId"=$1`, [c.providerId, "changed.example"]))
+      .rejects.toThrow(/unattributed write to ssoProvider/)
+    expect(await snapshot()).toEqual(before)
+    const noop = await db.query(`update "ssoProvider" set "providerId"="providerId" where "providerId"=$1`, [c.providerId])
+    expect(noop.rowCount).toBe(1)
+    expect(await snapshot()).toEqual(before)
+    const newDomain = `attributed-${hex()}.example`
+    const client = await db.connect()
+    try {
+      await client.query("begin")
+      await client.query("select set_config('noov.actor','user:attr-1',true), set_config('noov.op','test:attributed',true)")
+      await client.query(`update "ssoProvider" set domain=$2 where "providerId"=$1`, [c.providerId, newDomain])
+      await client.query("commit")
+    } catch (e) { await client.query("rollback").catch(() => {}); throw e } finally { client.release() }
+    const { after, audits, events, changes } = await diffAfter(before)
+    expect(after.providers.find((row) => row.providerId === c.providerId)!.domain).toBe(newDomain)
+    expect(audits).toEqual([])
+    const attributed = events.find((e) => e.tbl === "ssoProvider" && e.op === "UPDATE")
+    expect(attributed).toMatchObject({ actor: "user:attr-1", operation: "test:attributed", row_id: c.id })
+    expect(changes.some((ch) => ch.kind === "ssoProvider")).toBe(true)
+    await expect(qa(`insert into "ssoProvider" (id, issuer, "oidcConfig", "providerId", "organizationId", domain, "domainVerified") values ($1,$2,$3,$4,$5,$6,false)`,
+      [randomUUID(), "https://dup.example", "{}", `sso-${hex()}`, org.id, `dup-${hex()}.example`])).rejects.toThrow(/sso_provider_one_per_org/)
+    await expect(qa(`insert into "ssoProvider" (id, issuer, "oidcConfig", "providerId", "organizationId", domain, "domainVerified") values ($1,$2,$3,$4,$5,$6,false)`,
+      [randomUUID(), "https://dup.example", "{}", `sso-${hex()}`, org2.id, newDomain.toUpperCase()])).rejects.toThrow(/sso_provider_one_per_domain/)
+  })
+})

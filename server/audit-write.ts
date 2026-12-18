@@ -12,6 +12,9 @@ const id = (v: unknown) => text(v) && /^[A-Za-z0-9_-]+$/.test(v) ? v : undefined
 const emailAddress = (v: unknown) => text(v) && /^[^\s@]+@[^\s@]+$/.test(v) ? v : undefined
 const list = (v: unknown) => Array.isArray(v) ? v.flatMap((x) => identifier(x) ?? []) : undefined
 const idList = (v: unknown) => Array.isArray(v) ? v.flatMap((x) => id(x) ?? []) : undefined
+// Value-preserving for strings that are neither ids nor addresses (an issuer URL, an IdP's subject claim): `text` is
+// a predicate — storing its result would record the boolean `true` (the f-sso create/link 503s).
+const verbatim = (v: unknown) => text(v) && !address(v) ? v : undefined
 const map = (v: unknown, project: (x: unknown) => unknown) => object(v)
   ? Object.fromEntries(Object.entries(v).flatMap(([k, x]) => identifier(k) ? [[k, project(x)]] : []).filter(([, x]) => x !== undefined)) : undefined
 const permissions = (v: unknown) => map(v, list)
@@ -86,6 +89,13 @@ const fields = {
   "audit.pii_erased": { userId: id, scope: (v: unknown) => v === "unlinked_email" ? v : undefined, auditIds: idList, rows: count, truncated: bool },
   "audit.split": { rows: count },
   "sink.reconciled": { sink: identifier, epoch: identifier, firstSeq: count, lastSeq: count },
+  "sso.connection.created": { providerId: id, organizationId: id, domain: identifier, issuer: verbatim },
+  "sso.connection.updated": { providerId: id, organizationId: id, domain: identifier, previousDomain: identifier, domainVerified: bool, secretRotated: bool },
+  "sso.connection.challenge": { providerId: id, domain: identifier },
+  "sso.connection.verified": { providerId: id, domain: identifier },
+  "sso.connection.deleted": { providerId: id, organizationId: id, domain: identifier, links: idList },
+  // §3 row 2: the signed-in link binds an account row; the subject is opaque and may be any bounded safe text.
+  "sso.connection.linked": { providerId: id, organizationId: id, accountSubject: verbatim },
   "auth.login.failed": { userId: id },
   "security.alert": { detection: identifier, detectionKey: identifier, userId: id, orgId: id, sink: identifier, epoch: identifier,
     lagSeconds: count, firstSeq: count, lastSeq: count, rows: count, added: list },

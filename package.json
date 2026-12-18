@@ -16,6 +16,7 @@
     "@better-auth/core": "1.7.29",
     "@better-auth/oauth-provider": "1.7.29",
     "@better-auth/passkey": "1.7.29",
+    "@better-auth/sso": "1.7.29",
     "@better-auth/utils": "0.5.1",
     "@effect/atom-react": "4.1.7",
     "@effect/platform-node": "4.1.7",

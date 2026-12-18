@@ -101,6 +101,8 @@ export async function migrateEngine(c: Reader = pool) {
       -- Session keepalive changes no authority. All other session transitions do.
       if TG_TABLE_NAME = 'session' and TG_OP = 'UPDATE' and
         (to_jsonb(OLD) - 'updatedAt') = (to_jsonb(NEW) - 'updatedAt') then return null; end if;
+      -- SSO §5: a connection-row update that changes nothing is the sign-in lock, not an authority change.
+      if TG_TABLE_NAME = 'ssoProvider' and TG_OP = 'UPDATE' and to_jsonb(OLD) = to_jsonb(NEW) then return null; end if;
       update acl_revision set revision = revision + 1 where one returning revision into r;
       if TG_TABLE_NAME in ('acl_app','acl_permission','acl_tombstone') then a := j->>'app'; end if;
       if TG_TABLE_NAME = 'oauthClient' then
@@ -236,7 +238,7 @@ export async function migrateEngine(c: Reader = pool) {
     end $$;
     drop trigger if exists noov_tenant_owner on member;
     create constraint trigger noov_tenant_owner after update or delete on member deferrable initially deferred for each row execute function noov_assert_tenant_owner();
-    ${["user", "session", "organization", "member", "organizationRole", "oauthClient", "oauthClientResource", "oauthResource", "acl_app", "acl_permission", "acl_tombstone", "acl_org_ceiling", "acl_template", "acl_attachment"].map((t) => `
+    ${["user", "session", "organization", "member", "organizationRole", "oauthClient", "oauthClientResource", "oauthResource", "ssoProvider", "acl_app", "acl_permission", "acl_tombstone", "acl_org_ceiling", "acl_template", "acl_attachment"].map((t) => `
       drop trigger if exists noov_invalidation_lock on "${t}";
       create trigger noov_invalidation_lock before insert or update or delete on "${t}" for each statement execute function noov_invalidation_lock();
       drop trigger if exists noov_invalidate on "${t}";
