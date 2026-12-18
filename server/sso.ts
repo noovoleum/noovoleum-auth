@@ -214,7 +214,7 @@ export async function completeSamlConfig(input: Record<string, unknown>, provide
   const { metadataUrl, metadataXml, idpEntityId, ssoUrl, certificate } = input
   const manual = idpEntityId !== undefined || ssoUrl !== undefined || certificate !== undefined
   if ([metadataUrl !== undefined, metadataXml !== undefined, manual].filter(Boolean).length !== 1) return fail("invalid_saml_source")
-  let idpMetadata: SAMLConfig["idpMetadata"], entryPoint: string | undefined
+  let idpMetadata: SAMLConfig["idpMetadata"], entryPoint = ""
   if (manual) {
     if (typeof idpEntityId !== "string" || !idpEntityId.trim()) return fail("invalid_idp_entity_id")
     if (!httpUrl(ssoUrl)) return fail("invalid_sso_url")
@@ -234,8 +234,9 @@ export async function completeSamlConfig(input: Record<string, unknown>, provide
     }
     if (typeof xml !== "string" || !xml.trim() || Buffer.byteLength(xml) > DEFAULT_MAX_SAML_METADATA_SIZE) return fail("invalid_saml_metadata")
     // Sign-in sends the AuthnRequest by redirect; a document without that service or a signing certificate cannot work.
-    entryPoint = tagAttrs(xml, "SingleSignOnService").find((a) => a.Binding === SAML_REDIRECT)?.Location
-    if (!httpUrl(entryPoint) || !/<(?:[\w.-]+:)?X509Certificate\b/.test(xml)) return fail("saml_metadata_incomplete")
+    const redirect = tagAttrs(xml, "SingleSignOnService").find((a) => a.Binding === SAML_REDIRECT)?.Location
+    if (!httpUrl(redirect) || !/<(?:[\w.-]+:)?X509Certificate\b/.test(xml)) return fail("saml_metadata_incomplete")
+    entryPoint = redirect
     idpMetadata = { metadata: xml }
   }
   const sp = samlServiceProvider(providerId)
