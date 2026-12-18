@@ -5,8 +5,11 @@ this document. The build waits for an independent review and for the owner's ans
 **Measured on:** `feat/sso-oidc` @ `da070d5`. Every `file:line` below was read at that commit; line numbers on `main`
 (`0660e7f`) differ.
 
-**Owner direction (AUTH-47, 2026-12-08), binding:** self-approval of an elevated request stays possible and is not
-designed away. When the requester approved their own elevation, the audit log says **(Self Approved)**, so a reader never
+**Owner direction (Kaneo #47, task `fs7ut74fl3mb39y3x572rhm6` — the ticket description carries the owner's 2026-12-08
+direction verbatim; "AUTH-47" elsewhere in this file means that ticket), binding:** self-approval of an elevated request
+stays possible and is not
+designed away. When the requester approved their own elevation, the audit log says **(Self Approved)** — a proposed
+display label; it lands with this build's console surface (no such string exists in `web/` today) — so a reader never
 mistakes it for an independent approval. The audit surface belongs to the AUTH-14 Audit page, and the screens use the
 AUTH-46 console organisms, not one-off layouts. This supersedes the ticket's original "the requester cannot approve their
 own request". The vocabulary is reused, not invented: the capability grammar and surfaces of
@@ -66,15 +69,22 @@ those names exists today.
 
 | Seam | Consequence for this design |
 |---|---|
-| `staffChange` is the only place the CONSOLE §0.3 and §1 rules live. Both the pre-check and the fenced re-check call it ([server/engine.ts:1306](../../server/engine.ts#L1306), [:1310](../../server/engine.ts#L1310)). | Approval applies an elevation through the same function. Exactly two refusals are lifted for an approved request, `self_grant` and `owner_approval_required`, and the decide capability replaces the capability check. Every other refusal stays and runs again under the fence. |
+| `staffChange` is the only place the CONSOLE §0.3 and §1 rules live. Both the pre-check and the fenced re-check call it ([server/engine.ts:1306](../../server/engine.ts#L1306), [:1310](../../server/engine.ts#L1310)). It also requires the actor to hold `auth:platform.staff:manage` ([server/engine.ts:349](../../server/engine.ts#L349)). | Approval applies an elevation through the same function. Exactly two refusals are lifted for an approved request, `self_grant` and `owner_approval_required`. The capability check is **substituted, not lifted**: the route has already gated the actor on the decide capability, and the build passes that fact into `staffChange` in place of a `auth:platform.staff:manage` check (a parameter or documented pre-check, decided by the build lane). Two callers hold neither capability and bypass the check by construction: a subject revoking their own elevation, and the `system:elevation` deadline pass. Every other refusal stays and runs again under the fence. Proofs cover each of the three shapes (review finding 1). |
 | `stepUp` checks the code and the capability before the transaction. It returns a verifier that the caller runs inside the transaction. The verifier re-checks the factor, the capability, a live session and a 60 s commit window ([server/engine.ts:160–166](../../server/engine.ts#L160-L166)). A TOTP code is good for one committed action ([:177–182](../../server/engine.ts#L177-L182), `409 step_up_replayed`). Tries are counted, 5 per 5 minutes, in their own transaction ([:144–147](../../server/engine.ts#L144-L147)). A route may pass its own gate as `authorized` ([:115](../../server/engine.ts#L115)). | Request, approve and revoke use it unchanged. A refused or rolled-back decision leaves the code unspent. |
-| At `da070d5` the default capability predicate is reversed: `(await platformPermissions(actor, c)).every((p) => permissions.includes(p))` ([server/engine.ts:119](../../server/engine.ts#L119)). On `main` it is `permissions.every((permission) => actual.includes(permission))` (`0660e7f`, `server/engine.ts:109–112`). As a result, anyone who holds a permission besides the required one gets `403 forbidden`, owners included. | Every step-up route here depends on this predicate, so the build starts only after it is fixed on the base branch. |
+| At `da070d5` the default capability predicate is reversed: `(await platformPermissions(actor, c)).every((p) => permissions.includes(p))` ([server/engine.ts:119](../../server/engine.ts#L119)). On `main` it is `permissions.every((permission) => actual.includes(permission))` (`0660e7f`, `server/engine.ts:109–112`). As a result, anyone who holds a permission besides the required one gets `403 forbidden`, owners included. | Every step-up route here depends on this predicate. The build base **must contain `feat/sso-oidc`'s `stepUp` with its `authorized` parameter (`3109c3a` or equivalent) and the holds-every-required predicate.** `0660e7f` has the right predicate but no `authorized` parameter at all; `feat/sso-oidc` @ `3109c3a` has both, so it satisfies the base requirement. `feat/sso-oidc` must not merge to `main` without `3109c3a`. All `file:line` citations in this document follow `da070d5` and differ on `main`; the build lane reads them against its actual base. |
 | `stepUpRoute` lists the engine routes that carry a code and read their session read-only ([server/engine.ts:531–542](../../server/engine.ts#L531-L542), [:645–646](../../server/engine.ts#L645-L646)). | The create, approve and revoke routes join that list. |
 | The engine `transaction` takes `acl_revision` first ([server/engine.ts:97–101](../../server/engine.ts#L97-L101)). `key_rotation_request` takes the fence through a statement trigger and does not bump the authorization feed ([server/engine-store.ts:246–247](../../server/engine-store.ts#L246-L247)). `member` takes the fence and bumps the feed through `noov_invalidate` ([server/engine-store.ts:97–118](../../server/engine-store.ts#L97-L118), [:241–245](../../server/engine-store.ts#L241-L245)). | APPROVALS' lock order (`acl_revision`, then the request row) holds by construction. The request table takes the fence the way `key_rotation_request` does. Only the `member` write changes authority, and the existing feed already carries it to `/v1/decisions`, AuthZEN and `/v1/engine/changes` ([authz-interface.md:17–18](authz-interface.md#L17-L18)). |
 | `writeAudit` stages the transaction's single audit-class outbox row ([server/audit-write.ts:169–175](../../server/audit-write.ts#L169-L175)). The flush assumes "at most one semantic row per transaction" ([server/acl.ts:517–518](../../server/acl.ts#L517-L518)). APPROVALS §8.5 fixes one row per logical write ([APPROVALS.md:779–787](../APPROVALS.md#L779-L787)). | Each transition writes exactly one event. Approval does not also call `auditMember("staff.roles")`, because its own event carries the role facts. |
 | The outbox refuses a `reason` key in every class ([server/outbox.ts:20](../../server/outbox.ts#L20), [:217–218](../../server/outbox.ts#L217-L218)). An event name absent from `semanticType` keeps its own name, and the audit list builds its types from the same table ([server/outbox.ts:242–244](../../server/outbox.ts#L242-L244), [server/audit-log.ts:167](../../server/audit-log.ts#L167)). | No free text travels with the events. Each new event name needs a `fields` entry and an `auditEventRules` entry ([server/audit-write.ts:52](../../server/audit-write.ts#L52), [server/outbox.ts:137–184](../../server/outbox.ts#L137-L184)), and no mapping. `expiresAt` needs its `topLevelKey` entry ([server/outbox.ts:263–271](../../server/outbox.ts#L263-L271)). |
 | `platform_role_granted` reads only `platform.staff.roles_updated` rows ([server/detections.ts:102–124](../../server/detections.ts#L102-L124), [:105](../../server/detections.ts#L105)). | The two approval events join its type filter, so every elevation raises the alert that a direct grant raises. |
-| The platform ceiling is written once, at setup, from the owner list ([server/bootstrap-owner.ts:73–74](../../server/bootstrap-owner.ts#L73-L74)). Migrations seed only the catalog ([server/acl.ts:441](../../server/acl.ts#L441)). Any later widening goes through `setCeiling` ([server/acl.ts:904–911](../../server/acl.ts#L904-L911); `cli ceiling`, [server/cli.ts:188–190](../../server/cli.ts#L188-L190)) and raises `ceiling_widened` ([server/detections.ts:131–159](../../server/detections.ts#L131-L159)). | On an existing deployment the new capabilities do nothing until an operator widens the platform ceiling, so the change fails closed and the widening is detected. `hasOwnerCeiling` ([server/bootstrap-owner.ts:91–95](../../server/bootstrap-owner.ts#L91-L95)) gives them the same upgrade exception the developer reads already have. |
+| The platform ceiling is written once, at setup, from the owner list ([server/bootstrap-owner.ts:73–74](../../server/bootstrap-owner.ts#L73-L74)). Migrations seed only the catalog ([server/acl.ts:441](../../server/acl.ts#L441)). Any later widening goes through `setCeiling` ([server/acl.ts:904–911](../../server/acl.ts#L904-L911); `cli ceiling`, [server/cli.ts:188–190](../../server/cli.ts#L188-L190)) and raises `ceiling_widened` ([server/detections.ts:131–159](../../server/detections.ts#L131-L159)). | On an existing deployment the new capabilities do nothing until an operator widens the platform ceiling, so the change fails closed and the widening is detected. `hasOwnerCeiling` ([server/bootstrap-owner.ts:91–95](../../server/bootstrap-owner.ts#L91–L95)) does **not** give the new
+strings the upgrade exception the developer reads already have: `ownerPermissions = PLATFORM_ROLES.platform_owner`
+([server/bootstrap-owner.ts:10](../../server/bootstrap-owner.ts#L10)), so adding the two strings to the owner role list
+puts them in that set, while the exception at [server/bootstrap-owner.ts:94](../../server/bootstrap-owner.ts#L94) is
+keyed on `PLATFORM_ROLES.platform_developer.includes(p)` only — and on a not-yet-set-up deployment with a stale
+ceiling, `hasOwnerCeiling` goes false and setup, invites and owner creation all refuse. **Build item:** extend the
+exception at that line to the two new strings, with a proof that a fresh deployment whose ceiling predates them still
+bootstraps. (Review finding 4.) |
 | The impersonation endpoints are disabled ([server/auth.ts:259](../../server/auth.ts#L259)). | No decision can come from an impersonated session today. If impersonation is ever turned on, an impersonated session never decides, as APPROVALS §6 also requires. |
 
 ## Options
@@ -130,10 +140,13 @@ Both capabilities are `auth:*` strings, so they exist in the platform org only (
 
 | Capability | Held by | Gates |
 |---|---|---|
-| `auth:remote.elevation:request` | `platform_admin`, `platform_security`, and `platform_owner` through the union | Filing a request |
+| `auth:remote.elevation:request` | `platform_owner` by default. `platform_admin` and `platform_security` receive it only by an explicit owner widening — CONSOLE's roles table says admin can never "change owners" and security can never "grant roles" ([CONSOLE.md §1](../CONSOLE.md)), so the default is the narrow one, and the widening of either role is the CONSOLE-table amendment this design makes | Filing a request |
 | `auth:remote.elevation:decide` | `platform_owner` only, added beside `auth:platform.staff:manage` in the owner's own list ([server/acl.ts:45](../../server/acl.ts#L45)) | Approve, deny and revoke |
 
 - The resource prefix `remote.` carries the category. No category table or other new mechanism is needed.
+- **Parking caveat (review finding 9):** the unique pending slot per subject means any request holder can park a
+  request on any subject for 24 hours, and only a decider can clear it (deny). With owners as the default holders this
+  is owner-on-owner only; if the holders widen later, re-read this caveat.
 - `platform_auditor` never writes ([CONSOLE.md:39](../CONSOLE.md#L39)) and `platform_support` cannot read page 6
   ([server/acl.ts:43](../../server/acl.ts#L43)), so neither of them may request.
 - Both strings join `STEP_UP_ACTIONS` ([server/engine.ts:114](../../server/engine.ts#L114)), so a holder can always ask
@@ -169,7 +182,7 @@ stateDiagram-v2
     pending --> cancelled: cancel by the requester
     pending --> expired: deadline pass after expires_at
     approved --> ended: deadline pass at ends_at (time-bound only)
-    approved --> revoked: revoke (step-up, time-bound only)
+    approved --> revoked: revoke (time-bound only; a subject's own revoke needs no step-up — it only reduces power)
     approved --> [*]: permanent grant, done
     denied --> [*]
     cancelled --> [*]
@@ -200,10 +213,22 @@ elevation_request(id, subject_id, requester_id, roles text[], duration interval 
 ```
 
 - **The guard trigger is the authority on the row.** It takes the shape of `noov_key_rotation_request_guard`
-  ([server/key-rotation-requests.ts:38–73](../../server/key-rotation-requests.ts#L38-L73)) and enforces:
+  ([server/key-rotation-requests.ts:38–73](../../server/key-rotation-requests.ts#L38–L73)) and enforces:
   - An insert is `pending`, with every decision column null and `expires_at = created_at + 24 h`.
   - An owner row is exactly `{platform_owner}`, with no duration. Any duration is 15 minutes to 24 hours.
   - The identity columns never change, and the only transitions are those in the diagram.
+  - **Deviation from the precedent, named (review finding 7):** `noov_key_rotation_request_guard` refuses every
+    post-insert change from anyone but the migration role ([server/key-rotation-requests.ts:46–47](../../server/key-rotation-requests.ts#L46–L47))
+    because `grantRuntime` revokes `UPDATE` on that table. Here the runtime role **keeps `UPDATE`**
+    ([server/acl.ts:678–700](../../server/acl.ts#L678–L700)), so this guard is the only barrier on writes: it must
+    accept runtime-role updates that follow the rules below, and refuse everything else.
+  - **Per-status column rules** (the guard's completeness obligation, since it is the only barrier): `denied` sets
+    `decided_by`; `cancelled` sets `closed_by = requester_id`; `revoked` needs `ends_at` not null and `closed_by` set;
+    `ended` and `expired` are written only by the `system:elevation` actor (the pass's fenced transaction);
+    `decided_by`/`closed_by` must be the deciding actor; `subject_id` and `roles` never change after insert.
+  - **Revoke versus end race:** after `ends_at` but before the pass runs, a revoke is still legal (the roles are still
+    present). The guard accepts `revoked` whenever the row is `approved`, regardless of `ends_at`; whoever commits
+    first (revoke or the pass's `ended`) wins, the loser's compare-and-set fails as in section 9.
   - `approved` needs `clock_timestamp() < expires_at`, `expired` needs the opposite, and `ended` needs
     `clock_timestamp() >= ends_at`.
   - `approved` sets `ends_at = decided_at + duration` and sets `self_approved` as described in section 4.
@@ -242,7 +267,11 @@ so a bad request spends no code. Then `stepUp` runs for the decide capability, f
    - For the other kinds, the requester must still hold the request capability, or the answer is
      `409 requester_ineligible`.
 4. Run `staffChange` on the current roles plus the requested roles, with the two lifted refusals. `inactive_user`,
-   `separation_of_duties` and the owner counts still apply.
+   `separation_of_duties` and the owner counts still apply. **`no_change` is re-checked here under the fence (review
+   finding 2):** if the subject already holds every requested role — granted permanently through `PATCH staff` while the
+   request sat pending — the answer is `409 no_change`, nothing is written, and the row stays pending. Without this
+   re-check the pass would later strip a role somebody granted permanently, which is exactly the hole `elevation_active`
+   closes.
 5. Write `member` exactly as `PATCH staff` does ([server/engine.ts:1311–1317](../../server/engine.ts#L1311-L1317)). Update
    the row, read `self_approved` back from it, write the one event that value selects, and run `assertPlatformOwners`.
 6. Commit. `noov_owner_invariant` re-checks the cap and the usable floor at commit (`NO001` becomes
@@ -253,9 +282,13 @@ until someone denies it or it lapses.
 
 Other transitions follow the same path:
 
-- **Revoke** uses the current roles minus the requested roles. A subject revoking their own elevation passes the route's
-  own gate to `stepUp` as `authorized`.
-- **The deadline pass** uses the same transaction without step-up, as `system:elevation`.
+- **Revoke** uses the current roles minus the requested roles. A decider's revoke passes the decide capability into
+  `staffChange` (section "Verified seams"); a subject revoking their own elevation passes the route's own gate to
+  `stepUp` as `authorized` and, because removing a role only reduces power, **needs no step-up code at all** (review
+  finding 12) — the emailed-code path is unavailable to a holder of no `STEP_UP_ACTIONS` permission, and step-up on a
+  pure power reduction would strand them.
+- **The deadline pass** uses the same transaction without step-up, as `system:elevation`; it likewise bypasses the
+  `auth:platform.staff:manage` check inside `staffChange` (it acts as the system, on a schedule).
 
 Step 3 needs the usable predicate for a single user. F2b specifies it as `noov_user_usable(user_id)`
 ([break-glass-recovery.md:192](break-glass-recovery.md#L192)); it is not built. Whichever build comes first adds it, and
@@ -275,7 +308,7 @@ therefore stages exactly one audit-class outbox row ([server/acl.ts:517–518](.
 
 | Transition | Event | Actor | Data |
 |---|---|---|---|
-| request | `elevation.requested` | requester | `request_id`, `org_id`, `user_id`, `roles`, `expires_at` (the decision deadline) |
+| request | `elevation.requested` | requester | `request_id`, `org_id`, `user_id`, `roles`, `decision_deadline` (renamed from `expires_at` so the decision deadline and the time-bound end don't share a name — review finding 11) |
 | approve, decider not the requester or subject | `elevation.approved` | decider | `request_id`, `org_id`, `user_id`, `roles`, `previous_roles`, and `expires_at` (the time-bound end, only for a time-bound elevation) |
 | approve, decider is the requester or subject | `elevation.self_approved` | decider | As `elevation.approved` |
 | deny | `elevation.denied` | decider | `request_id`, `org_id`, `user_id`, `roles` |
@@ -284,21 +317,29 @@ therefore stages exactly one audit-class outbox row ([server/acl.ts:517–518](.
 | end | `elevation.ended` | `system:elevation` | As approve |
 | revoke | `elevation.revoked` | decider or subject | As approve |
 
-- Every data key is already in the audit allowlist ([server/outbox.ts:21–28](../../server/outbox.ts#L21-L28)).
+- Every data key is already in the audit allowlist ([server/outbox.ts:21–28](../../server/outbox.ts#L21-L28)), except
+  `requester_id`, which is reachable only by joining on `request_id`; it stays out of the event data and out of the
+  allowlist at [server/outbox.ts:21](../../server/outbox.ts#L21) (review finding 11).
 - A self-approval is its own event **type**, not a flag, so no sink, filter or SIEM rule can read it as an independent
   approval. The AUTH-14 Audit page shows it as "Elevation approved **(Self Approved)**".
 - `platform_role_granted` ([server/detections.ts:102–124](../../server/detections.ts#L102-L124)) adds
   `elevation.approved` and `elevation.self_approved` to its type filter. It computes the added roles as
   `roles − previous_roles`, the same arithmetic it applies to `platform.staff.roles_updated`, so every elevation raises
   the same alert as a direct grant. External SIEM rules that watch `platform.staff.roles_updated` need the same two
-  types added.
-- In CONSOLE §4's Platform row ([CONSOLE.md:196](../CONSOLE.md#L196)), these eight names replace
-  `platform.owner_change_requested|approved`.
+  types added. **Prefix caveat (review finding 11):** these names lack the `platform.` prefix that CONSOLE §4 and
+  `platform.staff.roles_updated` use, so a SIEM wildcard on `platform.*` for authority changes would miss them; either
+  name the events `platform.elevation.*`, or state the exception next to every `platform.*` watch.
+- In CONSOLE §4's Platform row ([CONSOLE.md:196](../CONSOLE.md#L196)), these names replace
+  `platform.owner_change_requested|approved`. Under Decision 4(c) (the default) the set is **six** names — `ended`,
+  `revoked` and their routes cannot exist — and under (a)/(b) it is eight (review finding 6).
 - Alerts:
   - An owner added with a second owner's approval sends no alert, because CONSOLE §1 asks for one only when an owner adds
     alone.
   - If Decision 2 lets an owner self-approve an owner addition, that path sends the sole-owner alert of
-    [server/engine.ts:1324–1331](../../server/engine.ts#L1324-L1331) to every owner.
+    [server/engine.ts:1324–1331](../../server/engine.ts#L1324–L1331) to every owner. **Trigger gap (review finding 10):**
+    that alert keys on `change.secondOwner` (`before === 1`, [server/engine.ts:366](../../server/engine.ts#L366)), which
+    a self-approved owner addition with two or more existing owners never satisfies — the build must give this path its
+    own alert trigger, not reuse `change.secondOwner`.
 
 ### 8. Routes, deadline pass and console
 
@@ -309,7 +350,7 @@ therefore stages exactly one audit-class outbox row ([server/acl.ts:517–518](.
 | `POST /elevation-requests/:id/approve` | `{method, code}` | decide capability | Yes | `200` |
 | `POST /elevation-requests/:id/deny` | `{}` | decide capability | No: nothing changes | `200` |
 | `POST /elevation-requests/:id/cancel` | `{}` | the requester | No | `200` |
-| `POST /elevation-requests/:id/revoke` | `{method, code}` | decide capability, or the subject | Yes: removing a staff role is a CONSOLE §3 step-up action ([CONSOLE.md:103](../CONSOLE.md#L103)) | `200` |
+| `POST /elevation-requests/:id/revoke` | `{method, code}` | decide capability, or the subject (the subject's own revoke: no step-up code required — it only reduces power, and a subject without a TOTP factor must not be stranded, review finding 12) | Decider's revoke: Yes. Subject's own revoke: No | `200` |
 
 - **Route inventory.** Each route enters `contract/routes.json` as `public-v1`, like the staff routes
   ([contract/routes.json:987–996](../routes.json#L987-L996)). The route inventory fails CI on a diff (CONSOLE §5,
@@ -320,9 +361,16 @@ therefore stages exactly one audit-class outbox row ([server/acl.ts:517–518](.
   - It handles each row in its own fenced transaction, with a compare-and-set on status and deadline. Concurrent replicas
     serialize on the fence, and the one that loses does nothing.
   - It has no off switch. Unlike detections, it is part of correctness.
-  - While any replica runs, an elevation ends within about a minute of `ends_at`. The engine recomputes platform
-    capabilities from the database on every request ([CONSOLE.md:50–52](../CONSOLE.md#L50-L52)), so no token outlives
-    the end.
+  - While any replica runs, an elevation ends within about a minute of `ends_at`. **That is a bounded-lag guarantee, not
+    an exact one (review finding 3):** tokens are not special — a user access token lives up to 300 seconds
+    ([authz-interface.md](authz-interface.md), CONTRACT §4.4), so a token-bound consumer sees the elevation for at most
+    pass lag + 300 s after `ends_at`; `/v1/engine/changes` and every database-backed check are immediate, because the
+    engine recomputes platform capabilities from the database on every request ([CONSOLE.md:50–52](../CONSOLE.md#L50–L52)).
+  - **If every replica's pass stops, expiry fails open** — the roles stay indefinitely. That is the one place this
+    design is not fail-closed, so it gets an out-of-band detection: `elevation_overdue`, following the
+    [server/detections.ts:226–253](../../server/detections.ts#L226–L253) pattern, fires when an `approved` row's
+    `ends_at` is more than N minutes past (N = 15), reading the existing `ends_at` partial index. Proof below (review
+    finding 3).
 - **Direct path during a time-bound elevation.** `PATCH staff` refuses to change a role held under an active time-bound
   row (`409 elevation_active`; revoke it first). The end therefore never strips a role that somebody granted permanently in
   the meantime.
@@ -357,6 +405,9 @@ therefore stages exactly one audit-class outbox row ([server/acl.ts:517–518](.
 | Owner and security would meet on one person while two owners remain | `409 separation_of_duties`, both at request and at apply. |
 | The decider loses the decide capability between pre-check and commit | The verifier's capability check inside the transaction refuses with `403 step_up_required` ([server/engine.ts:162](../../server/engine.ts#L162)). |
 | The requester loses the request capability, or ownership, before approval | `409 requester_ineligible`. |
+| A subject is granted the requested role permanently while the request sits pending | Approval gets `409 no_change` under the fence; the row stays pending and the pass never strips the permanent grant (review finding 2). |
+| Cancel by anyone but the requester | `403`. |
+| The second owner is not usable (no MFA) under Decision 3(a) | `409 second_owner_required`. |
 | The subject leaves the platform org during a time-bound window | The end finds nothing to remove and records `elevation.ended` with the roles unchanged. |
 | The runtime role edits the row with raw SQL | The guard raises for any column or transition outside the diagram. `DELETE` and `TRUNCATE` are revoked and raise. |
 
@@ -397,6 +448,15 @@ baseline on the previous revision:
 - **Double approve.** Two concurrent approvals of one row give one `200` and one `409 request_closed`, with one `member`
   write.
 - **Approve after cancel or deny** gets `409 request_closed`.
+- **Deny and cancel each write their single audit-class event** (`elevation.denied` by the decider, `elevation.cancelled`
+  by the requester) and nothing else (review finding 8).
+- **The remaining rules each have a proof (review finding 8):** a second request while one is pending gets
+  `409 request_pending`; an owner addition requested while only one owner exists gets `409 no_approval_needed`; a
+  requester who lost the request capability gets `409 requester_ineligible`; a subject granted the role permanently
+  mid-pending gets `409 no_change` at apply and the later pass never runs; a cancel by a non-requester gets `403`; a
+  second owner without MFA gets `409 second_owner_required` (Decision 3(a)); a decider who loses the capability between
+  pre-check and commit gets the verifier's refusal; a subject revoking their own elevation succeeds without a step-up
+  code, and a third party calling revoke without the decide capability gets `403`.
 - **Replay.** The approver's spent TOTP code, used on another request, gets `409 step_up_replayed`.
 - **Owner count at apply.** With two owners and two pending owner additions, the first approval brings the count to three.
   The second approval gets `409 owner_invariant`, and its row stays pending.
@@ -407,16 +467,30 @@ baseline on the previous revision:
   - after `ends_at` the pass removes it and writes `elevation.ended`;
   - revoke ends it early and writes `elevation.revoked`;
   - `PATCH staff` on that role gets `409 elevation_active`;
-  - two replicas' passes over one due row make one transition.
+  - two replicas' passes over one due row make one transition;
+  - a revoke submitted after `ends_at` but before the pass runs still succeeds, and the losing pass is a no-op (guard
+    race, section 5).
+- **Pass stalled (review finding 3).** With the pass not running (simulated by stopping the worker), an `approved`
+  time-bound row past `ends_at` + N minutes raises `elevation_overdue` on the detections schedule, reading the `ends_at`
+  partial index; when the pass resumes, it ends the row and the detection clears.
+- **Row-to-event coupling (review finding 11).** Every `elevation.approved` event has `self_approved = false` on its row,
+  and every row with `self_approved = true` carries `elevation.self_approved` — the application's event choice and the
+  trigger-computed flag never disagree.
+- **Capability substitutions and bypasses (review finding 1).** An approve by an actor without
+  `auth:platform.staff:manage` but with the decide capability commits (the substitution works); a subject revoking their
+  own elevation without either capability commits; the `system:elevation` pass ends a row without any user session; and
+  a caller with neither the decide capability nor subjecthood gets `403` on revoke.
 - **Guard and grants.** As the runtime role, `DELETE`, `TRUNCATE`, a change to an identity column and a transition
-  outside the diagram each raise.
+  outside the diagram each raise. A runtime-role `UPDATE` that follows the per-status column rules is accepted (the named
+  deviation, section 5).
 - **Gates.**
   - Each route, called directly without its capability, gets `403`.
   - The list gets `403` without `auth:platform:read`.
   - On a deployment whose platform ceiling lacks the new strings, every route gets `403` until the ceiling is widened,
     and the widening raises `ceiling_widened`.
-- **Unchanged.** The direct-path proofs at [test/proofs.test.ts:9396–9408](../../test/proofs.test.ts#L9396-L9408) pass
-  as they are, and the six routes appear in `contract/routes.json` and in the CI allow-list.
+- **Unchanged.** The direct-path proofs at [test/proofs.test.ts:9396–9408](../../test/proofs.test.ts#L9396–L9408) pass
+  as they are, and the routes appear in `contract/routes.json` and in the CI allow-list — six routes under Decision
+  4(a)/(b), five under (c), the default (review finding 6).
 
 ## Decisions for the owner
 
@@ -426,7 +500,10 @@ baseline on the previous revision:
    - **(b)** `auth:platform.elevation:request|decide`, under the existing platform-staff area.
    - **(c)** No new capabilities: `auth:platform.staff:manage` decides, and only owners request.
 
-   Until you answer, (a) applies.
+   Until you answer, (a) applies **with the request capability held by owners only** (review finding 9): the CONSOLE
+   roles-table amendment for admin and security lands only when you widen. The unique pending slot also means any
+   request holder can park a request on any subject for 24 hours, clearable only by a decider — one more reason the
+   default holders stay owners.
 2. **Self-approval and the second owner.** Your direction keeps self-approval possible and labelled. CONSOLE §1
    separately requires a second owner's approval to add an owner ([CONSOLE.md:65](../CONSOLE.md#L65)). Does a
    self-approval satisfy it?
@@ -435,7 +512,10 @@ baseline on the previous revision:
    - **(b) Yes.** The approval is labelled `elevation.self_approved` and every owner gets the sole-owner alert. CONSOLE §1
      is amended.
 
-   Until you answer, (a) applies.
+   Until you answer, (a) applies. **Coupling with Decision 5 (review finding 10):** under Decision 5(a) — the default —
+   a rogue owner can remove a co-owner directly and then add anyone alone with the alert, so 2(a)'s two-person control
+   is decorative on its own: it delays, but does not stop, a determined rogue owner. Tightening Decision 2 without
+   Decision 5 changes nothing material.
 3. **Who counts as the second owner.**
    - **(a)** A *usable* owner other than the requester, acting through a live session with step-up. The requester of an
      owner addition must be a usable owner too, so two owners agree.
@@ -454,7 +534,12 @@ baseline on the previous revision:
    - **(c)** No time-bound elevation.
 
    Until you answer, (c) applies: a duration is refused (`400 invalid_request`), and owner addition and role grant ship
-   on their own.
+   on their own. **What (c) removes from this design (review finding 6):** the revoke route and the subject's
+   no-step-up revoke; the `ended` and `revoked` statuses (unreachable); the `ends_at` and `duration` columns and the
+   second partial index; the `elevation_active` refusal; `elevation.ended`/`elevation.revoked` events (six remain);
+   `PATCH staff`'s time-bound guard rule; the `elevation_overdue` detection; and the deadline pass's end-half (it still
+   expires pending rows). What ships unchanged: request, approve, deny, cancel, lapse, their five routes and six
+   events.
 5. **Lost approvers.**
    - **(a)** Keep today's path. A usable owner removes an unusable co-owner, then adds a new owner alone with the alert.
      F2b handles only the case where no usable owner remains.
