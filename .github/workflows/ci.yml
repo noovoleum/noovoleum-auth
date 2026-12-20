@@ -145,7 +145,8 @@ jobs:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     name: server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.shard == 'rest' && 'blacksmith-4vcpu-ubuntu-2404' || 'blacksmith-2vcpu-ubuntu-2404' }}
-    timeout-minutes: 20
+    # 45 min: the rest shard's proofs budget is 1800 s and setup (deps, Go precompile, image pull) adds ~5 min on top.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -194,7 +195,10 @@ jobs:
       - name: Full server and shipping SDK proofs (parallel in-VM workers)
         env:
           TMPDIR: ${{ runner.temp }}
-        run: timeout 900 bun contract/build/run-proofs-parallel.ts
+        # Measured on 2026-12-20: the rest shard (437 tests after the saml + elevation describes) ran all worker
+        # chunks green but outgrew 900 s — killed at the limit with exit 124. Budget is 1800 s; when the finished
+        # run passes 1200 s, rebalance worker weights instead of raising this.
+        run: timeout 1800 bun contract/build/run-proofs-parallel.ts
   container:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: container (${{ matrix.arch }})
