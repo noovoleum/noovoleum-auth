@@ -14604,6 +14604,7 @@ syncBuiltinESMExports();`)
         const r = await engineCall(jar, "POST", "sso/link", { providerId })
         expect([r.status, typeof r.body?.authorizeUrl]).toEqual([200, "string"])
         const url = new URL(r.body.authorizeUrl)
+        expect(`${url.origin}${url.pathname}`).toBe(idp.ssoUrl)
         const request = inflateRawSync(Buffer.from(url.searchParams.get("SAMLRequest") ?? "", "base64")).toString("utf8")
         return { url, request, requestId: /\sID="([^"]+)"/.exec(request)?.[1] ?? null, relayState: url.searchParams.get("RelayState") }
       }
@@ -14637,11 +14638,11 @@ syncBuiltinESMExports();`)
       })
       expect(await q(`select 1 from verification where identifier=$1`, [`saml-authn-request:${started.requestId}`])).toEqual([])
       // The product path works end to end: the account the link flow bound now signs in by domain.
-      const signIn = await startSaml(alice.email)
+      const domainSignIn = await startSaml(alice.email)
       const jar: Jar = {}
       const signedIn = await postAcs(c.providerId, idp.response({
-        acsUrl: c.sp.acsUrl, audience: c.sp.entityId, nameId, email: alice.email, inResponseTo: signIn.requestId!,
-      }), signIn.relayState, jar)
+        acsUrl: c.sp.acsUrl, audience: c.sp.entityId, nameId, email: alice.email, inResponseTo: domainSignIn.requestId!,
+      }), domainSignIn.relayState, jar)
       expect(signedIn.status).toBe(302)
       const destination = new URL(signedIn.location!, ORIGIN)
       expect([destination.origin, destination.pathname, destination.searchParams.get("error")]).toEqual([ORIGIN, "/account/security", null])
@@ -14672,11 +14673,16 @@ syncBuiltinESMExports();`)
       // The callback belongs to the session that started the link.
       expect(await refusal(bob.jar, { email: bob.email, postJar: alice.jar })).toBe("session_changed")
       expect(await refusal(dave.jar, { email: dave.email, postJar: {}, deadSessionFor: dave.uid })).toBe("unauthorized")
+      // That deletion leaves no session: the link start itself is the one real 401 (the engine prologue refuses before the arm).
+      const deadStart = await engineCall(dave.jar, "POST", "sso/link", { providerId: c.providerId })
+      expect([deadStart.status, deadStart.body.code]).toEqual([401, "unauthorized"])
+      // Sign dave in again for the race below; the refusal consumed his only session.
+      const daveAgain = await signIn(host, dave.email)
 
       // Review r3 F5: the originating session is rechecked under the acl_revision lock. Start a link, begin deleting
       // the session (uncommitted: its statement holds the invalidation lock), let the ACS pass its pre-lock checks
       // and block on that lock, commit the delete, then release: the callback refuses unauthorized and binds nothing.
-      const race = await startLinkSaml(dave.jar)
+      const race = await startLinkSaml(daveAgain)
       const deleter = await db.connect()
       let raced: Promise<Resp> | undefined
       try {
@@ -14685,7 +14691,7 @@ syncBuiltinESMExports();`)
         const pid = (await deleter.query<{ pid: number }>(`select pg_backend_pid() pid`)).rows[0]!.pid
         await deleter.query(`delete from session where "userId"=$1`, [dave.uid])
         raced = postAcs(c.providerId, idp.response({ acsUrl: c.sp.acsUrl, audience: c.sp.entityId,
-          nameId: `nid-${hex()}`, email: dave.email, inResponseTo: race.requestId! }), race.relayState, dave.jar)
+          nameId: `nid-${hex()}`, email: dave.email, inResponseTo: race.requestId! }), race.relayState, daveAgain)
         void raced.catch(() => {})
         const waitUntil = performance.now() + 5_000
         while (!(await q(`select 1 from pg_stat_activity where datname=current_database()
