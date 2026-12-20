@@ -32,12 +32,15 @@ const claimedPorts = new Set<number>()
 // process holds it on IPv6 (an ipv6Only or [::1]-specific holder), and the server then dies with EADDRINUSE (seen in whole-file
 // runs; spawnServer now reports it).
 type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+const portBase = Number(process.env.PROOFS_PORT_BASE ?? "0")
+let nextAssignedPort = portBase
 const freePort = async (): Promise<number> => {
   for (let attempt = 0, last = ""; ; attempt++) {
+    const candidate = portBase ? nextAssignedPort++ : 0
     const port = await new Promise<number>((resolvePort) => {
       const listener = createServer()
       listener.once("error", (e) => { last = String((e as NodeJS.ErrnoException).code ?? e); resolvePort(0) })
-      listener.listen(0, () => {
+      listener.listen(candidate, () => {
         const address = listener.address()
         listener.close(() => resolvePort(typeof address === "object" && address ? address.port : 0))
       })
@@ -59,7 +62,7 @@ const PROOF_TMP = resolve(process.env.TMPDIR ?? tmpdir())
 const REG_DIR = `${PROOF_TMP}/noov-registry-${REG_PORT}`
 let registryServer: ReturnType<typeof Bun.spawn> | undefined
 const registryMode = (mode: string, body: unknown) => Bun.write(`${REG_DIR}/mode.json`,JSON.stringify({mode,body}))
-const PGC = `noov-proofs-pg-${PG_PORT}`
+const PGC = `noov-proofs-pg-${process.pid}-${PG_PORT}`
 const PRIVATE = `http://127.0.0.1:${MAIN_SETUP_PORT}`
 const APP_ROLE = "noov_app" // M6: runtime role (DML only); the postgres superuser plays the migration role
 const PW = "correct-horse-battery"
@@ -241,9 +244,9 @@ const ORG = (slug: string) => q<{ id: string }>(`select id from organization whe
 beforeAll(async () => {
   const hostNetwork = process.env.PROOFS_HOST_NETWORK === "1"
   if (!externalFixture) {
-  await sh(["docker", "run", "-d", "--rm", "--name", PGC, "-e", "POSTGRES_PASSWORD=pw", ...(hostNetwork ? ["--network","host",PG_IMAGE,"-c",`port=${PG_PORT}`,"-c","listen_addresses=127.0.0.1"] : ["-p",`127.0.0.1:${PG_PORT}:5432`,PG_IMAGE])])
+  await sh(["docker", "run", "-d", "--rm", "--name", PGC, "-e", "POSTGRES_PASSWORD=pw", "-e", "POSTGRES_INITDB_ARGS=--no-sync", "--tmpfs", "/var/lib/postgresql:rw,noexec,nosuid,size=512m", ...(hostNetwork ? ["--network","host",PG_IMAGE,"-c",`port=${PG_PORT}`,"-c","listen_addresses=127.0.0.1"] : ["-p",`127.0.0.1:${PG_PORT}:5432`,PG_IMAGE]), "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", "wal_level=minimal", "-c", "max_wal_senders=0", "-c", "shared_buffers=128MB"])
   for (let i = 0; ; i++) {
-    try { await sh(["docker", "exec", PGC, "pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-p", String(hostNetwork ? PG_PORT : 5432)]); break } catch (e) { if (i > 60) throw e; await Bun.sleep(500) }
+    try { await sh(["docker", "exec", PGC, "pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-p", String(hostNetwork ? PG_PORT : 5432)]); break } catch (e) { if (i > 120) throw e; await Bun.sleep(150) }
   }
   }
   db = new pg.Pool({ connectionString: DB, max: 3 })

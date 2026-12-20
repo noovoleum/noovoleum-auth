@@ -12,7 +12,7 @@ jobs:
     # package.json changed without a matching bun.lock (this host cannot run bun).
     # This job regenerates the lockfile with the Dockerfile-pinned bun and uploads
     # it as an artifact; the operator commits it to the PR branch.
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v7
       - name: Install pinned Bun

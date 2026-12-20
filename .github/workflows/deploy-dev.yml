@@ -16,10 +16,10 @@ jobs:
     uses: ./.github/workflows/ci.yml
   publish:
     # Immutable arm64 image for nonprod deploys (QA EKS nodes are arm64-only). main pushes or a main dispatch; OIDC -> GitHubActions-NonProd.
-    # Target stage is COPY-only, so cross-arch needs no QEMU (build stage pins $BUILDPLATFORM).
+    # Runs natively on blacksmith-4vcpu-ubuntu-2404-arm and reuses the BuildKit cache written by ci/container (arm64).
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs: [ci]
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
     timeout-minutes: 15
     permissions:
       contents: read
@@ -29,6 +29,12 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/.buildx-cache
+          key: buildx-auth-arm64-${{ hashFiles('Dockerfile', 'bun.lock', 'package.json') }}
+          restore-keys: |
+            buildx-auth-arm64-
       - name: Assume publish role (repo OIDC policy forbids third-party actions)
         run: |
           set -euo pipefail
@@ -47,11 +53,15 @@ jobs:
       - name: Publish multi-arch image
         run: |
           set -euo pipefail
+          mkdir -p /tmp/.buildx-cache
           docker buildx create --use --driver docker-container >/dev/null
           aws ecr get-login-password | docker login --username AWS --password-stdin 307946680298.dkr.ecr.ap-southeast-1.amazonaws.com
           docker buildx build --platform linux/arm64 --provenance=false --sbom=false \
+            --cache-from type=local,src=/tmp/.buildx-cache \
+            --cache-to type=local,dest=/tmp/.buildx-cache-new,mode=max \
             --build-arg "SOURCE_SHA=$GITHUB_SHA" --build-arg "CREATED=$(git show -s --format=%cI HEAD)" \
             --push -t "307946680298.dkr.ecr.ap-southeast-1.amazonaws.com/noovoleum-auth:$GITHUB_SHA" .
+          rm -rf /tmp/.buildx-cache && mv /tmp/.buildx-cache-new /tmp/.buildx-cache
           aws ecr describe-images --repository-name noovoleum-auth \
             --image-ids "imageTag=$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text
 
@@ -63,7 +73,7 @@ jobs:
     # automated path (Deploy prod is a manual, disabled placeholder until a prod target exists).
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs: [publish]
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
