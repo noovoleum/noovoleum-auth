@@ -24,6 +24,7 @@ import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
 import { startRegistryRefresh } from "./registry.ts"
 import { startOutboxWorker } from "./outbox.ts"
+import { trySamlLinkAcs } from "./sso.ts"
 import { startDetectionWorker } from "./detections.ts"
 import { startElevationWorker } from "./elevation-requests.ts"
 import { createHash } from "node:crypto"
@@ -323,6 +324,15 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
       if (refused) return HttpServerResponse.fromWeb(refused)
     }
     const res = yield* db(async () => {
+      // SSO §3 row 2: a SAML ACS POST answering a link-purpose outstanding request belongs to our signed-in link
+      // flow (not the plugin's sign-in pipeline); sign-in responses fall through to Better Auth unchanged.
+      if (web.method === "POST" && url.pathname.startsWith("/api/auth/sso/saml2/sp/acs/")) {
+        const handled = await trySamlLinkAcs(web, (await auth.$context).secret, async () => {
+          const { active } = await auth.api.noovLiveSession({ headers: web.headers })
+          return active ? { userId: active.user.id, sessionId: active.session.id } : null
+        })
+        if (handled) return handled
+      }
       const enrollment = web.method === "POST" && ENROLMENT_ROUTES.has(url.pathname.replace(/^\/api\/auth/, ""))
       let enrollmentSession: Awaited<ReturnType<typeof auth.api.noovLiveSession>>["active"] | undefined
       let uid: string | undefined

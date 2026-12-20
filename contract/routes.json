@@ -1120,6 +1120,11 @@
     "class": "public-v1"
   },
   {
+    "method": "GET",
+    "path": "/v1/engine/sso/connections/:providerId/sp-metadata",
+    "class": "public-v1"
+  },
+  {
     "method": "POST",
     "path": "/v1/engine/sso/connections/:providerId/verify",
     "class": "public-v1"

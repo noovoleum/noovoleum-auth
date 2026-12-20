@@ -1,6 +1,6 @@
 import { useId, useState, type ReactNode } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { Copy, Fingerprint, Plus } from "lucide-react"
+import { Copy, Download, Fingerprint, Plus } from "lucide-react"
 import { toast } from "@/components/ui/toast"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -9,14 +9,16 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Switch } from "@/components/ui/switch"
+import { Textarea } from "@/components/ui/textarea"
 import { PageHeader, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { ApiError, json } from "../directory-data"
 import { ConfirmUserAction, type UserAction } from "./access"
 
-// Organization single sign-on (design/sso-self-serve.md §5): one OIDC connection per organization. Reads need
+// Organization single sign-on (design/sso-self-serve.md §5): one OIDC or SAML connection per organization. Reads need
 // sso:connection:read (or a platform role); every write needs sso:connection:manage, the confirm gesture and a
 // step-up code, carried by the same dialog as every other critical action (ConfirmUserAction).
 const MANAGE = "sso:connection:manage"
@@ -27,9 +29,12 @@ const url = (providerId?: string, action = "") => `/v1/engine/sso/connections${p
 
 type Connection = {
   providerId: string; organizationId: string; domain: string; domainVerified: boolean; domainVerificationToken?: string | null
-  issuer: string; links: number; txtHost?: string; linkCallbackUrl?: string
+  issuer: string; links: number; txtHost?: string; linkCallbackUrl?: string; protocol?: "oidc" | "saml"
   oidcConfig: { discoveryEndpoint?: string; clientId?: string; pkce?: boolean } | null
+  samlConfig?: { entryPoint?: string; idpMetadata?: { metadata?: string; entityID?: string; cert?: string | string[] }; spMetadata?: { metadata?: string } } | null
+  saml?: { spEntityId: string; acsUrl: string | null; idpEntityId: string | null; ssoUrl: string }
 }
+type Source = "url" | "xml" | "manual"
 type Refused = Error & { code?: string }
 
 /** Every refusal code the connection endpoints answer, in one plain sentence each. */
@@ -47,6 +52,15 @@ const REFUSALS: Record<string, string> = {
   invalid_client_id: "Enter the client ID from your identity provider.",
   invalid_client_secret: "Enter the client secret from your identity provider. It is never shown again, so enter it each time you save.",
   identity_conflict: "This connection has linked accounts: its issuer and sign-in endpoints cannot change. Delete and re-register instead.",
+  invalid_saml_source: "Give exactly one of: the metadata URL, the metadata XML, or the entity ID, sign-in URL and certificate.",
+  invalid_metadata_url: "Enter the metadata URL starting with https://.",
+  metadata_fetch_failed: "We couldn’t fetch the metadata URL. Check the address and that the identity provider is reachable.",
+  invalid_saml_metadata: "That isn’t usable SAML metadata. Use the identity provider’s full metadata XML, with its entity ID.",
+  saml_metadata_incomplete: "The metadata has no redirect sign-in URL or no signing certificate. Use the identity provider’s full SAML metadata.",
+  invalid_idp_entity_id: "Enter the identity provider’s entity ID (its SAML issuer).",
+  invalid_sso_url: "Enter the identity provider’s sign-in URL starting with https://.",
+  invalid_certificate: "That isn’t an X.509 certificate. Paste the PEM text (BEGIN CERTIFICATE) or upload the .pem file.",
+  sso_provider_changed: "This connection changed while you were saving. Reload the page and try again.",
   domain_not_proved: "No TXT record found yet — DNS can take a few minutes.",
   no_challenge: "Challenge the domain first, then publish the TXT record it shows.",
   challenge_changed: "The challenge changed while verifying. Use the new TXT value and verify again.",
@@ -94,10 +108,27 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
   const [clientId, setClientId] = useState(existing?.oidcConfig?.clientId ?? "")
   const [clientSecret, setClientSecret] = useState("")
   const [pkce, setPkce] = useState(existing?.oidcConfig?.pkce ?? true)
+  // §6.3: the protocol is chosen once, at creation; an edit keeps it. SAML takes the IdP's metadata (by URL, fetched
+  // once, or pasted) or its entity ID, sign-in URL and signing certificate.
+  const stored = existing?.samlConfig
+  const storedCerts = [stored?.idpMetadata?.cert ?? ""].flat().filter((c): c is string => !!c)
+  const [protocol, setProtocol] = useState<"oidc" | "saml">(existing?.protocol ?? "oidc")
+  const [source, setSource] = useState<Source>(stored?.idpMetadata?.metadata ? "xml" : stored ? "manual" : "url")
+  const [metadataUrl, setMetadataUrl] = useState("")
+  const [metadataXml, setMetadataXml] = useState(stored?.idpMetadata?.metadata ?? "")
+  const [idpEntityId, setIdpEntityId] = useState(stored?.idpMetadata?.entityID ?? "")
+  const [ssoUrl, setSsoUrl] = useState(stored?.entryPoint ?? "")
+  const [certificate, setCertificate] = useState(storedCerts[0] ?? "")
   const [error, setError] = useState("")
   const [step, setStep] = useState<UserAction>()
+  const saml = protocol === "saml"
   const idOk = existing !== undefined || CONNECTION_ID.test(providerId)
-  const valid = idOk && !!domain.trim() && !!discoveryUrl.trim() && !!clientId.trim() && !!clientSecret
+  // A metadata import can store several signing certificates; an untouched certificate box keeps the whole set.
+  const keepCerts = existing !== undefined && storedCerts.length > 1 && certificate === storedCerts[0]
+  const samlFields = source === "url" ? { metadataUrl: metadataUrl.trim() } : source === "xml" ? { metadataXml }
+    : { idpEntityId: idpEntityId.trim(), ssoUrl: ssoUrl.trim(), certificate: keepCerts ? storedCerts : certificate }
+  const samlOk = Object.values(samlFields).every((v) => Array.isArray(v) ? v.length > 0 : typeof v === "string" && !!v.trim())
+  const valid = idOk && !!domain.trim() && (saml ? samlOk : !!discoveryUrl.trim() && !!clientId.trim() && !!clientSecret)
   const label = existing ? "Save connection" : "Create connection"
   // The draft lives here, not in the dialog body: the code dialog replaces the form while it is open and hands it back,
   // untouched, with the refusal when the server says no.
@@ -105,11 +136,16 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
     setError("")
     setStep({
       title: label,
-      description: existing
-        ? "Saving checks the discovery URL again and replaces the stored client secret. A new domain must be proved again."
-        : "Creating checks the discovery URL once and stores what it finds. The domain signs nobody in until its TXT record is proved.",
+      description: saml
+        ? existing
+          ? "Saving reads the identity provider’s configuration again. A new signing certificate replaces the old one; a new domain must be proved again."
+          : "Creating reads the identity provider’s configuration once and stores it. The domain signs nobody in until its TXT record is proved."
+        : existing
+          ? "Saving checks the discovery URL again and replaces the stored client secret. A new domain must be proved again."
+          : "Creating checks the discovery URL once and stores what it finds. The domain signs nobody in until its TXT record is proved.",
       url: url(existing?.providerId), method: "POST",
-      fields: { ...(existing ? {} : { organizationId: orgId, providerId }), domain: domain.trim(), discoveryUrl: discoveryUrl.trim(), clientId: clientId.trim(), clientSecret, pkce, confirm: true },
+      fields: { ...(existing ? {} : { organizationId: orgId, providerId, ...(saml ? { protocol: "saml" } : {}) }), domain: domain.trim(),
+        ...(saml ? samlFields : { discoveryUrl: discoveryUrl.trim(), clientId: clientId.trim(), clientSecret, pkce }), confirm: true },
       back: take((message) => { setError(message); setStep(undefined) }, () => void refresh()),
       onSuccess: () => { toast.success(existing ? "Connection saved" : "Connection created. Challenge the domain next."); close() },
     })
@@ -122,24 +158,58 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
       {extra.hint && <p className="text-xs text-muted-foreground">{extra.hint}</p>}
     </div>
   )
+  // Paste or upload: a file's text lands in the same box, so what is sent is always what is shown.
+  const area = (name: string, text: string, value: string, set: (v: string) => void, accept: string, hint: string) => (
+    <div className="grid gap-1.5">
+      <Label htmlFor={`${id}-${name}`}>{text}</Label>
+      <Textarea id={`${id}-${name}`} value={value} onChange={(e) => set(e.target.value)} spellCheck={false} className="max-h-40 min-h-20 font-mono text-xs" />
+      <Input type="file" accept={accept} aria-label={`Upload ${text.toLowerCase()}`} className={touch}
+        onChange={(e) => { const file = e.target.files?.[0]; if (file) void file.text().then(set) }} />
+      <p className="text-xs text-muted-foreground">{hint}</p>
+    </div>
+  )
+  const choice = (name: string, value: string, text: string) => <div className="flex items-center gap-2">
+    <RadioGroupItem value={value} id={`${id}-${name}-${value}`} />
+    <Label htmlFor={`${id}-${name}-${value}`} className="font-normal">{text}</Label>
+  </div>
   return <>
     <Dialog open={!step} onOpenChange={(open) => { if (!open && !step) close() }}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{existing ? `Edit ${existing.providerId}` : "Add connection"}</DialogTitle>
-          <DialogDescription>An OpenID Connect identity provider for this organization’s email domain. Press and hold to continue; you’ll confirm with a code next.</DialogDescription>
+          <DialogDescription>An identity provider (OpenID Connect or SAML) for this organization’s email domain. Press and hold to continue; you’ll confirm with a code next.</DialogDescription>
         </DialogHeader>
         <form className="grid gap-3" onSubmit={(e) => e.preventDefault()}>
           {field("provider", "Provider ID", providerId, (v) => setProviderId(v.toLowerCase()), { disabled: existing !== undefined,
             hint: existing ? "The provider ID can’t change." : "Lowercase letters, digits and dashes. It can’t be changed later." })}
           {field("domain", "Email domain", domain, setDomain, { placeholder: "example.com", hint: "Exact domain only; subdomains are not included." })}
-          {field("discovery", "Discovery URL", discoveryUrl, setDiscoveryUrl, { placeholder: "https://idp.example.com/.well-known/openid-configuration" })}
-          {field("client", "Client ID", clientId, setClientId)}
-          {field("secret", "Client secret", clientSecret, setClientSecret, { type: "password", hint: "Write-only: it is never shown again, so enter it each time you save." })}
-          <div className="flex items-center gap-2">
-            <Switch id={`${id}-pkce`} checked={pkce} onCheckedChange={setPkce} aria-label="Use PKCE" />
-            <Label htmlFor={`${id}-pkce`}>Use PKCE <span className="font-normal text-muted-foreground">(recommended)</span></Label>
-          </div>
+          {existing ? <p className="text-sm"><span className="text-muted-foreground">Protocol: </span>{saml ? "SAML" : "OpenID Connect"} <span className="text-xs text-muted-foreground">(can’t change)</span></p>
+            : <RadioGroup value={protocol} onValueChange={(v) => setProtocol(v as "oidc" | "saml")} aria-label="Protocol" className="flex flex-wrap gap-4">
+              {choice("protocol", "oidc", "OpenID Connect")}{choice("protocol", "saml", "SAML")}
+            </RadioGroup>}
+          {saml ? <>
+            <RadioGroup value={source} onValueChange={(v) => setSource(v as Source)} aria-label="Identity provider configuration" className="flex flex-wrap gap-4">
+              {choice("source", "url", "Metadata URL")}{choice("source", "xml", "Metadata XML")}{choice("source", "manual", "Enter manually")}
+            </RadioGroup>
+            {source === "url" && field("metadata-url", "Metadata URL", metadataUrl, setMetadataUrl, { placeholder: "https://idp.example.com/saml/metadata", hint: "Fetched once when you save; its entity ID, sign-in URLs and signing certificates are stored, not the link." })}
+            {source === "xml" && area("metadata-xml", "Metadata XML", metadataXml, setMetadataXml, ".xml,application/xml,text/xml", "The identity provider’s SAML metadata, parsed once when you save: its entity ID, sign-in URL and signing certificates are stored, not the document.")}
+            {source === "manual" && <>
+              {field("entity", "IdP entity ID", idpEntityId, setIdpEntityId, { placeholder: "https://idp.example.com/saml" })}
+              {field("sso", "IdP sign-in URL", ssoUrl, setSsoUrl, { placeholder: "https://idp.example.com/saml/sso", hint: "The single sign-on URL for the HTTP-Redirect binding." })}
+              {area("certificate", "Signing certificate", certificate, setCertificate, ".pem,.crt,.cer",
+                keepCerts ? `This connection trusts ${storedCerts.length} signing certificates from its metadata. Leave this box unchanged to keep all ${storedCerts.length}; editing it replaces the whole set with one certificate.`
+                  : "PEM text (BEGIN CERTIFICATE). Every assertion must be signed with this certificate.")}
+            </>}
+            <p className="text-xs text-muted-foreground">After saving, give your identity provider our SP metadata from the connection card. Assertions must be signed; unsigned ones are refused.</p>
+          </> : <>
+            {field("discovery", "Discovery URL", discoveryUrl, setDiscoveryUrl, { placeholder: "https://idp.example.com/.well-known/openid-configuration" })}
+            {field("client", "Client ID", clientId, setClientId)}
+            {field("secret", "Client secret", clientSecret, setClientSecret, { type: "password", hint: "Write-only: it is never shown again, so enter it each time you save." })}
+            <div className="flex items-center gap-2">
+              <Switch id={`${id}-pkce`} checked={pkce} onCheckedChange={setPkce} aria-label="Use PKCE" />
+              <Label htmlFor={`${id}-pkce`}>Use PKCE <span className="font-normal text-muted-foreground">(recommended)</span></Label>
+            </div>
+          </>}
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <DialogFooter>
             <Button type="button" variant="outline" className={touch} onClick={close}>Cancel</Button>
@@ -195,7 +265,7 @@ export function SsoPage({ orgId }: { orgId: string }) {
   const add = <Button className={touch} onClick={() => { setNotice(""); setDialog("create") }}><Plus aria-hidden />Add connection</Button>
   const denied = query.error instanceof ApiError && (query.error.status === 401 || query.error.status === 403)
   return <>
-    <PageHeader title="Single sign-on" description="Let people at your email domain sign in with your own identity provider (OpenID Connect)." />
+    <PageHeader title="Single sign-on" description="Let people at your email domain sign in with your own identity provider (OpenID Connect or SAML)." />
     {!canManage && !query.isError && <Alert><AlertDescription>You can view this organization’s connection. Changing it needs the <code className="font-mono text-xs">{MANAGE}</code> permission.</AlertDescription></Alert>}
     {notice && <Alert variant="destructive"><AlertDescription>{notice}</AlertDescription></Alert>}
     {query.isPending ? <Skeleton className="h-36 w-full" aria-label="Loading connections" />
@@ -215,10 +285,17 @@ export function SsoPage({ orgId }: { orgId: string }) {
                 ? <Badge variant="outline" className="border-positive/50 text-positive">Domain verified</Badge>
                 : <Badge variant="outline" className="border-tone-warning/50 text-tone-warning">Domain not verified</Badge>}
               <Badge variant="outline" className={c.links > 0 ? "" : "text-muted-foreground"}>{c.links} linked account{c.links === 1 ? "" : "s"}</Badge>
+              <Badge variant="secondary">{c.protocol === "saml" ? "SAML" : "OpenID Connect"}</Badge>
             </div>
             <dl className="grid gap-x-6 gap-y-2 px-4 py-3 text-sm sm:grid-cols-2">
               <Field label="Domain">{c.domain}</Field>
-              <Field label="Issuer"><code className="text-xs">{c.issuer}</code></Field>
+              {c.saml ? <>
+                <Field label="IdP entity ID"><code className="text-xs">{c.saml.idpEntityId ?? "—"}</code></Field>
+                <Field label="IdP sign-in URL"><code className="text-xs">{c.saml.ssoUrl}</code></Field>
+                {([["SP entity ID", c.saml.spEntityId], ["ACS URL", c.saml.acsUrl]] as const).map(([label, text]) => text && <Field key={label} label={label}>
+                  <span className="flex min-w-0 items-center gap-2"><code className="min-w-0 text-xs [overflow-wrap:anywhere]">{text}</code>
+                  <Button type="button" variant="outline" size="sm" className={touch} aria-label={`Copy ${label} for ${c.providerId}`} onClick={() => void copy(text!)}><Copy aria-hidden /> Copy</Button></span></Field>)}
+              </> : <Field label="Issuer"><code className="text-xs">{c.issuer}</code></Field>}
               {c.linkCallbackUrl && <Field label="Redirect URI at your identity provider">
                 <span className="flex min-w-0 items-center gap-2"><code className="min-w-0 text-xs [overflow-wrap:anywhere]">{c.linkCallbackUrl}</code>
                 <Button type="button" variant="outline" size="sm" className={touch} aria-label={`Copy redirect URI for ${c.providerId}`} onClick={() => void copy(c.linkCallbackUrl!)}><Copy aria-hidden /> Copy</Button></span>
@@ -228,6 +305,12 @@ export function SsoPage({ orgId }: { orgId: string }) {
                 ? <span className="text-positive">Open: people at {c.domain} can sign in through this connection.</span>
                 : <span className="text-tone-warning">Closed: nobody can sign in through this connection until the domain is proved.</span>}</Field>
             </dl>
+            {c.saml && <div role="group" aria-label={`SP metadata for ${c.providerId}`} className="flex flex-wrap items-center gap-2 px-4 pb-3 text-sm">
+              <span className="text-xs text-muted-foreground">Import our SP metadata at your identity provider:</span>
+              {c.samlConfig?.spMetadata?.metadata && <Button type="button" variant="outline" size="sm" className={touch} aria-label={`Copy SP metadata for ${c.providerId}`}
+                onClick={() => void copy(c.samlConfig!.spMetadata!.metadata!)}><Copy aria-hidden /> Copy SP metadata</Button>}
+              <Button asChild variant="outline" size="sm" className={touch}><a href={url(c.providerId, "/sp-metadata")} download aria-label={`Download SP metadata for ${c.providerId}`}><Download aria-hidden /> Download</a></Button>
+            </div>}
             {canManage && pending && c.domainVerificationToken && <TxtPanel c={c} />}
             {canManage && <div className="flex flex-wrap items-center gap-2 border-t px-4 py-3">
               {pending && <ConfirmButton mode="hold" size="sm" variant="outline" className={touch} label="Challenge domain" aria-label={`Challenge domain for ${c.providerId}`}

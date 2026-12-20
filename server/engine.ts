@@ -1,5 +1,6 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
+import type { SAMLConfig } from "@better-auth/sso"
 import { auth, emailFrom, sendCode, sendMail, ssoEnabled } from "./auth.ts"
 import { addressInUrl, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { ownerAddedEmail } from "./code-email.ts"
@@ -13,7 +14,7 @@ import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
 import { SSO_DOMAINS_KEY, normalizeSsoDomains, securitySettings, writeSsoDomains } from "./settings.ts"
-import { CONNECTION_ID, RESERVED_PROVIDER_IDS, beginLink, completeOidcConfig, configHash, domainClaimable, idpLinkRefusal, linkCount, normalizeDomain, presentConnection, readLinkState, requestChallengeToken, ssoCapable, ssoReadable, strandedAccounts, verifyChallenge, verifyLinkIdToken } from "./sso.ts"
+import { CONNECTION_ID, OIDC_KEYS, RESERVED_PROVIDER_IDS, SAML_KEYS, beginLink, completeOidcConfig, completeSamlConfig, configHash, connectionIdentity, domainClaimable, idpLinkRefusal, linkCount, linkReturn, normalizeDomain, presentConnection, readLinkState, requestChallengeToken, samlLinkRequest, samlSigningCerts, spMetadataXml, ssoCapable, ssoReadable, strandedAccounts, verifyChallenge, verifyLinkIdToken } from "./sso.ts"
 import { socialSignIn } from "./auth.ts"
 import { PNG } from "pngjs"
 import { z } from "zod"
@@ -38,7 +39,6 @@ const reply = (body: unknown, status = 200) => Response.json(body, { status, hea
 // The callback is served at `${origin}/v1/engine/...`: `issuer` carries the /api/auth base path (keys.ts), which
 // main.ts routes to Better Auth, not here.
 const LINK_CALLBACK = `${origin}/v1/engine/sso/link/callback`
-const linkReturn = (sso: string) => new Response(null, { status: 302, headers: { location: `${origin}/account/security?sso=${encodeURIComponent(sso)}`, "cache-control": "no-store" } })
 const appRevision = async (c: Reader, app: string) => String((await c.query(`select coalesce(max(revision),0)::text r from acl_change where app=$1`, [app])).rows[0].r)
 const boundedBody = async (r: Request) => {
   const reader = r.body?.getReader()
@@ -873,11 +873,26 @@ export async function engine(r: Request) {
             return reply(await presentConnection(row, await linkCount(c, pid), LINK_CALLBACK))
           })
         }
+        // SP METADATA (§5 read row): the XML the IdP admin imports — our SP entity ID, the ACS on the Better Auth mount and
+        // the NameID format, exactly the stored document the ACS validates against. Same gate as reading the record.
+        if (r.method === "GET" && p.length === 4 && p[3] === "sp-metadata" && pid) {
+          return readSnapshot(async (c) => {
+            const row = (await c.query(`select "organizationId", "samlConfig" from "ssoProvider" where "providerId"=$1`, [pid])).rows[0]
+            if (!row) return err(404, "not_found")
+            if (!await ssoReadable(c, s.userId, row.organizationId)) return err(403, "forbidden")
+            const xml = spMetadataXml(row.samlConfig)
+            if (!xml) return err(404, "not_found")
+            return new Response(xml, { headers: { "content-type": "application/samlmetadata+xml", "content-disposition": `attachment; filename="${pid}-sp-metadata.xml"`, "cache-control": "no-store" } })
+          })
+        }
         if (r.method !== "POST") return err(404, "not_found")
         // CREATE — critical (§5): manage + step-up + confirm gesture. The body is validated, and discovery (network
         // I/O) is resolved, before step-up, so a bad request or a dead IdP never spends a code or an attempt.
         if (p.length === 2) {
-          if (Object.keys(b).some((k) => !["organizationId", "providerId", "domain", "discoveryUrl", "clientId", "clientSecret", "pkce", "confirm", "method", "code"].includes(k))) return err(400, "invalid_request")
+          // §6.3: `protocol` picks the configuration a connection carries for its whole life; an update never switches it.
+          if (b.protocol !== undefined && b.protocol !== "oidc" && b.protocol !== "saml") return err(400, "invalid_request")
+          const saml = b.protocol === "saml"
+          if (Object.keys(b).some((k) => ![...(saml ? SAML_KEYS : OIDC_KEYS), "organizationId", "providerId", "domain", "protocol", "confirm", "method", "code"].includes(k))) return err(400, "invalid_request")
           const orgId = b.organizationId, providerId = b.providerId
           if (typeof orgId !== "string" || !orgId || typeof providerId !== "string" || !CONNECTION_ID.test(providerId)) return err(400, "invalid_request")
           if (b.confirm !== true) return err(400, "confirm_required")
@@ -885,7 +900,8 @@ export async function engine(r: Request) {
           const domain = normalizeDomain(b.domain)
           if (!domain) return err(400, "invalid_domain")
           if (!await ssoCapable(pool, s.userId, orgId, "sso:connection:manage")) return err(403, "forbidden")
-          const complete = await completeOidcConfig({ discoveryUrl: b.discoveryUrl, clientId: b.clientId, clientSecret: b.clientSecret, pkce: b.pkce })
+          const complete = saml ? await completeSamlConfig(b, providerId)
+            : await completeOidcConfig({ discoveryUrl: b.discoveryUrl, clientId: b.clientId, clientSecret: b.clientSecret, pkce: b.pkce })
           if (!complete.ok) return err(400, complete.code)
           const verify = await stepUp(s.userId, s.id, "sso:connection:manage", b.method, b.code, (c) => ssoCapable(c, s.userId, orgId, "sso:connection:manage"))
           return transaction(async (c) => {
@@ -897,17 +913,18 @@ export async function engine(r: Request) {
               return err(409, "conflict")
             const id = randomUUID()
             await c.query(
-              `insert into "ssoProvider" (id, "issuer", "oidcConfig", "providerId", "organizationId", "domain", "domainVerified", "domainVerificationToken")
-               values ($1,$2,$3,$4,$5,$6,false,'')`,
-              [id, complete.config.issuer, JSON.stringify(complete.config), providerId, orgId, domain])
-            await writeAudit(c, `user:${s.userId}`, "sso.connection.created", { providerId, organizationId: orgId, domain, issuer: complete.config.issuer })
+              `insert into "ssoProvider" (id, "issuer", "oidcConfig", "samlConfig", "providerId", "organizationId", "domain", "domainVerified", "domainVerificationToken")
+               values ($1,$2,$3,$4,$5,$6,$7,false,'')`,
+              [id, complete.config.issuer, saml ? null : JSON.stringify(complete.config), saml ? JSON.stringify(complete.config) : null, providerId, orgId, domain])
+            await writeAudit(c, `user:${s.userId}`, "sso.connection.created", { providerId, organizationId: orgId, domain, issuer: complete.config.issuer,
+              ...("idpEntityId" in complete ? { protocol: "saml", idpEntityId: complete.idpEntityId } : {}) })
             return reply({ ok: true, providerId }, 201)
           })
         }
         if (!pid) return err(404, "not_found")
         // The row's organization decides the gate: read it before step-up for the decision, re-check it under the
         // lock through the step-up closure. The no-op update is the same lock statement the sign-in callbacks use.
-        const outside = (await pool.query(`select "organizationId" org_id, "domainVerified" verified from "ssoProvider" where "providerId"=$1`, [pid])).rows[0]
+        const outside = (await pool.query(`select "organizationId" org_id, "domainVerified" verified, "samlConfig" is not null saml from "ssoProvider" where "providerId"=$1`, [pid])).rows[0]
         if (!outside) return err(404, "not_found")
         if (!await ssoCapable(pool, s.userId, outside.org_id, "sso:connection:manage")) return err(403, "forbidden")
         const gate = (c: Reader) => ssoCapable(c, s.userId, outside.org_id, "sso:connection:manage")
@@ -915,23 +932,29 @@ export async function engine(r: Request) {
         // unverified until its own TXT proof; a protocol the connection did not have, or organizationId/providerId
         // in the body, is refused outright (§5, §3 overrideUserInfo rule).
         if (p.length === 3) {
-          if (Object.keys(b).some((k) => !["domain", "discoveryUrl", "clientId", "clientSecret", "pkce", "confirm", "method", "code"].includes(k))) return err(400, "invalid_request")
+          // The body carries the fields of the protocol the connection has; the other protocol's are refused (§5).
+          const saml = outside.saml === true
+          if (Object.keys(b).some((k) => ![...(saml ? SAML_KEYS : OIDC_KEYS), "domain", "confirm", "method", "code"].includes(k))) return err(400, "invalid_request")
           if (b.confirm !== true) return err(400, "confirm_required")
           const nextDomain = b.domain === undefined ? null : normalizeDomain(b.domain)
           if (b.domain !== undefined && !nextDomain) return err(400, "invalid_domain")
-          const complete = await completeOidcConfig({ discoveryUrl: b.discoveryUrl, clientId: b.clientId, clientSecret: b.clientSecret, pkce: b.pkce })
+          const complete = saml ? await completeSamlConfig(b, pid)
+            : await completeOidcConfig({ discoveryUrl: b.discoveryUrl, clientId: b.clientId, clientSecret: b.clientSecret, pkce: b.pkce })
           if (!complete.ok) return err(400, complete.code)
           const verify = await stepUp(s.userId, s.id, "sso:connection:manage", b.method, b.code, gate)
           return transaction(async (c) => {
             const locked = (await c.query(`update "ssoProvider" set "providerId"=$1 where "providerId"=$1 returning *`, [pid])).rows[0]
             if (!locked) return err(404, "not_found")
             await verify(c)
-            const stored = JSON.parse(locked.oidcConfig) as Record<string, unknown>
+            // The protocol was read outside the lock; a row that no longer carries it is not this connection (§5).
+            const storedText = saml ? locked.samlConfig : locked.oidcConfig
+            if (!storedText) return err(409, "sso_provider_changed")
+            const stored = JSON.parse(storedText) as Record<string, unknown>
             const links = await linkCount(c, pid)
-            // §5: the IdP's identity does not change under links — issuer, any stored endpoint, the discovery URL or
-            // the client id is an update of a different IdP: deletion and a new registration, never an update.
-            const identity = ["issuer", "discoveryEndpoint", "authorizationEndpoint", "tokenEndpoint", "jwksEndpoint", "userInfoEndpoint", "clientId"] as const
-            if (links > 0 && identity.some((k) => stored[k] !== (complete.config as Record<string, unknown>)[k])) return err(409, "identity_conflict")
+            // §5: the IdP's identity does not change under links — OIDC: issuer, any stored endpoint, the discovery URL
+            // or the client id; SAML: the IdP's effective entity id and sign-on URL and our SP side. Either is an update
+            // of a different IdP: deletion and a new registration. A SAML signing certificate may rotate (§5).
+            if (links > 0 && connectionIdentity(stored, saml) !== connectionIdentity(complete.config as Record<string, any>, saml)) return err(409, "identity_conflict")
             if (!await domainClaimable(c, nextDomain ?? locked.domain)) return err(409, "domain_unclaimable")
             const domainChanged = nextDomain !== null && nextDomain !== locked.domain
             if (domainChanged && (await c.query(`select 1 from "ssoProvider" where "organizationId"=$1 and "providerId"<>$2 or lower("domain")=$3 and "providerId"<>$2 limit 1`, [locked.organizationId, pid, nextDomain])).rowCount)
@@ -940,12 +963,13 @@ export async function engine(r: Request) {
             // connection and voids the old challenge: the token is re-issued for the new domain.
             const token = domainChanged ? await requestChallengeToken() : locked.domainVerificationToken
             await c.query(
-              `update "ssoProvider" set "issuer"=$2, "oidcConfig"=$3, "domain"=$4, "domainVerified"=$5, "domainVerificationToken"=$6 where "providerId"=$1`,
+              `update "ssoProvider" set "issuer"=$2, ${saml ? `"samlConfig"` : `"oidcConfig"`}=$3, "domain"=$4, "domainVerified"=$5, "domainVerificationToken"=$6 where "providerId"=$1`,
               [pid, complete.config.issuer, JSON.stringify(complete.config), nextDomain ?? locked.domain, domainChanged ? false : locked.domainVerified, token])
             await writeAudit(c, `user:${s.userId}`, "sso.connection.updated", {
               providerId: pid, organizationId: locked.organizationId,
               domain: nextDomain ?? locked.domain, ...(domainChanged ? { previousDomain: locked.domain, domainVerified: false } : {}),
-              secretRotated: stored.clientSecret !== complete.config.clientSecret,
+              ...(saml ? { certificateRotated: samlSigningCerts(stored).join() !== samlSigningCerts(complete.config as Record<string, any>).join() }
+                : { secretRotated: stored.clientSecret !== (complete.config as Record<string, unknown>).clientSecret }),
             })
             return reply({ ok: true, providerId: pid, domainVerified: domainChanged ? false : locked.domainVerified })
           })
@@ -1016,16 +1040,37 @@ export async function engine(r: Request) {
         return err(404, "not_found")
       }
       if (p[0] === "sso" && p[1] === "link") {
-        // §3 row 2 / §5: the signed-in user links an existing account to a verified connection (OIDC only this phase).
-        // Nothing is discovered here: the authorization URL comes from the stored config the connection created.
+        // §3 row 2 / §5: the signed-in user links an existing account to a verified connection; OIDC returns the
+        // authorization URL, SAML an AuthnRequest redirect URL whose outstanding request row carries the link state.
+        // Nothing is discovered here: the URL comes from the stored config the connection created.
         if (p.length === 2 && r.method === "POST") {
           if (Object.keys(b).some((k) => k !== "providerId")) return err(400, "invalid_request")
           if (typeof b.providerId !== "string" || !CONNECTION_ID.test(b.providerId)) return err(400, "invalid_request")
           const providerId = b.providerId
-          const row = (await pool.query<{ id: string; oidcConfig: string | null; domainVerified: boolean }>(
-            `select id, "oidcConfig", "domainVerified" from "ssoProvider" where "providerId"=$1`, [providerId])).rows[0]
+          const row = (await pool.query<{ id: string; oidcConfig: string | null; samlConfig: string | null; domainVerified: boolean }>(
+            `select id, "oidcConfig", "samlConfig", "domainVerified" from "ssoProvider" where "providerId"=$1`, [providerId])).rows[0]
           // §3: a missing connection, or one whose domain nobody has proved yet, signs nobody in and links nobody.
-          if (!row?.oidcConfig || row.domainVerified !== true) return err(404, "not_found")
+          if (!row || row.domainVerified !== true) return err(404, "not_found")
+          const secret = (await auth.$context).secret
+          if (row.samlConfig) {
+            let cfg: SAMLConfig
+            try {
+              const parsed = JSON.parse(row.samlConfig)
+              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid")
+              cfg = parsed as SAMLConfig
+            } catch { return err(409, "sso_provider_changed") }
+            const link = beginLink(secret, { providerId, rowId: row.id, userId: s.userId, sessionId: s.id, cfgHash: configHash(row.samlConfig) })
+            let request: { url: string; id: string }
+            try { request = samlLinkRequest(cfg, link.state) } catch { return err(409, "sso_provider_changed") }
+            const expiresAt = new Date(Date.now() + 5 * 60_000)
+            await pool.query(
+              `insert into verification (id, identifier, value, "expiresAt", "createdAt", "updatedAt") values ($1,$2,$3,$4,now(),now())`,
+              [randomUUID(), `saml-authn-request:${request.id}`,
+                JSON.stringify({ id: request.id, providerId, purpose: "link", linkState: link.state, createdAt: Date.now(), expiresAt: expiresAt.getTime() }),
+                expiresAt])
+            return reply({ authorizeUrl: request.url })
+          }
+          if (!row.oidcConfig) return err(404, "not_found")
           let parsed: unknown
           try { parsed = JSON.parse(row.oidcConfig) } catch { return err(409, "sso_provider_changed") }
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return err(409, "sso_provider_changed")
@@ -1033,7 +1078,7 @@ export async function engine(r: Request) {
           if (typeof cfg.authorizationEndpoint !== "string" || typeof cfg.clientId !== "string") return err(409, "sso_provider_changed")
           let authorize: URL
           try { authorize = new URL(cfg.authorizationEndpoint) } catch { return err(409, "sso_provider_changed") }
-          const link = beginLink((await auth.$context).secret, { providerId, rowId: row.id, userId: s.userId, sessionId: s.id, cfgHash: configHash(row.oidcConfig) })
+          const link = beginLink(secret, { providerId, rowId: row.id, userId: s.userId, sessionId: s.id, cfgHash: configHash(row.oidcConfig) })
           authorize.searchParams.set("response_type", "code")
           authorize.searchParams.set("client_id", cfg.clientId)
           authorize.searchParams.set("redirect_uri", LINK_CALLBACK)

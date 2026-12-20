@@ -347,19 +347,25 @@ export const auth = betterAuth({
     ...emailCodes,
     ...(emailFrom ? [emailMagicLinks(sendSignInLink)] : []),
     ...federation,
-    // SSO §2–§5: self-serve OIDC connections. providersLimit: 0 — only our /v1 endpoints write connections;
+    // SSO §2–§5: self-serve OIDC and SAML connections. providersLimit: 0 — only our /v1 endpoints write connections;
     // the domain-verification gate is on; provisioning and implicit sign-up are off. resolveUser implements the
     // account policy (§3) inside the callback's lock transaction: a linked account signs in, everyone else is
     // refused (implicit link and JIT stay off this phase). The OIDC callback requires a verified ID token when a
-    // resolver is set (id_token_required_for_user_resolution), so the claims we read are the verified ones.
+    // resolver is set (id_token_required_for_user_resolution), so the claims we read are the verified ones; SAML
+    // reaches the resolver only after the plugin verified the assertion signature, audience, recipient, InResponseTo,
+    // timestamps and replay (§6.3). Every SAML option is set to its fail-closed value rather than left to a default.
     sso({
       providersLimit: 0,
       disableImplicitSignUp: true,
       domainVerification: { enabled: true },
       organizationProvisioning: { disabled: true },
+      saml: {
+        enableInResponseToValidation: true, allowIdpInitiated: false, requireTimestamps: true,
+        algorithms: { onDeprecated: "reject" }, enableSingleLogout: false,
+      },
       resolveUser: async (input, cx) => {
-        // SAML stays disabled this phase (§6.2); a SAML connection cannot be created, and its routes are refused.
-        if (input.protocol !== "oidc") return { action: "reject", code: "sso_provider_disabled" }
+        // The same rule for both protocols: the link is keyed by (connection, IdP subject) — the OIDC `sub`, the SAML
+        // NameID — and nothing else signs anyone in.
         const linked = await cx.database.findOne<{ userId: string }>({ model: "account", where: [
           { field: "providerId", value: input.providerId },
           { field: "accountId", value: input.accountKey.accountId },
