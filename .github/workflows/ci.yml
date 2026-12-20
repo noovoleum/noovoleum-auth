@@ -145,7 +145,8 @@ jobs:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     name: server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.shard == 'rest' && 'blacksmith-4vcpu-ubuntu-2404' || 'blacksmith-2vcpu-ubuntu-2404' }}
-    timeout-minutes: 20
+    # 45 min: the rest shard's proofs budget is 1800 s and setup (deps, Go precompile, image pull) adds ~5 min on top.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
