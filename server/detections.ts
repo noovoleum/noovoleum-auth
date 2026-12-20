@@ -135,9 +135,9 @@ async function platformRoleGrants(c: pg.PoolClient) {
 
 /** Permissions the previous ceiling event for the same org did not have. The first known ceiling is the baseline; the
  *  predecessor is looked up in the FULL history (it may be older than the dedup window). Every in-window event is a
- *  candidate (EVENT_LIMIT per org, orgs capped most-recent-first by SCAN_LIMIT) - never a global row cap (that keeps
- *  the OLDEST rows and drops the newest, the 2026-12-15..17 hosted-shard silence) and never only the newest event per
- *  org (a narrowing after a widening in the window would hide the widening that precedes it). */
+ *  candidate (EVENT_LIMIT newest rows per org, orgs capped most-recent-first by SCAN_LIMIT) - never a global row cap
+ *  (that keeps the OLDEST rows and drops the newest, the 2026-12-15..17 hosted-shard silence) and never only the newest
+ *  event per org (a narrowing after a widening in the window would hide the widening that precedes it). */
 async function widenedCeilings(c: pg.PoolClient) {
   const { rows } = await c.query<{ data: Record<string, unknown>; previous: Record<string, unknown> }>(
     `with windowed as (
@@ -150,7 +150,7 @@ async function widenedCeilings(c: pg.PoolClient) {
      from subjects s
      join lateral (
        select data, at, event_id from windowed w where w.subject = s.subject
-       order by at, event_id limit $3
+       order by at desc, event_id desc limit $3
      ) candidate on true
      join lateral (
        select data from event_outbox p where p.type = 'org.ceiling.updated' and p.subject = s.subject

@@ -12,9 +12,9 @@ const ownerPermissions = PLATFORM_ROLES.platform_owner!
 // fresh-install check must know this seed exactly, or no fresh deployment can ever bootstrap.
 const ssoPermissions = ["sso:connection:read", "sso:connection:manage"]
 const ssoAudience = `${origin}/sso`
-// Decision 1(a): the two elevation capabilities ride their own 'elevation' app row, like the sso catalog.
+// Decision 1(a): the elevation capabilities are auth-app catalog rows (owner-list seed), optional for a deployment
+// whose owner ceiling predates them; no tenant role holds them.
 const elevationPermissions = ["auth:remote.elevation:request", "auth:remote.elevation:decide"]
-const elevationAudience = `${origin}/elevation`
 const emailField = z.string().trim().toLowerCase().max(254).email()
 const input = z.strictObject({
   name: z.string().trim().min(1).max(128),
@@ -57,19 +57,19 @@ export async function prepareInstallation() {
     // Run after schema/catalog creation, before seeding OAuth resources or signing keys.
     // Everything except the revision and schema-version singletons, system catalog and its insert audit must be empty.
     if ((await c.query(`select 1 where
-      exists (select 1 from acl_app where not (((app = 'auth' and audience = $1) or (app = 'sso' and audience = $3) or (app = 'elevation' and audience = $6))
+      exists (select 1 from acl_app where not (((app = 'auth' and audience = $1) or (app = 'sso' and audience = $3))
         and client_id is null and manifest is null and launch_url is null and registry_url is null and
         registry_hash is null and registry_fetched_at is null)) or
       exists (select 1 from acl_permission where not ((app = 'auth' and resource||':'||action = any($2))
-        or (app = 'sso' and resource||':'||action = any($4)) or (app = 'elevation' and resource||':'||action = any($5)))) or
-      exists (select 1 from audit_event where tbl not in ('acl_app','acl_permission') or op <> 'INSERT' or row_id not in ('auth','sso','elevation')) or
+        or (app = 'sso' and resource||':'||action = any($4)))) or
+      exists (select 1 from audit_event where tbl not in ('acl_app','acl_permission') or op <> 'INSERT' or row_id not in ('auth','sso')) or
       exists (select 1 from event_outbox where (
-        class = 'audit' and data->>'operation' = 'insert' and data->>'row_id' in ('auth','sso','elevation') and data ? 'audit_event_id' and (
+        class = 'audit' and data->>'operation' = 'insert' and data->>'row_id' in ('auth','sso') and data ? 'audit_event_id' and (
           (type = 'audit.acl_app.insert' and data->>'table' = 'acl_app') or
           (type = 'audit.acl_permission.insert' and data->>'table' = 'acl_permission')
         )
       ) is not true)`,
-      [origin, ownerPermissions, ssoAudience, ssoPermissions, elevationPermissions, elevationAudience])).rowCount) throw populated()
+      [origin, ownerPermissions, ssoAudience, ssoPermissions])).rowCount) throw populated()
     const { rows: tables } = await c.query<{ relation: string }>(`select format('%I.%I',schemaname,tablename) as relation
       from pg_tables where schemaname='public' and tablename not in ('acl_revision','noov_schema_version','acl_app','acl_permission','audit_event','event_outbox')`)
     for (const { relation } of tables) {
@@ -81,8 +81,8 @@ export async function prepareInstallation() {
     await c.query(`insert into acl_org_ceiling(org_id,resource,action)
       select $1,resource,action from acl_permission where app='auth' and resource||':'||action=any($2)`, [orgId, ownerPermissions])
     const coverage = new Set(await pathCeiling([orgId], "auth", c))
-    // Decision 1(a): the elevation capabilities are held by no role until the deployment widens its ceiling.
-    if (!ownerPermissions.every((p) => coverage.has(p) || elevationPermissions.includes(p))) throw new Error("incomplete system permission catalog")
+    // The fresh ceiling is seeded from the auth catalog's owner list, the elevation capabilities included.
+    if (!ownerPermissions.every((p) => coverage.has(p))) throw new Error("incomplete system permission catalog")
   })
 }
 
@@ -98,7 +98,7 @@ async function setupPlatform(c: Reader) {
 }
 
 async function hasOwnerCeiling(id: string, c: Reader) {
-  const effective = new Set([...await pathCeiling([id], "auth", c), ...await pathCeiling([id], "elevation", c)])
+  const effective = new Set(await pathCeiling([id], "auth", c))
   // Developer reads and the elevation capabilities are optional for setup; preserve an existing owner ceiling on upgrade.
   return ownerPermissions.every((p) => PLATFORM_ROLES.platform_developer!.includes(p) || elevationPermissions.includes(p) || effective.has(p))
 }

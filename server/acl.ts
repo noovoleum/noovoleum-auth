@@ -450,11 +450,8 @@ export async function migrate(backfillAudit = false) {
   // System-owned capabilities are code-defined, never an application-supplied manifest.
     const systemOrigin = new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin
     await client.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [systemOrigin])
-    // Decision 1(a): the elevation capabilities live under their own 'elevation' app row (orgAccess resolves by app
-    // prefix) and are granted to no organization role; the owner union carries them and a deployment's ceiling must
-    // widen before they take effect.
-    await client.query(`insert into acl_app(app,audience) values('elevation',$1) on conflict(app) do nothing`, [`${systemOrigin}/elevation`])
-    for (const p of [ELEVATION_REQUEST, ELEVATION_DECIDE]) await client.query(`insert into acl_permission(app,resource,action) values('elevation',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
+    // Decision 1(a): the elevation capabilities are auth-app catalog rows like every other auth:* string (platform org
+    // only; no tenant role ever receives them). The owner union carries them and the deployment's ceiling gates them.
     for (const p of PLATFORM_ROLES.platform_owner!) await client.query(`insert into acl_permission(app,resource,action) values('auth',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
     // SSO §5: connection capabilities are grantable to organization roles through the role editor, inside the org
     // ceiling, and held by no role by default (owner decision 2's fail-closed shape). They live under their own 'sso'

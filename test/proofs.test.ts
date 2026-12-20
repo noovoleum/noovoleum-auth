@@ -14189,8 +14189,8 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
   }, 60_000)
 
   test("the elevation catalog seed, the shared usability predicate and the fresh ceiling are present", async () => {
-    expect(await q(`select audience from acl_app where app='elevation'`)).toEqual([{ audience: `${ORIGIN}/elevation` }])
-    expect((await q<{ resource: string; action: string }>(`select resource,action from acl_permission where app='elevation' order by action`)).map((r) => `${r.resource}:${r.action}`))
+    expect(await q(`select 1 from acl_app where app='elevation'`)).toEqual([])
+    expect((await q<{ resource: string; action: string }>(`select resource,action from acl_permission where app='auth' and resource='auth:remote.elevation' order by action`)).map((r) => `${r.resource}:${r.action}`))
       .toEqual(["auth:remote.elevation:decide", "auth:remote.elevation:request"])
     expect(await q(`select 1 from pg_proc where proname in ('noov_user_usable','noov_elevation_request_guard') order by proname`)).toHaveLength(2)
     // Decision 1(a): the fresh ceiling carries no elevation capability; the deployment widens to grant it.
