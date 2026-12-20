@@ -12513,6 +12513,8 @@ describe("f7 detections: sign-in bursts, privilege widening and sink lag", () =>
     // Plant past the cap first: the per-org scan must still see this test's own events.
     await q(`insert into event_outbox(class,type,schema,subject,subject_version,org_path,data)
       select 'audit','org.ceiling.updated',1,'f7-sat-' || g,1,'{}','{}' from generate_series(1,220) g`)
+    // No pre-window ceiling history for this org: its earliest in-window event is its own baseline (net-zero), and a
+    // later event's net diff against that baseline names what it added.
     await write("system:cli", "ceiling", { orgId, permissions: { "nexus:box": ["read"] } })
     await write("system:cli", "staff.roles", { orgId: platform, userId, previousRoles: ["platform_admin", "platform_support"], roles: ["platform_admin"] })
     await write("system:cli", "staff.roles", { orgId, userId, previousRoles: [], roles: ["admin"] })
@@ -13054,4 +13056,1878 @@ describe("apps step-up: client create, secret rotation and revoke-old", () => {
       await cli("ceiling", "noovoleum", savedCeiling).catch(() => {})
     }
   }, 90_000)
+})
+
+// ---- f sso: self-serve OIDC connections (§2–§5 Proofs) ------------------------------------------------------------
+describe("f sso self-serve OIDC connections and the signed-in link", () => {
+  const host = new URL(ORIGIN).host
+  const hex = () => randomBytes(4).toString("hex")
+  type Resp = { status: number; body: any; text: string; location: string | null }
+  const readResp = async (r: Response): Promise<Resp> => {
+    const text = await r.text()
+    let body: any = null
+    try { body = JSON.parse(text) } catch { /* non-JSON body */ }
+    return { status: r.status, body, text, location: r.headers.get("location") }
+  }
+  const engineReq = (jar: Jar | undefined, method: "GET" | "POST", path: string, body?: unknown) =>
+    req(host, `/v1/engine/${path}`, {
+      method,
+      ...(jar ? { jar } : {}),
+      headers: method === "GET" ? { accept: "application/json" } : { "content-type": "application/json", origin: ORIGIN },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+  const engineCall = async (jar: Jar | undefined, method: "GET" | "POST", path: string, body?: unknown) =>
+    readResp(await engineReq(jar, method, path, body))
+  const authPost = (path: string, body: unknown, jar?: Jar) =>
+    req(host, `/api/auth${path}`, {
+      method: "POST",
+      ...(jar ? { jar } : {}),
+      headers: { "content-type": "application/json", origin: `http://${host}` },
+      body: JSON.stringify(body),
+    })
+  const ssoOfRedirect = (r: Resp) => {
+    expect(r.status).toBe(302)
+    expect(r.location).toBeTruthy()
+    const loc = new URL(r.location!, ORIGIN)
+    expect(loc.origin).toBe(ORIGIN)
+    expect(loc.pathname).toBe("/account/security")
+    return loc.searchParams.get("sso")
+  }
+  const maxId = (rows: any[]) => rows.reduce((m, row) => Math.max(m, Number(row.id)), 0)
+  const newRows = (before: any[], after: any[]) => {
+    const m = maxId(before)
+    return after.filter((row) => Number(row.id) > m)
+  }
+  /** Whole rows that every proof compares before and after: connections, links, users, sessions, audit and change trails. */
+  const snapshot = async () => ({
+    providers: await q(`select * from "ssoProvider" order by id`),
+    accounts: await q(`select id, "accountId", "providerId", "userId", password, "createdAt", "updatedAt" from account order by id`),
+    users: await q(`select id, email, name, "emailVerified", "updatedAt" from "user" order by id`),
+    sessions: await q(`select id, "userId", "createdAt", "updatedAt" from session order by id`),
+    audits: await q(`select id, actor, what, detail, org_path from acl_audit order by id`),
+    events: await q(`select id, tbl, op, actor, operation, row_id from audit_event order by id`),
+    changes: await q(`select app, revision, kind from acl_change order by app, revision`),
+  })
+  type Snap = Awaited<ReturnType<typeof snapshot>>
+  const diffAfter = async (before: Snap) => {
+    const after = await snapshot()
+    return {
+      after,
+      audits: newRows(before.audits, after.audits),
+      events: newRows(before.events, after.events),
+      changes: after.changes.slice(before.changes.length),
+    }
+  }
+  const expectNewAudit = (audits: any[], what: string, actor: string, detail: Record<string, unknown>) => {
+    const rows = audits.filter((r) => r.what === what)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.actor).toBe(actor)
+    expect(rows[0]!.detail).toEqual(detail)
+    return rows[0]!
+  }
+  const attemptRows = (uid: string) => q(`select 1 from verification where identifier=$1`, [`noov:step-up-attempt:${uid}`])
+  const usedRows = (uid: string) => q(`select 1 from verification where starts_with(identifier,$1)`, [`noov:step-up-used:${uid}:`])
+  const resetAttempts = (uid: string) => qa(`delete from verification where identifier=$1`, [`noov:step-up-attempt:${uid}`])
+
+  type Org = { id: string; slug: string; name: string }
+  const mkOrg = async (tag: string): Promise<Org> => {
+    const suffix = hex()
+    const id = randomUUID()
+    const slug = `sso-${tag}-${suffix}`.toLowerCase()
+    const name = `SSO ${tag} ${suffix}`
+    await qa(`insert into organization (id, name, slug, "createdAt", kind, status) values ($1,$2,$3,now(),'partner','active')`, [id, name, slug])
+    await qa(`insert into acl_org_ceiling (org_id, resource, action) values ($1,'sso:connection','read'),($1,'sso:connection','manage')`, [id])
+    return { id, slug, name }
+  }
+  const mkMember = async (org: Org, tag: string, permission: Record<string, string[]> | null = null) => {
+    const suffix = hex()
+    const email = `sso-${tag}-${suffix}@noov.test`
+    const uid = await cli("user", email, `SSO ${tag}`)
+    let role = "member"
+    if (permission) {
+      role = `sso_${tag}_${suffix}`
+      await qa(`insert into "organizationRole" (id, "organizationId", role, permission, "createdAt") values ($1,$2,$3,$4,now())`,
+        [randomUUID(), org.id, role, JSON.stringify(permission)])
+    }
+    await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1,$2,$3,$4,now())`,
+      [randomUUID(), org.id, uid, role])
+    const jar = await signIn(host, email)
+    return { uid, email, role, jar }
+  }
+  const mkManager = async (org: Org, tag: string) => {
+    const m = await mkMember(org, tag, { "sso:connection": ["read", "manage"] })
+    const su = await enrollStepUp(host, m.jar, m.uid)
+    return { ...m, su }
+  }
+  const grantManager = async (org: Org, uid: string, role: string) => {
+    await qa(`insert into "organizationRole" (id, "organizationId", role, permission, "createdAt") values ($1,$2,$3,$4,now())`,
+      [randomUUID(), org.id, role, JSON.stringify({ "sso:connection": ["read", "manage"] })])
+    await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1,$2,$3,$4,now())`,
+      [randomUUID(), org.id, uid, role])
+  }
+  const mkUser = async (tag: string, email: string, verified = false) => {
+    const uid = await cli("user", email, `SSO ${tag}`)
+    await qa(`update "user" set "emailVerified"=$2 where id=$1`, [uid, verified])
+    const jar = await signIn(host, email)
+    return { uid, email, jar }
+  }
+  const seedConnection = async (orgId: string, opts: { providerId?: string; domain?: string; config?: Record<string, any>; domainVerified?: boolean } = {}) => {
+    const providerId = opts.providerId ?? `sso-${hex()}`
+    const id = randomUUID()
+    const config = opts.config ?? {
+      issuer: `https://idp-${providerId}.example`,
+      discoveryEndpoint: `https://idp-${providerId}.example/.well-known/openid-configuration`,
+      authorizationEndpoint: `https://idp-${providerId}.example/authorize`,
+      tokenEndpoint: `https://idp-${providerId}.example/token`,
+      jwksEndpoint: `https://idp-${providerId}.example/jwks`,
+      userInfoEndpoint: `https://idp-${providerId}.example/userinfo`,
+      clientId: `client-${providerId}`,
+      clientSecret: `secret-${providerId}`,
+      pkce: true,
+      scopes: ["openid", "email", "profile"],
+    }
+    const domain = (opts.domain ?? `${providerId}.example`).toLowerCase()
+    await qa(`insert into "ssoProvider" (id, issuer, "oidcConfig", "providerId", "organizationId", domain, "domainVerified") values ($1,$2,$3,$4,$5,$6,$7)`,
+      [id, config.issuer, JSON.stringify(config), providerId, orgId, domain, opts.domainVerified ?? false])
+    return { id, providerId, domain, config }
+  }
+  const seedLink = (providerId: string, accountId: string, userId: string) =>
+    qa(`insert into account (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") values ($1,$2,$3,$4,now(),now())`,
+      [randomUUID(), accountId, providerId, userId])
+  const setVerificationToken = (providerId: string, token: string) =>
+    qa(`update "ssoProvider" set "domainVerificationToken"=$2 where "providerId"=$1`, [providerId, token])
+  const startLink = async (jar: Jar, providerId: string) => {
+    const r = await engineCall(jar, "POST", "sso/link", { providerId })
+    expect([r.status, typeof r.body?.authorizeUrl]).toEqual([200, "string"])
+    return new URL(r.body.authorizeUrl)
+  }
+  const craftState = (payload: Record<string, unknown>) => {
+    const body = Buffer.from(JSON.stringify({ v: 1, providerId: "p", rowId: "r", userId: "u", sessionId: "s", cfgHash: "h", nonce: "n", ...payload })).toString("base64url")
+    const key = createHmac("sha256", env.BETTER_AUTH_SECRET!).update("noov:sso-link-state").digest()
+    const sig = createHmac("sha256", key).update(body).digest("base64url")
+    return `${body}.${sig}`
+  }
+  const spawnAlt = async (port: number, extra: Record<string, string>) => {
+    const srv = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"],
+      { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), ...extra })
+    try { await waitHealthy(`http://127.0.0.1:${port}`, "server", srv) } catch (e) { await stopServer(srv); throw e }
+    return srv
+  }
+
+  /** A local OIDC identity provider: discovery, JWKS, authorize, token (PKCE-checked) and userinfo; ES256 ID tokens. */
+  const stubIdp = async () => {
+    const KID = "stub-kid"
+    const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+    const publicJwk = publicKey.export({ format: "jwk" }) as any
+    const privateJwk = privateKey.export({ format: "jwk" }) as any
+    const signingKey = await importJWK({ ...privateJwk, kid: KID, alg: "ES256" }, "ES256")
+    type Claims = { sub: string; email: string; emailVerified: boolean; name: string }
+    let claims: Claims = { sub: `sub-${hex()}`, email: `stub-${hex()}@idp.example`, emailVerified: true, name: "Stub User" }
+    const clientId = "stub-client"
+    const clientSecret = "stub-client-secret"
+    let doc: Record<string, unknown> = {}
+    const codes = new Map<string, { challenge?: string; nonce?: string; clientId: string; claims: Claims }>()
+    const accessTokens = new Map<string, Claims>()
+    let baseUrl = ""
+    const resetDoc = () => {
+      doc = {
+        issuer: `${baseUrl}/issuer`,
+        authorization_endpoint: `${baseUrl}/authorize`,
+        token_endpoint: `${baseUrl}/token`,
+        jwks_uri: `${baseUrl}/jwks`,
+        userinfo_endpoint: `${baseUrl}/userinfo`,
+      }
+    }
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (r: Request) => {
+        const u = new URL(r.url)
+        if (u.pathname === "/.well-known/openid-configuration" || u.pathname === "/.well-known/openid-configuration-alt") return Response.json(doc)
+        if (u.pathname === "/jwks") return Response.json({ keys: [{ ...publicJwk, kid: KID, alg: "ES256", use: "sig" }] })
+        if (u.pathname === "/authorize") {
+          const code = `code-${randomBytes(8).toString("hex")}`
+          const challenge = u.searchParams.get("code_challenge")
+          const nonce = u.searchParams.get("nonce")
+          codes.set(code, {
+            ...(challenge ? { challenge } : {}),
+            ...(nonce ? { nonce } : {}),
+            clientId: u.searchParams.get("client_id") ?? clientId,
+            claims: { ...claims },
+          })
+          const to = new URL(u.searchParams.get("redirect_uri") ?? "")
+          to.searchParams.set("code", code)
+          const state = u.searchParams.get("state")
+          if (state) to.searchParams.set("state", state)
+          return new Response(null, { status: 302, headers: { location: to.toString() } })
+        }
+        if (u.pathname === "/token" && r.method === "POST") {
+          const form = new URLSearchParams(await r.text())
+          const rec = codes.get(form.get("code") ?? "")
+          if (!rec) return Response.json({ error: "invalid_grant" }, { status: 400 })
+          const verifier = form.get("code_verifier")
+          if (rec.challenge && (!verifier || createHash("sha256").update(verifier).digest("base64url") !== rec.challenge))
+            return Response.json({ error: "invalid_grant", error_description: "pkce" }, { status: 400 })
+          const payload: Record<string, unknown> = {
+            iss: doc.issuer, aud: rec.clientId || clientId, sub: rec.claims.sub,
+            email: rec.claims.email, email_verified: rec.claims.emailVerified, name: rec.claims.name,
+          }
+          if (rec.nonce) payload.nonce = rec.nonce
+          const idToken = await new SignJWT(payload).setProtectedHeader({ alg: "ES256", kid: KID })
+            .setIssuedAt().setExpirationTime("10m").sign(signingKey)
+          const at = `at-${randomBytes(8).toString("hex")}`
+          accessTokens.set(at, rec.claims)
+          return Response.json({ token_type: "Bearer", access_token: at, expires_in: 300, id_token: idToken })
+        }
+        if (u.pathname === "/userinfo") {
+          const tok = (r.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "")
+          const c = accessTokens.get(tok)
+          if (!c) return Response.json({ error: "invalid_token" }, { status: 401 })
+          return Response.json({ sub: c.sub, email: c.email, email_verified: c.emailVerified, name: c.name })
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+    baseUrl = `http://127.0.0.1:${srv.port}`
+    resetDoc()
+    const currentConfig = (over: { clientId?: string; clientSecret?: string; discoveryUrl?: string; pkce?: boolean } = {}) => ({
+      issuer: doc.issuer as string,
+      discoveryEndpoint: over.discoveryUrl ?? `${baseUrl}/.well-known/openid-configuration`,
+      authorizationEndpoint: doc.authorization_endpoint as string,
+      tokenEndpoint: doc.token_endpoint as string,
+      jwksEndpoint: doc.jwks_uri as string,
+      ...(typeof doc.userinfo_endpoint === "string" ? { userInfoEndpoint: doc.userinfo_endpoint } : {}),
+      clientId: over.clientId ?? clientId,
+      clientSecret: over.clientSecret ?? clientSecret,
+      pkce: over.pkce ?? true,
+      scopes: ["openid", "email", "profile"],
+    })
+    return {
+      base: baseUrl, docUrl: `${baseUrl}/.well-known/openid-configuration`, clientId, clientSecret, currentConfig, resetDoc,
+      setDoc: (patch: Record<string, unknown>) => { doc = { ...doc, ...patch } },
+      setClaims: (c: Partial<Claims>) => { claims = { ...claims, ...c } },
+      close: () => { srv.stop(true) },
+    }
+  }
+
+  test("f sso catalog: sso:connection read and manage are registered under the sso app and held by no role", async () => {
+    const rows = await q<{ app: string; resource: string; action: string }>(
+      `select app, resource, action from acl_permission where resource='sso:connection' order by action`)
+    expect(rows).toEqual([
+      { app: "sso", resource: "sso:connection", action: "manage" },
+      { app: "sso", resource: "sso:connection", action: "read" },
+    ])
+    expect(await q(`select 1 from "organizationRole" where permission::text like '%sso:connection%'`)).toEqual([])
+  })
+
+  test("f sso create: discovery resolves once into the complete stored OIDC config and no response carries the client secret", async () => {
+    const idp = await stubIdp()
+    const org = await mkOrg("create")
+    const mgr = await mkManager(org, "create")
+    const providerId = `sso-${hex()}`
+    const domainInput = `Tenant-${hex()}.Example`
+    const domain = domainInput.toLowerCase()
+    const clientId = `client-${hex()}`
+    const secret = `secret-${hex()}`
+    try {
+      const before = await snapshot()
+      const proof = await mgr.su.next()
+      const r = await engineCall(mgr.jar, "POST", "sso/connections", {
+        organizationId: org.id, providerId, domain: domainInput, discoveryUrl: idp.docUrl,
+        clientId, clientSecret: secret, pkce: true, confirm: true, ...proof,
+      })
+      expect(r.status).toBe(201)
+      expect(r.body).toEqual({ ok: true, providerId })
+      expect(r.text).not.toContain(secret)
+      const row = (await q(`select * from "ssoProvider" where "providerId"=$1`, [providerId]))[0]!
+      expect([row.issuer, row.organizationId, row.domain, row.domainVerified, row.providerId]).toEqual([`${idp.base}/issuer`, org.id, domain, false, providerId])
+      const expectedConfig = idp.currentConfig({ clientId, clientSecret: secret })
+      expect(JSON.parse(row.oidcConfig)).toEqual(expectedConfig)
+      const { audits, events, changes } = await diffAfter(before)
+      expectNewAudit(audits, "sso.connection.created", `user:${mgr.uid}`, {
+        providerId, organizationId: org.id, domain, issuer: `${idp.base}/issuer`,
+      })
+      const inserted = events.find((e) => e.tbl === "ssoProvider" && e.op === "INSERT")
+      expect(inserted).toMatchObject({ actor: `user:${mgr.uid}`, operation: "engine:POST:/v1/engine/sso/connections", row_id: row.id })
+      expect(changes.some((c) => c.kind === "ssoProvider")).toBe(true)
+      const afterCreate = await snapshot()
+      const list = await engineCall(mgr.jar, "GET", `sso/connections?orgId=${encodeURIComponent(org.id)}`)
+      expect(list.status).toBe(200)
+      expect(list.text).not.toContain(secret)
+      expect(list.body.items).toHaveLength(1)
+      const item = list.body.items[0]
+      expect(item).toMatchObject({
+        providerId, organizationId: org.id, domain, domainVerified: false, links: 0,
+        linkCallbackUrl: `${ORIGIN}/v1/engine/sso/link/callback`,
+      })
+      expect(item.domainVerificationToken).toBe(row.domainVerificationToken)
+      const { clientSecret: _hidden, ...publicConfig } = expectedConfig
+      expect(item.oidcConfig).toEqual(publicConfig)
+      expect(item.oidcConfig).not.toHaveProperty("clientSecret")
+      const single = await engineCall(mgr.jar, "GET", `sso/connections/${providerId}`)
+      expect(single.status).toBe(200)
+      expect(single.text).not.toContain(secret)
+      expect(single.body).toEqual(item)
+      expect(await snapshot()).toEqual(afterCreate)
+    } finally {
+      await mgr.su.cleanup()
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso read gate: the record and its token are readable only by a reader, and the client secret is in no response", async () => {
+    const org = await mkOrg("read")
+    const reader = await mkMember(org, "read", { "sso:connection": ["read"] })
+    const plain = await mkMember(org, "plain", null)
+    const c = await seedConnection(org.id, {})
+    await setVerificationToken(c.providerId, "noovoleum-auth=read-fixture")
+    const linked = await mkUser("readlink", `read-${hex()}@${c.domain}`, true)
+    await seedLink(c.providerId, `sub-${hex()}`, linked.uid)
+    const before = await snapshot()
+    const secret = c.config.clientSecret as string
+    const unauthList = await engineCall(undefined, "GET", `sso/connections?orgId=${encodeURIComponent(org.id)}`)
+    expect([unauthList.status, unauthList.body.code]).toEqual([401, "unauthorized"])
+    const unauthOne = await engineCall(undefined, "GET", `sso/connections/${c.providerId}`)
+    expect([unauthOne.status, unauthOne.body.code]).toEqual([401, "unauthorized"])
+    for (const path of [`sso/connections?orgId=${encodeURIComponent(org.id)}`, `sso/connections/${c.providerId}`]) {
+      const denied = await engineCall(plain.jar, "GET", path)
+      expect([denied.status, denied.body.code]).toEqual([403, "forbidden"])
+      expect(denied.text).not.toContain("noovoleum-auth=read-fixture")
+    }
+    const list = await engineCall(reader.jar, "GET", `sso/connections?orgId=${encodeURIComponent(org.id)}`)
+    expect(list.status).toBe(200)
+    expect(list.body.items).toHaveLength(1)
+    const item = list.body.items[0]
+    expect(item).toMatchObject({
+      providerId: c.providerId, organizationId: org.id, domain: c.domain, domainVerified: false, links: 1,
+      domainVerificationToken: "noovoleum-auth=read-fixture", linkCallbackUrl: `${ORIGIN}/v1/engine/sso/link/callback`,
+    })
+    const { clientSecret: _secret, ...publicConfig } = c.config
+    expect(item.oidcConfig).toEqual(publicConfig)
+    expect(list.text).not.toContain(secret)
+    const single = await engineCall(reader.jar, "GET", `sso/connections/${c.providerId}`)
+    expect(single.status).toBe(200)
+    expect(single.body).toEqual(item)
+    expect(single.text).not.toContain(secret)
+    const readerCreate = await engineCall(reader.jar, "POST", "sso/connections", {
+      organizationId: org.id, providerId: `sso-${hex()}`, domain: `r-${hex()}.example`,
+      discoveryUrl: "http://127.0.0.1:1/.well-known/openid-configuration", clientId: "cid", clientSecret: "csecret",
+      confirm: true, method: "totp", code: "000000",
+    })
+    expect([readerCreate.status, readerCreate.body.code]).toEqual([403, "forbidden"])
+    expect(await snapshot()).toEqual(before)
+    expect(await attemptRows(plain.uid)).toEqual([])
+    expect(await attemptRows(reader.uid)).toEqual([])
+  })
+
+  test("f sso create refusals: confirm, reserved ids, incomplete discovery and a missing step-up code change nothing and cost no attempt", async () => {
+    const idp = await stubIdp()
+    const org = await mkOrg("refuse")
+    const mgr = await mkManager(org, "refuse")
+    const good = (over: Record<string, unknown> = {}) => ({
+      organizationId: org.id, providerId: `sso-${hex()}`, domain: `c-${hex()}.example`, discoveryUrl: idp.docUrl,
+      clientId: idp.clientId, clientSecret: idp.clientSecret, pkce: true, confirm: true, ...over,
+    })
+    try {
+      const before = await snapshot()
+      let r = await engineCall(mgr.jar, "POST", "sso/connections", good({ confirm: false }))
+      expect([r.status, r.body.code]).toEqual([400, "confirm_required"])
+      r = await engineCall(mgr.jar, "POST", "sso/connections", good({ confirm: undefined, method: "totp", code: "000000" }))
+      expect([r.status, r.body.code]).toEqual([400, "confirm_required"])
+      for (const providerId of ["credential", "passkey", "google", "microsoft", "authentik", "zitadel"]) {
+        r = await engineCall(mgr.jar, "POST", "sso/connections", good({ providerId, method: "totp", code: "000000" }))
+        expect([providerId, r.status, r.body.code]).toEqual([providerId, 409, "provider_id_reserved"])
+      }
+      idp.setDoc({ token_endpoint: "" })
+      r = await engineCall(mgr.jar, "POST", "sso/connections", good({ method: "totp", code: "000000" }))
+      expect([r.status, r.body.code]).toEqual([400, "discovery_incomplete"])
+      idp.resetDoc()
+      r = await engineCall(mgr.jar, "POST", "sso/connections", good({ samlConfig: {}, method: "totp", code: "000000" }))
+      expect([r.status, r.body.code]).toEqual([400, "invalid_request"])
+      r = await engineCall(mgr.jar, "POST", "sso/connections", good())
+      expect([r.status, r.body.code]).toEqual([403, "step_up_required"])
+      expect(await snapshot()).toEqual(before)
+      expect(await attemptRows(mgr.uid)).toEqual([])
+      expect(await usedRows(mgr.uid)).toEqual([])
+    } finally {
+      await mgr.su.cleanup()
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso create conflicts: duplicate org, domain and providerId and an unclaimable staff domain leave the rows untouched and do not consume the proof", async () => {
+    const idp = await stubIdp()
+    const orgA = await mkOrg("confa")
+    const mgr = await mkManager(orgA, "confa")
+    const existingDomain = `existing-${hex()}.example`
+    const existing = await seedConnection(orgA.id, { domain: existingDomain })
+    const orgB = await mkOrg("confb"), orgC = await mkOrg("confc"), orgD = await mkOrg("confd"), orgE = await mkOrg("confe")
+    for (const org of [orgB, orgC, orgD, orgE]) await grantManager(org, mgr.uid, mgr.role)
+    const staffDomain = `staff-${hex()}.example`
+    const key = "signin.sso_email_domains"
+    const savedSetting = await q(`select value from auth_settings where key=$1`, [key])
+    await qa(`insert into auth_settings(key, value, updated_at, updated_by) values($1,$2::jsonb,now(),'test:fixture')
+      on conflict(key) do update set value=excluded.value, updated_at=now(), updated_by=excluded.updated_by`, [key, JSON.stringify([staffDomain])])
+    try {
+      const before = await snapshot()
+      const proof = await mgr.su.next()
+      const body = (org: Org, providerId: string, domain: string) => ({
+        organizationId: org.id, providerId, domain, discoveryUrl: idp.docUrl, clientId: idp.clientId,
+        clientSecret: idp.clientSecret, pkce: true, confirm: true, ...proof,
+      })
+      let r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgA, `sso-${hex()}`, `a-${hex()}.example`))
+      expect([r.status, r.body.code]).toEqual([409, "conflict"])
+      expect(await snapshot()).toEqual(before)
+      r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgB, `sso-${hex()}`, existingDomain.toUpperCase()))
+      expect([r.status, r.body.code]).toEqual([409, "conflict"])
+      expect(await snapshot()).toEqual(before)
+      r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgC, existing.providerId, `c-${hex()}.example`))
+      expect([r.status, r.body.code]).toEqual([409, "conflict"])
+      expect(await snapshot()).toEqual(before)
+      r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgD, `sso-${hex()}`, staffDomain))
+      expect([r.status, r.body.code]).toEqual([409, "domain_unclaimable"])
+      expect(await snapshot()).toEqual(before)
+      const finalPid = `sso-${hex()}`
+      const finalDomain = `e-${hex()}.example`
+      r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgE, finalPid, finalDomain))
+      expect([r.status, r.body]).toEqual([201, { ok: true, providerId: finalPid }])
+      const row = (await q(`select "organizationId", domain from "ssoProvider" where "providerId"=$1`, [finalPid]))[0]!
+      expect(row).toEqual({ organizationId: orgE.id, domain: finalDomain })
+      const { audits } = await diffAfter(before)
+      expectNewAudit(audits, "sso.connection.created", `user:${mgr.uid}`, {
+        providerId: finalPid, organizationId: orgE.id, domain: finalDomain, issuer: `${idp.base}/issuer`,
+      })
+      expect(await attemptRows(mgr.uid)).toEqual([])
+      expect((await usedRows(mgr.uid)).length).toBe(1)
+    } finally {
+      if (savedSetting.length) await qa(`update auth_settings set value=$2::jsonb where key=$1`, [key, JSON.stringify(savedSetting[0]!.value)])
+      else await qa(`delete from auth_settings where key=$1`, [key])
+      await mgr.su.cleanup()
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso capability gate: a member without sso:connection:manage gets 403 from every management route", async () => {
+    const org = await mkOrg("gate")
+    const plain = await mkMember(org, "gate", null)
+    const c = await seedConnection(org.id, { domain: `gate-${hex()}.example` })
+    const before = await snapshot()
+    const calls: Array<["GET" | "POST", string, unknown?]> = [
+      ["GET", `sso/connections?orgId=${encodeURIComponent(org.id)}`],
+      ["GET", `sso/connections/${c.providerId}`],
+      ["POST", "sso/connections", {
+        organizationId: org.id, providerId: `sso-${hex()}`, domain: `g-${hex()}.example`,
+        discoveryUrl: "http://127.0.0.1:1/.well-known/openid-configuration", clientId: "cid", clientSecret: "csecret",
+        confirm: true, method: "totp", code: "000000",
+      }],
+      ["POST", `sso/connections/${c.providerId}`, {
+        discoveryUrl: "http://127.0.0.1:1/.well-known/openid-configuration", clientId: "cid", clientSecret: "csecret", confirm: true, method: "totp", code: "000000",
+      }],
+      ["POST", `sso/connections/${c.providerId}/challenge`, { confirm: true, method: "totp", code: "000000" }],
+      ["POST", `sso/connections/${c.providerId}/verify`, { method: "totp", code: "000000" }],
+      ["POST", `sso/connections/${c.providerId}/delete`, { confirm: org.name, method: "totp", code: "000000" }],
+    ]
+    for (const [method, path, body] of calls) {
+      const r = await engineCall(plain.jar, method, path, body)
+      expect([path, r.status, r.body.code]).toEqual([path, 403, "forbidden"])
+    }
+    expect(await snapshot()).toEqual(before)
+    expect(await attemptRows(plain.uid)).toEqual([])
+  })
+
+  test("f sso domain challenge and verify: TXT host and token issue, an unproved domain is refused, a re-issued token refuses verify, and a proved domain verifies", async () => {
+    const txtFile = `${REG_DIR}/sso-txt-${hex()}.json`
+    await Bun.write(txtFile, "{}")
+    let hookAction: (() => Promise<void>) | undefined
+    const hookLog: string[] = []
+    const hook = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch: async (r: Request) => {
+        const b = await r.json().catch(() => ({})) as { host?: string }
+        hookLog.push(String(b.host ?? ""))
+        if (hookAction) await hookAction()
+        return new Response("ok")
+      },
+    })
+    const jwksUrl = pathToFileURL(`${REG_DIR}/jwks-transport.mjs`).href
+    await Bun.write(`${REG_DIR}/sso-dns-transport.mjs`, `import ${JSON.stringify(jwksUrl)};
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { readFileSync } from "node:fs";
+const require = createRequire(import.meta.url);
+const dns = require("node:dns/promises");
+dns.resolveTxt = async (name) => {
+  const hookUrl = process.env.SSO_TXT_HOOK;
+  if (hookUrl) await fetch(hookUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ host: name }) }).catch(() => {});
+  let map = {};
+  try { map = JSON.parse(readFileSync(process.env.SSO_TXT_FILE, "utf8")); } catch {}
+  if (Object.prototype.hasOwnProperty.call(map, name)) return map[name].map((value) => [value]);
+  return [];
+};
+syncBuiltinESMExports();`)
+    const org = await mkOrg("verify")
+    const mgr = await mkManager(org, "verify")
+    const c1 = await seedConnection(org.id, { domain: `ver-${hex()}.example`, domainVerified: false })
+    const org2 = await mkOrg("verify2")
+    await grantManager(org2, mgr.uid, mgr.role)
+    const c2 = await seedConnection(org2.id, { domain: `chg-${hex()}.example`, domainVerified: false })
+    const oldToken = `noovoleum-auth=old-${hex()}`
+    const newToken = `noovoleum-auth=new-${hex()}`
+    await setVerificationToken(c2.providerId, oldToken)
+    const port = await freePort()
+    const srv = spawnServer([NODE, "--import", `${REG_DIR}/sso-dns-transport.mjs`, "dist/server/server/main.js"],
+      { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), SSO_TXT_FILE: txtFile, SSO_TXT_HOOK: `http://127.0.0.1:${hook.port}/hook` })
+    try {
+      await waitHealthy(`http://127.0.0.1:${port}`, "server", srv)
+      reqBase = `http://127.0.0.1:${port}`
+      const p1 = await mgr.su.next()
+      const ch = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/challenge`, { confirm: true, ...p1 })
+      expect(ch.status).toBe(200)
+      expect(ch.body).toMatchObject({ ok: true, domain: c1.domain, txtHost: `_noovoleum-auth.${c1.domain}` })
+      expect(ch.body.token).toMatch(/^noovoleum-auth=[\w-]+$/)
+      const token1 = ch.body.token as string
+      const [row1] = await q(`select "domainVerificationToken" from "ssoProvider" where "providerId"=$1`, [c1.providerId])
+      expect(row1.domainVerificationToken).toBe(token1)
+      const chalAudit = (await q(`select actor, detail from acl_audit where what='sso.connection.challenge' and detail->>'providerId'=$1 order by id`, [c1.providerId])).at(-1)
+      expect(chalAudit).toEqual({ actor: `user:${mgr.uid}`, detail: { providerId: c1.providerId, domain: c1.domain } })
+      await Bun.write(txtFile, "{}")
+      const beforeNoTxt = await snapshot()
+      const noTxt = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/verify`, { method: "totp", code: "000000" })
+      expect([noTxt.status, noTxt.body.code]).toEqual([409, "domain_not_proved"])
+      expect(await snapshot()).toEqual(beforeNoTxt)
+      expect(await attemptRows(mgr.uid)).toEqual([])
+      await Bun.write(txtFile, JSON.stringify({ [`_noovoleum-auth.${c1.domain}`]: [token1] }))
+      const p2 = await mgr.su.next()
+      const proved = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/verify`, { ...p2 })
+      expect([proved.status, proved.body]).toEqual([200, { ok: true, providerId: c1.providerId, domainVerified: true }])
+      const [row1b] = await q(`select "domainVerified" from "ssoProvider" where "providerId"=$1`, [c1.providerId])
+      expect(row1b.domainVerified).toBe(true)
+      const verAudit = (await q(`select actor, detail from acl_audit where what='sso.connection.verified' and detail->>'providerId'=$1 order by id`, [c1.providerId])).at(-1)
+      expect(verAudit).toEqual({ actor: `user:${mgr.uid}`, detail: { providerId: c1.providerId, domain: c1.domain } })
+      await Bun.write(txtFile, JSON.stringify({ [`_noovoleum-auth.${c2.domain}`]: [oldToken] }))
+      let hookCalls = 0
+      hookAction = async () => {
+        hookCalls++
+        await qa(`update "ssoProvider" set "domainVerificationToken"=$2 where "providerId"=$1`, [c2.providerId, newToken])
+      }
+      const p3 = await mgr.su.next()
+      const changed = await engineCall(mgr.jar, "POST", `sso/connections/${c2.providerId}/verify`, { ...p3 })
+      expect([changed.status, changed.body.code]).toEqual([409, "challenge_changed"])
+      expect(hookCalls).toBe(1)
+      expect(hookLog).toContain(`_noovoleum-auth.${c2.domain}`)
+      const [row2] = await q(`select "domainVerificationToken", "domainVerified" from "ssoProvider" where "providerId"=$1`, [c2.providerId])
+      expect(row2).toEqual({ domainVerificationToken: newToken, domainVerified: false })
+      expect(await q(`select 1 from acl_audit where what='sso.connection.verified' and detail->>'providerId'=$1`, [c2.providerId])).toEqual([])
+    } finally {
+      hookAction = undefined
+      reqBase = BASE
+      await stopServer(srv)
+      hook.stop(true)
+      await mgr.su.cleanup()
+    }
+  }, 120_000)
+
+  test("f sso update: every identity boundary under links is refused and changes nothing; the same change without links is allowed and attributed", async () => {
+    const idp = await stubIdp()
+    const org = await mkOrg("update")
+    const mgr = await mkManager(org, "update")
+    const c = await seedConnection(org.id, { config: idp.currentConfig(), domain: `id-${hex()}.example`, domainVerified: true })
+    const linked = await mkUser("idlink", `idlink-${hex()}@${c.domain}`, true)
+    await seedLink(c.providerId, `sub-${hex()}`, linked.uid)
+    const baseBody = { discoveryUrl: idp.docUrl, clientId: idp.clientId, clientSecret: idp.clientSecret, pkce: true, confirm: true }
+    try {
+      const before = await snapshot()
+      const proof = await mgr.su.next()
+      const cases: Array<{ name: string; doc?: Record<string, unknown>; body?: Record<string, unknown> }> = [
+        { name: "issuer", doc: { issuer: `${idp.base}/issuer-2` } },
+        { name: "authorizationEndpoint", doc: { authorization_endpoint: `${idp.base}/authorize-2` } },
+        { name: "tokenEndpoint", doc: { token_endpoint: `${idp.base}/token-2` } },
+        { name: "jwksEndpoint", doc: { jwks_uri: `${idp.base}/jwks-2` } },
+        { name: "userInfoEndpoint", doc: { userinfo_endpoint: `${idp.base}/userinfo-2` } },
+        { name: "clientId", body: { clientId: "other-client" } },
+        { name: "discoveryUrl", body: { discoveryUrl: `${idp.base}/.well-known/openid-configuration-alt` } },
+      ]
+      for (const item of cases) {
+        idp.resetDoc()
+        if (item.doc) idp.setDoc(item.doc)
+        await resetAttempts(mgr.uid)
+        const r = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, { ...baseBody, ...(item.body ?? {}), ...proof })
+        expect([item.name, r.status, r.body.code]).toEqual([item.name, 409, "identity_conflict"])
+        expect(await snapshot()).toEqual(before)
+      }
+      expect(await usedRows(mgr.uid)).toEqual([])
+      await qa(`delete from account where "providerId"=$1`, [c.providerId])
+      const beforeAllowed = await snapshot()
+      idp.resetDoc()
+      idp.setDoc({ issuer: `${idp.base}/issuer-2` })
+      await resetAttempts(mgr.uid)
+      const allowed = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, { ...baseBody, ...proof })
+      expect([allowed.status, allowed.body, allowed.text.includes(c.config.clientSecret as string)]).toEqual([200, { ok: true, providerId: c.providerId, domainVerified: true }, false])
+      const expected = idp.currentConfig()
+      const [row] = await q(`select * from "ssoProvider" where "providerId"=$1`, [c.providerId])
+      expect(JSON.parse(row.oidcConfig)).toEqual(expected)
+      expect(row.issuer).toBe(expected.issuer)
+      const { audits, events, changes, after } = await diffAfter(beforeAllowed)
+      expectNewAudit(audits, "sso.connection.updated", `user:${mgr.uid}`, {
+        providerId: c.providerId, organizationId: org.id, domain: c.domain, secretRotated: false,
+      })
+      const event = events.find((e) => e.tbl === "ssoProvider" && e.op === "UPDATE")
+      expect(event).toMatchObject({ actor: `user:${mgr.uid}`, operation: `engine:POST:/v1/engine/sso/connections/${c.providerId}`, row_id: c.id })
+      expect(changes.some((ch) => ch.kind === "ssoProvider")).toBe(true)
+      expect(newRows(beforeAllowed.accounts, after.accounts)).toEqual([])
+    } finally {
+      await mgr.su.cleanup()
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso update: secret rotation and domain change keep links; organizationId, providerId and samlConfig keys in the body are refused", async () => {
+    const idp = await stubIdp()
+    const org = await mkOrg("rotate")
+    const mgr = await mkManager(org, "rotate")
+    const c = await seedConnection(org.id, { config: idp.currentConfig(), domain: `rot-${hex()}.example`, domainVerified: true })
+    const oldToken = `noovoleum-auth=old-${hex()}`
+    await setVerificationToken(c.providerId, oldToken)
+    const linked = await mkUser("rotlink", `rotlink-${hex()}@${c.domain}`, true)
+    await seedLink(c.providerId, `sub-${hex()}`, linked.uid)
+    try {
+      const beforeRotate = await snapshot()
+      const newSecret = `rotated-${hex()}`
+      const p1 = await mgr.su.next()
+      const rotated = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, {
+        discoveryUrl: idp.docUrl, clientId: idp.clientId, clientSecret: newSecret, pkce: true, confirm: true, ...p1,
+      })
+      expect([rotated.status, rotated.body]).toEqual([200, { ok: true, providerId: c.providerId, domainVerified: true }])
+      expect(rotated.text).not.toContain(newSecret)
+      expect(rotated.text).not.toContain(idp.clientSecret)
+      const [rowRotated] = await q(`select * from "ssoProvider" where "providerId"=$1`, [c.providerId])
+      expect(JSON.parse(rowRotated.oidcConfig)).toEqual(idp.currentConfig({ clientSecret: newSecret }))
+      expect(rowRotated.domainVerified).toBe(true)
+      expect(rowRotated.domainVerificationToken).toBe(oldToken)
+      expect(await q(`select 1 from account where "providerId"=$1`, [c.providerId])).toHaveLength(1)
+      const diffRotate = await diffAfter(beforeRotate)
+      expectNewAudit(diffRotate.audits, "sso.connection.updated", `user:${mgr.uid}`, {
+        providerId: c.providerId, organizationId: org.id, domain: c.domain, secretRotated: true,
+      })
+      const beforeMove = await snapshot()
+      const newDomain = `moved-${hex()}.example`
+      const p2 = await mgr.su.next()
+      const moved = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, {
+        domain: newDomain, discoveryUrl: idp.docUrl, clientId: idp.clientId, clientSecret: newSecret, pkce: true, confirm: true, ...p2,
+      })
+      expect([moved.status, moved.body]).toEqual([200, { ok: true, providerId: c.providerId, domainVerified: false }])
+      const [rowMoved] = await q(`select * from "ssoProvider" where "providerId"=$1`, [c.providerId])
+      expect(rowMoved.domain).toBe(newDomain)
+      expect(rowMoved.domainVerified).toBe(false)
+      expect(rowMoved.domainVerificationToken).toMatch(/^noovoleum-auth=/)
+      expect(rowMoved.domainVerificationToken).not.toBe(oldToken)
+      expect(await q(`select 1 from account where "providerId"=$1`, [c.providerId])).toHaveLength(1)
+      const diffMove = await diffAfter(beforeMove)
+      expectNewAudit(diffMove.audits, "sso.connection.updated", `user:${mgr.uid}`, {
+        providerId: c.providerId, organizationId: org.id, domain: newDomain, previousDomain: c.domain, domainVerified: false, secretRotated: false,
+      })
+      const beforeBad = await snapshot()
+      for (const extra of [{ organizationId: org.id }, { providerId: c.providerId }, { samlConfig: {} }]) {
+        const r = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, {
+          discoveryUrl: idp.docUrl, clientId: idp.clientId, clientSecret: newSecret, pkce: true, confirm: true, method: "totp", code: "000000", ...extra,
+        })
+        expect([r.status, r.body.code]).toEqual([400, "invalid_request"])
+      }
+      expect(await snapshot()).toEqual(beforeBad)
+      expect(await attemptRows(mgr.uid)).toEqual([])
+    } finally {
+      await mgr.su.cleanup()
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso delete: wrong org name and a stranded account refuse, and an empty connection is deleted with a zero-link audit row", async () => {
+    const org1 = await mkOrg("del")
+    const mgr = await mkManager(org1, "del")
+    const org2 = await mkOrg("del2")
+    await grantManager(org2, mgr.uid, `sso_del2_${hex()}`)
+    const c1 = await seedConnection(org1.id, { domain: `del-${hex()}.example` })
+    try {
+      const beforeWrong = await snapshot()
+      const proof = await mgr.su.next()
+      const wrong = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/delete`, { confirm: `${org1.name}-wrong`, ...proof })
+      expect([wrong.status, wrong.body.code]).toEqual([409, "confirm_mismatch"])
+      expect(await snapshot()).toEqual(beforeWrong)
+      const ok = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/delete`, { confirm: org1.name, ...proof })
+      expect([ok.status, ok.body]).toEqual([200, { ok: true, links: 0 }])
+      expect(await q(`select 1 from "ssoProvider" where "providerId"=$1`, [c1.providerId])).toEqual([])
+      const { audits, events } = await diffAfter(beforeWrong)
+      expectNewAudit(audits, "sso.connection.deleted", `user:${mgr.uid}`, {
+        providerId: c1.providerId, organizationId: org1.id, domain: c1.domain, links: [],
+      })
+      expect(events.find((e) => e.tbl === "ssoProvider" && e.op === "DELETE")).toMatchObject({
+        actor: `user:${mgr.uid}`, operation: `engine:POST:/v1/engine/sso/connections/${c1.providerId}/delete`, row_id: c1.id,
+      })
+      const c2 = await seedConnection(org2.id, { domain: `stranded-${hex()}.example` })
+      const email = `onlylink-${hex()}@${c2.domain}`
+      const only = await cli("user", email, "SSO Only Link")
+      await qa(`delete from account where "userId"=$1`, [only])
+      await seedLink(c2.providerId, `sub-${hex()}`, only)
+      const beforeStranded = await snapshot()
+      const p2 = await mgr.su.next()
+      const stranded = await engineCall(mgr.jar, "POST", `sso/connections/${c2.providerId}/delete`, { confirm: org2.name, ...p2 })
+      expect([stranded.status, stranded.body.code, stranded.body.accounts]).toEqual([409, "account_stranded", [email]])
+      expect(await snapshot()).toEqual(beforeStranded)
+      expect(await q(`select 1 from acl_audit where what='sso.connection.deleted' and detail->>'providerId'=$1`, [c2.providerId])).toEqual([])
+    } finally {
+      await mgr.su.cleanup()
+    }
+  }, 120_000)
+
+  test("f sso delete: exactly the connection's links are removed and named, and unrelated links and users stay", async () => {
+    const org1 = await mkOrg("scope")
+    const mgr = await mkManager(org1, "scope")
+    const org2 = await mkOrg("scope2")
+    const c1 = await seedConnection(org1.id, { domain: `scope-${hex()}.example`, domainVerified: true })
+    const c2 = await seedConnection(org2.id, { domain: `other-${hex()}.example`, domainVerified: true })
+    const ua = await mkUser("scopea", `a-${hex()}@${c1.domain}`, true)
+    const ub = await mkUser("scopeb", `b-${hex()}@${c1.domain}`, true)
+    const uc = await mkUser("scopec", `c-${hex()}@${c2.domain}`, true)
+    await seedLink(c1.providerId, `sub-a-${hex()}`, ua.uid)
+    await seedLink(c1.providerId, `sub-b-${hex()}`, ub.uid)
+    await seedLink(c2.providerId, `sub-c-${hex()}`, uc.uid)
+    try {
+      const before = await snapshot()
+      const proof = await mgr.su.next()
+      const r = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/delete`, { confirm: org1.name, ...proof })
+      expect([r.status, r.body]).toEqual([200, { ok: true, links: 2 }])
+      const { audits, after } = await diffAfter(before)
+      const deleted = audits.filter((row) => row.what === "sso.connection.deleted")
+      expect(deleted).toHaveLength(1)
+      expect(deleted[0]!.actor).toBe(`user:${mgr.uid}`)
+      const detail = deleted[0]!.detail
+      expect({ ...detail, links: [...detail.links].sort() }).toEqual({
+        providerId: c1.providerId, organizationId: org1.id, domain: c1.domain, links: [ua.uid, ub.uid].sort(),
+      })
+      expect(await q(`select 1 from account where "providerId"=$1`, [c1.providerId])).toEqual([])
+      expect(await q(`select 1 from account where "providerId"=$1`, [c2.providerId])).toHaveLength(1)
+      expect(await q(`select 1 from account where "userId"=any($1::text[]) and "providerId"='credential'`, [[ua.uid, ub.uid, uc.uid]])).toHaveLength(3)
+      expect(await q(`select 1 from "user" where id=any($1::text[])`, [[ua.uid, ub.uid, uc.uid]])).toHaveLength(3)
+      expect(await q(`select 1 from "ssoProvider" where "providerId"=$1`, [c2.providerId])).toHaveLength(1)
+      const removedAccounts = before.accounts.filter((row) => row.providerId === c1.providerId).map((row) => row.id).sort()
+      const nowAccounts = after.accounts.map((row) => row.id)
+      expect(removedAccounts.every((id) => !nowAccounts.includes(id))).toBe(true)
+    } finally {
+      await mgr.su.cleanup()
+    }
+  }, 120_000)
+
+  test("f sso link flow: an unverified connection, bad or expired state, IdP error and switched or expired sessions are refused without writing", async () => {
+    const org = await mkOrg("lk")
+    const c = await seedConnection(org.id, { domain: `lk-${hex()}.example`, domainVerified: true })
+    const orgU = await mkOrg("lku")
+    const cU = await seedConnection(orgU.id, { domain: `lku-${hex()}.example`, domainVerified: false })
+    const ua = await mkUser("lka", `lka-${hex()}@${c.domain}`, true)
+    const ub = await mkUser("lkb", `lkb-${hex()}@${c.domain}`, true)
+    const before = await snapshot()
+    const unverified = await engineCall(ua.jar, "POST", "sso/link", { providerId: cU.providerId })
+    expect([unverified.status, unverified.body.code]).toEqual([404, "not_found"])
+    const badBody = await engineCall(ua.jar, "POST", "sso/link", { providerId: c.providerId, extra: true })
+    expect([badBody.status, badBody.body.code]).toEqual([400, "invalid_request"])
+    const badState = await engineCall(ua.jar, "GET", "sso/link/callback?code=c&state=bogus.sig")
+    expect(ssoOfRedirect(badState)).toBe("invalid_state")
+    const expired = craftState({ at: Date.now() - 11 * 60_000 })
+    const expiredState = await engineCall(ua.jar, "GET", `sso/link/callback?code=c&state=${encodeURIComponent(expired)}`)
+    expect(ssoOfRedirect(expiredState)).toBe("expired_state")
+    const authz = await startLink(ua.jar, c.providerId)
+    const state = authz.searchParams.get("state")!
+    expect(state).toBeTruthy()
+    const tampered = state.slice(0, -1) + (state.endsWith("A") ? "B" : "A")
+    const tamperedState = await engineCall(ua.jar, "GET", `sso/link/callback?code=c&state=${encodeURIComponent(tampered)}`)
+    expect(ssoOfRedirect(tamperedState)).toBe("invalid_state")
+    const denied = await engineCall(ua.jar, "GET", "sso/link/callback?error=access_denied&error_description=not-echoed-secret")
+    expect(ssoOfRedirect(denied)).toBe("access_denied")
+    expect(denied.location).not.toContain("not-echoed-secret")
+    const refused = await engineCall(ua.jar, "GET", "sso/link/callback?error=server_error&error_description=not-echoed-either")
+    expect(ssoOfRedirect(refused)).toBe("sso_refused")
+    expect(refused.location).not.toContain("not-echoed-either")
+    const switched = await engineCall(ub.jar, "GET", `sso/link/callback?code=c&state=${encodeURIComponent(state)}`)
+    expect(ssoOfRedirect(switched)).toBe("session_changed")
+    const noSession = await engineCall(undefined, "GET", `sso/link/callback?code=c&state=${encodeURIComponent(state)}`)
+    expect(noSession.status).toBe(302)
+    expect(ssoOfRedirect(noSession)).toBe("unauthorized")
+    expect(await snapshot()).toEqual(before)
+  })
+
+  test("f sso link flow: a changed row, verified flag or config hash refuses the bind with sso_provider_changed and writes nothing", async () => {
+    const user = await mkUser("chg", `chg-${hex()}@noov.test`, true)
+    for (const mutate of ["id", "domainVerified", "config"] as const) {
+      const org = await mkOrg(`chg${mutate}`)
+      const c = await seedConnection(org.id, { domain: `chg-${mutate}-${hex()}.example`, domainVerified: true })
+      const authz = await startLink(user.jar, c.providerId)
+      const state = authz.searchParams.get("state")!
+      if (mutate === "id") await qa(`update "ssoProvider" set id=$2 where "providerId"=$1`, [c.providerId, randomUUID()])
+      else if (mutate === "domainVerified") await qa(`update "ssoProvider" set "domainVerified"=false where "providerId"=$1`, [c.providerId])
+      else await qa(`update "ssoProvider" set "oidcConfig"=$2 where "providerId"=$1`, [c.providerId, JSON.stringify({ ...c.config, clientSecret: `changed-${hex()}` })])
+      const before = await snapshot()
+      const r = await engineCall(user.jar, "GET", `sso/link/callback?code=dummy&state=${encodeURIComponent(state)}`)
+      expect([mutate, ssoOfRedirect(r)]).toEqual([mutate, "sso_provider_changed"])
+      expect(await snapshot()).toEqual(before)
+    }
+  })
+
+  test("f sso link flow: bind marks the address verified and audits the link; account_taken, a second subject and a foreign address write nothing", async () => {
+    const idp = await stubIdp()
+    const org = await mkOrg("bind")
+    const c = await seedConnection(org.id, { config: idp.currentConfig(), domain: `bind-${hex()}.example`, domainVerified: true })
+    const alice = await mkUser("alice", `alice-${hex()}@${c.domain}`, false)
+    const idpAuthz = async (authorizeUrl: URL) => {
+      expect(`${authorizeUrl.origin}${authorizeUrl.pathname}`).toBe(`${idp.base}/authorize`)
+      const r = await fetch(authorizeUrl, { redirect: "manual" })
+      expect(r.status).toBe(302)
+      const loc = new URL(r.headers.get("location")!)
+      expect(loc.origin).toBe(ORIGIN)
+      expect(loc.pathname).toBe("/v1/engine/sso/link/callback")
+      return loc
+    }
+    try {
+      expect((await q(`select "emailVerified" from "user" where id=$1`, [alice.uid]))[0]!.emailVerified).toBe(false)
+      const sub1 = `sub-${hex()}`
+      idp.setClaims({ sub: sub1, email: alice.email, emailVerified: true, name: "Alice" })
+      const before = await snapshot()
+      const authz1 = await startLink(alice.jar, c.providerId)
+      expect(authz1.searchParams.get("nonce")).toBeTruthy()
+      const loc1 = await idpAuthz(authz1)
+      const cb1 = await engineCall(alice.jar, "GET", `sso/link/callback${loc1.search}`)
+      expect(ssoOfRedirect(cb1)).toBe("linked")
+      const linkedRow = (await q(`select "accountId", "providerId", "userId" from account where "providerId"=$1 and "accountId"=$2`, [c.providerId, sub1]))[0]!
+      expect(linkedRow).toEqual({ accountId: sub1, providerId: c.providerId, userId: alice.uid })
+      expect((await q(`select "emailVerified" from "user" where id=$1`, [alice.uid]))[0]!.emailVerified).toBe(true)
+      const diff = await diffAfter(before)
+      expectNewAudit(diff.audits, "sso.connection.linked", `user:${alice.uid}`, {
+        providerId: c.providerId, organizationId: org.id, accountSubject: sub1,
+      })
+      const sub2 = `sub-${hex()}`
+      idp.setClaims({ sub: sub2, email: alice.email, emailVerified: true, name: "Alice" })
+      const beforeSecond = await snapshot()
+      const authz2 = await startLink(alice.jar, c.providerId)
+      const loc2 = await idpAuthz(authz2)
+      const cb2 = await engineCall(alice.jar, "GET", `sso/link/callback${loc2.search}`)
+      expect(ssoOfRedirect(cb2)).toBe("link_conflict")
+      expect(await snapshot()).toEqual(beforeSecond)
+      const bob = await mkUser("bob", `bob-${hex()}@${c.domain}`, false)
+      idp.setClaims({ sub: sub1, email: bob.email, emailVerified: true, name: "Bob" })
+      const beforeTaken = await snapshot()
+      const authz3 = await startLink(bob.jar, c.providerId)
+      const loc3 = await idpAuthz(authz3)
+      const cb3 = await engineCall(bob.jar, "GET", `sso/link/callback${loc3.search}`)
+      expect(ssoOfRedirect(cb3)).toBe("account_taken")
+      expect(await snapshot()).toEqual(beforeTaken)
+      const carol = await mkUser("carol", `carol-${hex()}@other-${hex()}.example`, false)
+      idp.setClaims({ sub: `sub-${hex()}`, email: carol.email, emailVerified: true, name: "Carol" })
+      const beforeMismatch = await snapshot()
+      const authz4 = await startLink(carol.jar, c.providerId)
+      const loc4 = await idpAuthz(authz4)
+      const cb4 = await engineCall(carol.jar, "GET", `sso/link/callback${loc4.search}`)
+      expect(ssoOfRedirect(cb4)).toBe("email_domain_mismatch")
+      expect(await snapshot()).toEqual(beforeMismatch)
+    } finally {
+      idp.close()
+    }
+  })
+
+  test("f sso sign-in by domain: unknown, unverified and staff-domain addresses refuse without redirect, and JIT creates no user", async () => {
+    const idp = await stubIdp()
+    const orgV = await mkOrg("signv")
+    const cV = await seedConnection(orgV.id, { config: idp.currentConfig(), domain: `verified-${hex()}.example`, domainVerified: true })
+    const orgU = await mkOrg("signu")
+    const cU = await seedConnection(orgU.id, { config: idp.currentConfig(), domain: `pending-${hex()}.example`, domainVerified: false })
+    const staffDomain = `staff-${hex()}.example`
+    const port = await freePort()
+    const srv = await spawnAlt(port, { SSO_EMAIL_DOMAINS: staffDomain, TRUSTED_ORIGINS: `${env.TRUSTED_ORIGINS},${idp.base}` })
+    try {
+      reqBase = `http://127.0.0.1:${port}`
+      const signInSso = async (email: string) => {
+        const jar: Jar = {}
+        const r = await readResp(await authPost("/sign-in/sso", { email, callbackURL: "/account/security" }, jar))
+        return { r, jar }
+      }
+      const sessionsBefore = Number((await q(`select count(*)::int n from session`))[0]!.n)
+      const unknownEmail = `nobody-${hex()}@unclaimed-${hex()}.example`
+      const unknown = await signInSso(unknownEmail)
+      expect([unknown.r.status, unknown.r.location, unknown.r.body?.url]).toEqual([404, null, undefined])
+      const pendingEmail = `pending-${hex()}@${cU.domain}`
+      const pending = await signInSso(pendingEmail)
+      expect([pending.r.status, pending.r.location, pending.r.body?.url]).toEqual([401, null, undefined])
+      const staffEmail = `staff-${hex()}@${staffDomain}`
+      const staff = await signInSso(staffEmail)
+      expect([staff.r.status, staff.r.location, staff.r.body?.url]).toEqual([404, null, undefined])
+      const jitEmail = `new-${hex()}@${cV.domain}`
+      const jitSub = `jit-${hex()}`
+      idp.setClaims({ sub: jitSub, email: jitEmail, emailVerified: true, name: "New Person" })
+      const jit = await signInSso(jitEmail)
+      expect([jit.r.status, jit.r.body?.redirect]).toEqual([200, true])
+      const authzUrl = new URL(jit.r.body.url as string)
+      expect(`${authzUrl.origin}${authzUrl.pathname}`).toBe(`${idp.base}/authorize`)
+      const idpRes = await fetch(authzUrl, { redirect: "manual" })
+      expect(idpRes.status).toBe(302)
+      const loc = new URL(idpRes.headers.get("location")!)
+      expect(loc.pathname).toContain(`/sso/callback/${cV.providerId}`)
+      const cb = await readResp(await req(host, `${loc.pathname}${loc.search}`, { jar: jit.jar, headers: { accept: "text/html", "sec-fetch-mode": "navigate" } }))
+      expect(cb.status).toBe(302)
+      const dest = new URL(cb.location!, ORIGIN)
+      // Without errorCallbackURL the plugin sends errors to its own /api/auth/error (BA default); the app passes
+      // errorCallbackURL in real flows.
+      expect([dest.origin, dest.pathname, dest.searchParams.get("error")]).toEqual([ORIGIN, "/api/auth/error", "account_not_linked"])
+      expect(await q(`select 1 from "user" where email=$1`, [jitEmail])).toEqual([])
+      expect(await q(`select 1 from account where "providerId"=$1 and "accountId"=$2`, [cV.providerId, jitSub])).toEqual([])
+      expect(await q(`select 1 from "user" where email=any($1::text[])`, [[unknownEmail, pendingEmail, staffEmail]])).toEqual([])
+      expect(Number((await q(`select count(*)::int n from session`))[0]!.n)).toBe(sessionsBefore)
+    } finally {
+      reqBase = BASE
+      await stopServer(srv)
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso sign-in through a link: a session made through the connection stays valid after the connection is deleted", async () => {
+    const idp = await stubIdp()
+    const org = await mkOrg("sess")
+    const mgr = await mkManager(org, "sess")
+    const c = await seedConnection(org.id, { config: idp.currentConfig(), domain: `sess-${hex()}.example`, domainVerified: true })
+    const email = `linked-${hex()}@${c.domain}`
+    const uid = await cli("user", email, "SSO Linked")
+    const sub = `sub-${hex()}`
+    await seedLink(c.providerId, sub, uid)
+    idp.setClaims({ sub, email, emailVerified: true, name: "Linked User" })
+    const port = await freePort()
+    const srv = await spawnAlt(port, { TRUSTED_ORIGINS: `${env.TRUSTED_ORIGINS},${idp.base}` })
+    try {
+      reqBase = `http://127.0.0.1:${port}`
+      const jar: Jar = {}
+      const started = await readResp(await authPost("/sign-in/sso", { email, callbackURL: "/account/security" }, jar))
+      expect([started.status, started.body?.redirect]).toEqual([200, true])
+      const authzUrl = new URL(started.body.url as string)
+      const idpRes = await fetch(authzUrl, { redirect: "manual" })
+      expect(idpRes.status).toBe(302)
+      const loc = new URL(idpRes.headers.get("location")!)
+      const ssoEvents = async () => Number((await q(`select count(*)::int n from audit_event where tbl='ssoProvider'`))[0]!.n)
+      const ssoChanges = async () => Number((await q(`select count(*)::int n from acl_change where kind='ssoProvider'`))[0]!.n)
+      const [evBefore, chBefore] = [await ssoEvents(), await ssoChanges()]
+      const cb = await readResp(await req(host, `${loc.pathname}${loc.search}`, { jar, headers: { accept: "text/html", "sec-fetch-mode": "navigate" } }))
+      expect(cb.status).toBe(302)
+      const dest = new URL(cb.location!, ORIGIN)
+      expect([dest.origin, dest.pathname, dest.searchParams.get("error")]).toEqual([ORIGIN, "/account/security", null])
+      expect(await ssoEvents()).toBe(evBefore)
+      expect(await ssoChanges()).toBe(chBefore)
+      const rows = await q(`select id from session where "userId"=$1`, [uid])
+      expect(rows.length).toBeGreaterThan(0)
+      const sessionId = rows[0]!.id as string
+      reqBase = BASE
+      const gs = await req(host, "/api/auth/get-session", { jar })
+      expect([gs.status, ((await gs.json()) as any)?.user?.id]).toEqual([200, uid])
+      const proof = await mgr.su.next()
+      const del = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}/delete`, { confirm: org.name, ...proof })
+      expect([del.status, del.body]).toEqual([200, { ok: true, links: 1 }])
+      expect(await q(`select 1 from account where "providerId"=$1`, [c.providerId])).toEqual([])
+      expect(await q(`select 1 from "user" where id=$1`, [uid])).toHaveLength(1)
+      expect(await q(`select 1 from session where id=$1`, [sessionId])).toHaveLength(1)
+      const still = await req(host, "/api/auth/get-session", { jar })
+      expect([still.status, ((await still.json()) as any)?.user?.id]).toEqual([200, uid])
+      const deletedAudit = (await q(`select actor, detail from acl_audit where what='sso.connection.deleted' and detail->>'providerId'=$1`, [c.providerId]))[0]!
+      expect([deletedAudit.actor, deletedAudit.detail.links]).toEqual([`user:${mgr.uid}`, [uid]])
+    } finally {
+      reqBase = BASE
+      await stopServer(srv)
+      await mgr.su.cleanup()
+      idp.close()
+    }
+  }, 120_000)
+
+  test("f sso DB invariants: an unattributed connection change refuses, a no-op update is silent, attributed changes carry actor and operation, and unique indexes reject duplicate org and domain", async () => {
+    const org = await mkOrg("db")
+    const org2 = await mkOrg("db2")
+    const c = await seedConnection(org.id, { domain: `db-${hex()}.example` })
+    const before = await snapshot()
+    await expect(db.query(`update "ssoProvider" set domain=$2 where "providerId"=$1`, [c.providerId, "changed.example"]))
+      .rejects.toThrow(/unattributed write to ssoProvider/)
+    expect(await snapshot()).toEqual(before)
+    const noop = await db.query(`update "ssoProvider" set "providerId"="providerId" where "providerId"=$1`, [c.providerId])
+    expect(noop.rowCount).toBe(1)
+    expect(await snapshot()).toEqual(before)
+    const newDomain = `attributed-${hex()}.example`
+    const client = await db.connect()
+    try {
+      await client.query("begin")
+      await client.query("select set_config('noov.actor','user:attr-1',true), set_config('noov.op','test:attributed',true)")
+      await client.query(`update "ssoProvider" set domain=$2 where "providerId"=$1`, [c.providerId, newDomain])
+      await client.query("commit")
+    } catch (e) { await client.query("rollback").catch(() => {}); throw e } finally { client.release() }
+    const { after, audits, events, changes } = await diffAfter(before)
+    expect(after.providers.find((row) => row.providerId === c.providerId)!.domain).toBe(newDomain)
+    expect(audits).toEqual([])
+    const attributed = events.find((e) => e.tbl === "ssoProvider" && e.op === "UPDATE")
+    expect(attributed).toMatchObject({ actor: "user:attr-1", operation: "test:attributed", row_id: c.id })
+    expect(changes.some((ch) => ch.kind === "ssoProvider")).toBe(true)
+    await expect(qa(`insert into "ssoProvider" (id, issuer, "oidcConfig", "providerId", "organizationId", domain, "domainVerified") values ($1,$2,$3,$4,$5,$6,false)`,
+      [randomUUID(), "https://dup.example", "{}", `sso-${hex()}`, org.id, `dup-${hex()}.example`])).rejects.toThrow(/sso_provider_one_per_org/)
+    await expect(qa(`insert into "ssoProvider" (id, issuer, "oidcConfig", "providerId", "organizationId", domain, "domainVerified") values ($1,$2,$3,$4,$5,$6,false)`,
+      [randomUUID(), "https://dup.example", "{}", `sso-${hex()}`, org2.id, newDomain.toUpperCase()])).rejects.toThrow(/sso_provider_one_per_domain/)
+  })
+})
+
+describe("f elevation: owner and platform-role elevation requests (AUTH-47, Decision 4c)", () => {
+  const tag = randomBytes(4).toString("hex")
+  const host = new URL(ORIGIN).host
+  const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+  const emailOf = (name: string) => `f-elev-${tag}-${name}@noov.test`
+  const createdUsers = new Set<string>()
+  let pin = ""
+  let savedMembers: { id: string; organizationId: string; userId: string; role: string; createdAt: string }[] = []
+  let ceiling: { resource: string; action: string }[] = []
+  const ceilingJson = (rows: { resource: string; action: string }[]) => {
+    const table: Record<string, string[]> = {}
+    for (const row of rows) (table[row.resource] ??= []).push(row.action)
+    return JSON.stringify(table)
+  }
+  const setCeiling = async (table: Record<string, string[]>) => cli("ceiling", "noovoleum", JSON.stringify(table))
+  // Decision 1(a): the default deployment ceiling is the owner's full org ceiling (which carries the elevation caps);
+  // these proofs start with a narrower ceiling that still covers the surface, so a widening is visible.
+  const SURFACE = { "auth:platform": ["read"], "auth:platform.staff": ["manage"], "auth:remote.elevation": ["request", "decide"] }
+
+  type Actor = { id: string; email: string; jar: Jar; next?: () => Promise<{ method: "totp"; code: string }> }
+  const engineCall = (jar: Jar, method: string, route: string, body?: unknown) => req(host, `/v1/engine/${route}`, {
+    jar, method, headers: method === "GET" ? { accept: "application/json" } : { ...json(0), origin: ORIGIN },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  const call = async (r: Response) => {
+    const text = await r.text(); let body: any = null
+    try { body = JSON.parse(text) } catch {}
+    return { status: r.status, body, code: body?.code as string | undefined }
+  }
+  const mkSubject = async (name: string) => {
+    const id = await cli("user", emailOf(name), `Elev ${name}`)
+    createdUsers.add(id)
+    return id
+  }
+  const mkActor = async (name: string, role?: string): Promise<Actor> => {
+    const email = emailOf(name)
+    const id = await cli("user", email, `Elev ${name}`)
+    createdUsers.add(id)
+    if (role) await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), pin, id, role])
+    const jar = await signIn(host, email)
+    return { id, email, jar }
+  }
+  const mkOwner = async (name: string, usable = true): Promise<Actor> => {
+    const base = await mkActor(name)
+    const factor = usable ? await enrollStepUp(host, base.jar, base.id) : undefined
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, base.id])
+    return { ...base, next: factor?.next }
+  }
+  const dropMember = (uid: string) => qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, uid])
+  const dropRequest = (id: string) => qaRepair(`delete from elevation_request where id=$1`, [id])
+  const roleOf = async (uid: string) => (await q<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [pin, uid]))[0]?.role ?? null
+  const owners = async () => (await q<{ owners: number; usable: number }>(`select owners,usable from noov_count_platform_owners($1)`, [pin]))[0]!
+  const eventIds = async () => new Set((await q<{ event_id: string }>(`select event_id from event_outbox`)).map((row) => row.event_id))
+  const eventsSince = (before: Set<string>) => q<{ class: string; type: string; subject: string; data: any }>(
+    `select class,type,subject,data from event_outbox where not (event_id = any($1::uuid[])) order by at, event_id`, [[...before]])
+  const auditMax = async () => (await q<{ id: string }>(`select coalesce(max(id),0)::bigint::text id from acl_audit`))[0]!.id
+  const auditSince = (max: string) => q<{ what: string; actor: string; detail: any }>(
+    `select what,actor,detail from acl_audit where id > $1::bigint order by id`, [max])
+  const attemptRows = (uid: string) => q(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${uid}`])
+  const resetStepUp = (uid: string) => qa(`delete from verification where identifier=$1`, [`noov:step-up-attempt:${uid}`])
+  const createReq = (actor: Actor, subject: string, roles: string[], proof: unknown = { method: "totp", code: "000000" }) =>
+    engineCall(actor.jar, "POST", "elevation-requests", { user_id: subject, roles, ...(proof as object) }).then(call)
+  const approveReq = (actor: Actor, id: string, proof: unknown = { method: "totp", code: "000000" }) =>
+    engineCall(actor.jar, "POST", `elevation-requests/${id}/approve`, proof).then(call)
+  const denyReq = (actor: Actor, id: string) => engineCall(actor.jar, "POST", `elevation-requests/${id}/deny`, {}).then(call)
+  const cancelReq = (actor: Actor, id: string) => engineCall(actor.jar, "POST", `elevation-requests/${id}/cancel`, {}).then(call)
+  const runtimeTx = async <A>(f: (c: pg.PoolClient) => Promise<A>): Promise<A> => {
+    const c = await app.connect()
+    try {
+      await c.query("begin")
+      const result = await f(c)
+      await c.query("commit")
+      return result
+    } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+  }
+  const runtimeActor = (c: pg.PoolClient, actor: string) => c.query(`select set_config('noov.actor',$1,true)`, [actor])
+  const runtimeInsert = (actor: string, requester: string, subject: string, roles = ["platform_support"]) => runtimeTx(async (c) => {
+    await runtimeActor(c, `user:${actor}`)
+    const r = await c.query(`insert into elevation_request(id,subject_id,requester_id,roles) values($1,$2,$3,$4::text[])
+      returning id,status,decision_deadline,created_at,self_approved`, [randomUUID(), subject, requester, roles])
+    return r.rows[0] as { id: string; status: string; decision_deadline: string; created_at: string; self_approved: boolean | null }
+  })
+  const detect = async () => {
+    const { runDetectionsOnce } = await import("../server/" + "detections.ts") as any
+    return await runDetectionsOnce(app, { sinks: [] as string[], secret: env.BETTER_AUTH_SECRET })
+  }
+  const expirePass = async () => {
+    const { expireElevationRequestsOnce } = await import("../server/" + "elevation-requests.ts") as any
+    return await expireElevationRequestsOnce(app) as number
+  }
+  let ownerA: Actor, ownerB: Actor
+
+  beforeAll(async () => {
+    pin = await ORG("noovoleum")
+    ceiling = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    savedMembers = await q(`select id,"organizationId","userId",role,"createdAt" from member where "organizationId"=$1`, [pin])
+    await qaRepair(`delete from member where "organizationId"=$1`, [pin])
+    ownerA = await mkOwner("owner-a")
+    ownerB = await mkOwner("owner-b")
+    await setCeiling(SURFACE)
+  }, 120_000)
+
+  afterAll(async () => {
+    const errors: unknown[] = []
+    const attempt = async (fn: () => Promise<unknown>) => { try { await fn() } catch (e) { errors.push(e) } }
+    for (const id of createdUsers) {
+      await attempt(() => qaRepair(`delete from elevation_request where subject_id=$1 or requester_id=$1 or decided_by=$1 or closed_by=$1`, [id]))
+      await attempt(() => qaRepair(`delete from member where "userId"=$1`, [id]))
+      await attempt(() => qaRepair(`delete from "twoFactor" where "userId"=$1`, [id]))
+      await attempt(() => qaRepair(`delete from passkey where "userId"=$1`, [id]))
+      await attempt(() => qaRepair(`delete from account where "userId"=$1`, [id]))
+      await attempt(() => qaRepair(`delete from session where "userId"=$1`, [id]))
+      await attempt(() => qaRepair(`delete from "user" where id=$1`, [id]))
+    }
+    await attempt(() => setCeiling(ceiling.reduce<Record<string, string[]>>((m, r) => { (m[r.resource] ??= []).push(r.action); return m }, {})))
+    for (const row of savedMembers) {
+      await attempt(() => qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`,
+        [row.id, row.organizationId, row.userId, row.role, row.createdAt]))
+    }
+    await app.end().catch(() => {})
+    if (errors.length) throw new AggregateError(errors, "f elevation teardown failed")
+  }, 60_000)
+
+  test("the elevation catalog seed and the shared usability predicate are present", async () => {
+    expect(await q(`select 1 from acl_app where app='elevation'`)).toEqual([])
+    expect((await q<{ resource: string; action: string }>(`select resource,action from acl_permission where app='auth' and resource='auth:remote.elevation' order by action`)).map((r) => `${r.resource}:${r.action}`))
+      .toEqual(["auth:remote.elevation:decide", "auth:remote.elevation:request"])
+    expect(await q(`select 1 from pg_proc where proname in ('noov_user_usable','noov_elevation_request_guard') order by proname`)).toHaveLength(2)
+    const me = await (await req(host, "/v1/me", { jar: ownerA.jar, headers: { accept: "application/json" } })).json() as any
+    expect(me).toMatchObject({ elevationRequest: true, elevationDecide: true })
+  })
+
+  test("gates refuse without their capability; a stale ceiling refuses the write routes until widened, and widening raises the alert", async () => {
+    const plain = await mkActor("plain")
+    const auditor = await mkActor("auditor", "platform_auditor")
+    const admin = await mkActor("admin", "platform_admin")
+    try {
+      // No session: 401. A user with no platform role: 403 on every elevation route.
+      expect((await req(host, "/v1/engine/elevation-requests", { headers: { accept: "application/json" } }).then(call)).status).toBe(401)
+      expect((await engineCall(plain.jar, "GET", "elevation-requests").then(call)).status).toBe(403)
+      expect((await createReq(plain, await mkSubject("plain-subject"), ["platform_support"])).status).toBe(403)
+      expect((await approveReq(plain, "no-such-id")).status).toBe(403)
+      expect((await denyReq(plain, "no-such-id")).status).toBe(403)
+      // A platform_auditor holds auth:platform:read, so the list is 200 but every decision or request is 403.
+      expect((await engineCall(auditor.jar, "GET", "elevation-requests").then(call)).status).toBe(200)
+      expect((await createReq(auditor, await mkSubject("auditor-subject"), ["platform_support"])).status).toBe(403)
+      expect((await approveReq(auditor, "no-such-id")).status).toBe(403)
+      expect((await denyReq(auditor, "no-such-id")).status).toBe(403)
+      // A platform_admin is not a default holder of the request capability (Decision 1a).
+      expect((await createReq(admin, await mkSubject("admin-subject"), ["platform_owner"])).status).toBe(403)
+
+      // Stale ceiling: no elevation capabilities — writes are refused, the list still reads.
+      await setCeiling({ "auth:platform": ["read"] })
+      const staleSubject = await mkSubject("stale-subject")
+      expect((await createReq(ownerA, staleSubject, ["platform_support"])).status === 403).toBe(true)
+      expect((await engineCall(ownerA.jar, "GET", "elevation-requests").then(call)).status).toBe(200)
+      const staleRow = await createReq(ownerA, staleSubject, ["platform_support"])
+      expect([staleRow.status, staleRow.code]).toEqual([403, "forbidden"])
+      expect([(await approveReq(ownerB, "no-such-id")).code]).toEqual(["forbidden"])
+      expect([(await denyReq(ownerB, "no-such-id")).code]).toEqual(["forbidden"])
+      // Widen the ceiling: the caps become available and the detection notices the widening with both strings. The
+      // baseline is the deployment's pre-window ceiling, planted as a backdated event so this widening is net-new
+      // whatever earlier tests left behind; only events after this snapshot count (no beforeAll widening can satisfy it).
+      await qa(`insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data)
+        values($1,null,clock_timestamp()-interval '601 seconds','audit','org.ceiling.updated',1,$2,1,'{}',$3::jsonb)`,
+        [randomUUID(), `org:${pin}`, JSON.stringify({ org_id: pin, permissions: { "auth:platform": ["read"] } })])
+      const beforeWiden = await eventIds()
+      await setCeiling(SURFACE)
+      await detect()
+      const alerts = (await eventsSince(beforeWiden)).filter((e) => e.type === "security.alert"
+        && e.data?.detection === "ceiling_widened" && e.data?.org_id === pin)
+      expect(alerts.some((row) => row.data.added.includes("auth:remote.elevation:request") && row.data.added.includes("auth:remote.elevation:decide"))).toBe(true)
+    } finally {
+      await dropRequest("no-such-id").catch(() => {})
+      await dropMember(plain.id); await dropMember(auditor.id); await dropMember(admin.id)
+      await setCeiling(SURFACE)
+    }
+  }, 180_000)
+
+  test("a non-owner cannot request an owner addition and a duration is refused under Decision 4(c)", async () => {
+    const admin = await mkActor("add-admin", "platform_admin")
+    const subject = await mkSubject("add-subject")
+    try {
+      expect((await createReq(admin, subject, ["platform_owner"])).status).toBe(403)
+      expect([(await createReq(ownerA, subject, ["platform_support"], { minutes: 30, method: "totp", code: "000000" })).status,
+        (await createReq(ownerA, subject, ["platform_support"], { minutes: 30, method: "totp", code: "000000" })).code]).toEqual([400, "invalid_request"])
+      expect(await approveReq(ownerA, "no-such-id")).toMatchObject({ status: 404, code: "not_found" })
+      expect(Array.isArray((await (await engineCall(ownerA.jar, "GET", "elevation-requests", undefined)).json() as any).items)).toBe(true)
+    } finally { await dropMember(admin.id) }
+  }, 60_000)
+
+  test("owner addition with two owners: request and approve both write one audit-class event and member gains platform_owner", async () => {
+    expect((await owners()).owners).toBe(2)
+    const subject = await mkSubject("owner-add")
+    let id = ""
+    try {
+      const beforeCreate = await eventIds(), audit0 = await auditMax()
+      const code = await ownerA.next!()
+      const created = await createReq(ownerA, subject, ["platform_owner"], code)
+      expect(created.status).toBe(201)
+      id = created.body.id
+      expect(typeof id).toBe("string")
+      const [row] = await q<any>(`select *, (decision_deadline - created_at) = interval '24 hours' twenty_four from elevation_request where id=$1`, [id])
+      expect(row).toMatchObject({ subject_id: subject, requester_id: ownerA.id, roles: ["platform_owner"], status: "pending", decided_by: null, decided_at: null, self_approved: null, closed_by: null, closed_at: null, twenty_four: true })
+      const createdAudit = (await eventsSince(beforeCreate)).filter((e) => e.class === "audit")
+      expect(createdAudit).toHaveLength(1)
+      expect(createdAudit[0]).toMatchObject({ type: "platform.elevation.requested", subject: `org:${pin}` })
+      expect(Object.keys(createdAudit[0]!.data).sort()).toEqual(["audit_event_id", "decision_deadline", "org_id", "request_id", "roles", "user_id"])
+      expect(typeof createdAudit[0]!.data.audit_event_id).toBe("number") // the audited row change's audit_event id rides on the semantic row
+      expect(createdAudit[0]!.data).toMatchObject({ request_id: id, org_id: pin, user_id: subject, roles: ["platform_owner"] })
+      expect(new Date(createdAudit[0]!.data.decision_deadline).getTime()).toBe(new Date(row.decision_deadline).getTime())
+      const requestAudit = await auditSince(audit0)
+      expect(requestAudit.map((a) => a.what)).toEqual(["platform.elevation.requested"])
+      expect(requestAudit[0]).toMatchObject({ actor: `user:${ownerA.id}` })
+      expect(requestAudit[0]!.detail).toMatchObject({ requestId: id, orgId: pin, userId: subject, roles: ["platform_owner"] })
+
+      const beforeApprove = await eventIds(), audit1 = await auditMax()
+      const approved = await approveReq(ownerB, id, await ownerB.next!())
+      expect(approved.status).toBe(200)
+      const [after] = await q<any>(`select * from elevation_request where id=$1`, [id])
+      expect(after).toMatchObject({ status: "approved", decided_by: ownerB.id, self_approved: false })
+      expect(after.decided_at).not.toBeNull()
+      expect(await roleOf(subject)).toBe("platform_owner")
+      expect((await owners()).owners).toBe(3)
+      const approveAudit = (await eventsSince(beforeApprove)).filter((e) => e.class === "audit")
+      expect(approveAudit).toHaveLength(1)
+      expect(approveAudit[0]).toMatchObject({ type: "platform.elevation.approved", subject: `org:${pin}` })
+      expect(approveAudit[0]!.data).toMatchObject({ request_id: id, org_id: pin, user_id: subject, roles: ["platform_owner"], previous_roles: [] })
+      expect(approveAudit[0]!.data).not.toHaveProperty("requester_id")
+      const allApprovalTypes = (await eventsSince(beforeApprove)).map((e) => e.type)
+      expect(allApprovalTypes).toContain("platform.elevation.approved")
+      expect(allApprovalTypes).not.toContain("platform.staff.roles_updated")
+      expect(allApprovalTypes).not.toContain("audit.member.update")
+      const approveAudits = await auditSince(audit1)
+      expect(approveAudits.map((a) => a.what)).toEqual(["platform.elevation.approved"])
+      expect(approveAudits[0]).toMatchObject({ actor: `user:${ownerB.id}` })
+      expect(approveAudits[0]!.detail).toMatchObject({ requestId: id, orgId: pin, userId: subject, roles: ["platform_owner"], previousRoles: [] })
+      // The grant raises the existing platform_role_granted alert from the elevation event type.
+      await detect()
+      const alerts = await q<{ data: any }>(`select data from event_outbox where type='security.alert' and data->>'detection'='platform_role_granted' and data->>'user_id'=$1`, [subject])
+      expect(alerts.some((a) => a.data.added?.includes("platform_owner"))).toBe(true)
+    } finally {
+      await dropMember(subject)
+    }
+  }, 120_000)
+
+  test("self-approval of a role grant is labelled: self_approved true, self_approved event, runtime tamper refused", async () => {
+    let id = ""
+    try {
+      const created = await createReq(ownerA, ownerA.id, ["platform_support"], await ownerA.next!())
+      expect(created.status).toBe(201)
+      id = created.body.id
+      const beforeApprove = await eventIds()
+      expect((await approveReq(ownerA, id, await ownerA.next!())).status).toBe(200)
+      const [row] = await q<any>(`select * from elevation_request where id=$1`, [id])
+      expect(row).toMatchObject({ status: "approved", decided_by: ownerA.id, self_approved: true })
+      expect(await roleOf(ownerA.id)).toBe("platform_owner,platform_support")
+      const audit = (await eventsSince(beforeApprove)).filter((e) => e.class === "audit")
+      expect(audit).toHaveLength(1)
+      expect(audit[0]).toMatchObject({ type: "platform.elevation.self_approved", subject: `org:${pin}` })
+      expect(audit[0]!.data).toMatchObject({ request_id: id, org_id: pin, user_id: ownerA.id, roles: ["platform_support"], previous_roles: ["platform_owner"] })
+      // As the runtime role, clearing the flag on a closed row raises.
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`update elevation_request set self_approved=false where id=$1`, [id])
+      })).rejects.toThrow(/elevation request is closed/)
+      expect((await q<{ self_approved: boolean }>(`select self_approved from elevation_request where id=$1`, [id]))[0]!.self_approved).toBe(true)
+    } finally {
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerA.id])
+    }
+  }, 120_000)
+
+  test("an owner addition cannot be self-approved: 409 second_owner_required comes from the pre-check before step-up", async () => {
+    const subject = await mkSubject("owner-self")
+    const other = await mkSubject("owner-self-other")
+    let id = "", second = ""
+    try {
+      expect((await createReq(ownerB, subject, ["platform_owner"], await ownerB.next!())).status).toBe(201)
+      id = (await q<{ id: string }>(`select id from elevation_request where subject_id=$1 and status='pending'`, [subject]))[0]!.id
+      const attempts = await attemptRows(ownerB.id)
+      const code = await ownerB.next!()
+      const refused = await approveReq(ownerB, id, code)
+      expect([refused.status, refused.code]).toEqual([409, "second_owner_required"])
+      expect(await attemptRows(ownerB.id)).toEqual(attempts)
+      expect(await roleOf(subject)).toBeNull()
+      expect((await q(`select status from elevation_request where id=$1`, [id]))[0]!.status).toBe("pending")
+      // The same code is unspent: it raises a new request for another subject.
+      const created = await createReq(ownerB, other, ["platform_support"], code)
+      expect(created.status).toBe(201)
+      second = created.body.id
+      await cancelReq(ownerB, second)
+    } finally {
+      if (id) await cancelReq(ownerB, id)
+      if (second) await dropRequest(second)
+      if (id) await dropRequest(id)
+    }
+  }, 120_000)
+
+  test("an owner addition whose only second owner is unusable gets 409 second_owner_required at pre-check", async () => {
+    const ownerC = await mkOwner("owner-unusable", false)
+    const subject = await mkSubject("owner-unusable-subject")
+    let id = ""
+    try {
+      expect((await owners()).owners).toBe(3)
+      expect((await owners()).usable).toBe(2)
+      const created = await createReq(ownerA, subject, ["platform_owner"], await ownerA.next!())
+      expect(created.status).toBe(201)
+      id = created.body.id
+      const refused = await approveReq(ownerC, id, { method: "totp", code: "000000" })
+      expect([refused.status, refused.code]).toEqual([409, "second_owner_required"])
+      expect(await roleOf(subject)).toBeNull()
+    } finally {
+      if (id) await cancelReq(ownerA, id)
+      if (id) await dropRequest(id)
+      await dropMember(ownerC.id)
+    }
+  }, 120_000)
+
+  test("deny and cancel each write one audit row; approve after denial or cancellation is request_closed; cancel by anyone else is 403", async () => {
+    const d1 = await mkSubject("deny-subject")
+    const c1 = await mkSubject("cancel-subject")
+    const c2 = await mkSubject("cancel-other-subject")
+    let r1 = "", r2 = "", r3 = ""
+    const stranger = await mkActor("cancel-stranger")
+    try {
+      const create1 = await createReq(ownerA, d1, ["platform_support"], await ownerA.next!())
+      expect(create1.status).toBe(201); r1 = create1.body.id
+      const beforeDeny = await eventIds(), audit1 = await auditMax()
+      expect((await denyReq(ownerB, r1)).status).toBe(200)
+      const denyRows = (await eventsSince(beforeDeny)).filter((e) => e.class === "audit")
+      expect(denyRows).toHaveLength(1)
+      expect(denyRows[0]).toMatchObject({ type: "platform.elevation.denied", subject: `org:${pin}` })
+      expect(denyRows[0]!.data).toMatchObject({ request_id: r1, org_id: pin, user_id: d1, roles: ["platform_support"] })
+      const denyAudits = await auditSince(audit1)
+      expect(denyAudits.map((a) => a.what)).toEqual(["platform.elevation.denied"])
+      expect(denyAudits[0]).toMatchObject({ actor: `user:${ownerB.id}` })
+      const [denied] = await q<any>(`select * from elevation_request where id=$1`, [r1])
+      expect(denied).toMatchObject({ status: "denied", decided_by: ownerB.id, self_approved: null, closed_by: null, closed_at: null })
+      expect([(await approveReq(ownerB, r1)).status, (await approveReq(ownerB, r1)).code]).toEqual([409, "request_closed"])
+      expect((await denyReq(ownerB, r1)).status).toBe(409)
+
+      const create2 = await createReq(ownerA, c1, ["platform_support"], await ownerA.next!())
+      expect(create2.status).toBe(201); r2 = create2.body.id
+      const beforeCancel = await eventIds(), audit2 = await auditMax()
+      expect((await cancelReq(ownerA, r2)).status).toBe(200)
+      const cancelRows = (await eventsSince(beforeCancel)).filter((e) => e.class === "audit")
+      expect(cancelRows).toHaveLength(1)
+      expect(cancelRows[0]).toMatchObject({ type: "platform.elevation.cancelled", subject: `org:${pin}` })
+      expect(cancelRows[0]!.data).toMatchObject({ request_id: r2, org_id: pin, user_id: c1, roles: ["platform_support"] })
+      const cancelAudits = await auditSince(audit2)
+      expect(cancelAudits.map((a) => a.what)).toEqual(["platform.elevation.cancelled"])
+      expect(cancelAudits[0]).toMatchObject({ actor: `user:${ownerA.id}` })
+      const [cancelled] = await q<any>(`select * from elevation_request where id=$1`, [r2])
+      expect(cancelled).toMatchObject({ status: "cancelled", closed_by: ownerA.id, decided_by: null, self_approved: null })
+      expect(cancelled.closed_at).not.toBeNull()
+      expect((await approveReq(ownerB, r2)).code).toBe("request_closed")
+      expect([(await cancelReq(ownerB, r2)).status, (await cancelReq(ownerB, r2)).code]).toEqual([403, "forbidden"])
+
+      const create3 = await createReq(ownerA, c2, ["platform_support"], await ownerA.next!())
+      expect(create3.status).toBe(201); r3 = create3.body.id
+      expect([(await cancelReq(ownerB, r3)).status, (await cancelReq(ownerB, r3)).code]).toEqual([403, "forbidden"])
+      expect([(await cancelReq(stranger, r3)).status, (await cancelReq(stranger, r3)).code]).toEqual([403, "forbidden"])
+      expect((await q(`select status from elevation_request where id=$1`, [r3]))[0]!.status).toBe("pending")
+      expect((await cancelReq(ownerA, r3)).status).toBe(200)
+    } finally {
+      await dropMember(stranger.id)
+    }
+  }, 180_000)
+
+  test("two deciders approving at once: one 200, one 409 request_closed, one member write and one event", async () => {
+    await resetStepUp(ownerA.id); await resetStepUp(ownerB.id)
+    const subject = await mkSubject("double-approve")
+    let id = ""
+    try {
+      const created = await createReq(ownerA, subject, ["platform_admin"], await ownerA.next!())
+      expect(created.status).toBe(201); id = created.body.id
+      const before = await eventIds()
+      const [codeA, codeB] = await Promise.all([ownerA.next!(), ownerB.next!()])
+      const [ra, rb] = await Promise.all([approveReq(ownerA, id, codeA), approveReq(ownerB, id, codeB)])
+      expect([ra.status, rb.status].sort()).toEqual([200, 409])
+      const loser = ra.status === 409 ? ra : rb
+      expect(loser.code).toBe("request_closed")
+      expect(await roleOf(subject)).toBe("platform_admin")
+      const approvalEvents = (await eventsSince(before)).filter((e) => e.class === "audit" && e.type.startsWith("platform.elevation."))
+      expect(approvalEvents).toHaveLength(1)
+      const [row] = await q<any>(`select * from elevation_request where id=$1`, [id])
+      const expectedType = row.self_approved ? "platform.elevation.self_approved" : "platform.elevation.approved"
+      expect(approvalEvents[0]!.type).toBe(expectedType)
+      expect(row.decided_by === ownerA.id).toBe(row.self_approved)
+    } finally { await dropMember(subject) }
+  }, 120_000)
+
+  test("a spent step-up code is refused as step_up_replayed on a second request", async () => {
+    const s1 = await mkSubject("replay-1")
+    const s2 = await mkSubject("replay-2")
+    let r1 = "", r2 = ""
+    try {
+      const create1 = await createReq(ownerA, s1, ["platform_support"], await ownerA.next!())
+      expect(create1.status).toBe(201); r1 = create1.body.id
+      const create2 = await createReq(ownerA, s2, ["platform_support"], await ownerA.next!())
+      expect(create2.status).toBe(201); r2 = create2.body.id
+      const spent = await ownerB.next!()
+      expect((await approveReq(ownerB, r1, spent)).status).toBe(200)
+      const replay = await approveReq(ownerB, r2, spent)
+      expect([replay.status, replay.code]).toEqual([409, "step_up_replayed"])
+      expect(await roleOf(s2)).toBeNull()
+      expect((await q(`select status from elevation_request where id=$1`, [r2]))[0]!.status).toBe("pending")
+      expect((await cancelReq(ownerA, r2)).status).toBe(200)
+      await dropMember(s1)
+    } finally {
+      if (r1) await qaRepair(`delete from elevation_request where id=$1`, [r1])
+      if (r2) await qaRepair(`delete from elevation_request where id=$1`, [r2])
+    }
+  }, 120_000)
+
+  test("the owner cap is enforced at apply: the second owner addition is 409 owner_invariant and stays pending", async () => {
+    const x = await mkSubject("cap-x")
+    const y = await mkSubject("cap-y")
+    let rx = "", ry = ""
+    try {
+      expect((await owners()).owners).toBe(2)
+      const c1 = await createReq(ownerA, x, ["platform_owner"], await ownerA.next!())
+      const c2 = await createReq(ownerB, y, ["platform_owner"], await ownerB.next!())
+      expect([c1.status, c2.status]).toEqual([201, 201]); rx = c1.body.id; ry = c2.body.id
+      expect((await approveReq(ownerB, rx, await ownerB.next!())).status).toBe(200)
+      expect((await owners()).owners).toBe(3)
+      const failed = await approveReq(ownerA, ry, await ownerA.next!())
+      expect([failed.status, failed.code]).toEqual([409, "owner_invariant"])
+      expect(await roleOf(y)).toBeNull()
+      expect((await q(`select status from elevation_request where id=$1`, [ry]))[0]!.status).toBe("pending")
+      expect((await owners()).owners).toBe(3)
+      expect((await cancelReq(ownerB, ry)).status).toBe(200)
+    } finally {
+      await dropMember(x); await dropMember(y)
+      if (rx) await dropRequest(rx)
+      if (ry) await dropRequest(ry)
+    }
+  }, 120_000)
+
+  test("no_change is re-checked under the fence: a permanent grant while pending stays and approval gets 409 no_change", async () => {
+    await resetStepUp(ownerA.id); await resetStepUp(ownerB.id)
+    const subject = await mkSubject("no-change")
+    let id = ""
+    try {
+      const created = await createReq(ownerA, subject, ["platform_admin"], await ownerA.next!())
+      expect(created.status).toBe(201); id = created.body.id
+      const patched = await engineCall(ownerA.jar, "PATCH", `staff/${subject}`, { roles: ["platform_admin"], ...(await ownerA.next!()) }).then(call)
+      expect(patched.status).toBe(200)
+      expect(await roleOf(subject)).toBe("platform_admin")
+      const before = await eventIds()
+      const refused = await approveReq(ownerB, id, await ownerB.next!())
+      expect([refused.status, refused.code]).toEqual([409, "no_change"])
+      expect(await roleOf(subject)).toBe("platform_admin")
+      expect((await q(`select status from elevation_request where id=$1`, [id]))[0]!.status).toBe("pending")
+      expect((await eventsSince(before)).filter((e) => e.class === "audit")).toHaveLength(0)
+      expect((await cancelReq(ownerA, id)).status).toBe(200)
+    } finally {
+      await dropMember(subject)
+      if (id) await dropRequest(id)
+    }
+  }, 120_000)
+
+  test("separation_of_duties and an inactive subject are refused at request and at apply; requester loss is requester_ineligible", async () => {
+    await resetStepUp(ownerA.id); await resetStepUp(ownerB.id)
+    const sec = await mkActor("sod-sec", "platform_security")
+    const z = await mkSubject("sod-apply")
+    const w = await mkSubject("inactive-apply")
+    const i1 = await mkSubject("ineligible-1")
+    const i2 = await mkSubject("ineligible-2")
+    let rw = "", rz = "", ri1 = "", ri2 = ""
+    try {
+      // At request: owner A asks for an owner addition to a current security holder (owner + security would meet).
+      const sod = await createReq(ownerA, sec.id, ["platform_owner"])
+      expect([sod.status, sod.code]).toEqual([409, "separation_of_duties"])
+      // At request on the other side: owner A asks for security for itself while two owners exist.
+      const sodSelf = await createReq(ownerA, ownerA.id, ["platform_security"])
+      expect([sodSelf.status, sodSelf.code]).toEqual([409, "separation_of_duties"])
+
+      // Apply-time separation: a pending admin+security request while its subject becomes an owner.
+      const cz = await createReq(ownerA, z, ["platform_admin", "platform_security"], await ownerA.next!())
+      expect(cz.status).toBe(201); rz = cz.body.id
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, z])
+      const sodApply = await approveReq(ownerB, rz, await ownerB.next!())
+      expect([sodApply.status, sodApply.code]).toEqual([409, "separation_of_duties"])
+      expect((await q(`select status from elevation_request where id=$1`, [rz]))[0]!.status).toBe("pending")
+      await dropMember(z)
+      expect((await cancelReq(ownerA, rz)).status).toBe(200)
+
+      // An inactive subject at apply.
+      const cw = await createReq(ownerA, w, ["platform_support"], await ownerA.next!())
+      expect(cw.status).toBe(201); rw = cw.body.id
+      await qa(`update "user" set banned=true,"banExpires"=null where id=$1`, [w])
+      const inactive = await approveReq(ownerB, rw, await ownerB.next!())
+      expect([inactive.status, inactive.code]).toEqual([409, "inactive_user"])
+      expect((await q(`select status from elevation_request where id=$1`, [rw]))[0]!.status).toBe("pending")
+      await qa(`update "user" set banned=false where id=$1`, [w])
+      expect((await cancelReq(ownerA, rw)).status).toBe(200)
+
+      // Requester loses the request capability before approval.
+      const ci1 = await createReq(ownerA, i1, ["platform_admin"], await ownerA.next!())
+      expect(ci1.status).toBe(201); ri1 = ci1.body.id
+      await qa(`update member set role='platform_auditor' where "organizationId"=$1 and "userId"=$2`, [pin, ownerA.id])
+      const lostCap = await approveReq(ownerB, ri1, await ownerB.next!())
+      expect([lostCap.status, lostCap.code]).toEqual([409, "requester_ineligible"])
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerA.id])
+      expect((await cancelReq(ownerA, ri1)).status).toBe(200)
+
+      // Owner-addition requester loses ownership before approval.
+      const ci2 = await createReq(ownerA, i2, ["platform_owner"], await ownerA.next!())
+      expect(ci2.status).toBe(201); ri2 = ci2.body.id
+      await qa(`update member set role='platform_support' where "organizationId"=$1 and "userId"=$2`, [pin, ownerA.id])
+      const lostOwner = await approveReq(ownerB, ri2, await ownerB.next!())
+      expect([lostOwner.status, lostOwner.code]).toEqual([409, "requester_ineligible"])
+      expect((await q(`select status from elevation_request where id=$1`, [ri2]))[0]!.status).toBe("pending")
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerA.id])
+      expect((await cancelReq(ownerA, ri2)).status).toBe(200)
+    } finally {
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerA.id]).catch(() => {})
+      await dropMember(sec.id); await dropMember(z); await dropMember(w)
+      for (const id of [rw, rz, ri1, ri2]) if (id) await dropRequest(id)
+    }
+  }, 180_000)
+
+  test("expiry: a pending row past its deadline gets request_expired on approve and the pass marks it expired with one event", async () => {
+    const e1 = await mkSubject("expiry-1")
+    const e2 = await mkSubject("expiry-2")
+    let r1 = "", r2 = ""
+    try {
+      const c1 = await createReq(ownerA, e1, ["platform_support"], await ownerA.next!())
+      const c2 = await createReq(ownerA, e2, ["platform_support"], await ownerA.next!())
+      expect([c1.status, c2.status]).toEqual([201, 201]); r1 = c1.body.id; r2 = c2.body.id
+      await qa(`update elevation_request set decision_deadline=clock_timestamp() - interval '1 minute' where id = any($1::text[])`, [[r1, r2]])
+      const expired = await approveReq(ownerB, r1)
+      expect(expired.status).toBe(409)
+      expect(["request_expired", "request_closed"]).toContain(expired.code ?? "")
+      // The server's own expiry worker may already have closed the rows: the assertion is each row's final state and
+      // its single event, never the pass's own return count.
+      await expirePass()
+      for (const id of [r1, r2]) {
+        const [row] = await q<any>(`select * from elevation_request where id=$1`, [id])
+        expect(row).toMatchObject({ status: "expired", closed_by: "system:elevation", decided_by: null, self_approved: null })
+        expect(row.closed_at).not.toBeNull()
+      }
+      for (const id of [r1, r2]) {
+        const mine = await q<any>(`select type, subject, data from event_outbox
+          where type='platform.elevation.expired' and data->>'request_id'=$1`, [id])
+        expect(mine).toHaveLength(1)
+        expect(mine[0]).toMatchObject({ type: "platform.elevation.expired", subject: `org:${pin}` })
+        expect(mine[0]!.data).toMatchObject({ org_id: pin, user_id: id === r1 ? e1 : e2, roles: ["platform_support"] })
+      }
+      const audits = await q<{ actor: string }>(`select actor from acl_audit where what='platform.elevation.expired' and detail->>'requestId'=any($1::text[])`, [[r1, r2]])
+      expect(audits).toHaveLength(2)
+      expect(audits.every((a) => a.actor === "system:elevation")).toBe(true)
+      // A second pass finds nothing to do and writes nothing new.
+      const settled = await eventIds()
+      expect(await expirePass()).toBe(0)
+      expect((await eventsSince(settled)).filter((e) => e.data?.request_id === r1 || e.data?.request_id === r2)).toEqual([])
+    } finally {
+      for (const id of [r1, r2]) if (id) await dropRequest(id)
+    }
+  }, 120_000)
+
+  test("guard and grants: runtime role keeps INSERT/SELECT/UPDATE, loses DELETE/TRUNCATE, and both triggers refuse bad writes", async () => {
+    const subject = await mkSubject("guard-subject")
+    const rows: string[] = []
+    try {
+      const grants = (await q<any>(`select has_table_privilege($1,'elevation_request','INSERT') ins,
+        has_table_privilege($1,'elevation_request','SELECT') sel, has_table_privilege($1,'elevation_request','UPDATE') upd,
+        has_table_privilege($1,'elevation_request','DELETE') del, has_table_privilege($1,'elevation_request','TRUNCATE') trunc`, [APP_ROLE]))[0]
+      expect(grants).toEqual({ ins: true, sel: true, upd: true, del: false, trunc: false })
+      const triggers = (await q<{ tgname: string }>(`select tgname from pg_trigger where tgrelid='elevation_request'::regclass and not tgisinternal`)).map((r) => r.tgname)
+      for (const name of ["noov_elevation_request_guard", "noov_elevation_request_truncate", "noov_invalidation_lock", "noov_audit"]) expect(triggers).toContain(name)
+
+      // Unattributed write is refused by the audit trigger.
+      await expect(runtimeTx((c) => c.query(`insert into elevation_request(id,subject_id,requester_id,roles) values($1,$2,$3,array['platform_support'])`,
+        [randomUUID(), subject, ownerA.id]))).rejects.toThrow(/unattributed write/)
+
+      // Runtime insert defaults deadline to created_at + 24h and is pending; attributed.
+      const pending = await runtimeInsert(ownerA.id, ownerA.id, subject, ["platform_support"])
+      rows.push(pending.id)
+      expect(pending.status).toBe("pending")
+      expect(pending.self_approved).toBeNull()
+      expect(new Date(pending.decision_deadline).getTime() - new Date(pending.created_at).getTime()).toBe(24 * 60 * 60 * 1000)
+
+      // Shape refusals at insert.
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`insert into elevation_request(id,subject_id,requester_id,roles,status) values($1,$2,$3,array['platform_support'],'approved')`, [randomUUID(), subject, ownerA.id])
+      })).rejects.toThrow(/created pending/)
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`insert into elevation_request(id,subject_id,requester_id,roles) values($1,$2,$3,array['platform_owner','platform_security'])`, [randomUUID(), subject, ownerA.id])
+      })).rejects.toThrow(/owner elevation row is exactly platform_owner/)
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`insert into elevation_request(id,subject_id,requester_id,roles) values($1,$2,$3,array['platform_developer'])`, [randomUUID(), subject, ownerA.id])
+      })).rejects.toThrow(/invalid elevation request roles/)
+
+      // Runtime update: identity column, wrong transition, delete and truncate all raise.
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`update elevation_request set roles=array['platform_admin'] where id=$1`, [pending.id])
+      })).rejects.toThrow(/identity columns never change/)
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`update elevation_request set status='cancelled', closed_by='someone-else', closed_at=clock_timestamp() where id=$1`, [pending.id])
+      })).rejects.toThrow(/closed by its requester/)
+      // A system actor must not cancel (no user requester), and an expired transition needs the expiry closer.
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, "system:x")
+        await c.query(`update elevation_request set status='cancelled', closed_by=$2, closed_at=clock_timestamp() where id=$1`, [pending.id, ownerA.id])
+      })).rejects.toThrow(/closed by its requester/)
+      await qa(`update elevation_request set decision_deadline=clock_timestamp() - interval '1 minute' where id=$1`, [pending.id])
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, "system:elevation")
+        await c.query(`update elevation_request set status='expired', closed_by='system:someone', closed_at=clock_timestamp() where id=$1`, [pending.id])
+      })).rejects.toThrow(/expiry pass/)
+      await qa(`update elevation_request set decision_deadline=created_at + interval '24 hours' where id=$1`, [pending.id])
+      // Insert attribution: a forged requester (actor is not the requester) is refused, and created_at never keeps a caller's value.
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerB.id}`)
+        await c.query(`insert into elevation_request(id,subject_id,requester_id,roles) values($1,$2,$3,array['platform_support'])`, [randomUUID(), subject, ownerA.id])
+      })).rejects.toThrow(/filed by its requester/)
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`insert into elevation_request(id,subject_id,requester_id,roles,created_at,decision_deadline) values($1,$2,$3,array['platform_support'],clock_timestamp()+interval '1 day',clock_timestamp()+interval '2 days')`, [randomUUID(), subject, ownerA.id])
+      })).rejects.toThrow(/created_at \+ 24 hours/)
+      // A supplied future created_at is overwritten with server time, so the row still lapses 24 hours from now.
+      const freshSubject = await mkSubject("guard-overwrite")
+      const overwritten = await runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        const r = await c.query(`insert into elevation_request(id,subject_id,requester_id,roles,created_at) values($1,$2,$3,array['platform_support'],clock_timestamp()+interval '1 day') returning id,created_at,decision_deadline`, [randomUUID(), freshSubject, ownerA.id])
+        return r.rows[0]
+      })
+      rows.push(overwritten.id)
+      const skew = (await q<{ skew: number }>(`select extract(epoch from created_at - clock_timestamp())::float8 skew from elevation_request where id=$1`, [overwritten.id]))[0]!.skew
+      expect(Math.abs(skew)).toBeLessThan(5)
+      expect(new Date(overwritten.decision_deadline).getTime() - new Date(overwritten.created_at).getTime()).toBe(24 * 60 * 60 * 1000)
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`update elevation_request set status='expired', closed_by='system:elevation', closed_at=clock_timestamp() where id=$1`, [pending.id])
+      })).rejects.toThrow(/expired before its decision deadline/)
+      await expect(runtimeTx((c) => c.query(`delete from elevation_request where id=$1`, [pending.id]))).rejects.toThrow(/permission denied/)
+      await expect(runtimeTx((c) => c.query(`truncate elevation_request`))).rejects.toThrow(/permission denied/)
+
+      // The trigger computes self_approved from the decider and never trusts the caller's value, in both directions:
+      // a requester's own approval with self_approved forced false reads back TRUE; an independent decider's approval
+      // with self_approved forced true reads back FALSE. (The migration role writes the row; the value is recomputed.)
+      const selfDecider = await runtimeInsert(ownerA.id, ownerA.id, await mkSubject("guard-self-decider"), ["platform_support"])
+      rows.push(selfDecider.id)
+      await qa(`update elevation_request set self_approved=false where id=$1`, [selfDecider.id])
+      const selfRead = await runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        const r = await c.query(`update elevation_request set status='approved', decided_by=$2, decided_at=clock_timestamp() where id=$1 returning self_approved`, [selfDecider.id, ownerA.id])
+        return r.rows[0]
+      })
+      expect(selfRead.self_approved).toBe(true)
+      const independent = await runtimeInsert(ownerA.id, ownerA.id, await mkSubject("guard-independent"), ["platform_support"])
+      rows.push(independent.id)
+      await qa(`update elevation_request set self_approved=true where id=$1`, [independent.id])
+      const independentRead = await runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerB.id}`)
+        const r = await c.query(`update elevation_request set status='approved', decided_by=$2, decided_at=clock_timestamp() where id=$1 returning self_approved`, [independent.id, ownerB.id])
+        return r.rows[0]
+      })
+      expect(independentRead.self_approved).toBe(false)
+
+      // Approved after the deadline raises in the guard.
+      const late = await runtimeInsert(ownerB.id, ownerB.id, await mkSubject("guard-late"), ["platform_admin"])
+      rows.push(late.id)
+      await qa(`update elevation_request set decision_deadline=clock_timestamp() - interval '1 minute' where id=$1`, [late.id])
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerB.id}`)
+        await c.query(`update elevation_request set status='approved', decided_by=$2, decided_at=clock_timestamp() where id=$1`, [late.id, ownerB.id])
+      })).rejects.toThrow(/approved after its decision deadline/)
+
+      // A runtime update that follows the per-status rules is accepted: approved sets self_approved from the decider.
+      const ok = await runtimeInsert(ownerA.id, ownerA.id, await mkSubject("guard-ok"), ["platform_support"])
+      rows.push(ok.id)
+      const updated = await runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        const r = await c.query(`update elevation_request set status='approved', decided_by=$2, decided_at=clock_timestamp() where id=$1
+          returning status, self_approved, decided_by, decided_at`, [ok.id, ownerA.id])
+        return r.rows[0]
+      })
+      expect(updated).toMatchObject({ status: "approved", self_approved: true, decided_by: ownerA.id })
+      expect(updated.decided_at).not.toBeNull()
+    } finally {
+      for (const id of rows) await dropRequest(id).catch(() => {})
+    }
+  }, 120_000)
+
+  test("the decide capability is substituted for staff:manage on approval and cannot be bypassed", async () => {
+    const subject = await mkSubject("substitute")
+    let id = ""
+    try {
+      // Ceiling without auth:platform.staff:manage but with the elevation capabilities.
+      await setCeiling({ "auth:platform": ["read"], "auth:remote.elevation": ["request", "decide"] })
+      const direct = await engineCall(ownerA.jar, "PATCH", `staff/${subject}`, { roles: ["platform_admin"], method: "totp", code: "000000" }).then(call)
+      expect([direct.status, direct.code]).toEqual([403, "forbidden"])
+      const created = await createReq(ownerA, subject, ["platform_admin"], await ownerA.next!())
+      expect(created.status).toBe(201); id = created.body.id
+      const approved = await approveReq(ownerB, id, await ownerB.next!())
+      expect(approved.status).toBe(200)
+      expect(await roleOf(subject)).toBe("platform_admin")
+      // No revoke route exists under Decision 4(c): a stray call falls through to 404.
+      const revoke = await engineCall(ownerA.jar, "POST", `elevation-requests/${id}/revoke`, { method: "totp", code: "000000" }).then(call)
+      expect(revoke.status).toBe(404)
+    } finally {
+      await setCeiling(SURFACE)
+      await dropMember(subject)
+      if (id) await dropRequest(id)
+    }
+  }, 120_000)
+
+  test("every approved row couples to exactly one self_approved or approved event matching its flag", async () => {
+    const rows = await q<{ id: string; self_approved: boolean; types: string[] }>(`
+      select r.id, r.self_approved, coalesce(array_agg(e.type order by e.type) filter (where e.type is not null), '{}') types
+      from elevation_request r left join event_outbox e on e.data->>'request_id'=r.id
+        and e.type in ('platform.elevation.approved','platform.elevation.self_approved')
+      where r.status='approved' group by r.id, r.self_approved`)
+    expect(rows.length).toBeGreaterThanOrEqual(2)
+    for (const row of rows) {
+      expect(row.types).toHaveLength(1)
+      expect(row.types[0]).toBe(row.self_approved ? "platform.elevation.self_approved" : "platform.elevation.approved")
+    }
+    expect(rows.some((r) => r.self_approved)).toBe(true)
+    expect(rows.some((r) => !r.self_approved)).toBe(true)
+  }, 60_000)
+
+  test("the remaining refusals each have a proof: request_pending, no_approval_needed, a lost decider capability and the inverse substitution", async () => {
+    const s1 = await mkSubject("refusals-1")
+    const s2 = await mkSubject("refusals-2")
+    let r1 = ""
+    const decider = await mkOwner("decider") // a third owner, freed up to lose the decide capability alone
+    try {
+      // A second request for a subject that already has one pending is 409 request_pending; after the first closes
+      // the slot is free again.
+      const first = await createReq(ownerA, s1, ["platform_support"], await ownerA.next!())
+      expect(first.status).toBe(201); r1 = first.body.id
+      const second = await createReq(ownerA, s1, ["platform_admin"])
+      expect([second.status, second.code]).toEqual([409, "request_pending"])
+      expect((await cancelReq(ownerA, r1)).status).toBe(200)
+      const reopened = await createReq(ownerA, s1, ["platform_admin"], await ownerA.next!())
+      expect(reopened.status).toBe(201); r1 = reopened.body.id
+
+      // With only one owner, an owner addition is refused as no_approval_needed: the sole owner adds directly.
+      await qa(`update member set role='platform_admin' where "organizationId"=$1 and "userId"=$2`, [pin, ownerB.id])
+      await qa(`update member set role='platform_admin' where "organizationId"=$1 and "userId"=$2`, [pin, decider.id])
+      expect((await owners()).owners).toBe(1)
+      const sole = await createReq(ownerA, s2, ["platform_owner"])
+      expect([sole.status, sole.code]).toEqual([409, "no_approval_needed"])
+      expect(await roleOf(s2)).toBeNull()
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerB.id])
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, decider.id])
+
+      // The inverse substitution: a ceiling that grants staff:manage but NOT the decide capability refuses approve
+      // (and deny) with 403, even for an owner who holds the direct path.
+      await setCeiling({ "auth:platform": ["read"], "auth:platform.staff": ["manage"] })
+      expect((await engineCall(ownerB.jar, "GET", "elevation-requests").then(call)).status).toBe(200)
+      const noDecide = await approveReq(ownerB, r1)
+      expect([noDecide.status, noDecide.code]).toEqual([403, "forbidden"])
+      expect((await denyReq(ownerB, r1)).status).toBe(403)
+      expect((await q(`select status from elevation_request where id=$1`, [r1]))[0]!.status).toBe("pending")
+      await setCeiling(SURFACE)
+
+      // A decider who loses the decide capability between the pre-check and the commit gets the verifier's refusal:
+      // the role change commits while the approve request waits at the ACL fence, after its read-only pre-check.
+      const holder = await db.connect()
+      let pending: Promise<Awaited<ReturnType<typeof call>>> | undefined
+      try {
+        await holder.query("begin")
+        await holder.query(`select set_config('noov.actor','test:fixture',true), set_config('noov.op','test:fixture',true)`)
+        await holder.query(`select revision from acl_revision where one for update`)
+        await holder.query(`update member set role='platform_support' where "organizationId"=$1 and "userId"=$2`, [pin, decider.id])
+        const { rows: [{ pid }] } = await holder.query("select pg_backend_pid() pid")
+        const code = await decider.next!()
+        pending = approveReq(decider, r1, code)
+        void pending.catch(() => {})
+        for (let n = 0; ; n++) {
+          const waiting = await q(`select 1 from pg_stat_activity where datname=current_database()
+            and $1=any(pg_blocking_pids(pid)) and query like 'select revision from acl_revision%'`, [pid])
+          if (waiting.length) break
+          if (n > 2000) throw new Error("the approve request never waited for the fence")
+          await Bun.sleep(5)
+        }
+        await holder.query("commit")
+      } finally { await holder.query("rollback").catch(() => {}); holder.release(); await pending?.catch(() => {}) }
+      const outcome = await pending!
+      expect([outcome.status, outcome.code]).toEqual([403, "step_up_required"])
+      expect((await q(`select status from elevation_request where id=$1`, [r1]))[0]!.status).toBe("pending")
+      expect(await roleOf(s1)).toBeNull()
+      // Nothing was applied.
+      expect((await q(`select count(*)::int n from event_outbox where type='platform.elevation.approved' and data->>'request_id'=$1`, [r1]))[0]!.n).toBe(0)
+    } finally {
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerB.id]).catch(() => {})
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, decider.id]).catch(() => {})
+      await setCeiling(SURFACE)
+      await dropMember(s1).catch(() => {})
+      await dropRequest(r1).catch(() => {})
+      await dropMember(decider.id).catch(() => {})
+    }
+  }, 180_000)
+
+  test("a fresh deployment whose ceiling predates the elevation capabilities still bootstraps; a missing required capability still refuses", async () => {
+    const database = `elev_stale_${randomBytes(8).toString("hex")}`
+    const url = new URL(DB)
+    url.pathname = `/${database}`
+    await db.query(`create database ${database}`)
+    const fresh = new pg.Pool({ connectionString: url.href })
+    try {
+      await sh([NODE, "dist/server/server/cli.js", "migrate"], { ...env, DATABASE_URL: url.href, RUN_MIGRATIONS: "1" })
+      await fresh.query(`select set_config('noov.actor', 'test:fixture', false)`)
+      // The fresh ceiling is seeded from the owner list, the elevation capabilities included.
+      expect((await fresh.query(`select resource||':'||action p from acl_org_ceiling where resource='auth:remote.elevation' order by 1`)).rows.map((r) => r.p))
+        .toEqual(["auth:remote.elevation:decide", "auth:remote.elevation:request"])
+      // A deployment whose owner ceiling predates them: drop the two capabilities and the setup check still passes.
+      await fresh.query(`delete from acl_org_ceiling where resource='auth:remote.elevation'`)
+      const status = async () => {
+        const out = await sh([process.execPath, "-e", `
+          const { publicSetupStatus, setupStatus } = await import("./server/bootstrap-owner.ts")
+          const { pool } = await import("./server/db.ts")
+          try { console.log(JSON.stringify({ public: await publicSetupStatus(), private: await setupStatus() })) } finally { await pool.end() }
+        `], { ...env, DATABASE_URL: appUrl().replace(/\/[^/]+$/, `/${database}`), RUN_MIGRATIONS: "0" })
+        return JSON.parse(out) as { public: { name: string } | null; private: { name: string } | null }
+      }
+      expect(await status()).toMatchObject({ public: { name: "Noovoleum" }, private: { name: "Noovoleum" } })
+      // A required owner capability missing (auth:platform:read) still refuses public setup and the owner create
+      // behind it; the loopback installer's status (publicSetupStatus gated) reports unavailable too.
+      await fresh.query(`delete from acl_org_ceiling where resource='auth:platform' and action='read'`)
+      expect((await status()).public).toBeNull()
+      const createdWithMissingCap = await sh([process.execPath, "-e", `
+        const { createFirstOwner } = await import("./server/bootstrap-owner.ts")
+        const { pool } = await import("./server/db.ts")
+        try {
+          await createFirstOwner({ name: "Owner", email: "o@noov.test", password: "correct-horse-battery" })
+          console.log("created")
+        } catch (e) { console.log(e instanceof Error ? e.message : String(e)) } finally { await pool.end() }
+      `], { ...env, DATABASE_URL: appUrl().replace(/\/[^/]+$/, `/${database}`), RUN_MIGRATIONS: "0" })
+      expect(createdWithMissingCap).toMatch(/platform permission ceiling/)
+      // And the ceiling widening carries the setup check again.
+      await fresh.query(`insert into acl_org_ceiling values((select org_id from noov_platform where one),'auth:platform','read')`)
+      expect((await status()).public).toMatchObject({ name: "Noovoleum" })
+    } finally {
+      await fresh.end()
+      await db.query(`drop database ${database}`)
+    }
+  }, 180_000)
+
+  test("route inventory lists exactly the five elevation routes as public-v1 and no revoke route", async () => {
+    const routes = await Bun.file("contract/routes.json").json() as { method: string; path: string; class: string }[]
+    const mine = routes.filter((r) => r.path.startsWith("/v1/engine/elevation-requests")).map((r) => `${r.method} ${r.path} ${r.class}`).sort()
+    expect(mine).toEqual([
+      "GET /v1/engine/elevation-requests public-v1",
+      "POST /v1/engine/elevation-requests public-v1",
+      "POST /v1/engine/elevation-requests/:id/approve public-v1",
+      "POST /v1/engine/elevation-requests/:id/cancel public-v1",
+      "POST /v1/engine/elevation-requests/:id/deny public-v1",
+    ])
+  })
 })

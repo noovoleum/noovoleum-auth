@@ -120,10 +120,19 @@ const OURS: Record<string, Class> = {
   "GET /v1/engine/system": "public-v1", "POST /v1/engine/system/key-rotation-requests": "public-v1",
   "GET /v1/engine/sessions": "public-v1", "GET /v1/engine/sessions/:sid": "public-v1", "POST /v1/engine/sessions/:sid/end": "public-v1",
   "GET /v1/engine/settings": "public-v1", "PATCH /v1/engine/settings": "public-v1",
+  // SSO connections (§5: only these routes write connections; the plugin's own are refused) + the signed-in link flow.
+  "GET /v1/engine/sso/connections": "public-v1", "POST /v1/engine/sso/connections": "public-v1",
+  "GET /v1/engine/sso/connections/:providerId": "public-v1", "POST /v1/engine/sso/connections/:providerId": "public-v1",
+  "POST /v1/engine/sso/connections/:providerId/challenge": "public-v1", "POST /v1/engine/sso/connections/:providerId/verify": "public-v1",
+  "POST /v1/engine/sso/connections/:providerId/delete": "public-v1",
+  "POST /v1/engine/sso/link": "public-v1", "GET /v1/engine/sso/link/callback": "public-v1",
   "GET /v1/engine/users": "public-v1", "POST /v1/engine/users": "public-v1", "GET /v1/engine/users/:id": "public-v1", "PATCH /v1/engine/users/:id": "public-v1",
   "POST /v1/engine/users/:id/sessions/:sid": "public-v1", "PATCH /v1/engine/users/:id/developer": "public-v1",
   "POST /v1/engine/users/:id/delete": "public-v1", "POST /v1/engine/users/:id/restore": "public-v1",
   "GET /v1/engine/staff": "public-v1", "PATCH /v1/engine/staff/:id": "public-v1", // F3b Platform staff (CONSOLE §2 page 6)
+  "GET /v1/engine/elevation-requests": "public-v1", "POST /v1/engine/elevation-requests": "public-v1",
+  "POST /v1/engine/elevation-requests/:id/approve": "public-v1", "POST /v1/engine/elevation-requests/:id/deny": "public-v1",
+  "POST /v1/engine/elevation-requests/:id/cancel": "public-v1", // AUTH-47 elevated request (Decision 4c: no revoke)
   "GET /v1/engine/orgs": "public-v1", "POST /v1/engine/orgs": "public-v1",
   "GET /v1/engine/orgs/:id": "public-v1", "PATCH /v1/engine/orgs/:id": "public-v1",
   "POST /v1/engine/orgs/:id/delete": "public-v1", "POST /v1/engine/orgs/:id/restore": "public-v1", "POST /v1/engine/orgs/:id/reparent": "public-v1",

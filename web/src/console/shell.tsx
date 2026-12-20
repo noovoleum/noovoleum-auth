@@ -6,7 +6,7 @@ import { Link, Navigate, Outlet, useMatchRoute, useNavigate, useParams, useLocat
 import { useAtomValue } from "@effect/atom-react"
 import { useQuery } from "@tanstack/react-query"
 import { AsyncResult } from "effect/reactivity"
-import { Boxes, BookOpen, Building2, Check, ChevronsUpDown, Gauge, History, KeyRound, LayoutGrid, LogOut, MonitorSmartphone, Search, Settings, ShieldHalf, Users, UserCog } from "lucide-react"
+import { Boxes, BookOpen, Building2, Check, ChevronsUpDown, Fingerprint, Gauge, History, KeyRound, LayoutGrid, LogOut, MonitorSmartphone, Search, Settings, ShieldHalf, Users, UserCog } from "lucide-react"
 import { AppIcon, AppSwitcher, TopBar } from "@noovoleum/ui"
 import {
   Sidebar, SidebarContent, SidebarGroup, SidebarGroupLabel, SidebarInset, SidebarMenu,
@@ -86,11 +86,17 @@ const ORG_PAGES = [
   { page: "members", title: "Members", icon: Users },
   { page: "roles", title: "Roles", icon: KeyRound },
   { page: "ceiling", title: "Allowed permissions", icon: ShieldHalf },
+  { page: "sso", title: "Single sign-on", icon: Fingerprint },
   { page: "audit", title: "Audit log", icon: History },
 ] as const
 type OrgPage = (typeof ORG_PAGES)[number]["page"]
 const orgPath = (page: OrgPage) => `/orgs/$orgId/${page}` as "/orgs/$orgId/overview"
-const orgPages = (me: Me, org: Org) => ORG_PAGES.filter((p) => p.page !== "audit" || canReadOrgAudit(me, org))
+// Single sign-on: a member holding a connection capability, or platform staff who can read organizations (SSO §5).
+// ponytail: visibility, like the page's own gating, reads this member's own org entry only — an ancestor's
+// subtree grant is invisible in the shell though the server allows it (review F4). Surface through /v1/me if used.
+const canSeeSso = (me: Me, org: Org) => !!me.orgRead || org.permissions.some((p) => p === "sso:connection:read" || p === "sso:connection:manage")
+const orgPageVisible = (me: Me, org: Org, page: OrgPage) => page === "audit" ? canReadOrgAudit(me, org) : page === "sso" ? canSeeSso(me, org) : true
+const orgPages = (me: Me, org: Org) => ORG_PAGES.filter((p) => orgPageVisible(me, org, p.page))
 
 function AppSidebar() {
   const me = useMe()
@@ -147,11 +153,11 @@ function OrgSwitcher({ scope, label }: { scope: string; label: React.ReactNode }
   const { org, inUrl } = useCurrentOrg()
   const pathname = useLocation({ select: (s) => s.pathname })
   const [open, setOpen] = React.useState(false)
-  const page = (/^\/orgs\/[^/]+\/(overview|members|roles|ceiling|audit)/.exec(pathname)?.[1] ?? "overview") as OrgPage
+  const page = (/^\/orgs\/[^/]+\/(overview|members|roles|ceiling|sso|audit)/.exec(pathname)?.[1] ?? "overview") as OrgPage
   const go = (f: () => void) => { setOpen(false); f() }
   const select = (o: Org) => go(() => {
     remember(me.user.id, o.id)
-    const target = page === "audit" && !canReadOrgAudit(me, o) ? "overview" : page
+    const target = orgPageVisible(me, o, page) ? page : "overview"
     void navigate({ to: orgPath(target), params: { orgId: o.id } })
   })
   if (!me.orgs.length && !me.orgRead) return null

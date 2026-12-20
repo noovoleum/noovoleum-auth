@@ -101,6 +101,8 @@ export async function migrateEngine(c: Reader = pool) {
       -- Session keepalive changes no authority. All other session transitions do.
       if TG_TABLE_NAME = 'session' and TG_OP = 'UPDATE' and
         (to_jsonb(OLD) - 'updatedAt') = (to_jsonb(NEW) - 'updatedAt') then return null; end if;
+      -- SSO §5: a connection-row update that changes nothing is the sign-in lock, not an authority change.
+      if TG_TABLE_NAME = 'ssoProvider' and TG_OP = 'UPDATE' and to_jsonb(OLD) = to_jsonb(NEW) then return null; end if;
       update acl_revision set revision = revision + 1 where one returning revision into r;
       if TG_TABLE_NAME in ('acl_app','acl_permission','acl_tombstone') then a := j->>'app'; end if;
       if TG_TABLE_NAME = 'oauthClient' then
@@ -136,19 +138,22 @@ export async function migrateEngine(c: Reader = pool) {
         alter table public.member add constraint member_role_canonical check(role ~ '^[a-z][a-z0-9_-]{0,63}(,[a-z][a-z0-9_-]{0,63})*$');
       end if;
     end $$;
-    create or replace function noov_count_platform_owners(pin text, out owners int, out usable int)
-      language sql stable security definer set search_path = pg_catalog, public, pg_temp as $$
-      select count(distinct m."userId")::int, count(distinct case when
-        u.deleted_at is null and
-        (not coalesce(u.banned,false) or u."banExpires"<=clock_timestamp()) and
-        (exists(select 1 from public.passkey p where p."userId"=u.id) or
+    -- F2b/§6 step 3: the usability predicate for one user. Used here and by the elevation request checks.
+    create or replace function noov_user_usable(uid text) returns boolean language sql stable
+      set search_path = pg_catalog, public, pg_temp as $$
+      select exists(select 1 from public."user" u where u.id=uid and u.deleted_at is null
+        and (not coalesce(u.banned,false) or u."banExpires"<=clock_timestamp())
+        and (exists(select 1 from public.passkey p where p."userId"=u.id) or
           (u."twoFactorEnabled" is true
             and (select count(*) from public."twoFactor" t where t."userId"=u.id)=1
             and (select t.verified from public."twoFactor" t where t."userId"=u.id limit 1) is true
             and exists(select 1 from public.account a where a."userId"=u.id and
-              a."providerId"='credential' and a."accountId"=u.id and a.password is not null and a.password<>'')))
-        then m."userId" end)::int
-      from public.member m join public."user" u on u.id=m."userId"
+              a."providerId"='credential' and a."accountId"=u.id and a.password is not null and a.password<>''))))
+    $$;
+    create or replace function noov_count_platform_owners(pin text, out owners int, out usable int)
+      language sql stable security definer set search_path = pg_catalog, public, pg_temp as $$
+      select count(distinct m."userId")::int, count(distinct case when noov_user_usable(m."userId") then m."userId" end)::int
+      from public.member m
       where m."organizationId"=pin and exists(select 1 from unnest(string_to_array(m.role,',')) r where r='platform_owner')
     $$;
     create or replace function noov_assert_platform_owners() returns trigger language plpgsql security definer
@@ -236,12 +241,14 @@ export async function migrateEngine(c: Reader = pool) {
     end $$;
     drop trigger if exists noov_tenant_owner on member;
     create constraint trigger noov_tenant_owner after update or delete on member deferrable initially deferred for each row execute function noov_assert_tenant_owner();
-    ${["user", "session", "organization", "member", "organizationRole", "oauthClient", "oauthClientResource", "oauthResource", "acl_app", "acl_permission", "acl_tombstone", "acl_org_ceiling", "acl_template", "acl_attachment"].map((t) => `
+    ${["user", "session", "organization", "member", "organizationRole", "oauthClient", "oauthClientResource", "oauthResource", "ssoProvider", "acl_app", "acl_permission", "acl_tombstone", "acl_org_ceiling", "acl_template", "acl_attachment"].map((t) => `
       drop trigger if exists noov_invalidation_lock on "${t}";
       create trigger noov_invalidation_lock before insert or update or delete on "${t}" for each statement execute function noov_invalidation_lock();
       drop trigger if exists noov_invalidate on "${t}";
       create trigger noov_invalidate after insert or update or delete on "${t}" for each row execute function noov_invalidate();`).join("\n")}
     drop trigger if exists noov_invalidation_lock on key_rotation_request;
     create trigger noov_invalidation_lock before insert or update or delete on key_rotation_request for each statement execute function noov_invalidation_lock();
+    drop trigger if exists noov_invalidation_lock on elevation_request;
+    create trigger noov_invalidation_lock before insert or update or delete on elevation_request for each statement execute function noov_invalidation_lock();
   `)
 }

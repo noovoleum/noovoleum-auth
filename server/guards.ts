@@ -693,6 +693,12 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
 })
 
 export const beforeHook = createAuthMiddleware(async (ctx) => {
+  // SSO §5: the plugin's own connection-management routes are refused outright (providersLimit: 0 answers
+  // registration with "disabled"; the exact-path ones sit in disabledPaths too, and the parameterized ones are cut
+  // here because disabledPaths compares literal paths). SAML routes stay disabled this phase (§6.2) — phase 3
+  // lands the ACS route and its origin rules and un-refuses exactly what it needs.
+  if (ctx.path.startsWith("/sso/saml2/") || ctx.path.startsWith("/sso/logout/"))
+    throw new APIError("NOT_FOUND", { message: "Not Found" })
   const failedEmail = failedSignInSubject(ctx)
   if (ctx.path === "/sign-in/email" && failedEmail !== undefined) {
     const subject = await one<{ id: string }>(`select id from "user" where lower(email)=lower($1)`, [failedEmail])

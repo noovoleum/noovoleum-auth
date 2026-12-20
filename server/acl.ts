@@ -9,6 +9,7 @@ import { migrateEngine } from "./engine-store.ts"
 import { ManifestError } from "./manifest-error.ts"
 import { FLUSH_OUTBOX_NOW, migrateAudit, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { migrateKeyRotationRequests } from "./key-rotation-requests.ts"
+import { migrateElevationRequests } from "./elevation-requests.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
@@ -34,6 +35,8 @@ export const roleTokens = (role: string) => role.split(",").filter(Boolean)
 
 // ---- platform org + platform roles (CONSOLE §0, M7/B1) -------------------------------------------------------------
 /** Platform roles are code constants: their exact permission strings, never organizationRole rows. */
+export const ELEVATION_REQUEST = "auth:remote.elevation:request"
+export const ELEVATION_DECIDE = "auth:remote.elevation:decide"
 export const PLATFORM_ROLES: Record<string, string[]> = {
   platform_owner: [], // derived below; never maintain a second permission list
   platform_developer: ["auth:developer.docs:read", "auth:developer.design:read"],
@@ -42,7 +45,7 @@ export const PLATFORM_ROLES: Record<string, string[]> = {
   platform_auditor: ["auth:platform:read", "auth:org:read", "auth:user:read", "auth:app:read", "auth:session:read", "auth:audit:read", "auth:settings:read", "auth:system:read"],
   platform_support: ["auth:user:read", "auth:org:read", "auth:invitation:resend", "auth:session:revoke"],
 }
-PLATFORM_ROLES.platform_owner = [...new Set(["auth:platform.staff:manage", ...Object.values(PLATFORM_ROLES).flat()])].sort()
+PLATFORM_ROLES.platform_owner = [...new Set(["auth:platform.staff:manage", ELEVATION_REQUEST, ELEVATION_DECIDE, ...Object.values(PLATFORM_ROLES).flat()])].sort()
 /** CONSOLE §1: the application precheck uses the same SQL usability predicate as the deferred database trigger;
  *  the trigger remains the final serialized authority at commit. */
 export async function assertPlatformOwners(c: Reader) {
@@ -120,6 +123,18 @@ export async function migrate(backfillAudit = false) {
     alter table acl_app add column if not exists icon_png bytea;
     alter table acl_app add column if not exists custom_permissions jsonb;
     create table if not exists acl_tombstone (app text not null references acl_app, permission text not null, primary key (app, permission));
+    -- SSO §2: the connection table itself is Better Auth's (runMigrations creates it from the mounted sso plugin,
+    -- before this block, with providerId unique). These are the house constraints: one connection per organization,
+    -- one domain per connection, and domains compare case-insensitively because our endpoints store them lowercase.
+    create unique index if not exists sso_provider_one_per_org on "ssoProvider"("organizationId") where "organizationId" is not null;
+    create unique index if not exists sso_provider_one_per_domain on "ssoProvider"(lower("domain"));
+    -- The challenge token column is ours (the plugin's schema carries domainVerified only); without it the
+    -- challenge/verify routes have nothing to write (found by the f-sso proof lane). The plugin's migration makes
+    -- userId NOT NULL (it assumes the registrar is always a signed-in user); org connections have no owning user,
+    -- so the column is nullable here — sign-in resolves by providerId alone.
+    alter table "ssoProvider" add column if not exists "domainVerified" boolean;
+    alter table "ssoProvider" add column if not exists "domainVerificationToken" text not null default '';
+    alter table "ssoProvider" alter column "userId" drop not null;
     create table if not exists noov_platform (one boolean primary key default true check (one), org_id text not null unique);
     create table if not exists noov_schema_version (one boolean primary key default true check (one), version integer not null, updated_at timestamptz not null default now());
     insert into noov_schema_version (one, version) values (true, ${MIGRATION_VERSION})
@@ -428,12 +443,22 @@ export async function migrate(backfillAudit = false) {
     -- Review B1: no runtime-executable key writer. Drop the one an earlier build of this release line created.
     drop function if exists public.noov_write_signing_key(text,text,jsonb,text,integer);`)
     await migrateKeyRotationRequests(client)
+    await migrateElevationRequests(client)
     await asActor({ actor: "system:migration", op: "db.migrate" }, () => migrateEngine(client))
     await client.query(AUDIT_TRIGGERS)
     await migrateAudit(client, backfillAudit)
   // System-owned capabilities are code-defined, never an application-supplied manifest.
-    await client.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin])
+    const systemOrigin = new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin
+    await client.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [systemOrigin])
+    // Decision 1(a): the elevation capabilities are auth-app catalog rows like every other auth:* string (platform org
+    // only; no tenant role ever receives them). The owner union carries them and the deployment's ceiling gates them.
     for (const p of PLATFORM_ROLES.platform_owner!) await client.query(`insert into acl_permission(app,resource,action) values('auth',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
+    // SSO §5: connection capabilities are grantable to organization roles through the role editor, inside the org
+    // ceiling, and held by no role by default (owner decision 2's fail-closed shape). They live under their own 'sso'
+    // app because orgAccess resolves effective permissions by app prefix — under 'auth' they would never reach an
+    // org role (found by the f-sso proof lane).
+    await client.query(`insert into acl_app(app,audience) values('sso',$1) on conflict(app) do nothing`, [`${new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin}/sso`])
+    for (const p of ["sso:connection:read", "sso:connection:manage"]) await client.query(`insert into acl_permission(app,resource,action) values('sso',$1,$2) on conflict do nothing`, [p.slice(0,p.lastIndexOf(":")),p.slice(p.lastIndexOf(":")+1)])
     // §3.4 org tree columns (Better Auth additionalFields, input: false): DB defaults + backfill for pre-existing rows.
     await client.query(`alter table organization alter column kind set default 'partner', alter column status set default 'active'`)
     await client.query(`update organization set kind = 'partner' where kind is null`)
@@ -453,9 +478,10 @@ export async function migrate(backfillAudit = false) {
 const AUDITED: Record<string, "privileged" | "open"> = {
   user: "open", session: "open", account: "open", organization: "privileged", member: "privileged", invitation: "privileged",
   organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthResource: "privileged",
-  oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", key_rotation_request: "privileged", noov_platform: "privileged",
+  oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", key_rotation_request: "privileged", elevation_request: "privileged", noov_platform: "privileged",
   acl_template: "privileged", acl_attachment: "privileged", auth_settings: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged", acl_registry: "privileged",
+  ssoProvider: "privileged",
   passkey: "open",
 }
 const AUDIT_TRIGGERS = `
@@ -538,6 +564,10 @@ const AUDIT_TRIGGERS = `
   declare j jsonb; rid text; audit_id bigint; subj text; opath text[]; orgref text;
   declare ctype text; csubject text; cdata jsonb; perms jsonb; otype text; odata jsonb; op text;
   begin
+    -- SSO §5: the sign-in callbacks serialize on the connection row with an UPDATE that sets one column to the value
+    -- it already holds. An update that leaves the row exactly as it was is a lock: no audit row, and not refused when
+    -- unattributed (a sign-in callback carries no actor until it has a session). A real change is audited as before.
+    if TG_TABLE_NAME = 'ssoProvider' and TG_OP = 'UPDATE' and to_jsonb(OLD) = to_jsonb(NEW) then return null; end if;
     if a = '' and TG_ARGV[0] = 'privileged' then raise exception 'unattributed write to %', TG_TABLE_NAME; end if;
     j := case when TG_OP = 'DELETE' then to_jsonb(OLD) else to_jsonb(NEW) end;
     rid := coalesce(j->>'id', j->>'approval_id', j->>'subject', j->>'org_id', j->>'app', j->>'kid');
@@ -673,6 +703,7 @@ export async function grantRuntime(c: Reader = pool) {
     revoke update, delete, truncate on audit_event, acl_audit, acl_audit_pii, acl_change from ${role};
     revoke insert, delete, truncate on acl_revision from ${role};
     revoke update, delete, truncate on key_rotation_request from ${role};
+    revoke delete, truncate on elevation_request from ${role};
     revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa, noov_schema_version from ${role};
     revoke update, delete, truncate on event_outbox from ${role};
     revoke all on outbox_counter, outbox_cursor, outbox_sink_hold, outbox_storage_reserve from ${role};
