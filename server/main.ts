@@ -11,7 +11,7 @@ import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, ver
 import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
 import { effectiveSsoDomains } from "./settings.ts"
-import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens } from "./acl.ts"
+import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens, ELEVATION_REQUEST, ELEVATION_DECIDE } from "./acl.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
@@ -26,6 +26,7 @@ import { startRegistryRefresh } from "./registry.ts"
 import { startOutboxWorker } from "./outbox.ts"
 import { trySamlLinkAcs } from "./sso.ts"
 import { startDetectionWorker } from "./detections.ts"
+import { startElevationWorker } from "./elevation-requests.ts"
 import { createHash } from "node:crypto"
 import { bootstrapEmail, checkOwnerInvite, createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
 
@@ -127,6 +128,7 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
             orgRead: permissions.has("auth:org:read"), orgManage: permissions.has("auth:org:manage"),
             userRead: permissions.has("auth:user:read"), userManage: permissions.has("auth:user:manage"),
             staffManage: permissions.has("auth:platform.staff:manage"),
+            elevationRequest: permissions.has(ELEVATION_REQUEST), elevationDecide: permissions.has(ELEVATION_DECIDE),
             sessionRead: permissions.has("auth:session:read"), sessionRevoke: permissions.has("auth:session:revoke"),
             devDocsRead: permissions.has("auth:developer.docs:read"), devDesignRead: permissions.has("auth:developer.design:read"),
             platformRead: permissions.has("auth:platform:read") }
@@ -798,6 +800,7 @@ const boot = Effect.promise(async () => {
   startRegistryRefresh()
   startOutboxWorker()
   startDetectionWorker()
+  startElevationWorker()
 })
 
 boot.pipe(Effect.andThen(Layer.launch(bootstrapEmail || setupPort === 0 ? Main : Layer.merge(Main, PrivateSetup))), NodeRuntime.runMain)

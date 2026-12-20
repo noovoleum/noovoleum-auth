@@ -40,6 +40,7 @@ ROWS = [
     {"at": "2026-11-24T08:40:00Z", "actor": "user:raisal", "what": "invitation.create", "type": "org.invitation.created", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "email": "s***@nusantara.example", "role": "member"}},
     {"at": "2026-11-23T16:05:00Z", "actor": "user:devi", "what": "app.registered", "type": "app.registered", "class": "audit", "subject": "app:nexus", "detail": {"orgId": "nusantara", "app": "nexus", "client": "nexus-web"}},
     {"at": "2026-11-23T09:30:00Z", "actor": "system:detections", "what": "security.alert", "type": "security.alert", "class": "audit", "subject": "detection:sink_lag:stdout", "detail": {"detection": "sink_lag", "detectionKey": "stdout", "sink": "stdout", "epoch": "1", "lagSeconds": 937, "firstSeq": 41812, "lastSeq": 42510}},
+    {"at": "2026-11-22T10:15:00Z", "actor": "user:raisal", "what": "platform.elevation.self_approved", "type": "platform.elevation.self_approved", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "userId": "budi", "roles": ["platform_admin"], "previousRoles": []}},
 ]
 BOUNDARY_ROW = {"at": "2026-11-24T16:59:59.9995Z", "actor": "user:devi", "what": "member.boundary", "type": "member.boundary", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "note": "last-microsecond fixture"}}
 CODE = "481207"
@@ -138,6 +139,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # Keyset load-more appends the cursor page instead of replacing the table.
             expect(event_row("app.registered")).to_be_visible()
+            # A self-approved elevation keeps the (Self Approved) label on the Audit page too.
+            expect(event_row("platform.elevation.self_approved").get_by_text("Elevation approved (Self Approved)", exact=True)).to_be_visible()
             expect(event_row("member.role")).to_be_visible()
             assert "before=cursor-2" in requests[-1], requests[-1]
             shot("main")

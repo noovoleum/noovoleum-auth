@@ -1,7 +1,11 @@
-// CONSOLE §2 page 6: platform staff and their platform roles. Role changes take a step-up code (§3) and are checked
-// against separation of duties (§0.3) and the owner invariant (§1) by the server; this page only explains them.
+// CONSOLE §2 page 6: platform staff and their platform roles (CONSOLE §0.3, §1), plus the pending elevation
+// approval list (AUTH-47). Role changes take a step-up code
+// (§3) and are checked against separation of duties and the owner invariant by the server; this page only explains
+// them. A change the direct path refuses (adding one's own role, a second owner addition) becomes an elevation request
+// (AUTH-47) the owner can approve from the Pending approvals section.
 import { useId, useRef, useState, type FormEvent, type RefObject } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { createColumnHelper, rowSortingFeature, tableFeatures, useTable } from "@tanstack/react-table"
 import { useAtomRefresh } from "@effect/atom-react"
 import { UserCog } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
@@ -9,6 +13,9 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
+import { toast } from "@/components/ui/toast"
+import { DataTable } from "../components/data-table"
+import { ConfirmButton } from "../confirm"
 import { PageHeader, useMe } from "../shell"
 import { meAtom } from "../data"
 import { json, path, type Row } from "../directory-data"
@@ -35,9 +42,43 @@ const REFUSED: Record<string, string> = {
   inactive_user: "This user is suspended. Reactivate them before granting a role.",
   invalid_roles: "Choose only the roles listed here.",
   forbidden: "You don’t have access to this action.",
+  request_pending: "This person already has a pending elevation request.",
+  no_change: "This person already holds the requested roles.",
+  no_approval_needed: "With only one owner, the owner can add another directly.",
+  request_closed: "This request is already closed.",
+  request_expired: "This request has expired. Ask again for a new one.",
+  second_owner_required: "Another active owner with two-step verification must approve this owner addition.",
+  requester_ineligible: "The requester no longer holds the permission or owner status this request needs.",
 }
 /** Refusals about the chosen roles, which the server can also find only in the write transaction: they go back to the form. */
 const DRAFT_REFUSALS = ["self_grant", "separation_of_duties", "owner_approval_required", "owner_invariant", "inactive_user"]
+const REQUEST_REFUSALS = ["invalid_request", "invalid_roles", "request_pending", "no_change", "inactive_user", "no_approval_needed",
+  "requester_ineligible", "separation_of_duties", "forbidden", "request_closed", "request_expired", "second_owner_required", "owner_invariant"]
+
+type Elevation = {
+  id: string
+  subject: { id: string; name: string; email: string }
+  requester: { id: string; name: string }
+  roles: string[]
+  status: "pending" | "approved" | "denied" | "cancelled" | "expired"
+  created_at: string
+  decision_deadline: string
+  decided_by: { id: string; name: string } | null
+  decided_at: string | null
+  self_approved: boolean | null
+  closed_by: { id: string; name: string } | null
+  closed_at: string | null
+  can_approve: boolean
+  can_deny: boolean
+  can_cancel: boolean
+}
+type Elevations = { can_request: boolean; items: Elevation[] }
+const STATUS_LABEL: Record<Elevation["status"], string> = { pending: "Pending", approved: "Approved", denied: "Denied", cancelled: "Cancelled", expired: "Expired" }
+const timeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
+const formatTime = (at: string) => timeFormat.format(new Date(at))
+// rowSortingFeature is required by DataTable's feature contract; the columns are display-only.
+const elevationFeatures = tableFeatures({ rowSortingFeature, columnMeta: {} as { className?: string } })
+const elevationHelper = createColumnHelper<typeof elevationFeatures, Elevation>()
 
 export function PlatformStaff() {
   const me = useMe()
@@ -72,8 +113,116 @@ export function PlatformStaff() {
             : <Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
         />}
         {query.data.more && <p className="text-sm text-muted-foreground">Showing the first 200.</p>}
+        <PendingApprovals />
       </>}
   </>
+}
+
+function PendingApprovals() {
+  const me = useMe()
+  const cache = useQueryClient()
+  const query = useQuery({ queryKey: ["elevation-requests", me.user.id], enabled: me.platformRead === true, retry: false,
+    queryFn: ({ signal }) => json<Elevations>("/v1/engine/elevation-requests", { signal }) })
+  const [action, setAction] = useState<UserAction>()
+  const [notice, setNotice] = useState("")
+  const items = query.data?.items ?? []
+  const refresh = () => cache.invalidateQueries({ queryKey: ["elevation-requests"] })
+  const refusal = (e: Error & { code?: string }) => {
+    const code = e.code ?? ""
+    if (code === "step_up_required") return false
+    if (code && REQUEST_REFUSALS.includes(code)) { setNotice(e.message); void refresh(); return true }
+    return false
+  }
+  const simple = async (row: Elevation, verb: "deny" | "cancel") => {
+    setNotice("")
+    try {
+      await json<{ ok: boolean }>(`/v1/engine/elevation-requests/${encodeURIComponent(row.id)}/${verb}`, { method: "POST", body: "{}" })
+      toast.success(verb === "deny" ? "Request denied" : "Request cancelled")
+      await refresh()
+    } catch (e) { setNotice(e instanceof Error ? e.message : "Could not complete the request."); void refresh() }
+  }
+  const approve = (row: Elevation) => {
+    setNotice("")
+    setAction({
+      title: `Approve elevation for ${row.subject.name}`,
+      description: `Grants ${row.roles.map((r) => LABEL[r] ?? r).join(", ")}. ${row.roles.includes("platform_owner") ? "Another active owner approves this owner addition." : "The change is applied in the same step as this confirmation."}`,
+      url: `/v1/engine/elevation-requests/${encodeURIComponent(row.id)}/approve`, method: "POST", fields: {},
+      back: refusal,
+      onSuccess: () => toast.success("Elevation approved"),
+    })
+  }
+  const columns = elevationHelper.columns([
+    elevationHelper.display({
+      id: "status", header: "Status", meta: { className: "w-28" },
+      cell: ({ row }) => {
+        const status = row.original.status
+        const tone = status === "approved" ? "border-positive/50 text-positive" : status === "pending" ? "border-tone-warning/50 text-tone-warning" : status === "denied" ? "text-destructive" : "text-muted-foreground"
+        return <Badge variant="outline" className={tone}>{STATUS_LABEL[status]}</Badge>
+      },
+    }),
+    elevationHelper.display({
+      id: "subject", header: "Subject",
+      cell: ({ row }) => <>
+        <span className="block font-medium [overflow-wrap:anywhere]">{row.original.subject.name}</span>
+        <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">{row.original.subject.email}</span>
+      </>,
+    }),
+    elevationHelper.display({
+      id: "roles", header: "Roles",
+      cell: ({ row }) => <div className="flex flex-wrap gap-1">{row.original.roles.map((r) => <Badge key={r} variant={r === "platform_owner" ? "default" : "outline"}>{LABEL[r] ?? r}</Badge>)}</div>,
+    }),
+    elevationHelper.display({
+      id: "requester", header: "Requester",
+      cell: ({ row }) => <span className="[overflow-wrap:anywhere]">{row.original.requester.name}</span>,
+    }),
+    elevationHelper.display({
+      id: "deadline", header: "Deadline",
+      cell: ({ row }) => rectDeadline(row.original),
+    }),
+    elevationHelper.display({
+      id: "decider", header: "Decider",
+      cell: ({ row }) => <span className="[overflow-wrap:anywhere]">{rectDecider(row.original)}</span>,
+    }),
+    elevationHelper.display({
+      id: "actions", header: "Actions",
+      cell: ({ row }) => {
+        const r = row.original
+        return <div className="flex flex-wrap items-center gap-1.5">
+          {r.can_approve && <Button size="sm" className="pointer-coarse:h-11" aria-label={`Approve elevation for ${r.subject.name}`} onClick={() => approve(r)}>Approve</Button>}
+          {r.can_deny && <ConfirmButton mode="double" size="sm" variant="outline" className="pointer-coarse:h-11" label="Deny" aria-label={`Deny elevation for ${r.subject.name}`} description="Close this request without granting the roles." onConfirm={() => simple(r, "deny")} />}
+          {r.can_cancel && <ConfirmButton mode="double" size="sm" variant="ghost" className="pointer-coarse:h-11" label="Cancel request" aria-label={`Cancel elevation request for ${r.subject.name}`} description="Withdraw this request." onConfirm={() => simple(r, "cancel")} />}
+        </div>
+      },
+    }),
+  ])
+  const table = useTable({ features: elevationFeatures, columns, data: items })
+  return <section aria-label="Pending approvals" className="space-y-3 pt-4">
+    <div>
+      <h2 className="text-lg font-semibold">Pending approvals</h2>
+      <p className="text-sm text-muted-foreground">Elevation requests for platform roles, and the latest closed ones.</p>
+    </div>
+    {notice && <p role="alert" className="text-sm text-destructive">{notice}</p>}
+    {query.isPending ? <p role="status" className="text-sm">Loading approvals…</p>
+      : query.isError ? <div role="alert" className="flex items-center gap-3 text-sm"><span>{query.error.message}</span>
+        <Button variant="outline" size="sm" className="pointer-coarse:h-11" onClick={() => void query.refetch()}>Retry</Button></div>
+      : <DataTable table={table} columnCount={columns.length} tableClassName="w-full"
+          empty={<p className="p-6 text-center text-sm text-muted-foreground">No elevation requests yet.</p>}
+          rowAttrs={(row) => ({ "data-elevation-id": row.id, "data-elevation-status": row.status })} />}
+    {action && <ConfirmUserAction action={action} close={() => setAction(undefined)} refresh={refresh} />}
+  </section>
+}
+
+function rectDeadline(row: Elevation) {
+  if (row.status === "pending") return <span className="tabular-nums">{formatTime(row.decision_deadline)}</span>
+  const at = row.decided_at ?? row.closed_at ?? row.created_at
+  return <span className="tabular-nums">{formatTime(at)}</span>
+}
+
+function rectDecider(row: Elevation) {
+  if (row.decided_by) return <>{row.decided_by.name}{row.self_approved && <span className="ml-1 text-xs text-muted-foreground">(Self Approved)</span>}</>
+  if (row.status === "cancelled") return <>{row.closed_by?.name ?? "—"} <span className="text-xs text-muted-foreground">(withdrawn)</span></>
+  if (row.status === "expired") return <span className="text-muted-foreground">Expired</span>
+  return <>—</>
 }
 
 function StaffRow({ member, owners, canWrite, self }: { member: Member; owners: number; canWrite: boolean; self: boolean }) {
@@ -99,8 +248,10 @@ function StaffRow({ member, owners, canWrite, self }: { member: Member; owners: 
 /** Pick the roles, ask the server whether the change is allowed (no code spent), then confirm with a step-up code.
  *  A refusal about the change itself keeps the form and the draft, even one found only after the code; step-up,
  *  authority and throttle refusals stay in the confirm dialog. While the staff list refreshes (`canWrite` false) the
- *  draft stays but neither Save nor the confirm dialog can submit. */
+ *  draft stays but neither Save nor the confirm dialog can submit. A change the direct path refuses becomes an
+ *  elevation request (AUTH-47): the same form, without a duration. */
 function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: Member; owners: number; canWrite: boolean; self?: boolean; onDone: () => void }) {
+  const me = useMe()
   const cache = useQueryClient()
   const refreshMe = useAtomRefresh(meAtom)
   // A self-removal can drop staff management; refresh Me too so the controls match the server.
@@ -110,9 +261,35 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
   const hint = useId()
   const url = `/v1/engine/staff/${encodeURIComponent(member.id)}`
   const ordered = ROLES.map(([r]) => r).filter((r) => roles.includes(r))
+  const added = ordered.filter((r) => !member.roles.includes(r))
+  const removed = member.roles.filter((r) => r in LABEL && r !== "platform_developer" && !roles.includes(r))
+  const needsApproval = added.length > 0 && (self || (owners >= 2 && added.includes("platform_owner")))
+  const requestMode = needsApproval && me.elevationRequest === true
+  const requestApproval = (requestRoles = added) => {
+    if (!requestRoles.length) return
+    if (requestRoles.includes("platform_owner") && requestRoles.length > 1) { setError("Request an owner addition on its own; other roles need their own change."); return }
+    // A request only grants roles; a removal is its own direct change. Refuse a draft that means both.
+    if (removed.length) { setError("Requesting approval only adds roles. To remove a role too, save the removal on its own first."); return }
+    setError("")
+    setAction({
+      title: `Request elevation for ${member.name}`,
+      description: `Asks for ${requestRoles.map((r) => LABEL[r] ?? r).join(", ")}. ${requestRoles.includes("platform_owner")
+        ? "Another active owner must approve it."
+        : "Anyone who can decide may approve it, yourself included; your own approval is shown as Self Approved."}`,
+      url: "/v1/engine/elevation-requests", method: "POST", fields: { user_id: member.id, roles: requestRoles },
+      back: (e) => {
+        const code = e.code ?? ""
+        if (code === "step_up_required") return false
+        if (REQUEST_REFUSALS.includes(code)) { setError(e.message); void cache.invalidateQueries({ queryKey: ["staff"] }); return true }
+        return false
+      },
+      onSuccess: () => { toast.success("Request sent for approval"); void cache.invalidateQueries({ queryKey: ["elevation-requests"] }); void settled() },
+    })
+  }
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (busy || !canWrite) return
+    if (requestMode) { requestApproval(); return }
     setBusy(true); setError("")
     try {
       const res = await fetch(url, { method: "PATCH", cache: "no-store", redirect: "error", headers: { accept: "application/json", "content-type": "application/json" }, body: JSON.stringify({ roles: ordered }) })
@@ -150,13 +327,18 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
         })}
       </div>
       <p id={hint} className="text-xs text-muted-foreground">
-        {owners >= 2 ? "Owner and Security can’t be held together while there are two or more owners. " : ""}Changes ask for a code from your authenticator app or email.
+        {owners >= 2 ? "Owner and Security can’t be held together while there are two or more owners. " : ""}{requestMode
+          ? added.includes("platform_owner")
+            ? "Adding Owner needs another owner’s approval, so saving sends an elevation request. "
+            : "Adding this role needs approval from someone who can decide, so saving sends an elevation request. "
+          : "Changes ask for a code from your authenticator app or email."}
       </p>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       {!canWrite && <p id={`${hint}-wait`} role="status" className="text-sm text-muted-foreground">Checking the current staff list before you can save…</p>}
       <div className="flex flex-wrap gap-2">
         <Button type="button" variant="outline" className="pointer-coarse:h-11" onClick={onDone}>Cancel</Button>
-        <Button className="pointer-coarse:h-11" disabled={!canWrite} aria-describedby={canWrite ? undefined : `${hint}-wait`}>{busy ? "Checking…" : "Save roles"}</Button>
+        {me.elevationRequest === true && added.length > 0 && !requestMode && <Button type="button" variant="outline" className="pointer-coarse:h-11" disabled={!canWrite} onClick={() => requestApproval()}>Request approval</Button>}
+        <Button className="pointer-coarse:h-11" disabled={!canWrite} aria-describedby={canWrite ? undefined : `${hint}-wait`}>{busy ? "Checking…" : requestMode ? "Request approval" : "Save roles"}</Button>
       </div>
     </fieldset>
   </form></>

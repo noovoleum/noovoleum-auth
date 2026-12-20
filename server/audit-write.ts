@@ -96,6 +96,12 @@ const fields = {
   "sso.connection.deleted": { providerId: id, organizationId: id, domain: identifier, links: idList },
   // §3 row 2: the signed-in link binds an account row; the subject is opaque and may be any bounded safe text.
   "sso.connection.linked": { providerId: id, organizationId: id, accountSubject: verbatim },
+  "platform.elevation.requested": { requestId: id, orgId: id, userId: id, roles: list, decisionDeadline: instant },
+  "platform.elevation.approved": { requestId: id, orgId: id, userId: id, roles: list, previousRoles: list },
+  "platform.elevation.self_approved": { requestId: id, orgId: id, userId: id, roles: list, previousRoles: list },
+  "platform.elevation.denied": { requestId: id, orgId: id, userId: id, roles: list },
+  "platform.elevation.cancelled": { requestId: id, orgId: id, userId: id, roles: list },
+  "platform.elevation.expired": { requestId: id, orgId: id, userId: id, roles: list },
   "auth.login.failed": { userId: id },
   "security.alert": { detection: identifier, detectionKey: identifier, userId: id, orgId: id, sink: identifier, epoch: identifier,
     lagSeconds: count, firstSeq: count, lastSeq: count, rows: count, added: list },
