@@ -262,15 +262,20 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
   const url = `/v1/engine/staff/${encodeURIComponent(member.id)}`
   const ordered = ROLES.map(([r]) => r).filter((r) => roles.includes(r))
   const added = ordered.filter((r) => !member.roles.includes(r))
+  const removed = member.roles.filter((r) => r in LABEL && r !== "platform_developer" && !roles.includes(r))
   const needsApproval = added.length > 0 && (self || (owners >= 2 && added.includes("platform_owner")))
   const requestMode = needsApproval && me.elevationRequest === true
   const requestApproval = (requestRoles = added) => {
     if (!requestRoles.length) return
     if (requestRoles.includes("platform_owner") && requestRoles.length > 1) { setError("Request an owner addition on its own; other roles need their own change."); return }
+    // A request only grants roles; a removal is its own direct change. Refuse a draft that means both.
+    if (removed.length) { setError("Requesting approval only adds roles. To remove a role too, save the removal on its own first."); return }
     setError("")
     setAction({
       title: `Request elevation for ${member.name}`,
-      description: `Asks for ${requestRoles.map((r) => LABEL[r] ?? r).join(", ")}. Another owner must approve it.`,
+      description: `Asks for ${requestRoles.map((r) => LABEL[r] ?? r).join(", ")}. ${requestRoles.includes("platform_owner")
+        ? "Another active owner must approve it."
+        : "Anyone who can decide may approve it, yourself included; your own approval is shown as Self Approved."}`,
       url: "/v1/engine/elevation-requests", method: "POST", fields: { user_id: member.id, roles: requestRoles },
       back: (e) => {
         const code = e.code ?? ""
@@ -323,7 +328,9 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
       </div>
       <p id={hint} className="text-xs text-muted-foreground">
         {owners >= 2 ? "Owner and Security can’t be held together while there are two or more owners. " : ""}{requestMode
-          ? "Adding this role needs another owner’s approval, so saving sends an elevation request. "
+          ? added.includes("platform_owner")
+            ? "Adding Owner needs another owner’s approval, so saving sends an elevation request. "
+            : "Adding this role needs approval from someone who can decide, so saving sends an elevation request. "
           : "Changes ask for a code from your authenticator app or email."}
       </p>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}

@@ -133,11 +133,14 @@ async function platformRoleGrants(c: pg.PoolClient) {
   })
 }
 
-/** Permissions the previous ceiling event for the same org did not have. The first known ceiling is the baseline; the
- *  predecessor is looked up in the FULL history (it may be older than the dedup window). Every in-window event is a
- *  candidate (EVENT_LIMIT newest rows per org, orgs capped most-recent-first by SCAN_LIMIT) - never a global row cap
- *  (that keeps the OLDEST rows and drops the newest, the 2026-12-15..17 hosted-shard silence) and never only the newest
- *  event per org (a narrowing after a widening in the window would hide the widening that precedes it). */
+/** Permissions the ceiling of an org has NOW that it did not have before the dedup window: one NET candidate per org,
+ *  its newest in-window event compared with the LAST ceiling before the window (looked up in the FULL history; a subject
+ *  with no pre-window history falls back to its earliest in-window event, which is its baseline). No global row cap (that
+ *  keeps the OLDEST rows and drops the newest, the 2026-12-15..17 hosted-shard silence) and no per-org candidate cap: a
+ *  flood of later updates cannot push a widening out of view because none of them is a candidate of its own, and the net
+ *  diff of the newest against the pre-window state names the added permissions however many events carried them. Orgs are
+ *  capped most-recent-first by SCAN_LIMIT. A narrowing after a widening back to the pre-window state is net-zero and
+ *  raises nothing: the alert reports what the current ceiling allows that it did not before the window. */
 async function widenedCeilings(c: pg.PoolClient) {
   const { rows } = await c.query<{ data: Record<string, unknown>; previous: Record<string, unknown> }>(
     `with windowed as (
@@ -145,32 +148,29 @@ async function widenedCeilings(c: pg.PoolClient) {
          and at >= clock_timestamp() - $1::interval
      ), subjects as (
        select subject from windowed group by subject order by max(at) desc limit $2
+     ), candidate as (
+       select distinct on (subject) subject, data, at, event_id from windowed
+       order by subject, at desc, event_id desc
+     ), baseline as (
+       select s.subject, coalesce(
+         (select p.data from event_outbox p where p.type='org.ceiling.updated' and p.subject = s.subject
+            and p.at < clock_timestamp() - $1::interval
+          order by p.at desc, p.event_id desc limit 1),
+         (select w0.data from windowed w0 where w0.subject = s.subject order by w0.at, w0.event_id limit 1)
+       ) previous
+       from subjects s
      )
-     select candidate.data, previous.data previous
-     from subjects s
-     join lateral (
-       select data, at, event_id from windowed w where w.subject = s.subject
-       order by at desc, event_id desc limit $3
-     ) candidate on true
-     join lateral (
-       select data from event_outbox p where p.type = 'org.ceiling.updated' and p.subject = s.subject
-         and (p.at < candidate.at or (p.at = candidate.at and p.event_id < candidate.event_id))
-       order by at desc, event_id desc limit 1
-     ) previous on true`, [DEDUP_WINDOW, SCAN_LIMIT, EVENT_LIMIT])
-  const widened = new Map<string, Set<string>>()
-  for (const row of rows) {
+     select c.data, b.previous from subjects s
+     join candidate c on c.subject = s.subject
+     join baseline b on b.subject = s.subject
+     where b.previous is not null`, [DEDUP_WINDOW, SCAN_LIMIT])
+  return rows.flatMap((row) => {
     const orgId = typeof row.data.org_id === "string" ? row.data.org_id : undefined
-    if (!orgId) continue
+    if (!orgId) return []
     const before = new Set(actions(row.previous.permissions))
-    const added = actions(row.data.permissions).filter((action) => !before.has(action))
-    if (!added.length) continue
-    let set = widened.get(orgId)
-    if (!set) widened.set(orgId, set = new Set<string>())
-    for (const action of added) set.add(action)
-  }
-  // One alert per org per pass, naming every permission any in-window widening added; the rest of the history stays in the
-  // diff above so a narrowing after a widening cannot hide the widening before it.
-  return [...widened].map(([orgId, added]) => ({ detection: "ceiling_widened", detectionKey: orgId, orgId, added: [...added].sort() }))
+    const added = [...new Set(actions(row.data.permissions).filter((action) => !before.has(action)))].sort()
+    return added.length ? [{ detection: "ceiling_widened", detectionKey: orgId, orgId, added }] : []
+  })
 }
 
 /** Out-of-band sink watchdog (CONSOLE §4.4): each configured sink's acknowledged cursor against the sequencer's last seq.

@@ -53,7 +53,13 @@ export async function migrateElevationRequests(c: Reader) {
         if NEW.status <> 'pending' or NEW.decided_by is not null or NEW.decided_at is not null
           or NEW.self_approved is not null or NEW.closed_by is not null or NEW.closed_at is not null
           then raise exception 'elevation requests are created pending'; end if;
-        if NEW.created_at is null then NEW.created_at := clock_timestamp(); end if;
+        -- Always server time: a caller-supplied created_at could backdate the row or set a future one that never lapses.
+        NEW.created_at := clock_timestamp();
+        -- An attributed insert must come from the requester themselves (an unattributed one is refused by the audit
+        -- trigger as before); a system or other user actor cannot file a request with a forged requester_id.
+        actor := coalesce(current_setting('noov.actor', true), '');
+        actor_user := case when actor like 'user:%' then substr(actor, 6) else null end;
+        if actor <> '' and (actor_user is null or actor_user <> NEW.requester_id) then raise exception 'elevation request is filed by its requester'; end if;
         if NEW.decision_deadline is not null and NEW.decision_deadline is distinct from NEW.created_at + interval '24 hours'
           then raise exception 'elevation request decision deadline is created_at + 24 hours'; end if;
         NEW.decision_deadline := NEW.created_at + interval '24 hours';
@@ -86,12 +92,13 @@ export async function migrateElevationRequests(c: Reader) {
         if NEW.self_approved is not null or NEW.closed_by is not null or NEW.closed_at is not null then raise exception 'denied elevation request carries only decision columns'; end if;
       elsif NEW.status = 'cancelled' then
         if NEW.closed_by is distinct from OLD.requester_id or NEW.closed_at is null then raise exception 'cancelled elevation request is closed by its requester'; end if;
-        if actor_user is not null and NEW.closed_by <> actor_user then raise exception 'closed_by must be the deciding actor'; end if;
+        if actor_user is null or NEW.closed_by <> actor_user then raise exception 'cancelled elevation request is closed by its requester'; end if;
         if NEW.decided_by is not null or NEW.decided_at is not null or NEW.self_approved is not null then raise exception 'cancelled elevation request has no decider'; end if;
       elsif NEW.status = 'expired' then
         if not (clock_timestamp() >= NEW.decision_deadline) then raise exception 'elevation request expired before its decision deadline'; end if;
         if NEW.closed_by is null or NEW.closed_at is null then raise exception 'expired elevation request needs its closer and time'; end if;
         if actor <> 'system:elevation' then raise exception 'expired elevation request is closed by the expiry pass'; end if;
+        if NEW.closed_by <> 'system:elevation' then raise exception 'expired elevation request is closed by the expiry pass'; end if;
         if NEW.decided_by is not null or NEW.decided_at is not null or NEW.self_approved is not null then raise exception 'expired elevation request has no decider'; end if;
       else
         raise exception 'invalid elevation request transition';

@@ -12510,6 +12510,8 @@ describe("f7 detections: sign-in bursts, privilege widening and sink lag", () =>
     // Plant past the cap first: the per-org scan must still see this test's own events.
     await q(`insert into event_outbox(class,type,schema,subject,subject_version,org_path,data)
       select 'audit','org.ceiling.updated',1,'f7-sat-' || g,1,'{}','{}' from generate_series(1,220) g`)
+    // No pre-window ceiling history for this org: its earliest in-window event is its own baseline (net-zero), and a
+    // later event's net diff against that baseline names what it added.
     await write("system:cli", "ceiling", { orgId, permissions: { "nexus:box": ["read"] } })
     await write("system:cli", "staff.roles", { orgId: platform, userId, previousRoles: ["platform_admin", "platform_support"], roles: ["platform_admin"] })
     await write("system:cli", "staff.roles", { orgId, userId, previousRoles: [], roles: ["admin"] })
@@ -14188,13 +14190,11 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
     if (errors.length) throw new AggregateError(errors, "f elevation teardown failed")
   }, 60_000)
 
-  test("the elevation catalog seed, the shared usability predicate and the fresh ceiling are present", async () => {
+  test("the elevation catalog seed and the shared usability predicate are present", async () => {
     expect(await q(`select 1 from acl_app where app='elevation'`)).toEqual([])
     expect((await q<{ resource: string; action: string }>(`select resource,action from acl_permission where app='auth' and resource='auth:remote.elevation' order by action`)).map((r) => `${r.resource}:${r.action}`))
       .toEqual(["auth:remote.elevation:decide", "auth:remote.elevation:request"])
     expect(await q(`select 1 from pg_proc where proname in ('noov_user_usable','noov_elevation_request_guard') order by proname`)).toHaveLength(2)
-    // Decision 1(a): the fresh ceiling carries no elevation capability; the deployment widens to grant it.
-    expect(ceiling.some((r) => r.resource === "auth:remote.elevation")).toBe(false)
     const me = await (await req(host, "/v1/me", { jar: ownerA.jar, headers: { accept: "application/json" } })).json() as any
     expect(me).toMatchObject({ elevationRequest: true, elevationDecide: true })
   })
@@ -14227,11 +14227,17 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
       expect([staleRow.status, staleRow.code]).toEqual([403, "forbidden"])
       expect([(await approveReq(ownerB, "no-such-id")).code]).toEqual(["forbidden"])
       expect([(await denyReq(ownerB, "no-such-id")).code]).toEqual(["forbidden"])
-      // Widen the ceiling: the caps become available and the detection notices the widening with both strings.
+      // Widen the ceiling: the caps become available and the detection notices the widening with both strings. The
+      // baseline is the deployment's pre-window ceiling, planted as a backdated event so this widening is net-new
+      // whatever earlier tests left behind; only events after this snapshot count (no beforeAll widening can satisfy it).
+      await qa(`insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data)
+        values($1,null,clock_timestamp()-interval '601 seconds','audit','org.ceiling.updated',1,$2,1,'{}',$3::jsonb)`,
+        [randomUUID(), `org:${pin}`, JSON.stringify({ org_id: pin, permissions: { "auth:platform": ["read"] } })])
+      const beforeWiden = await eventIds()
       await setCeiling(SURFACE)
       await detect()
-      const alerts = await q<{ data: any }>(`select data from event_outbox where type='security.alert'
-        and data->>'detection'='ceiling_widened' and data->>'org_id'=$1 order by at desc limit 5`, [pin])
+      const alerts = (await eventsSince(beforeWiden)).filter((e) => e.type === "security.alert"
+        && e.data?.detection === "ceiling_widened" && e.data?.org_id === pin)
       expect(alerts.some((row) => row.data.added.includes("auth:remote.elevation:request") && row.data.added.includes("auth:remote.elevation:decide"))).toBe(true)
     } finally {
       await dropRequest("no-such-id").catch(() => {})
@@ -14593,20 +14599,20 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
       const c2 = await createReq(ownerA, e2, ["platform_support"], await ownerA.next!())
       expect([c1.status, c2.status]).toEqual([201, 201]); r1 = c1.body.id; r2 = c2.body.id
       await qa(`update elevation_request set decision_deadline=clock_timestamp() - interval '1 minute' where id = any($1::text[])`, [[r1, r2]])
-      const before = await eventIds()
       const expired = await approveReq(ownerB, r1)
-      expect([expired.status, expired.code]).toEqual([409, "request_expired"])
-      expect((await q(`select status from elevation_request where id=$1`, [r1]))[0]!.status).toBe("pending")
-      const count = await expirePass()
-      expect(count).toBeGreaterThanOrEqual(2)
+      expect(expired.status).toBe(409)
+      expect(["request_expired", "request_closed"]).toContain(expired.code ?? "")
+      // The server's own expiry worker may already have closed the rows: the assertion is each row's final state and
+      // its single event, never the pass's own return count.
+      await expirePass()
       for (const id of [r1, r2]) {
         const [row] = await q<any>(`select * from elevation_request where id=$1`, [id])
         expect(row).toMatchObject({ status: "expired", closed_by: "system:elevation", decided_by: null, self_approved: null })
         expect(row.closed_at).not.toBeNull()
       }
-      const expiredEvents = (await eventsSince(before)).filter((e) => e.class === "audit")
       for (const id of [r1, r2]) {
-        const mine = expiredEvents.filter((e) => e.data?.request_id === id)
+        const mine = await q<any>(`select type, subject, data from event_outbox
+          where type='platform.elevation.expired' and data->>'request_id'=$1`, [id])
         expect(mine).toHaveLength(1)
         expect(mine[0]).toMatchObject({ type: "platform.elevation.expired", subject: `org:${pin}` })
         expect(mine[0]!.data).toMatchObject({ org_id: pin, user_id: id === r1 ? e1 : e2, roles: ["platform_support"] })
@@ -14668,12 +14674,65 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
         await runtimeActor(c, `user:${ownerA.id}`)
         await c.query(`update elevation_request set status='cancelled', closed_by='someone-else', closed_at=clock_timestamp() where id=$1`, [pending.id])
       })).rejects.toThrow(/closed by its requester/)
+      // A system actor must not cancel (no user requester), and an expired transition needs the expiry closer.
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, "system:x")
+        await c.query(`update elevation_request set status='cancelled', closed_by=$2, closed_at=clock_timestamp() where id=$1`, [pending.id, ownerA.id])
+      })).rejects.toThrow(/closed by its requester/)
+      await qa(`update elevation_request set decision_deadline=clock_timestamp() - interval '1 minute' where id=$1`, [pending.id])
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, "system:elevation")
+        await c.query(`update elevation_request set status='expired', closed_by='system:someone', closed_at=clock_timestamp() where id=$1`, [pending.id])
+      })).rejects.toThrow(/expiry pass/)
+      await qa(`update elevation_request set decision_deadline=created_at + interval '24 hours' where id=$1`, [pending.id])
+      // Insert attribution: a forged requester (actor is not the requester) is refused, and created_at never keeps a caller's value.
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerB.id}`)
+        await c.query(`insert into elevation_request(id,subject_id,requester_id,roles) values($1,$2,$3,array['platform_support'])`, [randomUUID(), subject, ownerA.id])
+      })).rejects.toThrow(/filed by its requester/)
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`insert into elevation_request(id,subject_id,requester_id,roles,created_at,decision_deadline) values($1,$2,$3,array['platform_support'],clock_timestamp()+interval '1 day',clock_timestamp()+interval '2 days')`, [randomUUID(), subject, ownerA.id])
+      })).rejects.toThrow(/created_at \+ 24 hours/)
+      // A supplied future created_at is overwritten with server time, so the row still lapses 24 hours from now.
+      const freshSubject = await mkSubject("guard-overwrite")
+      const overwritten = await runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        const r = await c.query(`insert into elevation_request(id,subject_id,requester_id,roles,created_at) values($1,$2,$3,array['platform_support'],clock_timestamp()+interval '1 day') returning id,created_at,decision_deadline`, [randomUUID(), freshSubject, ownerA.id])
+        return r.rows[0]
+      })
+      rows.push(overwritten.id)
+      const skew = (await q<{ skew: number }>(`select extract(epoch from created_at - clock_timestamp())::float8 skew from elevation_request where id=$1`, [overwritten.id]))[0]!.skew
+      expect(Math.abs(skew)).toBeLessThan(5)
+      expect(new Date(overwritten.decision_deadline).getTime() - new Date(overwritten.created_at).getTime()).toBe(24 * 60 * 60 * 1000)
       await expect(runtimeTx(async (c) => {
         await runtimeActor(c, `user:${ownerA.id}`)
         await c.query(`update elevation_request set status='expired', closed_by='system:elevation', closed_at=clock_timestamp() where id=$1`, [pending.id])
       })).rejects.toThrow(/expired before its decision deadline/)
       await expect(runtimeTx((c) => c.query(`delete from elevation_request where id=$1`, [pending.id]))).rejects.toThrow(/permission denied/)
       await expect(runtimeTx((c) => c.query(`truncate elevation_request`))).rejects.toThrow(/permission denied/)
+
+      // The trigger computes self_approved from the decider and never trusts the caller's value, in both directions:
+      // a requester's own approval with self_approved forced false reads back TRUE; an independent decider's approval
+      // with self_approved forced true reads back FALSE. (The migration role writes the row; the value is recomputed.)
+      const selfDecider = await runtimeInsert(ownerA.id, ownerA.id, await mkSubject("guard-self-decider"), ["platform_support"])
+      rows.push(selfDecider.id)
+      await qa(`update elevation_request set self_approved=false where id=$1`, [selfDecider.id])
+      const selfRead = await runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        const r = await c.query(`update elevation_request set status='approved', decided_by=$2, decided_at=clock_timestamp() where id=$1 returning self_approved`, [selfDecider.id, ownerA.id])
+        return r.rows[0]
+      })
+      expect(selfRead.self_approved).toBe(true)
+      const independent = await runtimeInsert(ownerA.id, ownerA.id, await mkSubject("guard-independent"), ["platform_support"])
+      rows.push(independent.id)
+      await qa(`update elevation_request set self_approved=true where id=$1`, [independent.id])
+      const independentRead = await runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerB.id}`)
+        const r = await c.query(`update elevation_request set status='approved', decided_by=$2, decided_at=clock_timestamp() where id=$1 returning self_approved`, [independent.id, ownerB.id])
+        return r.rows[0]
+      })
+      expect(independentRead.self_approved).toBe(false)
 
       // Approved after the deadline raises in the guard.
       const late = await runtimeInsert(ownerB.id, ownerB.id, await mkSubject("guard-late"), ["platform_admin"])
@@ -14737,6 +14796,125 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
     expect(rows.some((r) => r.self_approved)).toBe(true)
     expect(rows.some((r) => !r.self_approved)).toBe(true)
   }, 60_000)
+
+  test("the remaining refusals each have a proof: request_pending, no_approval_needed, a lost decider capability and the inverse substitution", async () => {
+    const s1 = await mkSubject("refusals-1")
+    const s2 = await mkSubject("refusals-2")
+    let r1 = ""
+    const decider = await mkOwner("decider") // a third owner, freed up to lose the decide capability alone
+    try {
+      // A second request for a subject that already has one pending is 409 request_pending; after the first closes
+      // the slot is free again.
+      const first = await createReq(ownerA, s1, ["platform_support"], await ownerA.next!())
+      expect(first.status).toBe(201); r1 = first.body.id
+      const second = await createReq(ownerA, s1, ["platform_admin"])
+      expect([second.status, second.code]).toEqual([409, "request_pending"])
+      expect((await cancelReq(ownerA, r1)).status).toBe(200)
+      const reopened = await createReq(ownerA, s1, ["platform_admin"], await ownerA.next!())
+      expect(reopened.status).toBe(201); r1 = reopened.body.id
+
+      // With only one owner, an owner addition is refused as no_approval_needed: the sole owner adds directly.
+      await qa(`update member set role='platform_admin' where "organizationId"=$1 and "userId"=$2`, [pin, ownerB.id])
+      await qa(`update member set role='platform_admin' where "organizationId"=$1 and "userId"=$2`, [pin, decider.id])
+      expect((await owners()).owners).toBe(1)
+      const sole = await createReq(ownerA, s2, ["platform_owner"])
+      expect([sole.status, sole.code]).toEqual([409, "no_approval_needed"])
+      expect(await roleOf(s2)).toBeNull()
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerB.id])
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, decider.id])
+
+      // The inverse substitution: a ceiling that grants staff:manage but NOT the decide capability refuses approve
+      // (and deny) with 403, even for an owner who holds the direct path.
+      await setCeiling({ "auth:platform": ["read"], "auth:platform.staff": ["manage"] })
+      expect((await engineCall(ownerB.jar, "GET", "elevation-requests").then(call)).status).toBe(200)
+      const noDecide = await approveReq(ownerB, r1)
+      expect([noDecide.status, noDecide.code]).toEqual([403, "forbidden"])
+      expect((await denyReq(ownerB, r1)).status).toBe(403)
+      expect((await q(`select status from elevation_request where id=$1`, [r1]))[0]!.status).toBe("pending")
+      await setCeiling(SURFACE)
+
+      // A decider who loses the decide capability between the pre-check and the commit gets the verifier's refusal:
+      // the role change commits while the approve request waits at the ACL fence, after its read-only pre-check.
+      const holder = await db.connect()
+      let pending: Promise<Awaited<ReturnType<typeof call>>> | undefined
+      try {
+        await holder.query("begin")
+        await holder.query(`select set_config('noov.actor','test:fixture',true), set_config('noov.op','test:fixture',true)`)
+        await holder.query(`select revision from acl_revision where one for update`)
+        await holder.query(`update member set role='platform_support' where "organizationId"=$1 and "userId"=$2`, [pin, decider.id])
+        const { rows: [{ pid }] } = await holder.query("select pg_backend_pid() pid")
+        const code = await decider.next!()
+        pending = approveReq(decider, r1, code)
+        void pending.catch(() => {})
+        for (let n = 0; ; n++) {
+          const waiting = await q(`select 1 from pg_stat_activity where datname=current_database()
+            and $1=any(pg_blocking_pids(pid)) and query like 'select revision from acl_revision%'`, [pid])
+          if (waiting.length) break
+          if (n > 2000) throw new Error("the approve request never waited for the fence")
+          await Bun.sleep(5)
+        }
+        await holder.query("commit")
+      } finally { await holder.query("rollback").catch(() => {}); holder.release(); await pending?.catch(() => {}) }
+      const outcome = await pending!
+      expect([outcome.status, outcome.code]).toEqual([403, "step_up_required"])
+      expect((await q(`select status from elevation_request where id=$1`, [r1]))[0]!.status).toBe("pending")
+      expect(await roleOf(s1)).toBeNull()
+      // Nothing was applied.
+      expect((await q(`select count(*)::int n from event_outbox where type='platform.elevation.approved' and data->>'request_id'=$1`, [r1]))[0]!.n).toBe(0)
+    } finally {
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerB.id]).catch(() => {})
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, decider.id]).catch(() => {})
+      await setCeiling(SURFACE)
+      await dropMember(s1).catch(() => {})
+      await dropRequest(r1).catch(() => {})
+      await dropMember(decider.id).catch(() => {})
+    }
+  }, 180_000)
+
+  test("a fresh deployment whose ceiling predates the elevation capabilities still bootstraps; a missing required capability still refuses", async () => {
+    const database = `elev_stale_${randomBytes(8).toString("hex")}`
+    const url = new URL(DB)
+    url.pathname = `/${database}`
+    await db.query(`create database ${database}`)
+    const fresh = new pg.Pool({ connectionString: url.href })
+    try {
+      await sh([NODE, "dist/server/server/cli.js", "migrate"], { ...env, DATABASE_URL: url.href, RUN_MIGRATIONS: "1" })
+      await fresh.query(`select set_config('noov.actor', 'test:fixture', false)`)
+      // The fresh ceiling is seeded from the owner list, the elevation capabilities included.
+      expect((await fresh.query(`select resource||':'||action p from acl_org_ceiling where resource='auth:remote.elevation' order by 1`)).rows.map((r) => r.p))
+        .toEqual(["auth:remote.elevation:decide", "auth:remote.elevation:request"])
+      // A deployment whose owner ceiling predates them: drop the two capabilities and the setup check still passes.
+      await fresh.query(`delete from acl_org_ceiling where resource='auth:remote.elevation'`)
+      const status = async () => {
+        const out = await sh([process.execPath, "-e", `
+          const { publicSetupStatus, setupStatus } = await import("./server/bootstrap-owner.ts")
+          const { pool } = await import("./server/db.ts")
+          try { console.log(JSON.stringify({ public: await publicSetupStatus(), private: await setupStatus() })) } finally { await pool.end() }
+        `], { ...env, DATABASE_URL: appUrl().replace(/\/[^/]+$/, `/${database}`), RUN_MIGRATIONS: "0" })
+        return JSON.parse(out) as { public: { name: string } | null; private: { name: string } | null }
+      }
+      expect(await status()).toMatchObject({ public: { name: "Noovoleum" }, private: { name: "Noovoleum" } })
+      // A required owner capability missing (auth:platform:read) still refuses public setup and the owner create
+      // behind it; the loopback installer's status (publicSetupStatus gated) reports unavailable too.
+      await fresh.query(`delete from acl_org_ceiling where resource='auth:platform' and action='read'`)
+      expect((await status()).public).toBeNull()
+      const createdWithMissingCap = await sh([process.execPath, "-e", `
+        const { createFirstOwner } = await import("./server/bootstrap-owner.ts")
+        const { pool } = await import("./server/db.ts")
+        try {
+          await createFirstOwner({ name: "Owner", email: "o@noov.test", password: "correct-horse-battery" })
+          console.log("created")
+        } catch (e) { console.log(e instanceof Error ? e.message : String(e)) } finally { await pool.end() }
+      `], { ...env, DATABASE_URL: appUrl().replace(/\/[^/]+$/, `/${database}`), RUN_MIGRATIONS: "0" })
+      expect(createdWithMissingCap).toMatch(/platform permission ceiling/)
+      // And the ceiling widening carries the setup check again.
+      await fresh.query(`insert into acl_org_ceiling values((select org_id from noov_platform where one),'auth:platform','read')`)
+      expect((await status()).public).toMatchObject({ name: "Noovoleum" })
+    } finally {
+      await fresh.end()
+      await db.query(`drop database ${database}`)
+    }
+  }, 180_000)
 
   test("route inventory lists exactly the five elevation routes as public-v1 and no revoke route", async () => {
     const routes = await Bun.file("contract/routes.json").json() as { method: string; path: string; class: string }[]

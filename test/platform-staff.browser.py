@@ -67,13 +67,28 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
-                state = {"manage": True, "staff": staff_fixture(), "refuse": None, "late": None, "hold": False, "more": False}
-                patches, held = [], []
+                state = {"manage": True, "staff": staff_fixture(), "refuse": None, "late": None, "hold": False, "more": False,
+                         # One pending request (requested by this caller, so approve/deny/cancel are all offered) and one
+                         # self-approved closed row: page 6 must render both, with the (Self Approved) label.
+                         "elevations": [
+                             {"id": "elev-pending", "subject": {"id": "tari", "name": "Tari Pending", "email": "tari@pending.example"},
+                              "requester": {"id": "raisal", "name": "Raisal Wardana"}, "roles": ["platform_support"], "status": "pending",
+                              "created_at": "2026-12-20T02:00:00Z", "decision_deadline": "2026-12-21T02:00:00Z",
+                              "decided_by": None, "decided_at": None, "self_approved": None, "closed_by": None, "closed_at": None,
+                              "can_approve": True, "can_deny": True, "can_cancel": True},
+                             {"id": "elev-self", "subject": {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example"},
+                              "requester": {"id": "devi", "name": "Devi Lestari"}, "roles": ["platform_admin"], "status": "approved",
+                              "created_at": "2026-12-19T02:00:00Z", "decision_deadline": "2026-12-20T02:00:00Z",
+                              "decided_by": {"id": "devi", "name": "Devi Lestari"}, "decided_at": "2026-12-19T03:00:00Z",
+                              "self_approved": True, "closed_by": None, "closed_at": None,
+                              "can_approve": False, "can_deny": False, "can_cancel": False}]}
+                patches, held, elevation_posts = [], [], []
                 page.clock.install()  # time flows; lets a test make the staff read stale and refetch it on reconnect
 
                 def me(r):
                     return r.fulfill(json={"user": {"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "platformAdmin": True}, "orgs": [ORG],
                                            "platformOwner": True, "platformRead": True, "userRead": True, "staffManage": state["manage"],
+                                           "elevationRequest": True, "elevationDecide": True,
                                            "mfaEnabled": True, "authenticator": True})
 
                 page.route("**/v1/me", me)
@@ -94,7 +109,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                            "owners": sum("platform_owner" in m["roles"] for m in state["staff"]), "usable_owners": 2})
 
                 page.route("**/v1/engine/staff", staff_read)
-                page.route("**/v1/engine/elevation-requests", lambda r: r.fulfill(json={"can_request": True, "items": []}))
 
                 def change(r):
                     body = r.request.post_data_json
@@ -116,6 +130,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(json={"ok": True})
 
                 page.route("**/v1/engine/staff/*", change)
+                def elevation_post(r):
+                    elevation_posts.append({"method": r.request.method, "url": urlsplit(r.request.url).path, "body": r.request.post_data_json})
+                    return r.fulfill(json={"ok": True})
+                page.route("**/v1/engine/elevation-requests/*", elevation_post)
+                page.route("**/v1/engine/elevation-requests", lambda r: elevation_post(r) if r.request.method == "POST" else r.fulfill(json={"can_request": True, "items": state["elevations"]}))
 
                 def shot(name):
                     page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)")
@@ -150,6 +169,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert own.get_attribute("aria-describedby"), "the control names its explanation"
                 if not phone:
                     expect(page.get_by_role("link", name="Platform staff")).to_be_visible()
+                # Page 6's Pending approvals table: a pending row offers approve, deny and cancel; a self-approved
+                # closed row carries the (Self Approved) label on the decider.
+                approvals = page.get_by_role("region", name="Pending approvals")
+                expect(approvals).to_be_visible()
+                expect(approvals.get_by_role("heading", name="Pending approvals", exact=True)).to_be_visible()
+                pending_row = approvals.locator('[data-elevation-id="elev-pending"]')
+                expect(pending_row).to_contain_text("Tari Pending")
+                expect(pending_row.get_by_role("button", name="Approve elevation for Tari Pending", exact=True)).to_be_visible()
+                expect(pending_row.get_by_role("button", name="Deny elevation for Tari Pending", exact=True)).to_be_visible()
+                expect(pending_row.get_by_role("button", name="Cancel elevation request for Tari Pending", exact=True)).to_be_visible()
+                self_row = approvals.locator('[data-elevation-id="elev-self"]')
+                expect(self_row).to_contain_text("Budi Santoso")
+                expect(self_row.get_by_text("(Self Approved)", exact=True)).to_be_visible()
+                expect(self_row.get_by_role("button")).to_have_count(0)
                 shot("staff-list")
                 own.click()
                 expect(row("Raisal Wardana").get_by_role("checkbox", name="Owner")).to_be_enabled()
@@ -174,6 +207,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("staff-roles")
                 expect(form.get_by_text("Owner and Security can’t be held together while there are two or more owners.", exact=False)).to_be_visible()
                 form.get_by_role("checkbox", name="Security").click()
+                # Adding a role to Devi also offers the request path: this caller holds the request capability.
+                expect(form.get_by_role("button", name="Request approval", exact=True)).to_be_visible()
                 state["refuse"] = problem("separation_of_duties", 409)
                 form.get_by_role("button", name="Save roles").click()
                 expect(form.get_by_role("alert").filter(has_text="Not saved: choose Owner or Security for this person, not both.")).to_be_visible()
@@ -311,6 +346,42 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_label("Find a user to add as staff")).to_have_count(0)
                 assert len(patches) == count
                 shot("staff-reader")
+
+                # 6. Request mode (desktop only): a role grant's prompt names the decide permission and self-approval,
+                # never the owner-only wording; a draft mixing additions and removals is refused in plain words.
+                if not phone:
+                    # Sari as a plain Security holder: adding Support is a role grant (not self), so the button appears.
+                    state["staff"] = [{"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "roles": ["platform_owner"], "suspended": False},
+                                      {"id": "devi", "name": "Devi Lestari", "email": "devi@noovoleum.example", "roles": ["platform_owner"], "suspended": False},
+                                      {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example", "roles": ["platform_admin"], "suspended": False},
+                                      {"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": ["platform_security"], "suspended": False}]
+                    state["manage"] = True
+                    page.goto(origin + "/system/staff")
+                    row("Sari Wulandari").get_by_role("button", name="Change roles").click()
+                    sari_form = row("Sari Wulandari")
+                    sari_form.get_by_role("checkbox", name="Support").click()
+                    sari_form.get_by_role("button", name="Request approval", exact=True).click()
+                    dialog = page.get_by_role("dialog", name="Request elevation for Sari Wulandari")
+                    expect(dialog).to_be_visible()
+                    expect(dialog.get_by_text("Anyone who can decide may approve it, yourself included; your own approval is shown as Self Approved.", exact=False)).to_be_visible()
+                    expect(dialog.get_by_text("Another owner must approve it.", exact=False)).to_have_count(0)
+                    expect(dialog.get_by_label("Authenticator code", exact=True)).to_be_focused()
+                    dialog.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
+                    expect(dialog).to_have_count(0)
+                    assert any(p["url"] == "/v1/engine/elevation-requests" and p["body"].get("roles") == ["platform_support"]
+                               for p in elevation_posts), elevation_posts
+                    # A mixed draft: add Owner while removing Security (two owners exist). The request path refuses it
+                    # in plain words and posts nothing.
+                    row("Sari Wulandari").get_by_role("button", name="Change roles").click()
+                    sari_form = row("Sari Wulandari")
+                    sari_form.get_by_role("checkbox", name="Security").click()
+                    sari_form.get_by_role("checkbox", name="Owner").click()
+                    before = len(elevation_posts)
+                    sari_form.get_by_role("button", name="Request approval", exact=True).click()
+                    expect(sari_form.get_by_role("alert").filter(has_text="Requesting approval only adds roles. To remove a role too, save the removal on its own first.")).to_be_visible()
+                    assert len(elevation_posts) == before, elevation_posts
+                    sari_form.get_by_role("button", name="Cancel", exact=True).click()
+
                 assert not errors, errors
                 context.close()
                 print(f"PASS platform-staff {width}px {theme}: list, self row removes only, refusals keep the draft (preflight and late), "

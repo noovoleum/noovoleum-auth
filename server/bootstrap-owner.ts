@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { z } from "zod"
 import { auth } from "./auth.ts"
-import { pathCeiling, PLATFORM_ROLES, roleTokens } from "./acl.ts"
+import { ELEVATION_DECIDE, ELEVATION_REQUEST, pathCeiling, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { issuer, origin } from "./keys.ts"
 import { writeAudit } from "./audit-write.ts"
@@ -14,7 +14,7 @@ const ssoPermissions = ["sso:connection:read", "sso:connection:manage"]
 const ssoAudience = `${origin}/sso`
 // Decision 1(a): the elevation capabilities are auth-app catalog rows (owner-list seed), optional for a deployment
 // whose owner ceiling predates them; no tenant role holds them.
-const elevationPermissions = ["auth:remote.elevation:request", "auth:remote.elevation:decide"]
+const elevationPermissions = [ELEVATION_REQUEST, ELEVATION_DECIDE]
 const emailField = z.string().trim().toLowerCase().max(254).email()
 const input = z.strictObject({
   name: z.string().trim().min(1).max(128),
