@@ -24,7 +24,8 @@ const AUDIT_KEYS = new Set([
   "custom_permissions", "approval_id", "risk", "audit_ids", "truncated", "table", "operation", "row_id", "audit_event_id", "version", "via", "actions",
   "affects_descendants", "session_id", "parent_id", "previous_parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
   "sink", "epoch", "first_seq", "last_seq", "url", "expires_at", "change_id", "detection", "detection_key", "lag_seconds",
-  "type_set", "class_set", "subject_set", "provider_id", "domain", "issuer", "previous_domain", "domain_verified", "secret_rotated", "links", "account_subject",
+  "type_set", "class_set", "subject_set", "provider_id", "domain", "issuer", "previous_domain", "domain_verified", "secret_rotated", "certificate_rotated", "links", "account_subject",
+  "protocol", "idp_entity_id",
 ])
 const CONTRACT_KEYS = new Set([
   "org_id", "user_id", "role", "permission", "permissions", "status", "previous_status", "affects_descendants", "session_id",
@@ -125,8 +126,11 @@ const valueRules: Record<string, ValueRule> = {
   previous_domain: text,
   domain_verified: bool,
   secret_rotated: bool,
+  certificate_rotated: bool,
   links: textList,
   account_subject: text,
+  protocol: text,
+  idp_entity_id: text,
   type_set: bool,
   class_set: bool,
   subject_set: bool,
@@ -172,7 +176,7 @@ const auditEventRules: Record<string, EventRule> = {
   "audit.split": { required: ["rows"] },
   "sink.reconciled": { required: ["sink", "epoch", "first_seq", "last_seq"] },
   "sso.connection.created": { required: ["provider_id", "org_id", "domain", "issuer"] },
-  "sso.connection.updated": { required: ["provider_id", "org_id", "domain", "secret_rotated"] },
+  "sso.connection.updated": { required: ["provider_id", "org_id", "domain"], values: { domain_verified: bool, secret_rotated: bool, certificate_rotated: bool } },
   "sso.connection.challenge": { required: ["provider_id", "domain"] },
   "sso.connection.verified": { required: ["provider_id", "domain"] },
   "sso.connection.deleted": { required: ["provider_id", "org_id", "domain"], values: { links: textList } },
@@ -267,7 +271,7 @@ const topLevelKey: Record<string, string> = {
   firstSeq: "first_seq", lastSeq: "last_seq", detectionKey: "detection_key", lagSeconds: "lag_seconds",
   typeSet: "type_set", classSet: "class_set", subjectSet: "subject_set",
   providerId: "provider_id", organizationId: "org_id", previousDomain: "previous_domain", domainVerified: "domain_verified", secretRotated: "secret_rotated",
-  accountSubject: "account_subject",
+  certificateRotated: "certificate_rotated", accountSubject: "account_subject", idpEntityId: "idp_entity_id",
 }
 const snakeData = (detail: Record<string, unknown>) => Object.fromEntries(Object.entries(detail).map(([key, value]) => [topLevelKey[key] ?? key, value]))
 
