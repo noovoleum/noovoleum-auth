@@ -98,6 +98,59 @@ sequentialNames.add("app audience edit")
 if (targets.length === 0) {
   const seqMatched = matched.filter((u) => sequentialNames.has(u.name))
   const parMatched = matched.filter((u) => !sequentialNames.has(u.name))
+  const expandDescribe = (u: Unit): Target[] => {
+    // Split `f elevation` (20 tests, many waiting on real 30s TOTP windows) across workers so it
+    // doesn't pin a single worker for 10+ minutes. Keep the 3 tests that assert across approved
+    // rows together in one coupled target so their shared DB state stays intact.
+    if (u.kind === "describe" && u.name.startsWith("f elevation:")) {
+      const coupled = new Set([
+        "owner addition with two owners: request and approve both write one audit-class event and member gains platform_owner",
+        "self-approval of a role grant is labelled: self_approved true, self_approved event, runtime tamper refused",
+        "every approved row couples to exactly one self_approved or approved event matching its flag",
+      ])
+      const blockLines = lines.slice(u.startLine, u.endLine)
+      const inner: { name: string; start: number }[] = []
+      for (let i = 0; i < blockLines.length; i++) {
+        const m = blockLines[i]!.match(/^\s+test\(\s*(["'`])(.+?)\1/)
+        if (m) inner.push({ name: m[2]!, start: i })
+      }
+      if (inner.length > 1) {
+        const out: Target[] = []
+        const coupledPatterns: string[] = []
+        let coupledWeight = 0
+        for (let idx = 0; idx < inner.length; idx++) {
+          const item = inner[idx]!
+          const end = idx + 1 < inner.length ? inner[idx + 1]!.start : blockLines.length
+          const body = blockLines.slice(item.start, end).join("\n")
+          // Weight TOTP/step-up waits heavily (equivalent to ~400 lines per wait) for LPT balancing.
+          const totpHits = (body.match(/\.next\(\)|enrollStepUp\(/g) ?? []).length
+          const w = Math.max(1, end - item.start) + totpHits * 400
+          const pat = `^${escapeRe(u.name)} ${escapeRe(item.name)}$`
+          if (coupled.has(item.name)) {
+            coupledPatterns.push(pat)
+            coupledWeight += w
+          } else {
+            out.push({ label: `${u.name} > ${item.name}`, pattern: pat, weight: w })
+          }
+        }
+        if (coupledPatterns.length > 0) {
+          out.push({
+            label: `${u.name} (coupled approvals)`,
+            pattern: coupledPatterns.map((p) => `(?:${p})`).join("|"),
+            weight: coupledWeight,
+          })
+        }
+        return out
+      }
+    }
+    return [
+      {
+        label: u.name,
+        pattern: u.kind === "test" ? `^${escapeRe(u.name)}$` : `^${escapeRe(u.name)} `,
+        weight: u.weight,
+      },
+    ]
+  }
   if (seqMatched.length > 0 && parMatched.length > 0) {
     targets.push({
       label: `prelude (${seqMatched.length} sequential units)`,
@@ -107,18 +160,12 @@ if (targets.length === 0) {
       weight: seqMatched.reduce((sum, u) => sum + u.weight, 0),
     })
     for (const u of parMatched) {
-      targets.push({
-        label: u.name,
-        pattern: u.kind === "test" ? `^${escapeRe(u.name)}$` : `^${escapeRe(u.name)} `,
-        weight: u.weight,
-      })
+      targets.push(...expandDescribe(u))
     }
   } else {
-    targets = matched.map((u) => ({
-      label: u.name,
-      pattern: u.kind === "test" ? `^${escapeRe(u.name)}$` : `^${escapeRe(u.name)} `,
-      weight: u.weight,
-    }))
+    for (const u of matched) {
+      targets.push(...expandDescribe(u))
+    }
   }
 }
 
