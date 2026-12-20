@@ -188,8 +188,8 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
             <RadioGroup value={source} onValueChange={(v) => setSource(v as Source)} aria-label="Identity provider configuration" className="flex flex-wrap gap-4">
               {choice("source", "url", "Metadata URL")}{choice("source", "xml", "Metadata XML")}{choice("source", "manual", "Enter manually")}
             </RadioGroup>
-            {source === "url" && field("metadata-url", "Metadata URL", metadataUrl, setMetadataUrl, { placeholder: "https://idp.example.com/saml/metadata", hint: "Fetched once when you save; the document is stored, not the link." })}
-            {source === "xml" && area("metadata-xml", "Metadata XML", metadataXml, setMetadataXml, ".xml,application/xml,text/xml", "The identity provider’s SAML metadata: its entity ID, sign-in URL and signing certificate.")}
+            {source === "url" && field("metadata-url", "Metadata URL", metadataUrl, setMetadataUrl, { placeholder: "https://idp.example.com/saml/metadata", hint: "Fetched once when you save; its entity ID, sign-in URLs and signing certificates are stored, not the link." })}
+            {source === "xml" && area("metadata-xml", "Metadata XML", metadataXml, setMetadataXml, ".xml,application/xml,text/xml", "The identity provider’s SAML metadata, parsed once when you save: its entity ID, sign-in URL and signing certificates are stored, not the document.")}
             {source === "manual" && <>
               {field("entity", "IdP entity ID", idpEntityId, setIdpEntityId, { placeholder: "https://idp.example.com/saml" })}
               {field("sso", "IdP sign-in URL", ssoUrl, setSsoUrl, { placeholder: "https://idp.example.com/saml/sso", hint: "The single sign-on URL for the HTTP-Redirect binding." })}

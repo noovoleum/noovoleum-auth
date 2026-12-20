@@ -13199,7 +13199,7 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
     return new URL(r.body.authorizeUrl)
   }
   const craftState = (payload: Record<string, unknown>) => {
-    const body = Buffer.from(JSON.stringify({ v: 1, providerId: "p", rowId: "r", userId: "u", sessionId: "s", cfgHash: "h", nonce: "n", ...payload })).toString("base64url")
+    const body = Buffer.from(JSON.stringify({ v: 1, purpose: "link", providerId: "p", rowId: "r", userId: "u", sessionId: "s", cfgHash: "h", nonce: "n", ...payload })).toString("base64url")
     const key = createHmac("sha256", env.BETTER_AUTH_SECRET!).update("noov:sso-link-state").digest()
     const sig = createHmac("sha256", key).update(body).digest("base64url")
     return `${body}.${sig}`
@@ -14083,13 +14083,24 @@ syncBuiltinESMExports();`)
     const mkIdp = () => { const tag = hex(); return samlIdp(`https://idp-${tag}.example/saml`, `https://idp-${tag}.example/sso`) }
     type Idp = ReturnType<typeof mkIdp>
     /** The plugin's SAMLConfig shape exactly as the create endpoint stores it (the seed and the create proof share it). */
-    const samlConfigOf = (providerId: string, idp: Idp, source: "manual" | "metadata" = "manual") => ({
+    const samlConfigOf = (providerId: string, idp: Idp, _source: "manual" | "metadata" = "manual") => ({
       issuer: spOf(providerId).entityId, entryPoint: idp.ssoUrl,
-      idpMetadata: source === "manual"
-        ? { entityID: idp.entityId, cert: idp.cert.pem, singleSignOnService: [{ Binding: REDIRECT, Location: idp.ssoUrl }] }
-        : { metadata: idp.metadata },
+      idpMetadata: { entityID: idp.entityId, cert: idp.cert.pem, singleSignOnService: [{ Binding: REDIRECT, Location: idp.ssoUrl }] },
       spMetadata: { metadata: spOf(providerId).metadata }, wantAssertionsSigned: true, authnRequestsSigned: false, identifierFormat: PERSISTENT,
     })
+    /** A metadata document built from an IdP, optionally with a comment decoy, a POST SSO or an encryption-only key. */
+    const metadataOf = (idp: Idp, opts: { decoy?: string; enc?: string; post?: string; signing?: string } = {}) => {
+      const sign = opts.signing ?? idp.cert.body
+      const key = (use: string, body: string) => `<md:KeyDescriptor use="${use}"><ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:X509Data><ds:X509Certificate>${body}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor>`
+      return `<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="${idp.entityId}">`
+        + `<md:IDPSSODescriptor WantAuthnRequestsSigned="false" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">`
+        + key("signing", sign) + (opts.enc ? key("encryption", opts.enc) : "")
+        + `<md:NameIDFormat>${PERSISTENT}</md:NameIDFormat>`
+        + (opts.decoy ? `<!-- <md:SingleSignOnService Binding="${REDIRECT}" Location="${opts.decoy}"/> -->` : "")
+        + `<md:SingleSignOnService Binding="${REDIRECT}" Location="${idp.ssoUrl}"/>`
+        + (opts.post ? `<md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="${opts.post}"/>` : "")
+        + `</md:IDPSSODescriptor></md:EntityDescriptor>`
+    }
     const seedSaml = async (orgId: string, idp: Idp, opts: { domain?: string; domainVerified?: boolean } = {}) => {
       const providerId = `saml-${hex()}`
       const id = randomUUID()
@@ -14178,6 +14189,9 @@ syncBuiltinESMExports();`)
           [{ metadataXml: idp.metadata, metadataUrl: "https://idp.example/metadata" }, 400, "invalid_saml_source"],
           [{ idpEntityId: idp.entityId, ssoUrl: idp.ssoUrl, certificate: "not a certificate" }, 400, "invalid_certificate"],
           [{ idpEntityId: idp.entityId, ssoUrl: "javascript:alert(1)", certificate: idp.cert.pem }, 400, "invalid_sso_url"],
+          [{ idpEntityId: idp.entityId, ssoUrl: "http://idp.example/sso", certificate: idp.cert.pem }, 400, "invalid_sso_url"],
+          [{ metadataUrl: "http://idp.example/metadata" }, 400, "invalid_metadata_url"],
+          [{ metadataXml: metadataOf(idp).replace(idp.ssoUrl, "http://idp.example/sso") }, 400, "invalid_saml_metadata"],
           [{ idpEntityId: " ", ssoUrl: idp.ssoUrl, certificate: idp.cert.pem }, 400, "invalid_idp_entity_id"],
           [{ metadataXml: noCert }, 400, "saml_metadata_incomplete"],
           [{ metadataXml: "<x/>" }, 400, "saml_metadata_incomplete"],
@@ -14195,6 +14209,35 @@ syncBuiltinESMExports();`)
         expect(await snapshot()).toEqual(before)
         expect(await attemptRows(mgr.uid)).toEqual([])
         expect(await usedRows(mgr.uid)).toEqual([])
+      } finally {
+        await mgr.su.cleanup()
+      }
+    }, 120_000)
+
+    test("f saml metadata parse: a comment-wrapped decoy SingleSignOnService is parsed to the real value and encryption certificates are ignored", async () => {
+      const idp = mkIdp()
+      const decoy = mkIdp()
+      const org = await mkOrg("samldecoy")
+      const mgr = await mkManager(org, "samldecoy")
+      const providerId = `saml-${hex()}`
+      const domain = `samldecoy-${hex()}.example`
+      const xml = metadataOf(idp, { decoy: decoy.ssoUrl, enc: decoy.cert.body })
+      try {
+        const proof = await mgr.su.next()
+        const r = await engineCall(mgr.jar, "POST", "sso/connections", {
+          organizationId: org.id, providerId, domain, protocol: "saml", metadataXml: xml, confirm: true, ...proof,
+        })
+        expect([r.status, r.body]).toEqual([201, { ok: true, providerId }])
+        const row = (await q(`select "samlConfig" from "ssoProvider" where "providerId"=$1`, [providerId]))[0]!
+        const stored = JSON.parse(row.samlConfig)
+        expect(stored.entryPoint).toBe(idp.ssoUrl)
+        expect(stored.idpMetadata).toEqual({
+          entityID: idp.entityId, cert: idp.cert.pem,
+          singleSignOnService: [{ Binding: REDIRECT, Location: idp.ssoUrl }],
+        })
+        expect(JSON.stringify(stored)).not.toContain(decoy.cert.body)
+        const single = await engineCall(mgr.jar, "GET", `sso/connections/${providerId}`)
+        expect(single.body.saml).toMatchObject({ idpEntityId: idp.entityId, ssoUrl: idp.ssoUrl })
       } finally {
         await mgr.su.cleanup()
       }
@@ -14388,7 +14431,10 @@ syncBuiltinESMExports();`)
         const proof = await mgr.su.next()
         const before = await snapshot()
         for (const [name, over] of [["entity", { idpEntityId: `${idp.entityId}/other` }], ["sso", { ssoUrl: `${idp.ssoUrl}/other` }],
-          ["entity via metadata", { idpEntityId: undefined, ssoUrl: undefined, certificate: undefined, metadataXml: samlIdp(`${idp.entityId}/moved`, idp.ssoUrl).metadata }]] as const) {
+          ["entity via metadata", { idpEntityId: undefined, ssoUrl: undefined, certificate: undefined, metadataXml: samlIdp(`${idp.entityId}/moved`, idp.ssoUrl).metadata }],
+          ["post via metadata", { idpEntityId: undefined, ssoUrl: undefined, certificate: undefined, metadataXml: metadataOf(idp, { post: `${idp.ssoUrl}/post` }) }],
+          ["sso via metadata with a comment decoy", { idpEntityId: undefined, ssoUrl: undefined, certificate: undefined,
+            metadataXml: metadataOf({ ...idp, ssoUrl: `${idp.ssoUrl}/other` }, { decoy: idp.ssoUrl }) }]] as const) {
           await resetAttempts(mgr.uid)
           const r = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, { ...manual(over), ...proof })
           expect([name, r.status, r.body.code]).toEqual([name, 409, "identity_conflict"])
@@ -14401,14 +14447,29 @@ syncBuiltinESMExports();`)
         expect(await snapshot()).toEqual(before)
         expect(await usedRows(mgr.uid)).toEqual([])
         await resetAttempts(mgr.uid)
-        const ok = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, { ...manual(), ...proof })
+        const encA = mkIdp()
+        const encB = mkIdp()
+        const ok = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, {
+          metadataXml: metadataOf(rotated, { enc: encA.cert.body }), confirm: true, ...proof,
+        })
         expect([ok.status, ok.body]).toEqual([200, { ok: true, providerId: c.providerId, domainVerified: true }])
         const row = (await q(`select "samlConfig" from "ssoProvider" where "providerId"=$1`, [c.providerId]))[0]!
-        expect(JSON.parse(row.samlConfig)).toEqual(samlConfigOf(c.providerId, rotated))
+        expect(JSON.parse(row.samlConfig)).toEqual(samlConfigOf(c.providerId, rotated, "metadata"))
         expect(await q(`select "userId" from account where "providerId"=$1`, [c.providerId])).toEqual([{ userId: member.uid }])
         const { audits } = await diffAfter(before)
         expectNewAudit(audits, "sso.connection.updated", `user:${mgr.uid}`, {
           providerId: c.providerId, organizationId: org.id, domain: c.domain, certificateRotated: true,
+        })
+        // An encryption-only certificate change is not a signing trust-anchor change.
+        const beforeEnc = await snapshot()
+        const encProof = await mgr.su.next()
+        const encOnly = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, {
+          metadataXml: metadataOf(rotated, { enc: encB.cert.body }), confirm: true, ...encProof,
+        })
+        expect([encOnly.status, encOnly.body]).toEqual([200, { ok: true, providerId: c.providerId, domainVerified: true }])
+        const encAudits = (await diffAfter(beforeEnc)).audits
+        expectNewAudit(encAudits, "sso.connection.updated", `user:${mgr.uid}`, {
+          providerId: c.providerId, organizationId: org.id, domain: c.domain, certificateRotated: false,
         })
         // The verifier now holds the rotated certificate only: the old key is refused, the new one signs the member in.
         const s1 = await startSaml(member.email)
@@ -14423,6 +14484,116 @@ syncBuiltinESMExports();`)
       } finally {
         await mgr.su.cleanup()
       }
+    }, 120_000)
+
+    test("f saml update: an SP identity tuple change under links refuses with identity_conflict", async () => {
+      const idp = mkIdp()
+      const org = await mkOrg("samlsp")
+      const mgr = await mkManager(org, "samlsp")
+      const c = await seedSaml(org.id, idp, { domainVerified: true })
+      const member = await mkUser("samlspm", `m-${hex()}@${c.domain}`, true)
+      await seedLink(c.providerId, `nid-${hex()}`, member.uid)
+      const base = samlConfigOf(c.providerId, idp)
+      const variants = [
+        { name: "nameid", config: { ...base, spMetadata: { metadata: base.spMetadata.metadata.replace(
+          `<md:NameIDFormat>${PERSISTENT}</md:NameIDFormat>`, "<md:NameIDFormat>urn:oasis:names:tc:SAML:2.0:nameid-format:emailAddress</md:NameIDFormat>") } } },
+        { name: "acs", config: { ...base, spMetadata: { metadata: base.spMetadata.metadata.replace(c.sp.acsUrl, `${c.sp.acsUrl}/other`) } } },
+        { name: "wantAssertionsSigned", config: { ...base, spMetadata: { metadata: base.spMetadata.metadata.replace('WantAssertionsSigned="true"', 'WantAssertionsSigned="false"') } } },
+      ]
+      try {
+        const proof = await mgr.su.next()
+        for (const variant of variants) {
+          await qa(`update "ssoProvider" set "samlConfig"=$2 where "providerId"=$1`, [c.providerId, JSON.stringify(variant.config)])
+          await resetAttempts(mgr.uid)
+          const before = await snapshot()
+          const r = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, {
+            idpEntityId: idp.entityId, ssoUrl: idp.ssoUrl, certificate: idp.cert.pem, confirm: true, ...proof,
+          })
+          expect([variant.name, r.status, r.body.code]).toEqual([variant.name, 409, "identity_conflict"])
+          expect(await snapshot()).toEqual(before)
+        }
+        expect(await usedRows(mgr.uid)).toEqual([])
+      } finally {
+        await mgr.su.cleanup()
+      }
+    }, 120_000)
+
+    test("f saml link flow: a signed-in user links through an AuthnRequest and the ACS binds the NameID with the OIDC rules", async () => {
+      const idp = mkIdp()
+      const org = await mkOrg("samllink")
+      const c = await seedSaml(org.id, idp, { domainVerified: true })
+      const alice = await mkUser("samll", `alice-${hex()}@${c.domain}`, false)
+      const bob = await mkUser("samllb", `bob-${hex()}@${c.domain}`, true)
+      const carol = await mkUser("samllc", `carol-${hex()}@other-${hex()}.example`, true)
+      const dave = await mkUser("samllv", `dave-${hex()}@${c.domain}`, true)
+      const startLinkSaml = async (jar: Jar, providerId = c.providerId) => {
+        const r = await engineCall(jar, "POST", "sso/link", { providerId })
+        expect([r.status, typeof r.body?.authorizeUrl]).toEqual([200, "string"])
+        const url = new URL(r.body.authorizeUrl)
+        const request = inflateRawSync(Buffer.from(url.searchParams.get("SAMLRequest") ?? "", "base64")).toString("utf8")
+        return { url, request, requestId: /\sID="([^"]+)"/.exec(request)?.[1] ?? null, relayState: url.searchParams.get("RelayState") }
+      }
+      const unverifiedOrg = await mkOrg("samllinku")
+      const unverified = await seedSaml(unverifiedOrg.id, idp, { domainVerified: false })
+      const unverifiedLink = await engineCall(alice.jar, "POST", "sso/link", { providerId: unverified.providerId })
+      expect([unverifiedLink.status, unverifiedLink.body.code]).toEqual([404, "not_found"])
+
+      const started = await startLinkSaml(alice.jar)
+      expect(`${started.url.origin}${started.url.pathname}`).toBe(idp.ssoUrl)
+      expect(started.requestId).toBeTruthy()
+      expect(started.relayState).toBeTruthy()
+      expect(started.request).toContain(`AssertionConsumerServiceURL="${c.sp.acsUrl}"`)
+      expect(started.request).toContain(`>${c.sp.entityId}</`)
+      expect(started.request).toContain(PERSISTENT)
+      const stored = (await q<{ value: string }>(`select value from verification where identifier=$1`, [`saml-authn-request:${started.requestId}`]))[0]
+      expect(JSON.parse(stored!.value)).toMatchObject({ id: started.requestId, providerId: c.providerId, purpose: "link" })
+      const nameId = `nid-${hex()}`
+      const assertionId = `_a${randomBytes(16).toString("hex")}`
+      const before = await snapshot()
+      const linked = await postAcs(c.providerId,
+        idp.response({ acsUrl: c.sp.acsUrl, audience: c.sp.entityId, nameId, email: alice.email, inResponseTo: started.requestId!, assertionId }),
+        started.relayState, alice.jar)
+      expect(ssoOfRedirect(linked)).toBe("linked")
+      expect((await q(`select "accountId","providerId","userId" from account where "providerId"=$1 and "accountId"=$2`, [c.providerId, nameId]))[0])
+        .toEqual({ accountId: nameId, providerId: c.providerId, userId: alice.uid })
+      expect((await q(`select "emailVerified" from "user" where id=$1`, [alice.uid]))[0]!.emailVerified).toBe(true)
+      const diff = await diffAfter(before)
+      expectNewAudit(diff.audits, "sso.connection.linked", `user:${alice.uid}`, {
+        providerId: c.providerId, organizationId: org.id, accountSubject: nameId,
+      })
+      expect(await q(`select 1 from verification where identifier=$1`, [`saml-authn-request:${started.requestId}`])).toEqual([])
+      // The product path works end to end: the account the link flow bound now signs in by domain.
+      const signIn = await startSaml(alice.email)
+      const jar: Jar = {}
+      const signedIn = await postAcs(c.providerId, idp.response({
+        acsUrl: c.sp.acsUrl, audience: c.sp.entityId, nameId, email: alice.email, inResponseTo: signIn.requestId!,
+      }), signIn.relayState, jar)
+      expect(signedIn.status).toBe(302)
+      const destination = new URL(signedIn.location!, ORIGIN)
+      expect([destination.origin, destination.pathname, destination.searchParams.get("error")]).toEqual([ORIGIN, "/account/security", null])
+      expect(((await (await req(host, "/api/auth/get-session", { jar })).json()) as any)?.user?.id).toBe(alice.uid)
+
+      const refusal = async (jar: Jar, opts: { email: string; nameId?: string; assertionId?: string; postJar?: Jar; deadSessionFor?: string }) => {
+        const s = await startLinkSaml(jar)
+        if (opts.deadSessionFor) await qa(`delete from session where "userId"=$1`, [opts.deadSessionFor])
+        const beforeSnap = await snapshot()
+        const r = await postAcs(c.providerId, idp.response({ acsUrl: c.sp.acsUrl, audience: c.sp.entityId,
+          nameId: opts.nameId ?? `nid-${hex()}`, email: opts.email, inResponseTo: s.requestId!,
+          ...(opts.assertionId ? { assertionId: opts.assertionId } : {}) }), s.relayState, opts.postJar ?? jar)
+        expect(await snapshot()).toEqual(beforeSnap)
+        return ssoOfRedirect(r)
+      }
+      // Replay of the bound assertion under a fresh request.
+      expect(await refusal(bob.jar, { email: bob.email, nameId, assertionId })).toBe("replay_detected")
+      // The assertion's address must be the signed-in account's own, and the connection's domain.
+      expect(await refusal(bob.jar, { email: alice.email })).toBe("email_not_verified")
+      expect(await refusal(carol.jar, { email: carol.email })).toBe("email_domain_mismatch")
+      // One link per (connection, user); an identity already bound elsewhere cannot be taken.
+      expect(await refusal(alice.jar, { email: alice.email })).toBe("link_conflict")
+      expect(await refusal(bob.jar, { email: bob.email, nameId })).toBe("account_taken")
+      // The callback belongs to the session that started the link.
+      expect(await refusal(bob.jar, { email: bob.email, postJar: alice.jar })).toBe("session_changed")
+      expect(await refusal(dave.jar, { email: dave.email, postJar: {}, deadSessionFor: dave.uid })).toBe("unauthorized")
     }, 120_000)
 
     test("f saml DB: an unattributed samlConfig change is refused, like every other ssoProvider column", async () => {
