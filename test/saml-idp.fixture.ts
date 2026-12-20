@@ -36,6 +36,8 @@ export type SamlResponseInput = {
   acsUrl: string; audience: string; nameId: string; email: string
   /** Which element carries the enveloped signature: the Assertion (default), only the outer Response, or none. */
   inResponseTo?: string; sign?: "assertion" | "response" | "none"; assertionId?: string; signer?: KeyObject
+  /** NameID Format: defaults to persistent; null omits the attribute (unspecified/transient cases). */
+  nameIdFormat?: string | null
 }
 
 /** One IdP: entity ID, redirect-binding SSO URL, signing certificate, its metadata document and a Response builder. */
@@ -71,9 +73,10 @@ export function samlIdp(entityId: string, ssoUrl: string, cert = selfSignedCerti
     const id = r.assertionId ?? `_a${randomBytes(16).toString("hex")}`
     const rid = `_r${randomBytes(16).toString("hex")}`
     const irt = r.inResponseTo ? ` InResponseTo="${r.inResponseTo}"` : ""
+    const fmt = r.nameIdFormat === undefined ? PERSISTENT : r.nameIdFormat
     const open = `<saml:Assertion xmlns:saml="${NS_A}" ID="${id}" IssueInstant="${at(0)}" Version="2.0">`
     const issuer = `<saml:Issuer>${entityId}</saml:Issuer>`
-    const rest = `<saml:Subject><saml:NameID Format="${PERSISTENT}">${r.nameId}</saml:NameID>`
+    const rest = `<saml:Subject><saml:NameID${fmt === null ? "" : ` Format="${fmt}"`}>${r.nameId}</saml:NameID>`
       + `<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">`
       + `<saml:SubjectConfirmationData${irt} NotOnOrAfter="${at(300_000)}" Recipient="${r.acsUrl}"></saml:SubjectConfirmationData>`
       + `</saml:SubjectConfirmation></saml:Subject>`

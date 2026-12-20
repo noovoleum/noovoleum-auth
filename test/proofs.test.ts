@@ -9,6 +9,7 @@ import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { inflateRawSync } from "node:zlib"
+import { DEFAULT_MAX_SAML_METADATA_SIZE } from "@better-auth/sso"
 import { samlIdp } from "./saml-idp.fixture.ts"
 
 // External mode accepts only an owned, empty, loopback-forwarded disposable fixture descriptor.
@@ -14069,6 +14070,7 @@ syncBuiltinESMExports();`)
   describe("f saml connections: IdP metadata or manual config, SP metadata, the ACS and signed assertions", () => {
     const REDIRECT = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect"
     const PERSISTENT = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent"
+    const TRANSIENT = "urn:oasis:names:tc:SAML:2.0:nameid-format:transient"
     /** Our SP for one connection, as the server stores it: entity ID and ACS on the Better Auth mount (ISSUER). */
     const spOf = (providerId: string) => {
       const entityId = `${ISSUER}/sso/saml2/sp/metadata?providerId=${providerId}`
@@ -14197,6 +14199,15 @@ syncBuiltinESMExports();`)
           [{ metadataXml: "<x/>" }, 400, "saml_metadata_incomplete"],
           [{ metadataXml: noEntity }, 400, "invalid_saml_metadata"],
           [{ metadataUrl: "http://127.0.0.1:1/metadata" }, 400, "metadata_fetch_failed"],
+          [{ idpEntityId: idp.entityId, ssoUrl: idp.ssoUrl, certificate: [idp.cert.pem, "not a certificate"] }, 400, "invalid_certificate"],
+          // Review r3 F1: literal private/link-local/unique-local/unspecified targets are refused before any fetch.
+          [{ metadataUrl: "https://10.0.0.1/metadata" }, 400, "invalid_metadata_url"],
+          [{ metadataUrl: "https://172.16.0.1/metadata" }, 400, "invalid_metadata_url"],
+          [{ metadataUrl: "https://192.168.1.1/metadata" }, 400, "invalid_metadata_url"],
+          [{ metadataUrl: "https://169.254.169.254/latest/meta-data/" }, 400, "invalid_metadata_url"],
+          [{ metadataUrl: "https://[fc00::1]/metadata" }, 400, "invalid_metadata_url"],
+          [{ metadataUrl: "https://[fe80::1]/metadata" }, 400, "invalid_metadata_url"],
+          [{ metadataUrl: "https://0.0.0.0/metadata" }, 400, "invalid_metadata_url"],
           [{ metadataXml: idp.metadata, clientId: "cid" }, 400, "invalid_request"],
           [{ samlConfig: samlConfigOf("x", idp) }, 400, "invalid_request"],
           [{ protocol: "ldap", metadataXml: idp.metadata }, 400, "invalid_request"],
@@ -14210,6 +14221,31 @@ syncBuiltinESMExports();`)
         expect(await attemptRows(mgr.uid)).toEqual([])
         expect(await usedRows(mgr.uid)).toEqual([])
       } finally {
+        await mgr.su.cleanup()
+      }
+    }, 120_000)
+
+    test("f saml metadata fetch: an over-cap response is refused while streaming, not buffered or left to time out", async () => {
+      const org = await mkOrg("samlcap")
+      const mgr = await mkManager(org, "samlcap")
+      // A chunk past the cap on a stream that never closes: a read-to-end implementation waits for the 10 s abort.
+      const served = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(
+        new ReadableStream({ start(controller) {
+          controller.enqueue(new Uint8Array(DEFAULT_MAX_SAML_METADATA_SIZE + 1).fill(0x20))
+        } }), { headers: { "content-type": "application/samlmetadata+xml" } }) })
+      try {
+        const before = await snapshot()
+        const started = performance.now()
+        const r = await engineCall(mgr.jar, "POST", "sso/connections", {
+          organizationId: org.id, providerId: `saml-${hex()}`, domain: `samlcap-${hex()}.example`, protocol: "saml",
+          metadataUrl: `http://127.0.0.1:${served.port}/metadata`, confirm: true, method: "totp", code: "000000",
+        })
+        expect([r.status, r.body.code]).toEqual([400, "invalid_saml_metadata"])
+        expect(performance.now() - started).toBeLessThan(5_000)
+        expect(await snapshot()).toEqual(before)
+        expect(await attemptRows(mgr.uid)).toEqual([])
+      } finally {
+        served.stop(true)
         await mgr.su.cleanup()
       }
     }, 120_000)
@@ -14364,6 +14400,19 @@ syncBuiltinESMExports();`)
       }
     }, 120_000)
 
+    test("f saml ACS body cap: an oversized assertion POST is refused 400 invalid_request before parsing and writes nothing", async () => {
+      const idp = mkIdp()
+      const org = await mkOrg("samlacsbig")
+      const c = await seedSaml(org.id, idp, { domainVerified: true })
+      const before = await snapshot()
+      const body = new URLSearchParams({ SAMLResponse: "A".repeat(1024 * 1024) }).toString()
+      const r = await readResp(await req(host, `/api/auth/sso/saml2/sp/acs/${c.providerId}`, {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body,
+      }))
+      expect([r.status, r.body.code]).toEqual([400, "invalid_request"])
+      expect(await snapshot()).toEqual(before)
+    }, 120_000)
+
     test("f saml sign-in: a linked member signs in through a verified connection, non-local and audited; replays, an unlinked address and an unknown one are refused", async () => {
       const idp = mkIdp()
       const org = await mkOrg("samls")
@@ -14486,6 +14535,31 @@ syncBuiltinESMExports();`)
       }
     }, 120_000)
 
+    test("f saml update: a manual certificate set keeps every stored signing certificate", async () => {
+      const idp = mkIdp(), extra = mkIdp()
+      const org = await mkOrg("samlcerts")
+      const mgr = await mkManager(org, "samlcerts")
+      const c = await seedSaml(org.id, idp, { domainVerified: true })
+      const certList = [idp.cert.pem, extra.cert.pem]
+      try {
+        const proof = await mgr.su.next()
+        const before = await snapshot()
+        const r = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, {
+          idpEntityId: idp.entityId, ssoUrl: idp.ssoUrl, certificate: certList, confirm: true, ...proof,
+        })
+        expect([r.status, r.body]).toEqual([200, { ok: true, providerId: c.providerId, domainVerified: true }])
+        const stored = JSON.parse((await q(`select "samlConfig" from "ssoProvider" where "providerId"=$1`, [c.providerId]))[0]!.samlConfig)
+        expect(stored.idpMetadata.cert).toEqual(certList)
+        expect(stored.idpMetadata.entityID).toBe(idp.entityId)
+        const { audits } = await diffAfter(before)
+        expectNewAudit(audits, "sso.connection.updated", `user:${mgr.uid}`, {
+          providerId: c.providerId, organizationId: org.id, domain: c.domain, certificateRotated: true,
+        })
+      } finally {
+        await mgr.su.cleanup()
+      }
+    }, 120_000)
+
     test("f saml update: an SP identity tuple change under links refuses with identity_conflict", async () => {
       const idp = mkIdp()
       const org = await mkOrg("samlsp")
@@ -14573,13 +14647,14 @@ syncBuiltinESMExports();`)
       expect([destination.origin, destination.pathname, destination.searchParams.get("error")]).toEqual([ORIGIN, "/account/security", null])
       expect(((await (await req(host, "/api/auth/get-session", { jar })).json()) as any)?.user?.id).toBe(alice.uid)
 
-      const refusal = async (jar: Jar, opts: { email: string; nameId?: string; assertionId?: string; postJar?: Jar; deadSessionFor?: string }) => {
+      const refusal = async (jar: Jar, opts: { email: string; nameId?: string; assertionId?: string; postJar?: Jar; deadSessionFor?: string; nameIdFormat?: string | null }) => {
         const s = await startLinkSaml(jar)
         if (opts.deadSessionFor) await qa(`delete from session where "userId"=$1`, [opts.deadSessionFor])
         const beforeSnap = await snapshot()
         const r = await postAcs(c.providerId, idp.response({ acsUrl: c.sp.acsUrl, audience: c.sp.entityId,
           nameId: opts.nameId ?? `nid-${hex()}`, email: opts.email, inResponseTo: s.requestId!,
-          ...(opts.assertionId ? { assertionId: opts.assertionId } : {}) }), s.relayState, opts.postJar ?? jar)
+          ...(opts.assertionId ? { assertionId: opts.assertionId } : {}),
+          ...(opts.nameIdFormat !== undefined ? { nameIdFormat: opts.nameIdFormat } : {}) }), s.relayState, opts.postJar ?? jar)
         expect(await snapshot()).toEqual(beforeSnap)
         return ssoOfRedirect(r)
       }
@@ -14588,12 +14663,43 @@ syncBuiltinESMExports();`)
       // The assertion's address must be the signed-in account's own, and the connection's domain.
       expect(await refusal(bob.jar, { email: alice.email })).toBe("email_not_verified")
       expect(await refusal(carol.jar, { email: carol.email })).toBe("email_domain_mismatch")
+      // Review r3 F4: the link is keyed by a persistent NameID; transient or unspecified formats are refused unwritten.
+      expect(await refusal(bob.jar, { email: bob.email, nameIdFormat: TRANSIENT })).toBe("invalid_nameid_format")
+      expect(await refusal(bob.jar, { email: bob.email, nameIdFormat: null })).toBe("invalid_nameid_format")
       // One link per (connection, user); an identity already bound elsewhere cannot be taken.
       expect(await refusal(alice.jar, { email: alice.email })).toBe("link_conflict")
       expect(await refusal(bob.jar, { email: bob.email, nameId })).toBe("account_taken")
       // The callback belongs to the session that started the link.
       expect(await refusal(bob.jar, { email: bob.email, postJar: alice.jar })).toBe("session_changed")
       expect(await refusal(dave.jar, { email: dave.email, postJar: {}, deadSessionFor: dave.uid })).toBe("unauthorized")
+
+      // Review r3 F5: the originating session is rechecked under the acl_revision lock. Start a link, begin deleting
+      // the session (uncommitted: its statement holds the invalidation lock), let the ACS pass its pre-lock checks
+      // and block on that lock, commit the delete, then release: the callback refuses unauthorized and binds nothing.
+      const race = await startLinkSaml(dave.jar)
+      const deleter = await db.connect()
+      let raced: Promise<Resp> | undefined
+      try {
+        await deleter.query("begin")
+        await deleter.query(`select set_config('noov.actor','test:fixture',true)`)
+        const pid = (await deleter.query<{ pid: number }>(`select pg_backend_pid() pid`)).rows[0]!.pid
+        await deleter.query(`delete from session where "userId"=$1`, [dave.uid])
+        raced = postAcs(c.providerId, idp.response({ acsUrl: c.sp.acsUrl, audience: c.sp.entityId,
+          nameId: `nid-${hex()}`, email: dave.email, inResponseTo: race.requestId! }), race.relayState, dave.jar)
+        void raced.catch(() => {})
+        const waitUntil = performance.now() + 5_000
+        while (!(await q(`select 1 from pg_stat_activity where datname=current_database()
+          and $1=any(pg_blocking_pids(pid)) and query ilike '%acl_revision%'`, [pid])).length) {
+          if (performance.now() >= waitUntil) throw new Error("SAML link did not reach the acl_revision lock")
+          await Bun.sleep(25)
+        }
+        await deleter.query("commit")
+      } finally {
+        await deleter.query("rollback").catch(() => {})
+        deleter.release()
+      }
+      expect(ssoOfRedirect(await raced!)).toBe("unauthorized")
+      expect(await q(`select 1 from account where "providerId"=$1 and "userId"=$2`, [c.providerId, dave.uid])).toEqual([])
     }, 120_000)
 
     test("f saml DB: an unattributed samlConfig change is refused, like every other ssoProvider column", async () => {

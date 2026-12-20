@@ -111,20 +111,23 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
   // §6.3: the protocol is chosen once, at creation; an edit keeps it. SAML takes the IdP's metadata (by URL, fetched
   // once, or pasted) or its entity ID, sign-in URL and signing certificate.
   const stored = existing?.samlConfig
+  const storedCerts = [stored?.idpMetadata?.cert ?? ""].flat().filter((c): c is string => !!c)
   const [protocol, setProtocol] = useState<"oidc" | "saml">(existing?.protocol ?? "oidc")
   const [source, setSource] = useState<Source>(stored?.idpMetadata?.metadata ? "xml" : stored ? "manual" : "url")
   const [metadataUrl, setMetadataUrl] = useState("")
   const [metadataXml, setMetadataXml] = useState(stored?.idpMetadata?.metadata ?? "")
   const [idpEntityId, setIdpEntityId] = useState(stored?.idpMetadata?.entityID ?? "")
   const [ssoUrl, setSsoUrl] = useState(stored?.entryPoint ?? "")
-  const [certificate, setCertificate] = useState([stored?.idpMetadata?.cert ?? ""].flat()[0] ?? "")
+  const [certificate, setCertificate] = useState(storedCerts[0] ?? "")
   const [error, setError] = useState("")
   const [step, setStep] = useState<UserAction>()
   const saml = protocol === "saml"
   const idOk = existing !== undefined || CONNECTION_ID.test(providerId)
+  // A metadata import can store several signing certificates; an untouched certificate box keeps the whole set.
+  const keepCerts = existing !== undefined && storedCerts.length > 1 && certificate === storedCerts[0]
   const samlFields = source === "url" ? { metadataUrl: metadataUrl.trim() } : source === "xml" ? { metadataXml }
-    : { idpEntityId: idpEntityId.trim(), ssoUrl: ssoUrl.trim(), certificate }
-  const samlOk = Object.values(samlFields).every((v) => !!v.trim())
+    : { idpEntityId: idpEntityId.trim(), ssoUrl: ssoUrl.trim(), certificate: keepCerts ? storedCerts : certificate }
+  const samlOk = Object.values(samlFields).every((v) => Array.isArray(v) ? v.length > 0 : typeof v === "string" && !!v.trim())
   const valid = idOk && !!domain.trim() && (saml ? samlOk : !!discoveryUrl.trim() && !!clientId.trim() && !!clientSecret)
   const label = existing ? "Save connection" : "Create connection"
   // The draft lives here, not in the dialog body: the code dialog replaces the form while it is open and hands it back,
@@ -193,7 +196,9 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
             {source === "manual" && <>
               {field("entity", "IdP entity ID", idpEntityId, setIdpEntityId, { placeholder: "https://idp.example.com/saml" })}
               {field("sso", "IdP sign-in URL", ssoUrl, setSsoUrl, { placeholder: "https://idp.example.com/saml/sso", hint: "The single sign-on URL for the HTTP-Redirect binding." })}
-              {area("certificate", "Signing certificate", certificate, setCertificate, ".pem,.crt,.cer", "PEM text (BEGIN CERTIFICATE). Every assertion must be signed with this certificate.")}
+              {area("certificate", "Signing certificate", certificate, setCertificate, ".pem,.crt,.cer",
+                keepCerts ? `This connection trusts ${storedCerts.length} signing certificates from its metadata. Leave this box unchanged to keep all ${storedCerts.length}; editing it replaces the whole set with one certificate.`
+                  : "PEM text (BEGIN CERTIFICATE). Every assertion must be signed with this certificate.")}
             </>}
             <p className="text-xs text-muted-foreground">After saving, give your identity provider our SP metadata from the connection card. Assertions must be signed; unsigned ones are refused.</p>
           </> : <>

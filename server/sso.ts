@@ -1,7 +1,7 @@
 // SSO self-serve connections (contract/designs/sso-self-serve.md §2–§5): pure helpers for the engine's
 // /v1/engine/sso/connections routes. The route bodies live in engine.ts's dispatcher so capability, step-up,
 // the connection lock and the audit row stay in one visible order with every other engine action.
-import { resolveTxt } from "node:dns/promises"
+import { lookup, resolveTxt } from "node:dns/promises"
 import { X509Certificate, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { domainToASCII } from "node:url"
 import { createRemoteJWKSet, decodeJwt } from "jose"
@@ -57,6 +57,63 @@ export const RESERVED_PROVIDER_IDS = (configured: string[]) => [
   "credential", "passkey", "google", "microsoft", "authentik", "zitadel", ...configured,
 ]
 
+/** Runtime egress guard: resolved metadata/discovery targets must be globally routable. Loopback stays usable outside
+ *  production for the local stub IdP (same rule as entryPointUrl's http allowance). */
+export function isPrivateIp(addr: string): boolean {
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(addr)
+  if (v4) {
+    const a = Number(v4[1]), b = Number(v4[2])
+    return a === 10 || a === 127 || a === 0 || (a === 100 && b >= 64 && b <= 127)
+      || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)
+  }
+  const low = addr.toLowerCase()
+  if (low === "::" || low === "::1") return true
+  const mapped = /^(?:::ffff:|::)(?:(\d+\.\d+\.\d+\.\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(low)
+  if (mapped) {
+    if (mapped[1]) return isPrivateIp(mapped[1])
+    const hi = parseInt(mapped[2]!, 16), lo = parseInt(mapped[3]!, 16)
+    return isPrivateIp(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`)
+  }
+  const first = /^([0-9a-f]{1,4}):/.exec(low)
+  if (!first) return false
+  const n = parseInt(first[1]!, 16)
+  return (n & 0xfe00) === 0xfc00 || (n & 0xffc0) === 0xfe80
+}
+const isLoopbackIp = (addr: string) => addr.startsWith("127.") || addr === "::1"
+/** Resolve once and refuse non-global addresses before a server-side fetch. ponytail: resolve-then-refuse, not
+ *  address-pinned; a DNS rebind between lookup and connect is out of scope. */
+async function fetchTargetAllowed(raw: string): Promise<"ok" | "blocked" | "unresolved"> {
+  let host: string
+  try { host = new URL(raw).hostname.replace(/^\[|\]$/g, "").split("%")[0]! } catch { return "blocked" }
+  let addresses: { address: string }[]
+  try { addresses = await lookup(host, { all: true }) } catch { return "unresolved" }
+  if (!addresses.length) return "unresolved"
+  const loopback = process.env.NODE_ENV !== "production"
+  for (const { address } of addresses)
+    if (!(isLoopbackIp(address) ? loopback : !isPrivateIp(address))) return "blocked"
+  return "ok"
+}
+/** Read a body stream up to `limit` bytes, cancelling it as soon as the next chunk would exceed the cap. */
+async function readCapped(stream: ReadableStream<Uint8Array> | null, limit: number):
+  Promise<{ ok: true; text: string } | { ok: false; reason: "too_large" | "read_error" }> {
+  if (!stream) return { ok: true, text: "" }
+  const reader = stream.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > limit) { void reader.cancel().catch(() => {}); return { ok: false, reason: "too_large" } }
+      chunks.push(value)
+    }
+  } catch {
+    void reader.cancel().catch(() => {})
+    return { ok: false, reason: "read_error" }
+  }
+  return { ok: true, text: Buffer.concat(chunks).toString("utf8") }
+}
 /** §5: a connection stores a complete, validated OIDC configuration — nothing is discovered at sign-in while links
  *  stand. Registration fetches discovery once, checks the issuer and stores what it found (camelCase keys, the exact
  *  shape the plugin reads back at sign-in). */
@@ -73,6 +130,7 @@ export async function completeOidcConfig(input: {
   if (typeof discoveryUrl !== "string" || !/^https?:\/\/[^\s]+$/.test(discoveryUrl)) return { ok: false, code: "invalid_discovery_url" }
   if (typeof clientId !== "string" || !clientId) return { ok: false, code: "invalid_client_id" }
   if (typeof clientSecret !== "string" || !clientSecret) return { ok: false, code: "invalid_client_secret" }
+  if (await fetchTargetAllowed(discoveryUrl) === "blocked") return { ok: false, code: "invalid_discovery_url" }
   let doc: Record<string, unknown>
   try {
     const res = await fetch(discoveryUrl, { signal: AbortSignal.timeout(10_000) })
@@ -327,18 +385,22 @@ export async function completeSamlConfig(input: Record<string, unknown>, provide
   if (manual) {
     if (typeof idpEntityId !== "string" || !idpEntityId.trim()) return fail("invalid_idp_entity_id")
     if (!entryPointUrl(ssoUrl)) return fail("invalid_sso_url")
-    const cert = pemCertificate(certificate)
-    if (!cert) return fail("invalid_certificate")
+    const certList = (Array.isArray(certificate) ? certificate : [certificate]).map(pemCertificate)
+    if (!certList.length || certList.some((c) => !c)) return fail("invalid_certificate")
+    const cert = certList.length === 1 ? certList[0]! : certList as string[]
     entryPoint = ssoUrl
     idpMetadata = { entityID: idpEntityId.trim(), cert, singleSignOnService: [{ Binding: SAML_REDIRECT, Location: ssoUrl }] }
   } else {
     let xml = metadataXml
     if (metadataUrl !== undefined) {
       if (!entryPointUrl(metadataUrl)) return fail("invalid_metadata_url")
+      if (await fetchTargetAllowed(metadataUrl) === "blocked") return fail("invalid_metadata_url")
       try {
         const res = await fetch(metadataUrl, { redirect: "error", signal: AbortSignal.timeout(10_000) })
         if (!res.ok) return fail("metadata_fetch_failed")
-        xml = await res.text()
+        const read = await readCapped(res.body, DEFAULT_MAX_SAML_METADATA_SIZE)
+        if (!read.ok) return fail(read.reason === "too_large" ? "invalid_saml_metadata" : "metadata_fetch_failed")
+        xml = read.text
       } catch { return fail("metadata_fetch_failed") }
     }
     if (typeof xml !== "string" || !xml.trim() || Buffer.byteLength(xml) > DEFAULT_MAX_SAML_METADATA_SIZE) return fail("invalid_saml_metadata")
@@ -456,7 +518,7 @@ const SAML_ASSERTION_NS = "urn:oasis:names:tc:SAML:2.0:assertion"
 const SAML_PROTOCOL_NS = "urn:oasis:names:tc:SAML:2.0:protocol"
 const XML_SIGNATURE_NS = "http://www.w3.org/2000/09/xmldsig#"
 /** The plugin's assertion-signature check: the sole plaintext Assertion itself must carry the verified signature. */
-function verifyAssertionSignature(samlContent: string, idp: any): string {
+function verifyAssertionSignature(samlContent: string, idp: any): { assertionId: string; nameIdFormat: string | null } {
   const document: any = new DOMParser({ onError: (_level: any, message: string) => { throw new Error(message) } } as any)
     .parseFromString(samlContent, "text/xml")
   const response = document?.documentElement
@@ -490,8 +552,19 @@ function verifyAssertionSignature(samlContent: string, idp: any): string {
   const root: any = new DOMParser().parseFromString(authenticated, "text/xml").documentElement
   if (!root || root.localName !== "Assertion" || root.namespaceURI !== SAML_ASSERTION_NS || root.getAttribute("ID") !== assertionId)
     throw new Error("assertion_signature")
-  return assertionId
+  // The verified assertion's own NameID@Format: the plugin extracts only the text value, so read the attribute here.
+  const subject = Array.from(root.childNodes as ArrayLike<any>)
+    .find((node: any) => node.nodeType === 1 && node.localName === "Subject" && node.namespaceURI === SAML_ASSERTION_NS)
+  const nameIdNode = subject && Array.from(subject.childNodes as ArrayLike<any>)
+    .find((node: any) => node.nodeType === 1 && node.localName === "NameID" && node.namespaceURI === SAML_ASSERTION_NS)
+  return { assertionId, nameIdFormat: nameIdNode?.getAttribute("Format") ?? null }
 }
+
+/** §3 row 2 / §6.3: the SAML ACS accepts unauthenticated POSTs, so its body is capped while streaming. */
+const SAML_ACS_MAX_BODY = 1024 * 1024
+/** The ACS refusal for a body over the cap: a non-null 400 so the unread body is not handed to Better Auth. */
+const acsTooLarge = () => Response.json({ error: "invalid_request", code: "invalid_request" },
+  { status: 400, headers: { "cache-control": "no-store" } })
 
 /**
  * Intercepts an ACS POST only when its InResponseTo names a link-purpose outstanding request (verification row
@@ -505,8 +578,10 @@ export async function trySamlLinkAcs(request: Request, secret: string,
   if (!match) return null
   let providerId: string
   try { providerId = decodeURIComponent(match[1]!) } catch { return null }
-  let text: string
-  try { text = await request.clone().text() } catch { return null }
+  // Cap the body before parsing or handing the request on: sign-in and link ACS posts share this ceiling.
+  const read = await readCapped(request.clone().body, SAML_ACS_MAX_BODY)
+  if (!read.ok) return read.reason === "too_large" ? acsTooLarge() : null
+  const text = read.text
   let SAMLResponse: unknown, RelayState: unknown
   try {
     if ((request.headers.get("content-type") ?? "").includes("application/json")) {
@@ -584,11 +659,14 @@ async function completeSamlLinkAcs(input: {
       { body: { SAMLResponse, ...(relayState ? { RelayState: relayState } : {}) } }, { inResponseTo: requestId })
     validateSAMLTimestamp(parsed?.extract?.conditions, { clockSkew: 300_000, requireTimestamps: true })
   } catch { return linkReturn("saml_error") }
-  let assertionId: string
-  try { assertionId = verifyAssertionSignature(parsed.samlContent, idp) } catch { return linkReturn("invalid_saml_response") }
+  let assertionId: string, nameIdFormat: string | null
+  try { ({ assertionId, nameIdFormat } = verifyAssertionSignature(parsed.samlContent, idp)) } catch { return linkReturn("invalid_saml_response") }
   const extract = (parsed.extract ?? {}) as Record<string, any>
   const nameId = typeof extract.nameID === "string" ? extract.nameID : ""
   if (!nameId) return linkReturn("invalid_saml_response")
+  // §3 row 2: the link is keyed by the NameID; a transient or unspecified one would be reissued as a different value
+  // on the next sign-in, poisoning the link. Only the configured persistent format may bind an account.
+  if (nameIdFormat !== SAML_NAMEID_FORMAT) return linkReturn("invalid_nameid_format")
   const mapping = (cfg as Record<string, any>).mapping ?? {}
   const emailKey = typeof mapping.email === "string" && mapping.email ? mapping.email : "email"
   const rawEmail = extract.attributes?.[emailKey]
@@ -603,6 +681,11 @@ async function completeSamlLinkAcs(input: {
       await c.query("begin")
       await c.query(`select revision from acl_revision where one for update`)
       const done = async (response: Response) => { await c.query("commit"); return response }
+      // The session was checked before the parse and the lock wait; recheck it under acl_revision with
+      // clock_timestamp() (now() is the transaction start) so a deletion that committed while we waited refuses.
+      const current = (await c.query<{ userId: string }>(
+        `select "userId" from session where id=$1 and "expiresAt" > clock_timestamp()`, [link.sessionId])).rows[0]
+      if (!current || current.userId !== link.userId) return done(linkReturn("unauthorized"))
       const locked = (await c.query<{ id: string; organizationId: string; domain: string; domainVerified: boolean; samlConfig: string | null }>(
         `update "ssoProvider" set "providerId"=$1 where "providerId"=$1 returning *`, [providerId])).rows[0]
       if (!locked?.samlConfig || locked.id !== link.rowId || locked.domainVerified !== true || configHash(locked.samlConfig) !== link.cfgHash)

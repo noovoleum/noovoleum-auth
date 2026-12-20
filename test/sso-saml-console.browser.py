@@ -45,6 +45,8 @@ IDP_ENTITY = "https://idp.nusantara.example/saml"
 IDP_SSO = "https://idp.nusantara.example/saml/sso"
 # Not a certificate: the page never parses it, the server does (and the fixture stands in for the server).
 CERT = "-----BEGIN CERTIFICATE-----\nREVNTyBPTkxZIC0gTk9UIEEgQ0VSVElGSUNBVEU=\n-----END CERTIFICATE-----"
+# A metadata import can trust a rotation set; the edit dialog must preserve every stored certificate when untouched.
+CERT2 = "-----BEGIN CERTIFICATE-----\nU0VDT05EIERJU1BPU0FCTEUgQ0VSVElGSUNBVEU=\n-----END CERTIFICATE-----"
 IDP_XML = f'<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{IDP_ENTITY}"/>'
 MANAGE = ["sso:connection:read", "sso:connection:manage"]
 ME_FLAGS = {"platformOwner": False, "appRead": False, "appManage": False, "settingsRead": False, "auditRead": False, "orgRead": False,
@@ -103,12 +105,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     conns.append({"providerId": body["providerId"], "organizationId": "nusantara", "domain": body["domain"], "domainVerified": False,
                                   "domainVerificationToken": "", "issuer": SP_ENTITY, "links": 1, "protocol": "saml", "oidcConfig": None,
                                   "samlConfig": {"issuer": SP_ENTITY, "entryPoint": body["ssoUrl"],
-                                                 "idpMetadata": {"entityID": body["idpEntityId"], "cert": body["certificate"]},
+                                                 "idpMetadata": {"entityID": body["idpEntityId"], "cert": [body["certificate"], CERT2]},
                                                  "spMetadata": {"metadata": SP_XML}, "wantAssertionsSigned": True},
                                   "saml": {"spEntityId": SP_ENTITY, "acsUrl": ACS, "idpEntityId": body["idpEntityId"], "ssoUrl": body["ssoUrl"]}})
                     return r.fulfill(status=201, json={"ok": True, "providerId": body["providerId"]})
                 assert tail == PID and set(body) == EDIT_KEYS and body["confirm"] is True, (tail, body)
-                return r.fulfill(**problem(409, state["edit"]))
+                if state["edit"]:
+                    code, state["edit"] = state["edit"], ""
+                    return r.fulfill(**problem(409, code))
+                conns[0]["samlConfig"]["idpMetadata"]["entityID"] = body["idpEntityId"]
+                conns[0]["saml"]["idpEntityId"] = body["idpEntityId"]
+                return r.fulfill(json={"ok": True, "providerId": PID, "domainVerified": False})
 
             page.route("**/v1/engine/sso/connections**", connections)
 
@@ -225,15 +232,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(edit.get_by_label("IdP entity ID", exact=True)).to_have_value(IDP_ENTITY)
             expect(edit.get_by_label("IdP sign-in URL", exact=True)).to_have_value(IDP_SSO)
             expect(edit.get_by_label("Signing certificate", exact=True)).to_have_value(CERT)
+            expect(edit.get_by_text("trusts 2 signing certificates", exact=False)).to_be_visible()
             edit.get_by_label("IdP entity ID", exact=True).fill(IDP_ENTITY + "/moved")
             hold(edit.get_by_role("button", name="Save connection", exact=True))
             enter_code("Save connection")
             expect(edit.get_by_role("alert").filter(has_text="This connection has linked accounts")).to_be_visible()
             assert posts[-1][0] == PID and posts[-1][1]["idpEntityId"] == IDP_ENTITY + "/moved", posts[-1]
+            assert posts[-1][1]["certificate"] == [CERT, CERT2], posts[-1]
             shot("edit-refused")
-            edit.get_by_role("button", name="Cancel", exact=True).click()
+            # Saving an untouched certificate box keeps the complete stored rotation set, not just the first cert.
+            edit.get_by_label("IdP entity ID", exact=True).fill(IDP_ENTITY)
+            hold(edit.get_by_role("button", name="Save connection", exact=True))
+            enter_code("Save connection")
             expect(page.get_by_role("dialog")).to_have_count(0)
+            assert posts[-1][1]["certificate"] == [CERT, CERT2], posts[-1]
+            assert posts[-1][1]["idpEntityId"] == IDP_ENTITY, posts[-1]
 
             assert not errors, errors
             context.close()
-            print(f"PASS sso-saml-console {width}px {theme}: protocol choice, three SAML sources, refusals, card SP metadata and edit gate")
+            print(f"PASS sso-saml-console {width}px {theme}: protocol choice, three SAML sources, refusals, card SP metadata, edit gate and stored certificate set")
