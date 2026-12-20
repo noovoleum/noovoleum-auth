@@ -32,6 +32,9 @@ const LABEL: Record<string, string> = {
   "audit.exported": "Audit exported", "member.role": "Member role changed", "invitation.create": "Invitation sent",
   "member.add": "Member added", "role.create": "Role created", "ceiling": "Allowed permissions changed",
   "register": "App permissions registered", "organization.status": "Organization status changed", "oauth.consent.granted": "OAuth consent granted",
+  "platform.elevation.requested": "Elevation requested", "platform.elevation.approved": "Elevation approved",
+  "platform.elevation.self_approved": "Elevation approved (Self Approved)", "platform.elevation.denied": "Elevation denied",
+  "platform.elevation.cancelled": "Elevation cancelled", "platform.elevation.expired": "Elevation expired",
 }
 const toWords = (what: string) => LABEL[what] ?? what.split(/[.:_-]+/).filter(Boolean).map((w) => w[0]!.toUpperCase() + w.slice(1)).join(" ")
 const tone = (what: string): "destructive" | "secondary" | "outline" => what.includes("denied") || what.includes("failed") || what.includes("locked") || what.includes("removed") || what.includes("revoked") ? "destructive"

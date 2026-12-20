@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { z } from "zod"
 import { auth } from "./auth.ts"
-import { pathCeiling, PLATFORM_ROLES, roleTokens } from "./acl.ts"
+import { ELEVATION_DECIDE, ELEVATION_REQUEST, pathCeiling, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { issuer, origin } from "./keys.ts"
 import { writeAudit } from "./audit-write.ts"
@@ -12,6 +12,9 @@ const ownerPermissions = PLATFORM_ROLES.platform_owner!
 // fresh-install check must know this seed exactly, or no fresh deployment can ever bootstrap.
 const ssoPermissions = ["sso:connection:read", "sso:connection:manage"]
 const ssoAudience = `${origin}/sso`
+// Decision 1(a): the elevation capabilities are auth-app catalog rows (owner-list seed), optional for a deployment
+// whose owner ceiling predates them; no tenant role holds them.
+const elevationPermissions = [ELEVATION_REQUEST, ELEVATION_DECIDE]
 const emailField = z.string().trim().toLowerCase().max(254).email()
 const input = z.strictObject({
   name: z.string().trim().min(1).max(128),
@@ -54,7 +57,7 @@ export async function prepareInstallation() {
     // Run after schema/catalog creation, before seeding OAuth resources or signing keys.
     // Everything except the revision and schema-version singletons, system catalog and its insert audit must be empty.
     if ((await c.query(`select 1 where
-      exists (select 1 from acl_app where not ((app = 'auth' and audience = $1 or app = 'sso' and audience = $3)
+      exists (select 1 from acl_app where not (((app = 'auth' and audience = $1) or (app = 'sso' and audience = $3))
         and client_id is null and manifest is null and launch_url is null and registry_url is null and
         registry_hash is null and registry_fetched_at is null)) or
       exists (select 1 from acl_permission where not ((app = 'auth' and resource||':'||action = any($2))
@@ -78,6 +81,7 @@ export async function prepareInstallation() {
     await c.query(`insert into acl_org_ceiling(org_id,resource,action)
       select $1,resource,action from acl_permission where app='auth' and resource||':'||action=any($2)`, [orgId, ownerPermissions])
     const coverage = new Set(await pathCeiling([orgId], "auth", c))
+    // The fresh ceiling is seeded from the auth catalog's owner list, the elevation capabilities included.
     if (!ownerPermissions.every((p) => coverage.has(p))) throw new Error("incomplete system permission catalog")
   })
 }
@@ -95,8 +99,8 @@ async function setupPlatform(c: Reader) {
 
 async function hasOwnerCeiling(id: string, c: Reader) {
   const effective = new Set(await pathCeiling([id], "auth", c))
-  // Developer reads are optional for setup; preserve the existing owner ceiling on upgrade.
-  return ownerPermissions.every((p) => PLATFORM_ROLES.platform_developer!.includes(p) || effective.has(p))
+  // Developer reads and the elevation capabilities are optional for setup; preserve an existing owner ceiling on upgrade.
+  return ownerPermissions.every((p) => PLATFORM_ROLES.platform_developer!.includes(p) || elevationPermissions.includes(p) || effective.has(p))
 }
 
 export const setupStatus = () => readSnapshot(setupPlatform)

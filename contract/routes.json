@@ -961,6 +961,31 @@
   },
   {
     "method": "GET",
+    "path": "/v1/engine/elevation-requests",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/elevation-requests",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/elevation-requests/:id/approve",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/elevation-requests/:id/cancel",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/elevation-requests/:id/deny",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
     "path": "/v1/engine/orgs",
     "class": "public-v1"
   },

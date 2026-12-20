@@ -55,9 +55,18 @@ async function emitAlerts(c: pg.PoolClient, inputs: DetectionInput[]) {
     try {
       const subject = subjectOf(input)
       await c.query(`select pg_advisory_xact_lock(hashtextextended($1, 0))`, [`security.alert:${subject}`])
-      const duplicate = await c.query(`select 1 from event_outbox
-        where type='security.alert' and subject=$1 and at >= clock_timestamp() - $2::interval limit 1`, [subject, DEDUP_WINDOW])
-      if (!duplicate.rowCount) {
+      const prior = (await c.query<{ data: { added?: unknown } }>(`select data from event_outbox
+        where type='security.alert' and subject=$1 and at >= clock_timestamp() - $2::interval
+        order by at desc, event_id desc limit 50`, [subject, DEDUP_WINDOW])).rows as { data: { added?: unknown } }[]
+      // A widened ceiling alert is only a duplicate when it already names every permission this pass found added: a later,
+      // different widening inside the window is new security evidence, while repeated passes over the same window dedup.
+      const duplicate = input.detection === "ceiling_widened"
+        ? prior.some((row) => {
+            const added = row.data?.added
+            return Array.isArray(added) && (input.added ?? []).every((p) => added.includes(p))
+          })
+        : prior.length > 0
+      if (!duplicate) {
         await writeAudit(c, "system:detections", "security.alert", input)
         emitted++
       }
@@ -102,7 +111,8 @@ async function failedSigninBursts(c: pg.PoolClient, secret: string) {
 async function platformRoleGrants(c: pg.PoolClient) {
   const { rows } = await c.query<{ data: Record<string, unknown> }>(
     `with windowed as (
-       select data, at, event_id from event_outbox where type='platform.staff.roles_updated'
+       select data, at, event_id from event_outbox
+         where type in ('platform.staff.roles_updated','platform.elevation.approved','platform.elevation.self_approved')
          and data->>'user_id' is not null and at >= clock_timestamp() - $1::interval
      ), users as (
        select data->>'user_id' uid from windowed group by 1 order by max(at) desc limit $2
@@ -123,11 +133,14 @@ async function platformRoleGrants(c: pg.PoolClient) {
   })
 }
 
-/** Permissions the previous ceiling event for the same org did not have. The first known ceiling is the baseline; the
- *  predecessor is looked up in the FULL history (it may be older than the dedup window). Every in-window event is a
- *  candidate (EVENT_LIMIT per org, orgs capped most-recent-first by SCAN_LIMIT) - never a global row cap (that keeps
- *  the OLDEST rows and drops the newest, the 2026-12-15..17 hosted-shard silence) and never only the newest event per
- *  org (a narrowing after a widening in the window would hide the widening that precedes it). */
+/** Permissions the ceiling of an org has NOW that it did not have before the dedup window: one NET candidate per org,
+ *  its newest in-window event compared with the LAST ceiling before the window (looked up in the FULL history; a subject
+ *  with no pre-window history falls back to its earliest in-window event, which is its baseline). No global row cap (that
+ *  keeps the OLDEST rows and drops the newest, the 2026-12-15..17 hosted-shard silence) and no per-org candidate cap: a
+ *  flood of later updates cannot push a widening out of view because none of them is a candidate of its own, and the net
+ *  diff of the newest against the pre-window state names the added permissions however many events carried them. Orgs are
+ *  capped most-recent-first by SCAN_LIMIT. A narrowing after a widening back to the pre-window state is net-zero and
+ *  raises nothing: the alert reports what the current ceiling allows that it did not before the window. */
 async function widenedCeilings(c: pg.PoolClient) {
   const { rows } = await c.query<{ data: Record<string, unknown>; previous: Record<string, unknown> }>(
     `with windowed as (
@@ -135,27 +148,29 @@ async function widenedCeilings(c: pg.PoolClient) {
          and at >= clock_timestamp() - $1::interval
      ), subjects as (
        select subject from windowed group by subject order by max(at) desc limit $2
+     ), candidate as (
+       select distinct on (subject) subject, data, at, event_id from windowed
+       order by subject, at desc, event_id desc
+     ), baseline as (
+       select s.subject, coalesce(
+         (select p.data from event_outbox p where p.type='org.ceiling.updated' and p.subject = s.subject
+            and p.at < clock_timestamp() - $1::interval
+          order by p.at desc, p.event_id desc limit 1),
+         (select w0.data from windowed w0 where w0.subject = s.subject order by w0.at, w0.event_id limit 1)
+       ) previous
+       from subjects s
      )
-     select candidate.data, previous.data previous
-     from subjects s
-     join lateral (
-       select data, at, event_id from windowed w where w.subject = s.subject
-       order by at, event_id limit $3
-     ) candidate on true
-     join lateral (
-       select data from event_outbox p where p.type = 'org.ceiling.updated' and p.subject = s.subject
-         and (p.at < candidate.at or (p.at = candidate.at and p.event_id < candidate.event_id))
-       order by at desc, event_id desc limit 1
-     ) previous on true`, [DEDUP_WINDOW, SCAN_LIMIT, EVENT_LIMIT])
-  const out: DetectionInput[] = []
-  for (const row of rows) {
+     select c.data, b.previous from subjects s
+     join candidate c on c.subject = s.subject
+     join baseline b on b.subject = s.subject
+     where b.previous is not null`, [DEDUP_WINDOW, SCAN_LIMIT])
+  return rows.flatMap((row) => {
     const orgId = typeof row.data.org_id === "string" ? row.data.org_id : undefined
-    if (!orgId) continue
+    if (!orgId) return []
     const before = new Set(actions(row.previous.permissions))
     const added = [...new Set(actions(row.data.permissions).filter((action) => !before.has(action)))].sort()
-    if (added.length) out.push({ detection: "ceiling_widened", detectionKey: orgId, orgId, added })
-  }
-  return out
+    return added.length ? [{ detection: "ceiling_widened", detectionKey: orgId, orgId, added }] : []
+  })
 }
 
 /** Out-of-band sink watchdog (CONSOLE §4.4): each configured sink's acknowledged cursor against the sequencer's last seq.

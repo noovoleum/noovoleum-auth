@@ -12510,6 +12510,8 @@ describe("f7 detections: sign-in bursts, privilege widening and sink lag", () =>
     // Plant past the cap first: the per-org scan must still see this test's own events.
     await q(`insert into event_outbox(class,type,schema,subject,subject_version,org_path,data)
       select 'audit','org.ceiling.updated',1,'f7-sat-' || g,1,'{}','{}' from generate_series(1,220) g`)
+    // No pre-window ceiling history for this org: its earliest in-window event is its own baseline (net-zero), and a
+    // later event's net diff against that baseline names what it added.
     await write("system:cli", "ceiling", { orgId, permissions: { "nexus:box": ["read"] } })
     await write("system:cli", "staff.roles", { orgId: platform, userId, previousRoles: ["platform_admin", "platform_support"], roles: ["platform_admin"] })
     await write("system:cli", "staff.roles", { orgId, userId, previousRoles: [], roles: ["admin"] })
@@ -14062,5 +14064,867 @@ syncBuiltinESMExports();`)
       [randomUUID(), "https://dup.example", "{}", `sso-${hex()}`, org.id, `dup-${hex()}.example`])).rejects.toThrow(/sso_provider_one_per_org/)
     await expect(qa(`insert into "ssoProvider" (id, issuer, "oidcConfig", "providerId", "organizationId", domain, "domainVerified") values ($1,$2,$3,$4,$5,$6,false)`,
       [randomUUID(), "https://dup.example", "{}", `sso-${hex()}`, org2.id, newDomain.toUpperCase()])).rejects.toThrow(/sso_provider_one_per_domain/)
+  })
+})
+
+describe("f elevation: owner and platform-role elevation requests (AUTH-47, Decision 4c)", () => {
+  const tag = randomBytes(4).toString("hex")
+  const host = new URL(ORIGIN).host
+  const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+  const emailOf = (name: string) => `f-elev-${tag}-${name}@noov.test`
+  const createdUsers = new Set<string>()
+  let pin = ""
+  let savedMembers: { id: string; organizationId: string; userId: string; role: string; createdAt: string }[] = []
+  let ceiling: { resource: string; action: string }[] = []
+  const ceilingJson = (rows: { resource: string; action: string }[]) => {
+    const table: Record<string, string[]> = {}
+    for (const row of rows) (table[row.resource] ??= []).push(row.action)
+    return JSON.stringify(table)
+  }
+  const setCeiling = async (table: Record<string, string[]>) => cli("ceiling", "noovoleum", JSON.stringify(table))
+  // Decision 1(a): the default deployment ceiling is the owner's full org ceiling (which carries the elevation caps);
+  // these proofs start with a narrower ceiling that still covers the surface, so a widening is visible.
+  const SURFACE = { "auth:platform": ["read"], "auth:platform.staff": ["manage"], "auth:remote.elevation": ["request", "decide"] }
+
+  type Actor = { id: string; email: string; jar: Jar; next?: () => Promise<{ method: "totp"; code: string }> }
+  const engineCall = (jar: Jar, method: string, route: string, body?: unknown) => req(host, `/v1/engine/${route}`, {
+    jar, method, headers: method === "GET" ? { accept: "application/json" } : { ...json(0), origin: ORIGIN },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  const call = async (r: Response) => {
+    const text = await r.text(); let body: any = null
+    try { body = JSON.parse(text) } catch {}
+    return { status: r.status, body, code: body?.code as string | undefined }
+  }
+  const mkSubject = async (name: string) => {
+    const id = await cli("user", emailOf(name), `Elev ${name}`)
+    createdUsers.add(id)
+    return id
+  }
+  const mkActor = async (name: string, role?: string): Promise<Actor> => {
+    const email = emailOf(name)
+    const id = await cli("user", email, `Elev ${name}`)
+    createdUsers.add(id)
+    if (role) await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), pin, id, role])
+    const jar = await signIn(host, email)
+    return { id, email, jar }
+  }
+  const mkOwner = async (name: string, usable = true): Promise<Actor> => {
+    const base = await mkActor(name)
+    const factor = usable ? await enrollStepUp(host, base.jar, base.id) : undefined
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, base.id])
+    return { ...base, next: factor?.next }
+  }
+  const dropMember = (uid: string) => qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, uid])
+  const dropRequest = (id: string) => qaRepair(`delete from elevation_request where id=$1`, [id])
+  const roleOf = async (uid: string) => (await q<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [pin, uid]))[0]?.role ?? null
+  const owners = async () => (await q<{ owners: number; usable: number }>(`select owners,usable from noov_count_platform_owners($1)`, [pin]))[0]!
+  const eventIds = async () => new Set((await q<{ event_id: string }>(`select event_id from event_outbox`)).map((row) => row.event_id))
+  const eventsSince = (before: Set<string>) => q<{ class: string; type: string; subject: string; data: any }>(
+    `select class,type,subject,data from event_outbox where not (event_id = any($1::uuid[])) order by at, event_id`, [[...before]])
+  const auditMax = async () => (await q<{ id: string }>(`select coalesce(max(id),0)::bigint::text id from acl_audit`))[0]!.id
+  const auditSince = (max: string) => q<{ what: string; actor: string; detail: any }>(
+    `select what,actor,detail from acl_audit where id > $1::bigint order by id`, [max])
+  const attemptRows = (uid: string) => q(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${uid}`])
+  const resetStepUp = (uid: string) => qa(`delete from verification where identifier=$1`, [`noov:step-up-attempt:${uid}`])
+  const createReq = (actor: Actor, subject: string, roles: string[], proof: unknown = { method: "totp", code: "000000" }) =>
+    engineCall(actor.jar, "POST", "elevation-requests", { user_id: subject, roles, ...(proof as object) }).then(call)
+  const approveReq = (actor: Actor, id: string, proof: unknown = { method: "totp", code: "000000" }) =>
+    engineCall(actor.jar, "POST", `elevation-requests/${id}/approve`, proof).then(call)
+  const denyReq = (actor: Actor, id: string) => engineCall(actor.jar, "POST", `elevation-requests/${id}/deny`, {}).then(call)
+  const cancelReq = (actor: Actor, id: string) => engineCall(actor.jar, "POST", `elevation-requests/${id}/cancel`, {}).then(call)
+  const runtimeTx = async <A>(f: (c: pg.PoolClient) => Promise<A>): Promise<A> => {
+    const c = await app.connect()
+    try {
+      await c.query("begin")
+      const result = await f(c)
+      await c.query("commit")
+      return result
+    } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+  }
+  const runtimeActor = (c: pg.PoolClient, actor: string) => c.query(`select set_config('noov.actor',$1,true)`, [actor])
+  const runtimeInsert = (actor: string, requester: string, subject: string, roles = ["platform_support"]) => runtimeTx(async (c) => {
+    await runtimeActor(c, `user:${actor}`)
+    const r = await c.query(`insert into elevation_request(id,subject_id,requester_id,roles) values($1,$2,$3,$4::text[])
+      returning id,status,decision_deadline,created_at,self_approved`, [randomUUID(), subject, requester, roles])
+    return r.rows[0] as { id: string; status: string; decision_deadline: string; created_at: string; self_approved: boolean | null }
+  })
+  const detect = async () => {
+    const { runDetectionsOnce } = await import("../server/" + "detections.ts") as any
+    return await runDetectionsOnce(app, { sinks: [] as string[], secret: env.BETTER_AUTH_SECRET })
+  }
+  const expirePass = async () => {
+    const { expireElevationRequestsOnce } = await import("../server/" + "elevation-requests.ts") as any
+    return await expireElevationRequestsOnce(app) as number
+  }
+  let ownerA: Actor, ownerB: Actor
+
+  beforeAll(async () => {
+    pin = await ORG("noovoleum")
+    ceiling = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    savedMembers = await q(`select id,"organizationId","userId",role,"createdAt" from member where "organizationId"=$1`, [pin])
+    await qaRepair(`delete from member where "organizationId"=$1`, [pin])
+    ownerA = await mkOwner("owner-a")
+    ownerB = await mkOwner("owner-b")
+    await setCeiling(SURFACE)
+  }, 120_000)
+
+  afterAll(async () => {
+    const errors: unknown[] = []
+    const attempt = async (fn: () => Promise<unknown>) => { try { await fn() } catch (e) { errors.push(e) } }
+    for (const id of createdUsers) {
+      await attempt(() => qaRepair(`delete from elevation_request where subject_id=$1 or requester_id=$1 or decided_by=$1 or closed_by=$1`, [id]))
+      await attempt(() => qaRepair(`delete from member where "userId"=$1`, [id]))
+      await attempt(() => qaRepair(`delete from "twoFactor" where "userId"=$1`, [id]))
+      await attempt(() => qaRepair(`delete from passkey where "userId"=$1`, [id]))
+      await attempt(() => qaRepair(`delete from account where "userId"=$1`, [id]))
+      await attempt(() => qaRepair(`delete from session where "userId"=$1`, [id]))
+      await attempt(() => qaRepair(`delete from "user" where id=$1`, [id]))
+    }
+    await attempt(() => setCeiling(ceiling.reduce<Record<string, string[]>>((m, r) => { (m[r.resource] ??= []).push(r.action); return m }, {})))
+    for (const row of savedMembers) {
+      await attempt(() => qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`,
+        [row.id, row.organizationId, row.userId, row.role, row.createdAt]))
+    }
+    await app.end().catch(() => {})
+    if (errors.length) throw new AggregateError(errors, "f elevation teardown failed")
+  }, 60_000)
+
+  test("the elevation catalog seed and the shared usability predicate are present", async () => {
+    expect(await q(`select 1 from acl_app where app='elevation'`)).toEqual([])
+    expect((await q<{ resource: string; action: string }>(`select resource,action from acl_permission where app='auth' and resource='auth:remote.elevation' order by action`)).map((r) => `${r.resource}:${r.action}`))
+      .toEqual(["auth:remote.elevation:decide", "auth:remote.elevation:request"])
+    expect(await q(`select 1 from pg_proc where proname in ('noov_user_usable','noov_elevation_request_guard') order by proname`)).toHaveLength(2)
+    const me = await (await req(host, "/v1/me", { jar: ownerA.jar, headers: { accept: "application/json" } })).json() as any
+    expect(me).toMatchObject({ elevationRequest: true, elevationDecide: true })
+  })
+
+  test("gates refuse without their capability; a stale ceiling refuses the write routes until widened, and widening raises the alert", async () => {
+    const plain = await mkActor("plain")
+    const auditor = await mkActor("auditor", "platform_auditor")
+    const admin = await mkActor("admin", "platform_admin")
+    try {
+      // No session: 401. A user with no platform role: 403 on every elevation route.
+      expect((await req(host, "/v1/engine/elevation-requests", { headers: { accept: "application/json" } }).then(call)).status).toBe(401)
+      expect((await engineCall(plain.jar, "GET", "elevation-requests").then(call)).status).toBe(403)
+      expect((await createReq(plain, await mkSubject("plain-subject"), ["platform_support"])).status).toBe(403)
+      expect((await approveReq(plain, "no-such-id")).status).toBe(403)
+      expect((await denyReq(plain, "no-such-id")).status).toBe(403)
+      // A platform_auditor holds auth:platform:read, so the list is 200 but every decision or request is 403.
+      expect((await engineCall(auditor.jar, "GET", "elevation-requests").then(call)).status).toBe(200)
+      expect((await createReq(auditor, await mkSubject("auditor-subject"), ["platform_support"])).status).toBe(403)
+      expect((await approveReq(auditor, "no-such-id")).status).toBe(403)
+      expect((await denyReq(auditor, "no-such-id")).status).toBe(403)
+      // A platform_admin is not a default holder of the request capability (Decision 1a).
+      expect((await createReq(admin, await mkSubject("admin-subject"), ["platform_owner"])).status).toBe(403)
+
+      // Stale ceiling: no elevation capabilities — writes are refused, the list still reads.
+      await setCeiling({ "auth:platform": ["read"] })
+      const staleSubject = await mkSubject("stale-subject")
+      expect((await createReq(ownerA, staleSubject, ["platform_support"])).status === 403).toBe(true)
+      expect((await engineCall(ownerA.jar, "GET", "elevation-requests").then(call)).status).toBe(200)
+      const staleRow = await createReq(ownerA, staleSubject, ["platform_support"])
+      expect([staleRow.status, staleRow.code]).toEqual([403, "forbidden"])
+      expect([(await approveReq(ownerB, "no-such-id")).code]).toEqual(["forbidden"])
+      expect([(await denyReq(ownerB, "no-such-id")).code]).toEqual(["forbidden"])
+      // Widen the ceiling: the caps become available and the detection notices the widening with both strings. The
+      // baseline is the deployment's pre-window ceiling, planted as a backdated event so this widening is net-new
+      // whatever earlier tests left behind; only events after this snapshot count (no beforeAll widening can satisfy it).
+      await qa(`insert into event_outbox(event_id,seq,at,class,type,schema,subject,subject_version,org_path,data)
+        values($1,null,clock_timestamp()-interval '601 seconds','audit','org.ceiling.updated',1,$2,1,'{}',$3::jsonb)`,
+        [randomUUID(), `org:${pin}`, JSON.stringify({ org_id: pin, permissions: { "auth:platform": ["read"] } })])
+      const beforeWiden = await eventIds()
+      await setCeiling(SURFACE)
+      await detect()
+      const alerts = (await eventsSince(beforeWiden)).filter((e) => e.type === "security.alert"
+        && e.data?.detection === "ceiling_widened" && e.data?.org_id === pin)
+      expect(alerts.some((row) => row.data.added.includes("auth:remote.elevation:request") && row.data.added.includes("auth:remote.elevation:decide"))).toBe(true)
+    } finally {
+      await dropRequest("no-such-id").catch(() => {})
+      await dropMember(plain.id); await dropMember(auditor.id); await dropMember(admin.id)
+      await setCeiling(SURFACE)
+    }
+  }, 180_000)
+
+  test("a non-owner cannot request an owner addition and a duration is refused under Decision 4(c)", async () => {
+    const admin = await mkActor("add-admin", "platform_admin")
+    const subject = await mkSubject("add-subject")
+    try {
+      expect((await createReq(admin, subject, ["platform_owner"])).status).toBe(403)
+      expect([(await createReq(ownerA, subject, ["platform_support"], { minutes: 30, method: "totp", code: "000000" })).status,
+        (await createReq(ownerA, subject, ["platform_support"], { minutes: 30, method: "totp", code: "000000" })).code]).toEqual([400, "invalid_request"])
+      expect(await approveReq(ownerA, "no-such-id")).toMatchObject({ status: 404, code: "not_found" })
+      expect(Array.isArray((await (await engineCall(ownerA.jar, "GET", "elevation-requests", undefined)).json() as any).items)).toBe(true)
+    } finally { await dropMember(admin.id) }
+  }, 60_000)
+
+  test("owner addition with two owners: request and approve both write one audit-class event and member gains platform_owner", async () => {
+    expect((await owners()).owners).toBe(2)
+    const subject = await mkSubject("owner-add")
+    let id = ""
+    try {
+      const beforeCreate = await eventIds(), audit0 = await auditMax()
+      const code = await ownerA.next!()
+      const created = await createReq(ownerA, subject, ["platform_owner"], code)
+      expect(created.status).toBe(201)
+      id = created.body.id
+      expect(typeof id).toBe("string")
+      const [row] = await q<any>(`select *, (decision_deadline - created_at) = interval '24 hours' twenty_four from elevation_request where id=$1`, [id])
+      expect(row).toMatchObject({ subject_id: subject, requester_id: ownerA.id, roles: ["platform_owner"], status: "pending", decided_by: null, decided_at: null, self_approved: null, closed_by: null, closed_at: null, twenty_four: true })
+      const createdAudit = (await eventsSince(beforeCreate)).filter((e) => e.class === "audit")
+      expect(createdAudit).toHaveLength(1)
+      expect(createdAudit[0]).toMatchObject({ type: "platform.elevation.requested", subject: `org:${pin}` })
+      expect(Object.keys(createdAudit[0]!.data).sort()).toEqual(["audit_event_id", "decision_deadline", "org_id", "request_id", "roles", "user_id"])
+      expect(typeof createdAudit[0]!.data.audit_event_id).toBe("number") // the audited row change's audit_event id rides on the semantic row
+      expect(createdAudit[0]!.data).toMatchObject({ request_id: id, org_id: pin, user_id: subject, roles: ["platform_owner"] })
+      expect(new Date(createdAudit[0]!.data.decision_deadline).getTime()).toBe(new Date(row.decision_deadline).getTime())
+      const requestAudit = await auditSince(audit0)
+      expect(requestAudit.map((a) => a.what)).toEqual(["platform.elevation.requested"])
+      expect(requestAudit[0]).toMatchObject({ actor: `user:${ownerA.id}` })
+      expect(requestAudit[0]!.detail).toMatchObject({ requestId: id, orgId: pin, userId: subject, roles: ["platform_owner"] })
+
+      const beforeApprove = await eventIds(), audit1 = await auditMax()
+      const approved = await approveReq(ownerB, id, await ownerB.next!())
+      expect(approved.status).toBe(200)
+      const [after] = await q<any>(`select * from elevation_request where id=$1`, [id])
+      expect(after).toMatchObject({ status: "approved", decided_by: ownerB.id, self_approved: false })
+      expect(after.decided_at).not.toBeNull()
+      expect(await roleOf(subject)).toBe("platform_owner")
+      expect((await owners()).owners).toBe(3)
+      const approveAudit = (await eventsSince(beforeApprove)).filter((e) => e.class === "audit")
+      expect(approveAudit).toHaveLength(1)
+      expect(approveAudit[0]).toMatchObject({ type: "platform.elevation.approved", subject: `org:${pin}` })
+      expect(approveAudit[0]!.data).toMatchObject({ request_id: id, org_id: pin, user_id: subject, roles: ["platform_owner"], previous_roles: [] })
+      expect(approveAudit[0]!.data).not.toHaveProperty("requester_id")
+      const allApprovalTypes = (await eventsSince(beforeApprove)).map((e) => e.type)
+      expect(allApprovalTypes).toContain("platform.elevation.approved")
+      expect(allApprovalTypes).not.toContain("platform.staff.roles_updated")
+      expect(allApprovalTypes).not.toContain("audit.member.update")
+      const approveAudits = await auditSince(audit1)
+      expect(approveAudits.map((a) => a.what)).toEqual(["platform.elevation.approved"])
+      expect(approveAudits[0]).toMatchObject({ actor: `user:${ownerB.id}` })
+      expect(approveAudits[0]!.detail).toMatchObject({ requestId: id, orgId: pin, userId: subject, roles: ["platform_owner"], previousRoles: [] })
+      // The grant raises the existing platform_role_granted alert from the elevation event type.
+      await detect()
+      const alerts = await q<{ data: any }>(`select data from event_outbox where type='security.alert' and data->>'detection'='platform_role_granted' and data->>'user_id'=$1`, [subject])
+      expect(alerts.some((a) => a.data.added?.includes("platform_owner"))).toBe(true)
+    } finally {
+      await dropMember(subject)
+    }
+  }, 120_000)
+
+  test("self-approval of a role grant is labelled: self_approved true, self_approved event, runtime tamper refused", async () => {
+    let id = ""
+    try {
+      const created = await createReq(ownerA, ownerA.id, ["platform_support"], await ownerA.next!())
+      expect(created.status).toBe(201)
+      id = created.body.id
+      const beforeApprove = await eventIds()
+      expect((await approveReq(ownerA, id, await ownerA.next!())).status).toBe(200)
+      const [row] = await q<any>(`select * from elevation_request where id=$1`, [id])
+      expect(row).toMatchObject({ status: "approved", decided_by: ownerA.id, self_approved: true })
+      expect(await roleOf(ownerA.id)).toBe("platform_owner,platform_support")
+      const audit = (await eventsSince(beforeApprove)).filter((e) => e.class === "audit")
+      expect(audit).toHaveLength(1)
+      expect(audit[0]).toMatchObject({ type: "platform.elevation.self_approved", subject: `org:${pin}` })
+      expect(audit[0]!.data).toMatchObject({ request_id: id, org_id: pin, user_id: ownerA.id, roles: ["platform_support"], previous_roles: ["platform_owner"] })
+      // As the runtime role, clearing the flag on a closed row raises.
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`update elevation_request set self_approved=false where id=$1`, [id])
+      })).rejects.toThrow(/elevation request is closed/)
+      expect((await q<{ self_approved: boolean }>(`select self_approved from elevation_request where id=$1`, [id]))[0]!.self_approved).toBe(true)
+    } finally {
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerA.id])
+    }
+  }, 120_000)
+
+  test("an owner addition cannot be self-approved: 409 second_owner_required comes from the pre-check before step-up", async () => {
+    const subject = await mkSubject("owner-self")
+    const other = await mkSubject("owner-self-other")
+    let id = "", second = ""
+    try {
+      expect((await createReq(ownerB, subject, ["platform_owner"], await ownerB.next!())).status).toBe(201)
+      id = (await q<{ id: string }>(`select id from elevation_request where subject_id=$1 and status='pending'`, [subject]))[0]!.id
+      const attempts = await attemptRows(ownerB.id)
+      const code = await ownerB.next!()
+      const refused = await approveReq(ownerB, id, code)
+      expect([refused.status, refused.code]).toEqual([409, "second_owner_required"])
+      expect(await attemptRows(ownerB.id)).toEqual(attempts)
+      expect(await roleOf(subject)).toBeNull()
+      expect((await q(`select status from elevation_request where id=$1`, [id]))[0]!.status).toBe("pending")
+      // The same code is unspent: it raises a new request for another subject.
+      const created = await createReq(ownerB, other, ["platform_support"], code)
+      expect(created.status).toBe(201)
+      second = created.body.id
+      await cancelReq(ownerB, second)
+    } finally {
+      if (id) await cancelReq(ownerB, id)
+      if (second) await dropRequest(second)
+      if (id) await dropRequest(id)
+    }
+  }, 120_000)
+
+  test("an owner addition whose only second owner is unusable gets 409 second_owner_required at pre-check", async () => {
+    const ownerC = await mkOwner("owner-unusable", false)
+    const subject = await mkSubject("owner-unusable-subject")
+    let id = ""
+    try {
+      expect((await owners()).owners).toBe(3)
+      expect((await owners()).usable).toBe(2)
+      const created = await createReq(ownerA, subject, ["platform_owner"], await ownerA.next!())
+      expect(created.status).toBe(201)
+      id = created.body.id
+      const refused = await approveReq(ownerC, id, { method: "totp", code: "000000" })
+      expect([refused.status, refused.code]).toEqual([409, "second_owner_required"])
+      expect(await roleOf(subject)).toBeNull()
+    } finally {
+      if (id) await cancelReq(ownerA, id)
+      if (id) await dropRequest(id)
+      await dropMember(ownerC.id)
+    }
+  }, 120_000)
+
+  test("deny and cancel each write one audit row; approve after denial or cancellation is request_closed; cancel by anyone else is 403", async () => {
+    const d1 = await mkSubject("deny-subject")
+    const c1 = await mkSubject("cancel-subject")
+    const c2 = await mkSubject("cancel-other-subject")
+    let r1 = "", r2 = "", r3 = ""
+    const stranger = await mkActor("cancel-stranger")
+    try {
+      const create1 = await createReq(ownerA, d1, ["platform_support"], await ownerA.next!())
+      expect(create1.status).toBe(201); r1 = create1.body.id
+      const beforeDeny = await eventIds(), audit1 = await auditMax()
+      expect((await denyReq(ownerB, r1)).status).toBe(200)
+      const denyRows = (await eventsSince(beforeDeny)).filter((e) => e.class === "audit")
+      expect(denyRows).toHaveLength(1)
+      expect(denyRows[0]).toMatchObject({ type: "platform.elevation.denied", subject: `org:${pin}` })
+      expect(denyRows[0]!.data).toMatchObject({ request_id: r1, org_id: pin, user_id: d1, roles: ["platform_support"] })
+      const denyAudits = await auditSince(audit1)
+      expect(denyAudits.map((a) => a.what)).toEqual(["platform.elevation.denied"])
+      expect(denyAudits[0]).toMatchObject({ actor: `user:${ownerB.id}` })
+      const [denied] = await q<any>(`select * from elevation_request where id=$1`, [r1])
+      expect(denied).toMatchObject({ status: "denied", decided_by: ownerB.id, self_approved: null, closed_by: null, closed_at: null })
+      expect([(await approveReq(ownerB, r1)).status, (await approveReq(ownerB, r1)).code]).toEqual([409, "request_closed"])
+      expect((await denyReq(ownerB, r1)).status).toBe(409)
+
+      const create2 = await createReq(ownerA, c1, ["platform_support"], await ownerA.next!())
+      expect(create2.status).toBe(201); r2 = create2.body.id
+      const beforeCancel = await eventIds(), audit2 = await auditMax()
+      expect((await cancelReq(ownerA, r2)).status).toBe(200)
+      const cancelRows = (await eventsSince(beforeCancel)).filter((e) => e.class === "audit")
+      expect(cancelRows).toHaveLength(1)
+      expect(cancelRows[0]).toMatchObject({ type: "platform.elevation.cancelled", subject: `org:${pin}` })
+      expect(cancelRows[0]!.data).toMatchObject({ request_id: r2, org_id: pin, user_id: c1, roles: ["platform_support"] })
+      const cancelAudits = await auditSince(audit2)
+      expect(cancelAudits.map((a) => a.what)).toEqual(["platform.elevation.cancelled"])
+      expect(cancelAudits[0]).toMatchObject({ actor: `user:${ownerA.id}` })
+      const [cancelled] = await q<any>(`select * from elevation_request where id=$1`, [r2])
+      expect(cancelled).toMatchObject({ status: "cancelled", closed_by: ownerA.id, decided_by: null, self_approved: null })
+      expect(cancelled.closed_at).not.toBeNull()
+      expect((await approveReq(ownerB, r2)).code).toBe("request_closed")
+      expect([(await cancelReq(ownerB, r2)).status, (await cancelReq(ownerB, r2)).code]).toEqual([403, "forbidden"])
+
+      const create3 = await createReq(ownerA, c2, ["platform_support"], await ownerA.next!())
+      expect(create3.status).toBe(201); r3 = create3.body.id
+      expect([(await cancelReq(ownerB, r3)).status, (await cancelReq(ownerB, r3)).code]).toEqual([403, "forbidden"])
+      expect([(await cancelReq(stranger, r3)).status, (await cancelReq(stranger, r3)).code]).toEqual([403, "forbidden"])
+      expect((await q(`select status from elevation_request where id=$1`, [r3]))[0]!.status).toBe("pending")
+      expect((await cancelReq(ownerA, r3)).status).toBe(200)
+    } finally {
+      await dropMember(stranger.id)
+    }
+  }, 180_000)
+
+  test("two deciders approving at once: one 200, one 409 request_closed, one member write and one event", async () => {
+    await resetStepUp(ownerA.id); await resetStepUp(ownerB.id)
+    const subject = await mkSubject("double-approve")
+    let id = ""
+    try {
+      const created = await createReq(ownerA, subject, ["platform_admin"], await ownerA.next!())
+      expect(created.status).toBe(201); id = created.body.id
+      const before = await eventIds()
+      const [codeA, codeB] = await Promise.all([ownerA.next!(), ownerB.next!()])
+      const [ra, rb] = await Promise.all([approveReq(ownerA, id, codeA), approveReq(ownerB, id, codeB)])
+      expect([ra.status, rb.status].sort()).toEqual([200, 409])
+      const loser = ra.status === 409 ? ra : rb
+      expect(loser.code).toBe("request_closed")
+      expect(await roleOf(subject)).toBe("platform_admin")
+      const approvalEvents = (await eventsSince(before)).filter((e) => e.class === "audit" && e.type.startsWith("platform.elevation."))
+      expect(approvalEvents).toHaveLength(1)
+      const [row] = await q<any>(`select * from elevation_request where id=$1`, [id])
+      const expectedType = row.self_approved ? "platform.elevation.self_approved" : "platform.elevation.approved"
+      expect(approvalEvents[0]!.type).toBe(expectedType)
+      expect(row.decided_by === ownerA.id).toBe(row.self_approved)
+    } finally { await dropMember(subject) }
+  }, 120_000)
+
+  test("a spent step-up code is refused as step_up_replayed on a second request", async () => {
+    const s1 = await mkSubject("replay-1")
+    const s2 = await mkSubject("replay-2")
+    let r1 = "", r2 = ""
+    try {
+      const create1 = await createReq(ownerA, s1, ["platform_support"], await ownerA.next!())
+      expect(create1.status).toBe(201); r1 = create1.body.id
+      const create2 = await createReq(ownerA, s2, ["platform_support"], await ownerA.next!())
+      expect(create2.status).toBe(201); r2 = create2.body.id
+      const spent = await ownerB.next!()
+      expect((await approveReq(ownerB, r1, spent)).status).toBe(200)
+      const replay = await approveReq(ownerB, r2, spent)
+      expect([replay.status, replay.code]).toEqual([409, "step_up_replayed"])
+      expect(await roleOf(s2)).toBeNull()
+      expect((await q(`select status from elevation_request where id=$1`, [r2]))[0]!.status).toBe("pending")
+      expect((await cancelReq(ownerA, r2)).status).toBe(200)
+      await dropMember(s1)
+    } finally {
+      if (r1) await qaRepair(`delete from elevation_request where id=$1`, [r1])
+      if (r2) await qaRepair(`delete from elevation_request where id=$1`, [r2])
+    }
+  }, 120_000)
+
+  test("the owner cap is enforced at apply: the second owner addition is 409 owner_invariant and stays pending", async () => {
+    const x = await mkSubject("cap-x")
+    const y = await mkSubject("cap-y")
+    let rx = "", ry = ""
+    try {
+      expect((await owners()).owners).toBe(2)
+      const c1 = await createReq(ownerA, x, ["platform_owner"], await ownerA.next!())
+      const c2 = await createReq(ownerB, y, ["platform_owner"], await ownerB.next!())
+      expect([c1.status, c2.status]).toEqual([201, 201]); rx = c1.body.id; ry = c2.body.id
+      expect((await approveReq(ownerB, rx, await ownerB.next!())).status).toBe(200)
+      expect((await owners()).owners).toBe(3)
+      const failed = await approveReq(ownerA, ry, await ownerA.next!())
+      expect([failed.status, failed.code]).toEqual([409, "owner_invariant"])
+      expect(await roleOf(y)).toBeNull()
+      expect((await q(`select status from elevation_request where id=$1`, [ry]))[0]!.status).toBe("pending")
+      expect((await owners()).owners).toBe(3)
+      expect((await cancelReq(ownerB, ry)).status).toBe(200)
+    } finally {
+      await dropMember(x); await dropMember(y)
+      if (rx) await dropRequest(rx)
+      if (ry) await dropRequest(ry)
+    }
+  }, 120_000)
+
+  test("no_change is re-checked under the fence: a permanent grant while pending stays and approval gets 409 no_change", async () => {
+    await resetStepUp(ownerA.id); await resetStepUp(ownerB.id)
+    const subject = await mkSubject("no-change")
+    let id = ""
+    try {
+      const created = await createReq(ownerA, subject, ["platform_admin"], await ownerA.next!())
+      expect(created.status).toBe(201); id = created.body.id
+      const patched = await engineCall(ownerA.jar, "PATCH", `staff/${subject}`, { roles: ["platform_admin"], ...(await ownerA.next!()) }).then(call)
+      expect(patched.status).toBe(200)
+      expect(await roleOf(subject)).toBe("platform_admin")
+      const before = await eventIds()
+      const refused = await approveReq(ownerB, id, await ownerB.next!())
+      expect([refused.status, refused.code]).toEqual([409, "no_change"])
+      expect(await roleOf(subject)).toBe("platform_admin")
+      expect((await q(`select status from elevation_request where id=$1`, [id]))[0]!.status).toBe("pending")
+      expect((await eventsSince(before)).filter((e) => e.class === "audit")).toHaveLength(0)
+      expect((await cancelReq(ownerA, id)).status).toBe(200)
+    } finally {
+      await dropMember(subject)
+      if (id) await dropRequest(id)
+    }
+  }, 120_000)
+
+  test("separation_of_duties and an inactive subject are refused at request and at apply; requester loss is requester_ineligible", async () => {
+    await resetStepUp(ownerA.id); await resetStepUp(ownerB.id)
+    const sec = await mkActor("sod-sec", "platform_security")
+    const z = await mkSubject("sod-apply")
+    const w = await mkSubject("inactive-apply")
+    const i1 = await mkSubject("ineligible-1")
+    const i2 = await mkSubject("ineligible-2")
+    let rw = "", rz = "", ri1 = "", ri2 = ""
+    try {
+      // At request: owner A asks for an owner addition to a current security holder (owner + security would meet).
+      const sod = await createReq(ownerA, sec.id, ["platform_owner"])
+      expect([sod.status, sod.code]).toEqual([409, "separation_of_duties"])
+      // At request on the other side: owner A asks for security for itself while two owners exist.
+      const sodSelf = await createReq(ownerA, ownerA.id, ["platform_security"])
+      expect([sodSelf.status, sodSelf.code]).toEqual([409, "separation_of_duties"])
+
+      // Apply-time separation: a pending admin+security request while its subject becomes an owner.
+      const cz = await createReq(ownerA, z, ["platform_admin", "platform_security"], await ownerA.next!())
+      expect(cz.status).toBe(201); rz = cz.body.id
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, z])
+      const sodApply = await approveReq(ownerB, rz, await ownerB.next!())
+      expect([sodApply.status, sodApply.code]).toEqual([409, "separation_of_duties"])
+      expect((await q(`select status from elevation_request where id=$1`, [rz]))[0]!.status).toBe("pending")
+      await dropMember(z)
+      expect((await cancelReq(ownerA, rz)).status).toBe(200)
+
+      // An inactive subject at apply.
+      const cw = await createReq(ownerA, w, ["platform_support"], await ownerA.next!())
+      expect(cw.status).toBe(201); rw = cw.body.id
+      await qa(`update "user" set banned=true,"banExpires"=null where id=$1`, [w])
+      const inactive = await approveReq(ownerB, rw, await ownerB.next!())
+      expect([inactive.status, inactive.code]).toEqual([409, "inactive_user"])
+      expect((await q(`select status from elevation_request where id=$1`, [rw]))[0]!.status).toBe("pending")
+      await qa(`update "user" set banned=false where id=$1`, [w])
+      expect((await cancelReq(ownerA, rw)).status).toBe(200)
+
+      // Requester loses the request capability before approval.
+      const ci1 = await createReq(ownerA, i1, ["platform_admin"], await ownerA.next!())
+      expect(ci1.status).toBe(201); ri1 = ci1.body.id
+      await qa(`update member set role='platform_auditor' where "organizationId"=$1 and "userId"=$2`, [pin, ownerA.id])
+      const lostCap = await approveReq(ownerB, ri1, await ownerB.next!())
+      expect([lostCap.status, lostCap.code]).toEqual([409, "requester_ineligible"])
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerA.id])
+      expect((await cancelReq(ownerA, ri1)).status).toBe(200)
+
+      // Owner-addition requester loses ownership before approval.
+      const ci2 = await createReq(ownerA, i2, ["platform_owner"], await ownerA.next!())
+      expect(ci2.status).toBe(201); ri2 = ci2.body.id
+      await qa(`update member set role='platform_support' where "organizationId"=$1 and "userId"=$2`, [pin, ownerA.id])
+      const lostOwner = await approveReq(ownerB, ri2, await ownerB.next!())
+      expect([lostOwner.status, lostOwner.code]).toEqual([409, "requester_ineligible"])
+      expect((await q(`select status from elevation_request where id=$1`, [ri2]))[0]!.status).toBe("pending")
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerA.id])
+      expect((await cancelReq(ownerA, ri2)).status).toBe(200)
+    } finally {
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerA.id]).catch(() => {})
+      await dropMember(sec.id); await dropMember(z); await dropMember(w)
+      for (const id of [rw, rz, ri1, ri2]) if (id) await dropRequest(id)
+    }
+  }, 180_000)
+
+  test("expiry: a pending row past its deadline gets request_expired on approve and the pass marks it expired with one event", async () => {
+    const e1 = await mkSubject("expiry-1")
+    const e2 = await mkSubject("expiry-2")
+    let r1 = "", r2 = ""
+    try {
+      const c1 = await createReq(ownerA, e1, ["platform_support"], await ownerA.next!())
+      const c2 = await createReq(ownerA, e2, ["platform_support"], await ownerA.next!())
+      expect([c1.status, c2.status]).toEqual([201, 201]); r1 = c1.body.id; r2 = c2.body.id
+      await qa(`update elevation_request set decision_deadline=clock_timestamp() - interval '1 minute' where id = any($1::text[])`, [[r1, r2]])
+      const expired = await approveReq(ownerB, r1)
+      expect(expired.status).toBe(409)
+      expect(["request_expired", "request_closed"]).toContain(expired.code ?? "")
+      // The server's own expiry worker may already have closed the rows: the assertion is each row's final state and
+      // its single event, never the pass's own return count.
+      await expirePass()
+      for (const id of [r1, r2]) {
+        const [row] = await q<any>(`select * from elevation_request where id=$1`, [id])
+        expect(row).toMatchObject({ status: "expired", closed_by: "system:elevation", decided_by: null, self_approved: null })
+        expect(row.closed_at).not.toBeNull()
+      }
+      for (const id of [r1, r2]) {
+        const mine = await q<any>(`select type, subject, data from event_outbox
+          where type='platform.elevation.expired' and data->>'request_id'=$1`, [id])
+        expect(mine).toHaveLength(1)
+        expect(mine[0]).toMatchObject({ type: "platform.elevation.expired", subject: `org:${pin}` })
+        expect(mine[0]!.data).toMatchObject({ org_id: pin, user_id: id === r1 ? e1 : e2, roles: ["platform_support"] })
+      }
+      const audits = await q<{ actor: string }>(`select actor from acl_audit where what='platform.elevation.expired' and detail->>'requestId'=any($1::text[])`, [[r1, r2]])
+      expect(audits).toHaveLength(2)
+      expect(audits.every((a) => a.actor === "system:elevation")).toBe(true)
+      // A second pass finds nothing to do and writes nothing new.
+      const settled = await eventIds()
+      expect(await expirePass()).toBe(0)
+      expect((await eventsSince(settled)).filter((e) => e.data?.request_id === r1 || e.data?.request_id === r2)).toEqual([])
+    } finally {
+      for (const id of [r1, r2]) if (id) await dropRequest(id)
+    }
+  }, 120_000)
+
+  test("guard and grants: runtime role keeps INSERT/SELECT/UPDATE, loses DELETE/TRUNCATE, and both triggers refuse bad writes", async () => {
+    const subject = await mkSubject("guard-subject")
+    const rows: string[] = []
+    try {
+      const grants = (await q<any>(`select has_table_privilege($1,'elevation_request','INSERT') ins,
+        has_table_privilege($1,'elevation_request','SELECT') sel, has_table_privilege($1,'elevation_request','UPDATE') upd,
+        has_table_privilege($1,'elevation_request','DELETE') del, has_table_privilege($1,'elevation_request','TRUNCATE') trunc`, [APP_ROLE]))[0]
+      expect(grants).toEqual({ ins: true, sel: true, upd: true, del: false, trunc: false })
+      const triggers = (await q<{ tgname: string }>(`select tgname from pg_trigger where tgrelid='elevation_request'::regclass and not tgisinternal`)).map((r) => r.tgname)
+      for (const name of ["noov_elevation_request_guard", "noov_elevation_request_truncate", "noov_invalidation_lock", "noov_audit"]) expect(triggers).toContain(name)
+
+      // Unattributed write is refused by the audit trigger.
+      await expect(runtimeTx((c) => c.query(`insert into elevation_request(id,subject_id,requester_id,roles) values($1,$2,$3,array['platform_support'])`,
+        [randomUUID(), subject, ownerA.id]))).rejects.toThrow(/unattributed write/)
+
+      // Runtime insert defaults deadline to created_at + 24h and is pending; attributed.
+      const pending = await runtimeInsert(ownerA.id, ownerA.id, subject, ["platform_support"])
+      rows.push(pending.id)
+      expect(pending.status).toBe("pending")
+      expect(pending.self_approved).toBeNull()
+      expect(new Date(pending.decision_deadline).getTime() - new Date(pending.created_at).getTime()).toBe(24 * 60 * 60 * 1000)
+
+      // Shape refusals at insert.
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`insert into elevation_request(id,subject_id,requester_id,roles,status) values($1,$2,$3,array['platform_support'],'approved')`, [randomUUID(), subject, ownerA.id])
+      })).rejects.toThrow(/created pending/)
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`insert into elevation_request(id,subject_id,requester_id,roles) values($1,$2,$3,array['platform_owner','platform_security'])`, [randomUUID(), subject, ownerA.id])
+      })).rejects.toThrow(/owner elevation row is exactly platform_owner/)
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`insert into elevation_request(id,subject_id,requester_id,roles) values($1,$2,$3,array['platform_developer'])`, [randomUUID(), subject, ownerA.id])
+      })).rejects.toThrow(/invalid elevation request roles/)
+
+      // Runtime update: identity column, wrong transition, delete and truncate all raise.
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`update elevation_request set roles=array['platform_admin'] where id=$1`, [pending.id])
+      })).rejects.toThrow(/identity columns never change/)
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`update elevation_request set status='cancelled', closed_by='someone-else', closed_at=clock_timestamp() where id=$1`, [pending.id])
+      })).rejects.toThrow(/closed by its requester/)
+      // A system actor must not cancel (no user requester), and an expired transition needs the expiry closer.
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, "system:x")
+        await c.query(`update elevation_request set status='cancelled', closed_by=$2, closed_at=clock_timestamp() where id=$1`, [pending.id, ownerA.id])
+      })).rejects.toThrow(/closed by its requester/)
+      await qa(`update elevation_request set decision_deadline=clock_timestamp() - interval '1 minute' where id=$1`, [pending.id])
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, "system:elevation")
+        await c.query(`update elevation_request set status='expired', closed_by='system:someone', closed_at=clock_timestamp() where id=$1`, [pending.id])
+      })).rejects.toThrow(/expiry pass/)
+      await qa(`update elevation_request set decision_deadline=created_at + interval '24 hours' where id=$1`, [pending.id])
+      // Insert attribution: a forged requester (actor is not the requester) is refused, and created_at never keeps a caller's value.
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerB.id}`)
+        await c.query(`insert into elevation_request(id,subject_id,requester_id,roles) values($1,$2,$3,array['platform_support'])`, [randomUUID(), subject, ownerA.id])
+      })).rejects.toThrow(/filed by its requester/)
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`insert into elevation_request(id,subject_id,requester_id,roles,created_at,decision_deadline) values($1,$2,$3,array['platform_support'],clock_timestamp()+interval '1 day',clock_timestamp()+interval '2 days')`, [randomUUID(), subject, ownerA.id])
+      })).rejects.toThrow(/created_at \+ 24 hours/)
+      // A supplied future created_at is overwritten with server time, so the row still lapses 24 hours from now.
+      const freshSubject = await mkSubject("guard-overwrite")
+      const overwritten = await runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        const r = await c.query(`insert into elevation_request(id,subject_id,requester_id,roles,created_at) values($1,$2,$3,array['platform_support'],clock_timestamp()+interval '1 day') returning id,created_at,decision_deadline`, [randomUUID(), freshSubject, ownerA.id])
+        return r.rows[0]
+      })
+      rows.push(overwritten.id)
+      const skew = (await q<{ skew: number }>(`select extract(epoch from created_at - clock_timestamp())::float8 skew from elevation_request where id=$1`, [overwritten.id]))[0]!.skew
+      expect(Math.abs(skew)).toBeLessThan(5)
+      expect(new Date(overwritten.decision_deadline).getTime() - new Date(overwritten.created_at).getTime()).toBe(24 * 60 * 60 * 1000)
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        await c.query(`update elevation_request set status='expired', closed_by='system:elevation', closed_at=clock_timestamp() where id=$1`, [pending.id])
+      })).rejects.toThrow(/expired before its decision deadline/)
+      await expect(runtimeTx((c) => c.query(`delete from elevation_request where id=$1`, [pending.id]))).rejects.toThrow(/permission denied/)
+      await expect(runtimeTx((c) => c.query(`truncate elevation_request`))).rejects.toThrow(/permission denied/)
+
+      // The trigger computes self_approved from the decider and never trusts the caller's value, in both directions:
+      // a requester's own approval with self_approved forced false reads back TRUE; an independent decider's approval
+      // with self_approved forced true reads back FALSE. (The migration role writes the row; the value is recomputed.)
+      const selfDecider = await runtimeInsert(ownerA.id, ownerA.id, await mkSubject("guard-self-decider"), ["platform_support"])
+      rows.push(selfDecider.id)
+      await qa(`update elevation_request set self_approved=false where id=$1`, [selfDecider.id])
+      const selfRead = await runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        const r = await c.query(`update elevation_request set status='approved', decided_by=$2, decided_at=clock_timestamp() where id=$1 returning self_approved`, [selfDecider.id, ownerA.id])
+        return r.rows[0]
+      })
+      expect(selfRead.self_approved).toBe(true)
+      const independent = await runtimeInsert(ownerA.id, ownerA.id, await mkSubject("guard-independent"), ["platform_support"])
+      rows.push(independent.id)
+      await qa(`update elevation_request set self_approved=true where id=$1`, [independent.id])
+      const independentRead = await runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerB.id}`)
+        const r = await c.query(`update elevation_request set status='approved', decided_by=$2, decided_at=clock_timestamp() where id=$1 returning self_approved`, [independent.id, ownerB.id])
+        return r.rows[0]
+      })
+      expect(independentRead.self_approved).toBe(false)
+
+      // Approved after the deadline raises in the guard.
+      const late = await runtimeInsert(ownerB.id, ownerB.id, await mkSubject("guard-late"), ["platform_admin"])
+      rows.push(late.id)
+      await qa(`update elevation_request set decision_deadline=clock_timestamp() - interval '1 minute' where id=$1`, [late.id])
+      await expect(runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerB.id}`)
+        await c.query(`update elevation_request set status='approved', decided_by=$2, decided_at=clock_timestamp() where id=$1`, [late.id, ownerB.id])
+      })).rejects.toThrow(/approved after its decision deadline/)
+
+      // A runtime update that follows the per-status rules is accepted: approved sets self_approved from the decider.
+      const ok = await runtimeInsert(ownerA.id, ownerA.id, await mkSubject("guard-ok"), ["platform_support"])
+      rows.push(ok.id)
+      const updated = await runtimeTx(async (c) => {
+        await runtimeActor(c, `user:${ownerA.id}`)
+        const r = await c.query(`update elevation_request set status='approved', decided_by=$2, decided_at=clock_timestamp() where id=$1
+          returning status, self_approved, decided_by, decided_at`, [ok.id, ownerA.id])
+        return r.rows[0]
+      })
+      expect(updated).toMatchObject({ status: "approved", self_approved: true, decided_by: ownerA.id })
+      expect(updated.decided_at).not.toBeNull()
+    } finally {
+      for (const id of rows) await dropRequest(id).catch(() => {})
+    }
+  }, 120_000)
+
+  test("the decide capability is substituted for staff:manage on approval and cannot be bypassed", async () => {
+    const subject = await mkSubject("substitute")
+    let id = ""
+    try {
+      // Ceiling without auth:platform.staff:manage but with the elevation capabilities.
+      await setCeiling({ "auth:platform": ["read"], "auth:remote.elevation": ["request", "decide"] })
+      const direct = await engineCall(ownerA.jar, "PATCH", `staff/${subject}`, { roles: ["platform_admin"], method: "totp", code: "000000" }).then(call)
+      expect([direct.status, direct.code]).toEqual([403, "forbidden"])
+      const created = await createReq(ownerA, subject, ["platform_admin"], await ownerA.next!())
+      expect(created.status).toBe(201); id = created.body.id
+      const approved = await approveReq(ownerB, id, await ownerB.next!())
+      expect(approved.status).toBe(200)
+      expect(await roleOf(subject)).toBe("platform_admin")
+      // No revoke route exists under Decision 4(c): a stray call falls through to 404.
+      const revoke = await engineCall(ownerA.jar, "POST", `elevation-requests/${id}/revoke`, { method: "totp", code: "000000" }).then(call)
+      expect(revoke.status).toBe(404)
+    } finally {
+      await setCeiling(SURFACE)
+      await dropMember(subject)
+      if (id) await dropRequest(id)
+    }
+  }, 120_000)
+
+  test("every approved row couples to exactly one self_approved or approved event matching its flag", async () => {
+    const rows = await q<{ id: string; self_approved: boolean; types: string[] }>(`
+      select r.id, r.self_approved, coalesce(array_agg(e.type order by e.type) filter (where e.type is not null), '{}') types
+      from elevation_request r left join event_outbox e on e.data->>'request_id'=r.id
+        and e.type in ('platform.elevation.approved','platform.elevation.self_approved')
+      where r.status='approved' group by r.id, r.self_approved`)
+    expect(rows.length).toBeGreaterThanOrEqual(2)
+    for (const row of rows) {
+      expect(row.types).toHaveLength(1)
+      expect(row.types[0]).toBe(row.self_approved ? "platform.elevation.self_approved" : "platform.elevation.approved")
+    }
+    expect(rows.some((r) => r.self_approved)).toBe(true)
+    expect(rows.some((r) => !r.self_approved)).toBe(true)
+  }, 60_000)
+
+  test("the remaining refusals each have a proof: request_pending, no_approval_needed, a lost decider capability and the inverse substitution", async () => {
+    const s1 = await mkSubject("refusals-1")
+    const s2 = await mkSubject("refusals-2")
+    let r1 = ""
+    const decider = await mkOwner("decider") // a third owner, freed up to lose the decide capability alone
+    try {
+      // A second request for a subject that already has one pending is 409 request_pending; after the first closes
+      // the slot is free again.
+      const first = await createReq(ownerA, s1, ["platform_support"], await ownerA.next!())
+      expect(first.status).toBe(201); r1 = first.body.id
+      const second = await createReq(ownerA, s1, ["platform_admin"])
+      expect([second.status, second.code]).toEqual([409, "request_pending"])
+      expect((await cancelReq(ownerA, r1)).status).toBe(200)
+      const reopened = await createReq(ownerA, s1, ["platform_admin"], await ownerA.next!())
+      expect(reopened.status).toBe(201); r1 = reopened.body.id
+
+      // With only one owner, an owner addition is refused as no_approval_needed: the sole owner adds directly.
+      await qa(`update member set role='platform_admin' where "organizationId"=$1 and "userId"=$2`, [pin, ownerB.id])
+      await qa(`update member set role='platform_admin' where "organizationId"=$1 and "userId"=$2`, [pin, decider.id])
+      expect((await owners()).owners).toBe(1)
+      const sole = await createReq(ownerA, s2, ["platform_owner"])
+      expect([sole.status, sole.code]).toEqual([409, "no_approval_needed"])
+      expect(await roleOf(s2)).toBeNull()
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerB.id])
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, decider.id])
+
+      // The inverse substitution: a ceiling that grants staff:manage but NOT the decide capability refuses approve
+      // (and deny) with 403, even for an owner who holds the direct path.
+      await setCeiling({ "auth:platform": ["read"], "auth:platform.staff": ["manage"] })
+      expect((await engineCall(ownerB.jar, "GET", "elevation-requests").then(call)).status).toBe(200)
+      const noDecide = await approveReq(ownerB, r1)
+      expect([noDecide.status, noDecide.code]).toEqual([403, "forbidden"])
+      expect((await denyReq(ownerB, r1)).status).toBe(403)
+      expect((await q(`select status from elevation_request where id=$1`, [r1]))[0]!.status).toBe("pending")
+      await setCeiling(SURFACE)
+
+      // A decider who loses the decide capability between the pre-check and the commit gets the verifier's refusal:
+      // the role change commits while the approve request waits at the ACL fence, after its read-only pre-check.
+      const holder = await db.connect()
+      let pending: Promise<Awaited<ReturnType<typeof call>>> | undefined
+      try {
+        await holder.query("begin")
+        await holder.query(`select set_config('noov.actor','test:fixture',true), set_config('noov.op','test:fixture',true)`)
+        await holder.query(`select revision from acl_revision where one for update`)
+        await holder.query(`update member set role='platform_support' where "organizationId"=$1 and "userId"=$2`, [pin, decider.id])
+        const { rows: [{ pid }] } = await holder.query("select pg_backend_pid() pid")
+        const code = await decider.next!()
+        pending = approveReq(decider, r1, code)
+        void pending.catch(() => {})
+        for (let n = 0; ; n++) {
+          const waiting = await q(`select 1 from pg_stat_activity where datname=current_database()
+            and $1=any(pg_blocking_pids(pid)) and query like 'select revision from acl_revision%'`, [pid])
+          if (waiting.length) break
+          if (n > 2000) throw new Error("the approve request never waited for the fence")
+          await Bun.sleep(5)
+        }
+        await holder.query("commit")
+      } finally { await holder.query("rollback").catch(() => {}); holder.release(); await pending?.catch(() => {}) }
+      const outcome = await pending!
+      expect([outcome.status, outcome.code]).toEqual([403, "step_up_required"])
+      expect((await q(`select status from elevation_request where id=$1`, [r1]))[0]!.status).toBe("pending")
+      expect(await roleOf(s1)).toBeNull()
+      // Nothing was applied.
+      expect((await q(`select count(*)::int n from event_outbox where type='platform.elevation.approved' and data->>'request_id'=$1`, [r1]))[0]!.n).toBe(0)
+    } finally {
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ownerB.id]).catch(() => {})
+      await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, decider.id]).catch(() => {})
+      await setCeiling(SURFACE)
+      await dropMember(s1).catch(() => {})
+      await dropRequest(r1).catch(() => {})
+      await dropMember(decider.id).catch(() => {})
+    }
+  }, 180_000)
+
+  test("a fresh deployment whose ceiling predates the elevation capabilities still bootstraps; a missing required capability still refuses", async () => {
+    const database = `elev_stale_${randomBytes(8).toString("hex")}`
+    const url = new URL(DB)
+    url.pathname = `/${database}`
+    await db.query(`create database ${database}`)
+    const fresh = new pg.Pool({ connectionString: url.href })
+    try {
+      await sh([NODE, "dist/server/server/cli.js", "migrate"], { ...env, DATABASE_URL: url.href, RUN_MIGRATIONS: "1" })
+      await fresh.query(`select set_config('noov.actor', 'test:fixture', false)`)
+      // The fresh ceiling is seeded from the owner list, the elevation capabilities included.
+      expect((await fresh.query(`select resource||':'||action p from acl_org_ceiling where resource='auth:remote.elevation' order by 1`)).rows.map((r) => r.p))
+        .toEqual(["auth:remote.elevation:decide", "auth:remote.elevation:request"])
+      // A deployment whose owner ceiling predates them: drop the two capabilities and the setup check still passes.
+      await fresh.query(`delete from acl_org_ceiling where resource='auth:remote.elevation'`)
+      const status = async () => {
+        const out = await sh([process.execPath, "-e", `
+          const { publicSetupStatus, setupStatus } = await import("./server/bootstrap-owner.ts")
+          const { pool } = await import("./server/db.ts")
+          try { console.log(JSON.stringify({ public: await publicSetupStatus(), private: await setupStatus() })) } finally { await pool.end() }
+        `], { ...env, DATABASE_URL: appUrl().replace(/\/[^/]+$/, `/${database}`), RUN_MIGRATIONS: "0" })
+        return JSON.parse(out) as { public: { name: string } | null; private: { name: string } | null }
+      }
+      expect(await status()).toMatchObject({ public: { name: "Noovoleum" }, private: { name: "Noovoleum" } })
+      // A required owner capability missing (auth:platform:read) still refuses public setup and the owner create
+      // behind it; the loopback installer's status (publicSetupStatus gated) reports unavailable too.
+      await fresh.query(`delete from acl_org_ceiling where resource='auth:platform' and action='read'`)
+      expect((await status()).public).toBeNull()
+      const createdWithMissingCap = await sh([process.execPath, "-e", `
+        const { createFirstOwner } = await import("./server/bootstrap-owner.ts")
+        const { pool } = await import("./server/db.ts")
+        try {
+          await createFirstOwner({ name: "Owner", email: "o@noov.test", password: "correct-horse-battery" })
+          console.log("created")
+        } catch (e) { console.log(e instanceof Error ? e.message : String(e)) } finally { await pool.end() }
+      `], { ...env, DATABASE_URL: appUrl().replace(/\/[^/]+$/, `/${database}`), RUN_MIGRATIONS: "0" })
+      expect(createdWithMissingCap).toMatch(/platform permission ceiling/)
+      // And the ceiling widening carries the setup check again.
+      await fresh.query(`insert into acl_org_ceiling values((select org_id from noov_platform where one),'auth:platform','read')`)
+      expect((await status()).public).toMatchObject({ name: "Noovoleum" })
+    } finally {
+      await fresh.end()
+      await db.query(`drop database ${database}`)
+    }
+  }, 180_000)
+
+  test("route inventory lists exactly the five elevation routes as public-v1 and no revoke route", async () => {
+    const routes = await Bun.file("contract/routes.json").json() as { method: string; path: string; class: string }[]
+    const mine = routes.filter((r) => r.path.startsWith("/v1/engine/elevation-requests")).map((r) => `${r.method} ${r.path} ${r.class}`).sort()
+    expect(mine).toEqual([
+      "GET /v1/engine/elevation-requests public-v1",
+      "POST /v1/engine/elevation-requests public-v1",
+      "POST /v1/engine/elevation-requests/:id/approve public-v1",
+      "POST /v1/engine/elevation-requests/:id/cancel public-v1",
+      "POST /v1/engine/elevation-requests/:id/deny public-v1",
+    ])
   })
 })
