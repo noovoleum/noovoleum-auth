@@ -55,9 +55,18 @@ async function emitAlerts(c: pg.PoolClient, inputs: DetectionInput[]) {
     try {
       const subject = subjectOf(input)
       await c.query(`select pg_advisory_xact_lock(hashtextextended($1, 0))`, [`security.alert:${subject}`])
-      const duplicate = await c.query(`select 1 from event_outbox
-        where type='security.alert' and subject=$1 and at >= clock_timestamp() - $2::interval limit 1`, [subject, DEDUP_WINDOW])
-      if (!duplicate.rowCount) {
+      const prior = (await c.query<{ data: { added?: unknown } }>(`select data from event_outbox
+        where type='security.alert' and subject=$1 and at >= clock_timestamp() - $2::interval
+        order by at desc, event_id desc limit 50`, [subject, DEDUP_WINDOW])).rows as { data: { added?: unknown } }[]
+      // A widened ceiling alert is only a duplicate when it already names every permission this pass found added: a later,
+      // different widening inside the window is new security evidence, while repeated passes over the same window dedup.
+      const duplicate = input.detection === "ceiling_widened"
+        ? prior.some((row) => {
+            const added = row.data?.added
+            return Array.isArray(added) && (input.added ?? []).every((p) => added.includes(p))
+          })
+        : prior.length > 0
+      if (!duplicate) {
         await writeAudit(c, "system:detections", "security.alert", input)
         emitted++
       }
@@ -148,15 +157,20 @@ async function widenedCeilings(c: pg.PoolClient) {
          and (p.at < candidate.at or (p.at = candidate.at and p.event_id < candidate.event_id))
        order by at desc, event_id desc limit 1
      ) previous on true`, [DEDUP_WINDOW, SCAN_LIMIT, EVENT_LIMIT])
-  const out: DetectionInput[] = []
+  const widened = new Map<string, Set<string>>()
   for (const row of rows) {
     const orgId = typeof row.data.org_id === "string" ? row.data.org_id : undefined
     if (!orgId) continue
     const before = new Set(actions(row.previous.permissions))
-    const added = [...new Set(actions(row.data.permissions).filter((action) => !before.has(action)))].sort()
-    if (added.length) out.push({ detection: "ceiling_widened", detectionKey: orgId, orgId, added })
+    const added = actions(row.data.permissions).filter((action) => !before.has(action))
+    if (!added.length) continue
+    let set = widened.get(orgId)
+    if (!set) widened.set(orgId, set = new Set<string>())
+    for (const action of added) set.add(action)
   }
-  return out
+  // One alert per org per pass, naming every permission any in-window widening added; the rest of the history stays in the
+  // diff above so a narrowing after a widening cannot hide the widening before it.
+  return [...widened].map(([orgId, added]) => ({ detection: "ceiling_widened", detectionKey: orgId, orgId, added: [...added].sort() }))
 }
 
 /** Out-of-band sink watchdog (CONSOLE §4.4): each configured sink's acknowledged cursor against the sequencer's last seq.

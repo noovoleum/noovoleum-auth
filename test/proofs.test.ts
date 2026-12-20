@@ -14268,7 +14268,8 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
       const createdAudit = (await eventsSince(beforeCreate)).filter((e) => e.class === "audit")
       expect(createdAudit).toHaveLength(1)
       expect(createdAudit[0]).toMatchObject({ type: "platform.elevation.requested", subject: `org:${pin}` })
-      expect(Object.keys(createdAudit[0]!.data).sort()).toEqual(["decision_deadline", "org_id", "request_id", "roles", "user_id"])
+      expect(Object.keys(createdAudit[0]!.data).sort()).toEqual(["audit_event_id", "decision_deadline", "org_id", "request_id", "roles", "user_id"])
+      expect(typeof createdAudit[0]!.data.audit_event_id).toBe("number") // the audited row change's audit_event id rides on the semantic row
       expect(createdAudit[0]!.data).toMatchObject({ request_id: id, org_id: pin, user_id: subject, roles: ["platform_owner"] })
       expect(new Date(createdAudit[0]!.data.decision_deadline).getTime()).toBe(new Date(row.decision_deadline).getTime())
       const requestAudit = await auditSince(audit0)
@@ -14675,7 +14676,7 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
       await expect(runtimeTx((c) => c.query(`truncate elevation_request`))).rejects.toThrow(/permission denied/)
 
       // Approved after the deadline raises in the guard.
-      const late = await runtimeInsert(ownerB.id, ownerB.id, subject, ["platform_admin"])
+      const late = await runtimeInsert(ownerB.id, ownerB.id, await mkSubject("guard-late"), ["platform_admin"])
       rows.push(late.id)
       await qa(`update elevation_request set decision_deadline=clock_timestamp() - interval '1 minute' where id=$1`, [late.id])
       await expect(runtimeTx(async (c) => {
@@ -14684,7 +14685,7 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
       })).rejects.toThrow(/approved after its decision deadline/)
 
       // A runtime update that follows the per-status rules is accepted: approved sets self_approved from the decider.
-      const ok = await runtimeInsert(ownerA.id, ownerA.id, subject, ["platform_support"])
+      const ok = await runtimeInsert(ownerA.id, ownerA.id, await mkSubject("guard-ok"), ["platform_support"])
       rows.push(ok.id)
       const updated = await runtimeTx(async (c) => {
         await runtimeActor(c, `user:${ownerA.id}`)
