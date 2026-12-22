@@ -28,6 +28,10 @@ for each of those and of `server-proofs (18, step-up)`, then `publish`, `sync-no
 
 On main, `Deploy dev` runs CI before `publish` and `sync-nonprod`.
 
+A pull request that changes only UI files, browser tests, designs or mockups skips `server-proofs`; the `hygiene`
+job decides, and the exact list is in `ci.yml`. Every run outside a pull request runs all of them, so `main` never
+deploys without them.
+
 All CI gates preserve their existing job steps and deadlines. TS and Go package
 suites, Go static checks, server proofs and native arm64 container acceptance
 remain mandatory. The container gate uses disposable PostgreSQL 18; it does not

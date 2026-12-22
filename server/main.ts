@@ -727,7 +727,7 @@ const Security = HttpRouter.middleware(
       ...((setupLanding || sensitivePage || /\/(?:send-)?magic-link\/?$/.test(path)) && { "cache-control": "no-store" }),
       "x-content-type-options": "nosniff",
       "referrer-policy": sensitivePage ? "no-referrer" : "strict-origin-when-cross-origin",
-      "x-frame-options": path === "/v1/developer/design/index.html" ? "SAMEORIGIN" : "DENY",
+      "x-frame-options": "DENY",
     })
   }),
   { global: true },

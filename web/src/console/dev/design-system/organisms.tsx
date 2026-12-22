@@ -375,7 +375,7 @@ export function ActivityFeedPage() {
         <Spec level="organism" title="Audit feed — 500 rows, virtualized, filter by kind">
           <div className="rounded-lg border">
             <div className="flex flex-wrap items-center gap-2 border-b p-2">
-              <Tabs value={kind} onValueChange={(v) => { setKind(v as AuditKind | "all"); scrollRef.current?.scrollTo({ top: 0 }) }}>
+              <Tabs className="max-w-full overflow-x-auto" value={kind} onValueChange={(v) => { setKind(v as AuditKind | "all"); scrollRef.current?.scrollTo({ top: 0 }) }}>
                 <TabsList>
                   {(["all", "auth", "member", "security", "station", "token"] as const).map((k) => (
                     <TabsTrigger key={k} value={k} className="capitalize">{k}</TabsTrigger>
