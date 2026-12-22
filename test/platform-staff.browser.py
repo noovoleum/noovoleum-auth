@@ -68,20 +68,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
                 state = {"manage": True, "staff": staff_fixture(), "refuse": None, "late": None, "hold": False, "more": False,
-                         # One pending request (requested by this caller, so approve/deny/cancel are all offered) and one
-                         # self-approved closed row: page 6 must render both, with the (Self Approved) label.
-                         "elevations": [
-                             {"id": "elev-pending", "subject": {"id": "tari", "name": "Tari Pending", "email": "tari@pending.example"},
-                              "requester": {"id": "raisal", "name": "Raisal Wardana"}, "roles": ["platform_support"], "status": "pending",
-                              "created_at": "2026-12-20T02:00:00Z", "decision_deadline": "2026-12-21T02:00:00Z",
-                              "decided_by": None, "decided_at": None, "self_approved": None, "closed_by": None, "closed_at": None,
-                              "can_approve": True, "can_deny": True, "can_cancel": True},
-                             {"id": "elev-self", "subject": {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example"},
-                              "requester": {"id": "devi", "name": "Devi Lestari"}, "roles": ["platform_admin"], "status": "approved",
-                              "created_at": "2026-12-19T02:00:00Z", "decision_deadline": "2026-12-20T02:00:00Z",
-                              "decided_by": {"id": "devi", "name": "Devi Lestari"}, "decided_at": "2026-12-19T03:00:00Z",
-                              "self_approved": True, "closed_by": None, "closed_at": None,
-                              "can_approve": False, "can_deny": False, "can_cancel": False}]}
+                         # Elevation rows are inert here: the queue lives on /approvals, while this page only files requests.
+                         "elevations": []}
                 patches, held, elevation_posts = [], [], []
                 page.clock.install()  # time flows; lets a test make the staff read stale and refetch it on reconnect
 
@@ -169,20 +157,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert own.get_attribute("aria-describedby"), "the control names its explanation"
                 if not phone:
                     expect(page.get_by_role("link", name="Platform staff")).to_be_visible()
-                # Page 6's Pending approvals table: a pending row offers approve, deny and cancel; a self-approved
-                # closed row carries the (Self Approved) label on the decider.
-                approvals = page.get_by_role("region", name="Pending approvals")
-                expect(approvals).to_be_visible()
-                expect(approvals.get_by_role("heading", name="Pending approvals", exact=True)).to_be_visible()
-                pending_row = approvals.locator('[data-elevation-id="elev-pending"]')
-                expect(pending_row).to_contain_text("Tari Pending")
-                expect(pending_row.get_by_role("button", name="Approve elevation for Tari Pending", exact=True)).to_be_visible()
-                expect(pending_row.get_by_role("button", name="Deny elevation for Tari Pending", exact=True)).to_be_visible()
-                expect(pending_row.get_by_role("button", name="Cancel elevation request for Tari Pending", exact=True)).to_be_visible()
-                self_row = approvals.locator('[data-elevation-id="elev-self"]')
-                expect(self_row).to_contain_text("Budi Santoso")
-                expect(self_row.get_by_text("(Self Approved)", exact=True)).to_be_visible()
-                expect(self_row.get_by_role("button")).to_have_count(0)
+                # The approval queue itself lives on the dedicated Approvals page; page 6 only links to it.
+                expect(page.get_by_role("link", name="View approvals", exact=True)).to_have_attribute("href", "/approvals")
+                expect(page.get_by_role("region", name="Pending approvals")).to_have_count(0)
                 shot("staff-list")
                 own.click()
                 expect(row("Raisal Wardana").get_by_role("checkbox", name="Owner")).to_be_enabled()

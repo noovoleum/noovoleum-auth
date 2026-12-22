@@ -379,7 +379,7 @@ therefore stages exactly one audit-class outbox row ([server/acl.ts:517–518](.
   those refusals ([staff.tsx:31](../../web/src/console/pages/staff.tsx#L31),
   [:33](../../web/src/console/pages/staff.tsx#L33)), it offers "Request approval" instead. It knows in advance when to do
   so, from `owners` and the caller's own id.
-- **Console.** Page 6 gains a "Pending approvals" section built on the AUTH-46 organisms, not a one-off layout:
+- **Console.** A dedicated Approvals page holds the pending queue and recent closed rows, built on the AUTH-46 organisms, not a one-off layout:
   - `DataTable` ([web/src/console/components/data-table.tsx:19](../../web/src/console/components/data-table.tsx#L19));
   - the status badge;
   - the shared step-up confirmation, `ConfirmUserAction`

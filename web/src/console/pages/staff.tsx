@@ -1,11 +1,10 @@
-// CONSOLE §2 page 6: platform staff and their platform roles (CONSOLE §0.3, §1), plus the pending elevation
-// approval list (AUTH-47). Role changes take a step-up code
+// CONSOLE §2 page 6: platform staff and their platform roles (CONSOLE §0.3, §1). Role changes take a step-up code
 // (§3) and are checked against separation of duties and the owner invariant by the server; this page only explains
 // them. A change the direct path refuses (adding one's own role, a second owner addition) becomes an elevation request
-// (AUTH-47) the owner can approve from the Pending approvals section.
+// (AUTH-47) decided on the dedicated Approvals page.
 import { useId, useRef, useState, type FormEvent, type RefObject } from "react"
+import { Link } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { createColumnHelper, rowSortingFeature, tableFeatures, useTable } from "@tanstack/react-table"
 import { useAtomRefresh } from "@effect/atom-react"
 import { UserCog } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
@@ -14,8 +13,6 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { toast } from "@/components/ui/toast"
-import { DataTable } from "../components/data-table"
-import { ConfirmButton } from "../confirm"
 import { PageHeader, useMe } from "../shell"
 import { meAtom } from "../data"
 import { json, path, type Row } from "../directory-data"
@@ -55,31 +52,6 @@ const DRAFT_REFUSALS = ["self_grant", "separation_of_duties", "owner_approval_re
 const REQUEST_REFUSALS = ["invalid_request", "invalid_roles", "request_pending", "no_change", "inactive_user", "no_approval_needed",
   "requester_ineligible", "separation_of_duties", "forbidden", "request_closed", "request_expired", "second_owner_required", "owner_invariant"]
 
-type Elevation = {
-  id: string
-  subject: { id: string; name: string; email: string }
-  requester: { id: string; name: string }
-  roles: string[]
-  status: "pending" | "approved" | "denied" | "cancelled" | "expired"
-  created_at: string
-  decision_deadline: string
-  decided_by: { id: string; name: string } | null
-  decided_at: string | null
-  self_approved: boolean | null
-  closed_by: { id: string; name: string } | null
-  closed_at: string | null
-  can_approve: boolean
-  can_deny: boolean
-  can_cancel: boolean
-}
-type Elevations = { can_request: boolean; items: Elevation[] }
-const STATUS_LABEL: Record<Elevation["status"], string> = { pending: "Pending", approved: "Approved", denied: "Denied", cancelled: "Cancelled", expired: "Expired" }
-const timeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
-const formatTime = (at: string) => timeFormat.format(new Date(at))
-// rowSortingFeature is required by DataTable's feature contract; the columns are display-only.
-const elevationFeatures = tableFeatures({ rowSortingFeature, columnMeta: {} as { className?: string } })
-const elevationHelper = createColumnHelper<typeof elevationFeatures, Elevation>()
-
 export function PlatformStaff() {
   const me = useMe()
   const [adding, setAdding] = useState<Row>()
@@ -89,7 +61,8 @@ export function PlatformStaff() {
   // Write controls only on a settled, successful read: loading, refreshing or failed state is unknown, never "allowed".
   const canWrite = me.staffManage === true && query.isSuccess && !query.isFetching
   return <>
-    <PageHeader title="Platform staff" description="People in the platform organization and the platform roles they hold." />
+    <PageHeader title="Platform staff" description="People in the platform organization and the platform roles they hold."
+      actions={<Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/approvals">View approvals</Link></Button>} />
     {me.platformRead !== true ? <p role="alert">You don’t have access to platform staff.</p>
       : query.isPending ? <p role="status">Loading…</p> : query.isError ? <p role="alert">{query.error.message}</p> : <>
         <dl className="flex flex-wrap gap-x-6 gap-y-1 text-sm text-muted-foreground">
@@ -113,116 +86,8 @@ export function PlatformStaff() {
             : <Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
         />}
         {query.data.more && <p className="text-sm text-muted-foreground">Showing the first 200.</p>}
-        <PendingApprovals />
       </>}
   </>
-}
-
-function PendingApprovals() {
-  const me = useMe()
-  const cache = useQueryClient()
-  const query = useQuery({ queryKey: ["elevation-requests", me.user.id], enabled: me.platformRead === true, retry: false,
-    queryFn: ({ signal }) => json<Elevations>("/v1/engine/elevation-requests", { signal }) })
-  const [action, setAction] = useState<UserAction>()
-  const [notice, setNotice] = useState("")
-  const items = query.data?.items ?? []
-  const refresh = () => cache.invalidateQueries({ queryKey: ["elevation-requests"] })
-  const refusal = (e: Error & { code?: string }) => {
-    const code = e.code ?? ""
-    if (code === "step_up_required") return false
-    if (code && REQUEST_REFUSALS.includes(code)) { setNotice(e.message); void refresh(); return true }
-    return false
-  }
-  const simple = async (row: Elevation, verb: "deny" | "cancel") => {
-    setNotice("")
-    try {
-      await json<{ ok: boolean }>(`/v1/engine/elevation-requests/${encodeURIComponent(row.id)}/${verb}`, { method: "POST", body: "{}" })
-      toast.success(verb === "deny" ? "Request denied" : "Request cancelled")
-      await refresh()
-    } catch (e) { setNotice(e instanceof Error ? e.message : "Could not complete the request."); void refresh() }
-  }
-  const approve = (row: Elevation) => {
-    setNotice("")
-    setAction({
-      title: `Approve elevation for ${row.subject.name}`,
-      description: `Grants ${row.roles.map((r) => LABEL[r] ?? r).join(", ")}. ${row.roles.includes("platform_owner") ? "Another active owner approves this owner addition." : "The change is applied in the same step as this confirmation."}`,
-      url: `/v1/engine/elevation-requests/${encodeURIComponent(row.id)}/approve`, method: "POST", fields: {},
-      back: refusal,
-      onSuccess: () => toast.success("Elevation approved"),
-    })
-  }
-  const columns = elevationHelper.columns([
-    elevationHelper.display({
-      id: "status", header: "Status", meta: { className: "w-28" },
-      cell: ({ row }) => {
-        const status = row.original.status
-        const tone = status === "approved" ? "border-positive/50 text-positive" : status === "pending" ? "border-tone-warning/50 text-tone-warning" : status === "denied" ? "text-destructive" : "text-muted-foreground"
-        return <Badge variant="outline" className={tone}>{STATUS_LABEL[status]}</Badge>
-      },
-    }),
-    elevationHelper.display({
-      id: "subject", header: "Subject",
-      cell: ({ row }) => <>
-        <span className="block font-medium [overflow-wrap:anywhere]">{row.original.subject.name}</span>
-        <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">{row.original.subject.email}</span>
-      </>,
-    }),
-    elevationHelper.display({
-      id: "roles", header: "Roles",
-      cell: ({ row }) => <div className="flex flex-wrap gap-1">{row.original.roles.map((r) => <Badge key={r} variant={r === "platform_owner" ? "default" : "outline"}>{LABEL[r] ?? r}</Badge>)}</div>,
-    }),
-    elevationHelper.display({
-      id: "requester", header: "Requester",
-      cell: ({ row }) => <span className="[overflow-wrap:anywhere]">{row.original.requester.name}</span>,
-    }),
-    elevationHelper.display({
-      id: "deadline", header: "Deadline",
-      cell: ({ row }) => rectDeadline(row.original),
-    }),
-    elevationHelper.display({
-      id: "decider", header: "Decider",
-      cell: ({ row }) => <span className="[overflow-wrap:anywhere]">{rectDecider(row.original)}</span>,
-    }),
-    elevationHelper.display({
-      id: "actions", header: "Actions",
-      cell: ({ row }) => {
-        const r = row.original
-        return <div className="flex flex-wrap items-center gap-1.5">
-          {r.can_approve && <Button size="sm" className="pointer-coarse:h-11" aria-label={`Approve elevation for ${r.subject.name}`} onClick={() => approve(r)}>Approve</Button>}
-          {r.can_deny && <ConfirmButton mode="double" size="sm" variant="outline" className="pointer-coarse:h-11" label="Deny" aria-label={`Deny elevation for ${r.subject.name}`} description="Close this request without granting the roles." onConfirm={() => simple(r, "deny")} />}
-          {r.can_cancel && <ConfirmButton mode="double" size="sm" variant="ghost" className="pointer-coarse:h-11" label="Cancel request" aria-label={`Cancel elevation request for ${r.subject.name}`} description="Withdraw this request." onConfirm={() => simple(r, "cancel")} />}
-        </div>
-      },
-    }),
-  ])
-  const table = useTable({ features: elevationFeatures, columns, data: items })
-  return <section aria-label="Pending approvals" className="space-y-3 pt-4">
-    <div>
-      <h2 className="text-lg font-semibold">Pending approvals</h2>
-      <p className="text-sm text-muted-foreground">Elevation requests for platform roles, and the latest closed ones.</p>
-    </div>
-    {notice && <p role="alert" className="text-sm text-destructive">{notice}</p>}
-    {query.isPending ? <p role="status" className="text-sm">Loading approvals…</p>
-      : query.isError ? <div role="alert" className="flex items-center gap-3 text-sm"><span>{query.error.message}</span>
-        <Button variant="outline" size="sm" className="pointer-coarse:h-11" onClick={() => void query.refetch()}>Retry</Button></div>
-      : <DataTable table={table} columnCount={columns.length} tableClassName="w-full"
-          empty={<p className="p-6 text-center text-sm text-muted-foreground">No elevation requests yet.</p>}
-          rowAttrs={(row) => ({ "data-elevation-id": row.id, "data-elevation-status": row.status })} />}
-    {action && <ConfirmUserAction action={action} close={() => setAction(undefined)} refresh={refresh} />}
-  </section>
-}
-
-function rectDeadline(row: Elevation) {
-  if (row.status === "pending") return <span className="tabular-nums">{formatTime(row.decision_deadline)}</span>
-  const at = row.decided_at ?? row.closed_at ?? row.created_at
-  return <span className="tabular-nums">{formatTime(at)}</span>
-}
-
-function rectDecider(row: Elevation) {
-  if (row.decided_by) return <>{row.decided_by.name}{row.self_approved && <span className="ml-1 text-xs text-muted-foreground">(Self Approved)</span>}</>
-  if (row.status === "cancelled") return <>{row.closed_by?.name ?? "—"} <span className="text-xs text-muted-foreground">(withdrawn)</span></>
-  if (row.status === "expired") return <span className="text-muted-foreground">Expired</span>
-  return <>—</>
 }
 
 function StaffRow({ member, owners, canWrite, self }: { member: Member; owners: number; canWrite: boolean; self: boolean }) {
