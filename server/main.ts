@@ -770,9 +770,8 @@ const ApiRoutes = HttpApiBuilder.layer(Api, { openapiPath: "/v1/openapi.json" })
 const Static = HttpStaticServer.layer({ root: webRoot, spa: true, index: "index.html", cacheControl: "no-cache" })
 
 // The server adapter wraps every request in HttpMiddleware.tracer (W3C traceparent honoured, 5xx marks the span Error, http.* semantic
-// attributes; the router adds http.route), so only the span names need configuring here.
+// attributes; the router adds http.route), so nothing is added here; the span names come from Servers below.
 const Main = HttpRouter.serve(Layer.mergeAll(ApiRoutes, Extra, Static, Security, Problems)).pipe(
-  Layer.provide(SpanNames),
   Layer.provide(NodeHttpServer.layer(createServer, { port: Number(env.PORT ?? 3998) })),
 )
 
@@ -808,4 +807,4 @@ const boot = Effect.promise(async () => {
 })
 
 const Servers = bootstrapEmail || setupPort === 0 ? Main : Layer.merge(Main, PrivateSetup)
-boot.pipe(Effect.andThen(Layer.launch(Layer.provide(Servers, Layer.merge(Telemetry, RedactedQuery)))), NodeRuntime.runMain)
+boot.pipe(Effect.andThen(Layer.launch(Layer.provide(Servers, Layer.mergeAll(Telemetry, RedactedQuery, SpanNames)))), NodeRuntime.runMain)

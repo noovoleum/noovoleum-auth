@@ -15612,12 +15612,14 @@ describe("maple wiring: OTLP traces from the shipping runtime reach the collecto
       await waitHealthy(base, "traced server", traced, { every: 250 })
       expect((await fetch(`${base}/v1/me`, { headers: json(0) })).status).toBe(401)
       expect((await fetch(`${base}/v1/orgs/${randomUUID()}`)).status).toBe(401)
-      expect((await fetch(`${base}/healthz?token=${querySecret}&state=s1&client_id=c1`)).status).toBe(200)
+      expect((await fetch(`${base}/healthz?token=${querySecret}&state=s1&client_id=c1&=emptyValue9`)).status).toBe(200)
+      expect((await fetch(`${base}/api/auth/.well-known/openid-configuration`, { headers: { host: new URL(ORIGIN).host } })).status).toBe(200)
       expect((await fetch(`${base}/healthz`, { headers: { traceparent: `00-${traceId}-${parentId}-01` } })).status).toBe(200)
 
       const spansOf = () => requests.flatMap((r) => ((r.body?.resourceSpans ?? []) as any[]).flatMap((rs) => ((rs.scopeSpans ?? []) as any[]).flatMap((ss) => ss.spans as any[])))
       let spans: any[] = []
-      for (let i = 0; i < 100 && !spansOf().some((s) => s.traceId === traceId); i++) { await Bun.sleep(100); spans = spansOf() }
+      for (let i = 0; i < 100 && !spansOf().some((s) => s.traceId === traceId); i++) await Bun.sleep(100)
+      spans = spansOf()
       const attrs = (span: any) => Object.fromEntries((span.attributes ?? []).map((a: any) => [a.key, a.value]))
       const named = (name: string) => spans.filter((s) => s.name === name)
 
@@ -15645,11 +15647,16 @@ describe("maple wiring: OTLP traces from the shipping runtime reach the collecto
       expect(org).toHaveLength(1)
       expect(attrs(org[0]!)["http.route"]).toEqual({ stringValue: "/v1/orgs/:id" })
 
-      // Query values never leave the process (the IdP carries authorization codes, states and verification tokens there).
+      // Query values never leave the process (the IdP carries authorization codes, states and verification tokens there), not even
+      // under an empty parameter name.
       const queried = named("GET /healthz").find((span) => attrs(span)["url.query"] !== undefined)!
-      expect(attrs(queried)["url.query"]).toEqual({ stringValue: "token=REDACTED&state=REDACTED&client_id=REDACTED" })
-      expect(attrs(queried)["url.full"]).toEqual({ stringValue: expect.stringMatching(/\/healthz\?token=REDACTED&state=REDACTED&client_id=REDACTED$/) })
+      expect(attrs(queried)["url.query"]).toEqual({ stringValue: "token=REDACTED&state=REDACTED&client_id=REDACTED&=REDACTED" })
+      expect(attrs(queried)["url.full"]).toEqual({ stringValue: expect.stringMatching(/\/healthz\?token=REDACTED&state=REDACTED&client_id=REDACTED&=REDACTED$/) })
       expect(JSON.stringify(requests)).not.toContain(querySecret)
+      expect(JSON.stringify(requests)).not.toContain("emptyValue9")
+
+      // Static hyphenated route words are not ids: the metadata routes stay distinct operations.
+      expect(named("GET /api/auth/.well-known/openid-configuration")).toHaveLength(1)
 
       // An inbound traceparent parents the server span, so a caller's trace continues into this service.
       expect(named("GET /healthz").find((s) => s.traceId === traceId)?.parentSpanId).toBe(parentId)
