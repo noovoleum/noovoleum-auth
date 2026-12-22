@@ -78,12 +78,14 @@ export function Roles({ orgId }: { orgId: string }) {
       </div>
       {editing && (
         <RoleDialog orgId={orgId} role={editing === "new" ? null : editing} apps={appList} allowed={allowed}
-          onClose={(saved) => { setEditing(null); if (saved) void refresh() }} />
+          onClose={async (saved) => { if (saved) await refresh(); setEditing(null) }} />
       )}
     </>
   )
 }
 
+/** Stays open until the page has read the roles again: the row behind it still holds the old permissions, and saving from
+ *  that copy would bring back one just removed. */
 function RoleDialog({ orgId, role, apps, allowed, onClose }: {
   orgId: string
   role: OrgRole | null
@@ -105,7 +107,7 @@ function RoleDialog({ orgId, role, apps, allowed, onClose }: {
       .catch((e: { message: string }) => { toast.error(e.message); setBusy(false) })
   }
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose(false)}>
+    <Dialog open onOpenChange={(o) => !o && !busy && onClose(false)}>
       <DialogContent className="max-h-[90svh] sm:max-w-3xl" initialFocus="content">
         <DialogHeader>
           <DialogTitle>{role ? <>Edit <span className="font-mono">{role.role}</span></> : "New role"}</DialogTitle>
@@ -122,7 +124,7 @@ function RoleDialog({ orgId, role, apps, allowed, onClose }: {
             onToggle={(p, on) => setSelected((s) => { const n = new Set(s); on ? n.add(p) : n.delete(p); return n })} />
         </ScrollArea>
         <DialogFooter>
-          <Button variant="outline" onClick={() => onClose(false)}>Cancel</Button>
+          <Button variant="outline" disabled={busy} onClick={() => onClose(false)}>Cancel</Button>
           <Button onClick={save} disabled={busy || (!role && !/^[a-z][a-z0-9_-]{1,31}$/.test(name.trim()))}>{busy ? "Saving…" : "Save role"}</Button>
         </DialogFooter>
       </DialogContent>
