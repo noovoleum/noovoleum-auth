@@ -138,6 +138,9 @@ export function useRefreshAccess() {
     await Promise.all(keys.map((queryKey) => cache.cancelQueries({ queryKey })))
     // Copies no page is showing are dropped, so the next page cannot open on what was true before the change.
     for (const queryKey of keys) cache.removeQueries({ queryKey, type: "inactive" })
+    // The copy on screen stays, but no longer says whether its organization is active: only a new answer does.
+    // `undefined` leaves an entry alone; handing back the same data would clear the error of a failed read.
+    if (own) cache.setQueriesData<{ eligible?: boolean }>({ queryKey: ["org"] }, (data) => data?.eligible === undefined ? undefined : { ...data, eligible: undefined })
     await Promise.all(keys.map((queryKey) => cache.invalidateQueries({ queryKey })))
   }
 }

@@ -210,8 +210,7 @@ function MemberRow({ orgId, member, roleNames, roleCounts, admin, checking, canE
 export function Members({ orgId }: { orgId: string }) {
   const me = useMe()
   const refresh = useRefreshAccess()
-  // What you may change here is being read again after a change: nothing is offered on the old answer.
-  const checking = useAtomValue(meAtom).waiting
+  const meWaiting = useAtomValue(meAtom).waiting
   const [addOpen, setAddOpen] = useState(false)
   const mobile = useIsMobile()
   const org = me.orgs.find((o) => o.id === orgId)
@@ -222,8 +221,11 @@ export function Members({ orgId }: { orgId: string }) {
   const readable = membersSource(me, orgId) !== undefined
   const mayEdit = !pinned && (admin || me.orgManage === true)
   // Undefined until known: a member reads it from their own entry, an operator from the directory answer.
-  const active = org ? org.eligible === true : query.data?.eligible
-  const canEdit = mayEdit && active === true
+  const active = org ? org.eligible === true : query.isError ? undefined : query.data?.eligible
+  // Being read again after a change: what is offered stays in place, but off.
+  const unknown = !org && !query.isError && !!query.data && active === undefined
+  const checking = meWaiting || unknown
+  const canEdit = mayEdit && (active === true || unknown)
   // The server takes an add from an operator who may not read the list, so that person still gets the button.
   const canAdd = canEdit || (mayEdit && !readable)
   // Only editors pick roles, and not every editor may list them: the member list never waits on this read.

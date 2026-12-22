@@ -7,6 +7,7 @@ widths, light/dark themes, phone touch targets, and who may read what
 """
 import json
 import os
+import re
 from copy import deepcopy
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -159,7 +160,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # Needs ac:read, which platform_* and custom roles never hold.
                 if not {"owner", "admin", "member"} & set(role.split(",")):
                     return refuse(r, 403, "YOU_ARE_NOT_ALLOWED_TO_LIST_A_ROLE")
-                r.fulfill(json=custom_roles if org == "nusantara" else [])
+                if down[0]:
+                    return r.fulfill(status=503, json={"message": "unavailable"})
+                answer(r, "roles", custom_roles if org == "nusantara" else [])
 
             def engine(r):
                 method, parts = r.request.method, [unquote(p) for p in urlsplit(r.request.url).path.split("/")[4:]]
@@ -181,7 +184,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if len(parts) == 1:  # the organization itself: its status
                     assert operator and method == "PATCH", writes[-1]
                     (closed.add if body["status"] == "suspended" else closed.discard)(org)
-                    return r.fulfill(json={"ok": True})
+                    return answer(r, "save", {"ok": True})
                 if not operator and not (tenant and method != "PATCH") or org == "noovoleum":
                     return refuse(r, 403, "forbidden")
                 if org in closed:
@@ -380,6 +383,61 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert writes == [], writes
             rosters["bangchak"].pop()
 
+            # A role is edited from a fresh copy only: saving from an old one would bring back a permission just removed.
+            page.goto(origin + "/orgs/nusantara/roles")
+            edit = page.locator("button").filter(has_text=re.compile("^Edit$"))  # by text: an open dialog hides it from roles
+            expect(edit).to_have_count(1)
+
+            def create_role(name):
+                page.get_by_role("button", name="New role", exact=True).click()
+                page.get_by_role("dialog", name="New role").get_by_label("Name", exact=True).fill(name)
+                page.get_by_role("button", name="Save role", exact=True).click()
+
+            hold_next[0] = "roles"
+            create_role("loader")
+            wait_parked("the roles")
+            page.wait_for_timeout(200)
+            expect(page.get_by_role("button", name="Saving…", exact=True)).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(page.get_by_role("dialog", name="New role").get_by_label("Name", exact=True)).to_be_disabled()
+            release()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            # After a failed read the next save does not bring the old copy back either.
+            failed = page.get_by_text("Could not load custom roles.")
+            down[0] = True
+            create_role("sorter")
+            expect(failed).to_be_visible()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            expect(edit).to_have_count(0)
+            down[0], hold_next[0] = False, "roles"
+            create_role("packer")
+            wait_parked("the roles")
+            page.wait_for_timeout(200)
+            expect(failed).to_be_visible()
+            expect(edit).to_have_count(0)
+            release()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            expect(edit).to_have_count(1)
+            # Nor does leaving the page before the new copy is in, and coming back.
+            rosters["bangchak"].append(member("raisal", "owner"))
+            page.goto(origin + "/orgs/bangchak/roles")
+            expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
+            visit("/orgs/nusantara/roles")
+            edit.click()
+            hold_next[0] = "roles"
+            page.get_by_role("button", name="Save role", exact=True).click()
+            wait_parked("the roles")
+            page.go_back()
+            expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
+            release()
+            hold_next[0] = "roles"
+            page.go_forward()
+            wait_parked("the roles")
+            expect(edit).to_be_disabled()
+            release()
+            expect(edit).to_be_enabled()
+            rosters["bangchak"].pop()
+
             # A platform operator who is not a member works through the engine: names only, and never on owners.
             operator = {"platformOwner": True, "platformRead": True, "orgRead": True, "orgManage": True}
             sign_in_as("dewi", **operator)
@@ -441,6 +499,58 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
             closed.clear()
 
+            # Back on Members before the save is through: the list on screen says nothing about your access until it is read
+            # again, also when /v1/me is in first, and nothing at all when that read fails.
+            for failing in (False, True):
+                page.goto(origin + "/orgs/nusantara/members")
+                expect(page.get_by_role("button", name="Add member", exact=True)).to_be_enabled()
+                visit("/system/organizations/nusantara")
+                page.get_by_role("button", name="Edit organization", exact=True).click()
+                page.locator("select[name=status]").select_option("suspended")
+                hold_next[0] = "save"
+                page.get_by_role("button", name="Save organization", exact=True).click()
+                wait_parked("the save")
+                visit("/orgs/nusantara/members")
+                expect(page.get_by_role("button", name="Add member", exact=True)).to_be_enabled()
+                down[0], hold_next[0] = failing, None if failing else len(reads) + 1
+                with page.expect_response("**/v1/me"):
+                    release()
+                if failing:
+                    expect(page.get_by_text("Could not load members", exact=True)).to_be_visible()
+                    expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+                    down[0] = False
+                    page.get_by_role("button", name="Retry", exact=True).click()
+                else:
+                    wait_parked("the member list")
+                    page.wait_for_timeout(200)
+                    expect(page.get_by_role("button", name="Add member", exact=True)).to_be_disabled()
+                    expect(page.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_be_disabled()
+                    expect(sari_role).to_be_disabled()
+                    release()
+                expect(page.get_by_text("This organization is not active, so its members can’t be changed.", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+                closed.clear()
+
+            # The organization form is filled from a fresh copy only: an old one would save it back to active.
+            page.goto(origin + "/system/organizations/nusantara")
+            edit_org = page.get_by_role("button", name="Edit organization", exact=True)
+            edit_org.click()
+            page.locator("select[name=status]").select_option("suspended")
+            hold_next[0] = len(reads) + 1
+            page.get_by_role("button", name="Save organization", exact=True).click()
+            wait_parked("the organization")
+            visit("/system/organizations")
+            expect(page.get_by_role("heading", name="Organizations", exact=True)).to_be_visible()
+            release()
+            hold_next[0] = len(reads) + 1
+            visit("/system/organizations/nusantara")
+            wait_parked("the organization")
+            expect(edit_org).to_be_disabled()
+            release()
+            edit_org.click()
+            expect(page.locator("select[name=status]")).to_have_value("suspended")
+            closed.clear()
+
             # A list read that began before a change does not come back over it.
             reads.clear()
             hold_next[0] = 2  # the roles are asked for once the rows are in
@@ -451,6 +561,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Role updated to admin", exact=True)).to_be_visible()
             release()
             expect(sari_role).to_have_text("admin")
+            page.wait_for_timeout(200)
+            expect(sari_role).to_be_focused()
             sari_role.click()
             expect(page.get_by_role("option", name="dispatcher")).to_be_visible()
             page.keyboard.press("Escape")

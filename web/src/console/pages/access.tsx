@@ -379,7 +379,7 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
   return <div className="space-y-6">
     <Link className="text-sm text-muted-foreground underline-offset-4 hover:underline" to={org ? "/system/organizations" : "/system/users"}>{org ? "Organizations" : "Users"}</Link>
     <PageHeader title={item.name} description={<span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">{org ? item.kind : item.email}{" · "}<StatusWord word={status} />{org && !item.eligible && item.status === "active" ? <span>· Access blocked by ancestry</span> : null}</span>}
-      actions={org && me.orgManage && !item.pinned && !editing ? <Button variant="outline" onClick={()=>setEditing(true)}>Edit organization</Button> : null} />
+      actions={org && me.orgManage && !item.pinned && !editing ? <Button variant="outline" disabled={query.fetchStatus !== "idle"} onClick={()=>setEditing(true)}>Edit organization</Button> : null} />
     {action && <ConfirmUserAction action={action} close={()=>setAction(undefined)} refresh={refresh} />}
     <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_17rem] lg:items-start">
       <div className="min-w-0 space-y-6">
