@@ -6,7 +6,7 @@ import { addressInUrl, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { ownerAddedEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
-import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
+import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX } from "../shared/grants.ts"
 import { cleanRedirect, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
 import { insertKeyRotationRequest, listKeyRotationRequests } from "./key-rotation-requests.ts"
@@ -1825,7 +1825,7 @@ export async function engine(r: Request) {
         if (r.method === "GET") return reply({items:(await c.query(`select member_id from acl_attachment where org_id=$1 and template_id=$2 order by member_id`,[org,id])).rows})
         if (r.method === "DELETE") { await c.query(`delete from acl_template where org_id=$1 and id=$2`,[org,id]); return reply({ ok:true }) }
         if (r.method !== "PUT") return err(404,"not_found")
-        if (!Array.isArray(b.permissions) || b.permissions.length>512 || !b.permissions.every((p: unknown) => typeof p === "string" && p.length<=128 && PERM.test(p) && !/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p))
+        if (!Array.isArray(b.permissions) || b.permissions.length>TEMPLATE_MAX || !b.permissions.every((p: unknown) => typeof p === "string" && p.length<=128 && PERM.test(p) && !/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p))
           || typeof b.name !== "string" || !b.name.length || b.name.length>128 || !Number.isSafeInteger(b.version) || b.version<1) return err(400,"invalid_template")
         if (org === await platformOrgId(c) && !(b.permissions as string[]).every(platformOrgGrantable)) return err(400,"invalid_template")
         const ancestry = (await chains([org],c)).get(org)!

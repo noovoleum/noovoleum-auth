@@ -1043,11 +1043,12 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
       `select t.id, t.permissions from acl_attachment a join acl_template t on t.org_id = a.org_id and t.id = a.template_id
        join member m on m.id = a.member_id and m."organizationId" = a.org_id
        where a.org_id = $1 and m."userId" = $2`, [m.id, userId])
+    const allowed = await onPath(ancestry.path)
     if (m.id === pid) {
       // B1: in the platform org only code-defined platform roles count (they carry no applies_to_descendants flag), plus
       // app permissions from linked templates. Tenant and custom roles still grant nothing here. Each is listed only where
       // it grants something, so an app never learns who administers Auth.
-      const grant = (role: string, perms: string[]) => { const mine = perms.filter((p) => prefixes.some((x) => p.startsWith(x))); if (mine.length) add("org", role, mine) }
+      const grant = (role: string, perms: string[]) => { const mine = perms.filter((p) => known.has(p) && prefixes.some((x) => p.startsWith(x)) && allowed(p)); if (mine.length) add("org", role, mine) }
       for (const n of names) if (PLATFORM_ROLES[n]) grant(n, PLATFORM_ROLES[n]!)
       for (const t of linked) grant(`template_${t.id}`, t.permissions.filter(platformOrgGrantable))
     } else {
@@ -1064,7 +1065,6 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
       for (const d of dyn) add(d.sub ? "subtree" : "org", d.role, Object.entries(JSON.parse(d.permission) as Perms).flatMap(([r, acts]) => acts.map((a) => `${r}:${a}`)))
       for (const t of linked) add("org", `template_${t.id}`, t.permissions.filter((p) => !/^(auth|platform|system):/.test(p)))
     }
-    const allowed = await onPath(ancestry.path)
     for (const scope of ["org", "subtree"] as const) {
       const permissions = [...groups[scope].perms].filter((p) => known.has(p) && (m.id === pid || (!/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p))) && prefixes.some((x) => p.startsWith(x)) && allowed(p)).sort()
       if (!permissions.length) continue

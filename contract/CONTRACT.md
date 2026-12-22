@@ -90,8 +90,8 @@ org; no other org's ceiling may contain them.
      grants above and never carry `auth:*`, `platform:*` or `system:*`. In the platform org they are
      the only source of app permissions and carry no `sso:*` either. That limit is applied both when
      a template is saved and when access is computed. The org's ceiling still applies: a fresh
-     installation allows it only `auth:*` and `sso:*`, so an app is allowed there first.
-   - A platform org entry in a token lists in `roles` only what grants something in that audience's app,
+     installation allows it only the platform owner's `auth:` permissions, so an app is allowed there first.
+   - A platform org entry in a token lists in `roles` only what effectively grants something in that audience's app,
      so an app never learns which `platform_*` roles a person holds.
    - There are no deny rules in v1.
 6. **Roles.**

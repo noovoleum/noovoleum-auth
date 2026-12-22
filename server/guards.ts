@@ -18,7 +18,7 @@ import { restoreMagicOffer } from "./magic-link.ts"
 // must agree with the one getSignedCookie/getSession make (review r1 B3).
 import { parseCookies } from "better-call"
 import { activeUser, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
-import { chains, orgAccess, pathCeiling, roleGuard, platformOrgId, roleTokens } from "./acl.ts"
+import { chains, orgAccess, pathCeiling, PLATFORM_ROLES, roleGuard, platformOrgId, roleTokens } from "./acl.ts"
 import { writeAudit, type AuditEvent } from "./audit-write.ts"
 import { issuer, jwks, origin } from "./keys.ts"
 
@@ -490,41 +490,38 @@ export async function assertAssignable(orgId: string | undefined, roles: string[
 }
 
 /** The org(s) a native /organization/* call may act on. Better Auth picks by endpoint (invitationId for accept/reject/
- *  cancel/get-invitation, else organizationId ?? organizationSlug ?? active org) and ignores the rest; hooks see the raw
+ *  cancel/get-invitation, else organizationId, else the active org) and ignores the rest; hooks see the raw
  *  body before validation strips it. So every selector present is resolved and ALL count (B1): a platform invitation,
  *  slug or active org anywhere in the body marks the call as touching the platform org. Unresolvable ids resolve to
- *  undefined and the provider 404s them. */
-async function targetOrgs(body: Record<string, any>, activeOrg: string | null | undefined) {
+ *  undefined and the provider 404s them. The active org is left out only when the endpoint will not fall back to it: an empty
+ *  selector counts as absent, and a slug selects only on the roster reads (`slugSelects`), never on a write. */
+async function targetOrgs(body: Record<string, any>, activeOrg: string | null | undefined, slugSelects = false) {
   const orgs = new Set<string | undefined>()
-  const explicit = body.organizationId != null || body.organizationSlug != null
-  if (body.organizationId != null) orgs.add(String(body.organizationId))
-  if (body.organizationSlug != null) orgs.add((await one<{ id: string }>(`select id from organization where slug = $1`, [String(body.organizationSlug)]))?.id)
+  if (body.organizationId) orgs.add(String(body.organizationId))
+  if (body.organizationSlug) orgs.add((await one<{ id: string }>(`select id from organization where slug = $1`, [String(body.organizationSlug)]))?.id)
   if (body.invitationId != null) orgs.add((await one<{ o: string }>(`select "organizationId" o from invitation where id = $1`, [String(body.invitationId)]))?.o)
   if (body.memberId != null) orgs.add((await one<{ o: string }>(`select "organizationId" o from member where id = $1`, [String(body.memberId)]))?.o)
-  if (!explicit) orgs.add(activeOrg ?? undefined) // BA's fallback whenever no org selector is given
+  if (!body.organizationId && !(slugSelects && body.organizationSlug)) orgs.add(activeOrg ?? undefined)
   return [...orgs].filter((o) => o !== undefined)
 }
 /** Native org POSTs a session actor may still make on the platform org (B1): everything else goes through the CLI/
  *  /v1/admin adapter, so tenant owner/admin of the platform org can neither rename/delete it nor edit its roles/members. */
 const PLATFORM_ORG_SESSION_OK = new Set(["/organization/set-active", "/organization/has-permission", "/organization/check-slug"])
 
+type OrgSession = Awaited<ReturnType<typeof getSessionFromCtx>>
 /** Native reads that name an org's members and their roles. In the platform org that is who administers Auth, so they are for
  *  holders of a platform role: its plain members are there for app access only (CONTRACT §3.5). */
 const PLATFORM_ORG_ROSTER = new Set(["/organization/get-full-organization", "/organization/list-members", "/organization/get-active-member-role"])
-async function rosterGuard(ctx: Ctx) {
-  if (!PLATFORM_ORG_ROSTER.has(ctx.path ?? "")) return
-  const session = await getSessionFromCtx(ctx as never).catch(() => null)
-  if (!session) return // the route's own 401
-  // Better Auth reads an empty selector as absent and falls back to the active org.
-  const query = Object.fromEntries(Object.entries((ctx.query ?? {}) as Record<string, unknown>).filter(([k, v]) => v && k !== "memberId" && k !== "invitationId"))
-  if (!(await Promise.all((await targetOrgs(query, session.session.activeOrganizationId)).map(isPlatformOrg))).some(Boolean)) return
+async function rosterGuard(ctx: Ctx, session: OrgSession) {
+  if (!session || !PLATFORM_ORG_ROSTER.has(ctx.path ?? "")) return
+  const { organizationId, organizationSlug } = (ctx.query ?? {}) as Record<string, unknown>
+  if (!(await Promise.all((await targetOrgs({ organizationId, organizationSlug }, session.session.activeOrganizationId, true)).map(isPlatformOrg))).some(Boolean)) return
   const member = await one<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [await platformOrgId(), session.user.id])
-  if (!member || !reserved(roleTokens(member.role))) throw forbidden("platform_org: its members are visible to platform staff only")
+  if (!member || !roleTokens(member.role).some((r) => Object.hasOwn(PLATFORM_ROLES, r))) throw forbidden("platform_org: its members are visible to platform staff only")
 }
 
-async function roleNameGuard(ctx: Ctx) {
+async function roleNameGuard(ctx: Ctx, session: OrgSession) {
   const body = (ctx.body ?? {}) as Record<string, any>
-  const session = await getSessionFromCtx(ctx as never).catch(() => null)
   const orgs = await targetOrgs(body, session?.session.activeOrganizationId)
   const touchesPlatform = (await Promise.all(orgs.map(isPlatformOrg))).some(Boolean)
   if (ctx.method !== "GET" && !PLATFORM_ORG_SESSION_OK.has(ctx.path ?? "") && !actorCtx.getStore()?.system && touchesPlatform) {
@@ -785,8 +782,12 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
   if (ctx.path === "/email-otp/send-verification-otp" && c.body?.type !== "sign-in") throw new APIError("BAD_REQUEST", { message: "Invalid OTP type" })
   if (ctx.path === "/update-user") validName(c)
   if (ctx.path?.startsWith("/organization/")) {
-    await rosterGuard(c)
-    await roleNameGuard(c)
+    // getSessionFromCtx turns a read error into null and the provider's middleware retries, so a guard that let null pass would
+    // be skipped by a transient failure. Every one of these routes needs a session; only the CLI (system) calls without one.
+    const session = await getSessionFromCtx(ctx as never).catch(() => null)
+    if (!session && !actorCtx.getStore()?.system) throw new APIError("UNAUTHORIZED", { message: "Unauthorized", code: "UNAUTHORIZED" }, ctx.responseHeaders)
+    await rosterGuard(c, session)
+    await roleNameGuard(c, session)
     return roleGuard(ctx as never)
   }
 })

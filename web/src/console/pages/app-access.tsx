@@ -14,7 +14,7 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { toast } from "@/components/ui/toast"
 import { cn } from "@/lib/utils"
-import { platformOrgGrantable } from "../../../../shared/grants.ts"
+import { platformOrgGrantable, TEMPLATE_MAX } from "../../../../shared/grants.ts"
 import { QueryState } from "../components/query-state"
 import { ConfirmButton } from "../confirm"
 import { appsAtom, ceilingAtom } from "../data"
@@ -110,9 +110,9 @@ function SetCard({ orgId, set, people, more, known, stale, canEdit, edit, refres
         <CardTitle className="[overflow-wrap:anywhere]">{set.name}</CardTitle>
         <CardDescription>{set.permissions.length === 1 ? "1 permission" : `${set.permissions.length} permissions`} · {set.members.length === 1 ? "1 person" : `${set.members.length} people`}</CardDescription>
         <CardAction className="flex gap-1">
-          {/* Not while the sets are being read again: the dialog copies this one, and saving writes the whole copy. */}
+          {/* Nothing here acts while the sets are being read again; Edit also copies this one, and saving writes the whole copy. */}
           <Button variant="outline" size="sm" disabled={!canEdit || stale || busy} aria-label={`Edit ${set.name}`} onClick={edit}>Edit</Button>
-          <ConfirmButton mode="hold" label="Delete" variant="ghost" size="sm" disabled={busy} aria-label={`Delete ${set.name}`}
+          <ConfirmButton mode="hold" label="Delete" variant="ghost" size="sm" disabled={busy || stale} aria-label={`Delete ${set.name}`}
             description={`Delete ${set.name}. Everyone in it loses this access.`} onConfirm={() => write("DELETE", undefined, `${set.name} deleted`)} />
         </CardAction>
       </CardHeader>
@@ -126,7 +126,7 @@ function SetCard({ orgId, set, people, more, known, stale, canEdit, edit, refres
                   <div className="truncate font-medium" title={nameOf(m)}>{nameOf(m)}</div>
                   {m.user.email && m.user.name && <div className="truncate text-xs text-muted-foreground" title={m.user.email}>{m.user.email}</div>}
                 </div>
-                <ConfirmButton mode="hold" label="Remove" variant="ghost" size="sm" disabled={busy} aria-label={`Remove ${nameOf(m)} from ${set.name}`}
+                <ConfirmButton mode="hold" label="Remove" variant="ghost" size="sm" disabled={busy || stale} aria-label={`Remove ${nameOf(m)} from ${set.name}`}
                   description={`${nameOf(m)} loses this access. They stay in the organization.`} onConfirm={() => write("DELETE", m.id, `${nameOf(m)} removed from ${set.name}`)} />
               </li>
             ))}
@@ -142,7 +142,7 @@ function SetCard({ orgId, set, people, more, known, stale, canEdit, edit, refres
                 {others.map((m) => <SelectItem key={m.id} value={m.id} label={nameOf(m)}>{nameOf(m)}{m.user.email && m.user.name ? ` · ${m.user.email}` : ""}</SelectItem>)}
               </SelectContent>
             </Select>
-            <Button variant="outline" disabled={busy || !chosen} aria-label={`Add to ${set.name}`}
+            <Button variant="outline" disabled={busy || stale || !chosen} aria-label={`Add to ${set.name}`}
               onClick={() => { if (chosen) void write("PUT", chosen.id, `${nameOf(chosen)} added to ${set.name}`).then(() => setPick("")) }}>Add</Button>
           </div>
         </Field>
@@ -196,10 +196,11 @@ function SetDialog({ orgId, set, apps, allowed, onClose }: {
             <PermissionGrid apps={apps} selected={selected} allowed={allowed} readOnly={busy}
               onToggle={(p, on) => setSelected((s) => { const n = new Set(s); on ? n.add(p) : n.delete(p); return n })} />
           </ScrollArea>
+          {permissions.length > TEMPLATE_MAX && <p role="alert" className="text-sm text-destructive">An access set holds up to {TEMPLATE_MAX} permissions, and this one has {permissions.length}. Split it into two.</p>}
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <DialogFooter>
             <Button type="button" variant="outline" disabled={busy} onClick={() => onClose(false)}>Cancel</Button>
-            <Button type="submit" disabled={busy || !name.trim() || !permissions.length}>{busy ? "Saving…" : "Save access set"}</Button>
+            <Button type="submit" disabled={busy || !name.trim() || !permissions.length || permissions.length > TEMPLATE_MAX}>{busy ? "Saving…" : "Save access set"}</Button>
           </DialogFooter>
         </form>
       </DialogContent>

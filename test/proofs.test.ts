@@ -15652,6 +15652,14 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       for (const p of [staff, operator]) expect(await opens(p.jar, warden)).toBe("no_app_access")
       expect(await opens(legacy.jar, nexus)).toBe("no_app_access")
 
+      // A template whose grants the ceiling removes is not named either.
+      expect((await call(operator.jar, `/templates/${id}_cmd`, "PUT", { name: "Nexus commands", permissions: ["nexus:box:command"], version: 1 })).status).toBe(200)
+      expect((await call(operator.jar, `/templates/${id}_cmd/members/${staffMember}`, "PUT", {})).status).toBe(200)
+      expect(await entries(staff.jar)).toEqual([{ kind: "platform", roles: [`template_${id}`, `template_${id}_cmd`], permissions: ["nexus:box:command", "nexus:box:read"] }])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "nexus:box": ["read"] }))
+      expect(await entries(staff.jar)).toEqual(expected)
+      await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+
       // Who administers Auth is for platform staff: a plain member reads no roster, however the org is named.
       const native = (jar: Jar, path: string) => req(A_HOST, `/api/auth/organization/${path}`, { jar })
       for (const p of [staff, legacy]) {
@@ -15660,6 +15668,23 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
           for (const qs of [`organizationId=${pin}`, "organizationSlug=noovoleum", "", "organizationId="])
             expect([route, qs, (await native(p.jar, `${route}?${qs}${route === "get-active-member-role" ? `&userId=${operator.id}` : ""}`)).status]).toEqual([route, qs, 403])
       }
+      // A platform_* name that is not one of the platform roles opens nothing; no session is a refusal, never a pass.
+      await qa(`update member set role='platform_retired' where id=$1`, [legacyMember])
+      expect((await native(legacy.jar, `list-members?organizationId=${pin}`)).status).toBe(403)
+      await qa(`update member set role='owner' where id=$1`, [legacyMember])
+      expect((await native({}, `list-members?organizationId=${pin}`)).status).toBe(401)
+      // Native writes stay locked when the body names an ignored slug or an empty id: both fall back to the active org. The
+      // answer is the same for a member and a stranger, so it does not tell who belongs here.
+      const write = async (jar: Jar, path: string, body: unknown) => {
+        const r = await req(A_HOST, `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body) })
+        return [r.status, (await r.json()).message]
+      }
+      const locked = [403, "platform_org: managed through the platform admin path only"]
+      expect(await write(legacy.jar, "create-role", { organizationSlug: `other-${suffix}`, role: `p26_${suffix}`, permission: {} })).toEqual(locked)
+      for (const email of [operator.email, `p26-stranger-${suffix}@noov.test`])
+        for (const selector of [{ organizationId: "" }, { organizationSlug: `other-${suffix}` }])
+          expect(await write(staff.jar, "remove-member", { memberIdOrEmail: email, ...selector })).toEqual(locked)
+      expect(await q(`select 1 from "organizationRole" where "organizationId"=$1 and role=$2`, [pin, `p26_${suffix}`])).toEqual([])
       for (const p of [operator, support]) expect((await native(p.jar, `get-full-organization?organizationId=${pin}`)).status).toBe(200)
 
       // Reserved permissions written into the row behind the API still grant nothing.
@@ -15682,7 +15707,7 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       expect((await call(operator.jar, `/templates/${id}`, "DELETE")).status).toBe(200)
       expect(await opens(operator.jar, nexus)).toBe("no_app_access")
     } finally {
-      await qa(`delete from acl_template where org_id=$1 and id=$2`, [pin, id])
+      await qa(`delete from acl_template where org_id=$1 and id=any($2)`, [pin, [id, `${id}_cmd`]])
       for (const p of Object.values(people)) await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, p.id])
       await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
     }
