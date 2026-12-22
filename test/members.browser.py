@@ -181,7 +181,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if len(parts) == 1:  # the organization itself: its status
                     assert operator and method == "PATCH", writes[-1]
                     (closed.add if body["status"] == "suspended" else closed.discard)(org)
-                    return r.fulfill(json={"ok": True})
+                    return answer(r, "save", {"ok": True})
                 if not operator and not (tenant and method != "PATCH") or org == "noovoleum":
                     return refuse(r, 403, "forbidden")
                 if org in closed:
@@ -445,6 +445,38 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
             closed.clear()
 
+            # Back on Members before the save is through: the list on screen says nothing about your access until it is read
+            # again, also when /v1/me is in first, and nothing at all when that read fails.
+            for failing in (False, True):
+                page.goto(origin + "/orgs/nusantara/members")
+                expect(page.get_by_role("button", name="Add member", exact=True)).to_be_enabled()
+                visit("/system/organizations/nusantara")
+                page.get_by_role("button", name="Edit organization", exact=True).click()
+                page.locator("select[name=status]").select_option("suspended")
+                hold_next[0] = "save"
+                page.get_by_role("button", name="Save organization", exact=True).click()
+                wait_parked("the save")
+                visit("/orgs/nusantara/members")
+                expect(page.get_by_role("button", name="Add member", exact=True)).to_be_enabled()
+                down[0], hold_next[0] = failing, None if failing else len(reads) + 1
+                with page.expect_response("**/v1/me"):
+                    release()
+                if failing:
+                    expect(page.get_by_text("Could not load members", exact=True)).to_be_visible()
+                    expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+                    down[0] = False
+                    page.get_by_role("button", name="Retry", exact=True).click()
+                else:
+                    wait_parked("the member list")
+                    page.wait_for_timeout(200)
+                    expect(page.get_by_role("button", name="Add member", exact=True)).to_be_disabled()
+                    expect(page.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_be_disabled()
+                    expect(sari_role).to_be_disabled()
+                    release()
+                expect(page.get_by_text("This organization is not active, so its members can’t be changed.", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+                closed.clear()
+
             # A list read that began before a change does not come back over it.
             reads.clear()
             hold_next[0] = 2  # the roles are asked for once the rows are in
@@ -455,6 +487,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Role updated to admin", exact=True)).to_be_visible()
             release()
             expect(sari_role).to_have_text("admin")
+            page.wait_for_timeout(200)
+            expect(sari_role).to_be_focused()
             sari_role.click()
             expect(page.get_by_role("option", name="dispatcher")).to_be_visible()
             page.keyboard.press("Escape")
