@@ -4,8 +4,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { AsyncResult } from "effect/reactivity"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Label } from "@/components/ui/label"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Field, FieldLabel } from "@/components/ui/field"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
@@ -13,7 +13,7 @@ import { toast } from "@/components/ui/toast"
 import { QueryState } from "../components/query-state"
 import { MailedCodePrompt, useMailedCode } from "./access"
 import { metaAtom } from "../data"
-import { useMe } from "../shell"
+import { SectionHeader, useMe } from "../shell"
 import { Code } from "../sign-in"
 
 type SettingValue = string | number | boolean | string[]
@@ -94,10 +94,7 @@ const IP_SHAPED = /\.(?:[0-9]+|0x[0-9a-f]*)$/
 /** Security-policy section of the merged System settings page (CONSOLE §2 page 10). */
 export function SecuritySection() {
   return <section className="space-y-3">
-    <div>
-      <h2 className="text-[17px] font-semibold">Security policy</h2>
-      <p className="text-sm text-muted-foreground">Configured and effective sign-in and token settings for this identity provider.</p>
-    </div>
+    <SectionHeader title="Security policy" description="Configured and effective sign-in and token settings for this identity provider." />
     <ProviderSettings />
   </section>
 }
@@ -121,16 +118,16 @@ function ProviderSettings() {
     onRetry={() => void query.refetch()}
   >
     {query.data && <>
-    <ul aria-label="Security settings" className="divide-y rounded-lg border sm:hidden">
+    <ul aria-label="Security settings" className="divide-y rounded-lg border bg-card sm:hidden">
       {items.map((setting) => <SettingCard key={setting.key} setting={setting} onEdit={setting.key === "signin.sso_email_domains" ? () => setEditing(setting) : undefined} />)}
     </ul>
-    <div className="hidden rounded-lg border sm:block">
+    <div className="hidden overflow-hidden rounded-lg border bg-card sm:block">
       <Table className="table-fixed min-w-[40rem]">
         <TableHeader><TableRow>
-          <TableHead className="w-[31%] whitespace-normal pl-4">Setting</TableHead>
+          <TableHead className="w-[31%] whitespace-normal">Setting</TableHead>
           <TableHead className="w-[24%] whitespace-normal">Configured</TableHead>
           <TableHead className="w-[24%] whitespace-normal">Effective</TableHead>
-          <TableHead className="w-[21%] whitespace-normal pr-4">When it applies</TableHead>
+          <TableHead className="w-[21%] whitespace-normal">When it applies</TableHead>
         </TableRow></TableHeader>
         <TableBody>{items.map((setting) => <SettingRow key={setting.key} setting={setting} onEdit={setting.key === "signin.sso_email_domains" ? () => setEditing(setting) : undefined} />)}</TableBody>
       </Table>
@@ -146,7 +143,7 @@ function EditControl({ setting, noteId, onEdit }: { setting: SecuritySetting; no
   const canManage = me.settingsManage === true
   if (!setting.editable || !onEdit) return null
   return canManage
-    ? <Button size="sm" variant="outline" className="mt-3 pointer-coarse:h-11" aria-describedby={setting.note ? noteId : undefined} onClick={onEdit}>Edit domains</Button>
+    ? <Button size="sm" variant="outline" className="mt-3" aria-describedby={setting.note ? noteId : undefined} onClick={onEdit}>Edit domains</Button>
     : <>
         <Button size="sm" variant="outline" className="mt-3" disabled aria-describedby={`${noteId}-manage`}>Edit domains</Button>
         <p id={`${noteId}-manage`} className="mt-1 text-xs text-muted-foreground">Requires the security settings management permission.</p>
@@ -187,7 +184,7 @@ function SettingCard({ setting, onEdit }: { setting: SecuritySetting; onEdit?: (
 function SettingRow({ setting, onEdit }: { setting: SecuritySetting; onEdit?: () => void }) {
   const noteId = useId()
   return <TableRow>
-    <TableCell className="whitespace-normal align-top pl-4">
+    <TableCell className="whitespace-normal align-top">
       <SettingHeading setting={setting} noteId={noteId} />
       <EditControl setting={setting} noteId={noteId} onEdit={onEdit} />
     </TableCell>
@@ -199,7 +196,7 @@ function SettingRow({ setting, onEdit }: { setting: SecuritySetting; onEdit?: ()
       <div className="[overflow-wrap:anywhere]">{effectiveText(setting)}</div>
       {setting.pending && <Badge variant="secondary" className="mt-2">Pending</Badge>}
     </TableCell>
-    <TableCell className="whitespace-normal align-top pr-4 text-muted-foreground">{appliesLabel(setting)}</TableCell>
+    <TableCell className="whitespace-normal align-top text-muted-foreground">{appliesLabel(setting)}</TableCell>
   </TableRow>
 }
 
@@ -283,37 +280,37 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
       event.preventDefault()
       if (invalid()) { setError("Enter valid domain names such as noovoleum.example, separated by commas. IP addresses aren’t supported."); return }
       void preflight()
-    }}><fieldset disabled={busy} className="space-y-3">
-      <div className="space-y-2">
-        <Label htmlFor="sso-domains">Email domains</Label>
+    }}><fieldset disabled={busy} className="space-y-4">
+      <Field>
+        <FieldLabel htmlFor="sso-domains">Email domains</FieldLabel>
         <Textarea id="sso-domains" value={draft} onChange={(event) => setDraft(event.currentTarget.value)} aria-describedby="sso-domains-help" placeholder="noovoleum.example, nusantara.example" />
         <p id="sso-domains-help" className="text-sm text-muted-foreground">Separate domains with commas. Leave empty to show SSO for every address. Display only: this does not create or disable the SSO connection.</p>
-      </div>
+      </Field>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <div className="flex flex-wrap justify-end gap-2">
-        <Button type="button" variant="outline" className="pointer-coarse:h-11" onClick={close}>Cancel</Button>
-        <Button className="pointer-coarse:h-11">Continue</Button>
-      </div>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={close}>Cancel</Button>
+        <Button>Continue</Button>
+      </DialogFooter>
     </fieldset></form> : <form onSubmit={(event) => {
       event.preventDefault()
       confirm(String(new FormData(event.currentTarget).get("code") ?? ""))
-    }}><fieldset disabled={busy} className="space-y-3">
+    }}><fieldset disabled={busy} className="space-y-4">
       <h3 className="text-sm font-semibold">Confirm it’s you</h3>
       {!method ? <p className="text-sm">This change needs an authenticator code or an emailed code, and neither is available for your account.</p> : <>
         {methods.length > 1 && <ToggleGroup type="single" variant="outline" size="sm" value={method} aria-label="Confirm with"
           onValueChange={(next) => { if (next) setChosen(next as Method); setError(""); setAttempt((n) => n + 1) }}>
-          <ToggleGroupItem value="totp" className="pointer-coarse:h-11">Authenticator app</ToggleGroupItem>
-          <ToggleGroupItem value="email" className="pointer-coarse:h-11">Email me a code</ToggleGroupItem>
+          <ToggleGroupItem value="totp">Authenticator app</ToggleGroupItem>
+          <ToggleGroupItem value="email">Email me a code</ToggleGroupItem>
         </ToggleGroup>}
         {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p> : <MailedCodePrompt email={me.user.email} mail={mail} onSend={send} />}
         <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy} onCommit={confirm} />
       </>}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <div className="flex flex-wrap justify-end gap-2">
-        <Button type="button" variant="outline" className="pointer-coarse:h-11" onClick={() => setPhase("edit")}>Back</Button>
-        <Button type="button" variant="outline" className="pointer-coarse:h-11" onClick={close}>Cancel</Button>
-        {method && <Button className="pointer-coarse:h-11">{busy ? "Verifying…" : "Verify and save"}</Button>}
-      </div>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={() => setPhase("edit")}>Back</Button>
+        <Button type="button" variant="outline" onClick={close}>Cancel</Button>
+        {method && <Button>{busy ? "Verifying…" : "Verify and save"}</Button>}
+      </DialogFooter>
     </fieldset></form>}
   </DialogContent></Dialog>
 }

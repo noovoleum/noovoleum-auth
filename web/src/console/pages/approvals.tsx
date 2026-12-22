@@ -7,13 +7,13 @@ import { createColumnHelper, rowSortingFeature, tableFeatures, useTable } from "
 import { Check, Lock } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { EmptyState } from "@/components/ui/empty-state"
+import { EmptyRow, EmptyState } from "@/components/ui/empty-state"
 import { toast } from "@/components/ui/toast"
 import { DataTable } from "../components/data-table"
 import { QueryState } from "../components/query-state"
 import { ConfirmButton } from "../confirm"
 import { json } from "../directory-data"
-import { PageHeader, useMe } from "../shell"
+import { PageHeader, SectionHeader, useMe } from "../shell"
 import { ConfirmUserAction, type UserAction } from "./access"
 
 type Elevation = {
@@ -139,29 +139,29 @@ export function ApprovalsPage() {
 
   const pendingColumns = elevationHelper.columns([
     elevationHelper.display({
-      id: "subject", header: "Subject", meta: { className: "min-w-40" },
+      id: "subject", header: "Subject", meta: { className: "min-w-44 whitespace-normal" },
       cell: ({ row }) => subjectCell(row.original),
     }),
     elevationHelper.display({
-      id: "roles", header: "Requested roles", meta: { className: "min-w-32" },
+      id: "roles", header: "Requested roles",
       cell: ({ row }) => roleBadges(row.original),
     }),
     elevationHelper.display({
-      id: "requester", header: "Requester", meta: { className: "min-w-28" },
+      id: "requester", header: "Requester", meta: { className: "min-w-24 whitespace-normal" },
       cell: ({ row }) => <span className="[overflow-wrap:anywhere]">{row.original.requester.name}</span>,
     }),
     elevationHelper.display({
-      id: "deadline", header: "Decision deadline", meta: { className: "min-w-36" },
+      id: "deadline", header: "Decision deadline", meta: { className: "min-w-32 whitespace-normal" },
       cell: ({ row }) => <Countdown deadline={row.original.decision_deadline} id={row.original.id} />,
     }),
     elevationHelper.display({
-      id: "actions", header: "Actions", meta: { className: "min-w-52" },
+      id: "actions", header: "Actions", meta: { className: "text-right" },
       cell: ({ row }) => {
         const r = row.original
-        return <div className="flex flex-wrap items-center gap-1.5">
-          {r.can_approve && Date.parse(r.decision_deadline) > Date.now() && <Button type="button" size="sm" className="pointer-coarse:h-11" aria-label={`Approve elevation for ${r.subject.name}`} onClick={() => approve(r)}>Approve</Button>}
-          {r.can_deny && <ConfirmButton mode="double" size="sm" variant="outline" className="pointer-coarse:h-11" label="Deny" aria-label={`Deny elevation for ${r.subject.name}`} description="Close this request without granting the roles." onConfirm={() => simple(r, "deny")} />}
-          {r.can_cancel && <ConfirmButton mode="double" size="sm" variant="ghost" className="pointer-coarse:h-11" label="Cancel request" aria-label={`Cancel elevation request for ${r.subject.name}`} description="Withdraw this request." onConfirm={() => simple(r, "cancel")} />}
+        return <div className="flex items-center justify-end gap-1.5">
+          {r.can_approve && Date.parse(r.decision_deadline) > Date.now() && <Button type="button" size="sm" aria-label={`Approve elevation for ${r.subject.name}`} onClick={() => approve(r)}>Approve</Button>}
+          {r.can_deny && <ConfirmButton mode="double" size="sm" variant="outline" label="Deny" aria-label={`Deny elevation for ${r.subject.name}`} description="Close this request without granting the roles." onConfirm={() => simple(r, "deny")} />}
+          {r.can_cancel && <ConfirmButton mode="double" size="sm" variant="ghost" label="Cancel request" aria-label={`Cancel elevation request for ${r.subject.name}`} description="Withdraw this request." onConfirm={() => simple(r, "cancel")} />}
           {!r.can_approve && !r.can_deny && !r.can_cancel && <span className="text-xs text-muted-foreground">No action for you</span>}
         </div>
       },
@@ -198,7 +198,7 @@ export function ApprovalsPage() {
 
   return <>
     <PageHeader title="Approvals" description="Platform-role elevation requests. Decide before the 24-hour deadline; expired requests close automatically."
-      actions={me.elevationRequest === true ? <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/system/staff">Request elevation</Link></Button> : null} />
+      actions={me.elevationRequest === true ? <Button asChild variant="outline"><Link to="/system/staff">Request elevation</Link></Button> : null} />
     {!canSee ? <EmptyState icon={Lock} title="You don’t have access to approvals" description="Viewing elevation requests needs platform read access." />
       : <QueryState
         pending={query.isPending}
@@ -213,23 +213,17 @@ export function ApprovalsPage() {
           {me.elevationDecide !== true && <p className="text-sm text-muted-foreground">You can view requests. Approving or denying them needs the elevation decision permission.</p>}
           {notice && <p role="alert" className="text-sm text-destructive">{notice}</p>}
           <section aria-label="Pending elevation requests" className="space-y-3">
-            <div>
-              <h2 className="text-lg font-semibold">Pending requests</h2>
-              <p className="text-sm text-muted-foreground">Ordered by decision deadline. Approval uses a fresh authenticator or emailed code.</p>
-            </div>
+            <SectionHeader title="Pending requests" description="Ordered by decision deadline. Approval uses a fresh authenticator or emailed code." />
             {pending.length ? <DataTable table={pendingTable} columnCount={pendingColumns.length} tableClassName="w-full"
               rowAttrs={(row) => ({ "data-elevation-id": row.id, "data-elevation-status": row.status })} />
               : <EmptyState icon={Check} title="No pending elevation requests" description="When someone asks for a platform role, the request appears here with its decision deadline."
-                  action={query.data?.can_request ? <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/system/staff">Request elevation</Link></Button> : undefined} />}
+                  action={query.data?.can_request ? <Button asChild variant="outline"><Link to="/system/staff">Request elevation</Link></Button> : undefined} />}
           </section>
           <section aria-label="Recent elevation history" className="space-y-3">
-            <div>
-              <h2 className="text-lg font-semibold">Recent history</h2>
-              <p className="text-sm text-muted-foreground">The latest approved, denied, cancelled and expired requests.</p>
-            </div>
+            <SectionHeader title="Recent history" description="The latest approved, denied, cancelled and expired requests." />
             {history.length ? <DataTable table={historyTable} columnCount={historyColumns.length} tableClassName="w-full"
               rowAttrs={(row) => ({ "data-elevation-id": row.id, "data-elevation-status": row.status })} />
-              : <p className="rounded-lg border p-4 text-sm text-muted-foreground">No closed elevation requests yet.</p>}
+              : <EmptyRow>No closed elevation requests yet.</EmptyRow>}
           </section>
         </div>
       </QueryState>}

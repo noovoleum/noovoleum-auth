@@ -3,14 +3,14 @@ import { Link } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
 import { Plus, Users } from "lucide-react"
-import { Card, CardContent } from "@/components/ui/card"
+import { Card } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
+import { Field, FieldLabel } from "@/components/ui/field"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { toast } from "@/components/ui/toast"
 import { useIsMobile } from "@/hooks/use-mobile"
@@ -25,7 +25,6 @@ const tokens = (role: string) => role.split(",")
 const isOwner = (role: string) => tokens(role).includes("owner")
 const isStaff = (role: string) => tokens(role).some((r) => r.toLowerCase().startsWith("platform_"))
 const memberName = (m: OrgMember) => m.user.name || m.user.email || "Unnamed user"
-const touch = "max-md:min-h-11 max-md:h-11 pointer-coarse:min-h-11 pointer-coarse:h-11"
 
 // Tenant roles only. Platform roles are never offered here (CONTRACT §3.6).
 const BUILTIN_ROLE_DESCRIPTIONS: Record<string, string> = {
@@ -101,25 +100,25 @@ function AddMemberDialog({ orgId, roles, roleCounts, checking, close, added }: {
       <DialogDescription>Add someone who already has a user account. Their organization role applies at their next token refresh.</DialogDescription>
     </DialogHeader>
     <form className="grid gap-4" onSubmit={submit}>
-      <div className="grid gap-2">
-        <Label htmlFor={emailId}>Email</Label>
+      <Field>
+        <FieldLabel htmlFor={emailId}>Email</FieldLabel>
         <Input id={emailId} type="email" value={email} onChange={(e) => setEmail(e.target.value)} required maxLength={254}
-          autoComplete="off" autoCapitalize="none" spellCheck={false} aria-describedby={helpId} className={touch} />
+          autoComplete="off" autoCapitalize="none" spellCheck={false} aria-describedby={helpId} />
         <p id={helpId} className="text-xs text-muted-foreground">Use the email address on their existing account. It is not stored in the audit log.</p>
-      </div>
-      <div className="grid gap-2">
-        <Label htmlFor={roleId}>Role</Label>
+      </Field>
+      <Field>
+        <FieldLabel htmlFor={roleId}>Role</FieldLabel>
         <Select value={role} onValueChange={setRole}>
-          <SelectTrigger id={roleId} title={role} className={`w-full min-w-0 ${touch}`}><SelectValue className="block min-w-0 truncate" /></SelectTrigger>
+          <SelectTrigger id={roleId} title={role} className="w-full min-w-0"><SelectValue className="block min-w-0 truncate" /></SelectTrigger>
           <SelectContent className="w-(--anchor-width) max-w-[calc(100vw-2rem)]">
             {choices.map((r, i) => roleOption(r, describeRole(r, roleCounts), `${roleListId}-${i}`))}
           </SelectContent>
         </Select>
-      </div>
+      </Field>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <DialogFooter>
-        <Button type="button" variant="outline" className={touch} disabled={busy} onClick={close}>Cancel</Button>
-        <Button type="submit" className={touch} disabled={busy || checking || !email.trim()}>{busy ? "Adding…" : "Add member"}</Button>
+        <Button type="button" variant="outline" disabled={busy} onClick={close}>Cancel</Button>
+        <Button type="submit" disabled={busy || checking || !email.trim()}>{busy ? "Adding…" : "Add member"}</Button>
       </DialogFooter>
     </form>
   </DialogContent>
@@ -158,10 +157,10 @@ function MemberRow({ orgId, member, roleNames, roleCounts, admin, checking, canE
   }
   const removeButton = canRemove && <ConfirmButton mode="hold" label="Remove" variant="ghost" size="sm" disabled={checking}
     description={`Remove ${memberName(member)} from this organization. This does not delete their account.`}
-    className={touch} aria-label={`Remove ${memberName(member)}`} onConfirm={remove} />
+    aria-label={`Remove ${memberName(member)}`} onConfirm={remove} />
   const roleControl = canSetRole || (canEdit && self)
     ? <Select value={member.role} onValueChange={setRole} disabled={self || checking}>
-        <SelectTrigger className={`w-full min-w-0 ${touch}`} title={member.role} aria-label={`Role of ${member.user.email ?? memberName(member)}`} disabled={self}>
+        <SelectTrigger className="w-full min-w-0" title={member.role} aria-label={`Role of ${member.user.email ?? memberName(member)}`} disabled={self}>
           <SelectValue className="block min-w-0 truncate" />
         </SelectTrigger>
         <SelectContent className="w-80 max-w-[calc(100vw-2rem)]">
@@ -185,7 +184,7 @@ function MemberRow({ orgId, member, roleNames, roleCounts, admin, checking, canE
       </TableRow>
     ) : (
       <TableRow>
-        <TableCell className="px-4 whitespace-normal">
+        <TableCell className="whitespace-normal">
           <div className="flex min-w-0 items-center gap-3">
             <Avatar className="size-8 shrink-0"><AvatarFallback className="bg-accent text-xs text-accent-foreground">{memberName(member).slice(0, 2).toUpperCase()}</AvatarFallback></Avatar>
             <div className="min-w-0 flex-1">
@@ -196,7 +195,7 @@ function MemberRow({ orgId, member, roleNames, roleCounts, admin, checking, canE
         </TableCell>
         <TableCell>{roleControl}</TableCell>
         {showSince && <TableCell className="max-lg:hidden text-muted-foreground">{member.createdAt && new Date(member.createdAt).toLocaleDateString()}</TableCell>}
-        {canEdit && <TableCell className="pr-4 text-right">{removeButton}</TableCell>}
+        {canEdit && <TableCell className="text-right">{removeButton}</TableCell>}
       </TableRow>
     )}
     {error && <TableRow>
@@ -246,9 +245,9 @@ export function Members({ orgId }: { orgId: string }) {
       canRemove: other && !isStaff(m.role) && (admin ? !(soleOwner && isOwner(m.role)) : !isOwner(m.role)),
     }
   }
-  const addButton = <Button className={touch} disabled={checking} onClick={() => setAddOpen(true)}><Plus aria-hidden />Add member</Button>
+  const addButton = <Button disabled={checking} onClick={() => setAddOpen(true)}><Plus aria-hidden />Add member</Button>
   return (
-    <div className="grid gap-4">
+    <>
       <PageHeader title="Members" description={checking ? "Checking your access…" : "People in this organization and their roles."} actions={canAdd && (members.length > 0 || !readable) && addButton} />
       {canAdd && addOpen && (
         <Dialog open onOpenChange={(open) => { if (!open) setAddOpen(false) }}>
@@ -272,36 +271,34 @@ export function Members({ orgId }: { orgId: string }) {
             action={canEdit
               ? addButton
               : pinned && me.platformRead
-                ? <Button asChild variant="outline" className={touch}><Link to="/system/staff">{me.staffManage === true ? "Manage platform staff" : "View platform staff"}</Link></Button>
+                ? <Button asChild variant="outline"><Link to="/system/staff">{me.staffManage === true ? "Manage platform staff" : "View platform staff"}</Link></Button>
                 : undefined}
           />
         ) : (
-          <Card className="py-0">
-            <CardContent className="px-0">
-              <Table className="table-fixed">
-                <TableHeader>
-                  <TableRow>
-                    {mobile ? (
-                      <TableHead className="px-4">Member</TableHead>
-                    ) : (
-                      <>
-                        <TableHead className="px-4">Member</TableHead>
-                        <TableHead className="w-44 lg:w-52">Role</TableHead>
-                        {showSince && <TableHead className="max-lg:hidden lg:w-28">Since</TableHead>}
-                        {canEdit && <TableHead className="w-28 pr-4 text-right"><span className="sr-only">Actions</span></TableHead>}
-                      </>
-                    )}
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {members.map((m) => <MemberRow key={m.id} orgId={orgId} member={m} roleNames={roleNames} roleCounts={roleCounts} admin={admin} checking={checking} canEdit={canEdit} {...rights(m)} self={m.user.id === me.user.id} showSince={showSince} mobile={mobile} refresh={() => refresh(false)} />)}
-                </TableBody>
-              </Table>
-            </CardContent>
+          <Card className="overflow-hidden py-0">
+            <Table className="table-fixed">
+              <TableHeader>
+                <TableRow>
+                  {mobile ? (
+                    <TableHead>Member</TableHead>
+                  ) : (
+                    <>
+                      <TableHead>Member</TableHead>
+                      <TableHead className="w-44 lg:w-52">Role</TableHead>
+                      {showSince && <TableHead className="max-lg:hidden lg:w-28">Since</TableHead>}
+                      {canEdit && <TableHead className="w-28 text-right"><span className="sr-only">Actions</span></TableHead>}
+                    </>
+                  )}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {members.map((m) => <MemberRow key={m.id} orgId={orgId} member={m} roleNames={roleNames} roleCounts={roleCounts} admin={admin} checking={checking} canEdit={canEdit} {...rights(m)} self={m.user.id === me.user.id} showSince={showSince} mobile={mobile} refresh={() => refresh(false)} />)}
+              </TableBody>
+            </Table>
           </Card>
         )}
         {query.data?.more && <p className="text-sm text-muted-foreground">Showing the first 100.</p>}
       </QueryState>}
-    </div>
+    </>
   )
 }

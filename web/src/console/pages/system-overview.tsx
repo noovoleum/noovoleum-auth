@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { overviewAtom } from "../data"
+import { SectionHeader } from "../shell"
 import type { PlatformOverview } from "../../../../shared/api.ts"
 
 type Overview = typeof PlatformOverview.Type
@@ -16,8 +17,8 @@ const clock = (at: string) => new Date(at).toLocaleTimeString([], { hour: "2-dig
 
 function Tile({ icon: Icon, label, value, foot, fact }: { icon: LucideIcon; label: string; value: React.ReactNode; foot?: React.ReactNode; fact: Fact }) {
   return (
-    <Card className="h-full gap-0 py-5">
-      <CardContent className="flex h-full flex-col px-5">
+    <Card className="h-full gap-0">
+      <CardContent className="flex h-full flex-col">
         <h3 className="flex items-center justify-between text-sm font-normal text-muted-foreground">{label}<Icon className="size-4" aria-hidden /></h3>
         {fact.value === null
           ? <>
@@ -64,13 +65,8 @@ function Facts() {
 export function OverviewSection() {
   const refresh = useAtomRefresh(overviewAtom)
   return <section className="space-y-3">
-    <div className="flex flex-wrap items-baseline justify-between gap-2">
-      <div>
-        <h2 className="text-[17px] font-semibold">Platform overview</h2>
-        <p className="text-sm text-muted-foreground">Counts, sessions and signing keys across the system, with each value's source and last check.</p>
-      </div>
-      <Button variant="outline" className="pointer-coarse:h-11" onClick={refresh}>Refresh</Button>
-    </div>
+    <SectionHeader title="Platform overview" description="Counts, sessions and signing keys across the system, with each value's source and last check."
+      actions={<Button variant="outline" onClick={refresh}>Refresh</Button>} />
     <Facts />
   </section>
 }

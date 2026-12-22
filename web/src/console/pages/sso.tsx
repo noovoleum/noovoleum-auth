@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
+import { Field, FieldLabel } from "@/components/ui/field"
 import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -23,7 +24,6 @@ import { ConfirmUserAction, type UserAction } from "./access"
 // step-up code, carried by the same dialog as every other critical action (ConfirmUserAction).
 const MANAGE = "sso:connection:manage"
 const CONNECTION_ID = /^[a-z0-9][a-z0-9-]{0,62}$/
-const touch = "max-md:h-11 pointer-coarse:h-11"
 const key = (orgId: string) => ["sso", orgId] as const
 const url = (providerId?: string, action = "") => `/v1/engine/sso/connections${providerId ? `/${encodeURIComponent(providerId)}${action}` : ""}`
 
@@ -151,19 +151,20 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
     })
   }
   const field = (name: string, text: string, value: string, set: (v: string) => void, extra: { type?: string; placeholder?: string; disabled?: boolean; hint?: string } = {}) => (
-    <div className="grid gap-1.5">
-      <Label htmlFor={`${id}-${name}`}>{text}</Label>
+    <Field>
+      <FieldLabel htmlFor={`${id}-${name}`}>{text}</FieldLabel>
       <Input id={`${id}-${name}`} type={extra.type ?? "text"} value={value} onChange={(e) => set(e.target.value)} placeholder={extra.placeholder}
-        disabled={extra.disabled} autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={2048} className={touch} />
+        disabled={extra.disabled} autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={2048} />
       {extra.hint && <p className="text-xs text-muted-foreground">{extra.hint}</p>}
-    </div>
+    </Field>
   )
   // Paste or upload: a file's text lands in the same box, so what is sent is always what is shown.
   const area = (name: string, text: string, value: string, set: (v: string) => void, accept: string, hint: string) => (
     <div className="grid gap-1.5">
-      <Label htmlFor={`${id}-${name}`}>{text}</Label>
-      <Textarea id={`${id}-${name}`} value={value} onChange={(e) => set(e.target.value)} spellCheck={false} className="max-h-40 min-h-20 font-mono text-xs" />
-      <Input type="file" accept={accept} aria-label={`Upload ${text.toLowerCase()}`} className={touch}
+      {/* Field names every control inside it, so the upload, which has its own name, stays outside. */}
+      <Field><FieldLabel htmlFor={`${id}-${name}`}>{text}</FieldLabel>
+        <Textarea id={`${id}-${name}`} value={value} onChange={(e) => set(e.target.value)} spellCheck={false} className="max-h-40 min-h-20 font-mono text-xs" /></Field>
+      <Input type="file" accept={accept} aria-label={`Upload ${text.toLowerCase()}`}
         onChange={(e) => { const file = e.target.files?.[0]; if (file) void file.text().then(set) }} />
       <p className="text-xs text-muted-foreground">{hint}</p>
     </div>
@@ -179,7 +180,7 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
           <DialogTitle>{existing ? `Edit ${existing.providerId}` : "Add connection"}</DialogTitle>
           <DialogDescription>An identity provider (OpenID Connect or SAML) for this organization’s email domain. Press and hold to continue; you’ll confirm with a code next.</DialogDescription>
         </DialogHeader>
-        <form className="grid gap-3" onSubmit={(e) => e.preventDefault()}>
+        <form className="grid gap-4" onSubmit={(e) => e.preventDefault()}>
           {field("provider", "Provider ID", providerId, (v) => setProviderId(v.toLowerCase()), { disabled: existing !== undefined,
             hint: existing ? "The provider ID can’t change." : "Lowercase letters, digits and dashes. It can’t be changed later." })}
           {field("domain", "Email domain", domain, setDomain, { placeholder: "example.com", hint: "Exact domain only; subdomains are not included." })}
@@ -212,8 +213,8 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
           </>}
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <DialogFooter>
-            <Button type="button" variant="outline" className={touch} onClick={close}>Cancel</Button>
-            <ConfirmButton mode="hold" label={label} disabled={!valid} className={touch} description="Then confirm with a code." onConfirm={begin} />
+            <Button type="button" variant="outline" onClick={close}>Cancel</Button>
+            <ConfirmButton mode="hold" label={label} disabled={!valid} description="Then confirm with a code." onConfirm={begin} />
           </DialogFooter>
         </form>
       </DialogContent>
@@ -222,7 +223,7 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
   </>
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
+function Fact({ label, children }: { label: string; children: ReactNode }) {
   return <div className="min-w-0"><dt className="text-xs font-medium text-muted-foreground">{label}</dt><dd className="[overflow-wrap:anywhere]">{children}</dd></div>
 }
 
@@ -234,7 +235,7 @@ function TxtPanel({ c }: { c: Connection }) {
     {([["TXT host", host], ["TXT value", value]] as const).map(([label, text]) => <div key={label} className="flex min-w-0 items-center gap-2">
       <span className="w-20 shrink-0 text-xs font-medium text-muted-foreground">{label}</span>
       <code className="min-w-0 flex-1 text-xs [overflow-wrap:anywhere]">{text}</code>
-      <Button type="button" variant="outline" size="sm" className={touch} aria-label={`Copy ${label}`} onClick={() => void copy(text)}><Copy aria-hidden /> Copy</Button>
+      <Button type="button" variant="outline" size="sm" aria-label={`Copy ${label}`} onClick={() => void copy(text)}><Copy aria-hidden /> Copy</Button>
     </div>)}
     <p className="text-xs text-muted-foreground">DNS changes can take a few minutes to show up.</p>
   </div>
@@ -262,16 +263,16 @@ export function SsoPage({ orgId }: { orgId: string }) {
   }
   // One connection per organization (server-enforced): creation lives in the empty state only, so the header carries
   // no add action that could only ever end in a conflict refusal (review F2).
-  const add = <Button className={touch} onClick={() => { setNotice(""); setDialog("create") }}><Plus aria-hidden />Add connection</Button>
+  const add = <Button onClick={() => { setNotice(""); setDialog("create") }}><Plus aria-hidden />Add connection</Button>
   const denied = query.error instanceof ApiError && (query.error.status === 401 || query.error.status === 403)
   return <>
     <PageHeader title="Single sign-on" description="Let people at your email domain sign in with your own identity provider (OpenID Connect or SAML)." />
-    {!canManage && !query.isError && <Alert><AlertDescription>You can view this organization’s connection. Changing it needs the <code className="font-mono text-xs">{MANAGE}</code> permission.</AlertDescription></Alert>}
+    {!canManage && !query.isError && <Alert><AlertDescription><p>You can view this organization’s connection. Changing it needs the <code className="font-mono text-xs">{MANAGE}</code> permission.</p></AlertDescription></Alert>}
     {notice && <Alert variant="destructive"><AlertDescription>{notice}</AlertDescription></Alert>}
     {query.isPending ? <Skeleton className="h-36 w-full" aria-label="Loading connections" />
       : denied ? <p role="alert" className="text-sm">You don’t have permission to view this organization’s single sign-on connections.</p>
       : query.isError ? <div role="alert" className="flex items-center gap-3 text-sm"><span>Could not load connections.</span>
-        <Button variant="outline" size="sm" className={touch} onClick={() => void query.refetch()}>Retry</Button></div>
+        <Button variant="outline" size="sm" onClick={() => void query.refetch()}>Retry</Button></div>
       : items.length === 0 ? <EmptyState icon={Fingerprint} title="No single sign-on connection yet"
         description={canManage ? "Connect your identity provider so people at your email domain can sign in with it." : "This organization hasn’t connected an identity provider."}
         action={canManage ? add : undefined} />
@@ -288,39 +289,39 @@ export function SsoPage({ orgId }: { orgId: string }) {
               <Badge variant="secondary">{c.protocol === "saml" ? "SAML" : "OpenID Connect"}</Badge>
             </div>
             <dl className="grid gap-x-6 gap-y-2 px-4 py-3 text-sm sm:grid-cols-2">
-              <Field label="Domain">{c.domain}</Field>
+              <Fact label="Domain">{c.domain}</Fact>
               {c.saml ? <>
-                <Field label="IdP entity ID"><code className="text-xs">{c.saml.idpEntityId ?? "—"}</code></Field>
-                <Field label="IdP sign-in URL"><code className="text-xs">{c.saml.ssoUrl}</code></Field>
-                {([["SP entity ID", c.saml.spEntityId], ["ACS URL", c.saml.acsUrl]] as const).map(([label, text]) => text && <Field key={label} label={label}>
+                <Fact label="IdP entity ID"><code className="text-xs">{c.saml.idpEntityId ?? "—"}</code></Fact>
+                <Fact label="IdP sign-in URL"><code className="text-xs">{c.saml.ssoUrl}</code></Fact>
+                {([["SP entity ID", c.saml.spEntityId], ["ACS URL", c.saml.acsUrl]] as const).map(([label, text]) => text && <Fact key={label} label={label}>
                   <span className="flex min-w-0 items-center gap-2"><code className="min-w-0 text-xs [overflow-wrap:anywhere]">{text}</code>
-                  <Button type="button" variant="outline" size="sm" className={touch} aria-label={`Copy ${label} for ${c.providerId}`} onClick={() => void copy(text!)}><Copy aria-hidden /> Copy</Button></span></Field>)}
-              </> : <Field label="Issuer"><code className="text-xs">{c.issuer}</code></Field>}
-              {c.linkCallbackUrl && <Field label="Redirect URI at your identity provider">
+                  <Button type="button" variant="outline" size="sm" aria-label={`Copy ${label} for ${c.providerId}`} onClick={() => void copy(text!)}><Copy aria-hidden /> Copy</Button></span></Fact>)}
+              </> : <Fact label="Issuer"><code className="text-xs">{c.issuer}</code></Fact>}
+              {c.linkCallbackUrl && <Fact label="Redirect URI at your identity provider">
                 <span className="flex min-w-0 items-center gap-2"><code className="min-w-0 text-xs [overflow-wrap:anywhere]">{c.linkCallbackUrl}</code>
-                <Button type="button" variant="outline" size="sm" className={touch} aria-label={`Copy redirect URI for ${c.providerId}`} onClick={() => void copy(c.linkCallbackUrl!)}><Copy aria-hidden /> Copy</Button></span>
-                <span className="text-xs text-muted-foreground">Register this URL at your identity provider or sign-in and linking fail with redirect_uri_mismatch.</span></Field>}
-              <Field label="Linked accounts">{c.links}</Field>
-              <Field label="Sign-in">{c.domainVerified
+                <Button type="button" variant="outline" size="sm" aria-label={`Copy redirect URI for ${c.providerId}`} onClick={() => void copy(c.linkCallbackUrl!)}><Copy aria-hidden /> Copy</Button></span>
+                <span className="text-xs text-muted-foreground">Register this URL at your identity provider or sign-in and linking fail with redirect_uri_mismatch.</span></Fact>}
+              <Fact label="Linked accounts">{c.links}</Fact>
+              <Fact label="Sign-in">{c.domainVerified
                 ? <span className="text-positive">Open: people at {c.domain} can sign in through this connection.</span>
-                : <span className="text-tone-warning">Closed: nobody can sign in through this connection until the domain is proved.</span>}</Field>
+                : <span className="text-tone-warning">Closed: nobody can sign in through this connection until the domain is proved.</span>}</Fact>
             </dl>
             {c.saml && <div role="group" aria-label={`SP metadata for ${c.providerId}`} className="flex flex-wrap items-center gap-2 px-4 pb-3 text-sm">
               <span className="text-xs text-muted-foreground">Import our SP metadata at your identity provider:</span>
-              {c.samlConfig?.spMetadata?.metadata && <Button type="button" variant="outline" size="sm" className={touch} aria-label={`Copy SP metadata for ${c.providerId}`}
+              {c.samlConfig?.spMetadata?.metadata && <Button type="button" variant="outline" size="sm" aria-label={`Copy SP metadata for ${c.providerId}`}
                 onClick={() => void copy(c.samlConfig!.spMetadata!.metadata!)}><Copy aria-hidden /> Copy SP metadata</Button>}
-              <Button asChild variant="outline" size="sm" className={touch}><a href={url(c.providerId, "/sp-metadata")} download aria-label={`Download SP metadata for ${c.providerId}`}><Download aria-hidden /> Download</a></Button>
+              <Button asChild variant="outline" size="sm"><a href={url(c.providerId, "/sp-metadata")} download aria-label={`Download SP metadata for ${c.providerId}`}><Download aria-hidden /> Download</a></Button>
             </div>}
             {canManage && pending && c.domainVerificationToken && <TxtPanel c={c} />}
             {canManage && <div className="flex flex-wrap items-center gap-2 border-t px-4 py-3">
-              {pending && <ConfirmButton mode="hold" size="sm" variant="outline" className={touch} label="Challenge domain" aria-label={`Challenge domain for ${c.providerId}`}
+              {pending && <ConfirmButton mode="hold" size="sm" variant="outline" label="Challenge domain" aria-label={`Challenge domain for ${c.providerId}`}
                 description="Then confirm with a code."
                 onConfirm={() => act("Challenge domain", `Issue a new TXT record to prove you control ${c.domain}. Any earlier challenge stops working.`, c, "/challenge", { confirm: true }, "Challenge issued. Add the TXT record shown.")} />}
-              {pending && c.domainVerificationToken && <ConfirmButton mode="hold" size="sm" variant="outline" className={touch} label="Verify domain" aria-label={`Verify domain for ${c.providerId}`}
+              {pending && c.domainVerificationToken && <ConfirmButton mode="hold" size="sm" variant="outline" label="Verify domain" aria-label={`Verify domain for ${c.providerId}`}
                 description="Then confirm with a code."
                 onConfirm={() => act("Verify domain", `Look for the TXT record on ${c.domain}. Nobody can sign in through this connection before it is found.`, c, "/verify", {}, "Domain verified")} />}
-              <Button type="button" variant="outline" size="sm" className={touch} aria-label={`Edit ${c.providerId}`} onClick={() => { setNotice(""); setDialog(c) }}>Edit</Button>
-              {org && <ConfirmButton mode="type" size="sm" destructive className={touch} label="Delete" aria-label={`Delete ${c.providerId}`}
+              <Button type="button" variant="outline" size="sm" aria-label={`Edit ${c.providerId}`} onClick={() => { setNotice(""); setDialog(c) }}>Edit</Button>
+              {org && <ConfirmButton mode="type" size="sm" destructive label="Delete" aria-label={`Delete ${c.providerId}`}
                 title={`Delete ${c.providerId}`} confirmText={org.name}
                 description={`This removes the connection and its ${c.links} linked account${c.links === 1 ? "" : "s"}’ links. They stop working for new sign-ins; nobody is signed out and no user is deleted. Accounts that would keep no other way to sign in block the deletion.`}
                 onConfirm={() => act(`Delete ${c.providerId}`, "Confirm with a code to remove this connection and its links.", c, "/delete", { confirm: org.name }, "Connection deleted")} />}

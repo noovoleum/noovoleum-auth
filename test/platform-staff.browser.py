@@ -179,7 +179,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(box).to_have_attribute("aria-describedby", desc.get_attribute("id"))
                 if phone:
                     for label in form.locator("label").all():
-                        assert "pointer-coarse:min-h-11" in (label.get_attribute("class") or ""), ("staff-roles", label.inner_text())
                         assert label.bounding_box()["height"] >= 44, ("staff-roles", label.inner_text(), label.bounding_box())
                 shot("staff-roles")
                 expect(form.get_by_text("Owner and Security can’t be held together while there are two or more owners.", exact=False)).to_be_visible()

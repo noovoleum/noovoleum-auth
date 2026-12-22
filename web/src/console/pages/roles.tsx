@@ -11,7 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
+import { Field, FieldLabel } from "@/components/ui/field"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { isOrgAdmin, PageHeader, useMe } from "../shell"
 import { BUILTIN, appsAtom, ba, ceilingAtom, fromMap, toMap } from "../data"
@@ -38,9 +38,9 @@ export function Roles({ orgId }: { orgId: string }) {
   return (
     <>
       <PageHeader title="Roles" description="Each organisation defines its own roles. Changes reach members within 5 minutes, at their next token refresh."
-        actions={canEdit && !isEmpty && <Button className="pointer-coarse:h-11" onClick={() => setEditing("new")}><Plus aria-hidden /> New role</Button>} />
+        actions={canEdit && !isEmpty && <Button onClick={() => setEditing("new")}><Plus aria-hidden /> New role</Button>} />
       <div className="grid gap-4 xl:grid-cols-2">
-        <Card className="gap-3">
+        <Card>
           <CardHeader><CardTitle>Built-in roles</CardTitle><CardDescription>In every organisation, not editable.</CardDescription></CardHeader>
           <CardContent className="grid gap-2 text-sm">
             <p><span className="font-mono">owner</span> <span className="text-muted-foreground">· everything up to the ceiling</span></p>
@@ -59,14 +59,14 @@ export function Roles({ orgId }: { orgId: string }) {
                 title="No custom roles yet"
                 description="Custom roles bundle app permissions so members receive only the access their work requires."
                 action={canEdit
-                  ? <Button className="pointer-coarse:h-11" onClick={() => setEditing("new")}><Plus aria-hidden />New role</Button>
-                  : <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/orgs/$orgId/ceiling" params={{ orgId }}>View allowed permissions</Link></Button>}
+                  ? <Button onClick={() => setEditing("new")}><Plus aria-hidden />New role</Button>
+                  : <Button asChild variant="outline"><Link to="/orgs/$orgId/ceiling" params={{ orgId }}>View allowed permissions</Link></Button>}
               />
             )
             : roles.data.map((r) => {
                 const perms = fromMap(r.permission ?? {}).filter((p) => !BUILTIN.has(p.split(":")[0]!)).sort()
                 return (
-                  <Card key={r.id} className="gap-3">
+                  <Card key={r.id}>
                     <CardHeader className="flex flex-row items-start justify-between">
                       <div><CardTitle className="font-mono">{r.role}</CardTitle><CardDescription>{r.permission ? `${perms.length} permissions` : "Only members of this organization can see its permissions."}</CardDescription></div>
                       {/* Not while the roles are being read again: the dialog copies this row, and saving writes the whole copy. */}
@@ -115,10 +115,10 @@ function RoleDialog({ orgId, role, apps, allowed, onClose }: {
           <DialogDescription>Pick what this role can do in each app. Locked cells are above this organisation's ceiling.</DialogDescription>
         </DialogHeader>
         {!role && (
-          <div className="grid gap-2">
-            <Label htmlFor="role-name">Name</Label>
+          <Field>
+            <FieldLabel htmlFor="role-name">Name</FieldLabel>
             <Input id="role-name" disabled={busy} value={name} onChange={(e) => setName(e.target.value)} placeholder="site_manager" className="font-mono" autoFocus />
-          </div>
+          </Field>
         )}
         <ScrollArea className="max-h-[55svh] pr-3">
           <PermissionGrid apps={apps} selected={selected} allowed={allowed} readOnly={busy}

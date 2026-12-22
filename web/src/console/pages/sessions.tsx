@@ -5,11 +5,12 @@ import { MonitorSmartphone } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { toast } from "@/components/ui/toast"
 import { useIsMobile } from "@/hooks/use-mobile"
+import { QueryState } from "../components/query-state"
 import { PageHeader, useMe } from "../shell"
 import { ConfirmUserAction } from "./access"
 import { ApiError, json } from "../directory-data"
@@ -62,7 +63,7 @@ function AffectedApps({ row }: { row: SessionRow }) {
 
 function UserName({ row, link }: { row: SessionRow; link: boolean }) {
   return <>
-    {link ? <Link to="/system/users/$id" params={{ id: row.user.id }} className="font-medium underline-offset-4 hover:underline pointer-coarse:inline-flex pointer-coarse:min-h-11 pointer-coarse:items-center">{row.user.name}</Link>
+    {link ? <Link to="/system/users/$id" params={{ id: row.user.id }} className="font-medium underline-offset-4 hover:underline touch:inline-flex touch:min-h-11 touch:items-center">{row.user.name}</Link>
       : <span className="font-medium">{row.user.name}</span>}
     {row.current && <Badge variant="secondary" className="ml-2">This session</Badge>}
   </>
@@ -72,11 +73,11 @@ function EndControl({ row, canRevoke, onEnd }: { row: SessionRow; canRevoke: boo
   if (!canRevoke) return null
   if (row.current) return <span className="text-xs text-muted-foreground">Current session</span>
   if (row.protected_user) return <span className="text-xs text-muted-foreground">Protected user</span>
-  return <Button size="sm" variant="outline" className="pointer-coarse:h-11" onClick={onEnd}>End session</Button>
+  return <Button size="sm" variant="outline" onClick={onEnd}>End session</Button>
 }
 
 function SessionCard({ row, pii, canRevoke, userLink, onEnd }: { row: SessionRow; pii: boolean; canRevoke: boolean; userLink: boolean; onEnd: () => void }) {
-  return <section aria-label={`Session for ${row.user.name}`} className="space-y-3 rounded-lg border bg-card p-4 text-card-foreground shadow-xs">
+  return <section aria-label={`Session for ${row.user.name}`} className="space-y-3 rounded-lg border bg-card p-4">
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div><UserName row={row} link={userLink} /></div>
       <EndControl row={row} canRevoke={canRevoke} onEnd={onEnd} />
@@ -122,7 +123,7 @@ function EndSessionDialog({ initial, close }: { initial: SessionRow; close: () =
   if (query.isError || !row) return <Dialog open onOpenChange={(open) => { if (!open) close() }}><DialogContent>
     <DialogHeader><DialogTitle>End session for {initial.user.name}</DialogTitle><DialogDescription>Could not refresh the affected apps.</DialogDescription></DialogHeader>
     <p role="alert" className="text-sm text-destructive">{query.error instanceof Error ? query.error.message : "Could not refresh the affected apps."}</p>
-    <div className="flex justify-end"><Button variant="outline" onClick={close}>Close</Button></div>
+    <DialogFooter><Button variant="outline" onClick={close}>Close</Button></DialogFooter>
   </DialogContent></Dialog>
   return <ConfirmUserAction
     action={{
@@ -157,9 +158,8 @@ export function SessionsPage() {
       ? "Every live browser session and the OAuth app grants hanging off it, newest first. IP address and user agent are visible because your platform role includes audit PII access."
       : "Every live browser session and the OAuth app grants hanging off it, newest first. IP address and user agent are withheld unless your platform role includes audit PII access."} />
     {ending && <EndSessionDialog initial={ending} close={() => setEnding(undefined)} />}
-    {query.isPending ? <Card className="p-4 text-sm text-muted-foreground">Loading sessions…</Card>
-      : query.isError ? <Card className="p-4 text-sm text-destructive">{query.error.message}</Card>
-      : !rows.length ? <EmptyState
+    <QueryState pending={query.isPending} pendingLabel="Loading sessions" error={query.error} errorTitle="Could not load sessions" onRetry={() => void query.refetch()} retrying={query.isFetching}>
+      {!rows.length ? <EmptyState
         tone={after ? "no-results" : "empty"}
         icon={MonitorSmartphone}
         title={after ? "No more live sessions" : "No live sessions"}
@@ -167,38 +167,39 @@ export function SessionsPage() {
           ? "No active sessions remain on this page — return to the first page to review live sign-ins."
           : "Active browser sessions and their OAuth app grants will appear here once people sign in."}
         action={after
-          ? <Button variant="outline" className="pointer-coarse:h-11" onClick={() => setAfter("")}>First page</Button>
-          : <Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
+          ? <Button variant="outline" onClick={() => setAfter("")}>First page</Button>
+          : <Button variant="outline" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
       />
       : mobile ? <div className="space-y-3">
         {rows.map((row) => <SessionCard key={row.id} row={row} pii={pii} canRevoke={!!me.sessionRevoke} userLink={!!me.userRead} onEnd={() => setEnding(row)} />)}
-      </div> : <Card className="py-0">
+      </div> : <Card className="overflow-hidden py-0">
         <Table className="table-fixed">
           <TableHeader><TableRow>
-            <TableHead className="w-[14%] pl-4">User</TableHead>
+            <TableHead className="w-[14%]">User</TableHead>
             <TableHead className="w-[13%]">Started</TableHead>
             <TableHead className="w-[14%]">Expires</TableHead>
-            <TableHead className="w-[22%]">Apps</TableHead>
+            <TableHead className="w-[20%]">Apps</TableHead>
             {pii && <TableHead className="w-[10%]">IP address</TableHead>}
-            {pii && <TableHead className="w-[15%]">User agent</TableHead>}
-            {me.sessionRevoke && <TableHead className="w-[12%] pr-4 text-right">Action</TableHead>}
+            {pii && <TableHead className="w-[14%]">User agent</TableHead>}
+            {me.sessionRevoke && <TableHead className="w-[15%] text-right">Action</TableHead>}
           </TableRow></TableHeader>
           <TableBody>
             {rows.map((row) => <TableRow key={row.id}>
-              <TableCell className="pl-4 whitespace-normal [overflow-wrap:anywhere]"><UserName row={row} link={!!me.userRead} /></TableCell>
+              <TableCell className="whitespace-normal [overflow-wrap:anywhere]"><UserName row={row} link={!!me.userRead} /></TableCell>
               <TableCell className="whitespace-normal text-xs text-muted-foreground tabular-nums">{date(row.created_at)}</TableCell>
               <TableCell className="whitespace-normal text-xs tabular-nums"><span className="block">{date(row.expires_at)}</span><span className="text-muted-foreground">{left(row.expires_at)}</span></TableCell>
               <TableCell className="whitespace-normal"><Apps apps={row.apps} /></TableCell>
               {pii && <TableCell className="whitespace-normal font-mono text-xs [overflow-wrap:anywhere]">{row.ip_address ?? <span className="text-muted-foreground">not recorded</span>}</TableCell>}
-              {pii && <TableCell className="whitespace-normal font-mono text-xs [overflow-wrap:anywhere]">{row.user_agent ?? <span className="text-muted-foreground">not recorded</span>}</TableCell>}
-              {me.sessionRevoke && <TableCell className="pr-4 text-right"><EndControl row={row} canRevoke onEnd={() => setEnding(row)} /></TableCell>}
+              {pii && <TableCell className="whitespace-normal font-mono text-xs [overflow-wrap:anywhere]">{row.user_agent ? <details className="group"><summary className="line-clamp-2 cursor-pointer group-open:line-clamp-none">{row.user_agent}</summary></details> : <span className="text-muted-foreground">not recorded</span>}</TableCell>}
+              {me.sessionRevoke && <TableCell className="text-right"><EndControl row={row} canRevoke onEnd={() => setEnding(row)} /></TableCell>}
             </TableRow>)}
           </TableBody>
         </Table>
       </Card>}
-    <div className="flex gap-2">
-      {after && !(query.isSuccess && !rows.length) && <Button variant="outline" className="pointer-coarse:h-11" onClick={() => setAfter("")}>First page</Button>}
-      {query.data?.next && <Button variant="outline" className="pointer-coarse:h-11" onClick={() => setAfter(query.data!.next!)}>Next page</Button>}
+    </QueryState>
+    <div className="flex gap-2 empty:hidden">
+      {after && !(query.isSuccess && !rows.length) && <Button variant="outline" onClick={() => setAfter("")}>First page</Button>}
+      {query.data?.next && <Button variant="outline" onClick={() => setAfter(query.data!.next!)}>Next page</Button>}
     </div>
   </>
 }

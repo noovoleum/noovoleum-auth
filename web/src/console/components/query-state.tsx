@@ -39,7 +39,7 @@ export function QueryState({
 }) {
   if (pending) {
     return (
-      <div className={cn("space-y-3 rounded-lg border bg-card p-4", className)} aria-label={pendingLabel}>
+      <div role="status" className={cn("space-y-3 rounded-lg border bg-card p-4", className)} aria-label={pendingLabel}>
         {Array.from({ length: rows }, (_, i) => (
           <div key={i} className="flex items-center gap-3">
             <Skeleton className="size-8 rounded-full" />
@@ -60,7 +60,7 @@ export function QueryState({
         <AlertTitle>{errorTitle}</AlertTitle>
         <AlertDescription className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <span>{error.message || "The request failed."}</span>
-          <Button size="sm" variant="outline" className="pointer-coarse:h-11" onClick={onRetry} disabled={retrying}>
+          <Button size="sm" variant="outline" onClick={onRetry} disabled={retrying}>
             {retrying ? <RefreshCw className="size-3.5 animate-spin" /> : null}
             Retry
           </Button>

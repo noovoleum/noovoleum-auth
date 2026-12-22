@@ -10,7 +10,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { toast } from "@/components/ui/toast"
 import { SettingsLayout, type SettingsSectionDef } from "../components/settings-layout"
 import { QueryState } from "../components/query-state"
-import { PageHeader, useMe } from "../shell"
+import { cn } from "@/lib/utils"
+import { columnHeadClass } from "@/components/ui/table"
+import { PageHeader, SectionHeader, useMe } from "../shell"
 import { json } from "../directory-data"
 import { ConfirmUserAction } from "./access"
 import { SecuritySection } from "./system-settings"
@@ -106,7 +108,7 @@ function when(value: string | null | undefined) {
 }
 
 function Fact({ label, value, source }: { label: string; value: ReactNode; source: string }) {
-  return <div className="grid gap-1 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]">
+  return <div className="grid gap-1 px-4 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]">
     <dt className="font-medium">{label}<span className="block text-xs font-normal text-muted-foreground">{source}</span></dt>
     <dd className="text-muted-foreground [overflow-wrap:anywhere]">{value}</dd>
   </div>
@@ -123,10 +125,7 @@ function KeysSection() {
   // While a background refresh runs, retained data may be out of date: claim no eligibility until it settles.
   const refreshing = query.isFetching || query.isPaused
   return <section className="space-y-3">
-    <div>
-      <h2 className="text-[17px] font-semibold">Signing keys &amp; build</h2>
-      <p className="text-sm text-muted-foreground">The running build of this identity provider and the keys that sign its tokens.</p>
-    </div>
+    <SectionHeader title={<>Signing keys &amp; build</>} description="The running build of this identity provider and the keys that sign its tokens." />
     <QueryState
       pending={query.isPending}
       pendingLabel="Loading system state"
@@ -135,33 +134,27 @@ function KeysSection() {
       onRetry={() => void query.refetch()}
     >
       {query.data && <>
-        <section className="space-y-3">
-          <div>
-            <h3 className="text-[15px] font-semibold">Build and schema</h3>
-            <p className="text-sm text-muted-foreground">Values come from the running process environment and the database. A missing value reads Unknown.</p>
-          </div>
-          <dl className="divide-y border-y text-sm">
+        <section className="space-y-3 pt-2">
+          <SectionHeader level={3} title="Build and schema" description="Values come from the running process environment and the database. A missing value reads Unknown." />
+          <dl className="divide-y rounded-lg border bg-card text-sm">
             <Fact label="Image SHA" source="IMAGE_SHA, GIT_SHA or SOURCE_SHA environment" value={query.data.image_sha ? <code>{query.data.image_sha}</code> : unknown(null)} />
             <Fact label="Migration version" source="noov_schema_version table" value={unknown(query.data.migration_version)} />
             <Fact label="Checked" source="database clock" value={when(query.data.checked_at)} />
           </dl>
         </section>
         <section className="space-y-3">
-          <div>
-            <h3 className="text-[15px] font-semibold">Signing keys</h3>
-            <p className="text-sm text-muted-foreground">Public metadata from the signing_key and signing_key_rsa tables. Private key material never leaves the server. A new key is published at once but cannot sign until its not-before time.</p>
-            {refreshing && <p role="status" className="text-sm text-muted-foreground">Refreshing… eligibility shows once the current read settles.</p>}
-            <p className="text-sm text-muted-foreground">Requests wait here until an operator runs <code className="whitespace-nowrap">cli key rotate --requests</code>.</p>
-            {me.systemManage && <div className="flex flex-wrap items-center gap-2">
-              <Select value={requestAlg} onValueChange={(value) => setRequestAlg(value as "ES256" | "RS256")}>
-                <SelectTrigger aria-label="Requested algorithm"><SelectValue /></SelectTrigger>
-                <SelectContent><SelectItem value="ES256">ES256</SelectItem><SelectItem value="RS256">RS256</SelectItem></SelectContent>
-              </Select>
-              <Button className="pointer-coarse:h-11" onClick={() => setRequesting(requestAlg)}>Request rotation</Button>
-            </div>}
-          </div>
-          {query.data.keys.length ? <Card className="gap-0 py-0">
-            <div className="hidden grid-cols-[4rem_minmax(8rem,1fr)_8rem_4rem_11rem] gap-3 border-b px-4 py-2 text-xs font-medium text-muted-foreground xl:grid">
+          <SectionHeader level={3} title="Signing keys" description="Public metadata from the signing_key and signing_key_rsa tables. Private key material never leaves the server. A new key is published at once but cannot sign until its not-before time." />
+          {refreshing && <p role="status" className="text-sm text-muted-foreground">Refreshing… eligibility shows once the current read settles.</p>}
+          <p className="text-sm text-muted-foreground">Requests wait here until an operator runs <code className="whitespace-nowrap">cli key rotate --requests</code>.</p>
+          {me.systemManage && <div className="flex flex-wrap items-center gap-2">
+            <Select value={requestAlg} onValueChange={(value) => setRequestAlg(value as "ES256" | "RS256")}>
+              <SelectTrigger aria-label="Requested algorithm"><SelectValue /></SelectTrigger>
+              <SelectContent><SelectItem value="ES256">ES256</SelectItem><SelectItem value="RS256">RS256</SelectItem></SelectContent>
+            </Select>
+            <Button onClick={() => setRequesting(requestAlg)}>Request rotation</Button>
+          </div>}
+          {query.data.keys.length ? <Card className="gap-0 overflow-hidden py-0">
+            <div className={cn(columnHeadClass, "hidden grid-cols-[4rem_minmax(8rem,1fr)_8rem_4rem_11rem] items-center gap-3 border-b px-4 xl:grid")}>
               <span>Algorithm</span><span>Key ID</span><span>Not before</span><span>Age</span><span>Eligibility</span>
             </div>
             <ul aria-label="Signing keys" className="divide-y">
@@ -172,20 +165,18 @@ function KeysSection() {
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Age</span><span className="text-xs text-muted-foreground">{age(key.age_seconds)}</span></div>
                 <div className="min-w-0"><span className="mb-0.5 block text-xs font-medium text-muted-foreground xl:hidden">Eligibility</span>{refreshing ? <span className="text-muted-foreground">Checking…</span> : key.eligible === true ? <Badge variant="secondary">Eligible now</Badge> : key.eligible === false ? <Badge variant="outline">Published · not eligible yet</Badge> : unknown(null)}</div>
               </li>)}
-            </ul>          </Card> : <EmptyState
+            </ul>
+          </Card> : <EmptyState
             headingLevel={3}
             icon={KeyRound}
             title="No signing keys stored"
             description="Tokens cannot be signed until a platform operator provisions a signing key."
-            action={<Button variant="outline" className="pointer-coarse:h-11" disabled={refreshing} onClick={() => void query.refetch()}>{refreshing ? "Refreshing…" : "Refresh"}</Button>}
+            action={<Button variant="outline" disabled={refreshing} onClick={() => void query.refetch()}>{refreshing ? "Refreshing…" : "Refresh"}</Button>}
           />}
           <section aria-labelledby="rotation-requests" className="space-y-3">
-            <div>
-              <h3 id="rotation-requests" className="text-[15px] font-semibold">Rotation requests</h3>
-              <p className="text-sm text-muted-foreground">Newest console requests first. Pending rows have not yet been processed by the operator CLI.</p>
-            </div>
-            <Card className="gap-0 py-0">
-              <div className="hidden grid-cols-[5rem_4rem_minmax(8rem,1fr)_8rem_minmax(8rem,1fr)] gap-3 border-b px-4 py-2 text-xs font-medium text-muted-foreground xl:grid">
+            <SectionHeader level={3} id="rotation-requests" title="Rotation requests" description="Newest console requests first. Pending rows have not yet been processed by the operator CLI." />
+            <Card className="gap-0 overflow-hidden py-0">
+              <div className={cn(columnHeadClass, "hidden grid-cols-[5rem_4rem_minmax(8rem,1fr)_8rem_minmax(8rem,1fr)] items-center gap-3 border-b px-4 xl:grid")}>
                 <span>State</span><span>Algorithm</span><span>Requester</span><span>Requested</span><span>Result</span>
               </div>
               <ul aria-label="Rotation requests" className="divide-y">

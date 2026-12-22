@@ -35,7 +35,7 @@ export function DataTable<TFeatures extends TableFeatures, TData extends RowData
 }) {
   const rows = table.getRowModel().rows
   return (
-    <div className={cn("overflow-hidden rounded-md border bg-card", className)}>
+    <div className={cn("overflow-hidden rounded-lg border bg-card", className)}>
       {rows.length === 0 && empty != null ? (
         <>{empty}</>
       ) : (

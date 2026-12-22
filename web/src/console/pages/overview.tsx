@@ -4,7 +4,8 @@ import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import { Boxes, Building2, ChartLine, Check, Fingerprint, KeyRound, Minus, Radio, ShieldHalf, Truck, Users, UsersRound, type LucideIcon } from "lucide-react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { PageHeader, useMe } from "../shell"
+import { cn } from "@/lib/utils"
+import { PageHeader, SectionHeader, useMe } from "../shell"
 import { appsAtom, ceilingAtom, splitPermission } from "../data"
 import { directoryDetailQuery, orgMembersQuery, orgRolesQuery, rolesSource } from "../directory-data"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -41,38 +42,37 @@ export function Overview({ orgId }: { orgId: string }) {
       <PageHeader title={(org ?? detail.data!).name} description={org
         ? <>Your role here is <span className="rounded-md border px-1.5 py-0.5 font-mono text-xs text-foreground">{org.role}</span></>
         : "Operator view. You are not a member of this organization."} />
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Stat icon={Users} label="Members" value={memberCount} to="members" orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">Manage members →</p>} />
         <Stat icon={KeyRound} label="Custom roles" value={roleCount} to={source ? "roles" : undefined} orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">{source ? "plus owner, admin, member" : "Your access doesn’t include these."}</p>} />
         <Stat icon={ShieldHalf} label="Ceiling" value={measured ? `${pct}%` : "–"} to="ceiling" orgId={orgId}
           foot={measured && <div className="mt-3"><div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary" style={{ width: `${pct}%` }} /></div><p className="mt-1.5 text-xs text-muted-foreground">{allowed} of {total} allowed</p></div>} />
         {org && <Stat icon={Fingerprint} label="Your permissions" value={org.permissions.length} foot={<p className="mt-1 text-xs text-muted-foreground">across {new Set(org.permissions.map((p) => p.split(":")[0])).size} apps</p>} />}
       </div>
-      {org && <div>
-        <h2 className="mb-1 text-base font-semibold">Your access by app</h2>
-        <p className="mb-4 text-sm text-muted-foreground">What each app receives in your sign-in token.</p>
+      {org && <section className="mt-2 space-y-3">
+        <SectionHeader title="Your access by app" description="What each app receives in your sign-in token." />
         <div className="grid gap-4 md:grid-cols-2">
           {appList.map((a) => {
             const Icon = APP_ICON[a.app] ?? Boxes
             const have = a.permissions.filter((p) => mine.has(p)).length
             return (
-              <Card key={a.app} className="gap-4 py-5">
-                <CardHeader className="flex flex-row items-center gap-3 px-5">
+              <Card key={a.app}>
+                <CardHeader className="flex flex-row items-center gap-3">
                   <span className="grid size-9 place-items-center rounded-lg border bg-muted/50"><Icon className="size-4" /></span>
                   <div className="flex-1">
                     <CardTitle className="capitalize">{a.app}</CardTitle>
                     <CardDescription className="text-xs tabular-nums">{have} of {a.permissions.length} granted</CardDescription>
                   </div>
                 </CardHeader>
-                <CardContent className="px-5">
-                  <ul className="grid gap-x-4 gap-y-1.5 pl-12 text-sm sm:grid-cols-2">
+                <CardContent>
+                  <ul className="grid gap-x-3 gap-y-1.5 font-mono text-xs sm:grid-cols-2">
                     {a.permissions.map((p) => {
                       const [res, act] = splitPermission(p)
                       const on = mine.has(p)
                       return (
-                        <li key={p} className={on ? "flex items-center gap-2" : "flex items-center gap-2 text-muted-foreground"}>
-                          {on ? <Check className="size-3.5 text-positive" /> : <Minus className="size-3.5" />}
-                          <span className={on ? "font-mono text-[13px]" : "font-mono text-[13px] line-through decoration-muted-foreground/40"}>{res.slice(a.app.length + 1)}.{act}</span>
+                        <li key={p} className={on ? "flex items-start gap-1.5" : "flex items-start gap-1.5 text-muted-foreground"}>
+                          {on ? <Check className="mt-0.5 size-3 shrink-0 text-positive" /> : <Minus className="mt-0.5 size-3 shrink-0" />}
+                          <span className={cn("min-w-0 [overflow-wrap:anywhere]", !on && "line-through decoration-muted-foreground/40")}>{res.slice(a.app.length + 1)}.<wbr />{act}</span>
                         </li>
                       )
                     })}
@@ -82,15 +82,15 @@ export function Overview({ orgId }: { orgId: string }) {
             )
           })}
         </div>
-      </div>}
+      </section>}
     </>
   )
 }
 
 function Stat({ icon: Icon, label, value, foot, to, orgId }: { icon: LucideIcon; label: string; value: string | number; foot?: React.ReactNode; to?: "members" | "roles" | "ceiling"; orgId?: string }) {
   const body = (
-    <Card className="h-full gap-0 py-5 transition-colors hover:bg-muted/40">
-      <CardContent className="px-5">
+    <Card className={cn("h-full gap-0", to && "transition-colors hover:bg-muted/40")}>
+      <CardContent>
         <div className="flex items-center justify-between text-sm text-muted-foreground">{label}<Icon className="size-4" /></div>
         <div className="mt-2 text-3xl font-semibold tracking-tight tabular-nums">{value}</div>
         {foot}

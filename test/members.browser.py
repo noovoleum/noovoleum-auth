@@ -212,7 +212,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fixture("**/v1/me/apps/overview", [])
             fixture("**/v1/meta", {"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
             fixture("**/v1/setup", {"code": "not_found"}, 404)
-            fixture("**/v1/apps", [])
+            fixture("**/v1/apps", [{"app": "warden", "audience": "https://warden.example", "updatedAt": "2026-11-20T00:00:00Z", "permissions": ["warden:device:commissioning", "warden:device:decommission"]}])
             fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": []})
             fixture("**/v1/engine/orgs?*", {"items": [], "next": None})
             page.route("**/v1/me", me)
@@ -377,6 +377,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             visit("/orgs/nusantara/roles")
             page.get_by_role("button", name="Edit", exact=True).click()
             expect(page.get_by_role("dialog", name="Edit dispatcher")).to_be_visible()
+            # Long action names wrap inside their own column.
+            heads = page.evaluate("""() => [...document.querySelectorAll('[role=dialog] span')].filter(e => ['commissioning', 'decommission'].includes(e.textContent)).map(e => {
+                const text = document.createRange(); text.selectNodeContents(e); const box = text.getBoundingClientRect(); return [box.left, box.right] }).sort((a, b) => a[0] - b[0])""")
+            assert len(heads) == 2 and heads[0][1] <= heads[1][0], f"permission columns overlap: {heads}"
             page.go_back()
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             expect(page.get_by_role("dialog")).to_have_count(0)
@@ -631,6 +635,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             rosters["nusantara"][:] = deepcopy(NUSANTARA)
             custom_roles.clear()
+            fixture("**/v1/apps", [])
             sign_in_as("raisal")
             page.goto(origin + "/orgs/nusantara/roles")
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()

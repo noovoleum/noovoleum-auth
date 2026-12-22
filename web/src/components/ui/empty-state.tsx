@@ -48,4 +48,9 @@ function EmptyState({
   )
 }
 
-export { EmptyState, type EmptyStateProps }
+/** One line for a list inside a page section that has nothing in it yet. A whole empty page uses EmptyState. */
+function EmptyRow({ className, ...props }: React.ComponentProps<"p">) {
+  return <p className={cn("rounded-lg border border-dashed bg-card/40 px-4 py-6 text-center text-sm text-muted-foreground", className)} {...props} />
+}
+
+export { EmptyRow, EmptyState, type EmptyStateProps }
