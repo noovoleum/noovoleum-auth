@@ -1,5 +1,5 @@
 // Traces to Maple over the standard OpenTelemetry environment (effect/observability, OTLP/JSON). No new dependency.
-import { FetchHttpClient, HttpMiddleware } from "effect/http"
+import { FetchHttpClient, HttpMiddleware, UrlParams } from "effect/http"
 import { OtlpSerialization, OtlpTracer } from "effect/observability"
 import { Layer } from "effect"
 
@@ -21,3 +21,9 @@ export const Telemetry = OtlpTracer.layerFromConfig({
 const idLike = /^(\d+|[0-9a-f]{8}-[0-9a-f]{27,}|[0-9a-f]{24,}|[A-Za-z0-9_-]{20,})$/
 export const SpanNames = Layer.succeed(HttpMiddleware.SpanNameGenerator, (request) =>
   `${request.method} ${new URL(request.url, "http://span").pathname.split("/").map((s) => (idLike.test(s) ? ":id" : s)).join("/")}`)
+
+// Every server span carries url.full and url.query, and Effect's default redaction covers only AWS/Google signing names. This IdP puts
+// credentials in the query (authorization codes and states on the OAuth and link callbacks, Better Auth's verification and reset tokens),
+// so every query value is redacted on spans, errors and Effect logs; the route (url.path, http.route) is what Maple needs.
+// ponytail: redacts harmless values too (client_id, audience); name the few worth keeping if a route ever needs them.
+export const RedactedQuery = Layer.succeed(UrlParams.CurrentRedactedNames, [/./])

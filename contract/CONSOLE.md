@@ -293,7 +293,9 @@ Auth, oauth-provider or `/v1` route has no mapping.
   10-minute rule first). One alert per sink per 10 minutes while the condition holds.
 - **Request traces (Maple):** one Server span per HTTP request, named `<METHOD> <path>` with id-like
   path segments folded to `:id` (the router adds `http.route`), with `http.*` semantic attributes,
-  W3C `traceparent` honoured and 5xx marked Error. Exported as OTLP/JSON over the standard
+  W3C `traceparent` honoured and 5xx marked Error. Query values are redacted on every
+  span (the IdP carries authorization codes, states and verification tokens there); no
+  request or response headers are recorded. Exported as OTLP/JSON over the standard
   OpenTelemetry environment (`OTEL_EXPORTER_OTLP_ENDPOINT` plus `OTEL_TRACES_EXPORTER=otlp`, the
   cluster collector's :4318); with either unset no span is created and nothing leaves the process.
   The resource is the Deployment name and the image's source SHA. Logs stay on stdout; no metrics

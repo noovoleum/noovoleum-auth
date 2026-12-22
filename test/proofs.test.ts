@@ -15601,7 +15601,7 @@ describe("maple wiring: OTLP traces from the shipping runtime reach the collecto
     } })
     const collectorUrl = `http://127.0.0.1:${(collector as any).port}`
     const otelPort = await freePort()
-    const traceId = randomBytes(16).toString("hex"), parentId = randomBytes(8).toString("hex")
+    const traceId = randomBytes(16).toString("hex"), parentId = randomBytes(8).toString("hex"), querySecret = randomBytes(8).toString("hex")
     let traced: ReturnType<typeof Bun.spawn> | undefined
     try {
       // The deployed runtime, configured exactly as the chart configures it; the export interval is shortened only for the proof.
@@ -15612,6 +15612,7 @@ describe("maple wiring: OTLP traces from the shipping runtime reach the collecto
       await waitHealthy(base, "traced server", traced, { every: 250 })
       expect((await fetch(`${base}/v1/me`, { headers: json(0) })).status).toBe(401)
       expect((await fetch(`${base}/v1/orgs/${randomUUID()}`)).status).toBe(401)
+      expect((await fetch(`${base}/healthz?token=${querySecret}&state=s1&client_id=c1`)).status).toBe(200)
       expect((await fetch(`${base}/healthz`, { headers: { traceparent: `00-${traceId}-${parentId}-01` } })).status).toBe(200)
 
       const spansOf = () => requests.flatMap((r) => ((r.body?.resourceSpans ?? []) as any[]).flatMap((rs) => ((rs.scopeSpans ?? []) as any[]).flatMap((ss) => ss.spans as any[])))
@@ -15643,6 +15644,12 @@ describe("maple wiring: OTLP traces from the shipping runtime reach the collecto
       const org = named("GET /v1/orgs/:id")
       expect(org).toHaveLength(1)
       expect(attrs(org[0]!)["http.route"]).toEqual({ stringValue: "/v1/orgs/:id" })
+
+      // Query values never leave the process (the IdP carries authorization codes, states and verification tokens there).
+      const queried = named("GET /healthz").find((span) => attrs(span)["url.query"] !== undefined)!
+      expect(attrs(queried)["url.query"]).toEqual({ stringValue: "token=REDACTED&state=REDACTED&client_id=REDACTED" })
+      expect(attrs(queried)["url.full"]).toEqual({ stringValue: expect.stringMatching(/\/healthz\?token=REDACTED&state=REDACTED&client_id=REDACTED$/) })
+      expect(JSON.stringify(requests)).not.toContain(querySecret)
 
       // An inbound traceparent parents the server span, so a caller's trace continues into this service.
       expect(named("GET /healthz").find((s) => s.traceId === traceId)?.parentSpanId).toBe(parentId)

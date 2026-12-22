@@ -26,7 +26,7 @@ import { startRegistryRefresh } from "./registry.ts"
 import { startOutboxWorker } from "./outbox.ts"
 import { trySamlLinkAcs } from "./sso.ts"
 import { startDetectionWorker } from "./detections.ts"
-import { SpanNames, Telemetry } from "./telemetry.ts"
+import { RedactedQuery, SpanNames, Telemetry } from "./telemetry.ts"
 import { startElevationWorker } from "./elevation-requests.ts"
 import { createHash } from "node:crypto"
 import { bootstrapEmail, checkOwnerInvite, createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
@@ -808,4 +808,4 @@ const boot = Effect.promise(async () => {
 })
 
 const Servers = bootstrapEmail || setupPort === 0 ? Main : Layer.merge(Main, PrivateSetup)
-boot.pipe(Effect.andThen(Layer.launch(Layer.provide(Servers, Telemetry))), NodeRuntime.runMain)
+boot.pipe(Effect.andThen(Layer.launch(Layer.provide(Servers, Layer.merge(Telemetry, RedactedQuery)))), NodeRuntime.runMain)
