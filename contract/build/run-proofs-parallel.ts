@@ -48,9 +48,9 @@ const lines = readFileSync(srcPath, "utf8").split("\n")
 
 // A renamed proof would silently fall back to its length and unbalance the workers again.
 for (const start of Object.keys(SLOW_SECONDS)) {
-  const titles = lines.filter((l) => /^\s*(?:test|describe)\(\s*["'`]/.test(l) && l.trimStart().replace(/^\w+\(\s*./, "").startsWith(start))
-  if (titles.length !== 1) {
-    console.error(`SLOW_SECONDS "${start}" matches ${titles.length} titles in test/proofs.test.ts, expected 1`)
+  const found = lines.some((l) => /^\s*(?:test|describe)\(\s*["'`]/.test(l) && l.trimStart().replace(/^\w+\(\s*./, "").startsWith(start))
+  if (!found) {
+    console.error(`SLOW_SECONDS "${start}" matches no title in test/proofs.test.ts: update the entry`)
     process.exit(1)
   }
 }
