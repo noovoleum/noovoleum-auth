@@ -274,7 +274,9 @@ Auth, oauth-provider or `/v1` route has no mapping.
   log batches to `<OTLP_ENDPOINT>/v1/logs`; `OTLP_ENDPOINT` is the collector's absolute http(s) base
   URL (no credentials, query or fragment) and `OTLP_HEADERS` is an optional comma-separated
   `name=value` list for collector authorization or tenancy headers. Header values are secrets and are
-  never logged or written to audit detail. `stdout` acknowledges a batch only after the local stream
+  never logged or written to audit detail. Every delivered record carries `audit=true`, so a
+  collector's audit-retention clause (Maple's D5 filter) keeps it at INFO, and its resource
+  `service.name` is the Deployment name, which the collector also derives for the pod's stdout logs. `stdout` acknowledges a batch only after the local stream
   write completes. OTLP partial or permanent rejections persist a hold row until an operator runs
   `cli audit sink-reconciled <sink> <epoch> <first-seq> <last-seq>`, which writes the audited
   `sink.reconciled` event and reconciles the hold in the same transaction; the held batch is never
@@ -289,6 +291,13 @@ Auth, oauth-provider or `/v1` route has no mapping.
   row the sink has not acknowledged is over 10 minutes old, or when the unacknowledged range's estimated on-disk size
   reaches 1 GiB, half of APPROVALS §8.3's 2 GiB hot-spool budget (the budget's age half, 3.5 days, always meets the
   10-minute rule first). One alert per sink per 10 minutes while the condition holds.
+- **Request traces (Maple):** one Server span per HTTP request, named `<METHOD> <path>` with id-like
+  path segments folded to `:id` (the router adds `http.route`), with `http.*` semantic attributes,
+  W3C `traceparent` honoured and 5xx marked Error. Exported as OTLP/JSON over the standard
+  OpenTelemetry environment (`OTEL_EXPORTER_OTLP_ENDPOINT` plus `OTEL_TRACES_EXPORTER=otlp`, the
+  cluster collector's :4318); with either unset no span is created and nothing leaves the process.
+  The resource is the Deployment name and the image's source SHA. Logs stay on stdout; no metrics
+  are exported.
 - **Retention (`APPROVALS.md` §8.3):** 400 days in the database for audit evidence, with monthly NDJSON
   archives to R2 (object lock, 5 years), checksum-verified before purge. In addition, an hourly archiver
   writes newly sequenced `event_outbox` rows to R2 (object lock) and verifies readback; hot outbox spool

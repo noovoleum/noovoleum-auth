@@ -1,0 +1,23 @@
+// Traces to Maple over the standard OpenTelemetry environment (effect/observability, OTLP/JSON). No new dependency.
+import { FetchHttpClient, HttpMiddleware } from "effect/http"
+import { OtlpSerialization, OtlpTracer } from "effect/observability"
+import { Layer } from "effect"
+
+/** The k8s Deployment name. Maple derives the same service.name for this pod's stdout logs, so logs, audit records and traces read as one service. */
+export const SERVICE_NAME = process.env.OTEL_SERVICE_NAME ?? "noovoleum-auth-auth"
+export const SERVICE_VERSION = process.env.OTEL_SERVICE_VERSION ?? process.env.SOURCE_SHA ?? "dev"
+
+/**
+ * Traces only: Maple reads latency and errors from spans, the app has no Effect metrics to export, and its own logs go to stdout.
+ * Needs `OTEL_TRACES_EXPORTER=otlp` beside `OTEL_EXPORTER_OTLP_ENDPOINT` (the cluster collector's :4318). With either unset the native
+ * tracer stays and no span is created; a malformed endpoint fails the boot rather than running unobserved.
+ */
+export const Telemetry = OtlpTracer.layerFromConfig({
+  resource: { serviceName: SERVICE_NAME, serviceVersion: SERVICE_VERSION },
+}).pipe(Layer.provide(OtlpSerialization.layerJson), Layer.provide(FetchHttpClient.layer))
+
+// Maple lists operations by span name; Effect's default is the bare method. The route pattern exists only after routing (the router
+// records it as http.route), so "<METHOD> <path>" with id-like segments folded to :id keeps the operation list small.
+const idLike = /^(\d+|[0-9a-f]{8}-[0-9a-f]{27,}|[0-9a-f]{24,}|[A-Za-z0-9_-]{20,})$/
+export const SpanNames = Layer.succeed(HttpMiddleware.SpanNameGenerator, (request) =>
+  `${request.method} ${new URL(request.url, "http://span").pathname.split("/").map((s) => (idLike.test(s) ? ":id" : s)).join("/")}`)
