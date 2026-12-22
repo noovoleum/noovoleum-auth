@@ -5164,6 +5164,8 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
         gone.abort()
       } finally { await gate.drop() }
       await request.catch(() => {}) // observed: the request the browser made answers nothing
+      // The lock goes in its own statement after the commit, so the written row can be visible while it is still held.
+      for (let left = 0; left < 250 && (await enrolLocks(id)).length; left++) await Bun.sleep(20)
     }
     // Refused whole: the browser leaves while its counted miss waits to be written. The count is written; the setup, its
     // code and the session stay; the account is free again.
@@ -7890,6 +7892,13 @@ describe("F1B org members", () => {
     expect(await outcome(await del(owner, other, otherOwnerMember))).toEqual([403, "forbidden"])
 
     const admin = await signIn(host, devi)
+    // /v1/me carries the rule these routes apply, so the console can offer no change they would refuse.
+    const eligible = async () => ((await (await req(host, "/v1/me", { jar: admin })).json()) as { orgs: { id: string; eligible?: boolean }[] }).orgs.find((o) => o.id === own)?.eligible
+    expect(await eligible()).toBe(true)
+    await qa(`update organization set status='suspended' where id=$1`, [own])
+    try {
+      expect([await eligible(), await outcome(await post(admin, own, { email: budi, role: "member" }))]).toEqual([false, [403, "forbidden"]])
+    } finally { await qa(`update organization set status='active' where id=$1`, [own]) }
     expect((await post(admin, own, { email: budi, role: "member" })).status).toBe(201)
     const budiMember = (await memberId(own, budiId))!
     expect(await outcome(await del(admin, own, budiMember, "https://evil.test"))).toEqual([403, "invalid_origin"])

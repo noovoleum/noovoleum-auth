@@ -274,7 +274,7 @@ export function ToggleGroupPage() {
         <Spec level="atom" title="Sizes × variants">
           <div className="space-y-3">
             {(["sm", "default", "lg"] as const).map((size) => (
-              <div key={size} className="grid grid-cols-[3.5rem_9rem_1fr] items-center gap-3">
+              <div key={size} className="grid grid-cols-[3.5rem_1fr] items-center gap-3 sm:grid-cols-[3.5rem_9rem_1fr] max-sm:[&>:last-child]:col-start-2">
                 <span className="font-mono text-[11px] text-muted-foreground">{size}</span>
                 <ToggleGroup type="multiple" size={size} defaultValue={["b"]} aria-label={`Format ${size}`}>
                   <ToggleGroupItem value="b" aria-label="Bold"><Bold /></ToggleGroupItem>
@@ -810,7 +810,7 @@ function PaletteDialog() {
   return (
     <>
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" className="w-80 justify-start gap-2 text-muted-foreground" onClick={() => setOpen(true)}>
+        <Button variant="outline" className="w-80 max-w-full justify-start gap-2 text-muted-foreground" onClick={() => setOpen(true)}>
           <Search className="size-4" /> Search or jump to…
           <span className="ml-auto flex gap-0.5"><Kbd>⌘</Kbd><Kbd>J</Kbd></span>
         </Button>
