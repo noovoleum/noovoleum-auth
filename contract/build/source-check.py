@@ -46,10 +46,11 @@ def check_workflows(ci, dev, prod):
     assert sorted(re.findall(r'"([a-z-]+)"', lists.group(1))) == sorted(required - {'step-up'}), 'the pull request shard list must hold every named shard but step-up, and rest, once each'
     rest = re.search(r"\|\| '(\^\(\?![^']+)' \}\}", ci)
     assert rest and rest.group(1) == '^' + ''.join(f'(?!{p[1:]})' for _, p in named), 'rest must exclude exactly the named shards'
-    # Only a pull request may skip the proofs, and only when every changed file is on the skip list.
+    # Only a pull request may skip the proofs, and only when every changed file is on the skip list. The job skips on an
+    # explicit 'false', so an output that goes missing runs the proofs.
     proofs_job = ci[ci.index('\n  server-proofs:\n'):ci.index('\n    strategy:\n')]
     assert ("    needs: [hygiene]\n    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && "
-            "needs.hygiene.outputs.proofs == 'true')\n") in proofs_job, 'every run outside a pull request must run the proofs'
+            "needs.hygiene.outputs.proofs != 'false')\n") in proofs_job, 'every run outside a pull request must run the proofs'
     scope = re.search(r"""          proofs=true
           if \[ "\$GITHUB_EVENT_NAME" = pull_request \]; then
             changed=\$\(git diff --name-only --no-renames HEAD\^1 HEAD\)
