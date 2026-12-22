@@ -141,8 +141,10 @@ jobs:
             wait "$pid"
           done
   server-proofs:
-    # draft PRs skip CI; the sleeping step-up shard runs outside pull requests only (main deploys and tag publishes)
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    # draft PRs skip CI, and a pull request that cannot affect the server skips this job (the hygiene job decides);
+    # the sleeping step-up shard runs outside pull requests only (main deploys and tag publishes)
+    needs: [hygiene]
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.hygiene.outputs.proofs == 'true')
     name: server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.shard == 'rest' && 'blacksmith-4vcpu-ubuntu-2404' || 'blacksmith-2vcpu-ubuntu-2404' }}
     # 45 min: the rest shard's proofs budget is 1800 s and setup (deps, Go precompile, image pull) adds ~5 min on top.
@@ -197,7 +199,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         # Measured on 2026-12-20: the rest shard (437 tests after the saml + elevation describes) ran all worker
         # chunks green but outgrew 900 s — killed at the limit with exit 124. Budget is 1800 s; when the finished
-        # run passes 1200 s, rebalance worker weights instead of raising this.
+        # run passes 1200 s, rebalance worker weights (SLOW_SECONDS in the runner) instead of raising this.
         run: timeout 1800 bun contract/build/run-proofs-parallel.ts
   container:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -240,11 +242,28 @@ jobs:
     name: hygiene
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
+    outputs:
+      proofs: ${{ steps.scope.outputs.proofs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 2 # a pull request's sha is its merge commit: the first parent is the base
+      # The proofs run the server with a stub web folder, so a pull request whose every file is on this list cannot
+      # change their result. Any other file runs them, and so does every run outside a pull request: main always runs
+      # the full set before it deploys.
+      - name: Decide whether the server proofs run
+        id: scope
+        run: |
+          set -euo pipefail
+          proofs=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed=$(git diff --name-only --no-renames HEAD^1 HEAD)
+            if [ -n "$changed" ] && [ "$(grep -cvE '^(web|packages/ui|contract/designs|contract/mockups|screens|docs)/|^test/[a-z0-9-]+\.browser\.py$' <<< "$changed")" = 0 ]; then proofs=false; fi
+          fi
+          echo "server proofs: $proofs"
+          echo "proofs=$proofs" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/auth-tools

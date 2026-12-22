@@ -46,6 +46,22 @@ def check_workflows(ci, dev, prod):
     assert sorted(re.findall(r'"([a-z-]+)"', lists.group(1))) == sorted(required - {'step-up'}), 'the pull request shard list must hold every named shard but step-up, and rest, once each'
     rest = re.search(r"\|\| '(\^\(\?![^']+)' \}\}", ci)
     assert rest and rest.group(1) == '^' + ''.join(f'(?!{p[1:]})' for _, p in named), 'rest must exclude exactly the named shards'
+    # Only a pull request may skip the proofs, and only when every changed file is on the skip list.
+    proofs_job = ci[ci.index('\n  server-proofs:\n'):ci.index('\n    strategy:\n')]
+    assert ("    needs: [hygiene]\n    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && "
+            "needs.hygiene.outputs.proofs == 'true')\n") in proofs_job, 'every run outside a pull request must run the proofs'
+    scope = re.search(r"""          proofs=true
+          if \[ "\$GITHUB_EVENT_NAME" = pull_request \]; then
+            changed=\$\(git diff --name-only --no-renames HEAD\^1 HEAD\)
+            if \[ -n "\$changed" \] && \[ "\$\(grep -cvE '([^']+)' <<< "\$changed"\)" = 0 \]; then proofs=false; fi
+          fi
+""", ci)
+    assert scope and ci.count('proofs=false') == 1, 'the proofs may be skipped in one place only'
+    for path in ('web/src/console/main.tsx', 'packages/ui/src/index.tsx', 'test/members.browser.py'):
+        assert re.search(scope.group(1), path), path + ' cannot affect the proofs'
+    for path in ('server/main.ts', 'server/web/x.ts', 'shared/api.ts', 'clients/ts/src/index.ts', 'test/proofs.test.ts', 'test/saml-idp.fixture.ts',
+                 'contract/build/run-proofs-parallel.ts', '.github/workflows/ci.yml', 'package.json', 'bun.lock', 'Dockerfile', 'contract/CONSOLE.md'):
+        assert not re.search(scope.group(1), path), path + ' must run the proofs'
     assert "${{ github.workflow }}-gate-${{ github.event.pull_request.number || github.sha }}" in ci
     assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in ci
     assert ci.index('generated.py snapshot') < ci.index('bun install')
@@ -165,10 +181,20 @@ def main():
     reject(check_workflows, ci.replace("'[\"platform-staff\",\"rest\"]'", "'[\"platform-staff\"]'", 1), dev, prod)
     reject(check_workflows, ci.replace("'[\"step-up\",\"platform-staff\",\"rest\"]'", "'[\"step-up\",\"rest\"]'", 1), dev, prod)
     reject(check_workflows, ci.replace("&& '^F3B platform staff'", "&& '^F3B platform xyz'", 1), dev, prod)
+    # Skipping the proofs: never outside a pull request, never for a server file.
+    reject(check_workflows, ci.replace("    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs", "    if: (!github.event.pull_request.draft && needs", 1), dev, prod)
+    reject(check_workflows, ci.replace("grep -cvE '^(web|", "grep -cvE '^(web|server|", 1), dev, prod)
+    reject(check_workflows, ci.replace('          proofs=true\n', '          proofs=false\n', 1), dev, prod)
     gate = ci[ci.index('      - name: Route inventory is current\n'):ci.index('      - name: Build full server and web\n')]
     moved = ci.replace(gate, '', 1)
     reject(check_workflows, moved.replace('\n  container:\n', '\n' + gate.rstrip('\n') + '\n  container:\n', 1), dev, prod)
     proofs = (root / 'test/proofs.test.ts').read_text()
+    # The skip list holds only while the proofs neither read a listed file nor run code that imports the UI.
+    skip = re.search(r"grep -cvE '([^']+)'", ci).group(1)
+    for path in re.findall(r'''\b(?:file|readFile|readFileSync)\(["'`]([^"'`$]+)["'`]''', proofs):
+        assert not re.search(skip, path), f'the proofs read {path}: take it off the skip list'
+    for p in [*(root / 'server').rglob('*.ts'), *(root / 'shared').rglob('*.ts'), *(root / 'test').glob('*.fixture.ts'), root / 'test/proofs.test.ts']:
+        assert not re.search(r"""(?:from|import\()\s*["'][^"']*(?:/web/|packages/ui|@noovoleum/ui|@/)""", p.read_text()), f'{p.name} imports UI code the proofs may skip'
     launch = next(l for l in proofs.splitlines() if 'await sh(["docker", "run"' in l)
     assert launch.count('PG_IMAGE') == 2 and 'postgres:16' not in launch
     assert 'DB_POOL_MAX: "2"' in proofs and 'listener replacement missing' in proofs
