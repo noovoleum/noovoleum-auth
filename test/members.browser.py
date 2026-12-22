@@ -7,6 +7,7 @@ widths, light/dark themes, phone touch targets, and who may read what
 """
 import json
 import os
+import re
 from copy import deepcopy
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -159,7 +160,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # Needs ac:read, which platform_* and custom roles never hold.
                 if not {"owner", "admin", "member"} & set(role.split(",")):
                     return refuse(r, 403, "YOU_ARE_NOT_ALLOWED_TO_LIST_A_ROLE")
-                r.fulfill(json=custom_roles if org == "nusantara" else [])
+                if down[0]:
+                    return r.fulfill(status=503, json={"message": "unavailable"})
+                answer(r, "roles", custom_roles if org == "nusantara" else [])
 
             def engine(r):
                 method, parts = r.request.method, [unquote(p) for p in urlsplit(r.request.url).path.split("/")[4:]]
@@ -379,6 +382,42 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("dialog")).to_have_count(0)
             assert writes == [], writes
             rosters["bangchak"].pop()
+
+            # A role is edited from a fresh copy only: saving from an old one would bring back a permission just removed.
+            page.goto(origin + "/orgs/nusantara/roles")
+            edit = page.locator("button").filter(has_text=re.compile("^Edit$"))  # by text: an open dialog hides it from roles
+            expect(edit).to_have_count(1)
+
+            def create_role(name):
+                page.get_by_role("button", name="New role", exact=True).click()
+                page.get_by_role("dialog", name="New role").get_by_label("Name", exact=True).fill(name)
+                page.get_by_role("button", name="Save role", exact=True).click()
+
+            hold_next[0] = "roles"
+            create_role("loader")
+            wait_parked("the roles")
+            page.wait_for_timeout(200)
+            expect(page.get_by_role("button", name="Saving…", exact=True)).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(page.get_by_role("dialog", name="New role")).to_be_visible()
+            release()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            # After a failed read the next save does not bring the old copy back either.
+            failed = page.get_by_text("Could not load custom roles.")
+            down[0] = True
+            create_role("sorter")
+            expect(failed).to_be_visible()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            expect(edit).to_have_count(0)
+            down[0], hold_next[0] = False, "roles"
+            create_role("packer")
+            wait_parked("the roles")
+            page.wait_for_timeout(200)
+            expect(failed).to_be_visible()
+            expect(edit).to_have_count(0)
+            release()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            expect(edit).to_have_count(1)
 
             # A platform operator who is not a member works through the engine: names only, and never on owners.
             operator = {"platformOwner": True, "platformRead": True, "orgRead": True, "orgManage": True}
