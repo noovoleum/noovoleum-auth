@@ -12,10 +12,9 @@ import pg from "pg"
 import { IDP, ORIGIN, PEOPLE, type Person } from "./people.ts"
 
 // The seed sends this run's client credentials to ORIGIN, so it must be the server started below and nothing else.
-for (const url of [ORIGIN, IDP]) {
-  const { hostname, port, origin } = new URL(url) // `port` is empty for 80, which the server below could not be given
-  if (hostname !== "localhost" || !port || origin !== url) throw new Error("E2E_ORIGIN and E2E_IDP must be http://localhost:<port>")
-}
+for (const url of [ORIGIN, IDP]) // the last test refuses port 80, which a URL drops
+  if (!/^http:\/\/localhost:[1-9]\d*$/.test(url) || new URL(url).origin !== url) throw new Error("E2E_ORIGIN and E2E_IDP must be http://localhost:<port>")
+if (ORIGIN === IDP) throw new Error("E2E_ORIGIN and E2E_IDP must differ")
 const { port: PORT } = new URL(ORIGIN)
 const PG = `noov-e2e-pg-${randomBytes(6).toString("hex")}` // random, so removing it can only ever remove this run's own
 const APP_ROLE = "noov_app", PASSWORD = randomBytes(18).toString("base64url"), DB_PASSWORD = randomBytes(18).toString("hex")

@@ -37,8 +37,8 @@ def check_workflows(ci, dev, prod):
     # The journeys gate only if the job runs on every event CI does and really runs them.
     e2e = ci[ci.index('\n  e2e:\n'):ci.index('\n  container:\n')]
     assert "\n    if: github.event_name != 'pull_request' || !github.event.pull_request.draft\n" in e2e and e2e.count('\n    if: ') == 1
-    # The whole step, up to the next one: a condition above or below `run` would switch it off.
-    assert re.search(r'\n      - name: Owner journeys\n        run: timeout 480 bun run e2e\n      \S', e2e) and 'continue-on-error' not in e2e
+    # The whole step, up to the next one (a comment does not end it): a condition above or below `run` would switch it off.
+    assert re.search(r'\n      - name: Owner journeys\n        run: timeout 480 bun run e2e\n(?: *#.*\n)*      - ', e2e) and 'continue-on-error' not in e2e
     assert "        postgres: ['18']" in ci and 'fail-fast: false' in ci
     assert 'PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}' in ci
     # server-proofs shards partition the suite by test name. `rest` is the catch-all, so it must exclude exactly the
@@ -195,6 +195,7 @@ def main():
     for condition in ('if: false', 'if: failure()'):
         reject(check_workflows, ci.replace('      - name: Owner journeys\n', f'      - name: Owner journeys\n        {condition}\n', 1), dev, prod)
         reject(check_workflows, ci.replace('run: timeout 480 bun run e2e\n', f'run: timeout 480 bun run e2e\n        {condition}\n', 1), dev, prod)
+        reject(check_workflows, ci.replace('      # Everything in a trace', f'      # A comment\n        {condition}\n      # Everything in a trace', 1), dev, prod)
     head, tail = ci.split('\n  e2e:\n', 1)
     reject(check_workflows, head + '\n  e2e:\n' + tail.replace('    if: ', '    if: false && ', 1), dev, prod)
     gate = ci[ci.index('      - name: Route inventory is current\n'):ci.index('      - name: Build full server and web\n')]
