@@ -1,6 +1,7 @@
 import { useId, useState, type FormEvent } from "react"
 import { Link } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
+import { useAtomValue } from "@effect/atom-react"
 import { Plus, Users } from "lucide-react"
 import { Card } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
@@ -13,7 +14,7 @@ import { Field, FieldLabel } from "@/components/ui/field"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { toast } from "@/components/ui/toast"
 import { useIsMobile } from "@/hooks/use-mobile"
-import { BUILTIN, fromMap } from "../data"
+import { BUILTIN, fromMap, meAtom } from "../data"
 import { ApiError, json, membersSource, orgMembersQuery, orgRolesQuery, path, rolesSource, useRefreshAccess, type OrgMember, type OrgRole } from "../directory-data"
 import { QueryState } from "../components/query-state"
 import { ConfirmButton } from "../confirm"
@@ -68,8 +69,8 @@ function roleOption(role: string, description: string | undefined, descId: strin
   )
 }
 
-function AddMemberDialog({ orgId, roles, roleCounts, close, added }: {
-  orgId: string; roles: string[]; roleCounts: ReadonlyMap<string, number>; close: () => void; added: () => Promise<unknown>
+function AddMemberDialog({ orgId, roles, roleCounts, checking, close, added }: {
+  orgId: string; checking: boolean; roles: string[]; roleCounts: ReadonlyMap<string, number>; close: () => void; added: () => Promise<unknown>
 }) {
   const emailId = useId(), roleId = useId(), helpId = useId(), roleListId = useId()
   const [email, setEmail] = useState("")
@@ -117,7 +118,7 @@ function AddMemberDialog({ orgId, roles, roleCounts, close, added }: {
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <DialogFooter>
         <Button type="button" variant="outline" disabled={busy} onClick={close}>Cancel</Button>
-        <Button type="submit" disabled={busy || !email.trim()}>{busy ? "Adding…" : "Add member"}</Button>
+        <Button type="submit" disabled={busy || checking || !email.trim()}>{busy ? "Adding…" : "Add member"}</Button>
       </DialogFooter>
     </form>
   </DialogContent>
@@ -125,8 +126,8 @@ function AddMemberDialog({ orgId, roles, roleCounts, close, added }: {
 
 /** `admin` is an owner or admin of this organization; otherwise an editor is a platform operator, whose changes go through
  *  the engine and never reach owners. `showSince` is off where the join date is not known. */
-function MemberRow({ orgId, member, roleNames, roleCounts, admin, canEdit, canSetRole, canRemove, self, showSince, mobile, refresh }: {
-  orgId: string; member: OrgMember; roleNames: string[]; roleCounts: ReadonlyMap<string, number>; admin: boolean; canEdit: boolean; canSetRole: boolean; canRemove: boolean; self: boolean; showSince: boolean; mobile: boolean; refresh: () => Promise<unknown>
+function MemberRow({ orgId, member, roleNames, roleCounts, admin, checking, canEdit, canSetRole, canRemove, self, showSince, mobile, refresh }: {
+  orgId: string; member: OrgMember; roleNames: string[]; roleCounts: ReadonlyMap<string, number>; admin: boolean; checking: boolean; canEdit: boolean; canSetRole: boolean; canRemove: boolean; self: boolean; showSince: boolean; mobile: boolean; refresh: () => Promise<unknown>
 }) {
   const roleListId = useId()
   const [error, setError] = useState<string | null>(null)
@@ -154,11 +155,11 @@ function MemberRow({ orgId, member, roleNames, roleCounts, admin, canEdit, canSe
       setError(e instanceof ApiError && e.status === 404 ? "That membership no longer exists." : e instanceof Error ? e.message : "Could not remove the member.")
     }
   }
-  const removeButton = canRemove && <ConfirmButton mode="hold" label="Remove" variant="ghost" size="sm"
+  const removeButton = canRemove && <ConfirmButton mode="hold" label="Remove" variant="ghost" size="sm" disabled={checking}
     description={`Remove ${memberName(member)} from this organization. This does not delete their account.`}
     aria-label={`Remove ${memberName(member)}`} onConfirm={remove} />
   const roleControl = canSetRole || (canEdit && self)
-    ? <Select value={member.role} onValueChange={setRole}>
+    ? <Select value={member.role} onValueChange={setRole} disabled={self || checking}>
         <SelectTrigger className="w-full min-w-0" title={member.role} aria-label={`Role of ${member.user.email ?? memberName(member)}`} disabled={self}>
           <SelectValue className="block min-w-0 truncate" />
         </SelectTrigger>
@@ -208,6 +209,8 @@ function MemberRow({ orgId, member, roleNames, roleCounts, admin, canEdit, canSe
 export function Members({ orgId }: { orgId: string }) {
   const me = useMe()
   const refresh = useRefreshAccess()
+  // What you may change here is being read again after a change: nothing is offered on the old answer.
+  const checking = useAtomValue(meAtom).waiting
   const [addOpen, setAddOpen] = useState(false)
   const mobile = useIsMobile()
   const org = me.orgs.find((o) => o.id === orgId)
@@ -240,13 +243,13 @@ export function Members({ orgId }: { orgId: string }) {
       canRemove: other && !isStaff(m.role) && (admin ? !(soleOwner && isOwner(m.role)) : !isOwner(m.role)),
     }
   }
-  const addButton = <Button onClick={() => setAddOpen(true)}><Plus aria-hidden />Add member</Button>
+  const addButton = <Button disabled={checking} onClick={() => setAddOpen(true)}><Plus aria-hidden />Add member</Button>
   return (
     <>
-      <PageHeader title="Members" description="People in this organization and their roles." actions={canAdd && (members.length > 0 || !readable) && addButton} />
+      <PageHeader title="Members" description={checking ? "Checking your access…" : "People in this organization and their roles."} actions={canAdd && (members.length > 0 || !readable) && addButton} />
       {canAdd && addOpen && (
         <Dialog open onOpenChange={(open) => { if (!open) setAddOpen(false) }}>
-          <AddMemberDialog orgId={orgId} roles={roleNames} roleCounts={roleCounts} close={() => setAddOpen(false)} added={refresh} />
+          <AddMemberDialog orgId={orgId} roles={roleNames} roleCounts={roleCounts} checking={checking} close={() => setAddOpen(false)} added={refresh} />
         </Dialog>
       )}
       {myRole && <p className="text-sm text-muted-foreground">Your organization role: <span className="capitalize">{myRole.split(",").map((role) => role.replaceAll("_", " ")).map((role) => role.charAt(0).toUpperCase() + role.slice(1)).join(", ")}</span></p>}
@@ -287,7 +290,7 @@ export function Members({ orgId }: { orgId: string }) {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {members.map((m) => <MemberRow key={m.id} orgId={orgId} member={m} roleNames={roleNames} roleCounts={roleCounts} admin={admin} canEdit={canEdit} {...rights(m)} self={m.user.id === me.user.id} showSince={showSince} mobile={mobile} refresh={refresh} />)}
+                {members.map((m) => <MemberRow key={m.id} orgId={orgId} member={m} roleNames={roleNames} roleCounts={roleCounts} admin={admin} checking={checking} canEdit={canEdit} {...rights(m)} self={m.user.id === me.user.id} showSince={showSince} mobile={mobile} refresh={() => refresh(false)} />)}
               </TableBody>
             </Table>
           </Card>

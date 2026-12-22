@@ -1,7 +1,4 @@
-import { useContext } from "react"
-import { Effect } from "effect"
-import { AtomRegistry } from "effect/reactivity"
-import { RegistryContext, useAtomRefresh } from "@effect/atom-react"
+import { useAtomRefresh } from "@effect/atom-react"
 import { queryOptions, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { meAtom, myAppsAtom } from "./data"
 import type { Me as MeSchema, PersonalApp } from "../../../shared/api.ts"
@@ -127,18 +124,20 @@ export const orgRolesQuery = (me: Me, orgId: string) => {
 }
 
 /** After any change to an organization, its members or its roles: refetches every page's copy of them, and the shell's own
- *  view of who you are (a change can add you to an organization, or close one you are in). */
+ *  view of who you are (a change can add you to an organization, or close one you are in). It does not wait for that view:
+ *  `meAtom` is `waiting` until it is in, and whoever offers changes by it holds them back that long. Pass `false` for a
+ *  change that cannot touch your own access. */
 export function useRefreshAccess() {
-  const cache = useQueryClient(), registry = useContext(RegistryContext)
+  const cache = useQueryClient()
   const refreshMe = useAtomRefresh(meAtom), refreshLauncher = useAtomRefresh(myAppsAtom)
-  return async () => {
+  return async (own = true) => {
+    if (own) { refreshMe(); refreshLauncher() }
     // The directory first: a list read from it then joins that request.
     const keys = [["directory"], ["org"], ["app-overview"]]
     // A read that began before the change must not answer for after it.
     await Promise.all(keys.map((queryKey) => cache.cancelQueries({ queryKey })))
-    refreshMe(); refreshLauncher()
-    // Done only when the shell knows your access again; if that read fails, the change itself still stands.
-    await Promise.all([...keys.map((queryKey) => cache.invalidateQueries({ queryKey })),
-      Effect.runPromiseExit(AtomRegistry.getResult(registry, meAtom, { suspendOnWaiting: true }))])
+    // Copies no page is showing are dropped, so the next page cannot open on what was true before the change.
+    for (const queryKey of keys) cache.removeQueries({ queryKey, type: "inactive" })
+    await Promise.all(keys.map((queryKey) => cache.invalidateQueries({ queryKey })))
   }
 }
