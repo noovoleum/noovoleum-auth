@@ -1024,17 +1024,29 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             authority.update(appRead=False, settingsRead=False, userRead=False, orgRead=False, orgManage=False, auditRead=False, devDesignRead=True)
             page.route("**/v1/developer/design/**", lambda r: r.fulfill(path=web.parent / "developer/design" / ("design.html" if urlsplit(r.request.url).path.endswith("/index.html") else urlsplit(r.request.url).path.split("/design/", 1)[1])))
             page.goto(origin + "/dev/design-system#query-boundary")
-            board = page.frame_locator('iframe[title="Design playground"]')
+            board = page.locator("design-playground")
             expect(board.get_by_text("With TanStack Query — useQuery", exact=True)).to_be_visible()
             query_table = board.get_by_role("table").first
             expect(query_table.get_by_role("row").nth(1)).to_be_visible()
-            assert board.locator("html").evaluate("el => el.scrollWidth <= innerWidth"), "Playground controls overflow the iframe"
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Playground controls overflow the page"
             board.get_by_role("button", name="empty", exact=True).first.click()
             expect(board.get_by_text("No members yet", exact=True)).to_be_visible()
             board.get_by_role("button", name="success", exact=True).first.click()
             expect(query_table.get_by_role("row").nth(1)).to_be_visible()
             expect(page.get_by_role("link", name="Internal docs", exact=True)).to_have_count(0)
             shot("design-playground")
+            # The board is part of the page: its last section is reachable at every width and linkable from the console URL.
+            if width < 1024:
+                page.get_by_role("button", name="Sections, current: Query states & boundary", exact=True).click()
+            page.get_by_role("navigation", name="Design sections").get_by_role("button", name="Charts", exact=True).click()
+            expect(page).to_have_url(origin + "/dev/design-system#charts")
+            expect(page.get_by_role("heading", name="Charts", exact=True)).to_be_visible()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            # A second visit must mount again: the bundle's module only runs once per document.
+            page.get_by_role("link", name="Overview", exact=True).click()
+            expect(board).to_have_count(0)
+            page.get_by_role("link", name="Design system", exact=True).first.click()
+            expect(board.get_by_role("heading", name="Colors", exact=True)).to_be_visible()
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
             assert len(writes) == (30 if theme == "light" else 29), writes  # +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +4: preflight on rotate/register, preflight+confirm on revoke-old

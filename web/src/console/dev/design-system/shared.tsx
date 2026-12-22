@@ -58,7 +58,7 @@ export function Spec({ level, title, children, className }: {
   className?: string
 }) {
   return (
-    <div className={cn("space-y-2", className)}>
+    <div className={cn("min-w-0 space-y-2", className)}>
       <div className="flex items-center gap-2">
         <LevelTag level={level} />
         <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">{title}</p>
