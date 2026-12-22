@@ -696,7 +696,7 @@ function PagerBar({ page, total, onPage, compact }: { page: number; total: numbe
   const go = (p: number) => (e: ReactMouseEvent) => { e.preventDefault(); if (p >= 1 && p <= total) onPage(p) }
   return (
     <Pagination className={cn(compact && "mx-0 w-auto")}>
-      <PaginationContent>
+      <PaginationContent className="flex-wrap max-sm:gap-0">
         <PaginationItem>
           <PaginationPrevious href={`#p${page - 1}`} onClick={go(page - 1)} aria-disabled={page === 1} className={cn(compact && "h-8")} />
         </PaginationItem>
@@ -743,17 +743,21 @@ export function PaginationPage() {
       <div className="space-y-6">
         <Spec level="molecule" title={`Audit log — ${AUDIT_ROWS.length} events, real page state`}>
           <div className="overflow-hidden rounded-lg border">
-            <div className="grid grid-cols-[6rem_1fr_7rem_8rem] gap-3 border-b bg-muted/50 px-3 py-2 text-[11px] font-medium text-muted-foreground">
-              <span>Event</span><span>Actor</span><span>Action</span><span className="text-right">At</span>
-            </div>
-            {rows.map((r) => (
-              <div key={r.id} className="grid grid-cols-[6rem_1fr_7rem_8rem] items-center gap-3 border-b px-3 py-1.5 text-xs last:border-b-0">
-                <span className="font-mono text-muted-foreground">{r.id}</span>
-                <span className="truncate">{r.who} <span className="text-muted-foreground">· {r.org}</span></span>
-                <span className="font-mono text-[11px]">{r.what}</span>
-                <span className="text-right font-mono text-[11px] tabular-nums text-muted-foreground">{r.at}</span>
+            <div className="overflow-x-auto">
+              <div className="min-w-[34rem]">
+                <div className="grid grid-cols-[6rem_1fr_7rem_8rem] gap-3 border-b bg-muted/50 px-3 py-2 text-[11px] font-medium text-muted-foreground">
+                  <span>Event</span><span>Actor</span><span>Action</span><span className="text-right">At</span>
+                </div>
+                {rows.map((r) => (
+                  <div key={r.id} className="grid grid-cols-[6rem_1fr_7rem_8rem] items-center gap-3 border-b px-3 py-1.5 text-xs last:border-b-0">
+                    <span className="font-mono text-muted-foreground">{r.id}</span>
+                    <span className="truncate">{r.who} <span className="text-muted-foreground">· {r.org}</span></span>
+                    <span className="font-mono text-[11px]">{r.what}</span>
+                    <span className="text-right font-mono text-[11px] tabular-nums text-muted-foreground">{r.at}</span>
+                  </div>
+                ))}
               </div>
-            ))}
+            </div>
             <div className="flex flex-wrap items-center gap-3 border-t bg-muted/30 px-3 py-2">
               <span className="text-xs text-muted-foreground tabular-nums">
                 {(page - 1) * per + 1}–{Math.min(page * per, AUDIT_ROWS.length)} of {AUDIT_ROWS.length}
