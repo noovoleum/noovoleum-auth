@@ -110,6 +110,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 else:
                     r.fulfill(json=body)
 
+            def wait_parked(what):
+                for _ in range(100):
+                    if parked:
+                        return
+                    page.wait_for_timeout(50)
+                raise AssertionError(f"{what} was never asked for")
+
             def release():
                 r, body = parked.pop()
                 try:
@@ -420,7 +427,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.locator("select[name=status]").select_option("suspended")
             page.get_by_role("button", name="Save organization", exact=True).click()
             expect(page.get_by_role("button", name="Edit organization", exact=True)).to_be_visible()
+            # Nor does the page open on its old copy while the new answer is under way. By way of another page: straight from
+            # here, this page's own fresh answer would stand in for it.
+            visit("/system/organizations")
+            expect(page.get_by_role("heading", name="Organizations", exact=True)).to_be_visible()
+            hold_next[0] = len(reads) + 1
             visit("/orgs/nusantara/members")
+            wait_parked("the member list")
+            expect(page.get_by_role("heading", name="Members", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+            release()
             expect(page.get_by_text("This organization is not active, so its members can’t be changed.", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
             closed.clear()
@@ -430,28 +446,33 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             hold_next[0] = 2  # the roles are asked for once the rows are in
             page.goto(origin + "/orgs/nusantara/members")
             sari_role.click()
-            while not parked:
-                page.wait_for_timeout(50)
+            wait_parked("the roles")
             page.get_by_role("option", name="admin", exact=True).click()
             expect(page.get_by_text("Role updated to admin", exact=True)).to_be_visible()
             release()
             expect(sari_role).to_have_text("admin")
+            sari_role.click()
+            expect(page.get_by_role("option", name="dispatcher")).to_be_visible()
+            page.keyboard.press("Escape")
 
-            # Suspending an organization you administer: the save is not done until the console knows your access again.
+            # Suspending an organization you administer: the save is done, and nothing is offered until the console knows your access again.
             rosters["nusantara"].append(member("dewi", "admin"))
             page.goto(origin + "/system/organizations/nusantara")
             page.get_by_role("button", name="Edit organization", exact=True).click()
             page.locator("select[name=status]").select_option("suspended")
             hold_next[0] = "me"
             page.get_by_role("button", name="Save organization", exact=True).click()
-            while not parked:
-                page.wait_for_timeout(50)
-            page.wait_for_timeout(300)
-            expect(page.get_by_role("button", name="Saving…", exact=True)).to_be_visible()
-            release()
+            wait_parked("/v1/me")
             expect(page.get_by_role("button", name="Edit organization", exact=True)).to_be_visible()
             visit("/orgs/nusantara/members")
             expect(page.get_by_text("Dewi Anggraini (you)", exact=True)).to_be_visible()
+            expect(page.get_by_text("Checking your access…", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Add member", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_be_disabled()
+            expect(sari_role).to_be_disabled()
+            shot("checking")
+            release()
+            expect(page.get_by_text("This organization is not active, so its members can’t be changed.", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
             closed.clear()
             rosters["nusantara"].pop()
