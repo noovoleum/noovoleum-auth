@@ -4,9 +4,10 @@ import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Building2, Fingerprint, Monitor, Smartphone } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { ConfirmButton } from "../confirm"
-import { PageHeader, useMe } from "../shell"
+import { PageHeader, SectionHeader, useMe } from "../shell"
 import { meAtom, metaAtom } from "../data"
 import { Code, SOCIAL, passkeyCredential, passkeySupported, ssoDomain } from "../sign-in"
 import { MailedCodePrompt, useMailedCode } from "./access"
@@ -40,14 +41,13 @@ const Notes = ({ done, error }: { done: string; error: string }) => <>
   {done && <p role="status" className="text-sm">{done}</p>}
   {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
 </>
-const touch = "pointer-coarse:h-11"
 
 /** Your name. The email address is the sign-in identity and stays read-only. */
 function Profile() {
   const me = useMe()
   const refreshMe = useAtomRefresh(meAtom)
   const { busy, done, error, run } = useAction()
-  return <form className="max-w-lg space-y-3 rounded-lg border p-4" onSubmit={(event) => {
+  return <form className="max-w-xl space-y-3 rounded-lg border bg-card p-4" onSubmit={(event) => {
     event.preventDefault()
     const name = String(new FormData(event.currentTarget).get("name") ?? "").trim()
     void run(async () => {
@@ -57,11 +57,11 @@ function Profile() {
       return "Name saved."
     })
   }}>
-    <h2 className="font-semibold">Profile</h2>
+    <SectionHeader title="Profile" />
     <fieldset disabled={busy} className="space-y-3">
-      <label className="block text-sm">Display name<Input key={me.user.name} name="name" defaultValue={me.user.name} maxLength={120} autoComplete="name" required /></label>
+      <Field><FieldLabel>Display name</FieldLabel><Input key={me.user.name} name="name" defaultValue={me.user.name} maxLength={120} autoComplete="name" required /></Field>
       <p className="text-sm text-muted-foreground">Your email address, <span className="text-foreground">{me.user.email}</span>, can't be changed here.</p>
-      <Button className={touch}>{busy ? "Saving…" : "Save name"}</Button>
+      <Button>{busy ? "Saving…" : "Save name"}</Button>
     </fieldset>
     <Notes done={done} error={error} />
   </form>
@@ -106,9 +106,8 @@ function SignInMethods({ email }: { email: string }) {  const meta = useAtomValu
   // With only the email code left there is nothing here to remove, so nothing to explain (R-pr69-r2 n1).
   const only = live[0] ? (live[0].providerId === "credential" ? "Your password" : SOCIAL[live[0].providerId]?.label ?? "Noovoleum SSO")
     : passkeys.data?.length ? "Your passkey" : undefined
-  return <section className="max-w-lg space-y-3 rounded-lg border p-4">
-    <h2 className="font-semibold">Sign-in methods</h2>
-    <p className="text-sm text-muted-foreground">{emailCode && "Your email code always works. "}Linked accounts must use the same email address as this account.</p>
+  return <section className="max-w-xl space-y-3 rounded-lg border bg-card p-4">
+    <SectionHeader title="Sign-in methods" description={<>{emailCode && "Your email code always works. "}Linked accounts must use the same email address as this account.</>} />
     <ul className="divide-y rounded-md border">
       {providers.map(({ id, label, Mark }) => {
         const accountId = linked.get(id)
@@ -116,10 +115,10 @@ function SignInMethods({ email }: { email: string }) {  const meta = useAtomValu
           <Mark /><span className="flex-1">{label}</span>
           {accountId ? <>
             <span className="text-muted-foreground">Linked</span>
-            <ConfirmButton size="sm" variant="outline" mode="double" label="Unlink" aria-label={`Unlink ${label}`} className={touch} disabled={busy || last}
+            <ConfirmButton size="sm" variant="outline" mode="double" label="Unlink" aria-label={`Unlink ${label}`} disabled={busy || last}
               description={`${label} will no longer sign in to this account.`}
               onConfirm={() => run(async () => { await call("/unlink-account", { accountId }); await accounts.refetch(); return `${label} unlinked.` })} />
-          </> : <Button size="sm" variant="outline" className={touch} disabled={busy || accounts.isPending} onClick={() => run(async () => {
+          </> : <Button size="sm" variant="outline" disabled={busy || accounts.isPending} onClick={() => run(async () => {
               const r = await call<{ url?: string }>("/link-social", { provider: id, callbackURL: "/account/security", errorCallbackURL: "/account/security" })
               if (r.url) location.href = r.url
             })}>Link</Button>}
@@ -127,7 +126,7 @@ function SignInMethods({ email }: { email: string }) {  const meta = useAtomValu
       })}
       <li className="flex items-center gap-3 p-3 text-sm">
         <Fingerprint className="size-4" /><span className="flex-1">Passkeys{passkeys.data?.length ? ` · ${passkeys.data.length} added` : ""}</span>
-        {passkeySupported() && <Button size="sm" variant="outline" className={touch} disabled={busy} onClick={() => run(async () => {
+        {passkeySupported() && <Button size="sm" variant="outline" disabled={busy} onClick={() => run(async () => {
           const options = await call("/passkey/generate-register-options")
           await call("/passkey/verify-registration", { response: await passkeyCredential("create", options) })
           await passkeys.refetch()
@@ -136,7 +135,7 @@ function SignInMethods({ email }: { email: string }) {  const meta = useAtomValu
       </li>
       {passkeys.data?.map((p) => <li key={p.id} className="flex flex-wrap items-center gap-3 p-3 pl-10 text-sm">
         <span className="min-w-0 flex-1">{p.name || "Passkey"}{p.createdAt && <span className="block text-xs text-muted-foreground">Added {new Date(p.createdAt).toLocaleDateString()}</span>}</span>
-        <ConfirmButton size="sm" variant="outline" mode="double" label="Remove" aria-label={`Remove ${p.name || "Passkey"}`} className={touch} disabled={busy || last}
+        <ConfirmButton size="sm" variant="outline" mode="double" label="Remove" aria-label={`Remove ${p.name || "Passkey"}`} disabled={busy || last}
           description="This passkey will no longer sign in to this account."
           onConfirm={() => run(async () => { await call("/passkey/delete-passkey", { id: p.id }); await passkeys.refetch(); return "Passkey removed." })} />
       </li>)}
@@ -169,8 +168,8 @@ function Sessions() {
   })
   const { busy, done, error, run } = useAction()
   const list = sessions.data?.list ?? []
-  return <section className="max-w-lg space-y-3 rounded-lg border p-4">
-    <h2 className="font-semibold">Where you're signed in</h2>
+  return <section className="max-w-xl space-y-3 rounded-lg border bg-card p-4">
+    <SectionHeader title="Where you're signed in" />
     {sessions.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading sessions…</p>
       : sessions.isError ? <p role="alert" className="text-sm text-destructive">{sessions.error instanceof Error ? sessions.error.message : "Could not load your sessions."}</p>
       : <ul className="divide-y rounded-md border">
@@ -180,13 +179,13 @@ function Sessions() {
             <Icon aria-hidden className="size-4" />
             <span className="min-w-0 flex-1">{label}{here && <span className="ml-2 rounded-full border px-2 py-0.5 text-xs">This device</span>}
               <span className="block text-xs text-muted-foreground">Signed in {when(s.createdAt)} · expires {when(s.expiresAt)}</span></span>
-            {!here && <ConfirmButton size="sm" variant="outline" mode="double" label="Sign out" aria-label={`Sign out ${label}`} className={touch} disabled={busy}
+            {!here && <ConfirmButton size="sm" variant="outline" mode="double" label="Sign out" aria-label={`Sign out ${label}`} disabled={busy}
               description="That device will have to sign in again."
               onConfirm={() => run(async () => { await call("/revoke-session", { token: s.token }); await sessions.refetch(); return "Device signed out." })} />}
           </li>
         })}
       </ul>}
-    {list.length > 1 && <ConfirmButton variant="outline" mode="double" label="Sign out other devices" className={touch} disabled={busy}
+    {list.length > 1 && <ConfirmButton variant="outline" mode="double" label="Sign out other devices" disabled={busy}
       description="Every session except this one ends."
       onConfirm={() => run(async () => { await call("/revoke-other-sessions", {}); await sessions.refetch(); return "Other devices signed out." })} />}
     <Notes done={done} error={error} />
@@ -302,23 +301,24 @@ export function AccountSecurity() {
     <Profile />
     <SignInMethods email={me.user.email} />
     <Sessions />
-    {confirmed ? <section className="space-y-3 rounded-lg border p-4">
+    <section className="max-w-xl space-y-3 rounded-lg border bg-card p-4">
+    <SectionHeader title="Authenticator app" description="Critical actions ask for a code from this app instead of your password." />
+    {confirmed ? <>
       <p role="status">Authenticator enabled. Keep these single-use backup codes somewhere safe. They cannot authorize System changes.</p>
       {setup && <ul className="grid gap-1 font-mono text-sm sm:grid-cols-2">{setup.backupCodes.map((code) => <li key={code}>{code}</li>)}</ul>}
       <Button onClick={() => { setSetup(undefined); location.replace("/") }}>Done</Button>
-    </section> : support || (me.mfaEnabled && me.authenticator === false)
-      ? <p role="alert" className="max-w-lg text-sm">We can’t set up an authenticator on this account right now. Contact support.</p>
-    : me.mfaEnabled ? <p>Authenticator enabled.</p> : noEmail
-      ? <p className="max-w-lg text-sm">Adding an authenticator needs a code by email, and email codes aren’t available here.</p>
-      : <form ref={setForm} onSubmit={submit} className="max-w-lg rounded-lg border p-4">
+    </> : support || (me.mfaEnabled && me.authenticator === false)
+      ? <p role="alert" className="text-sm">We can’t set up an authenticator on this account right now. Contact support.</p>
+    : me.mfaEnabled ? <p className="text-sm">Authenticator enabled.</p> : noEmail
+      ? <p className="text-sm">Adding an authenticator needs a code by email, and email codes aren’t available here.</p>
+      : <form ref={setForm} onSubmit={submit}>
       <fieldset disabled={busy} className="space-y-3">
         {setup && notice && <p role="status" className="text-sm">{notice}</p>}
         {setup ? <>
           <p className="text-sm">Add this key in your authenticator app using the time-based option, then enter its six-digit code.</p>
-          <label className="block text-sm">Setup key<Input readOnly value={new URL(setup.totpURI).searchParams.get("secret") ?? ""} onFocus={(e) => e.currentTarget.select()} /></label>
-          <label className="block text-sm">Authenticator code<Input name="code" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} autoComplete="one-time-code" required /></label>
-        </> : <><p className="text-sm text-muted-foreground">Critical actions ask for a code from this app instead of your password.</p>
-          {hasPassword ? <label className="block text-sm">Your password<Input type="password" name="password" autoComplete="current-password" maxLength={128} required /></label>
+          <Field><FieldLabel>Setup key</FieldLabel><Input readOnly value={new URL(setup.totpURI).searchParams.get("secret") ?? ""} onFocus={(e) => e.currentTarget.select()} /></Field>
+          <Field><FieldLabel>Authenticator code</FieldLabel><Input name="code" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} autoComplete="one-time-code" required /></Field>
+        </> : <>{hasPassword ? <Field><FieldLabel>Your password</FieldLabel><Input type="password" name="password" autoComplete="current-password" maxLength={128} required /></Field>
             : emailed && <><MailedCodePrompt email={me.user.email} mail={mail} onSend={send} /><Code key={attempt} label="Email code" busy={busy} onCommit={() => form?.requestSubmit()} /></>}</>}
         {metaFailed && <div role="alert" className="flex items-center gap-3 text-sm">Could not check whether email codes are available.
           <Button type="button" variant="outline" onClick={refreshMeta}>Retry</Button></div>}
@@ -327,5 +327,6 @@ export function AccountSecurity() {
         <Button disabled={busy || unavailable}>{busy ? "Working…" : setup ? "Verify setup" : "Set up authenticator"}</Button>
       </fieldset>
     </form>}
+    </section>
   </>
 }

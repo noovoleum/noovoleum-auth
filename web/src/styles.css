@@ -5,6 +5,14 @@
    this console consumes it exactly like any other frontend would. Edit tokens there, not here. */
 @import "../../packages/ui/src/styles.css";
 
+/* Finger-sized targets: any coarse pointer, and any phone-width window. The kit's controls use `touch:` to reach 44px,
+   so pages never set a height for it. */
+@custom-variant touch {
+  @media (pointer: coarse), (width < 48rem) {
+    @slot;
+  }
+}
+
 /* ui-sdk toasts are unstyled: a collapsed stack that fans out on hover/focus (ui-sdk docs, Toast › Styling). */
 [data-slot="toast-region"] {
   height: var(--toast-front-height);

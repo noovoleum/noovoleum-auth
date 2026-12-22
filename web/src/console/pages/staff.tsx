@@ -13,6 +13,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { toast } from "@/components/ui/toast"
+import { QueryState } from "../components/query-state"
 import { PageHeader, useMe } from "../shell"
 import { meAtom } from "../data"
 import { json, path, type Row } from "../directory-data"
@@ -62,9 +63,9 @@ export function PlatformStaff() {
   const canWrite = me.staffManage === true && query.isSuccess && !query.isFetching
   return <>
     <PageHeader title="Platform staff" description="People in the platform organization and the platform roles they hold."
-      actions={me.platformRead === true ? <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/approvals">View approvals</Link></Button> : undefined} />
+      actions={me.platformRead === true ? <Button asChild variant="outline"><Link to="/approvals">View approvals</Link></Button> : undefined} />
     {me.platformRead !== true ? <p role="alert">You don’t have access to platform staff.</p>
-      : query.isPending ? <p role="status">Loading…</p> : query.isError ? <p role="alert">{query.error.message}</p> : <>
+      : <QueryState pending={query.isPending} pendingLabel="Loading platform staff" error={query.error} errorTitle="Could not load platform staff" onRetry={() => void query.refetch()} retrying={query.isFetching}>{query.data && <>
         <dl className="flex flex-wrap gap-x-6 gap-y-1 text-sm text-muted-foreground">
           <div className="flex gap-1.5"><dt>Owners</dt><dd className="font-medium text-foreground">{query.data.owners} of at most 3</dd></div>
           <div className="flex gap-1.5"><dt>Active owners with two-step verification</dt><dd className="font-medium text-foreground">{query.data.usable_owners}</dd></div>
@@ -73,20 +74,20 @@ export function PlatformStaff() {
         {canWrite && (me.userRead ? <AddStaff staff={query.data.items} truncated={query.data.more} inputRef={searchRef} onPick={setAdding} />
           : <p className="text-sm text-muted-foreground">Adding staff needs access to Users.</p>)}
         {/* Kept through a refresh with its draft; RoleForm disables saving until the read settles. */}
-        {adding && me.staffManage === true && <div className="rounded-lg border p-4"><p className="font-semibold [overflow-wrap:anywhere]">{adding.name}</p><p className="mb-2 text-sm text-muted-foreground [overflow-wrap:anywhere]">{adding.email}</p>
+        {adding && me.staffManage === true && <div className="rounded-lg border bg-card p-4 text-sm"><p className="font-medium [overflow-wrap:anywhere]">{adding.name}</p><p className="mb-3 text-muted-foreground [overflow-wrap:anywhere]">{adding.email}</p>
           <RoleForm key={adding.id} member={{ id: adding.id, name: adding.name, email: adding.email ?? "", roles: [], suspended: !!adding.suspended }} owners={query.data.owners} canWrite={canWrite} onDone={() => setAdding(undefined)} /></div>}
-        {query.data.items.length ? <ul aria-label="Platform staff" className="divide-y rounded-lg border">
+        {query.data.items.length ? <ul aria-label="Platform staff" className="divide-y rounded-lg border bg-card">
           {query.data.items.map((m) => <StaffRow key={m.id} member={m} owners={query.data.owners} canWrite={canWrite} self={m.id === me.user.id} />)}
         </ul> : <EmptyState
           icon={UserCog}
           title="No platform staff yet"
           description="Assign a platform role to a user; the role decides what they can view or change."
           action={canWrite && me.userRead && !query.data.more
-            ? <Button className="pointer-coarse:h-11" onClick={() => searchRef.current?.focus()}>Find a user</Button>
-            : <Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
+            ? <Button onClick={() => searchRef.current?.focus()}>Find a user</Button>
+            : <Button variant="outline" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
         />}
         {query.data.more && <p className="text-sm text-muted-foreground">Showing the first 200.</p>}
-      </>}
+      </>}</QueryState>}
   </>
 }
 
@@ -96,13 +97,13 @@ function StaffRow({ member, owners, canWrite, self }: { member: Member; owners: 
   return <li className="space-y-2 px-4 py-3">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div className="min-w-0">
-        <p className="font-semibold [overflow-wrap:anywhere]">{member.name}{self && <span className="font-normal text-muted-foreground"> (you)</span>}</p>
+        <p className="text-sm font-medium [overflow-wrap:anywhere]">{member.name}{self && <span className="font-normal text-muted-foreground"> (you)</span>}</p>
         <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{member.email}</p>
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
         {member.suspended && <Badge variant="destructive">Suspended</Badge>}
         {member.roles.map((r) => <Badge key={r} variant={r === "platform_owner" ? "default" : "outline"}>{LABEL[r] ?? r}</Badge>)}
-        {canWrite && !editing && <Button size="sm" variant="outline" className="pointer-coarse:h-11" aria-describedby={self ? hint : undefined} onClick={() => setEditing(true)}>{self ? "Remove my roles" : "Change roles"}</Button>}
+        {canWrite && !editing && <Button size="sm" variant="outline" aria-describedby={self ? hint : undefined} onClick={() => setEditing(true)}>{self ? "Remove my roles" : "Change roles"}</Button>}
       </div>
     </div>
     {canWrite && self && <p id={hint} className="text-xs text-muted-foreground">You can remove your own platform roles, not add one. Ask another staff manager to add one.</p>}
@@ -182,7 +183,7 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
       <div className="grid gap-2">
         {ROLES.map(([r, label]) => {
           const descId = `${hint}-${r}`
-          return <label key={r} className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 text-sm pointer-coarse:min-h-11">
+          return <label key={r} className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 text-sm touch:min-h-11">
             <Checkbox className="mt-0.5" aria-label={label} aria-describedby={descId} checked={roles.includes(r)} disabled={self && !member.roles.includes(r)} onCheckedChange={(v) => { setError(""); setRoles((x) => v === true ? [...x, r] : x.filter((y) => y !== r)) }} />
             <span className="flex min-w-0 flex-col gap-0.5">
               <span className="font-medium leading-5">{label}</span>
@@ -201,9 +202,9 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       {!canWrite && <p id={`${hint}-wait`} role="status" className="text-sm text-muted-foreground">Checking the current staff list before you can save…</p>}
       <div className="flex flex-wrap gap-2">
-        <Button type="button" variant="outline" className="pointer-coarse:h-11" onClick={onDone}>Cancel</Button>
-        {me.elevationRequest === true && added.length > 0 && !requestMode && <Button type="button" variant="outline" className="pointer-coarse:h-11" disabled={!canWrite} onClick={() => requestApproval()}>Request approval</Button>}
-        <Button className="pointer-coarse:h-11" disabled={!canWrite} aria-describedby={canWrite ? undefined : `${hint}-wait`}>{busy ? "Checking…" : requestMode ? "Request approval" : "Save roles"}</Button>
+        <Button type="button" variant="outline" onClick={onDone}>Cancel</Button>
+        {me.elevationRequest === true && added.length > 0 && !requestMode && <Button type="button" variant="outline" disabled={!canWrite} onClick={() => requestApproval()}>Request approval</Button>}
+        <Button disabled={!canWrite} aria-describedby={canWrite ? undefined : `${hint}-wait`}>{busy ? "Checking…" : requestMode ? "Request approval" : "Save roles"}</Button>
       </div>
     </fieldset>
   </form></>
@@ -217,16 +218,16 @@ function AddStaff({ staff, truncated, inputRef, onPick }: { staff: Member[]; tru
     queryFn: ({ signal }) => json<{ items: Row[] }>(`${path("users")}?${new URLSearchParams({ q: term })}`, { signal }) })
   // Someone past the first 200 may already hold roles; an empty form for them would overwrite those roles.
   if (truncated) return <section className="space-y-2">
-    <Input type="search" aria-label="Find a user to add as staff" placeholder="Add staff: search name or email" disabled aria-describedby={hint} className="sm:max-w-xs pointer-coarse:h-11" />
+    <Input type="search" aria-label="Find a user to add as staff" placeholder="Add staff: search name or email" disabled aria-describedby={hint} className="sm:max-w-xs" />
     <p id={hint} className="text-sm text-muted-foreground">Adding staff is off while only the first 200 are shown: someone you pick may already hold platform roles.</p>
   </section>
   const found = (query.data?.items ?? []).filter((u) => !staff.some((m) => m.id === u.id)).slice(0, 5)
   return <section className="space-y-2">
-    <Input ref={inputRef} type="search" aria-label="Find a user to add as staff" placeholder="Add staff: search name or email" maxLength={100} value={q} onChange={(e) => setQ(e.target.value)} className="sm:max-w-xs pointer-coarse:h-11" />
+    <Input ref={inputRef} type="search" aria-label="Find a user to add as staff" placeholder="Add staff: search name or email" maxLength={100} value={q} onChange={(e) => setQ(e.target.value)} className="sm:max-w-xs" />
     {term.length >= 2 && (query.isPending ? <p role="status" className="text-sm">Searching…</p> : query.isError ? <p role="alert" className="text-sm">{query.error.message}</p>
-      : found.length ? <ul aria-label="Users to add" className="divide-y rounded-lg border">{found.map((u) => <li key={u.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm">
+      : found.length ? <ul aria-label="Users to add" className="divide-y rounded-lg border bg-card">{found.map((u) => <li key={u.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm">
         <span className="min-w-0 [overflow-wrap:anywhere]">{u.name} <span className="text-muted-foreground">{u.email}</span></span>
-        <Button size="sm" variant="outline" className="pointer-coarse:h-11" onClick={() => { onPick(u); setQ("") }}>Add {u.name}</Button>
+        <Button size="sm" variant="outline" onClick={() => { onPick(u); setQ("") }}>Add {u.name}</Button>
       </li>)}</ul> : <p className="text-sm text-muted-foreground">No users to add.</p>)}
   </section>
 }

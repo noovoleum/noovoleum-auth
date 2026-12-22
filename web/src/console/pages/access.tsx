@@ -7,12 +7,15 @@ import { AppIcon } from "@noovoleum/ui"
 import { cn } from "@/lib/utils"
 import { ArrowUpRight, Building2, LayoutGrid, Mail, Plus, SearchX, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { EmptyState } from "@/components/ui/empty-state"
+import { EmptyRow, EmptyState } from "@/components/ui/empty-state"
+import { Field, FieldLabel } from "@/components/ui/field"
+import { NativeSelect } from "@/components/ui/native-select"
 import { toast } from "@/components/ui/toast"
 import { Input } from "@/components/ui/input"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { PageHeader, useMe } from "../shell"
+import { QueryState } from "../components/query-state"
+import { PageCrumbs, PageHeader, SectionHeader, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { metaAtom } from "../data"
 import { Code } from "../sign-in"
@@ -28,13 +31,13 @@ function AccessIcon({ app }: { app: App }) {
 }
 
 export function AppAccessList({ apps }: { apps: readonly App[] }) {
-  return apps.length ? <ul aria-label="Accessible apps" className="divide-y rounded-lg border">
+  return apps.length ? <ul aria-label="Accessible apps" className="divide-y rounded-lg border bg-card">
     {apps.map((app) => <li key={app.id} className="flex min-w-0 flex-wrap items-center gap-3 px-4 py-3">
       <AccessIcon key={app.icon ?? ""} app={app} />
-      <div className="min-w-0 flex-1"><p className="font-semibold [overflow-wrap:anywhere]">{app.title}</p><p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{app.organizations.map((o) => o.name).join(", ")}</p></div>
+      <div className="min-w-0 flex-1"><p className="text-sm font-medium [overflow-wrap:anywhere]">{app.title}</p><p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{app.organizations.map((o) => o.name).join(", ")}</p></div>
       {app.href ? <Button asChild variant="outline" size="sm"><a href={app.href} referrerPolicy="no-referrer">Open app <ArrowUpRight aria-hidden /></a></Button> : <span className="text-xs text-muted-foreground">No launch link</span>}
     </li>)}
-  </ul> : <p className="rounded-lg border p-4 text-sm text-muted-foreground">No accessible apps.</p>
+  </ul> : <EmptyRow>No accessible apps.</EmptyRow>
 }
 export function MyApps() {
   const me = useMe()
@@ -45,32 +48,33 @@ export function MyApps() {
   const firstOrg = me.orgs[0]
   return <><PageHeader title="My apps" description="Applications you can access across your organizations." />
     <Input type="search" aria-label="Search my apps" placeholder="Search apps" maxLength={100} value={search} onChange={(e) => setSearch(e.target.value)} className="sm:max-w-xs" />
-    {query.isPending ? <p role="status">Loading apps…</p> : query.isError ? <p role="alert">{query.error.message}</p>
-      : filtered.length ? <AppAccessList apps={filtered} />
-      : query.data.length > 0 ? <EmptyState
+    <QueryState pending={query.isPending} pendingLabel="Loading apps" error={query.error} errorTitle="Could not load your apps" onRetry={() => void query.refetch()} retrying={query.isFetching}>
+      {filtered.length ? <AppAccessList apps={filtered} />
+      : query.data?.length ? <EmptyState
           tone="no-results"
           icon={SearchX}
           title="No matching apps"
           description={`No accessible app matches “${search.trim()}” — clear the search to see all of your apps.`}
-          action={<Button variant="outline" className="pointer-coarse:h-11" onClick={() => setSearch("")}>Clear search</Button>}
+          action={<Button variant="outline" onClick={() => setSearch("")}>Clear search</Button>}
         />
       : <EmptyState
           icon={LayoutGrid}
           title="No accessible apps yet"
           description="Apps you can open appear here once your role in an organization includes app permissions."
           action={firstOrg
-            ? <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/orgs/$orgId/overview" params={{ orgId: firstOrg.id }}>View organization</Link></Button>
+            ? <Button asChild variant="outline"><Link to="/orgs/$orgId/overview" params={{ orgId: firstOrg.id }}>View organization</Link></Button>
             : me.appManage
-              ? <Button asChild className="pointer-coarse:h-11"><Link to="/applications/register" search={{ q: "" }}><Plus aria-hidden />Register application</Link></Button>
-              : <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/account/security">Account security</Link></Button>}
+              ? <Button asChild><Link to="/applications/register" search={{ q: "" }}><Plus aria-hidden />Register application</Link></Button>
+              : <Button asChild variant="outline"><Link to="/account/security">Account security</Link></Button>}
         />}
+    </QueryState>
   </>
 }
 type Draft = { email: string; name: string }
 function AddUserDialog({ close, review, draft, error }: { close: () => void; review: (draft: Draft) => void; draft?: Draft; error?: string }) {
   return <Dialog open onOpenChange={(open) => { if (!open) close() }}><DialogContent>
     <DialogHeader><DialogTitle>Add user</DialogTitle><DialogDescription>Create a passwordless account. The person signs in with a code emailed to this address.</DialogDescription></DialogHeader>
-    <form className="space-y-3" onSubmit={(event) => {
+    <form className="space-y-4" onSubmit={(event) => {
       event.preventDefault()
       const form = event.currentTarget, fields = new FormData(form), name = form.elements.namedItem("name") as HTMLInputElement
       const draft = { email: String(fields.get("email") ?? "").trim().toLowerCase(), name: String(fields.get("name") ?? "").trim() }
@@ -79,10 +83,10 @@ function AddUserDialog({ close, review, draft, error }: { close: () => void; rev
       if (!form.reportValidity()) return
       review(draft)
     }}>
-      <label className="block text-sm font-medium">Email<Input name="email" type="email" required maxLength={254} autoComplete="off" autoFocus defaultValue={draft?.email} className="pointer-coarse:h-11" /></label>
-      <label className="block text-sm font-medium">Name<Input name="name" required maxLength={120} autoComplete="off" defaultValue={draft?.name} className="pointer-coarse:h-11" onInput={(e) => e.currentTarget.setCustomValidity("")} /></label>
+      <Field><FieldLabel>Email</FieldLabel><Input name="email" type="email" required maxLength={254} autoComplete="off" autoFocus defaultValue={draft?.email} /></Field>
+      <Field><FieldLabel>Name</FieldLabel><Input name="name" required maxLength={120} autoComplete="off" defaultValue={draft?.name} onInput={(e) => e.currentTarget.setCustomValidity("")} /></Field>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11">Continue</Button></div>
+      <DialogFooter><Button variant="outline" type="button" onClick={close}>Cancel</Button><Button>Continue</Button></DialogFooter>
     </form>
   </DialogContent></Dialog>
 }
@@ -104,12 +108,12 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
     queryFn: ({signal}) => json<{items: Row[]; next: string | null}>(`${path(kind)}?${new URLSearchParams({q,after,...(showDeleted ? {deleted:"true"} : {})})}`,{signal}) })
   const trimmed = q.trim()
   const trulyEmpty = query.isSuccess && !query.data.items.length && !trimmed && !after
-  const addUserAction = (align: "end" | "center") => <div className={`flex flex-col gap-1 ${align === "end" ? "items-end" : "items-center"}`}>
-    {emailSignInOff && <p id="add-user-off" className={`order-last text-sm text-muted-foreground ${align === "end" ? "text-right" : "text-center"}`}>Adding users needs email sign-in, which is off here.</p>}
-    <Button className="pointer-coarse:h-11" disabled={!emailSignIn} aria-describedby={emailSignInOff ? "add-user-off" : undefined} onClick={() => setAdding({})}><Plus aria-hidden />Add user</Button>
+  const addUserAction = (align: "end" | "center") => <div className={`flex flex-col gap-1 ${align === "end" ? "items-start sm:items-end" : "items-center"}`}>
+    {emailSignInOff && <p id="add-user-off" className={`order-last text-sm text-muted-foreground ${align === "end" ? "sm:text-right" : "text-center"}`}>Adding users needs email sign-in, which is off here.</p>}
+    <Button disabled={!emailSignIn} aria-describedby={emailSignInOff ? "add-user-off" : undefined} onClick={() => setAdding({})}><Plus aria-hidden />Add user</Button>
   </div>
   return <><PageHeader title={title} description={org ? "Search and manage organizations across the system." : "Find users, memberships, apps and active sessions."}
-    actions={org && me.orgManage && !creating && !trulyEmpty ? <Button className="pointer-coarse:h-11" onClick={() => setCreating(true)}>Create organization</Button> :
+    actions={org && me.orgManage && !creating && !trulyEmpty ? <Button onClick={() => setCreating(true)}>Create organization</Button> :
       !org && me.userManage && !adding && !trulyEmpty ? addUserAction("end") : null} />
     {creating && org && me.orgManage && <OrgEdit onDone={() => setCreating(false)} />}
     {!org && adding && <AddUserDialog draft={adding.draft} error={adding.error} close={() => setAdding(false)} review={(draft) => {
@@ -126,11 +130,12 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
     }} />}
     {action && <ConfirmUserAction action={action} close={() => setAction(undefined)} refresh={() => cache.invalidateQueries({queryKey:["directory"]})} />}
     {!canRead ? <p role="alert">You don’t have access to this directory.</p> : <>
-      <div className="flex flex-wrap items-center gap-3"><Input type="search" aria-label={`Search ${title.toLowerCase()}`} placeholder={org ? "Search name or slug" : "Search name or email"} value={q} maxLength={100} onChange={(e) => { setQ(e.target.value); setAfter("") }} className="max-w-xs" />
-        <Button type="button" variant="outline" size="sm" aria-pressed={showDeleted} onClick={() => { setShowDeleted(!showDeleted); setAfter("") }}>Show deleted</Button></div>
-      {query.isPending ? <p role="status">Loading…</p> : query.isError ? <p role="alert">{query.error.message}</p> : query.data.items.length ? <ul className="divide-y rounded-lg border">
-        {query.data.items.map((r) => <li key={r.id}><Link to={org ? "/system/organizations/$id" : "/system/users/$id"} params={{id:r.id}} className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 px-4 py-2 hover:bg-muted">
-          <span className="min-w-0 font-semibold [overflow-wrap:anywhere]">{r.name} <span className="text-sm font-normal text-muted-foreground">{r.email ?? r.slug}</span></span>
+      <div className="flex flex-wrap items-center gap-3"><Input type="search" aria-label={`Search ${title.toLowerCase()}`} placeholder={org ? "Search name or slug" : "Search name or email"} value={q} maxLength={100} onChange={(e) => { setQ(e.target.value); setAfter("") }} className="sm:max-w-xs" />
+        <Button type="button" variant="outline" aria-pressed={showDeleted} className="aria-pressed:bg-accent" onClick={() => { setShowDeleted(!showDeleted); setAfter("") }}>Show deleted</Button></div>
+      <QueryState pending={query.isPending} pendingLabel={`Loading ${title.toLowerCase()}`} error={query.error} errorTitle={`Could not load ${title.toLowerCase()}`} onRetry={() => void query.refetch()} retrying={query.isFetching}>
+      {query.data?.items.length ? <ul className="divide-y overflow-hidden rounded-lg border bg-card">
+        {query.data.items.map((r) => <li key={r.id}><Link to={org ? "/system/organizations/$id" : "/system/users/$id"} params={{id:r.id}} className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 px-4 py-2 text-sm hover:bg-muted/50">
+          <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{r.name} <span className="font-normal text-muted-foreground">{r.email ?? r.slug}</span></span>
           <span className="text-xs capitalize text-muted-foreground">{r.deleted_at ? "Deleted" : r.status ?? (r.suspended ? "Suspended" : "Active")}</span>
         </Link></li>)}
       </ul> : trimmed ? <EmptyState
@@ -140,13 +145,13 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
         description={org
           ? `No organization matches “${trimmed}” — clear the search to see all organizations.`
           : `No user matches “${trimmed}” — clear the search to see all users.`}
-        action={<Button variant="outline" className="pointer-coarse:h-11" onClick={() => { setQ(""); setAfter("") }}>Clear search</Button>}
+        action={<Button variant="outline" onClick={() => { setQ(""); setAfter("") }}>Clear search</Button>}
       /> : after ? <EmptyState
         tone="no-results"
         icon={org ? Building2 : Users}
         title={org ? "No more organizations" : "No more users"}
         description="No entries remain on this page — return to the first page."
-        action={<Button variant="outline" className="pointer-coarse:h-11" onClick={() => setAfter("")}>First page</Button>}
+        action={<Button variant="outline" onClick={() => setAfter("")}>First page</Button>}
       /> : <EmptyState
         icon={org ? Building2 : Users}
         title={org ? "No organizations yet" : "No users yet"}
@@ -155,13 +160,14 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
           : "Add a passwordless user account so they can sign in with an emailed code and be assigned to organizations."}
         action={org
           ? (me.orgManage && !creating
-              ? <Button className="pointer-coarse:h-11" onClick={() => setCreating(true)}><Plus aria-hidden />Create organization</Button>
-              : <Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>)
+              ? <Button onClick={() => setCreating(true)}><Plus aria-hidden />Create organization</Button>
+              : <Button variant="outline" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>)
           : (me.userManage && !adding
               ? addUserAction("center")
-              : <Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>)}
+              : <Button variant="outline" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>)}
       />}
-      <div className="flex gap-2">{after && !(query.isSuccess && !query.data.items.length && !trimmed) && <Button variant="outline" onClick={() => setAfter("")}>First page</Button>}{query.data?.next && <Button variant="outline" onClick={() => setAfter(query.data!.next!)}>Next page</Button>}</div>
+      </QueryState>
+      <div className="flex gap-2 empty:hidden">{after && !(query.isSuccess && !query.data.items.length && !trimmed) && <Button variant="outline" onClick={() => setAfter("")}>First page</Button>}{query.data?.next && <Button variant="outline" onClick={() => setAfter(query.data!.next!)}>Next page</Button>}</div>
     </>}
   </>
 }
@@ -182,11 +188,11 @@ function OrgEdit({ item, onDone }: { item?: Detail; onDone: () => void }) {
     } catch (e) { setError(e instanceof Error ? e.message : "Could not save organization.") }
     finally {setBusy(false)}
   }
-  return <form onSubmit={save} className="space-y-3 rounded-lg border p-4">
-    <fieldset disabled={busy} className="space-y-3">
-      <label className="block text-sm font-medium">Organization name<Input name="name" required maxLength={100} defaultValue={item?.name} /></label>
-      {!item ? <label className="block text-sm font-medium">Slug<Input name="slug" required minLength={2} maxLength={63} pattern={String.raw`[a-z0-9][a-z0-9\-]{1,62}`} /></label> :
-        ["active","suspended"].includes(item.status ?? "") && <label className="flex flex-wrap items-center gap-2 text-sm">Status<select name="status" className="rounded border bg-background p-2" defaultValue={item.status}><option value="active">Active</option><option value="suspended">Suspended</option></select><span className="text-muted-foreground">Suspending also blocks access through descendants.</span></label>}
+  return <form onSubmit={save} className="rounded-lg border bg-card p-4">
+    <fieldset disabled={busy} className="max-w-xl space-y-4">
+      <Field><FieldLabel>Organization name</FieldLabel><Input name="name" required maxLength={100} defaultValue={item?.name} /></Field>
+      {!item ? <Field><FieldLabel>Slug</FieldLabel><Input name="slug" required minLength={2} maxLength={63} pattern={String.raw`[a-z0-9][a-z0-9\-]{1,62}`} /></Field> :
+        ["active","suspended"].includes(item.status ?? "") && <label className="grid gap-1.5 text-sm font-medium">Status<NativeSelect name="status" className="sm:max-w-48" defaultValue={item.status}><option value="active">Active</option><option value="suspended">Suspended</option></NativeSelect><span className="text-xs font-normal text-muted-foreground">Suspending also blocks access through descendants.</span></label>}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <div className="flex gap-2"><Button variant="outline" type="button" onClick={onDone}>Cancel</Button><Button>{busy ? "Saving…" : item ? "Save organization" : "Create organization"}</Button></div>
     </fieldset>
@@ -208,9 +214,9 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
     finally { setBusy(false) }
   }}>
     <fieldset disabled={busy} className="flex flex-wrap items-center gap-2">
-      <select name="role" aria-label={`Role for ${member.name}`} className="max-w-full rounded border bg-background p-2" defaultValue={member.role}>
+      <NativeSelect name="role" aria-label={`Role for ${member.name}`} className="w-40" defaultValue={member.role}>
         {options.map((role) => <option key={role}>{role}</option>)}
-      </select>
+      </NativeSelect>
       <Button size="sm" variant="outline">{busy ? "Saving…" : "Save role"}</Button>
       <ConfirmButton size="sm" variant="ghost" mode="hold" label="Remove member" description="This does not delete their account."
         onConfirm={async () => {
@@ -253,7 +259,7 @@ export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail:
     <p>{mail.sent ? <>We emailed a 6-digit code to <b className="font-medium text-foreground">{email}</b>.</>
       : <>We’ll email a 6-digit code to <b className="font-medium text-foreground">{email}</b>.</>} It expires in 5 minutes; three wrong tries and you’ll need a new one.</p>
     {mail.sent && mail.wait > 0 ? <span aria-live="polite" className="inline-block text-muted-foreground">Resend code in {Math.floor(mail.wait / 60)}:{String(mail.wait % 60).padStart(2, "0")}</span>
-      : <Button type="button" variant="outline" size="sm" className="pointer-coarse:h-11" onClick={onSend}>{mail.sent ? "Resend code" : <><Mail aria-hidden /> Send code</>}</Button>}
+      : <Button type="button" variant="outline" size="sm" onClick={onSend}>{mail.sent ? "Resend code" : <><Mail aria-hidden /> Send code</>}</Button>}
   </div>
 }
 /** Critical actions (CONSOLE §3): the operator proves it is them with an authenticator code or a code mailed to their
@@ -311,18 +317,18 @@ export function ConfirmUserAction({ action, close, refresh, refreshConflict, blo
     {!method ? <p className="text-sm">This action needs an authenticator code or an emailed code, and neither is available for your account.</p> : <form onSubmit={(event) => {
       event.preventDefault()
       confirm(String(new FormData(event.currentTarget).get("code") ?? ""))
-    }}><fieldset disabled={busy} className="space-y-3">
+    }}><fieldset disabled={busy} className="space-y-4">
       <h3 className="text-sm font-semibold">Confirm it’s you</h3>
       {blocked && <p role="status" className="text-sm text-muted-foreground">Checking the current state before you can confirm…</p>}
       {methods.length > 1 && <ToggleGroup type="single" variant="outline" size="sm" value={method} aria-label="Confirm with"
         onValueChange={(next) => { if (next) setChosen(next as Method); setError(""); setAttempt((n) => n + 1) }}>
-        <ToggleGroupItem value="totp" className="pointer-coarse:h-11">Authenticator app</ToggleGroupItem>
-        <ToggleGroupItem value="email" className="pointer-coarse:h-11">Email me a code</ToggleGroupItem>
+        <ToggleGroupItem value="totp">Authenticator app</ToggleGroupItem>
+        <ToggleGroupItem value="email">Email me a code</ToggleGroupItem>
       </ToggleGroup>}
       {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p> : <MailedCodePrompt email={me.user.email} mail={mail} onSend={send} />}
       <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy || blocked} onCommit={confirm} />
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <div className="flex flex-wrap justify-end gap-2"><Button variant="outline" type="button" className="pointer-coarse:h-11" onClick={close}>Cancel</Button><Button className="pointer-coarse:h-11" disabled={blocked}>{busy ? "Verifying…" : "Verify and confirm"}</Button></div>
+      <DialogFooter><Button variant="outline" type="button" onClick={close}>Cancel</Button><Button disabled={blocked}>{busy ? "Verifying…" : "Verify and confirm"}</Button></DialogFooter>
     </fieldset></form>}
     <Link to="/account/security" className="text-sm underline">Account security</Link>
   </DialogContent></Dialog>
@@ -342,16 +348,15 @@ function ReparentOrg({ item, begin }: { item: Detail; begin: (parentId: string |
         after = page.next
       }
     } })
-  return <form className="space-y-3 rounded-lg border p-4" onSubmit={(event) => { event.preventDefault(); begin(parent || null) }}>
-    <h2 className="text-sm font-semibold">Re-parent organization</h2>
+  return <form className="space-y-3 rounded-lg border bg-card p-4" onSubmit={(event) => { event.preventDefault(); begin(parent || null) }}>
+    <SectionHeader title="Re-parent organization" description="The whole descendant tree moves. Memberships do not change." />
     {options.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading organizations…</p>
-      : options.isError ? <p role="alert" className="text-sm text-destructive">Could not load organizations. <Button type="button" size="sm" variant="outline" className="pointer-coarse:min-h-11 align-middle" onClick={() => void options.refetch()}>Retry</Button></p>
+      : options.isError ? <p role="alert" className="text-sm text-destructive">Could not load organizations. <Button type="button" size="sm" variant="outline" className="align-middle" onClick={() => void options.refetch()}>Retry</Button></p>
       : null}
-    <label className="block space-y-1.5 text-sm font-medium">New parent<select aria-label="New parent organization" className="block w-full rounded-md border bg-background px-3 py-2 text-sm" value={parent} disabled={options.isPending || options.isError} onChange={(event) => setParent(event.target.value)}>
+    <label className="grid max-w-xl gap-1.5 text-sm font-medium">New parent<NativeSelect aria-label="New parent organization" value={parent} disabled={options.isPending || options.isError} onChange={(event) => setParent(event.target.value)}>
       <option value="">No parent (root)</option>
       {(options.data?.items ?? []).filter((org) => org.id !== item.id && !org.deleted_at).map((org) => <option key={org.id} value={org.id}>{org.name} · {org.slug}</option>)}
-    </select></label>
-    <p className="text-xs text-muted-foreground">The whole descendant tree moves. Memberships do not change.</p>
+    </NativeSelect></label>
     <Button size="sm" variant="outline" disabled={options.isPending || options.isError}>Continue</Button>
   </form>
 }
@@ -370,14 +375,13 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
   const canRead = org ? me.orgRead : me.userRead
   const query = useQuery({...directoryDetailQuery(kind, me.user.id, id), enabled: !!canRead})
   if (!canRead) return <p role="alert">You don’t have access to this directory.</p>
-  if (query.isPending) return <p role="status">Loading…</p>
-  if (query.isError) return <p role="alert">{query.error.message}</p>
+  if (query.isPending || query.isError) return <QueryState pending={query.isPending} pendingLabel="Loading" error={query.error} errorTitle={`Could not load this ${org ? "organization" : "user"}`} onRetry={() => void query.refetch()} retrying={query.isFetching}>{null}</QueryState>
   const item=query.data
   const status = org ? (item.deleted_at ? "Deleted" : item.status) : (item.deleted_at ? "Deleted" : item.suspended ? "Suspended" : "Active")
   const members = org ? item.members : item.memberships
   const memberEmpty = !members?.length
-  return <div className="space-y-6">
-    <Link className="text-sm text-muted-foreground underline-offset-4 hover:underline" to={org ? "/system/organizations" : "/system/users"}>{org ? "Organizations" : "Users"}</Link>
+  return <>
+    <PageCrumbs current={item.name}><Link to={org ? "/system/organizations" : "/system/users"}>{org ? "Organizations" : "Users"}</Link></PageCrumbs>
     <PageHeader title={item.name} description={<span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">{org ? item.kind : item.email}{" · "}<StatusWord word={status} />{org && !item.eligible && item.status === "active" ? <span>· Access blocked by ancestry</span> : null}</span>}
       actions={org && me.orgManage && !item.pinned && !editing ? <Button variant="outline" onClick={()=>setEditing(true)}>Edit organization</Button> : null} />
     {action && <ConfirmUserAction action={action} close={()=>setAction(undefined)} refresh={()=>Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])} />}
@@ -385,14 +389,11 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
       <div className="min-w-0 space-y-6">
         {editing && org && me.orgManage && <OrgEdit item={item} onDone={()=>setEditing(false)} />}
         {org && me.orgManage && !item.pinned && !item.deleted_at && <ReparentOrg item={item} begin={(parentId) => setAction({title:`Re-parent ${item.name}`,url:`${path(kind,id)}/reparent`,method:"POST",fields:{parent_id:parentId},description:"Moves this organization and its descendants under the chosen parent. Memberships do not change."})} />}
-        <section className="overflow-hidden rounded-lg border">
-          <header className="flex items-center justify-between gap-2 border-b bg-muted/40 px-4 py-2.5">
-            <h2 className="text-sm font-semibold">{org ? "Members" : "Memberships"}</h2>
-            {!memberEmpty && (item.more_members || item.more_memberships) && <span className="text-xs text-muted-foreground">Showing the first 100.</span>}
-          </header>
+        <section className="space-y-3">
+          <SectionHeader title={org ? "Members" : "Memberships"} description={!memberEmpty && (item.more_members || item.more_memberships) ? "Showing the first 100." : undefined} />
           {memberEmpty
-            ? <EmptyState icon={Users} headingLevel={3} tone="no-results" className="border-0" title={org ? "No members" : "No memberships"} description={org ? "People added to this organization appear here with their roles." : "This account belongs to no organization yet."} />
-            : <ul className="divide-y">{org ? item.members?.map((m) => <li key={m.member_id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-sm">
+            ? <EmptyRow>{org ? "No members. People added to this organization appear here with their roles." : "No memberships. This account belongs to no organization yet."}</EmptyRow>
+            : <ul className="divide-y rounded-lg border bg-card">{org ? item.members?.map((m) => <li key={m.member_id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-sm">
         <span className="[overflow-wrap:anywhere]"><span className="font-medium">{m.name}</span> · <span className="text-muted-foreground">{m.email}</span></span>
         {me.orgManage && item.eligible && !item.pinned && m.id !== me.user.id && !m.role.split(",").some((r) => r === "owner" || r.toLowerCase().startsWith("platform_"))
           ? <MemberRole org={id} member={m} roles={item.roles ?? []} /> : <span className="text-muted-foreground">{m.role}</span>}
@@ -401,17 +402,17 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
         <span className="text-muted-foreground">{m.role}</span>
       </li>)}</ul>}
         </section>
-        {org ? <section className="space-y-2"><h2 className="text-sm font-semibold">Custom roles</h2>
-          <div className="flex min-w-0 flex-wrap gap-1.5">{item.roles?.length ? item.roles.map((r) => <span key={r} className="min-w-0 rounded-md border bg-muted/40 px-2 py-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">{r}</span>) : <p className="text-sm text-muted-foreground">None.</p>}</div>
+        {org ? <section className="space-y-3"><SectionHeader title="Custom roles" />
+          <div className="flex min-w-0 flex-wrap gap-1.5">{item.roles?.length ? item.roles.map((r) => <span key={r} className="min-w-0 rounded-md border bg-muted/40 px-2 py-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">{r}</span>) : <EmptyRow className="w-full">No custom roles.</EmptyRow>}</div>
         </section> : <>
-          <section className="space-y-2"><h2 className="text-sm font-semibold">App access</h2><AppAccessList apps={item.apps ?? []} /></section>
-          {me.sessionRead && item.sessions && <section className="overflow-hidden rounded-lg border"><header className="border-b bg-muted/40 px-4 py-2.5"><h2 className="text-sm font-semibold">Active sessions</h2></header>{item.sessions.length ? <ul className="divide-y">{item.sessions.map((s)=><li key={s.id} className="px-4 py-2.5 text-sm"><span>Started {new Date(s.created_at).toLocaleString()}</span><span className="block text-xs text-muted-foreground">Expires {new Date(s.expires_at).toLocaleString()}</span>
-        {me.sessionRevoke && !item.protected_user && <Button size="sm" variant="outline" className="mt-2" onClick={()=>setAction({title:`End session for ${item.name}`,url:`${path(kind,id)}/sessions/${encodeURIComponent(s.id)}`,method:"POST",description:"Ends this Auth session. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire.",session:true})}>End session</Button>}</li>)}</ul> : <div className="px-4 py-3"><p className="text-sm text-muted-foreground">None.</p></div>}</section>}
+          <section className="space-y-3"><SectionHeader title="App access" /><AppAccessList apps={item.apps ?? []} /></section>
+          {me.sessionRead && item.sessions && <section className="space-y-3"><SectionHeader title="Active sessions" />{item.sessions.length ? <ul className="divide-y rounded-lg border bg-card">{item.sessions.map((s)=><li key={s.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-sm"><div><span>Started {new Date(s.created_at).toLocaleString()}</span><span className="block text-xs text-muted-foreground">Expires {new Date(s.expires_at).toLocaleString()}</span></div>
+        {me.sessionRevoke && !item.protected_user && <Button size="sm" variant="outline" onClick={()=>setAction({title:`End session for ${item.name}`,url:`${path(kind,id)}/sessions/${encodeURIComponent(s.id)}`,method:"POST",description:"Ends this Auth session. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire.",session:true})}>End session</Button>}</li>)}</ul> : <EmptyRow>No active sessions.</EmptyRow>}</section>}
         </>}
       </div>
       <aside className="space-y-4">
-        <section className="rounded-lg border p-4">
-          <h2 className="text-sm font-semibold">Details</h2>
+        <section className="rounded-lg border bg-card p-4">
+          <SectionHeader title="Details" />
           <dl className="mt-3 space-y-2.5 text-sm">
             <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">{org ? "Type" : "Email"}</dt><dd className="min-w-0 text-right [overflow-wrap:anywhere]">{org ? item.kind : item.email}</dd></div>
             <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Status</dt><dd><StatusWord word={status} /></dd></div>
@@ -420,15 +421,15 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
             {me.staffManage && item.developer && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Developer access</dt><dd>Granted</dd></div>}
           </dl>
         </section>
-        {org && me.orgManage && !item.pinned && <section className="rounded-lg border p-4">
-          <h2 className={cn("text-sm font-semibold", !item.deleted_at && "text-destructive")}>{item.deleted_at ? "Restore" : "Danger zone"}</h2>
+        {org && me.orgManage && !item.pinned && <section className="rounded-lg border bg-card p-4">
+          <SectionHeader title={item.deleted_at ? "Restore" : <span className="text-destructive">Danger zone</span>} />
           <p className="mt-1.5 text-xs text-muted-foreground">{item.deleted_at
             ? "The stored state is kept while deleted. Restore brings the organization back once its own state and ancestry allow it."
             : "Soft-deleting keeps the stored state. The organization and its descendants stop contributing access; members are not removed."}</p>
           <Button variant={item.deleted_at ? "outline" : "destructive"} className="mt-3 w-full" onClick={()=>setAction({title:`${item.deleted_at ? "Restore" : "Delete"} ${item.name}`,url:`${path(kind,id)}/${item.deleted_at ? "restore" : "delete"}`,method:"POST",description:item.deleted_at ? "Restores this organization. Its descendants become usable only when their own stored state and ancestry allow it." : "Soft-deletes this organization. Its stored status is kept, but the organization and its descendants no longer contribute access. This does not remove members."})}>{item.deleted_at ? "Restore organization" : "Delete organization"}</Button>
         </section>}
-        {!org && ((me.userManage && !item.protected_user) || (me.staffManage && item.developer_editable)) && <section className="rounded-lg border p-4">
-          <h2 className="text-sm font-semibold">Actions</h2>
+        {!org && ((me.userManage && !item.protected_user) || (me.staffManage && item.developer_editable)) && <section className="rounded-lg border bg-card p-4">
+          <SectionHeader title="Actions" />
           <div className="mt-3 flex flex-col items-stretch gap-2">
             {me.userManage && !item.protected_user && <>
               {(item.suspended || me.sessionRevoke) && <Button variant="outline" onClick={()=>setAction({title:item.suspended ? `Reactivate ${item.name}` : `Suspend ${item.name}`,url:path(kind,id),method:"PATCH",fields:{suspended:!item.suspended},description:item.suspended ? "The user can sign in again. Previous sessions will not be restored." : "Blocks sign-in and ends Auth sessions. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire."})}>{item.suspended ? "Reactivate user" : "Suspend user"}</Button>}
@@ -442,5 +443,5 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
         {org && me.orgs.some((o) => o.id === id) && <Link to="/orgs/$orgId/members" params={{orgId:id}} className="text-sm underline underline-offset-4">Open member and role workspace</Link>}
       </aside>
     </div>
-  </div>
+  </>
 }

@@ -34,7 +34,7 @@ function FieldGroup({ className, ...props }: Omit<React.ComponentProps<typeof Sd
 const fieldVariants = cva("group/field flex w-full gap-3 data-invalid:text-destructive", {
   variants: {
     orientation: {
-      vertical: ["flex-col [&>*]:w-full [&>.sr-only]:w-auto"],
+      vertical: ["flex-col gap-1.5 [&>*]:w-full [&>.sr-only]:w-auto"],
       horizontal: [
         "flex-row items-center",
         "[&>[data-slot=field-label]]:flex-auto",
@@ -93,8 +93,8 @@ function FieldDescription({ className, ...props }: Omit<React.ComponentProps<typ
   return (
     <SdkFieldDescription
       className={cn(
-        "text-sm leading-normal font-normal text-muted-foreground group-has-[[data-orientation=horizontal]]/field:text-balance",
-        "last:mt-0 nth-last-2:-mt-1 [[data-variant=legend]+&]:-mt-1.5",
+        "text-xs leading-normal font-normal text-muted-foreground group-has-[[data-orientation=horizontal]]/field:text-balance",
+        "[[data-variant=legend]+&]:-mt-1.5",
         "[&>a]:underline [&>a]:underline-offset-4 [&>a:hover]:text-primary",
         className
       )}

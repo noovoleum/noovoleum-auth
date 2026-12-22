@@ -4,14 +4,15 @@ import {
   createColumnHelper, rowSortingFeature, tableFeatures, useTable,
 } from "@tanstack/react-table"
 import { AsyncResult } from "effect/reactivity"
-import { ChevronDown, Download, Eraser, FileClock, Search, SearchX, ShieldCheck } from "lucide-react"
+import { ChevronDown, Download, Eraser, FileClock, Search, SearchX } from "lucide-react"
 import { useMemo, useState, type ChangeEvent } from "react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
+import { Field, FieldLabel } from "@/components/ui/field"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { DataTable } from "../components/data-table"
 import { QueryState } from "../components/query-state"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -111,21 +112,22 @@ function ExportDialog({ path, close }: { path: string; close: () => void }) {
   }
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
     <DialogHeader>
-      <DialogTitle className="flex items-center gap-2"><ShieldCheck className="size-5" />Confirm export</DialogTitle>
+      <DialogTitle>Confirm export</DialogTitle>
       <DialogDescription>The CSV keeps the filters on this page. Its download is recorded in the audit log.</DialogDescription>
     </DialogHeader>
-    {!method ? <p className="mt-4 text-sm">This action needs an authenticator code or an emailed code, and neither is available for your account.</p> : <>
-      {methods.length > 1 && <div className="mt-4 grid grid-cols-2 gap-2">
-        {methods.map((m) => <Button key={m} type="button" className="pointer-coarse:h-11" variant={method === m ? "default" : "secondary"} onClick={() => void choose(m)}>{m === "totp" ? "Authenticator" : "Email code"}</Button>)}
-      </div>}
-      <div className="mt-5 space-y-3">
+    {!method ? <p className="text-sm">This action needs an authenticator code or an emailed code, and neither is available for your account.</p> : <>
+      {methods.length > 1 && <ToggleGroup type="single" variant="outline" size="sm" value={method} aria-label="Confirm with" onValueChange={(next) => { if (next) void choose(next as "totp" | "email") }}>
+        <ToggleGroupItem value="totp">Authenticator app</ToggleGroupItem>
+        <ToggleGroupItem value="email">Email me a code</ToggleGroupItem>
+      </ToggleGroup>}
+      <div className="space-y-3">
         {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p>
           : me && <MailedCodePrompt email={me.user.email} mail={mail} onSend={() => void choose("email")} />}
         <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy} onCommit={(code) => void download(code)} />
       </div>
     </>}
-    {error && <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
-    <div className="mt-5 flex justify-end gap-2"><Button variant="ghost" className="pointer-coarse:h-11" onClick={close}>Cancel</Button>{busy && <span className="self-center text-sm text-muted-foreground">Preparing…</span>}</div>
+    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+    <DialogFooter>{busy && <span role="status" className="self-center text-sm text-muted-foreground">Preparing…</span>}<Button variant="outline" onClick={close}>Cancel</Button></DialogFooter>
   </DialogContent></Dialog>
 }
 
@@ -184,7 +186,7 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
         const open = expanded.has(key)
         const detailId = `audit-detail-table-${row.index}`
         return (<>
-          <button type="button" data-detail-toggle aria-expanded={open} aria-controls={detailId} aria-label={`Details for ${toWords(row.original.what)}`} onClick={() => toggle(key)} className="inline-flex w-full max-w-full items-center gap-1 text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:py-2">
+          <button type="button" data-detail-toggle aria-expanded={open} aria-controls={detailId} aria-label={`Details for ${toWords(row.original.what)}`} onClick={() => toggle(key)} className="inline-flex w-full max-w-full items-center gap-1 text-sm text-muted-foreground hover:text-foreground touch:min-h-11 touch:py-2">
             <ChevronDown className={cn("size-4 shrink-0 transition-transform", open && "rotate-180")} /><span className="min-w-0 flex-1 truncate font-mono text-xs">{detail.replace(/\s+/g, " ")}</span>
           </button>
           {open && <pre id={detailId} className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-2 font-mono text-xs">{detail}</pre>}
@@ -200,17 +202,17 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
   })
 
   return <>
-    <PageHeader title={title} description={description} actions={canExport && <Button variant="secondary" className="pointer-coarse:h-11" onClick={() => setExporting(true)}><Download />Export CSV</Button>} />
-    <form className="grid grid-cols-1 gap-3 rounded-xl border bg-card p-3 sm:grid-cols-2 lg:grid-cols-3" onSubmit={(e) => { e.preventDefault(); setFilters(draft) }}>
-      <div className="space-y-1"><Label htmlFor="audit-from">From</Label><Input id="audit-from" className="pointer-coarse:h-11" type="date" value={draft.from} onChange={set("from")} /></div>
-      <div className="space-y-1"><Label htmlFor="audit-to">To</Label><Input id="audit-to" className="pointer-coarse:h-11" type="date" value={draft.to} onChange={set("to")} /></div>
-      <div className="space-y-1"><Label htmlFor="audit-actor">Actor</Label><Input id="audit-actor" className="pointer-coarse:h-11" maxLength={200} value={draft.actor} onChange={set("actor")} placeholder="user:…" /></div>
-      <div className="space-y-1"><Label htmlFor="audit-action">Action prefix</Label><Input id="audit-action" className="pointer-coarse:h-11" maxLength={128} value={draft.action} onChange={set("action")} placeholder="member." /></div>
-      <div className="space-y-1"><Label htmlFor="audit-type">Type</Label><Input id="audit-type" list="audit-types" className="pointer-coarse:h-11" maxLength={128} value={draft.type} onChange={set("type")} placeholder="org.ceiling.updated" autoComplete="off" />
+    <PageHeader title={title} description={description} actions={canExport && <Button variant="secondary" onClick={() => setExporting(true)}><Download />Export CSV</Button>} />
+    <form className="grid grid-cols-1 gap-3 rounded-lg border bg-card p-4 sm:grid-cols-2 lg:grid-cols-4" onSubmit={(e) => { e.preventDefault(); setFilters(draft) }}>
+      <Field><FieldLabel htmlFor="audit-from">From</FieldLabel><Input id="audit-from" type="date" value={draft.from} onChange={set("from")} /></Field>
+      <Field><FieldLabel htmlFor="audit-to">To</FieldLabel><Input id="audit-to" type="date" value={draft.to} onChange={set("to")} /></Field>
+      <Field><FieldLabel htmlFor="audit-actor">Actor</FieldLabel><Input id="audit-actor" maxLength={200} value={draft.actor} onChange={set("actor")} placeholder="user:…" /></Field>
+      <Field><FieldLabel htmlFor="audit-action">Action prefix</FieldLabel><Input id="audit-action" maxLength={128} value={draft.action} onChange={set("action")} placeholder="member." /></Field>
+      <Field><FieldLabel htmlFor="audit-type">Type</FieldLabel><Input id="audit-type" list="audit-types" maxLength={128} value={draft.type} onChange={set("type")} placeholder="org.ceiling.updated" autoComplete="off" />
         {/* Suggestions are the types already loaded for this scope, so the exact filter only ever offers what the list can match. */}
-        <datalist id="audit-types">{[...new Set(rows.map((row) => row.type).filter(Boolean) as string[])].sort().map((type) => <option key={type} value={type} />)}</datalist></div>
-      <div className="space-y-1"><Label htmlFor="audit-class">Class</Label><Select value={draft.class || "all"} onValueChange={(value) => setDraft((d) => ({ ...d, class: value === "all" ? "" : value }))}>
-        <SelectTrigger id="audit-class" className="w-full min-w-0 max-md:min-h-11 max-md:h-11 pointer-coarse:min-h-11 pointer-coarse:h-11"><SelectValue /></SelectTrigger>
+        <datalist id="audit-types">{[...new Set(rows.map((row) => row.type).filter(Boolean) as string[])].sort().map((type) => <option key={type} value={type} />)}</datalist></Field>
+      <Field><FieldLabel htmlFor="audit-class">Class</FieldLabel><Select value={draft.class || "all"} onValueChange={(value) => setDraft((d) => ({ ...d, class: value === "all" ? "" : value }))}>
+        <SelectTrigger id="audit-class" className="w-full min-w-0"><SelectValue /></SelectTrigger>
         <SelectContent>
           <SelectItem value="all">All classes</SelectItem>
           <SelectItem value="audit">Audit</SelectItem>
@@ -218,10 +220,10 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
           <SelectItem value="contract" disabled>Contract (not in this log)</SelectItem>
           <SelectItem value="approval" disabled>Approval (not in this log)</SelectItem>
         </SelectContent>
-      </Select></div>
-      <div className="space-y-1"><Label htmlFor="audit-subject">Subject</Label><Input id="audit-subject" className="pointer-coarse:h-11" maxLength={512} value={draft.subject} onChange={set("subject")} placeholder="org:… or user:…" autoComplete="off" /></div>
-      <div className="space-y-1"><Label htmlFor="audit-q">Search</Label><Input id="audit-q" className="pointer-coarse:h-11" maxLength={100} value={draft.q} onChange={set("q")} placeholder="Text in action" /></div>
-      <div className="col-span-full flex justify-end gap-2 border-t pt-3"><Button type="button" variant="ghost" className="pointer-coarse:h-11" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}><Eraser />Clear</Button><Button type="submit" className="pointer-coarse:h-11"><Search />Apply</Button></div>
+      </Select></Field>
+      <Field><FieldLabel htmlFor="audit-subject">Subject</FieldLabel><Input id="audit-subject" maxLength={512} value={draft.subject} onChange={set("subject")} placeholder="org:… or user:…" autoComplete="off" /></Field>
+      <Field><FieldLabel htmlFor="audit-q">Search</FieldLabel><Input id="audit-q" maxLength={100} value={draft.q} onChange={set("q")} placeholder="Text in action" /></Field>
+      <div className="col-span-full flex justify-end gap-2"><Button type="button" variant="ghost" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}><Eraser />Clear</Button><Button type="submit"><Search />Apply</Button></div>
     </form>
 
     <QueryState
@@ -238,7 +240,7 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
           icon={SearchX}
           title="No matching audit events"
           description="No audit events match the active filters — adjust or clear the filters to see recent activity."
-          action={<Button variant="outline" className="pointer-coarse:h-11" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}>Clear filters</Button>}
+          action={<Button variant="outline" onClick={() => { setDraft(EMPTY); setFilters(EMPTY) }}>Clear filters</Button>}
         />
       ) : (
         <EmptyState
@@ -247,7 +249,7 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
           description={orgId
             ? "Access-control changes for this organization will appear here as members and roles are updated."
             : "Access-control changes across the identity provider will appear here as activity is recorded."}
-          action={<Button variant="outline" className="pointer-coarse:h-11" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
+          action={<Button variant="outline" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Refresh"}</Button>}
         />
       )}
     >
@@ -277,11 +279,11 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
         />
         <div className="flex items-center justify-between gap-3">
           <p className="text-sm text-muted-foreground">{rows.length} event{rows.length === 1 ? "" : "s"}{shownFilters.length ? " matching the filters" : ""}</p>
-          {query.hasNextPage && <Button variant="secondary" className="pointer-coarse:h-11" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{query.isFetchingNextPage ? "Loading…" : "Load more"}</Button>}
+          {query.hasNextPage && <Button variant="secondary" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{query.isFetchingNextPage ? "Loading…" : "Load more"}</Button>}
         </div>
       </>}
     </QueryState>
-      {nextPageError && <div role="alert" className="flex items-center gap-3 text-sm"><span>Couldn’t load more audit activity.</span><Button variant="outline" size="sm" className="pointer-coarse:h-11" onClick={() => void query.fetchNextPage()}>Retry</Button></div>}
+      {nextPageError && <div role="alert" className="flex items-center gap-3 text-sm"><span>Couldn’t load more audit activity.</span><Button variant="outline" size="sm" onClick={() => void query.fetchNextPage()}>Retry</Button></div>}
     {exporting && <ExportDialog path={exportPath} close={() => setExporting(false)} />}
   </>
 }

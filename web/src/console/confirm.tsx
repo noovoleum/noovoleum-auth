@@ -13,8 +13,6 @@ import { cn } from "@/lib/utils"
 const HOLD_MS = 1200
 const ARM_MS = 3000
 const NUDGE_MS = 2500
-// Phone and coarse-pointer controls are at least 44 px tall.
-const TOUCH = "max-md:h-11 pointer-coarse:h-11"
 
 type ConfirmButtonProps = Omit<ComponentProps<typeof Button>, "type" | "onClick" | "children" | "asChild"> & {
   label: string
@@ -144,13 +142,13 @@ export function ConfirmButton({ label, mode, title, confirmText, description, er
           <AlertDialogDescription>{description ?? "This action cannot be undone."}</AlertDialogDescription>
         </AlertDialogHeader>
         <label className="block text-sm font-medium">Type <span className="font-mono">{target}</span> to confirm
-          <Input value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} className={cn("mt-1.5 font-mono", TOUCH)} />
+          <Input value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} className="mt-1.5 font-mono" />
         </label>
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <AlertDialogFooter>
-          <AlertDialogCancel className={TOUCH}>Cancel</AlertDialogCancel>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
           <AlertDialogClose disabled={disabled || typed !== target} action={() => (disabled || typed !== target ? undefined : onConfirm())}
-            className={cn(TOUCH, resolvedVariant === "destructive"
+            className={cn(resolvedVariant === "destructive"
               ? "bg-destructive text-white hover:bg-destructive/90 focus-visible:ring-destructive/20"
               : "bg-primary text-primary-foreground hover:bg-primary/90")}>
             Confirm

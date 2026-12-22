@@ -27,8 +27,8 @@ export function SettingsLayout({
   className?: string
 }) {
   return (
-    <div className={cn("grid md:grid-cols-[12rem_1fr]", className)}>
-      <nav aria-label="Settings sections" className="flex gap-1 overflow-x-auto border-b p-2 md:flex-col md:border-r md:border-b-0">
+    <div className={cn("grid gap-4 md:grid-cols-[11rem_minmax(0,1fr)] md:gap-6", className)}>
+      <nav aria-label="Settings sections" className="flex gap-1 overflow-x-auto border-b pb-2 md:flex-col md:border-b-0 md:pb-0">
         {sections.map((section) => {
           const isActive = section.id === active
           const destructive = section.tone === "destructive"
@@ -39,7 +39,7 @@ export function SettingsLayout({
               onClick={() => onSelect(section.id)}
               aria-current={isActive ? "page" : undefined}
               className={cn(
-                "flex items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm whitespace-nowrap transition-colors pointer-coarse:min-h-11",
+                "flex items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm whitespace-nowrap transition-colors touch:min-h-11",
                 isActive
                   ? destructive ? "bg-accent font-medium text-destructive" : "bg-accent font-medium"
                   : destructive

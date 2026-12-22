@@ -7,6 +7,7 @@ import { useAtomValue } from "@effect/atom-react"
 import { useQuery } from "@tanstack/react-query"
 import { AsyncResult } from "effect/reactivity"
 import { Boxes, BookOpen, Building2, Check, ChevronsUpDown, Fingerprint, Gauge, History, KeyRound, LayoutGrid, LogOut, MonitorSmartphone, Search, Settings, ShieldHalf, Users, UserCog } from "lucide-react"
+import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb"
 import { AppIcon, AppSwitcher, TopBar } from "@noovoleum/ui"
 import {
   Sidebar, SidebarContent, SidebarGroup, SidebarGroupLabel, SidebarInset, SidebarMenu,
@@ -336,12 +337,39 @@ export function Fatal({ message }: { message: string }) {
 
 export function PageHeader({ title, description, actions }: { title: string; description?: React.ReactNode; actions?: React.ReactNode }) {
   return (
-    <div className="flex flex-wrap items-end justify-between gap-3">
-      <div>
+    <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+      <div className="min-w-0 flex-1 basis-72">
         <h1 className="text-[26px] leading-tight font-semibold tracking-tight [overflow-wrap:anywhere]">{title}</h1>
         {description && <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{description}</p>}
       </div>
       {actions}
     </div>
+  )
+}
+
+/** A titled part of a page. `level` 3 sits inside a level 2 section. */
+export function SectionHeader({ title, description, actions, id, level = 2 }: { title: React.ReactNode; description?: React.ReactNode; actions?: React.ReactNode; id?: string; level?: 2 | 3 }) {
+  const Heading = level === 3 ? "h3" : "h2"
+  return (
+    <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+      <div className="min-w-0 flex-1 basis-72">
+        <Heading id={id} className={level === 3 ? "text-sm font-semibold" : "text-base font-semibold"}>{title}</Heading>
+        {description && <p className="mt-0.5 max-w-2xl text-sm text-muted-foreground">{description}</p>}
+      </div>
+      {actions}
+    </div>
+  )
+}
+
+/** The way back from a detail page: a link to its list, then where you are. */
+export function PageCrumbs({ children, current }: { children: React.ReactNode; current: string }) {
+  return (
+    <Breadcrumb>
+      <BreadcrumbList>
+        <BreadcrumbItem><BreadcrumbLink asChild>{children}</BreadcrumbLink></BreadcrumbItem>
+        <BreadcrumbSeparator />
+        <BreadcrumbItem className="min-w-0"><BreadcrumbPage className="[overflow-wrap:anywhere]">{current}</BreadcrumbPage></BreadcrumbItem>
+      </BreadcrumbList>
+    </Breadcrumb>
   )
 }

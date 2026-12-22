@@ -267,6 +267,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("option", name="dispatcher", exact=True).click()
             expect(page.get_by_role("combobox", name="Role of sari@nusantara.example", exact=True)).to_have_text("dispatcher")
             assert patches == [("PATCH", {"role": "dispatcher"})], patches
+            # Its Overview names the organization and leaves out the operator's own access, instead of a blank page.
+            page.goto(origin + "/orgs/nusantara/overview")
+            expect(page.get_by_role("heading", name="Nusantara Energi", exact=True)).to_be_visible()
+            expect(page.get_by_text("Your access by app", exact=True)).to_have_count(0)
             page.unroute("**/api/auth/organization/*?organizationId=nusantara")
             fixture("**/v1/me", ME)
 

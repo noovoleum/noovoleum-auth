@@ -32,7 +32,7 @@ export function CeilingPage({ orgId }: { orgId: string }) {
     <>
       <PageHeader title="Ceiling" description="The most this organisation can ever grant, whatever its own roles say. Set by Noovoleum platform admins."
         actions={admin && !everything && AsyncResult.isSuccess(apps) && hasPermissions && (
-          <Button className="pointer-coarse:h-11" onClick={() => save({ params: { orgId }, payload: { permissions: toMap(selected) } }).then((x) => {
+          <Button onClick={() => save({ params: { orgId }, payload: { permissions: toMap(selected) } }).then((x) => {
             if (x._tag === "Success") { toast.success("Ceiling saved. Applies at each member's next token refresh."); refresh() }
             else toast.error("Could not save the ceiling")
           })}>Save ceiling</Button>
@@ -42,7 +42,7 @@ export function CeilingPage({ orgId }: { orgId: string }) {
       {AsyncResult.isFailure(apps) ? (
         <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">
           <span>Could not load registered app permissions.</span>
-          <Button variant="outline" size="sm" className="pointer-coarse:h-11" onClick={refreshApps}>Retry</Button>
+          <Button variant="outline" size="sm" onClick={refreshApps}>Retry</Button>
         </div>
       ) : !AsyncResult.isSuccess(apps) ? (
         <Skeleton className="h-40 w-full" aria-label="Loading permissions" />
@@ -52,10 +52,10 @@ export function CeilingPage({ orgId }: { orgId: string }) {
           title="No app permissions registered yet"
           description="An organization ceiling caps permissions published by registered apps, so there is nothing to restrict until an app registers permissions."
           action={me.appManage
-            ? <Button asChild className="pointer-coarse:h-11"><Link to="/applications/register" search={{ q: "" }}><Plus aria-hidden />Register application</Link></Button>
+            ? <Button asChild><Link to="/applications/register" search={{ q: "" }}><Plus aria-hidden />Register application</Link></Button>
             : me.appRead
-              ? <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/applications" search={{ q: "" }}>View applications</Link></Button>
-              : <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/orgs/$orgId/roles" params={{ orgId }}>View roles</Link></Button>}
+              ? <Button asChild variant="outline"><Link to="/applications" search={{ q: "" }}>View applications</Link></Button>
+              : <Button asChild variant="outline"><Link to="/orgs/$orgId/roles" params={{ orgId }}>View roles</Link></Button>}
         />
       ) : (
         <div>
