@@ -3,9 +3,9 @@ import * as React from "react"
 import { Link, Navigate, Outlet, useNavigate, useParams, useLocation, type LinkProps } from "@tanstack/react-router"
 import { useAtomValue } from "@effect/atom-react"
 import { useQuery } from "@tanstack/react-query"
-import { AsyncResult } from "effect/reactivity"
+import { AsyncResult, Atom } from "effect/reactivity"
 import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, Check, FileCode2, Fingerprint, Gauge, History, KeyRound, LayoutGrid, Lock, MonitorSmartphone, Palette, Plug, ScrollText, Search, Settings, ShieldHalf, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
-import { AppShell, ScopeSelector, type Crumb, type NavGroup, type ShellApp } from "@noovoleum/ui"
+import { AppShell, ScopeSelector, type Crumb, type NavGroup, type ShellAccount, type ShellApp } from "@noovoleum/ui"
 import { Skeleton } from "@/components/ui/skeleton"
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
 import { meAtom, myAppsAtom } from "./data"
@@ -35,8 +35,9 @@ function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolea
   const { orgId } = useParams({ strict: false }) as { orgId?: string }
   if (!orgId) return { org: rememberedOrg(me), inUrl: false, member: true }
   const fromUrl = me.orgs.find((o) => o.id === orgId)
-  return { org: fromUrl ?? { id: orgId, slug: orgId, name: "Organization", role: "", permissions: [] }, inUrl: true, member: !!fromUrl }
+  return { org: fromUrl ?? outsideOrg(orgId), inUrl: true, member: !!fromUrl }
 }
+const outsideOrg = (id: string): Org => ({ id, slug: id, name: "Organization", role: "", permissions: [] })
 export const isOrgAdmin = (role: string) => role.split(",").some((r) => r === "owner" || r === "admin")
 const canReadOrgAudit = (me: Me, org: Org) => isOrgAdmin(org.role) || !!me.auditRead
 const canSeeApprovals = (me: Me) => me.platformRead === true
@@ -48,7 +49,7 @@ export function Shell() {
     .onInitial(() => <ShellSkeleton />)
     .onError((e) => (e._tag === "Unauthorized" ? <Navigate to="/sign-in" /> : <Fatal message={e.message} />))
     .onDefect((d) => <Fatal message={String(d)} />)
-    .onSuccess((value) => <ConsoleShell me={value}><Outlet /></ConsoleShell>)
+    .onSuccess((value) => <MeContext.Provider value={value}><Frame /></MeContext.Provider>)
     .render()
 }
 
@@ -100,38 +101,62 @@ const personalEntries: Entry[] = [
   { title: "Account security", icon: Lock, at: "/account/security", link: { to: "/account/security" }, show: true },
 ]
 
-const isAt = (e: Entry, pathname: string) => pathname === e.at || (!e.exact && pathname.startsWith(`${e.at}/`))
+export const isAt = (e: Entry, pathname: string) => pathname === e.at || (!e.exact && pathname.startsWith(`${e.at}/`))
 // The router marks a link current on every page below its target; the shell decides that itself.
-const linkTo = (link: LinkProps) => <Link {...link} activeOptions={{ exact: true }} />
-export const toNav = (entries: Entry[], pathname: string): NavGroup["items"] =>
+export const linkTo = (link: LinkProps) => <Link {...link} activeOptions={{ exact: true }} />
+const toNav = (entries: Entry[], pathname: string): NavGroup["items"] =>
   entries.filter((e) => e.show).map((e) => ({ title: e.title, icon: e.icon, active: isAt(e, pathname), link: linkTo(e.link) }))
 
-// Where "Back to app" returns to. In memory only: a Developer page opened directly goes back to My apps.
-let lastConsolePage: LinkProps = { to: "/" }
+/** Whether this person can open `pathname`, a page at or below the entry. Registering is all of Applications that managing allows without reading. */
+const canOpen = (me: Me, e: Entry, pathname: string) =>
+  e.show && isAt(e, pathname) && (e.at !== "/applications" || !!me.appRead || pathname === "/applications/register")
+
+// The console page a Developer page was opened from, and who had it open. In memory only.
+let left: { userId: string; pathname: string; link: LinkProps } | undefined
+/** Back there if this person can still open it: access may be gone, or somebody else signed in. Otherwise My apps. */
+function backLink(me: Me | undefined): LinkProps {
+  if (!me || left?.userId !== me.user.id) return { to: "/" }
+  const { pathname, link } = left
+  const orgId = /^\/orgs\/([^/]+)/.exec(pathname)?.[1]
+  const org = me.orgs.find((o) => o.id === orgId) ?? (orgId && me.orgRead ? outsideOrg(orgId) : undefined)
+  const entries = [...personalEntries, ...operationsEntries(me), ...(org ? orgEntries(me, org) : [])]
+  return entries.some((e) => canOpen(me, e, pathname)) ? link : { to: "/" }
+}
 export const developerNav = (me: Me | undefined, pathname: string): NavGroup[] => [
-  { name: "Console", items: [{ title: "Back to app", icon: ArrowLeft, link: linkTo(lastConsolePage) }] },
+  { name: "Console", items: [{ title: "Back to app", icon: ArrowLeft, link: linkTo(backLink(me)) }] },
   { name: "Developer", items: toNav(developerEntries(me), pathname) },
 ]
-export const developerCrumb: Crumb = { label: "Developer", link: linkTo({ to: "/dev" }) }
-
 export const AUTH_APP: Omit<ShellApp, "href"> = { id: "auth", title: "Auth", description: "Organizations and access" }
 
-export function ConsoleShell({ me, fullBleed, children }: { me: Me; fullBleed?: boolean; children: React.ReactNode }) {
-  return <MeContext.Provider value={me}><Frame fullBleed={fullBleed}>{children}</Frame></MeContext.Provider>
+const noApps = Atom.make<Atom.Type<typeof myAppsAtom>>(AsyncResult.initial())
+/** The apps this person can open; a visitor has none and is not asked about. */
+export function useShellApps(me: Me | undefined): ShellApp[] {
+  const apps = useAtomValue(me ? myAppsAtom : noApps)
+  return AsyncResult.isSuccess(apps) ? [...apps.value] : []
 }
+export const accountOf = (me: Me): ShellAccount => ({
+  name: me.user.name, email: me.user.email, badge: staffLabel(me) ?? undefined,
+  items: [{ title: "Account security", icon: Lock, link: <Link to="/account/security" /> }],
+  onSignOut: async () => {
+    await fetch("/api/auth/sign-out", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })
+    location.href = "/sign-in"
+  },
+})
 
-function Frame({ fullBleed, children }: { fullBleed?: boolean; children: React.ReactNode }) {
+function Frame() {
   const me = useMe()
   const navigate = useNavigate()
-  const apps = useAtomValue(myAppsAtom)
+  const apps = useShellApps(me)
   const { org, inUrl, member } = useCurrentOrg()
-  const { pathname, search } = useLocation()
+  const { pathname, search, hash } = useLocation()
   const q = (search as { q?: string }).q ?? ""
-  const inDev = pathname === "/dev" || pathname.startsWith("/dev/")
   const [finding, setFinding] = React.useState(false)
   const find = React.useCallback(() => setFinding((o) => !o), [])
   React.useEffect(() => { if (inUrl && member && org) remember(me.user.id, org.id) }, [inUrl, member, org, me.user.id])
-  React.useEffect(() => { if (!inDev) lastConsolePage = { to: pathname, search } as LinkProps }, [inDev, pathname, search])
+  React.useEffect(() => {
+    // The address is already /dev while this frame is on its way out.
+    if (!/^\/dev(\/|$)/.test(pathname)) left = { userId: me.user.id, pathname, link: { to: pathname, search, hash } as LinkProps }
+  }, [me.user.id, pathname, search, hash])
 
   // A directory record, or an organization this operator is not a member of: the name comes from the directory.
   const record = /^\/system\/(users|organizations)\/([^/]+)/.exec(pathname)
@@ -146,7 +171,6 @@ function Frame({ fullBleed, children }: { fullBleed?: boolean; children: React.R
 
   const inOrg = org ? orgEntries(me, org) : []
   const operations = operationsEntries(me)
-  const developer = developerEntries(me)
 
   // Where you are. The step with a tooltip says what an action on this page affects.
   const trail = (): Crumb[] => {
@@ -154,8 +178,6 @@ function Frame({ fullBleed, children }: { fullBleed?: boolean; children: React.R
     if (orgPage) return [{ label: orgName!, title: member || named ? `Organization · ${orgName}` : "Organization", link: orgPage === inOrg[0] ? undefined : linkTo(inOrg[0]!.link) }, { label: orgPage.title }]
     const own = personalEntries.find((e) => isAt(e, pathname))
     if (own) return [{ label: own.title }]
-    const dev = developer.find((e) => isAt(e, pathname))
-    if (dev) return [developerCrumb, ...(dev.exact ? [] : [{ label: dev.title }])]
     const page = operations.find((e) => isAt(e, pathname))
     if (!page) return []
     const client = /^\/applications\/clients\/([^/]+)/.exec(pathname)?.[1]
@@ -163,8 +185,8 @@ function Frame({ fullBleed, children }: { fullBleed?: boolean; children: React.R
     const oneOrg = !!record && kind === "orgs"
     return [
       { label: "Operations", title: oneOrg ? undefined : "System · all organizations" },
-      // Back to the list keeps the search it was opened from.
-      { label: page.title, link: linkTo(page.at === "/applications" ? { to: "/applications", search: { q } } : page.link) },
+      // Back to the list keeps the search it was opened from. No link to a list this person cannot read.
+      { label: page.title, link: canOpen(me, page, page.at) ? linkTo(page.at === "/applications" ? { to: "/applications", search: { q } } : page.link) : undefined },
       ...(leaf ? [{ label: leaf, title: oneOrg ? (named ? `Organization · ${leaf}` : "Organization") : undefined }] : []),
     ]
   }
@@ -182,37 +204,29 @@ function Frame({ fullBleed, children }: { fullBleed?: boolean; children: React.R
 
   return (
     <>
-      <AppShell app={AUTH_APP} apps={AsyncResult.isSuccess(apps) ? [...apps.value] : []} appsFooter={<Link to="/">All my apps</Link>}
-        crumbs={trail()} onSearch={find} fullBleed={fullBleed}
-        account={{
-          name: me.user.name, email: me.user.email, badge: staffLabel(me) ?? undefined,
-          items: [{ title: "Account security", icon: Lock, link: <Link to="/account/security" /> }],
-          onSignOut: async () => {
-            await fetch("/api/auth/sign-out", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })
-            location.href = "/sign-in"
-          },
-        }}
-        scope={!inDev && (me.orgs.length > 0 || me.orgRead) && (
+      <AppShell app={AUTH_APP} apps={apps} appsFooter={<Link to="/">All my apps</Link>}
+        crumbs={trail()} onSearch={find} account={accountOf(me)}
+        scope={(me.orgs.length > 0 || me.orgRead) && (
           <ScopeSelector label="organization" onSelect={selectOrg}
             items={me.orgs.map((o) => ({ id: o.id, name: o.name, detail: role(o), keywords: [o.slug] }))}
             current={org && { id: org.id, name: orgName!, detail: !member ? (me.orgRead ? "Operator view" : "Not a member") : record ? "Your organization" : role(org) }}
             actions={me.orgRead ? [{ title: "Browse all organizations…", icon: Search, onSelect: () => void navigate({ to: "/system/organizations" }) }] : []} />
         )}
-        nav={inDev ? developerNav(me, pathname) : [
+        nav={[
           // Nothing to fold for someone who only has their organization's pages.
           { name: "Organization", label: operations.some((e) => e.show) ? "Organization" : undefined, items: toNav(inOrg, pathname) },
           { name: "Operations", label: "Operations", items: toNav(operations, pathname) },
           // Account security is in the account menu.
           { name: "More", bottom: true, items: [...toNav(personalEntries.slice(0, 1), pathname), { title: "Developer", icon: Boxes, link: linkTo({ to: "/dev" }) }] },
         ]}>
-        {children}
+        <Outlet />
       </AppShell>
       <Jump open={finding} onOpenChange={setFinding} />
     </>
   )
 }
 
-function Jump({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+export function Jump({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const me = useMe()
   const navigate = useNavigate()
   const groups: { key: string; heading: string; orgId?: string; entries: Entry[] }[] = [

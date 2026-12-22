@@ -188,6 +188,12 @@ function SideNav({ scope, nav, rail, close }: { scope?: ReactNode; nav: NavGroup
   const folding = groups.filter((g) => g.label)
   // Moving to another group opens it and folds the one left behind; until then a group stays as the person set it.
   const here = folding.find((g) => g.items.some((n) => n.active)) ?? folding[0]
+  // `open` alone is not enough: React only writes it when it changes, and the person may have folded or opened a group by hand.
+  const navRef = useRef<HTMLElement>(null)
+  const page = groups.flatMap((g) => g.items.filter((n) => n.active).map((n) => `${g.name}/${n.title}`))[0]
+  useLayoutEffect(() => {
+    navRef.current?.querySelectorAll("details").forEach((d) => { d.open = d.dataset.group === here?.name })
+  }, [page, here?.name])
   const list = (g: NavGroup) => (
     <ul aria-label={g.name} className="grid">
       {g.items.map((n) => {
@@ -214,12 +220,12 @@ function SideNav({ scope, nav, rail, close }: { scope?: ReactNode; nav: NavGroup
   return (
     <Side.Provider value={{ rail, close }}>
       {scope && <div className="p-2 pb-0">{scope}</div>}
-      <nav aria-label="Main" className="flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto p-2">
+      <nav ref={navRef} aria-label="Main" className="flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto p-2">
         {groups.map((g) => {
           if (!g.label) return <div key={g.name} className={cn(g.bottom && "mt-auto")}>{list(g)}</div>
           const waiting = g.items.reduce((n, i) => n + (i.count ?? 0), 0)
           return (
-            <details key={g.name} open={g === here} className={cn("group/fold", g.bottom && "mt-auto")}>
+            <details key={g.name} data-group={g.name} open={g === here} className={cn("group/fold", g.bottom && "mt-auto")}>
               <summary title={rail ? g.label : undefined}
                 className={cn("flex h-7 cursor-default list-none items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground outline-none transition-colors select-none hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sidebar-ring pointer-coarse:h-11 [&::-webkit-details-marker]:hidden", rail && "justify-center")}>
                 <span className={rail ? "sr-only" : "min-w-0 flex-1 truncate"}>{g.label}</span>
@@ -312,10 +318,10 @@ export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSe
         <Crumbs crumbs={crumbs} />
         <div className="flex shrink-0 items-center gap-1">
           {onSearch && (
-            <button type="button" onClick={onSearch} aria-label="Open search" aria-keyshortcuts="Meta+K Control+K"
+            <button type="button" onClick={onSearch} aria-label="Open search" aria-keyshortcuts={preview ? undefined : "Meta+K Control+K"}
               className={cn(iconButton, "md:mr-1 md:w-56 md:justify-start md:gap-2 md:border md:px-2.5 md:text-sm md:shadow-xs md:max-lg:w-40")}>
               <Search aria-hidden="true" /><span aria-hidden="true" className="max-md:hidden">Search</span>
-              <kbd aria-hidden="true" className="ml-auto rounded border bg-muted px-1.5 font-mono text-[10px] max-md:hidden">{mac ? "⌘K" : "Ctrl K"}</kbd>
+              {!preview && <kbd aria-hidden="true" className="ml-auto rounded border bg-muted px-1.5 font-mono text-[10px] max-md:hidden">{mac ? "⌘K" : "Ctrl K"}</kbd>}
             </button>
           )}
           {actions}

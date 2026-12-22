@@ -39,7 +39,7 @@ import { ChartsPage } from "./charts"
 import { ApiReferencePage } from "../api-reference"
 
 // Design-system board: an inner app shell — sidebar navigation, one section
-// per page, / finds. Pages sync to the URL hash so sections are linkable.
+// per page. Pages sync to the URL hash so sections are linkable.
 // Taxonomy is atomic design: atoms → molecules (atoms composed) → organisms (whole screens/regions).
 
 const GROUPS = ["Foundations", "Atoms", "Molecules", "Organisms", "Reference"] as const
@@ -119,18 +119,9 @@ export function DesignSystemApp() {
   }, [])
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // ⌘K is the console's own search, in the app bar above.
-      if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && !(e.target as Element).closest("input, textarea, select, [contenteditable], [role=dialog]")) {
-        e.preventDefault()
-        setFindOpen(true)
-      }
-    }
     const onHash = () => setActive(pageFromHash())
-    window.addEventListener("keydown", onKey)
     window.addEventListener("hashchange", onHash)
     return () => {
-      window.removeEventListener("keydown", onKey)
       window.removeEventListener("hashchange", onHash)
     }
   }, [])
@@ -185,7 +176,6 @@ export function DesignSystemApp() {
         <div className="mb-5 hidden items-center gap-2 xl:flex">
           <Button variant="outline" size="sm" className="gap-2 text-muted-foreground" onClick={() => setFindOpen(true)}>
             <Search className="size-3.5" /> Find a section
-            <kbd className="pointer-events-none ml-2 rounded border bg-muted px-1.5 font-mono text-[10px] text-muted-foreground">/</kbd>
           </Button>
           <span className="flex items-center gap-2 text-xs text-muted-foreground">
             <LevelTag level={GROUP_LEVEL[page.group]} /> {page.group} · <span className="font-mono">#{page.id}</span>

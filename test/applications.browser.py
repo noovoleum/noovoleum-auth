@@ -1033,7 +1033,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(board.get_by_text("No members yet", exact=True)).to_be_visible()
             board.get_by_role("button", name="success", exact=True).first.click()
             expect(query_table.get_by_role("row").nth(1)).to_be_visible()
+            if width < 768:
+                page.get_by_role("button", name="Toggle sidebar", exact=True).click()
+            expect(page.get_by_role("link", name="Integration", exact=True)).to_be_visible()  # the sidebar is really open
             expect(page.get_by_role("link", name="Internal docs", exact=True)).to_have_count(0)
+            if width < 768:
+                page.keyboard.press("Escape")
+                expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
             shot("design-playground")
             # The board is part of the page: its last section is reachable at every width and linkable from the console URL.
             if width < 1024:

@@ -227,10 +227,31 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             if phone:
                 for target in (nav.locator("summary").first, nav.get_by_role("link", name="Users", exact=True)):
                     assert target.bounding_box()["height"] >= 44
+            nav.locator("summary", has_text="Organization").press("Enter")
+            nav.get_by_role("link", name="Members", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/nusantara/members")
+            nav = open_sidebar()
+            expect(fold("Organization")).to_have_attribute("open", "")
+            expect(fold("Operations")).not_to_have_attribute("open", "")
+            expect(nav.locator("[aria-current=page]")).to_have_text(["Members"])
             close_sidebar()
+            # A group folded or opened by hand on My apps does not outlive the next page: that page's group opens, the other folds.
+            for by_hand in ("Organization", "Operations"):
+                page.goto(origin + "/")
+                nav = open_sidebar()
+                nav.locator("summary", has_text=by_hand).click()
+                close_sidebar()
+                page.keyboard.press("Control+k")
+                page.get_by_placeholder("Jump to an organisation or page…").fill("Nusantara Energi members")
+                page.get_by_role("option", name="Members", exact=True).first.click()
+                expect(page).to_have_url(origin + "/orgs/nusantara/members")
+                nav = open_sidebar()
+                expect(fold("Organization")).to_have_attribute("open", "")
+                expect(fold("Operations")).not_to_have_attribute("open", "")
+                close_sidebar()
 
             # 1d. Developer is a separate area with its own sidebar; Back to app returns to the page it was opened from.
-            page.goto(origin + "/applications?q=part")
+            page.goto(origin + "/applications?q=part#kept")
             open_sidebar().get_by_role("link", name="Developer", exact=True).click()
             expect(page).to_have_url(origin + "/dev")
             expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
@@ -243,7 +264,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             nav.get_by_role("link", name="Integration", exact=True).click()
             expect(page).to_have_url(origin + "/dev/integration")
             open_sidebar().get_by_role("link", name="Back to app", exact=True).click()
-            expect(page).to_have_url(origin + "/applications?q=part")
+            expect(page).to_have_url(origin + "/applications?q=part#kept")
+
+            # 1e. Neither the breadcrumb nor Back to app leads to a page this person cannot open.
+            page.route("**/v1/me", limited := lambda r: r.fulfill(json={**ME, "appRead": False, "userRead": False}))
+            for path, step in (("/applications/register", "Applications"), ("/system/users/devi", "Users")):
+                page.goto(origin + path)
+                expect(crumbs.get_by_text(step, exact=True)).to_be_visible()
+                expect(crumbs.get_by_role("link", name=step, exact=True)).to_have_count(0)
+            open_sidebar().get_by_role("link", name="Developer", exact=True).click()
+            expect(page).to_have_url(origin + "/dev")
+            expect(open_sidebar().get_by_role("link", name="Back to app", exact=True)).to_have_attribute("href", "/")
+            close_sidebar()
+            page.unroute("**/v1/me", limited)
             page.goto(origin + "/")
 
             # 1a. The toggle says whether the sidebar is open; the phone drawer has its own close button.
@@ -352,7 +385,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.unroute("**/v1/me", outsider)
 
             # 5d. Public developer pages do not wait for the session lookup.
-            page.route("**/v1/me", stalled := lambda r: None)
+            held = []
+            page.route("**/v1/me", stalled := lambda r: held.append(r))
             page.goto(origin + "/dev/integration")
             expect(crumbs.locator("[aria-current=page]")).to_have_text("Integration")
             expect(page.get_by_role("main").get_by_role("heading").first).to_be_visible()
@@ -366,6 +400,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.keyboard.press("Enter")
             expect(page.get_by_role("main")).to_be_focused()
             expect(page).to_have_url(origin + "/dev/integration")
+            # The session arriving late adds the account and leaves the page as it was.
+            guide = page.get_by_role("main").get_by_role("button", name="Consumer SDK")
+            guide.click()
+            expect(guide).to_have_class(re.compile("font-medium"))
+            for r in held:
+                r.fulfill(json=ME)
+            expect(page.get_by_role("button", name="Account menu", exact=True)).to_be_visible()
+            expect(guide).to_have_class(re.compile("font-medium"))
             page.unroute("**/v1/me", stalled)
 
             # 6. Applications → OAuth tab (issuer and discovery from meta, scopes, credentials).
