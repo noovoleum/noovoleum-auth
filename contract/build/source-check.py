@@ -34,6 +34,10 @@ def check_workflows(ci, dev, prod):
     assert 'id-token' not in ci and 'write-all' not in ci and 'secrets' not in ci.lower()  # any spelling: secrets.X, SECRETS.X, secrets['X']
     assert ci.count('\npermissions:\n  contents: read\n') == 1 and ci.count('permissions:') == 1  # no job-level grants
     assert job_ids(ci) == ['consumers:', 'server-web:', 'server-proofs:', 'e2e:', 'container:', 'hygiene:']
+    # The journeys gate only if the job runs on every event CI does and really runs them.
+    e2e = ci[ci.index('\n  e2e:\n'):ci.index('\n  container:\n')]
+    assert "\n    if: github.event_name != 'pull_request' || !github.event.pull_request.draft\n" in e2e and e2e.count('\n    if: ') == 1
+    assert '\n        run: timeout 480 bun run e2e\n' in e2e and 'continue-on-error' not in e2e
     assert "        postgres: ['18']" in ci and 'fail-fast: false' in ci
     assert 'PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}' in ci
     # server-proofs shards partition the suite by test name. `rest` is the catch-all, so it must exclude exactly the
@@ -186,6 +190,9 @@ def main():
     reject(check_workflows, ci.replace("    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs", "    if: (!github.event.pull_request.draft && needs", 1), dev, prod)
     reject(check_workflows, ci.replace("grep -cvE '^(web|", "grep -cvE '^(web|server|", 1), dev, prod)
     reject(check_workflows, ci.replace('          proofs=true\n', '          proofs=false\n', 1), dev, prod)
+    reject(check_workflows, ci.replace('run: timeout 480 bun run e2e\n', 'run: "true"\n', 1), dev, prod)
+    head, tail = ci.split('\n  e2e:\n', 1)
+    reject(check_workflows, head + '\n  e2e:\n' + tail.replace('    if: ', '    if: false && ', 1), dev, prod)
     gate = ci[ci.index('      - name: Route inventory is current\n'):ci.index('      - name: Build full server and web\n')]
     moved = ci.replace(gate, '', 1)
     reject(check_workflows, moved.replace('\n  container:\n', '\n' + gate.rstrip('\n') + '\n  container:\n', 1), dev, prod)

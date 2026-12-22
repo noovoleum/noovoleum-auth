@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, request, test, type Locator, type Page } from "@playwright/test"
 import { IDP, PEOPLE, type Person } from "./people.ts"
 
 const heading = (page: Page, name: string) => page.getByRole("heading", { name, exact: true })
@@ -34,12 +34,18 @@ test("sign in with SSO, and sign out", async ({ page }) => {
   await page.goto("/orgs/anything/members")
   await expect(page).toHaveURL(/\/sign-in/)
   await signIn(page, PEOPLE.sari)
+  // The same session held elsewhere: signing out must end it on the server, not only forget the cookie here.
+  const elsewhere = await request.newContext({ storageState: await page.context().storageState() })
+  const whoami = async () => (await elsewhere.get(new URL("/v1/me", page.url()).href)).status()
+  expect(await whoami()).toBe(200)
   await button(page, "Account menu").click()
   await expect(page.getByText(PEOPLE.sari.email, { exact: true })).toBeVisible()
   await page.getByRole("menuitem", { name: "Sign out" }).click()
   await expect(page).toHaveURL(/\/sign-in/)
   await page.goto("/")
   await expect(page).toHaveURL(/\/sign-in/)
+  expect(await whoami()).toBe(401)
+  await elsewhere.dispose()
 })
 
 test("switch organization", async ({ page }) => {
@@ -78,7 +84,7 @@ for (const person of [PEOPLE.devi, PEOPLE.raisal]) {
     await signIn(page, person)
     if (person === PEOPLE.devi) await openOrg(page, "Nusantara Energi")
     else {
-      // Not a member of the customer organization: reached through the system directory.
+      // Not a member of the customer organization. The directory links only members to these pages, so this is a deep link.
       await page.goto("/system/organizations")
       await page.getByRole("link", { name: /^Nusantara Energi/ }).click()
       await expect(heading(page, "Nusantara Energi")).toBeVisible()
@@ -106,7 +112,8 @@ for (const person of [PEOPLE.devi, PEOPLE.raisal]) {
   })
 }
 
-test("register an application", async ({ page }) => {
+test("register an application", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"])
   await signIn(page, PEOPLE.raisal)
   await page.getByRole("link", { name: "Applications", exact: true }).click()
   await page.getByRole("link", { name: "Register application", exact: true }).click()
@@ -116,8 +123,15 @@ test("register an application", async ({ page }) => {
   await button(page, "Register application").click()
   await stepUp(page, "Register fieldops", PEOPLE.raisal)
   await expect(heading(page, "Application registered")).toBeVisible()
-  await expect(button(page, "Copy client secret")).toBeVisible()
+  await button(page, "Copy client secret").click()
+  // Compared in the page, so the secret does not reach the report.
+  await expect.poll(() => page.evaluate(async () => {
+    const shown = document.querySelector('[aria-label="Copy client secret"]')?.previousElementSibling?.textContent
+    return !!shown && await navigator.clipboard.readText() === shown
+  })).toBe(true)
   await page.getByRole("link", { name: "Open client", exact: true }).click()
+  await expect(page.getByText("https://fieldops.example", { exact: true })).toBeVisible()
+  await expect(button(page, "Copy client secret")).toHaveCount(0)
   await page.getByRole("link", { name: "Redirect URIs", exact: true }).click()
   await expect(page.getByText("https://fieldops.example/callback", { exact: true })).toBeVisible()
 })
@@ -131,17 +145,29 @@ test("request an elevation, and approve it as someone else", async ({ page, brow
   await button(page, "Request approval").click()
   await stepUp(page, `Request elevation for ${PEOPLE.sari.name}`, PEOPLE.raisal)
 
+  // A request grants nothing by itself.
+  const staff = page.getByRole("list", { name: "Platform staff" }).getByRole("listitem")
+  await page.reload()
+  await expect(staff.filter({ hasText: PEOPLE.dewi.email })).toBeVisible()
+  await expect(staff.filter({ hasText: PEOPLE.sari.email })).toHaveCount(0)
+
   const context = await browser.newContext()
   const approver = await context.newPage()
   await signIn(approver, PEOPLE.dewi)
   await approver.getByRole("link", { name: "Approvals", exact: true }).click()
   await button(approver, `Approve elevation for ${PEOPLE.sari.name}`).click()
   await stepUp(approver, `Approve elevation for ${PEOPLE.sari.name}`, PEOPLE.dewi)
-  await expect(approver.getByRole("region", { name: "Recent elevation history" }).getByRole("row", { name: new RegExp(PEOPLE.sari.name) })).toContainText("Approved")
+  // Status, subject, roles, requester, decider: who asked and who decided are both on record.
+  const cells = approver.getByRole("region", { name: "Recent elevation history" }).getByRole("row", { name: new RegExp(PEOPLE.sari.name) }).getByRole("cell")
+  await expect(cells.nth(0)).toHaveText("Approved")
+  await expect(cells.nth(2)).toHaveText("Support")
+  await expect(cells.nth(3)).toHaveText(PEOPLE.raisal.name)
+  await expect(cells.nth(4)).toHaveText(PEOPLE.dewi.name)
   await context.close()
 
   await page.reload()
-  await expect(page.getByRole("list", { name: "Platform staff" }).getByRole("listitem").filter({ hasText: PEOPLE.sari.email })).toContainText("Support")
+  // Exactly the role that was asked for.
+  await expect(staff.filter({ hasText: PEOPLE.sari.email })).toHaveText(`${PEOPLE.sari.name}${PEOPLE.sari.email}SupportChange roles`)
 })
 
 test("filter the audit log", async ({ page }) => {
