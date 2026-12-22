@@ -385,6 +385,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Could not load this organization", exact=True)).to_be_visible()
             expect(page.get_by_text("Ceiling", exact=True)).to_have_count(0)
             page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
             # Suspending it on its system page reaches the list this browser already holds.
             visit("/system/organizations/nusantara")
             page.get_by_role("button", name="Edit organization", exact=True).click()
