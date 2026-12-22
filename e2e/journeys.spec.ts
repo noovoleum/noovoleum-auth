@@ -121,17 +121,17 @@ test("register an application", async ({ page, context }) => {
   await page.getByLabel("API audience", { exact: true }).fill("https://fieldops.example")
   await page.getByLabel("Redirect URIs (optional)", { exact: true }).fill("https://fieldops.example/callback")
   await button(page, "Register application").click()
+  const registered = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/v1/engine/apps/fieldops") && r.ok())
   await stepUp(page, "Register fieldops", PEOPLE.raisal)
+  const { client_secret: secret } = await (await registered).json() as { client_secret: string }
   await expect(heading(page, "Application registered")).toBeVisible()
   await button(page, "Copy client secret").click()
-  // Compared in the page, so the secret does not reach the report.
-  await expect.poll(() => page.evaluate(async () => {
-    const shown = document.querySelector('[aria-label="Copy client secret"]')?.previousElementSibling?.textContent
-    return !!shown && await navigator.clipboard.readText() === shown
-  })).toBe(true)
+  // Against what the server issued; only true or false reaches the report.
+  await expect.poll(async () => !!secret && await page.evaluate(() => navigator.clipboard.readText()) === secret).toBe(true)
+  expect((await page.content()).includes(secret)).toBe(true)
   await page.getByRole("link", { name: "Open client", exact: true }).click()
   await expect(page.getByText("https://fieldops.example", { exact: true })).toBeVisible()
-  await expect(button(page, "Copy client secret")).toHaveCount(0)
+  expect((await page.content()).includes(secret)).toBe(false)
   await page.getByRole("link", { name: "Redirect URIs", exact: true }).click()
   await expect(page.getByText("https://fieldops.example/callback", { exact: true })).toBeVisible()
 })

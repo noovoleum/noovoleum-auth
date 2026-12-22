@@ -12,7 +12,10 @@ import pg from "pg"
 import { IDP, ORIGIN, PEOPLE, type Person } from "./people.ts"
 
 // The seed sends this run's client credentials to ORIGIN, so it must be the server started below and nothing else.
-for (const url of [ORIGIN, IDP]) if (!/^http:\/\/localhost:\d+$/.test(url)) throw new Error("E2E_ORIGIN and E2E_IDP must be http://localhost:<port>")
+for (const url of [ORIGIN, IDP]) {
+  const { hostname, port, origin } = new URL(url) // `port` is empty for 80, which the server below could not be given
+  if (hostname !== "localhost" || !port || origin !== url) throw new Error("E2E_ORIGIN and E2E_IDP must be http://localhost:<port>")
+}
 const { port: PORT } = new URL(ORIGIN)
 const PG = `noov-e2e-pg-${randomBytes(6).toString("hex")}` // random, so removing it can only ever remove this run's own
 const APP_ROLE = "noov_app", PASSWORD = randomBytes(18).toString("base64url"), DB_PASSWORD = randomBytes(18).toString("hex")
@@ -68,6 +71,10 @@ const answers = (host: string) => new Promise<boolean>((done) => {
   const socket = connect({ host, port: Number(PORT) }, () => { socket.destroy(); done(true) })
   socket.on("error", () => done(false))
 })
+// Both addresses: a listener on one of them does not stop the server from taking the other.
+const requireFreePort = async () => {
+  for (const host of ["127.0.0.1", "::1"]) if (await answers(host)) throw new Error(`something already listens on port ${PORT} (${host})`)
+}
 let server: ReturnType<typeof Bun.spawn> | undefined
 let launching: Promise<unknown> | undefined
 let stopping: Promise<never> | undefined
@@ -84,8 +91,7 @@ const stop = (code: number) => stopping ??= (async () => {
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => void stop(0))
 
 try {
-  // Both addresses: a listener on one of them does not stop the server from taking the other.
-  for (const host of ["127.0.0.1", "::1"]) if (await answers(host)) throw new Error(`something already listens on port ${PORT} (${host})`)
+  await requireFreePort() // before the slow part
   launching = run(["docker", "run", "-d", "--rm", "--name", PG, "-e", `POSTGRES_PASSWORD=${DB_PASSWORD}`, "--tmpfs", "/var/lib/postgresql:rw,size=512m",
     "-p", "127.0.0.1::5432", process.env.PROOFS_PG_IMAGE ?? "postgres:18", "-c", "fsync=off"])
   await launching
@@ -122,6 +128,8 @@ try {
   await cli("member", "nusantara", PEOPLE.sari.email, "member")
   await cli("member", "nusantara", PEOPLE.budi.email, "member")
 
+  await requireFreePort() // again: the seeding above takes seconds
+  if (stopping) await stopping // a server started now would outlive this process
   server = Bun.spawn([NODE, "dist/server/server/main.js"], { env: { ...env, DATABASE_URL: dsn(APP_ROLE, DB_PASSWORD), RUN_MIGRATIONS: "0" }, stdout: "inherit", stderr: "inherit" })
   void server.exited.then((code) => { if (!stopping) { console.error(`auth server exited ${code}`); void stop(1) } })
   for (let n = 0; !await fetch(`${ORIGIN}/healthz`).then((r) => r.ok, () => false); n++) {
@@ -134,7 +142,7 @@ try {
     const r = await fetch(`${ORIGIN}${path}`, { method: init.method ?? "POST", redirect: "manual",
       headers: { origin: ORIGIN, ...(init.cookie && { cookie: init.cookie }), ...(!init.form && { "content-type": "application/json" }), ...init.headers },
       body: init.form ? new URLSearchParams(init.form) : JSON.stringify(init.body) })
-    if (!r.ok) throw new Error(`seed: ${path} answered ${r.status} ${((await r.json().catch(() => ({}))) as { code?: string }).code ?? ""}`)
+    if (!r.ok) throw new Error(`seed: ${path} answered ${r.status}`)
     return r
   }
   const session = async (p: Person) => (await call("/api/auth/sign-in/email", { body: { email: p.email, password: PASSWORD } }))
