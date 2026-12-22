@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { asActor, pool } from "./db.ts"
+import { SERVICE_NAME, SERVICE_VERSION } from "./telemetry.ts"
 
 type Connectable = { connect(): Promise<pg.PoolClient> }
 type HeaderInput = string | Record<string, string> | undefined
@@ -142,6 +143,8 @@ function logRecord(row: OutboxRow, epoch: string) {
       }),
     },
     attributes: [
+      // Maple's log-retention filter drops INFO records unless an audit clause holds; this is that clause, so an audit event is kept at any level.
+      { key: "audit", value: { boolValue: true } },
       stringAttribute("event_id", row.event_id),
       intAttribute("seq", row.seq),
       stringAttribute("epoch", epoch),
@@ -159,8 +162,9 @@ const requestBody = (rows: OutboxRow[], epoch: string) => JSON.stringify({
   resourceLogs: [{
     resource: {
       attributes: [
-        stringAttribute("service.name", "noovoleum-auth"),
-        stringAttribute("service.version", "1"),
+        // The Deployment name, shared with the stdout logs Maple derives for this pod and with the traces from server/telemetry.ts.
+        stringAttribute("service.name", SERVICE_NAME),
+        stringAttribute("service.version", SERVICE_VERSION),
       ],
     },
     scopeLogs: [{
