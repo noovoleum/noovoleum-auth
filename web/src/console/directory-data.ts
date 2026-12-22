@@ -88,7 +88,11 @@ const directory = (me: Me): Source => me.orgRead ? "directory" : undefined
 /** The members and the roles come in one directory answer: queries asking at the same time share one request for it. */
 const readDirectory = (client: QueryClient, me: Me, orgId: string) => client.fetchQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), staleTime: 0 })
 const roleIn = (me: Me, orgId: string) => me.orgs.find((o) => o.id === orgId)?.role
-export const membersSource = (me: Me, orgId: string): Source => roleIn(me, orgId) !== undefined ? "native" : directory(me)
+export const membersSource = (me: Me, orgId: string): Source => {
+  const org = me.orgs.find((o) => o.id === orgId)
+  // Who administers Auth is for platform staff: a plain member of the platform organization is there for app access only.
+  return org && (!org.pinned || org.role.split(",").some((r) => r.startsWith("platform_"))) ? "native" : directory(me)
+}
 // ponytail: goes by role name. A custom role given `ac:read` through the API (this console never grants it) is told it cannot
 // read roles; carry the real permission on /v1/me if such roles come into use.
 export const rolesSource = (me: Me, orgId: string): Source =>

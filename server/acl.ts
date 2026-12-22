@@ -10,12 +10,11 @@ import { ManifestError } from "./manifest-error.ts"
 import { FLUSH_OUTBOX_NOW, migrateAudit, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { migrateKeyRotationRequests } from "./key-rotation-requests.ts"
 import { migrateElevationRequests } from "./elevation-requests.ts"
+import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
 export const MIGRATION_VERSION = 4
-/** Deferred application approval workflows: no tenant role/template implicitly enables these writes. */
-export const approvalOwnedWrite = (p: string) => /:(?:[^:]*\.)?(?:stations?|pric(?:e|es|ing))(?:\.[^:]*)?:/.test(p) && !/:(read|list|view)$/.test(p)
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -1040,9 +1039,17 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
       groups[scope].roles.push(role)
       for (const p of perms) groups[scope].perms.add(p)
     }
+    const { rows: linked } = await c.query<{ id: string; permissions: string[] }>(
+      `select t.id, t.permissions from acl_attachment a join acl_template t on t.org_id = a.org_id and t.id = a.template_id
+       join member m on m.id = a.member_id and m."organizationId" = a.org_id
+       where a.org_id = $1 and m."userId" = $2`, [m.id, userId])
     if (m.id === pid) {
-      // B1: in the platform org only code-defined platform roles count (they carry no applies_to_descendants flag).
-      for (const n of names) if (PLATFORM_ROLES[n]) add("org", n, PLATFORM_ROLES[n]!)
+      // B1: in the platform org only code-defined platform roles count (they carry no applies_to_descendants flag), plus
+      // app permissions from linked templates. Tenant and custom roles still grant nothing here. Each is listed only where
+      // it grants something, so an app never learns who administers Auth.
+      const grant = (role: string, perms: string[]) => { const mine = perms.filter((p) => prefixes.some((x) => p.startsWith(x))); if (mine.length) add("org", role, mine) }
+      for (const n of names) if (PLATFORM_ROLES[n]) grant(n, PLATFORM_ROLES[n]!)
+      for (const t of linked) grant(`template_${t.id}`, t.permissions.filter(platformOrgGrantable))
     } else {
       const { rows: dyn } = await c.query<{ role: string; permission: string; sub: boolean | null }>(
         `select role, permission, "appliesToDescendants" sub from "organizationRole" where "organizationId" = $1 and role = any($2)`, [m.id, names])
@@ -1055,10 +1062,6 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
         }
       }
       for (const d of dyn) add(d.sub ? "subtree" : "org", d.role, Object.entries(JSON.parse(d.permission) as Perms).flatMap(([r, acts]) => acts.map((a) => `${r}:${a}`)))
-      const { rows: linked } = await c.query<{ id: string; permissions: string[] }>(
-        `select t.id, t.permissions from acl_attachment a join acl_template t on t.org_id = a.org_id and t.id = a.template_id
-         join member m on m.id = a.member_id and m."organizationId" = a.org_id
-         where a.org_id = $1 and m."userId" = $2`, [m.id, userId])
       for (const t of linked) add("org", `template_${t.id}`, t.permissions.filter((p) => !/^(auth|platform|system):/.test(p)))
     }
     const allowed = await onPath(ancestry.path)

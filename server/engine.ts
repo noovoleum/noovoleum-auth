@@ -5,7 +5,8 @@ import { auth, emailFrom, sendCode, sendMail, ssoEnabled } from "./auth.ts"
 import { addressInUrl, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { ownerAddedEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
-import { approvalOwnedWrite, assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
+import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
+import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
 import { cleanRedirect, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
 import { insertKeyRotationRequest, listKeyRotationRequests } from "./key-rotation-requests.ts"
@@ -336,8 +337,9 @@ async function revokeSession(actor: string, operatorSid: string, userId: string 
 }
 async function policyAdmin(user: string, org: string, c: Reader) {
   if (!await activeUser(user,c)) return err(403,"forbidden")
-  if (org === await platformOrgId(c) || !(await chains([org], c)).get(org)?.eligible) return err(403, "forbidden")
+  if (!(await chains([org], c)).get(org)?.eligible) return err(403, "forbidden")
   if (await platformCapability(user,"auth:org:manage",c)) return
+  if (org === await platformOrgId(c)) return err(403, "forbidden") // its owner/admin rows grant nothing (CONSOLE §0.2)
   const m = (await c.query(`select role from member where "organizationId"=$1 and "userId"=$2`, [org, user])).rows[0]
   if (!m?.role.split(",").some((r: string) => r === "owner" || r === "admin")) err(403, "forbidden")
 }
@@ -1764,7 +1766,8 @@ export async function engine(r: Request) {
         const operator = await platformCapability(s.userId,"auth:org:manage",c)
         const tenant = await tenantAdmin(s.userId,org,c)
         if (!operator && !tenant) return err(403,"forbidden")
-        if (org === await platformOrgId(c)) return err(403,"forbidden")
+        // The platform org takes plain members here, for app access by template; platform roles go through /staff.
+        if (org === await platformOrgId(c) && requestedRole !== "member") return err(403,"forbidden")
         if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
         const role = await assignableMemberRole(c,org,requestedRole)
         const target = (await c.query<{id: string}>(`select id from "user" where lower(email)=$1`,[email])).rows[0]
@@ -1780,7 +1783,7 @@ export async function engine(r: Request) {
         if (!org || !member || !ID.test(org) || !ID.test(member)) return err(400,"invalid_id")
         const operator = await platformCapability(s.userId,"auth:org:manage",c)
         const tenant = r.method === "DELETE" && await tenantAdmin(s.userId,org,c)
-        if ((!operator && !tenant) || org === await platformOrgId(c)) return err(403,"forbidden")
+        if ((!operator && !tenant) || (r.method === "PATCH" && org === await platformOrgId(c))) return err(403,"forbidden")
         if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
         const role: unknown = b.role
         if (r.method === "PATCH") {
@@ -1824,6 +1827,7 @@ export async function engine(r: Request) {
         if (r.method !== "PUT") return err(404,"not_found")
         if (!Array.isArray(b.permissions) || b.permissions.length>512 || !b.permissions.every((p: unknown) => typeof p === "string" && p.length<=128 && PERM.test(p) && !/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p))
           || typeof b.name !== "string" || !b.name.length || b.name.length>128 || !Number.isSafeInteger(b.version) || b.version<1) return err(400,"invalid_template")
+        if (org === await platformOrgId(c) && !(b.permissions as string[]).every(platformOrgGrantable)) return err(400,"invalid_template")
         const ancestry = (await chains([org],c)).get(org)!
         const apps = [...new Set((b.permissions as string[]).map((p) => p.split(":")[0]!))]
         const allowed = new Set((await Promise.all(apps.map((app) => pathCeiling(ancestry.path,app,c)))).flat())

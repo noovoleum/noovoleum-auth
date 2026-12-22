@@ -508,6 +508,20 @@ async function targetOrgs(body: Record<string, any>, activeOrg: string | null | 
  *  /v1/admin adapter, so tenant owner/admin of the platform org can neither rename/delete it nor edit its roles/members. */
 const PLATFORM_ORG_SESSION_OK = new Set(["/organization/set-active", "/organization/has-permission", "/organization/check-slug"])
 
+/** Native reads that name an org's members and their roles. In the platform org that is who administers Auth, so they are for
+ *  holders of a platform role: its plain members are there for app access only (CONTRACT §3.5). */
+const PLATFORM_ORG_ROSTER = new Set(["/organization/get-full-organization", "/organization/list-members", "/organization/get-active-member-role"])
+async function rosterGuard(ctx: Ctx) {
+  if (!PLATFORM_ORG_ROSTER.has(ctx.path ?? "")) return
+  const session = await getSessionFromCtx(ctx as never).catch(() => null)
+  if (!session) return // the route's own 401
+  // Better Auth reads an empty selector as absent and falls back to the active org.
+  const query = Object.fromEntries(Object.entries((ctx.query ?? {}) as Record<string, unknown>).filter(([k, v]) => v && k !== "memberId" && k !== "invitationId"))
+  if (!(await Promise.all((await targetOrgs(query, session.session.activeOrganizationId)).map(isPlatformOrg))).some(Boolean)) return
+  const member = await one<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [await platformOrgId(), session.user.id])
+  if (!member || !reserved(roleTokens(member.role))) throw forbidden("platform_org: its members are visible to platform staff only")
+}
+
 async function roleNameGuard(ctx: Ctx) {
   const body = (ctx.body ?? {}) as Record<string, any>
   const session = await getSessionFromCtx(ctx as never).catch(() => null)
@@ -771,6 +785,7 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
   if (ctx.path === "/email-otp/send-verification-otp" && c.body?.type !== "sign-in") throw new APIError("BAD_REQUEST", { message: "Invalid OTP type" })
   if (ctx.path === "/update-user") validName(c)
   if (ctx.path?.startsWith("/organization/")) {
+    await rosterGuard(c)
     await roleNameGuard(c)
     return roleGuard(ctx as never)
   }

@@ -7,7 +7,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { cn } from "@/lib/utils"
 import { PageHeader, SectionHeader, useMe } from "../shell"
 import { appsAtom, ceilingAtom, splitPermission } from "../data"
-import { directoryDetailQuery, orgMembersQuery, orgRolesQuery, rolesSource } from "../directory-data"
+import { directoryDetailQuery, membersSource, orgMembersQuery, orgRolesQuery, rolesSource } from "../directory-data"
 import { EmptyState } from "@/components/ui/empty-state"
 import { QueryState } from "../components/query-state"
 
@@ -17,7 +17,8 @@ export function Overview({ orgId }: { orgId: string }) {
   const me = useMe()
   const org = me.orgs.find((o) => o.id === orgId)
   const source = rolesSource(me, orgId)
-  const members = useQuery({ ...orgMembersQuery(me, orgId), enabled: !!org })
+  const membersReadable = !org || membersSource(me, orgId) !== undefined
+  const members = useQuery({ ...orgMembersQuery(me, orgId), enabled: !!org && membersReadable })
   const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: !!org && source !== undefined })
   // A platform operator outside this organization sees its counts, all from this one answer, without the parts about their own access.
   const detail = useQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), enabled: !org && !!me.orgRead })
@@ -43,7 +44,7 @@ export function Overview({ orgId }: { orgId: string }) {
         ? <>Your role here is <span className="rounded-md border px-1.5 py-0.5 font-mono text-xs text-foreground">{org.role}</span></>
         : "Operator view. You are not a member of this organization."} />
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Stat icon={Users} label="Members" value={memberCount} to="members" orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">Manage members →</p>} />
+        <Stat icon={Users} label="Members" value={memberCount} to={membersReadable ? "members" : undefined} orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">{membersReadable ? "Manage members →" : "Your access doesn’t include these."}</p>} />
         <Stat icon={KeyRound} label="Custom roles" value={roleCount} to={source ? "roles" : undefined} orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">{source ? "plus owner, admin, member" : "Your access doesn’t include these."}</p>} />
         <Stat icon={ShieldHalf} label="Ceiling" value={measured ? `${pct}%` : "–"} to="ceiling" orgId={orgId}
           foot={measured && <div className="mt-3"><div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary" style={{ width: `${pct}%` }} /></div><p className="mt-1.5 text-xs text-muted-foreground">{allowed} of {total} allowed</p></div>} />

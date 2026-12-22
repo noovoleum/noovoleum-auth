@@ -185,7 +185,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     assert operator and method == "PATCH", writes[-1]
                     (closed.add if body["status"] == "suspended" else closed.discard)(org)
                     return answer(r, "save", {"ok": True})
-                if not operator and not (tenant and method != "PATCH") or org == "noovoleum":
+                if not operator and not (tenant and method != "PATCH") or (org == "noovoleum" and (method == "PATCH" or (method == "POST" and body["role"] != "member"))):
                     return refuse(r, 403, "forbidden")
                 if org in closed:
                     return refuse(r, 409, "inactive_org")
@@ -306,7 +306,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert writes[1:] == [("DELETE", "nusantara/members/m-budi", None)], writes
             shot("removed")
 
-            # The platform organization is read-only here, and platform_security may not read its roles: the page says so.
+            # The platform organization is read-only for platform_security, who may not read its roles either: the page says so.
             page.goto(origin + "/orgs/noovoleum/members")
             expect(page.get_by_text("Raisal Wardana (you)", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
@@ -320,6 +320,28 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("roles-not-readable")
             page.goto(origin + "/orgs/noovoleum/overview")
             expect(page.get_by_text("Your access doesn’t include these.", exact=True)).to_be_visible()
+
+            # With auth:org:manage it takes plain members, for app access: no role to choose or change, and platform staff stay.
+            rosters["noovoleum"][1]["role"] = "platform_admin"
+            sign_in_as("raisal", platformRead=True, orgRead=True, orgManage=True)
+            writes.clear()
+            page.goto(origin + "/orgs/noovoleum/members")
+            page.get_by_role("button", name="Add member", exact=True).click()
+            joining = page.get_by_role("dialog", name="Add member")
+            expect(joining.get_by_role("combobox")).to_have_count(0)
+            joining.get_by_label("Email", exact=True).fill("sari@nusantara.example")
+            shot("platform-org-add")
+            joining.get_by_role("button", name="Add member", exact=True).click()
+            expect(joining).to_have_count(0)
+            assert writes == [("POST", "noovoleum/members", {"email": "sari@nusantara.example", "role": "member"})], writes
+            expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
+            expect(page.get_by_role("combobox")).to_have_count(0)
+            expect(page.get_by_role("button", name="Remove Dewi Anggraini", exact=True)).to_have_count(0)
+            shot("platform-org-manage")
+            hold(page.get_by_role("button", name="Remove Sari Wulandari", exact=True))
+            expect(page.get_by_text("Sari Wulandari", exact=True)).to_have_count(0)
+            rosters["noovoleum"][1]["role"] = "platform_security"
+            writes.clear()
 
             # A custom-role member reads the list and changes nothing.
             rosters["nusantara"][:] = deepcopy(NUSANTARA)

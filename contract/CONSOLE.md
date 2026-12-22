@@ -15,7 +15,7 @@ Ground rules:
 ## 0. Who is a platform admin
 
 1. **The platform org.** It is the root org (`kind: platform`, slug `noovoleum`). It cannot be deleted or
-   re-classified. Platform staff are members of it.
+   re-classified. Platform staff are members of it, and so are people who only need app access.
 2. **Platform roles are fixed, not editable (C01, N1).**
    - Their `auth:*` permissions are defined in code and versioned with the contract.
    - They are **not** Better Auth predefined roles, which would be valid in every org. Their names are
@@ -29,6 +29,11 @@ Ground rules:
      `owner`; in the platform org that membership grants nothing. Assigning, removing or inviting any
      `platform_*` role requires `auth:platform.staff:manage` plus step-up, and `platform_owner` changes
      also follow §1.
+   - **App access there comes from templates only** (contract §3.5). Holders of `auth:org:manage` add and
+     remove plain members and manage the templates (Members and App access). That never reaches a
+     `platform_*` role: a member who holds one is managed on Platform staff only. Removing someone's
+     last platform role ends the membership, and their app access with it, unless they also hold
+     the plain `member` role.
 
    | Role | `auth:` permissions (summary) | Can never |
    |---|---|---|
