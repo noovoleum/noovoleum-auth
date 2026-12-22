@@ -893,7 +893,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(created_row.get_by_text("Disabled", exact=True)).to_be_visible()
             assert writes[-5:] == [("POST", "partner-portal/agent-clients", {"name": "Noovoleum test CLI", "redirects": ["http://127.0.0.1/callback", "http://[::1]:4545/oauth/callback"]}), ("PATCH", "partner-portal/agent-clients/fixture-agent-created", {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"]}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {})]
             shot("agent-disabled")
-            page.get_by_role("main").get_by_role("link", name="Applications", exact=True).click()
+            page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Applications", exact=True).click()
             expect(search).to_have_value("54f636a2")
             page.get_by_role("link", name="Register application", exact=True).click()
             expect(page.get_by_role("heading", name="Register application", exact=True)).to_be_visible()
@@ -957,7 +957,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.get_by_role("button", name="Retry", exact=True).click()
                 expect(partner).to_be_visible()
                 if width > 800:
-                    page.get_by_title("System · all organizations", exact=True).click()
+                    page.get_by_role("button", name="Switch organization", exact=False).click()
                     page.get_by_role("option", name="Cedar Logistics admin", exact=True).click()
                     expect(page.get_by_title("Organization · Cedar Logistics", exact=True)).to_be_visible()
                     page.go_back()
@@ -1043,9 +1043,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="Charts", exact=True)).to_be_visible()
             expect(page.get_by_role("dialog")).to_have_count(0)
             # A second visit must mount again: the bundle's module only runs once per document.
-            page.get_by_role("link", name="Overview", exact=True).click()
+            page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Developer", exact=True).click()
             expect(board).to_have_count(0)
-            page.get_by_role("link", name="Design system", exact=True).first.click()
+            page.get_by_role("main").get_by_role("link", name="Design system").click()
             expect(board.get_by_role("heading", name="Colors", exact=True)).to_be_visible()
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()

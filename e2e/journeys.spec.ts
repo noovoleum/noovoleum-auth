@@ -14,6 +14,11 @@ async function openOrg(page: Page, name: string) {
   await page.getByRole("button", { name: /^Switch organization/ }).click()
   await page.getByRole("option", { name: new RegExp(`^${name}`) }).click()
 }
+/** The sidebar opens only the group you are in; from My apps, Operations is folded. */
+async function openOperations(page: Page, name: string) {
+  await page.locator("summary", { hasText: "Operations" }).click()
+  await page.getByRole("link", { name, exact: true }).click()
+}
 /** Answer the step-up dialog with the person's next unused authenticator code. */
 async function stepUp(page: Page, title: string, person: Person) {
   const dialog = page.getByRole("dialog", { name: title })
@@ -115,7 +120,7 @@ for (const person of [PEOPLE.devi, PEOPLE.raisal]) {
 test("register an application", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"])
   await signIn(page, PEOPLE.raisal)
-  await page.getByRole("link", { name: "Applications", exact: true }).click()
+  await openOperations(page, "Applications")
   await page.getByRole("link", { name: "Register application", exact: true }).click()
   await page.getByLabel("App ID", { exact: true }).fill("fieldops")
   await page.getByLabel("API audience", { exact: true }).fill("https://fieldops.example")
@@ -138,7 +143,7 @@ test("register an application", async ({ page, context }) => {
 
 test("request an elevation, and approve it as someone else", async ({ page, browser }) => {
   await signIn(page, PEOPLE.raisal)
-  await page.getByRole("link", { name: "Platform staff", exact: true }).click()
+  await openOperations(page, "Platform staff")
   await page.getByRole("searchbox", { name: "Find a user to add as staff" }).fill("sari")
   await button(page, `Add ${PEOPLE.sari.name}`).click()
   await page.getByRole("checkbox", { name: "Support", exact: true }).click()
@@ -154,7 +159,7 @@ test("request an elevation, and approve it as someone else", async ({ page, brow
   const context = await browser.newContext()
   const approver = await context.newPage()
   await signIn(approver, PEOPLE.dewi)
-  await approver.getByRole("link", { name: "Approvals", exact: true }).click()
+  await openOperations(approver, "Approvals")
   await button(approver, `Approve elevation for ${PEOPLE.sari.name}`).click()
   await stepUp(approver, `Approve elevation for ${PEOPLE.sari.name}`, PEOPLE.dewi)
   // Status, subject, roles, requester, decider: who asked and who decided are both on record.

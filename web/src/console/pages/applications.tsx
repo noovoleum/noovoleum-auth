@@ -17,7 +17,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { columnHeadClass } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
 import { cn } from "@/lib/utils"
-import { PageCrumbs, PageHeader, SectionHeader, useMe } from "../shell"
+import { PageHeader, SectionHeader, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { appsAtom, metaAtom, myAppsAtom } from "../data"
 import { ApiError } from "../directory-data"
@@ -220,8 +220,6 @@ export function ApplicationsPage({ q }: { q: string }) {
   </>
 }
 
-const Crumbs = ({ q, current }: { q: string; current: string }) => <PageCrumbs current={current}><Link to="/applications" search={{ q }}>Applications</Link></PageCrumbs>
-
 type Tab = "overview" | "oauth" | "redirects" | "permissions" | "agents"
 type ClientPageProps = { app: string; q: string; tab: Tab }
 
@@ -291,7 +289,6 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const canEdit = appManage === true && !query.isRefetchError
   return <>
     {stepUp && <ConfirmUserAction action={stepUp} blocked={query.isRefetchError} close={() => setStepUp(undefined)} refresh={refreshDetail} />}
-    <Crumbs q={q} current={client.app} />
     <PageHeader title={client.display_name ?? client.app} description={client.display_name && client.display_name !== client.app ? `${client.app} · OAuth client` : "OAuth client"} />
     <nav ref={sections} aria-label="Application sections" className="flex gap-6 overflow-x-auto border-b">
       {([[detailPath, "Overview"], [oauthPath, "OAuth"], [redirectsPath, "Redirect URIs"], [permissionsPath, "Permissions"], [agentsPath, "Agents"]] as const).map(([to, label]) =>
@@ -1027,7 +1024,6 @@ export function RegisterApplication({ q }: { q: string }) {
   })
   return <>
     {stepUp && <ConfirmUserAction action={stepUp} close={() => { pending.current = false; setSaving(false); setStepUp(undefined) }} refresh={() => cache.invalidateQueries({ queryKey: registryKey })} />}
-    <Crumbs q={q} current={issued?.app ?? "Register"} />
     {issued ? <>
       <PageHeader title="Application registered" description={issued.app} />
       <div className="max-w-xl space-y-4">

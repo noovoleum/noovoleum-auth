@@ -135,7 +135,7 @@ export function InputGroupsPage() {
 // ---------- kbd + tooltips (atom) ----------
 
 const SHORTCUTS = [
-  { keys: ["⌘", "K"], what: "Find a section / jump to" },
+  { keys: ["⌘", "K"], what: "Open search" },
   { keys: ["G", "M"], what: "Go to members" },
   { keys: ["G", "S"], what: "Go to stations" },
   { keys: ["/"], what: "Focus table filter" },

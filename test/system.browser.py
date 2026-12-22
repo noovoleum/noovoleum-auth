@@ -139,7 +139,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Cancel", exact=True).click()
             expect(page.get_by_role("heading", name="Request ES256 key rotation", exact=True)).to_have_count(0)
             if width == 1024:
-                expect(page.locator("[data-slot=sidebar]").first).to_have_attribute("data-state", "expanded")
+                assert page.locator("[data-slot=app-sidebar]").bounding_box()["width"] == 224
             shot("system-page")
 
             # 1c. The section nav actually navigates: to Security policy and back, ending on keys.

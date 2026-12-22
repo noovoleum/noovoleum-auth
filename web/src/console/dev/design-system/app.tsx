@@ -39,7 +39,7 @@ import { ChartsPage } from "./charts"
 import { ApiReferencePage } from "../api-reference"
 
 // Design-system board: an inner app shell — sidebar navigation, one section
-// per page, ⌘K find. Pages sync to the URL hash so sections are linkable.
+// per page, / finds. Pages sync to the URL hash so sections are linkable.
 // Taxonomy is atomic design: atoms → molecules (atoms composed) → organisms (whole screens/regions).
 
 const GROUPS = ["Foundations", "Atoms", "Molecules", "Organisms", "Reference"] as const
@@ -120,9 +120,10 @@ export function DesignSystemApp() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      // ⌘K is the console's own search, in the app bar above.
+      if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && !(e.target as Element).closest("input, textarea, select, [contenteditable], [role=dialog]")) {
         e.preventDefault()
-        setFindOpen((o) => !o)
+        setFindOpen(true)
       }
     }
     const onHash = () => setActive(pageFromHash())
@@ -157,12 +158,12 @@ export function DesignSystemApp() {
   )
 
   return (
-    <div className="flex min-h-[calc(100vh-7.25rem)] flex-col gap-6 lg:flex-row">
-      {/* Offsets clear the Dev header: 6rem tall on phones and tablets, 3.5rem from lg. */}
-      <aside className="sticky top-20 hidden max-h-[calc(100dvh-6.5rem)] w-52 shrink-0 self-start overflow-y-auto rounded-lg border bg-card py-2 lg:block">
+    <div className="flex flex-col gap-6 xl:flex-row">
+      {/* Offsets clear the 3rem app bar. */}
+      <aside className="sticky top-19 hidden max-h-[calc(100dvh-6rem)] w-52 shrink-0 self-start overflow-y-auto rounded-lg border bg-card py-2 xl:block">
         {nav}
       </aside>
-      <div className="sticky top-24 z-10 -mx-4 -mt-4 flex gap-2 border-b bg-background px-4 py-2 lg:hidden">
+      <div className="sticky top-12 z-10 -mx-4 -mt-5 flex gap-2 border-b bg-background px-4 py-2 md:-mx-8 md:-mt-7 md:px-8 xl:hidden">
         <Sheet side="left" open={navOpen} onOpenChange={setNavOpen}>
           <SheetTrigger asChild>
             <Button variant="outline" aria-label={`Sections, current: ${page.title}`} className="min-h-11 min-w-0 flex-1 justify-start">
@@ -181,10 +182,10 @@ export function DesignSystemApp() {
       </div>
 
       <div className="min-w-0 flex-1">
-        <div className="mb-5 hidden items-center gap-2 lg:flex">
+        <div className="mb-5 hidden items-center gap-2 xl:flex">
           <Button variant="outline" size="sm" className="gap-2 text-muted-foreground" onClick={() => setFindOpen(true)}>
             <Search className="size-3.5" /> Find a section
-            <kbd className="pointer-events-none ml-2 rounded border bg-muted px-1.5 font-mono text-[10px] text-muted-foreground">⌘K</kbd>
+            <kbd className="pointer-events-none ml-2 rounded border bg-muted px-1.5 font-mono text-[10px] text-muted-foreground">/</kbd>
           </Button>
           <span className="flex items-center gap-2 text-xs text-muted-foreground">
             <LevelTag level={GROUP_LEVEL[page.group]} /> {page.group} · <span className="font-mono">#{page.id}</span>

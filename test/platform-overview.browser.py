@@ -89,9 +89,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def open_sidebar():
                 if phone:
-                    page.get_by_role("button", name="Toggle Sidebar").first.click()
+                    page.get_by_role("button", name="Toggle sidebar", exact=True).click()
                     expect(page.get_by_role("dialog", name="Sidebar")).to_be_visible()
-                return page.get_by_role("dialog", name="Sidebar") if phone else page.locator("[data-slot=sidebar-container]")
+                return page.get_by_role("dialog", name="Sidebar") if phone else page.locator("[data-slot=app-sidebar]")
 
             def close_sidebar():
                 if phone:
@@ -102,8 +102,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/")
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
             nav = open_sidebar()
-            system_items = nav.locator("[data-sidebar=group]").last.locator("[data-sidebar=menu-button]").all_inner_texts()
-            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Platform staff", "Approvals", "Sessions", "Applications", "Audit log", "System settings"], system_items
+            nav.locator("summary", has_text="Operations").click()  # folded until you are in it
+            system_items = nav.get_by_role("list", name="Operations").get_by_role("link").all_inner_texts()
+            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Platform staff", "Approvals", "Sessions", "Applications", "System audit log", "System settings"], system_items
             expect(nav.get_by_role("link", name="System settings")).to_have_attribute("href", "/system/settings")
 
             # 2. The merged settings page defaults to Security policy; the overview section
@@ -138,8 +139,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/")
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
             nav = open_sidebar()
-            system_items = nav.locator("[data-sidebar=group]").last.locator("[data-sidebar=menu-button]").all_inner_texts()
-            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Sessions", "Applications", "Audit log", "System settings"], system_items
+            nav.locator("summary", has_text="Operations").click()  # folded until you are in it
+            system_items = nav.get_by_role("list", name="Operations").get_by_role("link").all_inner_texts()
+            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Sessions", "Applications", "System audit log", "System settings"], system_items
             close_sidebar()
             page.goto(origin + "/system/overview")
             expect(page).to_have_url(origin + "/system/settings?section=overview")
