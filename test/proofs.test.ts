@@ -15659,6 +15659,7 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       await cli("ceiling", "noovoleum", JSON.stringify({ "nexus:box": ["read"] }))
       expect(await entries(staff.jar)).toEqual(expected)
       await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+      expect((await call(operator.jar, `/templates/${id}_cmd`, "DELETE")).status).toBe(200)
 
       // Who administers Auth is for platform staff: a plain member reads no roster, however the org is named.
       const native = (jar: Jar, path: string) => req(A_HOST, `/api/auth/organization/${path}`, { jar })
