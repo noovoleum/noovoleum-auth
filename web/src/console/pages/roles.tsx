@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { Link } from "@tanstack/react-router"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useQuery } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Effect } from "effect"
@@ -15,12 +15,12 @@ import { Field, FieldLabel } from "@/components/ui/field"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { isOrgAdmin, PageHeader, useMe } from "../shell"
 import { BUILTIN, appsAtom, ba, ceilingAtom, fromMap, toMap } from "../data"
-import { orgRolesQuery, type OrgRole } from "../directory-data"
+import { orgRolesQuery, rolesSource, useRefreshAccess, type OrgRole } from "../directory-data"
 import { PermissionList, PermissionGrid } from "./permission-grid"
 
 export function Roles({ orgId }: { orgId: string }) {
   const me = useMe()
-  const cache = useQueryClient()
+  const refresh = useRefreshAccess()
   const roles = useQuery(orgRolesQuery(me, orgId))
   const apps = useAtomValue(appsAtom)
   const ceiling = useAtomValue(ceilingAtom(orgId))
@@ -48,7 +48,9 @@ export function Roles({ orgId }: { orgId: string }) {
             <p><span className="font-mono">member</span> <span className="text-muted-foreground">· no app access until given a role</span></p>
           </CardContent>
         </Card>
-        {roles.isPending ? <Card className="animate-pulse" />
+        {rolesSource(me, orgId) === undefined
+          ? <EmptyState icon={KeyRound} title="You can’t see custom roles here" description="Your access doesn’t include this organization’s custom roles." />
+          : roles.isPending ? <Card className="animate-pulse" />
           : roles.isError ? <Card><CardContent role="alert" className="text-destructive">Could not load custom roles. {roles.error.message}</CardContent></Card>
           : roles.data.length === 0
             ? (
@@ -76,7 +78,7 @@ export function Roles({ orgId }: { orgId: string }) {
       </div>
       {editing && (
         <RoleDialog orgId={orgId} role={editing === "new" ? null : editing} apps={appList} allowed={allowed}
-          onClose={(saved) => { setEditing(null); if (saved) void cache.invalidateQueries({ queryKey: ["org", orgId, "roles"] }) }} />
+          onClose={(saved) => { setEditing(null); if (saved) void refresh() }} />
       )}
     </>
   )

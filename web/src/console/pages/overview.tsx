@@ -7,8 +7,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { cn } from "@/lib/utils"
 import { PageHeader, SectionHeader, useMe } from "../shell"
 import { appsAtom, ceilingAtom, splitPermission } from "../data"
-import { directoryDetailQuery, orgMembersQuery, orgRolesQuery } from "../directory-data"
+import { directoryDetailQuery, orgMembersQuery, orgRolesQuery, rolesSource } from "../directory-data"
 import { EmptyState } from "@/components/ui/empty-state"
+import { QueryState } from "../components/query-state"
 
 export const APP_ICON: Record<string, LucideIcon> = { nexus: Radio, warden: Truck, wellspring: ChartLine, ucoapp: UsersRound }
 
@@ -25,18 +26,24 @@ export function Overview({ orgId }: { orgId: string }) {
   const total = appList.reduce((n, a) => n + a.permissions.length, 0)
   const allowed = AsyncResult.isSuccess(ceiling) ? (ceiling.value.everything ? total : ceiling.value.permissions.length) : 0
   const pct = total ? Math.round((allowed / total) * 100) : 0
+  const measured = AsyncResult.isSuccess(apps) && AsyncResult.isSuccess(ceiling)
   const mine = new Set(org?.permissions)
-  if (!org && !me.orgRead) return <EmptyState icon={Building2} title="You’re not in this organization" description="Its overview is for its members. Choose one of your organizations from the switcher above." />
+  if (!org && !me.orgRead) return <EmptyState icon={Building2} title="You’re not in this organization" description="Its overview is for its members. Ask one of its administrators to add you." />
+  // Nothing else on this page notices an organization that does not exist.
+  if (!org && !detail.data) return <QueryState pending={detail.isPending} pendingLabel="Loading organization" error={detail.error} errorTitle="Could not load this organization"
+    onRetry={() => void detail.refetch()} retrying={detail.isFetching}>{null}</QueryState>
+  const source = rolesSource(me, orgId)
+  const roleCount = roles.data && `${roles.data.length}${source === "directory" && roles.data.length >= 100 ? "+" : ""}` // the directory stops at 100 and does not say so
   return (
     <>
-      <PageHeader title={org?.name ?? detail.data?.name ?? "Organization"} description={org
+      <PageHeader title={(org ?? detail.data!).name} description={org
         ? <>Your role here is <span className="rounded-md border px-1.5 py-0.5 font-mono text-xs text-foreground">{org.role}</span></>
         : "Operator view. You are not a member of this organization."} />
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Stat icon={Users} label="Members" value={members.data ? `${members.data.items.length}${members.data.more ? "+" : ""}` : "–"} to="members" orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">Manage members →</p>} />
-        <Stat icon={KeyRound} label="Custom roles" value={roles.data?.length ?? "–"} to="roles" orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">plus owner, admin, member</p>} />
-        <Stat icon={ShieldHalf} label="Ceiling" value={AsyncResult.isSuccess(ceiling) ? `${pct}%` : "–"} to="ceiling" orgId={orgId}
-          foot={<div className="mt-3"><div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary" style={{ width: `${pct}%` }} /></div><p className="mt-1.5 text-xs text-muted-foreground">{allowed} of {total} allowed</p></div>} />
+        <Stat icon={KeyRound} label="Custom roles" value={roleCount ?? "–"} to={source ? "roles" : undefined} orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">{source ? "plus owner, admin, member" : "Your access doesn’t include these."}</p>} />
+        <Stat icon={ShieldHalf} label="Ceiling" value={measured ? `${pct}%` : "–"} to="ceiling" orgId={orgId}
+          foot={measured && <div className="mt-3"><div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary" style={{ width: `${pct}%` }} /></div><p className="mt-1.5 text-xs text-muted-foreground">{allowed} of {total} allowed</p></div>} />
         {org && <Stat icon={Fingerprint} label="Your permissions" value={org.permissions.length} foot={<p className="mt-1 text-xs text-muted-foreground">across {new Set(org.permissions.map((p) => p.split(":")[0])).size} apps</p>} />}
       </div>
       {org && <section className="mt-2 space-y-3">

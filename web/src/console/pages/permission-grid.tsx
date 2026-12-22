@@ -34,7 +34,7 @@ export function PermissionGrid({ apps, selected, onToggle, allowed, readOnly }: 
                 <Icon className="size-4 text-muted-foreground" /><span className="capitalize">{a.app}</span>
                 <span className="font-normal text-muted-foreground tabular-nums">{on} of {grantable.length} allowed</span>
               </span>
-              {cols.map((c) => <span key={c} className="font-medium">{c}</span>)}
+              {cols.map((c) => <span key={c} className="min-w-0 pr-2 font-medium [overflow-wrap:anywhere]">{c}</span>)}
             </div>
             {[...rows].map(([res, acts]) => (
               <div key={res} className="grid items-center border-t px-4 py-2 text-sm" style={grid}>

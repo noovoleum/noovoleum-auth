@@ -2,13 +2,14 @@ import { useCallback, useEffect, useMemo, useState } from "react"
 import type { ReactNode } from "react"
 import {
   Activity, AppWindow, Bell, Compass, FileCode2, FlaskConical, Gauge, Hourglass, Inbox, Keyboard, LayoutDashboard, LogIn,
-  MousePointerClick, Palette, PanelLeft, Search, Settings2, Shapes, ShieldAlert, Table, Tag, TextCursor,
+  Menu, MousePointerClick, Palette, PanelLeft, Search, Settings2, Shapes, ShieldAlert, Table, Tag, TextCursor,
   TextCursorInput, TrendingUp, Type, Megaphone, ClipboardList, ChartSpline,
   CircleDot, CommandIcon, IdCard, ListOrdered, LoaderCircle, MapPinned, TextQuote, ToggleRight, PanelTop,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
+import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import {
   Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList,
 } from "@/components/ui/command"
@@ -108,10 +109,12 @@ function pageFromHash(): string {
 export function DesignSystemApp() {
   const [active, setActive] = useState(pageFromHash)
   const [findOpen, setFindOpen] = useState(false)
+  const [navOpen, setNavOpen] = useState(false)
 
   const go = useCallback((id: string) => {
     setActive(id)
-    history.replaceState(null, "", `#${id}`)
+    setNavOpen(false)
+    history.replaceState(history.state, "", `#${id}`)
     window.scrollTo({ top: 0 })
   }, [])
 
@@ -133,33 +136,57 @@ export function DesignSystemApp() {
 
   const page = useMemo(() => PAGES.find((p) => p.id === active) ?? PAGES[0]!, [active])
 
+  const nav = (
+    <nav aria-label="Design sections">
+      {GROUPS.map((group) => (
+        <div key={group} className="py-1">
+          <p className="flex items-center justify-between px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+            {group} <span className="font-mono tabular-nums">{PAGES.filter((p) => p.group === group).length}</span>
+          </p>
+          {PAGES.filter((p) => p.group === group).map((p) => (
+            <button key={p.id} type="button" onClick={() => go(p.id)} aria-current={p.id === active ? "page" : undefined}
+              className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors pointer-coarse:min-h-11 ${
+                p.id === active ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+              }`}>
+              <p.icon className="size-4 shrink-0" /> {p.title}
+            </button>
+          ))}
+        </div>
+      ))}
+    </nav>
+  )
+
   return (
-    <div className="flex min-h-[calc(100vh-7.25rem)] gap-6">
-      <aside className="sticky top-20 hidden h-fit w-52 shrink-0 self-start rounded-lg border bg-card py-2 lg:block">
-        {GROUPS.map((group) => (
-          <div key={group} className="py-1">
-            <p className="flex items-center justify-between px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-              {group} <span className="font-mono tabular-nums">{PAGES.filter((p) => p.group === group).length}</span>
-            </p>
-            {PAGES.filter((p) => p.group === group).map((p) => (
-              <button key={p.id} type="button" onClick={() => go(p.id)}
-                className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors ${
-                  p.id === active ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
-                }`}>
-                <p.icon className="size-4 shrink-0" /> {p.title}
-              </button>
-            ))}
-          </div>
-        ))}
+    <div className="flex min-h-[calc(100vh-7.25rem)] flex-col gap-6 lg:flex-row">
+      {/* Offsets clear the Dev header: 6rem tall on phones and tablets, 3.5rem from lg. */}
+      <aside className="sticky top-20 hidden max-h-[calc(100dvh-6.5rem)] w-52 shrink-0 self-start overflow-y-auto rounded-lg border bg-card py-2 lg:block">
+        {nav}
       </aside>
+      <div className="sticky top-24 z-10 -mx-4 -mt-4 flex gap-2 border-b bg-background px-4 py-2 lg:hidden">
+        <Sheet side="left" open={navOpen} onOpenChange={setNavOpen}>
+          <SheetTrigger asChild>
+            <Button variant="outline" aria-label={`Sections, current: ${page.title}`} className="min-h-11 min-w-0 flex-1 justify-start">
+              <Menu className="size-4" /> <span className="truncate">{page.title}</span>
+              <span className="ml-auto text-xs font-normal text-muted-foreground">{page.group}</span>
+            </Button>
+          </SheetTrigger>
+          <SheetContent className="gap-0">
+            <SheetTitle className="border-b p-4">Design system</SheetTitle>
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-2">{nav}</div>
+          </SheetContent>
+        </Sheet>
+        <Button variant="outline" size="icon" aria-label="Find a section" className="min-h-11 min-w-11" onClick={() => setFindOpen(true)}>
+          <Search className="size-4" />
+        </Button>
+      </div>
 
       <div className="min-w-0 flex-1">
-        <div className="mb-5 flex items-center gap-2">
+        <div className="mb-5 hidden items-center gap-2 lg:flex">
           <Button variant="outline" size="sm" className="gap-2 text-muted-foreground" onClick={() => setFindOpen(true)}>
             <Search className="size-3.5" /> Find a section
             <kbd className="pointer-events-none ml-2 rounded border bg-muted px-1.5 font-mono text-[10px] text-muted-foreground">⌘K</kbd>
           </Button>
-          <span className="hidden items-center gap-2 text-xs text-muted-foreground sm:flex">
+          <span className="flex items-center gap-2 text-xs text-muted-foreground">
             <LevelTag level={GROUP_LEVEL[page.group]} /> {page.group} · <span className="font-mono">#{page.id}</span>
           </span>
         </div>

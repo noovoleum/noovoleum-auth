@@ -31,6 +31,8 @@ export const OrgAccess = Schema.Struct({
   role: Schema.String,
   /** True only for the pinned platform organization. */
   pinned: Schema.optional(Schema.Boolean),
+  /** The organization and every ancestor are active: the condition the member routes check before a change. */
+  eligible: Schema.optional(Schema.Boolean),
   /** Effective permissions in this org across every registered app (`app:resource:action`). */
   permissions: Schema.Array(Schema.String),
 })
