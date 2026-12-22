@@ -12,7 +12,7 @@ Nothing in this source work changes a database, IdP, DNS, deployed runtime or in
 manual `workflow_dispatch` (re-fire a stalled gate without a no-op push; its
 runs do NOT populate the PR checks section — read them via the workflow-runs
 API for the head SHA);
-it contains the consumers, server-web, server-proofs, container and hygiene jobs.
+it contains the consumers, server-web, server-proofs, e2e, container and hygiene jobs.
 `.github/workflows/deploy-dev.yml` (**Deploy dev**) runs on main pushes or a
 manual dispatch from main, calls CI, publishes the arm64 ECR image and updates
 nonprod GitOps. `.github/workflows/deploy-prod.yml` (**Deploy prod**) is a manual,
@@ -20,7 +20,8 @@ disabled placeholder until a production target exists. SDK/UI publish workflows
 reuse CI. No source dev branch or promotion is authorized.
 
 Check names on pull requests (workflow `CI`, no prefix): `consumers`, `server-web`,
-`server-proofs (18, platform-staff)`, `server-proofs (18, rest)`, `container (arm64)`, `hygiene`.
+`server-proofs (18, platform-staff)`, `server-proofs (18, rest)`, `e2e`, `container (arm64)`, `hygiene`.
+`e2e` drives the owner journeys in Chromium against the built server and a seeded PostgreSQL 18 (`e2e/`).
 The `server-proofs (18, step-up)` shard does not run on pull requests. It runs wherever `CI` is
 called outside one: `Deploy dev` on `main`, and the SDK and UI tag publishes (`publish.yml`,
 `publish-ui.yml`, whose `npm` jobs wait on that verification). `Deploy dev` jobs: `ci / <job>`

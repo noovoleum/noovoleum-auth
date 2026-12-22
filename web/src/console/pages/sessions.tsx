@@ -190,7 +190,7 @@ export function SessionsPage() {
               <TableCell className="whitespace-normal text-xs tabular-nums"><span className="block">{date(row.expires_at)}</span><span className="text-muted-foreground">{left(row.expires_at)}</span></TableCell>
               <TableCell className="whitespace-normal"><Apps apps={row.apps} /></TableCell>
               {pii && <TableCell className="whitespace-normal font-mono text-xs [overflow-wrap:anywhere]">{row.ip_address ?? <span className="text-muted-foreground">not recorded</span>}</TableCell>}
-              {pii && <TableCell className="whitespace-normal font-mono text-xs [overflow-wrap:anywhere]">{row.user_agent ? <span className="line-clamp-2" title={row.user_agent}>{row.user_agent}</span> : <span className="text-muted-foreground">not recorded</span>}</TableCell>}
+              {pii && <TableCell className="whitespace-normal font-mono text-xs [overflow-wrap:anywhere]">{row.user_agent ? <details className="group"><summary className="line-clamp-2 cursor-pointer group-open:line-clamp-none">{row.user_agent}</summary></details> : <span className="text-muted-foreground">not recorded</span>}</TableCell>}
               {me.sessionRevoke && <TableCell className="text-right"><EndControl row={row} canRevoke onEnd={() => setEnding(row)} /></TableCell>}
             </TableRow>)}
           </TableBody>
