@@ -253,7 +253,7 @@ export function Members({ orgId }: { orgId: string }) {
       {mayEdit && active === false && <p role="status" className="text-sm text-muted-foreground">This organization is not active, so its members can’t be changed.</p>}
       {canAdd && !rolesReadable && <p className="text-sm text-muted-foreground">Your access doesn’t include this organization’s custom roles, so only built-in roles are offered.</p>}
       {!readable ? <EmptyState icon={Users} title="You can’t see this organization’s members" description={canAdd
-        ? "Your access lets you add someone, but not read the member list."
+        ? "Your access lets you add someone while the organization is active, but not read its member list or status."
         : "The member list is for the organization’s members and for platform staff who can read organizations."} />
       : <QueryState pending={query.isPending} pendingLabel="Loading members" error={query.error} errorTitle="Could not load members"
         onRetry={() => void query.refetch()} retrying={query.isFetching}>

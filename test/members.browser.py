@@ -35,6 +35,7 @@ if screenshots:
 NAMES = {"nusantara": "Nusantara Energi", "bangchak": "Bangchak Refinery", "noovoleum": "Noovoleum"}
 CAPS = {"platformOwner": False, "appRead": False, "appManage": False, "settingsRead": False, "auditRead": False, "orgRead": False,
         "orgManage": False, "userRead": False, "sessionRead": False, "platformRead": False}
+PLATFORM_PERMISSIONS = {"orgRead": "auth:org:read", "orgManage": "auth:org:manage", "platformRead": "auth:platform:read"}
 PEOPLE = {"raisal": ("Raisal Wardana", "raisal@noovoleum.example"), "dewi": ("Dewi Anggraini", "dewi@noovoleum.example"),
           "devi": ("Devi Lestari", "devi@nusantara.example"), "budi": ("Budi Santoso", "budi@nusantara.example"),
           "sari": ("Sari Wulandari", "sari@nusantara.example"), "wulan": ("Wulan Pertiwi", "wulan@nusantara.example"),
@@ -99,6 +100,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             custom_roles = [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
             closed, viewer = set(), {"id": "raisal"}
             writes, reads, refused = [], [], []
+            # `hold` names what to keep waiting ("me", or the nth directory read); `parked` keeps the answer as it was when asked.
+            hold_next, parked, down = [None], [], [False]
+
+            def answer(r, name, body):
+                if hold_next[0] == name:
+                    hold_next[0] = None
+                    parked.append((r, deepcopy(body)))
+                else:
+                    r.fulfill(json=body)
+
+            def release():
+                r, body = parked.pop()
+                try:
+                    r.fulfill(json=body)
+                except Exception:
+                    pass  # the page gave up on this read, which is allowed
 
             def role_in(org):
                 return next((m["role"] for m in rosters[org] if m["user"]["id"] == viewer["id"]), None)
@@ -118,9 +135,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def me(r):
                 name, email = PEOPLE[viewer["id"]]
                 caps = {**CAPS, **{k: v for k, v in viewer.items() if k != "id"}}
-                orgs = [{"id": o, "slug": o, "name": NAMES[o], "role": role_in(o), "permissions": [] if o == "noovoleum" or o in closed else ["nexus:box:read"],
+                staff = [p for cap, p in PLATFORM_PERMISSIONS.items() if caps[cap]]
+                orgs = [{"id": o, "slug": o, "name": NAMES[o], "role": role_in(o), "permissions": staff if o == "noovoleum" else [] if o in closed else ["nexus:box:read"],
                          "pinned": o == "noovoleum", "eligible": o not in closed} for o in sorted(rosters, key=NAMES.get) if role_in(o)]
-                r.fulfill(json={"user": {"id": viewer["id"], "name": name, "email": email, "platformAdmin": caps["platformRead"]}, "orgs": orgs, **caps})
+                answer(r, "me", {"user": {"id": viewer["id"], "name": name, "email": email, "platformAdmin": caps["platformRead"]}, "orgs": orgs, **caps})
 
             def native(r):
                 url = urlsplit(r.request.url)
@@ -146,7 +164,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(status=404, content_type="application/problem+json", body=json.dumps({"code": "not_found"}))
                     if not viewer.get("orgRead"):
                         return refuse(r, 403, "forbidden")
-                    return r.fulfill(json={"id": org, "name": NAMES[org], "slug": org, "kind": "partner", "status": "suspended" if org in closed else "active", "pinned": org == "noovoleum",
+                    if down[0]:
+                        return r.fulfill(status=503, content_type="application/problem+json", body=json.dumps({"code": "unavailable"}))
+                    return answer(r, len(reads), {"id": org, "name": NAMES[org], "slug": org, "kind": "partner", "status": "suspended" if org in closed else "active", "pinned": org == "noovoleum",
                         "eligible": org not in closed, "more_members": False, "roles": [c["role"] for c in custom_roles] if org == "nusantara" else [],
                         "members": [{**m["user"], "member_id": m["id"], "role": m["role"]} for m in rosters[org]]})
                 writes.append((method, "/".join(parts), body))
@@ -384,11 +404,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("link").filter(has_text="Members").filter(has_text="4")).to_be_visible()
             assert reads == ["nusantara"], f"one directory answer serves the page: {reads}"
             shot("operator-overview")
+            # A failed read is recovered whole by Retry, counts included.
+            down[0] = True
+            page.goto(origin + "/orgs/nusantara/overview")
+            expect(page.get_by_text("Could not load this organization", exact=True)).to_be_visible()
+            down[0] = False
+            page.get_by_role("button", name="Retry", exact=True).click()
+            expect(page.get_by_role("link").filter(has_text="Members").filter(has_text="4")).to_be_visible()
+            expect(page.get_by_role("link").filter(has_text="Custom roles").filter(has_text="1")).to_be_visible()
             # An organization that does not exist is an error, not a page of zeros.
             page.goto(origin + "/orgs/no-such-org/overview")
             expect(page.get_by_text("Could not load this organization", exact=True)).to_be_visible()
             expect(page.get_by_text("Ceiling", exact=True)).to_have_count(0)
             page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
             # Suspending it on its system page reaches the list this browser already holds.
             visit("/system/organizations/nusantara")
             page.get_by_role("button", name="Edit organization", exact=True).click()
@@ -399,6 +428,37 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("This organization is not active, so its members can’t be changed.", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
             closed.clear()
+
+            # A list read that began before a change does not come back over it.
+            reads.clear()
+            hold_next[0] = 2  # the roles are asked for once the rows are in
+            page.goto(origin + "/orgs/nusantara/members")
+            sari_role.click()
+            while not parked:
+                page.wait_for_timeout(50)
+            page.get_by_role("option", name="admin", exact=True).click()
+            expect(page.get_by_text("Role updated to admin", exact=True)).to_be_visible()
+            release()
+            expect(sari_role).to_have_text("admin")
+
+            # Suspending an organization you administer: the save is not done until the console knows your access again.
+            rosters["nusantara"].append(member("dewi", "admin"))
+            page.goto(origin + "/system/organizations/nusantara")
+            page.get_by_role("button", name="Edit organization", exact=True).click()
+            page.locator("select[name=status]").select_option("suspended")
+            hold_next[0] = "me"
+            page.get_by_role("button", name="Save organization", exact=True).click()
+            while not parked:
+                page.wait_for_timeout(50)
+            page.wait_for_timeout(300)
+            expect(page.get_by_role("button", name="Saving…", exact=True)).to_be_visible()
+            release()
+            expect(page.get_by_role("button", name="Edit organization", exact=True)).to_be_visible()
+            visit("/orgs/nusantara/members")
+            expect(page.get_by_text("Dewi Anggraini (you)", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+            closed.clear()
+            rosters["nusantara"].pop()
 
             # Adding yourself changes who you are here at once: the page moves to the member's view.
             page.goto(origin + "/orgs/nusantara/members")
