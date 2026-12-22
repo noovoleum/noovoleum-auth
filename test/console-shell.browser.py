@@ -186,7 +186,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(switcher).to_have_attribute("title", "Organization · Nusantara Energi")
             nav = open_sidebar()
             labels = nav.locator("[data-sidebar=group-label]").all_inner_texts()
-            assert [l.split("·")[0].strip() for l in labels] == ["Organization", "Developer", "System"], labels
+            assert [l.split("·")[0].strip() for l in labels] == ["Organization", "Developer", "Operations"], labels
             system_items = nav.locator("[data-sidebar=group]").last.locator("[data-sidebar=menu-button]").all_inner_texts()
             assert [s.strip() for s in system_items] == ["Users", "Organizations", "Sessions", "Applications", "Audit log", "System settings"], system_items
             expect(nav.get_by_role("link", name="Overview", exact=True)).to_have_attribute("href", "/orgs/nusantara/overview")

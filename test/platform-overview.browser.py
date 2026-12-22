@@ -98,12 +98,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     page.keyboard.press("Escape")
                     expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
 
-            # 1. Nav: System settings last in the System group when the capability is present.
+            # 1. Nav: System settings last in the Operations group when the capability is present.
             page.goto(origin + "/")
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
             nav = open_sidebar()
             system_items = nav.locator("[data-sidebar=group]").last.locator("[data-sidebar=menu-button]").all_inner_texts()
-            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Platform staff", "Sessions", "Applications", "Audit log", "System settings"], system_items
+            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Platform staff", "Approvals", "Sessions", "Applications", "Audit log", "System settings"], system_items
             expect(nav.get_by_role("link", name="System settings")).to_have_attribute("href", "/system/settings")
 
             # 2. The merged settings page defaults to Security policy; the overview section

@@ -96,7 +96,7 @@ bootstraps. (Review finding 4.) |
 | A small `elevation_request` table in APPROVALS' words, guarded like `key_rotation_request`, applied through `staffChange` | **Choose.** One table, two capabilities, six routes and one deadline pass. No second ACL, no second projection and no second step-up. |
 
 APPROVALS O1 ("one approvals inbox", [APPROVALS.md:14–15](../APPROVALS.md#L14-L15)) covers application changes and agent
-calls. A platform elevation is neither, and CONSOLE §2 puts its pending list on page 6. If A2 later generalizes its store,
+calls. A platform elevation is neither, and CONSOLE §2 puts its pending list on the Approvals page. If A2 later generalizes its store,
 these rows can move into it as another kind; nothing here blocks that move.
 
 ## Decision
@@ -240,7 +240,7 @@ elevation_request(id, subject_id, requester_id, roles text[], duration interval 
 - **No free-text reason column.** A reason would be personal data outside the erasable audit split and would need its own
   purge. The requester tells the decider directly.
 
-**Pending list (CONSOLE §2 page 6).** Holders of `auth:platform:read` see the pending requests, the active time-bound
+**Pending list (the Approvals page).** Holders of `auth:platform:read` see the pending requests, the active time-bound
 elevations, and the 20 latest closed rows, which is the key-rotation list's bound
 ([server/key-rotation-requests.ts:76–80](../../server/key-rotation-requests.ts#L76-L80)). Each row shows:
 
@@ -345,7 +345,7 @@ therefore stages exactly one audit-class outbox row ([server/acl.ts:517–518](.
 
 | Route (`/v1/engine`) | Body | Gate | Step-up | Answer |
 |---|---|---|---|---|
-| `GET /elevation-requests` | — | `auth:platform:read` | — | The page 6 list |
+| `GET /elevation-requests` | — | `auth:platform:read` | — | The Approvals page list |
 | `POST /elevation-requests` | `{user_id, roles, minutes?, method, code}` | request capability; for an owner row, a usable owner | Yes | `201 {id}` |
 | `POST /elevation-requests/:id/approve` | `{method, code}` | decide capability | Yes | `200` |
 | `POST /elevation-requests/:id/deny` | `{}` | decide capability | No: nothing changes | `200` |
@@ -379,7 +379,7 @@ therefore stages exactly one audit-class outbox row ([server/acl.ts:517–518](.
   those refusals ([staff.tsx:31](../../web/src/console/pages/staff.tsx#L31),
   [:33](../../web/src/console/pages/staff.tsx#L33)), it offers "Request approval" instead. It knows in advance when to do
   so, from `owners` and the caller's own id.
-- **Console.** Page 6 gains a "Pending approvals" section built on the AUTH-46 organisms, not a one-off layout:
+- **Console.** A dedicated Approvals page holds the pending queue and recent closed rows, built on the AUTH-46 organisms, not a one-off layout:
   - `DataTable` ([web/src/console/components/data-table.tsx:19](../../web/src/console/components/data-table.tsx#L19));
   - the status badge;
   - the shared step-up confirmation, `ConfirmUserAction`
@@ -421,7 +421,7 @@ therefore stages exactly one audit-class outbox row ([server/acl.ts:517–518](.
 - **The host CLI** stays outside this flow. `cli member` ([server/cli.ts:168–186](../../server/cli.ts#L168-L186)) is the
   operator path with host access, and F2b governs recovery.
 - **Reasons and per-request alerts.** There are no free-text reasons and no email or Teams alert per request. The audit
-  row, the page 6 list and the detection carry the request.
+  row, the Approvals page list and the detection carry the request.
 - **Token and decision surfaces.** Nothing changes in tokens, `/v1/decisions`, AuthZEN or `/v1/engine/changes`.
 
 ## Proofs
@@ -437,7 +437,7 @@ baseline on the previous revision:
   - An owner requests a role grant for X and approves it: the event is `elevation.self_approved` and the row's
     `self_approved` is true.
   - As the runtime role, setting `self_approved = false` on a row decided by its requester raises.
-  - In the browser, the page 6 row and the Audit page both show "(Self Approved)".
+  - In the browser, the Approvals page row and the Audit page both show "(Self Approved)".
 - **Owner addition self-approved.** The answer is `409 second_owner_required` and nothing is written. The refusal comes
   from the read-only pre-check, before step-up, so neither the code nor a try is spent.
 - **Owner addition requested by a non-owner.** The request is refused with `403` at create.

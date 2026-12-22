@@ -1,5 +1,5 @@
-// App shell: slim top bar (sidebar trigger, Auth mark, org switcher, search, launcher, theme, account) over a
-// per-app sidebar (My apps, current organization, Developer, System). Patterns borrowed from shadcn-admin and the
+// App shell: slim top bar (sidebar trigger, Auth mark, app switcher, search, theme, account) over a
+// per-app sidebar (My apps, current organization, Developer, Operations). Patterns borrowed from shadcn-admin and the
 // Vercel/Supabase breadcrumb org switcher; no template code.
 import * as React from "react"
 import { Link, Navigate, Outlet, useMatchRoute, useNavigate, useParams, useLocation } from "@tanstack/react-router"
@@ -54,7 +54,8 @@ function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolea
 }
 export const isOrgAdmin = (role: string) => role.split(",").some((r) => r === "owner" || r === "admin")
 const canReadOrgAudit = (me: Me, org: Org) => isOrgAdmin(org.role) || !!me.auditRead
-const hasSystem = (me: Me) => !!(me.platformRead || me.appRead || me.appManage || me.userRead || me.orgRead || me.orgManage || me.settingsRead || me.auditRead || me.sessionRead || me.systemRead)
+const canSeeApprovals = (me: Me) => me.platformRead === true
+const hasOperations = (me: Me) => !!(me.platformRead || me.appRead || me.appManage || me.userRead || me.orgRead || me.orgManage || me.settingsRead || me.auditRead || me.sessionRead || me.systemRead || canSeeApprovals(me))
 const staffLabel = (me: Me) => me.platformOwner ? "Platform owner" : me.platformDeveloper ? "Platform developer" : null
 
 export function Shell() {
@@ -127,12 +128,13 @@ function AppSidebar() {
             {item("API docs", !!match({ to: "/dev/api" }), <Link to="/dev/api" onClick={close}><BookOpen /><span>API docs</span></Link>)}
           </SidebarMenu>
         </SidebarGroup>
-        {hasSystem(me) && <SidebarGroup className="mt-auto">
-          <SidebarGroupLabel>System</SidebarGroupLabel>
+        {hasOperations(me) && <SidebarGroup className="mt-auto">
+          <SidebarGroupLabel>Operations</SidebarGroupLabel>
           <SidebarMenu>
             {me.userRead && item("Users", !!match({ to: "/system/users", fuzzy: true }), <Link to="/system/users" onClick={close}><Users /><span>Users</span></Link>)}
             {(me.orgRead || me.orgManage) && item("Organizations", !!match({ to: "/system/organizations", fuzzy: true }), <Link to="/system/organizations" onClick={close}><Building2 /><span>Organizations</span></Link>)}
             {me.platformRead && item("Platform staff", !!match({ to: "/system/staff" }), <Link to="/system/staff" onClick={close}><UserCog /><span>Platform staff</span></Link>)}
+            {canSeeApprovals(me) && item("Approvals", !!match({ to: "/approvals" }), <Link to="/approvals" onClick={close}><Check /><span>Approvals</span></Link>)}
             {me.sessionRead && item("Sessions", !!match({ to: "/system/sessions" }), <Link to="/system/sessions" onClick={close}><MonitorSmartphone /><span>Sessions</span></Link>)}
             {(me.appRead || me.appManage) && item("Applications", !!match({ to: "/applications", fuzzy: true }),
               <Link to={me.appRead ? "/applications" : "/applications/register"} search={{ q: "" }} onClick={close}><LayoutGrid /><span>Applications</span></Link>)}
@@ -300,10 +302,11 @@ function Jump() {
             <CommandItem onSelect={() => go(() => navigate({ to: "/dev" }))}><Boxes /> Developer tools</CommandItem>
             <CommandItem onSelect={() => go(() => navigate({ to: "/dev/api" }))}><BookOpen /> API docs</CommandItem>
           </CommandGroup>
-          {hasSystem(me) && <CommandGroup heading="System">
+          {hasOperations(me) && <CommandGroup heading="Operations">
             {me.userRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/users" }))}><Users /> Users</CommandItem>}
             {(me.orgRead || me.orgManage) && <CommandItem onSelect={() => go(() => navigate({ to: "/system/organizations" }))}><Building2 /> Organizations</CommandItem>}
             {me.platformRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/staff" }))}><UserCog /> Platform staff</CommandItem>}
+            {canSeeApprovals(me) && <CommandItem onSelect={() => go(() => navigate({ to: "/approvals" }))}><Check /> Approvals</CommandItem>}
             {me.sessionRead && <CommandItem onSelect={() => go(() => navigate({ to: "/system/sessions" }))}><MonitorSmartphone /> Sessions</CommandItem>}
             {(me.appRead || me.appManage) && <CommandItem onSelect={() => go(() => navigate({ to: me.appRead ? "/applications" : "/applications/register", search: { q: "" } }))}><LayoutGrid /> Applications</CommandItem>}
             {me.auditRead && <CommandItem value="System audit log" onSelect={() => go(() => navigate({ to: "/audit" }))}><History /> System audit log</CommandItem>}
