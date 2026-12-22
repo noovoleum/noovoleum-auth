@@ -226,7 +226,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert refresh_empty.bounding_box()["height"] >= 44
             system["keys"] = prev_keys
             refresh_empty.click()
-            expect(page.get_by_text(RSA_KID, exact=True)).to_be_visible()
+            expect(key_inventory.get_by_text(RSA_KID, exact=True)).to_be_visible()
 
             # 5. Read without manage: the inventory and request state stay visible, without the CLI note and without the write
             # control; no read capability says so instead of exposing data.
