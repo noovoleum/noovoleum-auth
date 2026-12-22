@@ -15,10 +15,45 @@ interface Unit {
   weight: number
 }
 
+// Seconds the slow proofs take, by the start of their title: a top-level unit, or a test inside a split describe().
+// Most of it is waiting for a fresh 30-second authenticator code, which neither line counts nor the number of codes a
+// proof asks for predicts. Anything not listed is weighed by its length. When one worker outlasts the others, update
+// this from the per-target seconds printed at the end of the run. Measured on 2026-12-21.
+const SLOW_SECONDS: Record<string, number> = {
+  "f6 soft delete and re-parent": 179,
+  "separation_of_duties and an inactive subject are refused": 120,
+  "deny and cancel each write one audit row": 90,
+  "the remaining refusals each have a proof": 61,
+  "two deciders approving at once": 60,
+  "a spent step-up code is refused as step_up_replayed": 60,
+  "the owner cap is enforced at apply": 60,
+  "no_change is re-checked under the fence": 60,
+  "expiry: a pending row past its deadline": 60,
+  "P25 step-up v2": 59,
+  "P24 OIDC P1-A freshness": 51,
+  "f sso self-serve OIDC connections": 40,
+  "P17 wakeup, replicas and bounded contention": 38,
+  "F2A owner invariant": 31,
+  "P16 engine vertical slices": 30,
+  "the decide capability is substituted for staff:manage": 27,
+  "f7 one row per write: every audited write": 26,
+}
+const weigh = (name: string, lineCount: number) =>
+  Object.entries(SLOW_SECONDS).find(([start]) => name.startsWith(start))?.[1] ?? lineCount / 50
+
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 
 const srcPath = resolve("test/proofs.test.ts")
 const lines = readFileSync(srcPath, "utf8").split("\n")
+
+// A renamed proof would silently fall back to its length and unbalance the workers again.
+for (const start of Object.keys(SLOW_SECONDS)) {
+  const found = lines.some((l) => /^\s*(?:test|describe)\(\s*["'`]/.test(l) && l.trimStart().replace(/^\w+\(\s*./, "").startsWith(start))
+  if (!found) {
+    console.error(`SLOW_SECONDS "${start}" matches no title in test/proofs.test.ts: update the entry`)
+    process.exit(1)
+  }
+}
 
 const rawUnits: Omit<Unit, "endLine" | "weight">[] = []
 for (let i = 0; i < lines.length; i++) {
@@ -30,7 +65,7 @@ for (let i = 0; i < lines.length; i++) {
 
 const allUnits: Unit[] = rawUnits.map((u, idx) => {
   const endLine = idx + 1 < rawUnits.length ? rawUnits[idx + 1]!.startLine : lines.length
-  return { ...u, endLine, weight: Math.max(1, endLine - u.startLine) }
+  return { ...u, endLine, weight: weigh(u.name, endLine - u.startLine) }
 })
 
 const filterStr = process.env.PROOFS_FILTER ?? ""
@@ -121,10 +156,7 @@ if (targets.length === 0) {
         for (let idx = 0; idx < inner.length; idx++) {
           const item = inner[idx]!
           const end = idx + 1 < inner.length ? inner[idx + 1]!.start : blockLines.length
-          const body = blockLines.slice(item.start, end).join("\n")
-          // Weight TOTP/step-up waits heavily (equivalent to ~400 lines per wait) for LPT balancing.
-          const totpHits = (body.match(/\.next\(\)|enrollStepUp\(/g) ?? []).length
-          const w = Math.max(1, end - item.start) + totpHits * 400
+          const w = weigh(item.name, end - item.start)
           const pat = `^${escapeRe(u.name)} ${escapeRe(item.name)}$`
           if (coupled.has(item.name)) {
             coupledPatterns.push(pat)
@@ -172,7 +204,7 @@ if (targets.length === 0) {
 const maxWorkers = Math.max(1, Number(process.env.PROOFS_WORKERS ?? "8") || 8)
 const workerCount = Math.min(maxWorkers, targets.length)
 
-// Longest Processing Time (LPT) bin-packing by line weight for balanced workers.
+// Longest Processing Time (LPT) bin-packing by expected seconds for balanced workers.
 const buckets: { targets: Target[]; weight: number }[] = Array.from({ length: workerCount }, () => ({
   targets: [],
   weight: 0,
@@ -219,8 +251,15 @@ const results = await Promise.all(
         .slice(-3)
         .join(" | ") || `exit=${exitCode}`
     console.log(
-      `[worker ${idx}] ${exitCode === 0 ? "PASS" : "FAIL"} in ${dur.toFixed(1)}s (${bucket.targets.length} units, weight=${bucket.weight}): ${summaryLine}`,
+      `[worker ${idx}] ${exitCode === 0 ? "PASS" : "FAIL"} in ${dur.toFixed(1)}s (${bucket.targets.length} units, weight=${bucket.weight.toFixed(0)}): ${summaryLine}`,
     )
+    // Per-target seconds, to keep SLOW_SECONDS current.
+    const passes = [...`${stdout}\n${stderr}`.matchAll(/^\(pass\) (.+) \[([\d.]+)ms\]$/gm)]
+    for (const t of bucket.targets) {
+      const re = new RegExp(t.pattern)
+      const secs = passes.reduce((sum, m) => (re.test(m[1]!.replaceAll(" > ", " ")) ? sum + Number(m[2]) / 1000 : sum), 0)
+      if (secs >= 25) console.log(`[worker ${idx}]   ${secs.toFixed(0)}s (weighed ${t.weight.toFixed(0)}) ${t.label}`)
+    }
     return { idx, exitCode, dur, stdout, stderr, targets: bucket.targets }
   }),
 )

@@ -5164,6 +5164,8 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
         gone.abort()
       } finally { await gate.drop() }
       await request.catch(() => {}) // observed: the request the browser made answers nothing
+      // The lock goes in its own statement after the commit, so the written row can be visible while it is still held.
+      for (let left = 0; left < 250 && (await enrolLocks(id)).length; left++) await Bun.sleep(20)
     }
     // Refused whole: the browser leaves while its counted miss waits to be written. The count is written; the setup, its
     // code and the session stay; the account is free again.
