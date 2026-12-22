@@ -1,4 +1,7 @@
-import { useAtomRefresh } from "@effect/atom-react"
+import { useContext } from "react"
+import { Effect } from "effect"
+import { AtomRegistry } from "effect/reactivity"
+import { RegistryContext, useAtomRefresh } from "@effect/atom-react"
 import { queryOptions, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { meAtom, myAppsAtom } from "./data"
 import type { Me as MeSchema, PersonalApp } from "../../../shared/api.ts"
@@ -89,6 +92,8 @@ const directory = (me: Me): Source => me.orgRead ? "directory" : undefined
 const readDirectory = (client: QueryClient, me: Me, orgId: string) => client.fetchQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), staleTime: 0 })
 const roleIn = (me: Me, orgId: string) => me.orgs.find((o) => o.id === orgId)?.role
 export const membersSource = (me: Me, orgId: string): Source => roleIn(me, orgId) !== undefined ? "native" : directory(me)
+// ponytail: goes by role name. A custom role given `ac:read` through the API (this console never grants it) is told it cannot
+// read roles; carry the real permission on /v1/me if such roles come into use.
 export const rolesSource = (me: Me, orgId: string): Source =>
   roleIn(me, orgId)?.split(",").some((r) => r === "owner" || r === "admin" || r === "member") ? "native" : directory(me)
 
@@ -124,11 +129,16 @@ export const orgRolesQuery = (me: Me, orgId: string) => {
 /** After any change to an organization, its members or its roles: refetches every page's copy of them, and the shell's own
  *  view of who you are (a change can add you to an organization, or close one you are in). */
 export function useRefreshAccess() {
-  const cache = useQueryClient()
+  const cache = useQueryClient(), registry = useContext(RegistryContext)
   const refreshMe = useAtomRefresh(meAtom), refreshLauncher = useAtomRefresh(myAppsAtom)
-  return () => {
-    refreshMe(); refreshLauncher()
+  return async () => {
     // The directory first: a list read from it then joins that request.
-    return Promise.all(["directory", "org", "app-overview"].map((key) => cache.invalidateQueries({ queryKey: [key] })))
+    const keys = [["directory"], ["org"], ["app-overview"]]
+    // A read that began before the change must not answer for after it.
+    await Promise.all(keys.map((queryKey) => cache.cancelQueries({ queryKey })))
+    refreshMe(); refreshLauncher()
+    // Done only when the shell knows your access again; if that read fails, the change itself still stands.
+    await Promise.all([...keys.map((queryKey) => cache.invalidateQueries({ queryKey })),
+      Effect.runPromiseExit(AtomRegistry.getResult(registry, meAtom, { suspendOnWaiting: true }))])
   }
 }
