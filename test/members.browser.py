@@ -2,15 +2,17 @@
 
 Covers adding an existing user, refusal draft preservation, hold-to-remove, role descriptions and
 custom-role permission counts, 50-member long-name/long-role layout at desktop/breakpoint/phone
-widths, light/dark themes, and phone touch targets. Screenshots are synthetic-fixture renders.
+widths, light/dark themes, phone touch targets, and who may read what
+(custom roles, the platform organization, an operator outside the organization). Screenshots are synthetic-fixture renders.
 """
 import json
 import os
+import re
 from copy import deepcopy
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -31,13 +33,24 @@ screenshots = os.environ.get("AUTH_SCREENSHOTS")
 if screenshots:
     Path(screenshots).mkdir(parents=True, exist_ok=True)
 
-ORGS = [{"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": ["nexus:box:read"], "pinned": False}]
-PLATFORM_ORG = {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "platform_auditor", "permissions": [], "pinned": True}
-ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": False}, "orgs": [ORGS[0], PLATFORM_ORG],
-      "platformOwner": False, "appRead": False, "appManage": False, "settingsRead": False, "auditRead": False, "orgRead": False,
-      "orgManage": False, "userRead": False, "sessionRead": False}
-MEMBERS = [{"id": f"m{i}", "role": role, "createdAt": "2026-10-01T03:00:00Z", "user": {"id": u, "name": n, "email": f"{u}@nusantara.example"}}
-           for i, (u, n, role) in enumerate([("raisal", "Raisal Wardana", "owner"), ("devi", "Devi Lestari", "admin"), ("budi", "Budi Santoso", "dispatcher"), ("sari", "Sari Wulandari", "member")])]
+NAMES = {"nusantara": "Nusantara Energi", "bangchak": "Bangchak Refinery", "noovoleum": "Noovoleum"}
+CAPS = {"platformOwner": False, "appRead": False, "appManage": False, "settingsRead": False, "auditRead": False, "orgRead": False,
+        "orgManage": False, "userRead": False, "sessionRead": False, "platformRead": False}
+PLATFORM_PERMISSIONS = {"orgRead": "auth:org:read", "orgManage": "auth:org:manage", "platformRead": "auth:platform:read"}
+PEOPLE = {"raisal": ("Raisal Wardana", "raisal@noovoleum.example"), "dewi": ("Dewi Anggraini", "dewi@noovoleum.example"),
+          "devi": ("Devi Lestari", "devi@nusantara.example"), "budi": ("Budi Santoso", "budi@nusantara.example"),
+          "sari": ("Sari Wulandari", "sari@nusantara.example"), "wulan": ("Wulan Pertiwi", "wulan@nusantara.example"),
+          "tono": ("Tono Hartono", "tono@nusantara.example"), "putri": ("Putri Ayu", "putri@nusantara.example"),
+          "somchai": ("Somchai Prasert", "somchai@bangchak.example")}
+
+
+def member(user, role):
+    return {"id": f"m-{user}", "role": role, "createdAt": "2026-10-01T03:00:00Z", "user": {"id": user, "name": PEOPLE[user][0], "email": PEOPLE[user][1]}}
+
+
+NUSANTARA = [member("raisal", "owner"), member("devi", "admin"), member("budi", "dispatcher"), member("sari", "member")]
+ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": False}, **CAPS,
+      "orgs": [{"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": ["nexus:box:read"], "pinned": False, "eligible": True}]}
 
 LARGE_ROLES = [
     {"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"},
@@ -49,7 +62,7 @@ _FIRST = ["Agung", "Hendra", "Kartika", "Nugroho", "Putri", "Rachmawati", "Setia
 _LAST = ["Darmawan", "Kusuma", "Lestari", "Pratama", "Prawiranegara", "Santoso", "Suryaningtyas", "Wardana", "Wulandari", "Yulianto"]
 _CYCLE = ["member", "dispatcher", "regional_station_operations_lead", "admin", "station_observer_readonly_audit"]
 LARGE_MEMBERS = [
-    {"id": "lm0", "role": "owner", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@nusantara.example"}},
+    {"id": "lm0", "role": "owner", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example"}},
     {"id": "lm1", "role": "regional_station_operations_lead", "createdAt": "2026-10-02T03:00:00Z", "user": {"id": "raditya", "name": "Muhammad Raditya Kusumawijaya Prawiranegara", "email": "muhammad.raditya.kusumawijaya.prawiranegara@operations.nusantara.example"}},
     {"id": "lm2", "role": "dispatcher", "createdAt": "2026-10-03T03:00:00Z", "user": {"id": "hub0412", "name": "", "email": "jakarta.selatan.collection.hub.supervisor.0412@nusantara.example"}},
     {"id": "lm3", "role": "admin", "createdAt": "2026-10-04T03:00:00Z", "user": {"id": "devi", "name": "Devi Lestari-Suryaningtyas", "email": "devi.lestari-suryaningtyas@nusantara.example"}},
@@ -81,48 +94,134 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
             errors = []
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
-            members = deepcopy(MEMBERS)
-            posts, deletes = [], []
-            refuse_sari = [True]
+            # One small stand-in for the server: who is signed in, who is in which organization, and the rules of the routes
+            # this page uses. /v1/me, the native reads and the engine all answer from the same rows.
+            rosters = {"nusantara": deepcopy(NUSANTARA), "bangchak": [member("somchai", "owner")],
+                       "noovoleum": [member("dewi", "platform_owner"), member("raisal", "platform_security")]}
+            custom_roles = [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
+            closed, viewer = set(), {"id": "raisal"}
+            writes, reads, refused = [], [], []
+            # `hold` names what to keep waiting ("me", or the nth directory read); `parked` keeps the answer as it was when asked.
+            hold_next, parked, down = [None], [], [False]
+
+            def answer(r, name, body):
+                if hold_next[0] == name:
+                    hold_next[0] = None
+                    parked.append((r, deepcopy(body)))
+                else:
+                    r.fulfill(json=body)
+
+            def wait_parked(what):
+                for _ in range(100):
+                    if parked:
+                        return
+                    page.wait_for_timeout(50)
+                raise AssertionError(f"{what} was never asked for")
+
+            def release():
+                r, body = parked.pop()
+                try:
+                    r.fulfill(json=body)
+                except Exception:
+                    pass  # the page gave up on this read, which is allowed
+
+            def role_in(org):
+                return next((m["role"] for m in rosters[org] if m["user"]["id"] == viewer["id"]), None)
+
+            def sign_in_as(user, **caps):
+                viewer.clear()
+                viewer.update(id=user, **caps)
 
             def fixture(pattern, body, status=200):
                 page.route(pattern, lambda r: r.fulfill(status=status, json=body))
 
+            def refuse(r, status, code):
+                if r.request.method == "GET":
+                    refused.append(r.request.url)
+                r.fulfill(status=status, content_type="application/problem+json", body=json.dumps({"code": code}))
+
+            def me(r):
+                name, email = PEOPLE[viewer["id"]]
+                caps = {**CAPS, **{k: v for k, v in viewer.items() if k != "id"}}
+                staff = [p for cap, p in PLATFORM_PERMISSIONS.items() if caps[cap]]
+                orgs = [{"id": o, "slug": o, "name": NAMES[o], "role": role_in(o), "permissions": staff if o == "noovoleum" else [] if o in closed else ["nexus:box:read"],
+                         "pinned": o == "noovoleum", "eligible": o not in closed} for o in sorted(rosters, key=NAMES.get) if role_in(o)]
+                answer(r, "me", {"user": {"id": viewer["id"], "name": name, "email": email, "platformAdmin": caps["platformRead"]}, "orgs": orgs, **caps})
+
+            def native(r):
+                url = urlsplit(r.request.url)
+                org, route = parse_qs(url.query)["organizationId"][0], url.path.rsplit("/", 1)[-1]
+                role = role_in(org)
+                if role is None:
+                    return refuse(r, 403, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION")
+                if route == "get-full-organization":
+                    return r.fulfill(json={"id": org, "slug": org, "name": NAMES[org], "members": rosters[org]})
+                assert route == "list-roles", route
+                # Needs ac:read, which platform_* and custom roles never hold.
+                if not {"owner", "admin", "member"} & set(role.split(",")):
+                    return refuse(r, 403, "YOU_ARE_NOT_ALLOWED_TO_LIST_A_ROLE")
+                if down[0]:
+                    return r.fulfill(status=503, json={"message": "unavailable"})
+                answer(r, "roles", custom_roles if org == "nusantara" else [])
+
+            def engine(r):
+                method, parts = r.request.method, [unquote(p) for p in urlsplit(r.request.url).path.split("/")[4:]]
+                org, body = parts[0], r.request.post_data_json if r.request.post_data else None
+                if method == "GET":
+                    assert len(parts) == 1, parts
+                    reads.append(org)
+                    if org not in rosters:
+                        return r.fulfill(status=404, content_type="application/problem+json", body=json.dumps({"code": "not_found"}))
+                    if not viewer.get("orgRead"):
+                        return refuse(r, 403, "forbidden")
+                    if down[0]:
+                        return r.fulfill(status=503, content_type="application/problem+json", body=json.dumps({"code": "unavailable"}))
+                    return answer(r, len(reads), {"id": org, "name": NAMES[org], "slug": org, "kind": "partner", "status": "suspended" if org in closed else "active", "pinned": org == "noovoleum",
+                        "eligible": org not in closed, "more_members": False, "roles": [c["role"] for c in custom_roles] if org == "nusantara" else [],
+                        "members": [{**m["user"], "member_id": m["id"], "role": m["role"]} for m in rosters[org]]})
+                writes.append((method, "/".join(parts), body))
+                operator, tenant = viewer.get("orgManage"), bool({"owner", "admin"} & set((role_in(org) or "").split(","))) and org not in closed
+                if len(parts) == 1:  # the organization itself: its status
+                    assert operator and method == "PATCH", writes[-1]
+                    (closed.add if body["status"] == "suspended" else closed.discard)(org)
+                    return answer(r, "save", {"ok": True})
+                if not operator and not (tenant and method != "PATCH") or org == "noovoleum":
+                    return refuse(r, 403, "forbidden")
+                if org in closed:
+                    return refuse(r, 409, "inactive_org")
+                if method == "POST":
+                    user = next((u for u, (_, email) in PEOPLE.items() if email == body["email"]), None)
+                    if user is None:
+                        return refuse(r, 404, "user_not_found")
+                    rosters[org].append(member(user, body["role"]))
+                    return r.fulfill(status=201, json={"id": f"m-{user}"})
+                target = next(m for m in rosters[org] if m["id"] == parts[2])
+                held = target["role"].split(",")
+                if any(t.startswith("platform_") for t in held) or (operator and not tenant and ("owner" in held or target["user"]["id"] == viewer["id"])):
+                    return refuse(r, 403, "protected_member")
+                if method == "PATCH":
+                    target["role"] = body["role"]
+                elif "owner" in held and sum("owner" in m["role"].split(",") for m in rosters[org]) <= 1:
+                    return refuse(r, 409, "last_owner")
+                else:
+                    rosters[org].remove(target)
+                r.fulfill(json={"ok": True})
+
             fixture("**/api/auth/**", None)
-            fixture("**/v1/me", ME)
             fixture("**/v1/me/apps", [])
             fixture("**/v1/me/apps/overview", [])
             fixture("**/v1/meta", {"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
             fixture("**/v1/setup", {"code": "not_found"}, 404)
-            def full_org(r):
-                org = urlsplit(r.request.url).query.split("organizationId=")[-1].split("&")[0]
-                if org == "noovoleum":
-                    return r.fulfill(json={**PLATFORM_ORG, "members": [{"id": "pm1", "role": "platform_auditor", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example"}}]})
-                return r.fulfill(json={**ORGS[0], "members": members})
-            page.route("**/api/auth/organization/get-full-organization?*", full_org)
-            fixture("**/api/auth/organization/list-roles?*", [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}, {"id": "r2", "role": "platform_auditor", "permission": {}, "createdAt": "2026-11-22T11:30:00Z"}])
+            fixture("**/v1/apps", [])
+            fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": []})
+            fixture("**/v1/engine/orgs?*", {"items": [], "next": None})
+            page.route("**/v1/me", me)
+            page.route("**/api/auth/organization/*?organizationId=*", native)
+            page.route("**/v1/engine/orgs/**", engine)
 
-            def engine_members(r):
-                method, path = r.request.method, urlsplit(r.request.url).path
-                if method == "POST" and path.endswith("/v1/engine/orgs/nusantara/members"):
-                    body = r.request.post_data_json
-                    posts.append(body)
-                    if body.get("email") == "missing@nusantara.example":
-                        return r.fulfill(status=404, content_type="application/problem+json", body=json.dumps({"code": "user_not_found"}))
-                    members.append({"id": "m-putri", "role": body["role"], "createdAt": "2026-11-24T09:00:00Z",
-                                    "user": {"id": "putri", "name": "Putri Ayu", "email": "putri@nusantara.example"}})
-                    return r.fulfill(status=201, json={"id": "m-putri"})
-                if method == "DELETE" and "/v1/engine/orgs/nusantara/members/" in path:
-                    member = unquote(path.rsplit("/", 1)[-1])
-                    deletes.append(member)
-                    if member == "m3" and refuse_sari[0]:
-                        refuse_sari[0] = False
-                        return r.fulfill(status=409, content_type="application/problem+json", body=json.dumps({"code": "last_owner"}))
-                    members[:] = [m for m in members if m["id"] != member]
-                    return r.fulfill(json={"ok": True})
-                raise AssertionError(f"unexpected members engine call {method} {path}")
-
-            page.route("**/v1/engine/orgs/nusantara/members**", engine_members)
+            def visit(path):
+                """An in-app navigation: the query cache and the browser history survive it, unlike page.goto."""
+                page.evaluate("path => history.pushState(null, '', path)", path)
 
             def hold(button, ms=1600):
                 button.evaluate("e => e.scrollIntoView({ block: 'center' })")
@@ -158,13 +257,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             dialog.get_by_role("button", name="Add member", exact=True).click()
             expect(dialog.get_by_role("alert")).to_contain_text("No user account exists")
             expect(email).to_have_value("missing@nusantara.example")
-            assert posts == [{"email": "missing@nusantara.example", "role": "member"}], posts
+            assert writes == [("POST", "nusantara/members", {"email": "missing@nusantara.example", "role": "member"})], writes
             shot("add-refused")
 
             email.fill("putri@nusantara.example")
             dialog.get_by_label("Role", exact=True).click()
             expect(page.get_by_role("option", name="owner", exact=True)).to_have_count(0)
-            expect(page.get_by_role("option", name="platform_auditor", exact=True)).to_have_count(0)
             admin_opt = page.get_by_role("option", name="admin", exact=True)
             member_opt = page.get_by_role("option", name="member", exact=True)
             dispatcher_opt = page.get_by_role("option", name="dispatcher", exact=True)
@@ -179,7 +277,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             dialog.get_by_role("button", name="Add member", exact=True).click()
             expect(dialog).to_have_count(0)
             expect(page.get_by_text("Putri Ayu", exact=True)).to_be_visible()
-            assert posts[-1] == {"email": "putri@nusantara.example", "role": "admin"}, posts
+            assert writes[-1] == ("POST", "nusantara/members", {"email": "putri@nusantara.example", "role": "admin"}), writes
             shot("added")
 
             devi_role = page.get_by_role("combobox", name="Role of devi@nusantara.example", exact=True)
@@ -191,37 +289,334 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("option", name="dispatcher", exact=True)).to_contain_text("1 permission")
             page.keyboard.press("Escape")
 
-            sari = page.get_by_role("row").filter(has_text="Sari Wulandari")
-            sari_remove = sari.get_by_role("button", name="Remove Sari Wulandari", exact=True)
-            hold(sari_remove)
-            expect(page.get_by_text("The last owner cannot be removed. Make another member an owner first.", exact=True)).to_be_visible()
-            expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
-            hold(sari_remove)
+            writes.clear()
+            hold(page.get_by_role("button", name="Remove Sari Wulandari", exact=True))
             expect(page.get_by_text("Sari Wulandari", exact=True)).to_have_count(0)
-            assert deletes[-1] == "m3", deletes
+            assert writes == [("DELETE", "nusantara/members/m-sari", None)], writes
 
-            budi = page.get_by_role("row").filter(has_text="Budi Santoso")
-            expect(page.get_by_role("row").filter(has_text="Raisal Wardana").get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
-            remove = budi.get_by_role("button", name="Remove Budi Santoso", exact=True)
+            expect(page.get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
+            remove = page.get_by_role("button", name="Remove Budi Santoso", exact=True)
             hold(remove, ms=300)
             page.wait_for_timeout(1300)
             expect(page.get_by_text("Budi Santoso", exact=True)).to_be_visible()
-            assert deletes == ["m3", "m3"], deletes
+            assert len(writes) == 1, writes
             shot("remove-short")
             hold(remove)
             expect(page.get_by_text("Budi Santoso", exact=True)).to_have_count(0)
-            assert deletes == ["m3", "m3", "m2"], deletes
+            assert writes[1:] == [("DELETE", "nusantara/members/m-budi", None)], writes
             shot("removed")
 
+            # The platform organization is read-only here, and platform_security may not read its roles: the page says so.
             page.goto(origin + "/orgs/noovoleum/members")
-            expect(page.get_by_role("heading", name="Members", exact=True)).to_be_visible()
             expect(page.get_by_text("Raisal Wardana (you)", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
-            expect(page.get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Remove Dewi Anggraini", exact=True)).to_have_count(0)
+            expect(page.locator("p[role=alert], [data-slot=alert]")).to_have_count(0)
             shot("platform-org")
+            page.goto(origin + "/orgs/noovoleum/roles")
+            expect(page.get_by_role("heading", name="You can’t see custom roles here", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="New role", exact=True)).to_have_count(0)
+            expect(page.locator("p[role=alert], [data-slot=card-content][role=alert]")).to_have_count(0)
+            shot("roles-not-readable")
+            page.goto(origin + "/orgs/noovoleum/overview")
+            expect(page.get_by_text("Your access doesn’t include these.", exact=True)).to_be_visible()
+
+            # A custom-role member reads the list and changes nothing.
+            rosters["nusantara"][:] = deepcopy(NUSANTARA)
+            sign_in_as("budi")
+            page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_text("Budi Santoso (you)", exact=True)).to_be_visible()
+            expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+
+            # An admin does not change an owner's role. Removing one is allowed while another owner remains; a stale list is
+            # still refused by the server, and a list that shows one owner offers no removal. Staff rows are never removed.
+            rosters["nusantara"][:] = [*deepcopy(NUSANTARA), member("wulan", "owner,dispatcher"), member("tono", "platform_admin")]
+            rosters["nusantara"][1]["role"] = "admin,dispatcher"
+            sign_in_as("devi")
+            page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_role("combobox", name="Role of budi@nusantara.example", exact=True)).to_be_visible()
+            for owner in ("raisal@noovoleum.example", "wulan@nusantara.example"):
+                expect(page.get_by_role("combobox", name=f"Role of {owner}", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Remove Wulan Pertiwi", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Remove Tono Hartono", exact=True)).to_have_count(0)
+            shot("admin")
+            rosters["nusantara"][:] = [m for m in rosters["nusantara"] if m["id"] != "m-wulan"]
+            hold(page.get_by_role("button", name="Remove Raisal Wardana", exact=True))
+            expect(page.get_by_text("The last owner cannot be removed. Make another member an owner first.", exact=True)).to_be_visible()
+            page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_role("button", name="Remove Budi Santoso", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
+
+            # A suspended organization is read-only for its owner.
+            rosters["nusantara"][:] = deepcopy(NUSANTARA)
+            sign_in_as("raisal")
+            closed.add("nusantara")
+            page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_text("This organization is not active, so its members can’t be changed.", exact=True)).to_be_visible()
+            expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
+            for control in (page.get_by_role("button", name="Add member", exact=True), page.get_by_role("button", name="Remove Devi Lestari", exact=True), page.get_by_role("combobox", name="Role of devi@nusantara.example", exact=True)):
+                expect(control).to_have_count(0)
+            shot("inactive")
+            closed.clear()
+
+            # Browser Back to another organization drops the draft; both lists are cached, so nothing else would.
+            rosters["bangchak"].append(member("raisal", "owner"))
+            writes.clear()
+            page.goto(origin + "/orgs/bangchak/members")
+            expect(page.get_by_text("Somchai Prasert", exact=True)).to_be_visible()
+            visit("/orgs/nusantara/members")
+            expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Add member", exact=True).click()
+            page.get_by_role("dialog", name="Add member").get_by_label("Email", exact=True).fill("putri@nusantara.example")
+            page.go_back()
+            expect(page.get_by_text("Somchai Prasert", exact=True)).to_be_visible()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            visit("/orgs/bangchak/roles")
+            expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
+            visit("/orgs/nusantara/roles")
+            page.get_by_role("button", name="Edit", exact=True).click()
+            expect(page.get_by_role("dialog", name="Edit dispatcher")).to_be_visible()
+            page.go_back()
+            expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            assert writes == [], writes
+            rosters["bangchak"].pop()
+
+            # A role is edited from a fresh copy only: saving from an old one would bring back a permission just removed.
+            page.goto(origin + "/orgs/nusantara/roles")
+            edit = page.locator("button").filter(has_text=re.compile("^Edit$"))  # by text: an open dialog hides it from roles
+            expect(edit).to_have_count(1)
+
+            def create_role(name):
+                page.get_by_role("button", name="New role", exact=True).click()
+                page.get_by_role("dialog", name="New role").get_by_label("Name", exact=True).fill(name)
+                page.get_by_role("button", name="Save role", exact=True).click()
+
+            hold_next[0] = "roles"
+            create_role("loader")
+            wait_parked("the roles")
+            page.wait_for_timeout(200)
+            expect(page.get_by_role("button", name="Saving…", exact=True)).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(page.get_by_role("dialog", name="New role").get_by_label("Name", exact=True)).to_be_disabled()
+            release()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            # After a failed read the next save does not bring the old copy back either.
+            failed = page.get_by_text("Could not load custom roles.")
+            down[0] = True
+            create_role("sorter")
+            expect(failed).to_be_visible()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            expect(edit).to_have_count(0)
+            down[0], hold_next[0] = False, "roles"
+            create_role("packer")
+            wait_parked("the roles")
+            page.wait_for_timeout(200)
+            expect(failed).to_be_visible()
+            expect(edit).to_have_count(0)
+            release()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            expect(edit).to_have_count(1)
+            # Nor does leaving the page before the new copy is in, and coming back.
+            rosters["bangchak"].append(member("raisal", "owner"))
+            page.goto(origin + "/orgs/bangchak/roles")
+            expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
+            visit("/orgs/nusantara/roles")
+            edit.click()
+            hold_next[0] = "roles"
+            page.get_by_role("button", name="Save role", exact=True).click()
+            wait_parked("the roles")
+            page.go_back()
+            expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
+            release()
+            hold_next[0] = "roles"
+            page.go_forward()
+            wait_parked("the roles")
+            expect(edit).to_be_disabled()
+            release()
+            expect(edit).to_be_enabled()
+            rosters["bangchak"].pop()
+
+            # A platform operator who is not a member works through the engine: names only, and never on owners.
+            operator = {"platformOwner": True, "platformRead": True, "orgRead": True, "orgManage": True}
+            sign_in_as("dewi", **operator)
+            page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Add member", exact=True)).to_be_visible()
+            expect(page.get_by_role("columnheader", name="Since")).to_have_count(0)
+            expect(page.get_by_role("combobox", name="Role of raisal@noovoleum.example", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
+            shot("operator")
+            before = len(reads)
+            sari_role = page.get_by_role("combobox", name="Role of sari@nusantara.example", exact=True)
+            sari_role.click()
+            expect(page.get_by_role("option", name="owner", exact=True)).to_have_count(0)
+            page.get_by_role("option", name="dispatcher", exact=True).click()
+            expect(sari_role).to_have_text("dispatcher")
+            assert writes == [("PATCH", "nusantara/members/m-sari", {"role": "dispatcher"})], writes
+            assert len(reads) > before, "the list is read again after a change"
+            # Its Overview names the organization and leaves out the operator's own access.
+            visit("/orgs/nusantara/overview")
+            expect(page.get_by_role("heading", name="Nusantara Energi", exact=True)).to_be_visible()
+            expect(page.get_by_text("Your access by app", exact=True)).to_have_count(0)
+            reads.clear()
+            page.goto(origin + "/orgs/nusantara/overview")
+            expect(page.get_by_role("link").filter(has_text="Members").filter(has_text="4")).to_be_visible()
+            assert reads == ["nusantara"], f"one directory answer serves the page: {reads}"
+            shot("operator-overview")
+            # A failed read is recovered whole by Retry, counts included.
+            down[0] = True
+            page.goto(origin + "/orgs/nusantara/overview")
+            expect(page.get_by_text("Could not load this organization", exact=True)).to_be_visible()
+            down[0] = False
+            page.get_by_role("button", name="Retry", exact=True).click()
+            expect(page.get_by_role("link").filter(has_text="Members").filter(has_text="4")).to_be_visible()
+            expect(page.get_by_role("link").filter(has_text="Custom roles").filter(has_text="1")).to_be_visible()
+            # An organization that does not exist is an error, not a page of zeros.
+            page.goto(origin + "/orgs/no-such-org/overview")
+            expect(page.get_by_text("Could not load this organization", exact=True)).to_be_visible()
+            expect(page.get_by_text("Ceiling", exact=True)).to_have_count(0)
+            page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
+            # Suspending it on its system page reaches the list this browser already holds.
+            visit("/system/organizations/nusantara")
+            page.get_by_role("button", name="Edit organization", exact=True).click()
+            page.locator("select[name=status]").select_option("suspended")
+            page.get_by_role("button", name="Save organization", exact=True).click()
+            expect(page.get_by_role("button", name="Edit organization", exact=True)).to_be_visible()
+            # Nor does the page open on its old copy while the new answer is under way. By way of another page: straight from
+            # here, this page's own fresh answer would stand in for it.
+            visit("/system/organizations")
+            expect(page.get_by_role("heading", name="Organizations", exact=True)).to_be_visible()
+            hold_next[0] = len(reads) + 1
+            visit("/orgs/nusantara/members")
+            wait_parked("the member list")
+            expect(page.get_by_role("heading", name="Members", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+            release()
+            expect(page.get_by_text("This organization is not active, so its members can’t be changed.", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+            closed.clear()
+
+            # Back on Members before the save is through: the list on screen says nothing about your access until it is read
+            # again, also when /v1/me is in first, and nothing at all when that read fails.
+            for failing in (False, True):
+                page.goto(origin + "/orgs/nusantara/members")
+                expect(page.get_by_role("button", name="Add member", exact=True)).to_be_enabled()
+                visit("/system/organizations/nusantara")
+                page.get_by_role("button", name="Edit organization", exact=True).click()
+                page.locator("select[name=status]").select_option("suspended")
+                hold_next[0] = "save"
+                page.get_by_role("button", name="Save organization", exact=True).click()
+                wait_parked("the save")
+                visit("/orgs/nusantara/members")
+                expect(page.get_by_role("button", name="Add member", exact=True)).to_be_enabled()
+                down[0], hold_next[0] = failing, None if failing else len(reads) + 1
+                with page.expect_response("**/v1/me"):
+                    release()
+                if failing:
+                    expect(page.get_by_text("Could not load members", exact=True)).to_be_visible()
+                    expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+                    down[0] = False
+                    page.get_by_role("button", name="Retry", exact=True).click()
+                else:
+                    wait_parked("the member list")
+                    page.wait_for_timeout(200)
+                    expect(page.get_by_role("button", name="Add member", exact=True)).to_be_disabled()
+                    expect(page.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_be_disabled()
+                    expect(sari_role).to_be_disabled()
+                    release()
+                expect(page.get_by_text("This organization is not active, so its members can’t be changed.", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+                closed.clear()
+
+            # The organization form is filled from a fresh copy only: an old one would save it back to active.
+            page.goto(origin + "/system/organizations/nusantara")
+            edit_org = page.get_by_role("button", name="Edit organization", exact=True)
+            edit_org.click()
+            page.locator("select[name=status]").select_option("suspended")
+            hold_next[0] = len(reads) + 1
+            page.get_by_role("button", name="Save organization", exact=True).click()
+            wait_parked("the organization")
+            visit("/system/organizations")
+            expect(page.get_by_role("heading", name="Organizations", exact=True)).to_be_visible()
+            release()
+            hold_next[0] = len(reads) + 1
+            visit("/system/organizations/nusantara")
+            wait_parked("the organization")
+            expect(edit_org).to_be_disabled()
+            release()
+            edit_org.click()
+            expect(page.locator("select[name=status]")).to_have_value("suspended")
+            closed.clear()
+
+            # A list read that began before a change does not come back over it.
+            reads.clear()
+            hold_next[0] = 2  # the roles are asked for once the rows are in
+            page.goto(origin + "/orgs/nusantara/members")
+            sari_role.click()
+            wait_parked("the roles")
+            page.get_by_role("option", name="admin", exact=True).click()
+            expect(page.get_by_text("Role updated to admin", exact=True)).to_be_visible()
+            release()
+            expect(sari_role).to_have_text("admin")
+            page.wait_for_timeout(200)
+            expect(sari_role).to_be_focused()
+            sari_role.click()
+            expect(page.get_by_role("option", name="dispatcher")).to_be_visible()
+            page.keyboard.press("Escape")
+
+            # Suspending an organization you administer: the save is done, and nothing is offered until the console knows your access again.
+            rosters["nusantara"].append(member("dewi", "admin"))
+            page.goto(origin + "/system/organizations/nusantara")
+            page.get_by_role("button", name="Edit organization", exact=True).click()
+            page.locator("select[name=status]").select_option("suspended")
+            hold_next[0] = "me"
+            page.get_by_role("button", name="Save organization", exact=True).click()
+            wait_parked("/v1/me")
+            expect(page.get_by_role("button", name="Edit organization", exact=True)).to_be_visible()
+            visit("/orgs/nusantara/members")
+            expect(page.get_by_text("Dewi Anggraini (you)", exact=True)).to_be_visible()
+            expect(page.get_by_text("Checking your access…", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Add member", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_be_disabled()
+            expect(sari_role).to_be_disabled()
+            shot("checking")
+            release()
+            expect(page.get_by_text("This organization is not active, so its members can’t be changed.", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+            closed.clear()
+            rosters["nusantara"].pop()
+
+            # Adding yourself changes who you are here at once: the page moves to the member's view.
+            page.goto(origin + "/orgs/nusantara/members")
+            page.get_by_role("button", name="Add member", exact=True).click()
+            dialog = page.get_by_role("dialog", name="Add member")
+            dialog.get_by_label("Email", exact=True).fill("dewi@noovoleum.example")
+            dialog.get_by_label("Role", exact=True).click()
+            page.get_by_role("option", name="admin", exact=True).click()
+            dialog.get_by_role("button", name="Add member", exact=True).click()
+            expect(page.get_by_text("Dewi Anggraini (you)", exact=True)).to_be_visible()
+            expect(page.get_by_text("Your organization role: Admin", exact=True)).to_be_visible()
+
+            # Manage without read: the server takes the add, so the button stays, and nothing it refuses is asked for.
+            rosters["nusantara"][:] = deepcopy(NUSANTARA)
+            sign_in_as("dewi", platformOwner=True, orgManage=True)
+            page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_role("heading", name="You can’t see this organization’s members", exact=True)).to_be_visible()
+            shot("manage-only")
+            page.get_by_role("button", name="Add member", exact=True).click()
+            dialog = page.get_by_role("dialog", name="Add member")
+            dialog.get_by_label("Email", exact=True).fill("putri@nusantara.example")
+            dialog.get_by_role("button", name="Add member", exact=True).click()
+            expect(dialog).to_have_count(0)
+            assert writes[-1] == ("POST", "nusantara/members", {"email": "putri@nusantara.example", "role": "member"}), writes
 
             # Empty states for org workspace pages: members, roles, and allowed permissions (ceiling).
-            members[:] = []
+            # Only an operator can meet an empty list: anyone else reading it is on it.
+            sign_in_as("dewi", **operator)
+            rosters["nusantara"][:] = []
             page.goto(origin + "/orgs/nusantara/members")
             expect(page.get_by_role("heading", name="No members yet", exact=True)).to_be_visible()
             expect(page.get_by_role("table")).to_have_count(0)
@@ -234,9 +629,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("dialog", name="Add member").get_by_role("button", name="Cancel", exact=True).click()
             expect(page.get_by_role("dialog", name="Add member")).to_have_count(0)
 
-            fixture("**/api/auth/organization/list-roles?*", [])
-            fixture("**/v1/apps", [])
-            fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": []})
+            rosters["nusantara"][:] = deepcopy(NUSANTARA)
+            custom_roles.clear()
+            sign_in_as("raisal")
             page.goto(origin + "/orgs/nusantara/roles")
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             new_role = page.get_by_role("button", name="New role", exact=True)
@@ -257,6 +652,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             view_roles.click()
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
 
+            assert not refused, f"reads the server refuses: {refused}"
             assert not errors, errors
             context.close()
             print(f"PASS members {width}px {theme}: add refusal, add success, role descriptions, hold remove, touch targets")
@@ -280,7 +676,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             lfixture("**/v1/me/apps/overview", [])
             lfixture("**/v1/meta", {"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
             lfixture("**/v1/setup", {"code": "not_found"}, 404)
-            lfixture("**/api/auth/organization/get-full-organization?*", {**ORGS[0], "members": LARGE_MEMBERS})
+            lfixture("**/api/auth/organization/get-full-organization?*", {**ME["orgs"][0], "members": LARGE_MEMBERS})
             lfixture("**/api/auth/organization/list-roles?*", LARGE_ROLES)
 
             page.goto(origin + "/orgs/nusantara/members")

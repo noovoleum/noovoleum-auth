@@ -41,10 +41,6 @@ export const ba = <A>(path: string, body?: unknown) =>
     catch: (e) => (e instanceof BetterAuthError ? e : new BetterAuthError({ status: 0, message: String(e) })),
   })
 
-export type Member = { id: string; role: string; createdAt: string; user: { id: string; name: string; email: string } }
-export type FullOrg = { id: string; name: string; slug: string; members: Member[] }
-export type OrgRole = { id: string; role: string; permission: Record<string, string[]> | string; createdAt: string }
-
 export const meAtom = AuthApi.query("console", "me", { reactivityKeys: ["me"] })
 export const myAppsAtom = AuthApi.query("console", "myApps", {})
 export const appsAtom = AuthApi.query("console", "apps", { reactivityKeys: ["apps"] })
@@ -52,12 +48,6 @@ export const metaAtom = AuthApi.query("meta", "meta", {})
 export const overviewAtom = AuthApi.query("console", "overview", { reactivityKeys: ["overview"] })
 export const ceilingAtom = Atom.family((orgId: string) => AuthApi.query("console", "ceiling", { params: { orgId }, reactivityKeys: [`ceiling:${orgId}`] }))
 export const setCeiling = AuthApi.mutation("console", "setCeiling")
-
-export const orgAtom = Atom.family((organizationId: string) => Atom.make(ba<FullOrg>(`/organization/get-full-organization?organizationId=${organizationId}`)))
-export const rolesAtom = Atom.family((organizationId: string) =>
-  Atom.make(ba<OrgRole[]>(`/organization/list-roles?organizationId=${organizationId}`).pipe(
-    Effect.map((rs) => rs.map((r) => ({ ...r, permission: typeof r.permission === "string" ? (JSON.parse(r.permission) as Record<string, string[]>) : r.permission }))),
-  )))
 
 export const permissionKey = (resource: string, action: string) => `${resource}:${action}`
 export const splitPermission = (p: string) => [p.slice(0, p.lastIndexOf(":")), p.slice(p.lastIndexOf(":") + 1)] as const

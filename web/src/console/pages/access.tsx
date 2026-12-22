@@ -16,7 +16,7 @@ import { PageHeader, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { metaAtom } from "../data"
 import { Code } from "../sign-in"
-import { ApiError, directoryDetailQuery, json, path, type Detail, type Row } from "../directory-data"
+import { ApiError, directoryDetailQuery, json, path, useRefreshAccess, type Detail, type Row } from "../directory-data"
 import type { PersonalApp } from "../../../../shared/api.ts"
 
 type App = typeof PersonalApp.Type
@@ -166,7 +166,7 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
   </>
 }
 function OrgEdit({ item, onDone }: { item?: Detail; onDone: () => void }) {
-  const cache = useQueryClient()
+  const refresh = useRefreshAccess()
   const [busy,setBusy] = useState(false), [error,setError] = useState("")
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -177,7 +177,7 @@ function OrgEdit({ item, onDone }: { item?: Detail; onDone: () => void }) {
     setBusy(true);setError("")
     try {
       await json(path("orgs",item?.id), { method: item ? "PATCH" : "POST", body: JSON.stringify(item ? {name, ...(status && {status})} : {name,slug}) })
-      await Promise.all([cache.invalidateQueries({queryKey:["directory","orgs"]}), cache.invalidateQueries({queryKey:["app-overview"]})])
+      await refresh()
       onDone()
     } catch (e) { setError(e instanceof Error ? e.message : "Could not save organization.") }
     finally {setBusy(false)}
@@ -193,7 +193,7 @@ function OrgEdit({ item, onDone }: { item?: Detail; onDone: () => void }) {
   </form>
 }
 function MemberRole({ org, member, roles }: { org: string; member: NonNullable<Detail["members"]>[number]; roles: string[] }) {
-  const cache = useQueryClient()
+  const refresh = useRefreshAccess()
   const [busy,setBusy] = useState(false), [error,setError] = useState("")
   const options = [...new Set([member.role,"admin","member",...roles.filter((r) => r !== "owner" && !r.startsWith("platform_"))])]
   return <form className="space-y-1" key={member.role} onSubmit={async (event) => {
@@ -203,7 +203,7 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
     setBusy(true); setError("")
     try {
       await json(`${path("orgs",org)}/members/${encodeURIComponent(member.member_id)}`, {method:"PATCH",body:JSON.stringify({role})})
-      await Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])
+      await refresh()
     } catch (e) { setError(e instanceof Error ? e.message : "Could not update the role.") }
     finally { setBusy(false) }
   }}>
@@ -218,7 +218,7 @@ function MemberRole({ org, member, roles }: { org: string; member: NonNullable<D
           setBusy(true); setError("")
           try {
             await json(`${path("orgs",org)}/members/${encodeURIComponent(member.member_id)}`, {method:"DELETE"})
-            await Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])
+            await refresh()
           } catch (e) { setError(e instanceof Error ? e.message : "Could not remove the member.") }
           finally { setBusy(false) }
         }} />
@@ -366,7 +366,7 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
   const me = useMe(), org = kind==="orgs"
   const [editing,setEditing] = useState(false)
   const [action,setAction] = useState<UserAction>()
-  const cache = useQueryClient()
+  const refresh = useRefreshAccess()
   const canRead = org ? me.orgRead : me.userRead
   const query = useQuery({...directoryDetailQuery(kind, me.user.id, id), enabled: !!canRead})
   if (!canRead) return <p role="alert">You don’t have access to this directory.</p>
@@ -379,8 +379,8 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
   return <div className="space-y-6">
     <Link className="text-sm text-muted-foreground underline-offset-4 hover:underline" to={org ? "/system/organizations" : "/system/users"}>{org ? "Organizations" : "Users"}</Link>
     <PageHeader title={item.name} description={<span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">{org ? item.kind : item.email}{" · "}<StatusWord word={status} />{org && !item.eligible && item.status === "active" ? <span>· Access blocked by ancestry</span> : null}</span>}
-      actions={org && me.orgManage && !item.pinned && !editing ? <Button variant="outline" onClick={()=>setEditing(true)}>Edit organization</Button> : null} />
-    {action && <ConfirmUserAction action={action} close={()=>setAction(undefined)} refresh={()=>Promise.all([cache.invalidateQueries({queryKey:["directory"]}),cache.invalidateQueries({queryKey:["app-overview"]})])} />}
+      actions={org && me.orgManage && !item.pinned && !editing ? <Button variant="outline" disabled={query.fetchStatus !== "idle"} onClick={()=>setEditing(true)}>Edit organization</Button> : null} />
+    {action && <ConfirmUserAction action={action} close={()=>setAction(undefined)} refresh={refresh} />}
     <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_17rem] lg:items-start">
       <div className="min-w-0 space-y-6">
         {editing && org && me.orgManage && <OrgEdit item={item} onDone={()=>setEditing(false)} />}

@@ -1,5 +1,7 @@
-import { queryOptions } from "@tanstack/react-query"
-import type { PersonalApp } from "../../../shared/api.ts"
+import { useAtomRefresh } from "@effect/atom-react"
+import { queryOptions, useQueryClient, type QueryClient } from "@tanstack/react-query"
+import { meAtom, myAppsAtom } from "./data"
+import type { Me as MeSchema, PersonalApp } from "../../../shared/api.ts"
 
 type App = typeof PersonalApp.Type
 export type Row = { id: string; name: string; email?: string; slug?: string; kind?: string; status?: string; suspended?: boolean; parent_id?: string | null; deleted_at?: string | null }
@@ -52,6 +54,11 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "no_approval_needed") throw fail("With only one owner, the owner can add another directly.")
     if (code === "separation_of_duties") throw fail("Owner and Security can’t be held by one person while there are two or more owners.")
     if (code === "inactive_user") throw fail("This user is suspended or deleted. Reactivate them before granting a role.")
+    if (code === "user_not_found") throw fail("No user account exists for that email address. Ask an administrator to create one first.")
+    if (code === "member_exists") throw fail("That user is already a member of this organization.")
+    if (code === "last_owner") throw fail("The last owner cannot be removed. Make another member an owner first.")
+    if (code === "inactive_org") throw fail("This organization is not active.")
+    if (code === "protected_member") throw fail("This membership is protected.")
     if (code === "invalid_roles") throw fail("Choose only the roles listed here.")
     if (res.status === 429) throw fail("Too many attempts. Try again in five minutes.")
     throw fail(res.status===401 || res.status===403 ? "You don’t have access to this action." : res.status===409 ? "This change conflicts with current state." : res.status===404 ? "Not found." : "Could not complete the request.")
@@ -64,3 +71,76 @@ export const directoryDetailQuery = (kind: "orgs" | "users", userId: string, id:
   retry: false,
   queryFn: ({ signal }) => json<Detail>(path(kind, id), { signal }),
 })
+
+type Me = typeof MeSchema.Type
+export type OrgMember = { id: string; role: string; /** Only members of the organization see this. */ createdAt?: string; user: { id: string; name?: string; email?: string } }
+/** `permission` is absent for an operator, who sees role names only. */
+export type OrgRole = { id: string; role: string; permission?: Record<string, string[]> }
+const native = <A>(route: string, orgId: string, signal: AbortSignal) =>
+  json<A>(`/api/auth/organization/${route}?${new URLSearchParams({ organizationId: orgId })}`, { signal })
+
+// One organization's members and custom roles, for its Members, Roles and Overview pages. Better Auth's own routes answer
+// members of that organization only, and list-roles also needs `ac:read`: the built-in roles hold it, custom and platform_*
+// roles do not. A platform operator outside those rules (`auth:org:read`) reads the engine's directory instead. Anyone else
+// gets no answer from either, so the query stays off and the page says so.
+type Source = "native" | "directory" | undefined
+const directory = (me: Me): Source => me.orgRead ? "directory" : undefined
+/** The members and the roles come in one directory answer: queries asking at the same time share one request for it. */
+const readDirectory = (client: QueryClient, me: Me, orgId: string) => client.fetchQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), staleTime: 0 })
+const roleIn = (me: Me, orgId: string) => me.orgs.find((o) => o.id === orgId)?.role
+export const membersSource = (me: Me, orgId: string): Source => roleIn(me, orgId) !== undefined ? "native" : directory(me)
+// ponytail: goes by role name. A custom role given `ac:read` through the API (this console never grants it) is told it cannot
+// read roles; carry the real permission on /v1/me if such roles come into use.
+export const rolesSource = (me: Me, orgId: string): Source =>
+  roleIn(me, orgId)?.split(",").some((r) => r === "owner" || r === "admin" || r === "member") ? "native" : directory(me)
+
+export const orgMembersQuery = (me: Me, orgId: string) => {
+  const source = membersSource(me, orgId)
+  return queryOptions({
+    queryKey: ["org", orgId, "members", me.user.id, source],
+    enabled: source !== undefined,
+    retry: false,
+    /** `eligible` comes with the directory answer only; a member finds it on their own /v1/me entry. */
+    queryFn: async ({ signal, client }): Promise<{ items: OrgMember[]; more: boolean; eligible?: boolean }> => {
+      if (source === "directory") {
+        const org = await readDirectory(client, me, orgId)
+        return { items: (org.members ?? []).map((m) => ({ id: m.member_id, role: m.role, user: { id: m.id, name: m.name, email: m.email } })), more: org.more_members === true, eligible: org.eligible === true }
+      }
+      const { members } = await native<{ members: OrgMember[] }>("get-full-organization", orgId, signal)
+      return { items: members, more: members.length >= 100 } // the provider stops at 100 and does not say so
+    },
+  })
+}
+export const orgRolesQuery = (me: Me, orgId: string) => {
+  const source = rolesSource(me, orgId)
+  return queryOptions({
+    queryKey: ["org", orgId, "roles", me.user.id, source],
+    enabled: source !== undefined,
+    retry: false,
+    queryFn: async ({ signal, client }): Promise<OrgRole[]> => source === "native"
+      ? native<OrgRole[]>("list-roles", orgId, signal)
+      : ((await readDirectory(client, me, orgId)).roles ?? []).map((role) => ({ id: role, role })),
+  })
+}
+
+/** After any change to an organization, its members or its roles: refetches every page's copy of them, and the shell's own
+ *  view of who you are (a change can add you to an organization, or close one you are in). It does not wait for that view:
+ *  `meAtom` is `waiting` until it is in, and whoever offers changes by it holds them back that long. Pass `false` for a
+ *  change that cannot touch your own access. */
+export function useRefreshAccess() {
+  const cache = useQueryClient()
+  const refreshMe = useAtomRefresh(meAtom), refreshLauncher = useAtomRefresh(myAppsAtom)
+  return async (own = true) => {
+    if (own) { refreshMe(); refreshLauncher() }
+    // The directory first: a list read from it then joins that request.
+    const keys = [["directory"], ["org"], ["app-overview"]]
+    // A read that began before the change must not answer for after it.
+    await Promise.all(keys.map((queryKey) => cache.cancelQueries({ queryKey })))
+    // Copies no page is showing are dropped, so the next page cannot open on what was true before the change.
+    for (const queryKey of keys) cache.removeQueries({ queryKey, type: "inactive" })
+    // The copy on screen stays, but no longer says whether its organization is active: only a new answer does.
+    // `undefined` leaves an entry alone; handing back the same data would clear the error of a failed read.
+    if (own) cache.setQueriesData<{ eligible?: boolean }>({ queryKey: ["org"] }, (data) => data?.eligible === undefined ? undefined : { ...data, eligible: undefined })
+    await Promise.all(keys.map((queryKey) => cache.invalidateQueries({ queryKey })))
+  }
+}

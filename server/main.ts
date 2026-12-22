@@ -111,7 +111,8 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           const { rows } = await c.query<{ id: string; slug: string; name: string; role: string }>(
             `select o.id, o.slug, o.name, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [user.id])
           const pin = await platformOrgId(c)
-          const orgs = rows.map((o) => ({ ...o, pinned: o.id === pin, permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() }))
+          const chain = await chains(rows.map((o) => o.id), c)
+          const orgs = rows.map((o) => ({ ...o, pinned: o.id === pin, eligible: chain.get(o.id)?.eligible === true, permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() }))
           const platform = orgs.find((o) => o.id === pin)
           const permissions = new Set(await platformPermissions(user.id, c, entries))
           // Membership is a label, not an override for a restricted ceiling.

@@ -1,3 +1,4 @@
+import type { ComponentType } from "react"
 import { createRootRoute, createRoute, createRouter, Navigate, Outlet } from "@tanstack/react-router"
 import { SignIn } from "./sign-in"
 import { Consent } from "./consent"
@@ -31,13 +32,15 @@ const shell = createRoute({ getParentRoute: () => root, id: "shell", component: 
 const index = createRoute({ getParentRoute: () => shell, path: "/", component: MyApps })
 const account = createRoute({ getParentRoute: () => shell, path: "/account/security", component: AccountSecurity })
 const org = createRoute({ getParentRoute: () => shell, path: "/orgs/$orgId" })
+// Keyed by organization: a draft or an open dialog must not follow you into the next one, where it would be saved.
+const orgPage = (Page: ComponentType<{ orgId: string }>) => () => { const { orgId } = org.useParams(); return <Page key={orgId} orgId={orgId} /> }
 const orgIndex = createRoute({ getParentRoute: () => org, path: "/", component: () => <Navigate from={org.fullPath} to="overview" /> })
-const overview = createRoute({ getParentRoute: () => org, path: "/overview", component: () => <Overview orgId={org.useParams().orgId} /> })
-const members = createRoute({ getParentRoute: () => org, path: "/members", component: () => <Members orgId={org.useParams().orgId} /> })
-const roles = createRoute({ getParentRoute: () => org, path: "/roles", component: () => <Roles orgId={org.useParams().orgId} /> })
-const ceiling = createRoute({ getParentRoute: () => org, path: "/ceiling", component: () => <CeilingPage orgId={org.useParams().orgId} /> })
-const sso = createRoute({ getParentRoute: () => org, path: "/sso", component: () => { const orgId = org.useParams().orgId; return <SsoPage key={orgId} orgId={orgId} /> } })
-const orgAudit = createRoute({ getParentRoute: () => org, path: "/audit", component: () => <OrgAuditPage orgId={org.useParams().orgId} /> })
+const overview = createRoute({ getParentRoute: () => org, path: "/overview", component: orgPage(Overview) })
+const members = createRoute({ getParentRoute: () => org, path: "/members", component: orgPage(Members) })
+const roles = createRoute({ getParentRoute: () => org, path: "/roles", component: orgPage(Roles) })
+const ceiling = createRoute({ getParentRoute: () => org, path: "/ceiling", component: orgPage(CeilingPage) })
+const sso = createRoute({ getParentRoute: () => org, path: "/sso", component: orgPage(SsoPage) })
+const orgAudit = createRoute({ getParentRoute: () => org, path: "/audit", component: orgPage(OrgAuditPage) })
 const appSearch = (search: Record<string, unknown>) => ({ q: typeof search.q === "string" ? search.q.slice(0, 100) : "" })
 const applications = createRoute({ getParentRoute: () => shell, path: "/applications", validateSearch: appSearch,
   component: () => <ApplicationsPage q={applications.useSearch().q} /> })

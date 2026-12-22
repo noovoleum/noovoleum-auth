@@ -1,6 +1,7 @@
 import { useState } from "react"
 import { Link } from "@tanstack/react-router"
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
+import { useQuery } from "@tanstack/react-query"
+import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Effect } from "effect"
 import { KeyRound, Plus } from "lucide-react"
@@ -12,25 +13,27 @@ import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { PageHeader, useMe } from "../shell"
-import { BUILTIN, appsAtom, ba, ceilingAtom, fromMap, rolesAtom, toMap, type OrgRole } from "../data"
+import { isOrgAdmin, PageHeader, useMe } from "../shell"
+import { BUILTIN, appsAtom, ba, ceilingAtom, fromMap, toMap } from "../data"
+import { orgRolesQuery, rolesSource, useRefreshAccess, type OrgRole } from "../directory-data"
 import { PermissionList, PermissionGrid } from "./permission-grid"
 
 export function Roles({ orgId }: { orgId: string }) {
   const me = useMe()
-  const roles = useAtomValue(rolesAtom(orgId))
+  const refresh = useRefreshAccess()
+  const roles = useQuery(orgRolesQuery(me, orgId))
   const apps = useAtomValue(appsAtom)
   const ceiling = useAtomValue(ceilingAtom(orgId))
-  const refresh = useAtomRefresh(rolesAtom(orgId))
   const [editing, setEditing] = useState<OrgRole | "new" | null>(null)
-  const myRole = me.orgs.find((o) => o.id === orgId)?.role ?? ""
-  const canEdit = me.user.platformAdmin || /owner|admin/.test(myRole)
+  // The server takes role writes from this organization's own owners and admins, and none on the platform organization.
+  const org = me.orgs.find((o) => o.id === orgId)
+  const canEdit = !!org && !org.pinned && isOrgAdmin(org.role)
 
   const appList = AsyncResult.isSuccess(apps) ? apps.value : []
   const known = new Set(appList.flatMap((a) => a.permissions))
   const allowed = (p: string) => !AsyncResult.isSuccess(ceiling) || ceiling.value.everything || ceiling.value.permissions.includes(p)
 
-  const isEmpty = AsyncResult.isSuccess(roles) && roles.value.length === 0
+  const isEmpty = roles.data?.length === 0
 
   return (
     <>
@@ -45,10 +48,11 @@ export function Roles({ orgId }: { orgId: string }) {
             <p><span className="font-mono">member</span> <span className="text-muted-foreground">· no app access until given a role</span></p>
           </CardContent>
         </Card>
-        {AsyncResult.builder(roles)
-          .onInitial(() => <Card className="animate-pulse" />)
-          .onError((e) => <Card><CardContent className="text-destructive">{e.message}</CardContent></Card>)
-          .onSuccess((rs) => rs.length === 0
+        {rolesSource(me, orgId) === undefined
+          ? <EmptyState icon={KeyRound} title="You can’t see custom roles here" description="Your access doesn’t include this organization’s custom roles." />
+          : roles.isPending ? <Card className="animate-pulse" />
+          : roles.isError ? <Card><CardContent role="alert" className="text-destructive">Could not load custom roles. {roles.error.message}</CardContent></Card>
+          : roles.data.length === 0
             ? (
               <EmptyState
                 icon={KeyRound}
@@ -59,28 +63,30 @@ export function Roles({ orgId }: { orgId: string }) {
                   : <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/orgs/$orgId/ceiling" params={{ orgId }}>View allowed permissions</Link></Button>}
               />
             )
-            : rs.map((r) => {
-                const perms = fromMap(r.permission as Record<string, string[]>).filter((p) => !BUILTIN.has(p.split(":")[0]!)).sort()
+            : roles.data.map((r) => {
+                const perms = fromMap(r.permission ?? {}).filter((p) => !BUILTIN.has(p.split(":")[0]!)).sort()
                 return (
                   <Card key={r.id} className="gap-3">
                     <CardHeader className="flex flex-row items-start justify-between">
-                      <div><CardTitle className="font-mono">{r.role}</CardTitle><CardDescription>{perms.length} permissions</CardDescription></div>
-                      {canEdit && <Button variant="outline" size="sm" onClick={() => setEditing(r)}>Edit</Button>}
+                      <div><CardTitle className="font-mono">{r.role}</CardTitle><CardDescription>{r.permission ? `${perms.length} permissions` : "Only members of this organization can see its permissions."}</CardDescription></div>
+                      {/* Not while the roles are being read again: the dialog copies this row, and saving writes the whole copy. */}
+                      {canEdit && <Button variant="outline" size="sm" disabled={roles.fetchStatus !== "idle"} onClick={() => setEditing(r)}>Edit</Button>}
                     </CardHeader>
-                    <CardContent><PermissionList perms={perms} known={known} /></CardContent>
+                    {r.permission && <CardContent><PermissionList perms={perms} known={known} /></CardContent>}
                   </Card>
                 )
-              }))
-          .render()}
+              })}
       </div>
       {editing && (
         <RoleDialog orgId={orgId} role={editing === "new" ? null : editing} apps={appList} allowed={allowed}
-          onClose={(saved) => { setEditing(null); if (saved) refresh() }} />
+          onClose={async (saved) => { if (saved) await refresh(); setEditing(null) }} />
       )}
     </>
   )
 }
 
+/** Stays open until the page has read the roles again: the row behind it still holds the old permissions, and saving from
+ *  that copy would bring back one just removed. */
 function RoleDialog({ orgId, role, apps, allowed, onClose }: {
   orgId: string
   role: OrgRole | null
@@ -89,7 +95,7 @@ function RoleDialog({ orgId, role, apps, allowed, onClose }: {
   onClose: (saved: boolean) => void
 }) {
   const [name, setName] = useState(role?.role ?? "")
-  const [selected, setSelected] = useState(() => new Set(role ? fromMap(role.permission as Record<string, string[]>) : []))
+  const [selected, setSelected] = useState(() => new Set(role ? fromMap(role.permission ?? {}) : []))
   const [busy, setBusy] = useState(false)
   const save = () => {
     setBusy(true)
@@ -102,7 +108,7 @@ function RoleDialog({ orgId, role, apps, allowed, onClose }: {
       .catch((e: { message: string }) => { toast.error(e.message); setBusy(false) })
   }
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose(false)}>
+    <Dialog open onOpenChange={(o) => !o && !busy && onClose(false)}>
       <DialogContent className="max-h-[90svh] sm:max-w-3xl" initialFocus="content">
         <DialogHeader>
           <DialogTitle>{role ? <>Edit <span className="font-mono">{role.role}</span></> : "New role"}</DialogTitle>
@@ -111,15 +117,15 @@ function RoleDialog({ orgId, role, apps, allowed, onClose }: {
         {!role && (
           <div className="grid gap-2">
             <Label htmlFor="role-name">Name</Label>
-            <Input id="role-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="site_manager" className="font-mono" autoFocus />
+            <Input id="role-name" disabled={busy} value={name} onChange={(e) => setName(e.target.value)} placeholder="site_manager" className="font-mono" autoFocus />
           </div>
         )}
         <ScrollArea className="max-h-[55svh] pr-3">
-          <PermissionGrid apps={apps} selected={selected} allowed={allowed}
+          <PermissionGrid apps={apps} selected={selected} allowed={allowed} readOnly={busy}
             onToggle={(p, on) => setSelected((s) => { const n = new Set(s); on ? n.add(p) : n.delete(p); return n })} />
         </ScrollArea>
         <DialogFooter>
-          <Button variant="outline" onClick={() => onClose(false)}>Cancel</Button>
+          <Button variant="outline" disabled={busy} onClick={() => onClose(false)}>Cancel</Button>
           <Button onClick={save} disabled={busy || (!role && !/^[a-z][a-z0-9_-]{1,31}$/.test(name.trim()))}>{busy ? "Saving…" : "Save role"}</Button>
         </DialogFooter>
       </DialogContent>
