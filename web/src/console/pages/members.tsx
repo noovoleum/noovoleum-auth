@@ -1,6 +1,6 @@
 import { useId, useState, type FormEvent } from "react"
 import { Link } from "@tanstack/react-router"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useQuery } from "@tanstack/react-query"
 import { Plus, Users } from "lucide-react"
 import { Card, CardContent } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
@@ -14,13 +14,15 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { toast } from "@/components/ui/toast"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { BUILTIN, fromMap } from "../data"
-import { ApiError, json, orgMembersQuery, orgRolesQuery, path, type OrgMember, type OrgRole } from "../directory-data"
+import { ApiError, json, membersSource, orgMembersQuery, orgRolesQuery, path, rolesSource, useRefreshAccess, type OrgMember, type OrgRole } from "../directory-data"
 import { QueryState } from "../components/query-state"
 import { ConfirmButton } from "../confirm"
 import { isOrgAdmin, PageHeader, useMe } from "../shell"
 
 const membersPath = (orgId: string, member?: string) => `${path("orgs", orgId)}/members${member ? `/${encodeURIComponent(member)}` : ""}`
 const tokens = (role: string) => role.split(",")
+const isOwner = (role: string) => tokens(role).includes("owner")
+const isStaff = (role: string) => tokens(role).some((r) => r.toLowerCase().startsWith("platform_"))
 const memberName = (m: OrgMember) => m.user.name || m.user.email || "Unnamed user"
 const touch = "max-md:min-h-11 max-md:h-11 pointer-coarse:min-h-11 pointer-coarse:h-11"
 
@@ -124,8 +126,8 @@ function AddMemberDialog({ orgId, roles, roleCounts, close, added }: {
 
 /** `admin` is an owner or admin of this organization; otherwise an editor is a platform operator, whose changes go through
  *  the engine and never reach owners. `showSince` is off where the join date is not known. */
-function MemberRow({ orgId, member, roleNames, roleCounts, admin, canEdit, self, showSince, mobile, refresh }: {
-  orgId: string; member: OrgMember; roleNames: string[]; roleCounts: ReadonlyMap<string, number>; admin: boolean; canEdit: boolean; self: boolean; showSince: boolean; mobile: boolean; refresh: () => Promise<unknown>
+function MemberRow({ orgId, member, roleNames, roleCounts, admin, canEdit, canSetRole, canRemove, self, showSince, mobile, refresh }: {
+  orgId: string; member: OrgMember; roleNames: string[]; roleCounts: ReadonlyMap<string, number>; admin: boolean; canEdit: boolean; canSetRole: boolean; canRemove: boolean; self: boolean; showSince: boolean; mobile: boolean; refresh: () => Promise<unknown>
 }) {
   const roleListId = useId()
   const [error, setError] = useState<string | null>(null)
@@ -153,11 +155,10 @@ function MemberRow({ orgId, member, roleNames, roleCounts, admin, canEdit, self,
       setError(e instanceof ApiError && e.status === 404 ? "That membership no longer exists." : e instanceof Error ? e.message : "Could not remove the member.")
     }
   }
-  const editable = canEdit && !self && (admin || !tokens(member.role).some((role) => role === "owner" || role.startsWith("platform_")))
-  const removeButton = editable && <ConfirmButton mode="hold" label="Remove" variant="ghost" size="sm"
+  const removeButton = canRemove && <ConfirmButton mode="hold" label="Remove" variant="ghost" size="sm"
     description={`Remove ${memberName(member)} from this organization. This does not delete their account.`}
     className={touch} aria-label={`Remove ${memberName(member)}`} onConfirm={remove} />
-  const roleControl = editable || (canEdit && self)
+  const roleControl = canSetRole || (canEdit && self)
     ? <Select value={member.role} onValueChange={setRole}>
         <SelectTrigger className={`w-full min-w-0 ${touch}`} title={member.role} aria-label={`Role of ${member.user.email ?? memberName(member)}`} disabled={self}>
           <SelectValue className="block min-w-0 truncate" />
@@ -207,7 +208,7 @@ function MemberRow({ orgId, member, roleNames, roleCounts, admin, canEdit, self,
 
 export function Members({ orgId }: { orgId: string }) {
   const me = useMe()
-  const cache = useQueryClient()
+  const refresh = useRefreshAccess()
   const [addOpen, setAddOpen] = useState(false)
   const mobile = useIsMobile()
   const org = me.orgs.find((o) => o.id === orgId)
@@ -215,27 +216,47 @@ export function Members({ orgId }: { orgId: string }) {
   const pinned = org?.pinned === true
   const admin = !pinned && isOrgAdmin(myRole)
   const query = useQuery(orgMembersQuery(me, orgId))
-  const canEdit = !pinned && query.data?.eligible === true && (admin || me.orgManage === true)
-  // Only editors pick roles, and not every member may list them: the member list never waits on this read.
-  const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: canEdit })
-  const refresh = () => Promise.all(["org", "directory", "app-overview"].map((key) => cache.invalidateQueries({ queryKey: [key] })))
+  const readable = membersSource(me, orgId) !== undefined
+  const mayEdit = !pinned && (admin || me.orgManage === true)
+  // Undefined until known: a member reads it from their own entry, an operator from the directory answer.
+  const active = org ? org.eligible === true : query.data?.eligible
+  const canEdit = mayEdit && active === true
+  // The server takes an add from an operator who may not read the list, so that person still gets the button.
+  const canAdd = canEdit || (mayEdit && !readable)
+  // Only editors pick roles, and not every editor may list them: the member list never waits on this read.
+  const rolesReadable = rolesSource(me, orgId) !== undefined
+  const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: canEdit && rolesReadable })
 
   const roleCounts = customRoleCounts(roles.data ?? [])
-  const roleNames = [...new Set([...(tokens(myRole).includes("owner") ? ["owner"] : []), "admin", "member", ...(roles.data ?? []).map((r) => r.role)])]
+  const roleNames = [...new Set([...(isOwner(myRole) ? ["owner"] : []), "admin", "member", ...(roles.data ?? []).map((r) => r.role)])]
   const members = query.data?.items ?? []
   const showSince = members.some((m) => m.createdAt)
+  const soleOwner = query.data?.more === false && members.filter((m) => isOwner(m.role)).length === 1
+  // The same limits as the server's: only an owner changes an owner's role, the last owner stays, platform staff rows are
+  // not removed here, and an operator touches neither owners nor staff.
+  const rights = (m: OrgMember) => {
+    const other = canEdit && m.user.id !== me.user.id
+    return {
+      canSetRole: other && (admin ? isOwner(myRole) || !isOwner(m.role) : !isOwner(m.role) && !isStaff(m.role)),
+      canRemove: other && !isStaff(m.role) && (admin ? !(soleOwner && isOwner(m.role)) : !isOwner(m.role)),
+    }
+  }
+  const addButton = <Button className={touch} onClick={() => setAddOpen(true)}><Plus aria-hidden />Add member</Button>
   return (
     <div className="grid gap-4">
-      <PageHeader title="Members" description="People in this organization and their roles." actions={canEdit && members.length > 0 && (
-        <Button className={touch} onClick={() => setAddOpen(true)}><Plus aria-hidden />Add member</Button>
-      )} />
-      {canEdit && addOpen && (
+      <PageHeader title="Members" description="People in this organization and their roles." actions={canAdd && (members.length > 0 || !readable) && addButton} />
+      {canAdd && addOpen && (
         <Dialog open onOpenChange={(open) => { if (!open) setAddOpen(false) }}>
           <AddMemberDialog orgId={orgId} roles={roleNames} roleCounts={roleCounts} close={() => setAddOpen(false)} added={refresh} />
         </Dialog>
       )}
       {myRole && <p className="text-sm text-muted-foreground">Your organization role: <span className="capitalize">{myRole.split(",").map((role) => role.replaceAll("_", " ")).map((role) => role.charAt(0).toUpperCase() + role.slice(1)).join(", ")}</span></p>}
-      <QueryState pending={query.isPending} pendingLabel="Loading members" error={query.error} errorTitle="Could not load members"
+      {mayEdit && active === false && <p role="status" className="text-sm text-muted-foreground">This organization is not active, so its members can’t be changed.</p>}
+      {canAdd && !rolesReadable && <p className="text-sm text-muted-foreground">Your access doesn’t include this organization’s custom roles, so only built-in roles are offered.</p>}
+      {!readable ? <EmptyState icon={Users} title="You can’t see this organization’s members" description={canAdd
+        ? "Your access lets you add someone, but not read the member list."
+        : "The member list is for the organization’s members and for platform staff who can read organizations."} />
+      : <QueryState pending={query.isPending} pendingLabel="Loading members" error={query.error} errorTitle="Could not load members"
         onRetry={() => void query.refetch()} retrying={query.isFetching}>
         {roles.isError && <p role="alert" className="text-sm text-destructive">Could not load this organization’s custom roles, so only built-in roles are offered. {roles.error.message}</p>}
         {members.length === 0 ? (
@@ -244,7 +265,7 @@ export function Members({ orgId }: { orgId: string }) {
             title="No members yet"
             description="Add someone with an existing account so their sign-in tokens include this organization's roles and permissions."
             action={canEdit
-              ? <Button className={touch} onClick={() => setAddOpen(true)}><Plus aria-hidden />Add member</Button>
+              ? addButton
               : pinned && me.platformRead
                 ? <Button asChild variant="outline" className={touch}><Link to="/system/staff">{me.staffManage === true ? "Manage platform staff" : "View platform staff"}</Link></Button>
                 : undefined}
@@ -268,14 +289,14 @@ export function Members({ orgId }: { orgId: string }) {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {members.map((m) => <MemberRow key={m.id} orgId={orgId} member={m} roleNames={roleNames} roleCounts={roleCounts} admin={admin} canEdit={canEdit} self={m.user.id === me.user.id} showSince={showSince} mobile={mobile} refresh={refresh} />)}
+                  {members.map((m) => <MemberRow key={m.id} orgId={orgId} member={m} roleNames={roleNames} roleCounts={roleCounts} admin={admin} canEdit={canEdit} {...rights(m)} self={m.user.id === me.user.id} showSince={showSince} mobile={mobile} refresh={refresh} />)}
                 </TableBody>
               </Table>
             </CardContent>
           </Card>
         )}
         {query.data?.more && <p className="text-sm text-muted-foreground">Showing the first 100.</p>}
-      </QueryState>
+      </QueryState>}
     </div>
   )
 }

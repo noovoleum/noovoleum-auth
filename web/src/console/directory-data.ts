@@ -1,4 +1,6 @@
-import { queryOptions } from "@tanstack/react-query"
+import { useAtomRefresh } from "@effect/atom-react"
+import { queryOptions, useQueryClient, type QueryClient } from "@tanstack/react-query"
+import { meAtom, myAppsAtom } from "./data"
 import type { Me as MeSchema, PersonalApp } from "../../../shared/api.ts"
 
 type App = typeof PersonalApp.Type
@@ -74,31 +76,59 @@ type Me = typeof MeSchema.Type
 export type OrgMember = { id: string; role: string; /** Only members of the organization see this. */ createdAt?: string; user: { id: string; name?: string; email?: string } }
 /** `permission` is absent for an operator, who sees role names only. */
 export type OrgRole = { id: string; role: string; permission?: Record<string, string[]> }
-const roleIn = (me: Me, orgId: string) => me.orgs.find((o) => o.id === orgId)?.role
 const native = <A>(route: string, orgId: string, signal: AbortSignal) =>
   json<A>(`/api/auth/organization/${route}?${new URLSearchParams({ organizationId: orgId })}`, { signal })
 
 // One organization's members and custom roles, for its Members, Roles and Overview pages. Better Auth's own routes answer
 // members of that organization only, and list-roles also needs `ac:read`: the built-in roles hold it, custom and platform_*
-// roles do not. A platform operator outside those rules (`auth:org:read`) reads the engine's directory instead.
-export const orgMembersQuery = (me: Me, orgId: string) => queryOptions({
-  queryKey: ["org", orgId, "members", me.user.id],
-  retry: false,
-  queryFn: async ({ signal }): Promise<{ items: OrgMember[]; more: boolean; eligible: boolean }> => {
-    if (roleIn(me, orgId) === undefined && me.orgRead) {
-      const org = await json<Detail>(path("orgs", orgId), { signal })
-      return { items: (org.members ?? []).map((m) => ({ id: m.member_id, role: m.role, user: { id: m.id, name: m.name, email: m.email } })), more: org.more_members === true, eligible: org.eligible === true }
-    }
-    const { members } = await native<{ members: OrgMember[] }>("get-full-organization", orgId, signal)
-    return { items: members, more: members.length >= 100, eligible: true } // the provider stops at 100 and does not say so
-  },
-})
-export const orgRolesQuery = (me: Me, orgId: string) => queryOptions({
-  queryKey: ["org", orgId, "roles", me.user.id],
-  retry: false,
-  queryFn: async ({ signal }): Promise<OrgRole[]> => {
-    const builtin = roleIn(me, orgId)?.split(",").some((r) => r === "owner" || r === "admin" || r === "member")
-    if (builtin || !me.orgRead) return native<OrgRole[]>("list-roles", orgId, signal)
-    return ((await json<Detail>(path("orgs", orgId), { signal })).roles ?? []).map((role) => ({ id: role, role }))
-  },
-})
+// roles do not. A platform operator outside those rules (`auth:org:read`) reads the engine's directory instead. Anyone else
+// gets no answer from either, so the query stays off and the page says so.
+type Source = "native" | "directory" | undefined
+const directory = (me: Me): Source => me.orgRead ? "directory" : undefined
+/** The members and the roles come in one directory answer: queries asking at the same time share one request for it. */
+const readDirectory = (client: QueryClient, me: Me, orgId: string) => client.fetchQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), staleTime: 0 })
+const roleIn = (me: Me, orgId: string) => me.orgs.find((o) => o.id === orgId)?.role
+export const membersSource = (me: Me, orgId: string): Source => roleIn(me, orgId) !== undefined ? "native" : directory(me)
+export const rolesSource = (me: Me, orgId: string): Source =>
+  roleIn(me, orgId)?.split(",").some((r) => r === "owner" || r === "admin" || r === "member") ? "native" : directory(me)
+
+export const orgMembersQuery = (me: Me, orgId: string) => {
+  const source = membersSource(me, orgId)
+  return queryOptions({
+    queryKey: ["org", orgId, "members", me.user.id, source],
+    enabled: source !== undefined,
+    retry: false,
+    /** `eligible` comes with the directory answer only; a member finds it on their own /v1/me entry. */
+    queryFn: async ({ signal, client }): Promise<{ items: OrgMember[]; more: boolean; eligible?: boolean }> => {
+      if (source === "directory") {
+        const org = await readDirectory(client, me, orgId)
+        return { items: (org.members ?? []).map((m) => ({ id: m.member_id, role: m.role, user: { id: m.id, name: m.name, email: m.email } })), more: org.more_members === true, eligible: org.eligible === true }
+      }
+      const { members } = await native<{ members: OrgMember[] }>("get-full-organization", orgId, signal)
+      return { items: members, more: members.length >= 100 } // the provider stops at 100 and does not say so
+    },
+  })
+}
+export const orgRolesQuery = (me: Me, orgId: string) => {
+  const source = rolesSource(me, orgId)
+  return queryOptions({
+    queryKey: ["org", orgId, "roles", me.user.id, source],
+    enabled: source !== undefined,
+    retry: false,
+    queryFn: async ({ signal, client }): Promise<OrgRole[]> => source === "native"
+      ? native<OrgRole[]>("list-roles", orgId, signal)
+      : ((await readDirectory(client, me, orgId)).roles ?? []).map((role) => ({ id: role, role })),
+  })
+}
+
+/** After any change to an organization, its members or its roles: refetches every page's copy of them, and the shell's own
+ *  view of who you are (a change can add you to an organization, or close one you are in). */
+export function useRefreshAccess() {
+  const cache = useQueryClient()
+  const refreshMe = useAtomRefresh(meAtom), refreshLauncher = useAtomRefresh(myAppsAtom)
+  return () => {
+    refreshMe(); refreshLauncher()
+    // The directory first: a list read from it then joins that request.
+    return Promise.all(["directory", "org", "app-overview"].map((key) => cache.invalidateQueries({ queryKey: [key] })))
+  }
+}
