@@ -69,7 +69,8 @@ export function Roles({ orgId }: { orgId: string }) {
                   <Card key={r.id} className="gap-3">
                     <CardHeader className="flex flex-row items-start justify-between">
                       <div><CardTitle className="font-mono">{r.role}</CardTitle><CardDescription>{r.permission ? `${perms.length} permissions` : "Only members of this organization can see its permissions."}</CardDescription></div>
-                      {canEdit && <Button variant="outline" size="sm" onClick={() => setEditing(r)}>Edit</Button>}
+                      {/* Not while the roles are being read again: the dialog copies this row, and saving writes the whole copy. */}
+                      {canEdit && <Button variant="outline" size="sm" disabled={roles.fetchStatus !== "idle"} onClick={() => setEditing(r)}>Edit</Button>}
                     </CardHeader>
                     {r.permission && <CardContent><PermissionList perms={perms} known={known} /></CardContent>}
                   </Card>
@@ -116,11 +117,11 @@ function RoleDialog({ orgId, role, apps, allowed, onClose }: {
         {!role && (
           <div className="grid gap-2">
             <Label htmlFor="role-name">Name</Label>
-            <Input id="role-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="site_manager" className="font-mono" autoFocus />
+            <Input id="role-name" disabled={busy} value={name} onChange={(e) => setName(e.target.value)} placeholder="site_manager" className="font-mono" autoFocus />
           </div>
         )}
         <ScrollArea className="max-h-[55svh] pr-3">
-          <PermissionGrid apps={apps} selected={selected} allowed={allowed}
+          <PermissionGrid apps={apps} selected={selected} allowed={allowed} readOnly={busy}
             onToggle={(p, on) => setSelected((s) => { const n = new Set(s); on ? n.add(p) : n.delete(p); return n })} />
         </ScrollArea>
         <DialogFooter>

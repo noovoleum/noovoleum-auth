@@ -399,7 +399,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.wait_for_timeout(200)
             expect(page.get_by_role("button", name="Saving…", exact=True)).to_be_visible()
             page.keyboard.press("Escape")
-            expect(page.get_by_role("dialog", name="New role")).to_be_visible()
+            expect(page.get_by_role("dialog", name="New role").get_by_label("Name", exact=True)).to_be_disabled()
             release()
             expect(page.get_by_role("dialog")).to_have_count(0)
             # After a failed read the next save does not bring the old copy back either.
@@ -418,6 +418,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             release()
             expect(page.get_by_role("dialog")).to_have_count(0)
             expect(edit).to_have_count(1)
+            # Nor does leaving the page before the new copy is in, and coming back.
+            rosters["bangchak"].append(member("raisal", "owner"))
+            page.goto(origin + "/orgs/bangchak/roles")
+            expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
+            visit("/orgs/nusantara/roles")
+            edit.click()
+            hold_next[0] = "roles"
+            page.get_by_role("button", name="Save role", exact=True).click()
+            wait_parked("the roles")
+            page.go_back()
+            expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
+            release()
+            hold_next[0] = "roles"
+            page.go_forward()
+            wait_parked("the roles")
+            expect(edit).to_be_disabled()
+            release()
+            expect(edit).to_be_enabled()
+            rosters["bangchak"].pop()
 
             # A platform operator who is not a member works through the engine: names only, and never on owners.
             operator = {"platformOwner": True, "platformRead": True, "orgRead": True, "orgManage": True}
@@ -511,6 +530,26 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("This organization is not active, so its members can’t be changed.", exact=True)).to_be_visible()
                 expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
                 closed.clear()
+
+            # The organization form is filled from a fresh copy only: an old one would save it back to active.
+            page.goto(origin + "/system/organizations/nusantara")
+            edit_org = page.get_by_role("button", name="Edit organization", exact=True)
+            edit_org.click()
+            page.locator("select[name=status]").select_option("suspended")
+            hold_next[0] = len(reads) + 1
+            page.get_by_role("button", name="Save organization", exact=True).click()
+            wait_parked("the organization")
+            visit("/system/organizations")
+            expect(page.get_by_role("heading", name="Organizations", exact=True)).to_be_visible()
+            release()
+            hold_next[0] = len(reads) + 1
+            visit("/system/organizations/nusantara")
+            wait_parked("the organization")
+            expect(edit_org).to_be_disabled()
+            release()
+            edit_org.click()
+            expect(page.locator("select[name=status]")).to_have_value("suspended")
+            closed.clear()
 
             # A list read that began before a change does not come back over it.
             reads.clear()
