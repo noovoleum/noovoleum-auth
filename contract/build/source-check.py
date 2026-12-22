@@ -33,7 +33,7 @@ def check_workflows(ci, dev, prod):
     assert on_keys(ci) == ['pull_request:', 'workflow_call:', 'workflow_dispatch:'] and on_keys(dev) == ['push:', 'workflow_dispatch:'] and on_keys(prod) == ['workflow_dispatch:']
     assert 'id-token' not in ci and 'write-all' not in ci and 'secrets' not in ci.lower()  # any spelling: secrets.X, SECRETS.X, secrets['X']
     assert ci.count('\npermissions:\n  contents: read\n') == 1 and ci.count('permissions:') == 1  # no job-level grants
-    assert job_ids(ci) == ['consumers:', 'server-web:', 'server-proofs:', 'container:', 'hygiene:']
+    assert job_ids(ci) == ['consumers:', 'server-web:', 'server-proofs:', 'e2e:', 'container:', 'hygiene:']
     assert "        postgres: ['18']" in ci and 'fail-fast: false' in ci
     assert 'PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}' in ci
     # server-proofs shards partition the suite by test name. `rest` is the catch-all, so it must exclude exactly the
@@ -59,7 +59,7 @@ def check_workflows(ci, dev, prod):
     step = step[:step.index('\n      - ', 1) + 1]
     assert step + '      - name: Typecheck full server and web\n' == routes_gate, 'route inventory step must be exactly the pinned block'
     assert ci.count(routes_gate) == 1 and ci.count('contract/build/routes.ts') == 1 and ci.index('Install full repository') < ci.index(routes_gate)
-    for name in ('consumers', 'server-web', 'server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})', 'container (${{ matrix.arch }})', 'hygiene'):
+    for name in ('consumers', 'server-web', 'server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})', 'e2e', 'container (${{ matrix.arch }})', 'hygiene'):
         assert 'name: ' + name in ci
     assert re.search(r'(?m)^        include:\n          - arch: arm64\n            runner: blacksmith-4vcpu-ubuntu-2404-arm\n', ci)
     assert 'name: Deploy dev' in dev and 'branches: [main]' in dev and 'workflow_dispatch:' in dev

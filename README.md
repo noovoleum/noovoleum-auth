@@ -60,6 +60,7 @@ Effect 4 `HttpApi` server on Node (bundled by bun), Better Auth mounted at `/api
 - `shared/guide.ts`: the integration guide shown at the top of `/docs` (login, session renewal, logout, which flow to use).
 - `server/`: `main.ts` (HTTP), `auth.ts` (Better Auth config), `acl.ts` (catalog, ceiling, role guard, token claims), `cli.ts`.
 - `web/`: the Auth console (`index.html`). OAuth integration fixtures run in tests; the image does not ship a demo service.
+- `e2e/`: owner journeys in a real browser against a seeded server, separate from the per-page fixture suites in `test/*.browser.py`. `bun run build && bun run e2e` (needs Docker, and `bunx playwright install chromium` once); `bun e2e/stack.ts` alone gives a local server to click through.
 
 ## Package versions and publishing
 

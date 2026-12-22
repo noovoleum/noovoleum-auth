@@ -199,6 +199,49 @@ jobs:
         # chunks green but outgrew 900 s — killed at the limit with exit 124. Budget is 1800 s; when the finished
         # run passes 1200 s, rebalance worker weights instead of raising this.
         run: timeout 1800 bun contract/build/run-proofs-parallel.ts
+  e2e:
+    # Owner journeys in a real browser against the built server, PostgreSQL and a stub staff IdP (e2e/stack.ts).
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: e2e
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/auth-tools
+          key: auth-tools-bun-node-${{ hashFiles('contract/build/ci-tools.sh') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.bun/install/cache
+            ~/.cache/ms-playwright
+          key: e2e-deps-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            e2e-deps-
+      - run: bash contract/build/ci-tools.sh bun node
+      - name: Install deps and browser, pull Postgres
+        run: |
+          set -euo pipefail
+          docker pull -q postgres:18 &
+          pid_pg=$!
+          timeout 180 bun install --frozen-lockfile
+          timeout 240 node_modules/.bin/playwright install --with-deps chromium
+          wait "$pid_pg"
+      - name: Build full server and web
+        run: timeout 180 bun run build
+      - name: Owner journeys
+        run: timeout 480 bun run e2e
+      # Everything in a trace is synthetic and random per run (e2e/people.ts).
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: failure()
+        with:
+          name: e2e-results
+          path: e2e/results
+          retention-days: 7
   container:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: container (${{ matrix.arch }})
