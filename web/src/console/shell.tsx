@@ -1,5 +1,5 @@
-// App shell: slim top bar (sidebar trigger, Auth mark, org switcher, search, launcher, theme, account) over a
-// per-app sidebar (My apps, current organization, Developer, System). Patterns borrowed from shadcn-admin and the
+// App shell: slim top bar (sidebar trigger, Auth mark, app switcher, search, theme, account) over a
+// per-app sidebar (My apps, current organization, Developer, Operations). Patterns borrowed from shadcn-admin and the
 // Vercel/Supabase breadcrumb org switcher; no template code.
 import * as React from "react"
 import { Link, Navigate, Outlet, useMatchRoute, useNavigate, useParams, useLocation } from "@tanstack/react-router"
@@ -54,7 +54,7 @@ function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolea
 }
 export const isOrgAdmin = (role: string) => role.split(",").some((r) => r === "owner" || r === "admin")
 const canReadOrgAudit = (me: Me, org: Org) => isOrgAdmin(org.role) || !!me.auditRead
-const canSeeApprovals = (me: Me) => !!(me.elevationDecide || me.elevationRequest || me.platformRead)
+const canSeeApprovals = (me: Me) => me.platformRead === true
 const hasOperations = (me: Me) => !!(me.platformRead || me.appRead || me.appManage || me.userRead || me.orgRead || me.orgManage || me.settingsRead || me.auditRead || me.sessionRead || me.systemRead || canSeeApprovals(me))
 const staffLabel = (me: Me) => me.platformOwner ? "Platform owner" : me.platformDeveloper ? "Platform developer" : null
 

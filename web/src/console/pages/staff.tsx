@@ -62,7 +62,7 @@ export function PlatformStaff() {
   const canWrite = me.staffManage === true && query.isSuccess && !query.isFetching
   return <>
     <PageHeader title="Platform staff" description="People in the platform organization and the platform roles they hold."
-      actions={<Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/approvals">View approvals</Link></Button>} />
+      actions={me.platformRead === true ? <Button asChild variant="outline" className="pointer-coarse:h-11"><Link to="/approvals">View approvals</Link></Button> : undefined} />
     {me.platformRead !== true ? <p role="alert">You don’t have access to platform staff.</p>
       : query.isPending ? <p role="status">Loading…</p> : query.isError ? <p role="alert">{query.error.message}</p> : <>
         <dl className="flex flex-wrap gap-x-6 gap-y-1 text-sm text-muted-foreground">

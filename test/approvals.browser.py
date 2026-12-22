@@ -44,16 +44,19 @@ def elevation_fixture():
     created = iso(timedelta(hours=-2))
     return [
         # Deliberately not deadline-ordered in the response: the page owns that ordering.
+        # Pending deadlines are created_at + 24h (server trigger), and can_* mirror elevationList's
+        # predicates: approve needs a non-requester decider (second-owner rule on owner rows),
+        # deny is any eligible decider, cancel is the requester only.
         {"id": "elev-later", "subject": {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example"},
          "requester": {"id": "raisal", "name": "Raisal Wardana"}, "roles": ["platform_owner"], "status": "pending",
-         "created_at": created, "decision_deadline": iso(timedelta(hours=2, minutes=1)),
+         "created_at": iso(timedelta(hours=-21, minutes=-59)), "decision_deadline": iso(timedelta(hours=2, minutes=1)),
          "decided_by": None, "decided_at": None, "self_approved": None, "closed_by": None, "closed_at": None,
-         "can_approve": True, "can_deny": True, "can_cancel": True},
+         "can_approve": False, "can_deny": True, "can_cancel": True},
         {"id": "elev-soon", "subject": {"id": "sari", "name": "Sari Wulandari", "email": "sari@noovoleum.example"},
          "requester": {"id": "devi", "name": "Devi Lestari"}, "roles": ["platform_support"], "status": "pending",
-         "created_at": created, "decision_deadline": iso(timedelta(seconds=65)),
+         "created_at": iso(timedelta(seconds=-86335)), "decision_deadline": iso(timedelta(seconds=65)),
          "decided_by": None, "decided_at": None, "self_approved": None, "closed_by": None, "closed_at": None,
-         "can_approve": True, "can_deny": True, "can_cancel": True},
+         "can_approve": True, "can_deny": True, "can_cancel": False},
         {"id": "elev-self", "subject": {"id": "devi", "name": "Devi Lestari", "email": "devi@noovoleum.example"},
          "requester": {"id": "devi", "name": "Devi Lestari"}, "roles": ["platform_admin"], "status": "approved",
          "created_at": iso(timedelta(days=-1)), "decision_deadline": iso(timedelta(hours=20)),
@@ -64,7 +67,7 @@ def elevation_fixture():
          "requester": {"id": "budi", "name": "Budi Santoso"}, "roles": ["platform_security"], "status": "denied",
          "created_at": iso(timedelta(days=-1, hours=-1)), "decision_deadline": iso(timedelta(hours=19)),
          "decided_by": {"id": "devi", "name": "Devi Lestari"}, "decided_at": iso(timedelta(hours=-19)),
-         "self_approved": False, "closed_by": None, "closed_at": None,
+         "self_approved": None, "closed_by": None, "closed_at": None,
          "can_approve": False, "can_deny": False, "can_cancel": False},
         {"id": "elev-cancelled", "subject": {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example"},
          "requester": {"id": "raisal", "name": "Raisal Wardana"}, "roles": ["platform_auditor"], "status": "cancelled",
@@ -76,7 +79,7 @@ def elevation_fixture():
          "requester": {"id": "devi", "name": "Devi Lestari"}, "roles": ["platform_support"], "status": "expired",
          "created_at": iso(timedelta(days=-2)), "decision_deadline": iso(timedelta(days=-1)),
          "decided_by": None, "decided_at": None, "self_approved": None,
-         "closed_by": None, "closed_at": iso(timedelta(days=-1)),
+         "closed_by": {"id": "system:elevation", "name": "System"}, "closed_at": iso(timedelta(days=-1)),
          "can_approve": False, "can_deny": False, "can_cancel": False},
     ]
 
@@ -182,7 +185,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(countdown).not_to_have_text(before_countdown, timeout=3000)
                 expect(soon.get_by_role("button", name="Approve elevation for Sari Wulandari", exact=True)).to_be_visible()
                 expect(soon.get_by_role("button", name="Deny elevation for Sari Wulandari", exact=True)).to_be_visible()
-                expect(soon.get_by_role("button", name="Cancel elevation request for Sari Wulandari", exact=True)).to_be_visible()
+                # Cancel belongs to the requester alone: elev-soon was requested by Devi, so the viewer gets no cancel affordance.
+                expect(soon.get_by_role("button", name="Cancel elevation request for Sari Wulandari", exact=True)).to_have_count(0)
+                # Second-owner rule: elev-later is an owner row requested by the viewer — no Approve for them; they can still withdraw it.
+                expect(later.get_by_role("button", name="Approve elevation for Budi Santoso", exact=True)).to_have_count(0)
+                expect(later.get_by_role("button", name="Cancel elevation request for Budi Santoso", exact=True)).to_be_visible()
 
                 # 2. History renders every closed shape, with the self-approval marker on the decider.
                 history = page.get_by_role("region", name="Recent elevation history")

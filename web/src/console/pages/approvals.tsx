@@ -103,7 +103,7 @@ function decisionBy(row: Elevation) {
 export function ApprovalsPage() {
   const me = useMe()
   const cache = useQueryClient()
-  const canSee = me.elevationDecide === true || me.elevationRequest === true || me.platformRead === true
+  const canSee = me.platformRead === true
   const query = useQuery({ queryKey: ["elevation-requests", me.user.id], enabled: canSee, retry: false,
     queryFn: ({ signal }) => json<Elevations>("/v1/engine/elevation-requests", { signal }) })
   const [action, setAction] = useState<UserAction>()
@@ -130,7 +130,7 @@ export function ApprovalsPage() {
     setNotice("")
     setAction({
       title: `Approve elevation for ${row.subject.name}`,
-      description: `Grants ${row.roles.map((role) => ROLE_LABEL[role] ?? role).join(", ")}. ${row.roles.includes("platform_owner") ? "Another active owner approves this owner addition." : "The change is applied in the same step as this confirmation."}`,
+      description: `Grants ${row.roles.map((role) => ROLE_LABEL[role] ?? role).join(", ")}. ${row.roles.includes("platform_owner") ? "Another active owner with two-step verification approves this owner addition." : "The change is applied in the same step as this confirmation."}`,
       url: `/v1/engine/elevation-requests/${encodeURIComponent(row.id)}/approve`, method: "POST", fields: {},
       back: refusal,
       onSuccess: () => toast.success("Elevation approved"),
@@ -159,7 +159,7 @@ export function ApprovalsPage() {
       cell: ({ row }) => {
         const r = row.original
         return <div className="flex flex-wrap items-center gap-1.5">
-          {r.can_approve && <Button type="button" size="sm" className="pointer-coarse:h-11" aria-label={`Approve elevation for ${r.subject.name}`} onClick={() => approve(r)}>Approve</Button>}
+          {r.can_approve && Date.parse(r.decision_deadline) > Date.now() && <Button type="button" size="sm" className="pointer-coarse:h-11" aria-label={`Approve elevation for ${r.subject.name}`} onClick={() => approve(r)}>Approve</Button>}
           {r.can_deny && <ConfirmButton mode="double" size="sm" variant="outline" className="pointer-coarse:h-11" label="Deny" aria-label={`Deny elevation for ${r.subject.name}`} description="Close this request without granting the roles." onConfirm={() => simple(r, "deny")} />}
           {r.can_cancel && <ConfirmButton mode="double" size="sm" variant="ghost" className="pointer-coarse:h-11" label="Cancel request" aria-label={`Cancel elevation request for ${r.subject.name}`} description="Withdraw this request." onConfirm={() => simple(r, "cancel")} />}
           {!r.can_approve && !r.can_deny && !r.can_cancel && <span className="text-xs text-muted-foreground">No action for you</span>}
