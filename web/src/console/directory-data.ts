@@ -1,5 +1,5 @@
 import { queryOptions } from "@tanstack/react-query"
-import type { PersonalApp } from "../../../shared/api.ts"
+import type { Me as MeSchema, PersonalApp } from "../../../shared/api.ts"
 
 type App = typeof PersonalApp.Type
 export type Row = { id: string; name: string; email?: string; slug?: string; kind?: string; status?: string; suspended?: boolean; parent_id?: string | null; deleted_at?: string | null }
@@ -52,6 +52,11 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "no_approval_needed") throw fail("With only one owner, the owner can add another directly.")
     if (code === "separation_of_duties") throw fail("Owner and Security can’t be held by one person while there are two or more owners.")
     if (code === "inactive_user") throw fail("This user is suspended or deleted. Reactivate them before granting a role.")
+    if (code === "user_not_found") throw fail("No user account exists for that email address. Ask an administrator to create one first.")
+    if (code === "member_exists") throw fail("That user is already a member of this organization.")
+    if (code === "last_owner") throw fail("The last owner cannot be removed. Make another member an owner first.")
+    if (code === "inactive_org") throw fail("This organization is not active.")
+    if (code === "protected_member") throw fail("This membership is protected.")
     if (code === "invalid_roles") throw fail("Choose only the roles listed here.")
     if (res.status === 429) throw fail("Too many attempts. Try again in five minutes.")
     throw fail(res.status===401 || res.status===403 ? "You don’t have access to this action." : res.status===409 ? "This change conflicts with current state." : res.status===404 ? "Not found." : "Could not complete the request.")
@@ -63,4 +68,37 @@ export const directoryDetailQuery = (kind: "orgs" | "users", userId: string, id:
   queryKey: ["directory", kind, userId, id],
   retry: false,
   queryFn: ({ signal }) => json<Detail>(path(kind, id), { signal }),
+})
+
+type Me = typeof MeSchema.Type
+export type OrgMember = { id: string; role: string; /** Only members of the organization see this. */ createdAt?: string; user: { id: string; name?: string; email?: string } }
+/** `permission` is absent for an operator, who sees role names only. */
+export type OrgRole = { id: string; role: string; permission?: Record<string, string[]> }
+const roleIn = (me: Me, orgId: string) => me.orgs.find((o) => o.id === orgId)?.role
+const native = <A>(route: string, orgId: string, signal: AbortSignal) =>
+  json<A>(`/api/auth/organization/${route}?${new URLSearchParams({ organizationId: orgId })}`, { signal })
+
+// One organization's members and custom roles, for its Members, Roles and Overview pages. Better Auth's own routes answer
+// members of that organization only, and list-roles also needs `ac:read`: the built-in roles hold it, custom and platform_*
+// roles do not. A platform operator outside those rules (`auth:org:read`) reads the engine's directory instead.
+export const orgMembersQuery = (me: Me, orgId: string) => queryOptions({
+  queryKey: ["org", orgId, "members", me.user.id],
+  retry: false,
+  queryFn: async ({ signal }): Promise<{ items: OrgMember[]; more: boolean; eligible: boolean }> => {
+    if (roleIn(me, orgId) === undefined && me.orgRead) {
+      const org = await json<Detail>(path("orgs", orgId), { signal })
+      return { items: (org.members ?? []).map((m) => ({ id: m.member_id, role: m.role, user: { id: m.id, name: m.name, email: m.email } })), more: org.more_members === true, eligible: org.eligible === true }
+    }
+    const { members } = await native<{ members: OrgMember[] }>("get-full-organization", orgId, signal)
+    return { items: members, more: members.length >= 100, eligible: true } // the provider stops at 100 and does not say so
+  },
+})
+export const orgRolesQuery = (me: Me, orgId: string) => queryOptions({
+  queryKey: ["org", orgId, "roles", me.user.id],
+  retry: false,
+  queryFn: async ({ signal }): Promise<OrgRole[]> => {
+    const builtin = roleIn(me, orgId)?.split(",").some((r) => r === "owner" || r === "admin" || r === "member")
+    if (builtin || !me.orgRead) return native<OrgRole[]>("list-roles", orgId, signal)
+    return ((await json<Detail>(path("orgs", orgId), { signal })).roles ?? []).map((role) => ({ id: role, role }))
+  },
 })

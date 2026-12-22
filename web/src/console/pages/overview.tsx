@@ -1,18 +1,20 @@
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
+import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import { Boxes, ChartLine, Check, Fingerprint, KeyRound, Minus, Radio, ShieldHalf, Truck, Users, UsersRound, type LucideIcon } from "lucide-react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { PageHeader, useMe } from "../shell"
-import { appsAtom, ceilingAtom, orgAtom, rolesAtom, splitPermission } from "../data"
+import { appsAtom, ceilingAtom, splitPermission } from "../data"
+import { orgMembersQuery, orgRolesQuery } from "../directory-data"
 
 export const APP_ICON: Record<string, LucideIcon> = { nexus: Radio, warden: Truck, wellspring: ChartLine, ucoapp: UsersRound }
 
 export function Overview({ orgId }: { orgId: string }) {
   const me = useMe()
   const org = me.orgs.find((o) => o.id === orgId)
-  const members = useAtomValue(orgAtom(orgId))
-  const roles = useAtomValue(rolesAtom(orgId))
+  const members = useQuery(orgMembersQuery(me, orgId))
+  const roles = useQuery(orgRolesQuery(me, orgId))
   const apps = useAtomValue(appsAtom)
   const ceiling = useAtomValue(ceilingAtom(orgId))
   if (!org) return null
@@ -25,8 +27,8 @@ export function Overview({ orgId }: { orgId: string }) {
     <>
       <PageHeader title={org.name} description={<>Your role here is <span className="rounded-md border px-1.5 py-0.5 font-mono text-xs text-foreground">{org.role}</span></>} />
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Stat icon={Users} label="Members" value={AsyncResult.isSuccess(members) ? members.value.members.length : "–"} to="members" orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">Manage members →</p>} />
-        <Stat icon={KeyRound} label="Custom roles" value={AsyncResult.isSuccess(roles) ? roles.value.length : "–"} to="roles" orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">plus owner, admin, member</p>} />
+        <Stat icon={Users} label="Members" value={members.data ? `${members.data.items.length}${members.data.more ? "+" : ""}` : "–"} to="members" orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">Manage members →</p>} />
+        <Stat icon={KeyRound} label="Custom roles" value={roles.data?.length ?? "–"} to="roles" orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">plus owner, admin, member</p>} />
         <Stat icon={ShieldHalf} label="Ceiling" value={`${pct}%`} to="ceiling" orgId={orgId}
           foot={<div className="mt-3"><div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary" style={{ width: `${pct}%` }} /></div><p className="mt-1.5 text-xs text-muted-foreground">{allowed} of {total} allowed</p></div>} />
         <Stat icon={Fingerprint} label="Your permissions" value={org.permissions.length} foot={<p className="mt-1 text-xs text-muted-foreground">across {new Set(org.permissions.map((p) => p.split(":")[0])).size} apps</p>} />

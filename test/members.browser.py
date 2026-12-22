@@ -2,7 +2,8 @@
 
 Covers adding an existing user, refusal draft preservation, hold-to-remove, role descriptions and
 custom-role permission counts, 50-member long-name/long-role layout at desktop/breakpoint/phone
-widths, light/dark themes, and phone touch targets. Screenshots are synthetic-fixture renders.
+widths, light/dark themes, phone touch targets, and who may read what
+(custom roles, the platform organization, an operator outside the organization). Screenshots are synthetic-fixture renders.
 """
 import json
 import os
@@ -32,7 +33,7 @@ if screenshots:
     Path(screenshots).mkdir(parents=True, exist_ok=True)
 
 ORGS = [{"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": ["nexus:box:read"], "pinned": False}]
-PLATFORM_ORG = {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "platform_auditor", "permissions": [], "pinned": True}
+PLATFORM_ORG = {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "platform_security", "permissions": [], "pinned": True}
 ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": False}, "orgs": [ORGS[0], PLATFORM_ORG],
       "platformOwner": False, "appRead": False, "appManage": False, "settingsRead": False, "auditRead": False, "orgRead": False,
       "orgManage": False, "userRead": False, "sessionRead": False}
@@ -88,6 +89,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def fixture(pattern, body, status=200):
                 page.route(pattern, lambda r: r.fulfill(status=status, json=body))
 
+            def refuse(r):
+                r.fulfill(status=403, json={"message": "You are not allowed to list a role", "code": "YOU_ARE_NOT_ALLOWED_TO_LIST_A_ROLE"})
+
             fixture("**/api/auth/**", None)
             fixture("**/v1/me", ME)
             fixture("**/v1/me/apps", [])
@@ -97,10 +101,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def full_org(r):
                 org = urlsplit(r.request.url).query.split("organizationId=")[-1].split("&")[0]
                 if org == "noovoleum":
-                    return r.fulfill(json={**PLATFORM_ORG, "members": [{"id": "pm1", "role": "platform_auditor", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example"}}]})
+                    return r.fulfill(json={**PLATFORM_ORG, "members": [{"id": "pm1", "role": "platform_security", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example"}}]})
                 return r.fulfill(json={**ORGS[0], "members": members})
             page.route("**/api/auth/organization/get-full-organization?*", full_org)
-            fixture("**/api/auth/organization/list-roles?*", [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}, {"id": "r2", "role": "platform_auditor", "permission": {}, "createdAt": "2026-11-22T11:30:00Z"}])
+            # Like the server: list-roles needs ac:read, which platform_* and custom roles never hold.
+            page.route("**/api/auth/organization/list-roles?organizationId=noovoleum", refuse)
+            fixture("**/api/auth/organization/list-roles?organizationId=nusantara", [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}, {"id": "r2", "role": "platform_auditor", "permission": {}, "createdAt": "2026-11-22T11:30:00Z"}])
 
             def engine_members(r):
                 method, path = r.request.method, urlsplit(r.request.url).path
@@ -218,7 +224,51 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Raisal Wardana (you)", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
             expect(page.get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
+            expect(page.locator("p[role=alert], [data-slot=alert]")).to_have_count(0)
             shot("platform-org")
+
+            # Its Roles page: platform_security may not list roles (no ac:read, no org:read) and nobody edits roles there.
+            page.goto(origin + "/orgs/noovoleum/roles")
+            expect(page.get_by_role("alert").filter(has_text="Could not load custom roles.")).to_be_visible()
+            expect(page.get_by_role("button", name="New role", exact=True)).to_have_count(0)
+
+            # A custom-role member reads the list; the refused list-roles is never asked for.
+            asked = []
+            page.on("request", lambda r: asked.append(r.url) if "list-roles" in r.url else None)
+            fixture("**/v1/me", {**ME, "user": {**ME["user"], "id": "budi"}, "orgs": [{**ORGS[0], "role": "dispatcher"}]})
+            page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+            assert asked == [], asked
+
+            # A platform operator who is not a member works through the engine: names only, and never on owners.
+            patches = []
+            directory = [{"id": "devi", "member_id": "m1", "name": "Devi Lestari", "email": "devi@nusantara.example", "role": "owner"},
+                         {"id": "sari", "member_id": "m3", "name": "Sari Wulandari", "email": "sari@nusantara.example", "role": "member"}]
+
+            def patch_member(r):
+                patches.append((r.request.method, r.request.post_data_json))
+                directory[1]["role"] = r.request.post_data_json["role"]
+                r.fulfill(json={"ok": True})
+            fixture("**/v1/me", {**ME, "orgs": [{**PLATFORM_ORG, "role": "platform_owner"}], "orgRead": True, "orgManage": True, "platformRead": True})
+            page.route("**/api/auth/organization/*?organizationId=nusantara", lambda r: r.fulfill(status=403, json={"code": "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION"}))
+            page.route("**/v1/engine/orgs/nusantara", lambda r: r.fulfill(json={"id": "nusantara", "name": "Nusantara Energi", "slug": "nusantara", "kind": "partner", "status": "active",
+                "pinned": False, "eligible": True, "members": directory, "more_members": False, "roles": ["dispatcher"]}))
+            page.route("**/v1/engine/orgs/nusantara/members/m3", patch_member)
+            page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Add member", exact=True)).to_be_visible()
+            expect(page.get_by_role("columnheader", name="Since")).to_have_count(0)
+            expect(page.get_by_role("combobox", name="Role of devi@nusantara.example", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Remove Devi Lestari", exact=True)).to_have_count(0)
+            shot("operator")
+            page.get_by_role("combobox", name="Role of sari@nusantara.example", exact=True).click()
+            expect(page.get_by_role("option", name="owner", exact=True)).to_have_count(0)
+            page.get_by_role("option", name="dispatcher", exact=True).click()
+            expect(page.get_by_role("combobox", name="Role of sari@nusantara.example", exact=True)).to_have_text("dispatcher")
+            assert patches == [("PATCH", {"role": "dispatcher"})], patches
+            page.unroute("**/api/auth/organization/*?organizationId=nusantara")
+            fixture("**/v1/me", ME)
 
             # Empty states for org workspace pages: members, roles, and allowed permissions (ceiling).
             members[:] = []
@@ -234,7 +284,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("dialog", name="Add member").get_by_role("button", name="Cancel", exact=True).click()
             expect(page.get_by_role("dialog", name="Add member")).to_have_count(0)
 
-            fixture("**/api/auth/organization/list-roles?*", [])
+            fixture("**/api/auth/organization/list-roles?organizationId=nusantara", [])
             fixture("**/v1/apps", [])
             fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": []})
             page.goto(origin + "/orgs/nusantara/roles")
