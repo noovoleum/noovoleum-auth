@@ -276,7 +276,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
   `name=value` list for collector authorization or tenancy headers. Header values are secrets and are
   never logged or written to audit detail. Every delivered record carries `audit=true`, so a
   collector's audit-retention clause (Maple's D5 filter) keeps it at INFO, and its resource
-  `service.name` is the Deployment name, which the collector also derives for the pod's stdout logs. `stdout` acknowledges a batch only after the local stream
+  `service.name` is the product name `noovoleum-auth`; the collector renames the Deployment name it derives for the pod's stdout logs to the same value. `stdout` acknowledges a batch only after the local stream
   write completes. OTLP partial or permanent rejections persist a hold row until an operator runs
   `cli audit sink-reconciled <sink> <epoch> <first-seq> <last-seq>`, which writes the audited
   `sink.reconciled` event and reconciles the hold in the same transaction; the held batch is never
@@ -298,7 +298,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
   request or response headers are recorded. Exported as OTLP/JSON over the standard
   OpenTelemetry environment (`OTEL_EXPORTER_OTLP_ENDPOINT` plus `OTEL_TRACES_EXPORTER=otlp`, the
   cluster collector's :4318); with either unset no span is created and nothing leaves the process.
-  The resource is the Deployment name and the image's source SHA. Logs stay on stdout; no metrics
+  The resource is the product name `noovoleum-auth` and the image's source SHA. Logs stay on stdout; no metrics
   are exported.
 - **Retention (`APPROVALS.md` §8.3):** 400 days in the database for audit evidence, with monthly NDJSON
   archives to R2 (object lock, 5 years), checksum-verified before purge. In addition, an hourly archiver
