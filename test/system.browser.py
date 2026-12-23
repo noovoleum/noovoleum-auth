@@ -114,9 +114,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 1. Read state: algorithm, kid, not-before, age and eligibility are visible; build facts name their sources.
             page.goto(origin + "/system/system")
             expect(page).to_have_url(origin + "/system/settings?section=keys")
-            expect(page.get_by_role("heading", name="Settings", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="General", exact=True)).to_be_visible()
             expect(page.get_by_text("IMAGE_SHA, GIT_SHA or SOURCE_SHA environment", exact=True)).to_be_visible()
             expect(page.get_by_text("noov_schema_version table", exact=True)).to_be_visible()
+            # The version at the foot of the sidebar leads people who may read it to this very page.
+            if not phone:
+                expect(page.locator("[data-slot=app-sidebar]").get_by_role("link", name=re.compile(r"^(\d{4}\.\d{4}\.\d{4}|Development build)$"))).to_have_attribute("href", "/system/settings?section=keys")
             expect(page.get_by_text(IMAGE, exact=True)).to_be_visible()
             expect(page.get_by_text("Private key material never leaves the server.", exact=False)).to_be_visible()
             key_inventory = page.get_by_role("list", name="Signing keys")

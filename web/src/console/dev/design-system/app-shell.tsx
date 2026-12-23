@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { AppWindow, ChartLine, Gauge, LayoutGrid, Lock, MapPin, Settings, Users, Wifi, WifiOff } from "lucide-react"
+import { AppWindow, ChartLine, Gauge, Lock, MapPin, Settings, Users, Wifi, WifiOff } from "lucide-react"
 import { AppShell, Logo, ScopeSelector } from "@noovoleum/ui"
 import type { Crumb, ShellApp } from "@noovoleum/ui"
 import { Badge } from "@/components/ui/badge"
@@ -38,7 +38,7 @@ export function AppShellPage() {
   const link = (to: View) => <a href="#app-shell" onClick={(e) => { e.preventDefault(); setView(to) }} />
   const item = (page: View["page"], title: string, icon: typeof Gauge, count?: number) => ({ title, icon, count, active: view.page === page, link: link({ page }) })
   const title = { overview: "Overview", stations: "Stations", members: "Members", settings: "Settings" }[view.page]
-  const crumbs: Crumb[] = [{ label: org.name, link: link({ page: "overview" }) }, { label: title, link: link({ page: view.page }) }, ...(station ? [{ label: station.name }] : [])]
+  const crumbs: Crumb[] = [{ label: title, link: link({ page: view.page }) }, ...(station ? [{ label: station.name }] : [])]
   const attention = stations.filter((s) => s.status !== "Running").length
 
   const table = (
@@ -83,10 +83,9 @@ export function AppShellPage() {
             account={{ name: "Ari Pratama", email: "ari@staff.example", badge: "Platform owner", items: [{ title: "Account security", icon: Lock, link: <a href="#app-shell" /> }], onSignOut: () => toast.info("The app signs out here") }}
             scope={<ScopeSelector label="organization" items={ORGS} current={org} onSelect={(id) => { setOrgId(id); setView((v) => ({ page: v.page })) }} />}
             nav={[
-              { name: "Operations", label: "Operations", items: [item("overview", "Overview", Gauge), item("stations", "Stations", MapPin, attention)] },
-              { name: "Administration", label: "Administration", items: [item("members", "Members", Users), item("settings", "Settings", Settings)] },
-              { name: "More", bottom: true, items: [{ title: "My apps", icon: LayoutGrid, link: <a href="#app-shell" onClick={(e) => { e.preventDefault(); toast.info("My apps opens here") }} /> }] },
-            ]}>
+              { name: "Organization", items: [item("overview", "Overview", Gauge), item("stations", "Stations", MapPin, attention), item("members", "Members", Users)] },
+              { name: "More", bottom: true, items: [item("settings", "Settings", Settings)] },
+            ]} footer="2026.1223.0242">
             {view.page === "overview" && <>
               <PageHeader title="Overview" description={`${app.title} for ${org.name}`} actions={<Button size="sm" onClick={() => toast.info("The add station form opens here")}>Add station</Button>} />
               {facts([["Stations", String(stations.length)], ["Attention", String(attention)], ["Stored", `${stations.reduce((n, s) => n + s.litres, 0).toLocaleString("en-US")} L`], ["Members", String(members.length)]])}
@@ -123,11 +122,11 @@ export function AppShellPage() {
             <TableHeader><TableRow><TableHead className="w-44">Slot</TableHead><TableHead>Holds</TableHead><TableHead>Keep out</TableHead></TableRow></TableHeader>
             <TableBody>
               {[
-                ["App bar, left", "App selector, then the breadcrumb", "Organization switcher, page actions"],
+                ["App bar, left", "App, then organization, then the breadcrumb", "Page actions"],
                 ["App bar, right", "Search, theme, account", "Navigation, counts, approvals"],
-                ["Sidebar, top", "Scope selector: the organization the pages below it are about", "App name or logo"],
-                ["Sidebar", "This app's pages. Labelled groups fold; only the one you are in is open. A count when something waits", "Links to other apps, everything at once"],
-                ["Sidebar of a separate area", "\"Back to app\" first, then only that area's pages, as in Developer", "The main sidebar's pages"],
+                ["Sidebar", "The organization's pages, the same list on every one of them. A count when something waits", "Links to other apps, folding groups, related pages that could be tabs"],
+                ["Separate area", "What is not about one organization, such as Platform settings: \"Back to app\" first, then only its pages, and no organization in the bar", "The organization's pages"],
+                ["Sidebar, foot", "The way into a separate area; below it, the collapse button and the app's version", "Account pages"],
                 ["Page header", "Title, one line of context, the page's actions", "A second breadcrumb"],
               ].map(([slot, holds, out]) => <TableRow key={slot}><TableCell className="font-medium">{slot}</TableCell><TableCell className="whitespace-normal">{holds}</TableCell><TableCell className="whitespace-normal text-muted-foreground">{out}</TableCell></TableRow>)}
             </TableBody>
@@ -147,13 +146,14 @@ export function AppShellPage() {
 <AppShell
   app={{ id: "nexus", title: "Nexus" }}
   apps={apps}
-  crumbs={[{ label: org.name, link: <Link to="/" /> }, { label: "Stations" }]}
+  crumbs={[{ label: "Stations" }]}
   onSearch={openPalette}
   account={{ name, email, onSignOut }}
   scope={<ScopeSelector label="organization" items={orgs} current={org} onSelect={setOrgId} />}
   nav={[{ name: "Organization", items: [
     { title: "Stations", icon: MapPin, link: <Link to="/stations" />, active: true, count: 3 },
-  ] }]}>
+  ] }]}
+  footer={version}>
   <Outlet />
 </AppShell>`}</pre>
         </Panel>

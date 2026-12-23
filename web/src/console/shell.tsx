@@ -4,13 +4,14 @@ import { Link, Navigate, Outlet, useNavigate, useParams, useLocation, type LinkP
 import { useAtomValue } from "@effect/atom-react"
 import { useQuery } from "@tanstack/react-query"
 import { AsyncResult, Atom } from "effect/reactivity"
-import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, Check, FileCode2, Fingerprint, Gauge, History, KeyRound, LayoutGrid, Lock, MonitorSmartphone, Palette, Plug, ScrollText, Search, Settings, ShieldHalf, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
+import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, Check, FileCode2, Fingerprint, Gauge, History, KeyRound, LayoutGrid, Lock, MonitorSmartphone, Palette, Plug, ScrollText, ServerCog, Settings, ShieldHalf, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
 import { AppShell, ScopeSelector, type Crumb, type NavGroup, type ShellAccount, type ShellApp } from "@noovoleum/ui"
 import { Skeleton } from "@/components/ui/skeleton"
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
 import { meAtom, myAppsAtom } from "./data"
 import { directoryDetailQuery } from "./directory-data"
 import type { Me as MeSchema } from "../../../shared/api.ts"
+import type { SystemSection } from "./pages/system"
 
 type Me = typeof MeSchema.Type
 type Org = Me["orgs"][number]
@@ -55,8 +56,9 @@ export function Shell() {
 
 // ---- navigation: the sidebar, the breadcrumb and ⌘K all read this ----
 
-/** `at` is the entry's path; it stays current on the pages below it. `keywords` are extra words ⌘K finds it by. */
-type Entry = { title: string; icon: LucideIcon; at: string; link: LinkProps; show: boolean; exact?: boolean; keywords?: string[] }
+/** `at` is the entry's path; it stays current on the pages below it. `keywords` are extra words ⌘K finds it by.
+ *  Entries with the same `section` are one sidebar item, named after the first one shown, and tabs on the page. */
+type Entry = { section?: string; title: string; icon: LucideIcon; at: string; link: LinkProps; show: boolean; exact?: boolean; keywords?: string[] }
 
 // Single sign-on: a member holding a connection capability, or platform staff who can read organizations (SSO §5).
 // ponytail: visibility, like the page's own gating, reads this member's own org entry only — an ancestor's
@@ -64,28 +66,31 @@ type Entry = { title: string; icon: LucideIcon; at: string; link: LinkProps; sho
 const canSeeSso = (me: Me, org: Org) => !!me.orgRead || org.permissions.some((p) => p === "sso:connection:read" || p === "sso:connection:manage")
 
 function orgEntries(me: Me, org: Org): Entry[] {
-  const page = (id: string, title: string, icon: LucideIcon, show = true): Entry =>
-    ({ title, icon, show, keywords: [id], at: `/orgs/${org.id}/${id}`, link: { to: `/orgs/$orgId/${id}` as "/orgs/$orgId/overview", params: { orgId: org.id } } })
+  const page = (id: string, title: string, icon: LucideIcon, show = true, section?: string): Entry =>
+    ({ title, icon, show, section, keywords: [id], at: `/orgs/${org.id}/${id}`, link: { to: `/orgs/$orgId/${id}` as "/orgs/$orgId/overview", params: { orgId: org.id } } })
   return [
     page("overview", "Overview", Gauge),
     page("members", "Members", Users),
-    page("roles", "Roles", KeyRound),
-    page("ceiling", "Allowed permissions", ShieldHalf),
+    page("roles", "Roles", KeyRound, true, "roles"),
+    page("ceiling", "Allowed permissions", ShieldHalf, true, "roles"),
     page("sso", "Single sign-on", Fingerprint, canSeeSso(me, org)),
     page("audit", "Audit log", History, canReadOrgAudit(me, org)),
   ]
 }
 
-const operationsEntries = (me: Me): Entry[] => [
-  { title: "Users", icon: UserRound, at: "/system/users", link: { to: "/system/users" }, show: !!me.userRead },
-  { title: "Organizations", icon: Building2, at: "/system/organizations", link: { to: "/system/organizations" }, show: !!(me.orgRead || me.orgManage) },
-  { title: "Platform staff", icon: UserCog, at: "/system/staff", link: { to: "/system/staff" }, show: !!me.platformRead },
-  { title: "Approvals", icon: Check, at: "/approvals", link: { to: "/approvals" }, show: canSeeApprovals(me) },
-  { title: "Sessions", icon: MonitorSmartphone, at: "/system/sessions", link: { to: "/system/sessions" }, show: !!me.sessionRead },
+/** Everything about the platform as a whole, never one organization. An area of its own, opened from the foot of the sidebar. */
+const platformEntries = (me: Me): Entry[] => [
+  { title: "Users", section: "users", icon: UserRound, at: "/system/users", link: { to: "/system/users" }, show: !!me.userRead },
+  { title: "Platform staff", section: "users", icon: UserCog, at: "/system/staff", link: { to: "/system/staff" }, show: !!me.platformRead },
+  { title: "Approvals", section: "users", icon: Check, at: "/approvals", link: { to: "/approvals" }, show: canSeeApprovals(me) },
+  { title: "Sessions", section: "users", icon: MonitorSmartphone, at: "/system/sessions", link: { to: "/system/sessions" }, show: !!me.sessionRead },
+  { title: "Organizations", icon: Building2, at: "/system/organizations", link: { to: "/system/organizations" }, show: !!me.orgRead },
   { title: "Applications", icon: AppWindow, at: "/applications", link: { to: me.appRead ? "/applications" : "/applications/register", search: { q: "" } }, show: !!(me.appRead || me.appManage) },
-  { title: "System audit log", icon: ScrollText, at: "/audit", link: { to: "/audit" }, show: !!me.auditRead },
-  { title: "System settings", icon: Settings, at: "/system/settings", link: { to: "/system/settings", search: { section: undefined } }, show: !!(me.settingsRead || me.systemRead || me.platformRead), keywords: ["overview", "security", "signing keys"] },
+  { title: "Audit log", icon: ScrollText, at: "/audit", link: { to: "/audit" }, show: !!me.auditRead, keywords: ["system"] },
+  { title: "General", icon: Settings, at: "/system/settings", link: { to: "/system/settings", search: { section: undefined } }, show: !!(me.settingsRead || me.systemRead || me.platformRead), keywords: ["system settings", "overview", "security", "signing keys"] },
 ]
+const PLATFORM = "Platform settings"
+const isPlatform = (pathname: string) => /^\/(system|applications|approvals|audit)(\/|$)/.test(pathname)
 
 /** The Developer pages. They have a sidebar of their own (`developerNav`); the console's only links to the first. */
 export const developerEntries = (me: Me | undefined): Entry[] => [
@@ -104,26 +109,68 @@ const personalEntries: Entry[] = [
 export const isAt = (e: Entry, pathname: string) => pathname === e.at || (!e.exact && pathname.startsWith(`${e.at}/`))
 // The router marks a link current on every page below its target; the shell decides that itself.
 export const linkTo = (link: LinkProps) => <Link {...link} activeOptions={{ exact: true }} />
+/** What this person can see, with the entries of one section together. */
+const sections = (entries: Entry[]) => {
+  const all: Entry[][] = []
+  for (const e of entries) if (e.show) {
+    const same = e.section && all.find((s) => s[0]!.section === e.section)
+    if (same) same.push(e)
+    else all.push([e])
+  }
+  return all
+}
 const toNav = (entries: Entry[], pathname: string): NavGroup["items"] =>
-  entries.filter((e) => e.show).map((e) => ({ title: e.title, icon: e.icon, active: isAt(e, pathname), link: linkTo(e.link) }))
+  sections(entries).map((s) => ({ title: s[0]!.title, icon: s[0]!.icon, active: s.some((e) => isAt(e, pathname)), link: linkTo(s[0]!.link) }))
 
-/** Whether this person can open `pathname`, a page at or below the entry. Registering is all of Applications that managing allows without reading. */
+export const tabLink = "-mb-px inline-flex min-h-11 shrink-0 items-center border-b-2 border-transparent text-sm text-muted-foreground hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:font-semibold aria-[current=page]:text-foreground"
+/** The other pages of this section, on each of its own pages but not on a record below one. */
+function SectionTabs({ entries, pathname }: { entries: Entry[]; pathname: string }) {
+  const tabs = sections(entries).find((s) => s.length > 1 && s.some((e) => e.at === pathname))
+  return tabs && (
+    <nav aria-label={`${tabs[0]!.title} pages`} className="flex gap-6 overflow-x-auto border-b">
+      {tabs.map((e) => <Link key={e.at} {...e.link} activeOptions={{ exact: true }} className={tabLink}>{e.title}</Link>)}
+    </nav>
+  )
+}
+
+/** Whether this person can open `pathname`, a page at or below the entry. Registering an application takes managing, the rest of Applications reading. */
 const canOpen = (me: Me, e: Entry, pathname: string) =>
-  e.show && isAt(e, pathname) && (e.at !== "/applications" || !!me.appRead || pathname === "/applications/register")
+  e.show && isAt(e, pathname) && (e.at !== "/applications" || !!(pathname === "/applications/register" ? me.appManage : me.appRead))
+/** The same for the sections of General, which share one address. */
+export const canOpenSection = (me: Me, section: SystemSection) =>
+  !!(section === "overview" ? me.platformRead : section === "security" ? me.settingsRead : me.systemRead)
 
-// The console page a Developer page was opened from, and who had it open. In memory only.
-let left: { userId: string; pathname: string; link: LinkProps } | undefined
+// Where "Back to app" returns to, and who was there: `any` from Developer, `app` from the platform area. In memory only.
+type Place = { userId: string; pathname: string; link: LinkProps }
+const left: { any?: Place; app?: Place } = {}
 /** Back there if this person can still open it: access may be gone, or somebody else signed in. Otherwise My apps. */
-function backLink(me: Me | undefined): LinkProps {
-  if (!me || left?.userId !== me.user.id) return { to: "/" }
-  const { pathname, link } = left
+function backLink(me: Me | undefined, from: Place | undefined): LinkProps {
+  if (!me || from?.userId !== me.user.id) return { to: "/" }
+  const { pathname, link } = from
   const orgId = /^\/orgs\/([^/]+)/.exec(pathname)?.[1]
   const org = me.orgs.find((o) => o.id === orgId) ?? (orgId && me.orgRead ? outsideOrg(orgId) : undefined)
-  const entries = [...personalEntries, ...operationsEntries(me), ...(org ? orgEntries(me, org) : [])]
-  return entries.some((e) => canOpen(me, e, pathname)) ? link : { to: "/" }
+  const entries = [...personalEntries, ...platformEntries(me), ...(org ? orgEntries(me, org) : [])]
+  if (!entries.some((e) => canOpen(me, e, pathname))) return { to: "/" }
+  const { section } = link.search as { section?: SystemSection }
+  return pathname === "/system/settings" && section && !canOpenSection(me, section) ? { to: "/system/settings", search: { section: undefined } } : link
 }
+
+// When this build's commit was made, in UTC: each deploy reads differently. The commit itself is for platform staff only,
+// on the page this links them to; the bundle is public, so it never carries it.
+const created = new Date(import.meta.env.VITE_CREATED ?? "")
+const built = Number.isNaN(created.getTime()) ? undefined : created
+const VERSION = built ? built.toISOString().replace(/^(\d+)-(\d+)-(\d+)T(\d+):(\d+).*/, "$1.$2$3.$4$5") : "Development build"
+export function Version({ me }: { me?: Me }) {
+  const title = built && `Built from the code of ${built.toLocaleString()}`
+  return me?.systemRead
+    ? <Link to="/system/settings" search={{ section: "keys" }} title={title} className="rounded-sm outline-none hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:inline-flex pointer-coarse:min-h-11 pointer-coarse:items-center">{VERSION}</Link>
+    : <span title={title}>{VERSION}</span>
+}
+
+const backNav = (me: Me | undefined, from: Place | undefined): NavGroup =>
+  ({ name: "Console", items: [{ title: "Back to app", icon: ArrowLeft, link: linkTo(backLink(me, from)) }] })
 export const developerNav = (me: Me | undefined, pathname: string): NavGroup[] => [
-  { name: "Console", items: [{ title: "Back to app", icon: ArrowLeft, link: linkTo(backLink(me)) }] },
+  backNav(me, left.any),
   { name: "Developer", items: toNav(developerEntries(me), pathname) },
 ]
 export const AUTH_APP: Omit<ShellApp, "href"> = { id: "auth", title: "Auth", description: "Organizations and access" }
@@ -136,7 +183,10 @@ export function useShellApps(me: Me | undefined): ShellApp[] {
 }
 export const accountOf = (me: Me): ShellAccount => ({
   name: me.user.name, email: me.user.email, badge: staffLabel(me) ?? undefined,
-  items: [{ title: "Account security", icon: Lock, link: <Link to="/account/security" /> }],
+  items: [
+    { title: "Account security", icon: Lock, link: <Link to="/account/security" /> },
+    { title: "Developer", icon: Boxes, link: <Link to="/dev" /> },
+  ],
   onSignOut: async () => {
     await fetch("/api/auth/sign-out", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })
     location.href = "/sign-in"
@@ -155,7 +205,9 @@ function Frame() {
   React.useEffect(() => { if (inUrl && member && org) remember(me.user.id, org.id) }, [inUrl, member, org, me.user.id])
   React.useEffect(() => {
     // The address is already /dev while this frame is on its way out.
-    if (!/^\/dev(\/|$)/.test(pathname)) left = { userId: me.user.id, pathname, link: { to: pathname, search, hash } as LinkProps }
+    if (/^\/dev(\/|$)/.test(pathname)) return
+    left.any = { userId: me.user.id, pathname, link: { to: pathname, search, hash } as LinkProps }
+    if (!isPlatform(pathname)) left.app = left.any
   }, [me.user.id, pathname, search, hash])
 
   // A directory record, or an organization this operator is not a member of: the name comes from the directory.
@@ -170,24 +222,30 @@ function Frame() {
   const orgName = outside ? recordName : org?.name
 
   const inOrg = org ? orgEntries(me, org) : []
-  const operations = operationsEntries(me)
+  const inPlatform = platformEntries(me)
+  const platformHome = inPlatform.find((e) => e.show)
+  const platform = isPlatform(pathname)
 
-  // Where you are. The step with a tooltip says what an action on this page affects.
+  // Where you are, after the app and the organization, which have their own selectors in the bar.
+  const sectionStep = (entries: Entry[], page: Entry): Crumb[] => {
+    const first = sections(entries).find((s) => s.includes(page))?.[0]
+    return first && first !== page ? [{ label: first.title, link: linkTo(first.link) }] : []
+  }
   const trail = (): Crumb[] => {
     const orgPage = inUrl ? inOrg.find((e) => isAt(e, pathname)) : undefined
-    if (orgPage) return [{ label: orgName!, title: member || named ? `Organization · ${orgName}` : "Organization", link: orgPage === inOrg[0] ? undefined : linkTo(inOrg[0]!.link) }, { label: orgPage.title }]
+    if (orgPage) return [...sectionStep(inOrg, orgPage), { label: orgPage.title }]
     const own = personalEntries.find((e) => isAt(e, pathname))
     if (own) return [{ label: own.title }]
-    const page = operations.find((e) => isAt(e, pathname))
+    const page = inPlatform.find((e) => isAt(e, pathname))
     if (!page) return []
     const client = /^\/applications\/clients\/([^/]+)/.exec(pathname)?.[1]
     const leaf = client ? decodeURIComponent(client) : pathname === "/applications/register" ? "Register" : record ? recordName : undefined
-    const oneOrg = !!record && kind === "orgs"
     return [
-      { label: "Operations", title: oneOrg ? undefined : "System · all organizations" },
+      { label: PLATFORM, link: platformHome && linkTo(platformHome.link) },
+      ...sectionStep(inPlatform, page),
       // Back to the list keeps the search it was opened from. No link to a list this person cannot read.
       { label: page.title, link: canOpen(me, page, page.at) ? linkTo(page.at === "/applications" ? { to: "/applications", search: { q } } : page.link) : undefined },
-      ...(leaf ? [{ label: leaf, title: oneOrg ? (named ? `Organization · ${leaf}` : "Organization") : undefined }] : []),
+      ...(leaf ? [{ label: leaf }] : []),
     ]
   }
 
@@ -206,19 +264,17 @@ function Frame() {
     <>
       <AppShell app={AUTH_APP} apps={apps} appsFooter={<Link to="/">All my apps</Link>}
         crumbs={trail()} onSearch={find} account={accountOf(me)}
-        scope={(me.orgs.length > 0 || me.orgRead) && (
+        scope={!platform && (me.orgs.length > 0 || (inUrl && me.orgRead)) && (
           <ScopeSelector label="organization" onSelect={selectOrg}
             items={me.orgs.map((o) => ({ id: o.id, name: o.name, detail: role(o), keywords: [o.slug] }))}
-            current={org && { id: org.id, name: orgName!, detail: !member ? (me.orgRead ? "Operator view" : "Not a member") : record ? "Your organization" : role(org) }}
-            actions={me.orgRead ? [{ title: "Browse all organizations…", icon: Search, onSelect: () => void navigate({ to: "/system/organizations" }) }] : []} />
+            current={org && { id: org.id, name: orgName!, detail: member ? role(org) : me.orgRead ? "Operator view" : "Not a member" }} />
         )}
-        nav={[
-          // Nothing to fold for someone who only has their organization's pages.
-          { name: "Organization", label: operations.some((e) => e.show) ? "Organization" : undefined, items: toNav(inOrg, pathname) },
-          { name: "Operations", label: "Operations", items: toNav(operations, pathname) },
-          // Account security is in the account menu.
-          { name: "More", bottom: true, items: [...toNav(personalEntries.slice(0, 1), pathname), { title: "Developer", icon: Boxes, link: linkTo({ to: "/dev" }) }] },
-        ]}>
+        // My apps is in the app selector; Account security and Developer are in the account menu.
+        nav={platform ? [backNav(me, left.app), { name: PLATFORM, items: toNav(inPlatform, pathname) }] : [
+          { name: "Organization", items: toNav(inOrg, pathname) },
+          { name: "Platform", bottom: true, items: platformHome ? [{ title: PLATFORM, icon: ServerCog, link: linkTo(platformHome.link) }] : [] },
+        ]} footer={<Version me={me} />}>
+        <SectionTabs entries={platform ? inPlatform : inOrg} pathname={pathname} />
         <Outlet />
       </AppShell>
       <Jump open={finding} onOpenChange={setFinding} />
@@ -233,7 +289,7 @@ export function Jump({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
     { key: "personal", heading: "Personal", entries: personalEntries },
     ...me.orgs.map((o) => ({ key: o.id, heading: o.name, orgId: o.id, entries: orgEntries(me, o) })),
     { key: "developer", heading: "Developer", entries: developerEntries(me) },
-    { key: "operations", heading: "Operations", entries: operationsEntries(me) },
+    { key: "platform", heading: PLATFORM, entries: platformEntries(me) },
   ]
   return (
     <CommandDialog open={open} onOpenChange={onOpenChange}>
@@ -263,7 +319,7 @@ function ShellSkeleton() {
     <div className="flex min-h-dvh flex-col">
       <div className="h-12 border-b" />
       <div className="flex flex-1">
-        <div className="hidden w-56 border-r bg-sidebar p-2 md:block"><Skeleton className="h-10 w-full" /></div>
+        <div className="hidden w-56 border-r bg-sidebar md:block" />
         <div className="mx-auto w-full max-w-[75rem] space-y-4 px-4 py-5 md:px-8 md:py-7"><Skeleton className="h-8 w-64" /><Skeleton className="h-40 w-full" /></div>
       </div>
     </div>

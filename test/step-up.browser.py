@@ -6,6 +6,7 @@ mailed to that same session.
 Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark, of both methods and of the enrolment."""
 import json
 import os
+import re
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -275,7 +276,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     page.get_by_role("button", name="Send code", exact=True).click()
                 assert (request.value.method, request.value.post_data_json) == ("POST", {"purpose": "enroll"})
                 # No message of its own: the only role=alert on the page is the code field's empty live region.
-                assert not [t for t in page.get_by_role("alert").all_inner_texts() if t.strip()]
+                expect(page.get_by_role("alert").filter(has_text=re.compile(r"\S"))).to_have_count(0)
                 expect(page.get_by_text(f"We emailed a 6-digit code to {EMAIL}. It expires in 5 minutes; three wrong tries", exact=False)).to_be_visible()
                 expect(page.get_by_text("Resend code in 0:", exact=False)).to_be_visible()
                 shot("account-security-enrol-sent")
@@ -296,7 +297,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("status").filter(has_text=restarted)).to_be_visible()
                 expect(key).to_have_value("NOT-A-CREDENTIAL")
                 assert enables[-2:] == [({}, ENROL_CODE), ({}, ENROL_CODE)], enables
-                assert not [t for t in page.get_by_role("alert").all_inner_texts() if t.strip()]
+                expect(page.get_by_role("alert").filter(has_text=re.compile(r"\S"))).to_have_count(0)
                 shot("account-security-setup-restarted")
                 # The same at the confirming step: the stale setup goes, and the first step runs again with the code it kept.
                 state["verify"] = [problem("enrollment_changed", 409)]

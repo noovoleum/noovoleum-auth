@@ -165,8 +165,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=design)
             page.get_by_role("button", name="Warden Field operations").click()
             expect(page.get_by_text("Noovoleum apps", exact=True)).to_be_hidden()
             expect(page.get_by_role("button", name="Switch app (current: Warden)", exact=True)).to_be_visible()
-            if width < 768:
-                page.get_by_role("button", name="Toggle sidebar", exact=True).click()
             page.get_by_role("button", name="Switch organization", exact=False).click()
             page.get_by_role("option", name="Nusantara admin", exact=True).click()
             expect(page.get_by_text("Warden for Nusantara", exact=True)).to_be_visible()
