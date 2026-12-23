@@ -360,7 +360,8 @@ test("hashed web assets are immutable at the edge; the SPA shell stays revalidat
   expect((await req(host, "/assets/missing.js", { headers: { accept: "*/*" } })).status).toBe(404)
   const shell = await req(host, "/sign-in", { headers: { accept: "text/html" } })
   expect(shell.status).toBe(200)
-  expect(shell.headers.get("cache-control")).toBe("no-cache")
+  // The shell (and anything the security layer tightens it to) must always revalidate, never be immutable.
+  expect(shell.headers.get("cache-control")).toMatch(/^no-(cache|store)\b/)
 })
 
 test("first-owner bootstrap in the browser is atomic and grants real platform access", async () => {
