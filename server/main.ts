@@ -26,6 +26,7 @@ import { startRegistryRefresh } from "./registry.ts"
 import { startOutboxWorker } from "./outbox.ts"
 import { trySamlLinkAcs } from "./sso.ts"
 import { startDetectionWorker } from "./detections.ts"
+import { RedactedQuery, SpanNames, Telemetry } from "./telemetry.ts"
 import { startElevationWorker } from "./elevation-requests.ts"
 import { createHash } from "node:crypto"
 import { bootstrapEmail, checkOwnerInvite, createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
@@ -769,6 +770,8 @@ const ApiRoutes = HttpApiBuilder.layer(Api, { openapiPath: "/v1/openapi.json" })
 
 const Static = HttpStaticServer.layer({ root: webRoot, spa: true, index: "index.html", cacheControl: "no-cache" })
 
+// The server adapter wraps every request in HttpMiddleware.tracer (W3C traceparent honoured, 5xx marks the span Error, http.* semantic
+// attributes; the router adds http.route), so nothing is added here; the span names come from Servers below.
 const Main = HttpRouter.serve(Layer.mergeAll(ApiRoutes, Extra, Static, Security, Problems)).pipe(
   Layer.provide(NodeHttpServer.layer(createServer, { port: Number(env.PORT ?? 3998) })),
 )
@@ -804,4 +807,5 @@ const boot = Effect.promise(async () => {
   startElevationWorker()
 })
 
-boot.pipe(Effect.andThen(Layer.launch(bootstrapEmail || setupPort === 0 ? Main : Layer.merge(Main, PrivateSetup))), NodeRuntime.runMain)
+const Servers = bootstrapEmail || setupPort === 0 ? Main : Layer.merge(Main, PrivateSetup)
+boot.pipe(Effect.andThen(Layer.launch(Layer.provide(Servers, Layer.mergeAll(Telemetry, RedactedQuery, SpanNames)))), NodeRuntime.runMain)

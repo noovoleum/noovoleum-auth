@@ -10898,12 +10898,15 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
       expect(request.headers.authorization).toBe("Bearer fixture")
       const records = recordsOf(request)
       expect(records).toHaveLength(2)
+      // One service with this pod's stdout logs (Maple derives the Deployment name for them) and with its traces.
+      expect(Object.fromEntries((request.body.resourceLogs[0].resource.attributes as any[]).map((a) => [a.key, a.value]))["service.name"]).toEqual({ stringValue: "noovoleum-auth-auth" })
       for (const [i, row] of rows.filter((r) => r.class === "audit").entries()) {
         const record = records[i]!
         const attributes = attributesOf(record)
         expect(attributes.seq).toEqual({ intValue: row.seq })
         expect(attributes.epoch).toEqual({ stringValue: "1" })
         expect(attributes.event_id).toEqual({ stringValue: row.event_id })
+        expect(attributes.audit).toEqual({ boolValue: true }) // Maple's D5 retention keeps an INFO record only under an audit clause
         expect(BigInt(record.timeUnixNano)).toBe(BigInt(new Date(row.at).getTime()) * 1_000_000n)
         expect(record.body.stringValue).toContain(row.event_id)
       }
@@ -15713,4 +15716,80 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
     }
   }, 120_000)
+})
+
+describe("maple wiring: OTLP traces from the shipping runtime reach the collector as Maple reads them", () => {
+  test("Server spans carry the Deployment service name, http.* attributes, propagated parents and route-shaped names", async () => {
+    const requests: Array<{ path: string; contentType: string; body: any }> = []
+    const collector = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+      const raw = await req.text()
+      requests.push({ path: new URL(req.url).pathname, contentType: req.headers.get("content-type") ?? "", body: raw ? JSON.parse(raw) : null })
+      return Response.json({})
+    } })
+    const collectorUrl = `http://127.0.0.1:${(collector as any).port}`
+    const otelPort = await freePort()
+    const traceId = randomBytes(16).toString("hex"), parentId = randomBytes(8).toString("hex"), querySecret = randomBytes(8).toString("hex")
+    let traced: ReturnType<typeof Bun.spawn> | undefined
+    try {
+      // The deployed runtime, configured exactly as the chart configures it; the export interval is shortened only for the proof.
+      traced = spawnServer([NODE, "dist/server/server/main.js"], { ...env, PORT: String(otelPort), DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", SETUP_PORT: "0",
+        OTEL_EXPORTER_OTLP_ENDPOINT: collectorUrl, OTEL_TRACES_EXPORTER: "otlp", OTEL_BSP_SCHEDULE_DELAY: "500", SOURCE_SHA: "proof-sha" },
+        Bun.file(`${PROOF_TMP}/noov-proofs-otel-${otelPort}.log`))
+      const base = `http://127.0.0.1:${otelPort}`
+      await waitHealthy(base, "traced server", traced, { every: 250 })
+      expect((await fetch(`${base}/v1/me`, { headers: json(0) })).status).toBe(401)
+      expect((await fetch(`${base}/v1/orgs/${randomUUID()}`)).status).toBe(401)
+      expect((await fetch(`${base}/healthz?token=${querySecret}&state=s1&client_id=c1&=emptyValue9`)).status).toBe(200)
+      expect((await fetch(`${base}/api/auth/.well-known/openid-configuration`, { headers: { host: new URL(ORIGIN).host } })).status).toBe(200)
+      expect((await fetch(`${base}/healthz`, { headers: { traceparent: `00-${traceId}-${parentId}-01` } })).status).toBe(200)
+
+      const spansOf = () => requests.flatMap((r) => ((r.body?.resourceSpans ?? []) as any[]).flatMap((rs) => ((rs.scopeSpans ?? []) as any[]).flatMap((ss) => ss.spans as any[])))
+      let spans: any[] = []
+      for (let i = 0; i < 100 && !spansOf().some((s) => s.traceId === traceId); i++) await Bun.sleep(100)
+      spans = spansOf()
+      const attrs = (span: any) => Object.fromEntries((span.attributes ?? []).map((a: any) => [a.key, a.value]))
+      const named = (name: string) => spans.filter((s) => s.name === name)
+
+      // The wire: traces only (no logs or metrics signal), OTLP/JSON, to the per-signal path the collector serves.
+      expect(requests.length).toBeGreaterThan(0)
+      expect(requests.every((r) => r.path === "/v1/traces" && r.contentType.includes("application/json"))).toBe(true)
+      const resource = Object.fromEntries((requests[0]!.body.resourceSpans[0].resource.attributes as any[]).map((a: any) => [a.key, a.value]))
+      expect(resource["service.name"]).toEqual({ stringValue: "noovoleum-auth-auth" })
+      expect(resource["service.version"]).toEqual({ stringValue: "proof-sha" })
+
+      // Server spans (kind 2): semantic-convention attributes, Unset status for a 2xx and a 4xx (only 5xx is an Error), the router's route.
+      const health = named("GET /healthz")
+      expect(health.length).toBeGreaterThan(0)
+      for (const span of health) {
+        expect(span.kind).toBe(2)
+        expect(attrs(span)["http.request.method"]).toEqual({ stringValue: "GET" })
+        expect(attrs(span)["url.path"]).toEqual({ stringValue: "/healthz" })
+        expect(attrs(span)["http.response.status_code"]).toEqual({ intValue: 200 })
+        expect(span.status.code).toBe(0)
+      }
+      const me = named("GET /v1/me")
+      expect(me).toHaveLength(1)
+      expect([attrs(me[0]!)["http.response.status_code"], me[0]!.status.code]).toEqual([{ intValue: 401 }, 0])
+      const org = named("GET /v1/orgs/:id")
+      expect(org).toHaveLength(1)
+      expect(attrs(org[0]!)["http.route"]).toEqual({ stringValue: "/v1/orgs/:id" })
+
+      // Query values never leave the process (the IdP carries authorization codes, states and verification tokens there), not even
+      // under an empty parameter name.
+      const queried = named("GET /healthz").find((span) => attrs(span)["url.query"] !== undefined)!
+      expect(attrs(queried)["url.query"]).toEqual({ stringValue: "token=REDACTED&state=REDACTED&client_id=REDACTED&=REDACTED" })
+      expect(attrs(queried)["url.full"]).toEqual({ stringValue: expect.stringMatching(/\/healthz\?token=REDACTED&state=REDACTED&client_id=REDACTED&=REDACTED$/) })
+      expect(JSON.stringify(requests)).not.toContain(querySecret)
+      expect(JSON.stringify(requests)).not.toContain("emptyValue9")
+
+      // Static hyphenated route words are not ids: the metadata routes stay distinct operations.
+      expect(named("GET /api/auth/.well-known/openid-configuration")).toHaveLength(1)
+
+      // An inbound traceparent parents the server span, so a caller's trace continues into this service.
+      expect(named("GET /healthz").find((s) => s.traceId === traceId)?.parentSpanId).toBe(parentId)
+    } finally {
+      await stopServer(traced)
+      collector.stop(true)
+    }
+  }, 60_000)
 })
