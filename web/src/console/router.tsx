@@ -7,7 +7,7 @@ import { Shell } from "./shell"
 import { Directory, DirectoryDetail, MyApps } from "./pages/access"
 import { AccountSecurity } from "./pages/account-security"
 import { Overview } from "./pages/overview"
-import { Members } from "./pages/members"
+import { MemberRoles, Members } from "./pages/members"
 import { Roles } from "./pages/roles"
 import { CeilingPage } from "./pages/ceiling"
 import { SsoPage } from "./pages/sso"
@@ -39,6 +39,8 @@ const overview = createRoute({ getParentRoute: () => org, path: "/overview", com
 const members = createRoute({ getParentRoute: () => org, path: "/members", component: orgPage(Members) })
 const roles = createRoute({ getParentRoute: () => org, path: "/roles", component: orgPage(Roles) })
 const ceiling = createRoute({ getParentRoute: () => org, path: "/ceiling", component: orgPage(CeilingPage) })
+const memberRoles = createRoute({ getParentRoute: () => org, path: "/members/$memberId",
+  component: () => { const { orgId, memberId } = memberRoles.useParams(); return <MemberRoles key={`${orgId}/${memberId}`} orgId={orgId} memberId={memberId} /> } })
 const sso = createRoute({ getParentRoute: () => org, path: "/sso", component: orgPage(SsoPage) })
 const orgAudit = createRoute({ getParentRoute: () => org, path: "/audit", component: orgPage(OrgAuditPage) })
 const appSearch = (search: Record<string, unknown>) => ({ q: typeof search.q === "string" ? search.q.slice(0, 100) : "" })
@@ -86,7 +88,7 @@ const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integr
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, org.addChildren([orgIndex, overview, members, roles, ceiling, sso, orgAudit]), applications, register, client, oauth, redirects, permissions, agents, users, user, organizations, organization, staff, approvals, sessions, systemOverview, systemSettings, system, apps, audit])]),
+  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, org.addChildren([orgIndex, overview, members, memberRoles, roles, ceiling, sso, orgAudit]), applications, register, client, oauth, redirects, permissions, agents, users, user, organizations, organization, staff, approvals, sessions, systemOverview, systemSettings, system, apps, audit])]),
   defaultPreload: "intent",
 })
 

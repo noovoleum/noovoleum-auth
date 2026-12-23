@@ -7983,7 +7983,6 @@ describe("F1B org members", () => {
     const soloMember = await memberId(solo, aId)
     for (const [path, body] of [
       ["remove-member", { organizationId: solo, memberIdOrEmail: soloMember }],
-      ["update-member-role", { organizationId: solo, memberId: soloMember, role: "member" }],
       ["leave", { organizationId: solo }],
     ] as const) {
       const refused = await native(a, path, body)
@@ -7991,6 +7990,9 @@ describe("F1B org members", () => {
       expect((await refused.json()).code).toBe("last_owner")
       expect(await memberId(solo, aId)).toBe(soloMember)
     }
+
+    expect((await native(a, "update-member-role", { organizationId: solo, memberId: soloMember, role: "member" })).status).toBe(403) // nobody changes their own role
+    expect(await ownerCount(solo)).toBe(1)
 
     await cli("member", soloSlug, devi, "member")
     const tx = await db.connect()
@@ -8010,8 +8012,10 @@ describe("F1B org members", () => {
     const engineRemove = req(host, `/v1/engine/orgs/${dual}/members/${dualA}`, { jar: b, method: "DELETE", headers: { origin: ORIGIN } })
     const nativeRemove = native(a, "remove-member", { organizationId: dual, memberIdOrEmail: dualB })
     const [engineResult, nativeResult] = await Promise.all([engineRemove, nativeRemove])
-    const statuses = [engineResult.status, nativeResult.status].sort()
-    expect(statuses).toEqual([200, 409])
+    const [won, lost] = [engineResult.status, nativeResult.status].sort()
+    expect(won).toBe(200)
+    // 409 when both reach the owner rule; 400 (native) or 403 (engine) when the loser was already removed on arrival.
+    expect([400, 403, 409]).toContain(lost!)
     expect(await ownerCount(dual)).toBe(1)
     await qa(`delete from organization where id=$1`, [solo])
     expect(await q(`select id from member where "organizationId"=$1`, [solo])).toEqual([])
@@ -15612,6 +15616,268 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
       "POST /v1/engine/elevation-requests/:id/deny public-v1",
     ])
   })
+})
+
+describe("P26 platform org app access: templates grant apps there, never Auth administration (CONTRACT §3.5)", () => {
+  test("a plain member opens an app only through a linked template; tenant roles, reserved permissions and platform roles stay apart", async () => {
+    const host = new URL(ORIGIN).host, suffix = randomBytes(5).toString("hex")
+    const pin = await ORG("noovoleum"), id = `nexus_users_${suffix}`
+    const savedCeiling: Record<string, string[]> = {}
+    for (const x of await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])) (savedCeiling[x.resource] ??= []).push(x.action)
+    const people: Record<"operator" | "support" | "legacy" | "staff", { id: string; jar: Jar; email: string }> = {} as never
+    const call = (jar: Jar, path: string, method = "GET", body?: unknown) =>
+      req(host, `/v1/engine/orgs/${pin}${path}`, { method, jar, headers: { ...json(0), origin: ORIGIN }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+    const outcome = async (r: Response) => [r.status, (await r.json()).code]
+    const memberOf = async (user: string) => (await q<{ id: string }>(`select id from member where "organizationId"=$1 and "userId"=$2`, [pin, user]))[0]?.id
+    const opens = async (jar: Jar, client: Client) => {
+      const url = await authorize(A_HOST, jar, client, pkce().challenge)
+      return url.searchParams.get("code") ? "code" : url.searchParams.get("error_description")
+    }
+    const entries = async (jar: Jar) => {
+      const claims = decodeJwt((await login(jar, nexus)).access_token) as { orgs: { id: string; kind: string; roles: string[]; permissions: string[] }[] }
+      return claims.orgs.filter((o) => o.id === pin).map((o) => ({ kind: o.kind, roles: o.roles, permissions: o.permissions }))
+    }
+    const me = async (jar: Jar) => await (await req(host, "/v1/me", { jar })).json() as { orgs: { id: string; permissions: string[] }[] } & Record<string, unknown>
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+      for (const [who, role] of [["operator", "platform_admin"], ["support", "platform_support"], ["legacy", "owner"], ["staff", null]] as const) {
+        const email = `p26-${who}-${suffix}@noov.test`, user = await cli("user", email, `P26 ${who}`)
+        if (role) await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), pin, user, role])
+        people[who] = { id: user, email, jar: await signIn(A_HOST, email) }
+      }
+      const { operator, support, legacy, staff } = people
+
+      // Only auth:org:manage adds someone, and only as a plain member: no role comes with it.
+      for (const jar of [support.jar, legacy.jar, staff.jar]) expect(await outcome(await call(jar, "/members", "POST", { email: staff.email, role: "member" }))).toEqual([403, "forbidden"])
+      expect(await outcome(await call(operator.jar, "/members", "POST", { email: staff.email, role: "admin" }))).toEqual([403, "forbidden"])
+      expect(await outcome(await call(operator.jar, "/members", "POST", { email: staff.email, role: "platform_admin" }))).toEqual([400, "invalid_role"])
+      expect((await call(operator.jar, "/members", "POST", { email: staff.email, role: "member" })).status).toBe(201)
+      const staffMember = (await memberOf(staff.id))!, legacyMember = (await memberOf(legacy.id))!, operatorMember = (await memberOf(operator.id))!
+      for (const role of ["admin", "member"]) expect(await outcome(await call(operator.jar, `/members/${staffMember}`, "PATCH", { role }))).toEqual([403, "forbidden"])
+      // Membership alone opens nothing, and neither do the platform org's tenant owner or a platform role.
+      for (const p of [staff, legacy, operator]) expect(await opens(p.jar, nexus)).toBe("no_app_access")
+
+      // A template never takes a permission that administers Auth or its sign-in connections.
+      for (const p of ["auth:org:manage", "platform:any:read", "system:any:read", "sso:connection:manage", "nexus:station:write"])
+        expect(await outcome(await call(operator.jar, `/templates/${id}`, "PUT", { name: "Nexus users", permissions: ["nexus:box:read", p], version: 1 }))).toEqual([400, "invalid_template"])
+      for (const jar of [support.jar, legacy.jar, staff.jar]) {
+        expect(await outcome(await call(jar, "/templates"))).toEqual([403, "forbidden"])
+        expect(await outcome(await call(jar, `/templates/${id}`, "PUT", { name: "Nexus users", permissions: ["nexus:box:read"], version: 1 }))).toEqual([403, "forbidden"])
+      }
+      expect((await call(operator.jar, `/templates/${id}`, "PUT", { name: "Nexus users", permissions: ["nexus:box:read"], version: 1 })).status).toBe(200)
+      expect(await opens(staff.jar, nexus)).toBe("no_app_access") // not linked yet
+      for (const m of [staffMember, operatorMember]) expect((await call(operator.jar, `/templates/${id}/members/${m}`, "PUT", {})).status).toBe(200)
+
+      // Real sign-ins: exactly the template's access, only in that app, and the app is not told who administers Auth.
+      const expected = [{ kind: "platform", roles: [`template_${id}`], permissions: ["nexus:box:read"] }]
+      expect(await entries(staff.jar)).toEqual(expected)
+      expect(await entries(operator.jar)).toEqual(expected)
+      for (const p of [staff, operator]) expect(await opens(p.jar, warden)).toBe("no_app_access")
+      expect(await opens(legacy.jar, nexus)).toBe("no_app_access")
+
+      // A template whose grants the ceiling removes is not named either.
+      expect((await call(operator.jar, `/templates/${id}_cmd`, "PUT", { name: "Nexus commands", permissions: ["nexus:box:command"], version: 1 })).status).toBe(200)
+      expect((await call(operator.jar, `/templates/${id}_cmd/members/${staffMember}`, "PUT", {})).status).toBe(200)
+      expect(await entries(staff.jar)).toEqual([{ kind: "platform", roles: [`template_${id}`, `template_${id}_cmd`], permissions: ["nexus:box:command", "nexus:box:read"] }])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "nexus:box": ["read"] }))
+      expect(await entries(staff.jar)).toEqual(expected)
+      await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+      expect((await call(operator.jar, `/templates/${id}_cmd`, "DELETE")).status).toBe(200)
+
+      // Who administers Auth is for platform staff: a plain member reads no roster, however the org is named.
+      const native = (jar: Jar, path: string) => req(A_HOST, `/api/auth/organization/${path}`, { jar })
+      for (const p of [staff, legacy]) {
+        expect((await req(A_HOST, "/api/auth/organization/set-active", { method: "POST", jar: p.jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ organizationId: pin }) })).status).toBe(200)
+        for (const route of ["get-full-organization", "list-members", `get-active-member-role`])
+          for (const qs of [`organizationId=${pin}`, "organizationSlug=noovoleum", "", "organizationId="])
+            expect([route, qs, (await native(p.jar, `${route}?${qs}${route === "get-active-member-role" ? `&userId=${operator.id}` : ""}`)).status]).toEqual([route, qs, 403])
+      }
+      // A platform_* name that is not one of the platform roles opens nothing; no session is a refusal, never a pass.
+      await qa(`update member set role='platform_retired' where id=$1`, [legacyMember])
+      expect((await native(legacy.jar, `list-members?organizationId=${pin}`)).status).toBe(403)
+      await qa(`update member set role='owner' where id=$1`, [legacyMember])
+      expect((await native({}, `list-members?organizationId=${pin}`)).status).toBe(401)
+      // Native writes stay locked when the body names an ignored slug or an empty id: both fall back to the active org. The
+      // answer is the same for a member and a stranger, so it does not tell who belongs here.
+      const write = async (jar: Jar, path: string, body: unknown) => {
+        const r = await req(A_HOST, `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body) })
+        return [r.status, (await r.json()).message]
+      }
+      const locked = [403, "platform_org: managed through the platform admin path only"]
+      expect(await write(legacy.jar, "create-role", { organizationSlug: `other-${suffix}`, role: `p26_${suffix}`, permission: {} })).toEqual(locked)
+      for (const email of [operator.email, `p26-stranger-${suffix}@noov.test`])
+        for (const selector of [{ organizationId: "" }, { organizationSlug: `other-${suffix}` }])
+          expect(await write(staff.jar, "remove-member", { memberIdOrEmail: email, ...selector })).toEqual(locked)
+      expect(await q(`select 1 from "organizationRole" where "organizationId"=$1 and role=$2`, [pin, `p26_${suffix}`])).toEqual([])
+      for (const p of [operator, support]) expect((await native(p.jar, `get-full-organization?organizationId=${pin}`)).status).toBe(200)
+
+      // Reserved permissions written into the row behind the API still grant nothing.
+      await qa(`update acl_template set permissions=$3 where org_id=$1 and id=$2`, [pin, id, JSON.stringify(["auth:org:manage", "auth:platform.staff:manage", "nexus:box:read", "sso:connection:manage"])])
+      const self = await me(staff.jar)
+      expect(self.orgs.find((o) => o.id === pin)!.permissions).toEqual(["nexus:box:read"])
+      expect([self.orgManage, self.staffManage, self.orgRead]).toEqual([false, false, false])
+      expect(await outcome(await call(staff.jar, "/templates"))).toEqual([403, "forbidden"])
+      // The operator's own administration is untouched by holding a template.
+      expect((await me(operator.jar)).orgManage).toBe(true)
+
+      // A platform role holder is not removable here; a plain member is, and the access goes with the membership.
+      expect(await outcome(await call(operator.jar, `/members/${await memberOf(support.id)}`, "DELETE"))).toEqual([403, "protected_member"])
+      expect(await outcome(await call(operator.jar, `/members/${legacyMember}`, "DELETE"))).toEqual([403, "protected_member"])
+      expect(await outcome(await call(support.jar, `/members/${staffMember}`, "DELETE"))).toEqual([403, "forbidden"])
+      expect((await call(operator.jar, `/members/${staffMember}`, "DELETE")).status).toBe(200)
+      expect(await opens(staff.jar, nexus)).toBe("no_app_access")
+      expect((await q(`select member_id from acl_attachment where org_id=$1 and template_id=$2`, [pin, id])).map((r) => r.member_id)).toEqual([operatorMember])
+      // Deleting the template ends the rest.
+      expect((await call(operator.jar, `/templates/${id}`, "DELETE")).status).toBe(200)
+      expect(await opens(operator.jar, nexus)).toBe("no_app_access")
+    } finally {
+      await qa(`delete from acl_template where org_id=$1 and id=any($2)`, [pin, [id, `${id}_cmd`]])
+      for (const p of Object.values(people)) await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, p.id])
+      await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
+    }
+  }, 120_000)
+
+  test("several roles per person: one change adds and takes away, owners are changed by owners only, and app roles use the same route in the platform org", async () => {
+    const host = new URL(ORIGIN).host, suffix = randomBytes(5).toString("hex"), slug = `p26-${suffix}`, id = `p26_role_${suffix}`
+    const pin = await ORG("noovoleum")
+    const savedCeiling: Record<string, string[]> = {}
+    for (const x of await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])) (savedCeiling[x.resource] ??= []).push(x.action)
+    const people: Record<"owner" | "second" | "admin" | "worker" | "operator" | "support", { id: string; jar: Jar; email: string }> = {} as never
+    const memberOf = async (org: string, user: string) => (await q<{ id: string; role: string }>(`select id,role from member where "organizationId"=$1 and "userId"=$2`, [org, user]))[0]!
+    let org = ""
+    const call = async (jar: Jar, at: string, path: string, method = "GET", body?: unknown) => {
+      const r = await req(host, `/v1/engine/orgs/${at}${path}`, { method, jar, headers: { ...json(0), origin: ORIGIN }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+      return { status: r.status, body: await r.json() }
+    }
+    const change = async (jar: Jar, member: string, body: unknown, at = org) => { const r = await call(jar, at, `/members/${member}/roles`, "PATCH", body); return r.status === 200 ? 200 : [r.status, r.body.code] }
+    const held = async (jar: Jar, at: string) => (decodeJwt((await login(jar, nexus)).access_token) as { orgs: { id: string; permissions: string[] }[] }).orgs.find((o) => o.id === at)?.permissions
+    const opens = async (jar: Jar) => { const url = await authorize(A_HOST, jar, nexus, pkce().challenge); return url.searchParams.get("code") ? "code" : url.searchParams.get("error_description") }
+    try {
+      for (const who of ["owner", "second", "admin", "worker", "operator", "support"] as const) {
+        const email = `p26r-${who}-${suffix}@noov.test`
+        people[who] = { id: await cli("user", email, `P26 ${who}`), email, jar: await signIn(A_HOST, email) }
+      }
+      const { owner, second, admin, worker, operator, support } = people
+      org = await cli("org", slug, "P26 roles", owner.email)
+      await cli("ceiling", slug, JSON.stringify({ "*": ["*"] }))
+      await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+      for (const [p, role] of [[second, "owner"], [admin, "admin"], [worker, "member"]] as const) await cli("member", slug, p.email, role)
+      for (const [p, role] of [[operator, "platform_admin"], [support, "platform_support"]] as const) await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), pin, p.id, role])
+      for (const [role, action] of [["p26_reader", "read"], ["p26_commander", "command"], ["p26_spare", "read"]] as const)
+        await qa(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), org, role, JSON.stringify({ "nexus:box": [action] })])
+      const m = { owner: (await memberOf(org, owner.id)).id, second: (await memberOf(org, second.id)).id, admin: (await memberOf(org, admin.id)).id, worker: (await memberOf(org, worker.id)).id }
+      const workerRole = async () => (await memberOf(org, worker.id)).role
+
+      // Two roles at once, and the token carries both.
+      expect(await change(admin.jar, m.worker, { add: ["p26_reader", "p26_commander"] })).toBe(200)
+      expect(await workerRole()).toBe("member,p26_reader,p26_commander")
+      expect(await held(worker.jar, org)).toEqual(["nexus:box:command", "nexus:box:read"])
+      const [row] = await q(`select actor,detail from acl_audit where what='member.role' and detail->>'userId'=$1 order by id desc limit 1`, [worker.id])
+      expect(row).toMatchObject({ actor: `user:${admin.id}`, detail: { orgId: org, previousRole: "member", role: "member,p26_reader,p26_commander" } })
+      // Two editors at once: neither change is lost.
+      expect(await Promise.all([change(owner.jar, m.worker, { remove: ["p26_reader"] }), change(admin.jar, m.worker, { add: ["p26_spare"] })])).toEqual([200, 200])
+      expect((await workerRole()).split(",").sort()).toEqual(["member", "p26_commander", "p26_spare"])
+      expect(await change(operator.jar, m.worker, { remove: ["member", "p26_commander", "p26_spare"] })).toBe(200)
+      expect(await workerRole()).toBe("member") // never without a role
+
+      // Only real roles of this organization, never a platform role, and only a change that says something.
+      for (const add of [["platform_admin"], ["PLATFORM_ADMIN"], ["p26_none"], ["p26_reader,owner"], [7]]) expect(await change(owner.jar, m.worker, { add })).toEqual([400, "invalid_role"])
+      for (const body of [{}, { add: [] }, { add: ["admin"], remove: ["admin"] }, { role: "admin" }]) expect(await change(owner.jar, m.worker, body)).toEqual([400, "invalid_request"])
+      // Nobody else's business, nobody's own, and an owner only by an owner.
+      for (const p of [worker, support]) expect(await change(p.jar, m.admin, { add: ["p26_reader"] })).toEqual([403, "forbidden"])
+      expect(await change(admin.jar, m.admin, { add: ["p26_reader"] })).toEqual([403, "protected_member"])
+      expect(await change(owner.jar, m.owner, { remove: ["owner"] })).toEqual([403, "protected_member"])
+      for (const p of [admin, operator]) {
+        expect(await change(p.jar, m.worker, { add: ["owner"] })).toEqual([403, "protected_member"])
+        expect(await change(p.jar, m.owner, { remove: ["owner"] })).toEqual([403, "protected_member"])
+      }
+      expect(await change(owner.jar, randomUUID(), { add: ["admin"] })).toEqual([404, "not_found"])
+      expect(await workerRole()).toBe("member")
+      // The provider's own routes hold the same rules.
+      const native = async (jar: Jar, path: string, body: Record<string, unknown>) => {
+        const r = await req(host, `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+        return { status: r.status, body: await r.json() }
+      }
+      await qa(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt") values($1,$2,'p26_helper',$3,now())`, [randomUUID(), org, JSON.stringify({ member: ["update", "delete"], invitation: ["create"], ac: ["create", "update"] })])
+      await qa(`update member set role='member,p26_helper' where id=$1`, [m.worker])
+      const invited = `p26r-invitee-${suffix}@noov.test`
+      for (const [jar, path, body] of [
+        [worker.jar, "update-member-role", { memberId: m.worker, role: "admin" }],
+        [worker.jar, "update-member-role", { memberId: m.admin, role: "member" }],
+        [worker.jar, "remove-member", { memberIdOrEmail: m.admin }],
+        [worker.jar, "invite-member", { email: invited, role: "admin" }],
+        [worker.jar, "create-role", { role: "p26_made", permission: {} }],
+        [admin.jar, "update-member-role", { memberId: m.admin, role: ["admin", "p26_reader"] }],
+        [owner.jar, "update-member-role", { memberId: m.owner, role: "member" }],
+        // The permissions checked are the ones saved, and none of them administers Auth.
+        [admin.jar, "update-role", { roleName: "p26_spare", permission: {}, data: { permission: { "auth:org": ["manage"] } } }],
+        [admin.jar, "create-role", { role: "p26_made", permission: { "auth:org": ["manage"] } }],
+      ] as const) expect([path, (await native(jar, path, { organizationId: org, ...body })).status]).toEqual([path, 403])
+      expect(await q(`select role,permission from "organizationRole" where "organizationId"=$1 and role in ('p26_spare','p26_made')`, [org])).toEqual([{ role: "p26_spare", permission: JSON.stringify({ "nexus:box": ["read"] }) }])
+      expect(await q(`select 1 from invitation where "organizationId"=$1`, [org])).toEqual([])
+      expect([await workerRole(), (await memberOf(org, admin.id)).role]).toEqual(["member,p26_helper", "admin"])
+      expect((await call(admin.jar, org, `/members/${m.second}`, "DELETE")).body.code).toBe("protected_member") // an owner is removed by an owner
+      await qa(`update organization set status='suspended' where id=$1`, [org])
+      expect((await native(owner.jar, "update-member-role", { organizationId: org, memberId: m.worker, role: "p26_reader" })).status).toBe(403)
+      await qa(`update organization set status='active' where id=$1`, [org])
+      expect((await native(owner.jar, "update-member-role", { organizationId: org, memberId: m.worker, role: "member" })).status).toBe(200)
+      // Invited, then added by hand: accepting the invitation afterwards does not make a second membership.
+      const invitation = await native(owner.jar, "invite-member", { organizationId: org, email: support.email, role: "admin" })
+      expect(invitation.status).toBe(200)
+      expect((await call(owner.jar, org, "/members", "POST", { email: support.email, role: "member" })).status).toBe(201)
+      expect((await native(support.jar, "accept-invitation", { invitationId: invitation.body.id })).status).toBe(400)
+      expect(await q(`select role from member where "organizationId"=$1 and "userId"=$2`, [org, support.id])).toEqual([{ role: "member" }])
+
+      // Both owners take the other's role away at once: one of them stays an owner.
+      const race = await Promise.all([change(owner.jar, m.second, { remove: ["owner"] }), change(second.jar, m.owner, { remove: ["owner"] })])
+      expect(race.filter((r) => r === 200)).toHaveLength(1)
+      expect(await q(`select 1 from member where "organizationId"=$1 and 'owner'=any(string_to_array(role,','))`, [org])).toHaveLength(1)
+
+      // Many long names: the change, its audit row and the removal all hold; only the count is limited.
+      const long = Array.from({ length: 50 }, (_, i) => `p26_${String(i).padStart(2, "0")}_${"x".repeat(50)}`)
+      for (const role of long) await qa(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt") values($1,$2,$3,'{}',now())`, [randomUUID(), org, role])
+      expect(await change(admin.jar, m.worker, { add: long })).toEqual([400, "too_many_roles"]) // `member` is the 51st
+      expect(await change(admin.jar, m.worker, { add: long.slice(1) })).toBe(200)
+      expect((await q(`select detail->>'role' role from acl_audit where what='member.role' and detail->>'userId'=$1 order by id desc limit 1`, [worker.id]))[0]!.role).toBe(["member", ...long.slice(1)].join(","))
+      // Above the limit, and longer than any other audit field: roles still come off a few at a time, and none go on.
+      const many = Array.from({ length: 80 }, (_, i) => `old_${String(i).padStart(2, "0")}_${"y".repeat(50)}`)
+      await qa(`update member set role=$2 where id=$1`, [m.worker, many.join(",")])
+      expect(await change(admin.jar, m.worker, { add: ["p26_reader"] })).toEqual([400, "too_many_roles"])
+      expect(await change(admin.jar, m.worker, { add: ["p26_reader"], remove: [many[0]] })).toEqual([400, "too_many_roles"])
+      expect(await change(admin.jar, m.worker, { remove: [many[0]] })).toBe(200)
+      expect(await workerRole()).toBe(many.slice(1).join(","))
+      expect((await q(`select detail from acl_audit where what='member.role' and detail->>'userId'=$1 order by id desc limit 1`, [worker.id]))[0]!.detail).toMatchObject({ previousRole: many.join(","), role: many.slice(1).join(",") })
+      expect((await call(admin.jar, org, `/members/${m.worker}`, "DELETE")).status).toBe(200)
+
+      // The platform org: the names are app roles, for managers of organizations only, and the stored role never moves.
+      expect((await call(operator.jar, pin, "/members", "POST", { email: worker.email, role: "member" })).status).toBe(201)
+      const staff = (await memberOf(pin, worker.id)).id, self = (await memberOf(pin, operator.id)).id
+      expect((await call(operator.jar, pin, `/templates/${id}`, "PUT", { name: "P26 role", permissions: ["nexus:box:read"], version: 1 })).status).toBe(200)
+      for (const p of [support, worker]) expect(await change(p.jar, staff, { add: [id] }, pin)).toEqual([403, "forbidden"])
+      for (const name of ["owner", "admin", "platform_admin", "p26_reader"]) expect(await change(operator.jar, staff, { add: [name] }, pin)).toEqual([400, "invalid_role"])
+      expect(await opens(worker.jar)).toBe("no_app_access")
+      for (const member of [staff, self]) expect(await change(operator.jar, member, { add: [id] }, pin)).toBe(200)
+      expect(await opens(worker.jar)).toBe("code")
+      const list = async () => ((await call(operator.jar, pin, "/templates")).body.items as { id: string; members: string[] }[]).find((t) => t.id === id)!.members
+      expect(await list()).toEqual([staff, self].sort())
+      expect(await change(operator.jar, staff, { add: [id] }, pin)).toBe(200) // held already: nothing changes, nothing is recorded
+      expect(await change(operator.jar, staff, { remove: [id] }, pin)).toBe(200)
+      // The older one-link route records the same way.
+      expect((await call(operator.jar, pin, `/templates/${id}/members/${staff}`, "PUT", {})).status).toBe(200)
+      expect((await call(operator.jar, pin, `/templates/${id}/members/${staff}`, "DELETE")).status).toBe(200)
+      const recorded = [[[id], []], [[], [id]], [[id], []], [[], [id]]].map(([added, removed]) => ({ added, removed }))
+      expect(await q(`select actor,detail from acl_audit where what='member.app_roles' and detail->>'userId'=$1 order by id`, [worker.id]))
+        .toEqual(recorded.map((x) => ({ actor: `user:${operator.id}`, detail: { orgId: pin, userId: worker.id, ...x } })))
+      expect(await q(`select data->'added' added,data->'removed' removed from event_outbox where class='audit' and type='org.member.app_roles_changed' and data->>'user_id'=$1 order by at,event_id`, [worker.id])).toHaveLength(recorded.length)
+      expect(await q(`select detail from acl_audit where what='role.create' and detail->>'role'=$1`, [`template_${id}`])).toEqual([{ detail: { orgId: pin, role: `template_${id}`, permission: { "nexus:box": ["read"] } } }])
+      expect([await opens(worker.jar), await list(), (await memberOf(pin, worker.id)).role, (await memberOf(pin, operator.id)).role]).toEqual(["no_app_access", [self], "member", "platform_admin"])
+    } finally {
+      await qa(`delete from acl_template where org_id=$1 and id=$2`, [pin, id])
+      if (org) await qa(`update organization set deleted_at=now() where id=$1`, [org])
+      for (const p of Object.values(people)) await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, p.id])
+      await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
+    }
+  }, 120_000)
 })
 
 describe("maple wiring: OTLP traces from the shipping runtime reach the collector as Maple reads them", () => {

@@ -71,7 +71,7 @@ test("Members opens for every kind of viewer", async ({ browser }) => {
   for (const [person, org, someone, canAdd] of [
     [PEOPLE.sari, "Nusantara Energi", PEOPLE.devi, false],
     [PEOPLE.budi, "Nusantara Energi", PEOPLE.devi, false],
-    [PEOPLE.raisal, "Noovoleum", PEOPLE.dewi, false],
+    [PEOPLE.raisal, "Noovoleum", PEOPLE.dewi, true],
   ] as const) await test.step(`${person.name} in ${org}`, async () => {
     const context = await browser.newContext()
     const page = await context.newPage()
@@ -102,13 +102,20 @@ for (const person of [PEOPLE.devi, PEOPLE.raisal]) {
     await button(dialog, "Add member").click()
     await expect(dialog).toBeHidden()
 
-    const role = page.getByRole("combobox", { name: `Role of ${PEOPLE.putri.email}`, exact: true })
-    await expect(role).toHaveText("member")
-    await role.click()
-    await page.getByRole("option", { name: "dispatcher", exact: true }).click()
-    await expect(role).toHaveText("dispatcher")
+    // Two roles for one person, found by searching.
+    const roles = page.getByRole("list", { name: `Roles of ${PEOPLE.putri.name}`, exact: true })
+    await page.getByRole("link", { name: `Edit roles of ${PEOPLE.putri.name}`, exact: true }).click()
+    await expect(heading(page, PEOPLE.putri.name)).toBeVisible()
+    await page.getByRole("combobox", { name: "Search roles", exact: true }).fill("dispatch")
+    await page.getByRole("option", { name: /^dispatcher/ }).click()
+    await page.getByRole("combobox", { name: "Search roles", exact: true }).fill("")
+    await page.getByRole("option", { name: /^admin/ }).click()
+    await expect(page.getByText("2 added, not saved yet", { exact: true })).toBeVisible()
+    await button(page, "Save roles").click()
+    await expect(page.getByText("No changes", { exact: true })).toBeVisible()
     await page.reload() // what the server stored, not what the page remembers
-    await expect(role).toHaveText("dispatcher")
+    await page.getByRole("link", { name: "All members", exact: true }).click()
+    await expect(roles.getByRole("listitem")).toHaveText(["admin", "dispatcher"])
 
     await hold(page, button(page, `Remove ${PEOPLE.putri.name}`))
     await page.reload()
@@ -116,6 +123,86 @@ for (const person of [PEOPLE.devi, PEOPLE.raisal]) {
     await expect(page.getByText(PEOPLE.putri.email, { exact: true })).toBeHidden()
   })
 }
+
+test("give staff access to an app in the Noovoleum organization", async ({ page, browser }) => {
+  await signIn(page, PEOPLE.raisal)
+  await openOrg(page, "Noovoleum")
+  await page.getByRole("link", { name: "Members", exact: true }).click()
+  await button(page, "Add member").click()
+  const add = page.getByRole("dialog", { name: "Add member" })
+  await add.getByLabel("Email", { exact: true }).fill(PEOPLE.putri.email)
+  await expect(add.getByRole("combobox")).toHaveCount(0) // no role to choose: people join as plain members
+  await button(add, "Add member").click()
+  await expect(add).toBeHidden()
+
+  // As the person themselves, on a real sign-in: what they hold in Nexus.
+  const context = await browser.newContext()
+  const staff = await context.newPage()
+  await signIn(staff, PEOPLE.putri)
+  await openOrg(staff, "Noovoleum")
+  const card = staff.locator("[data-slot=card]").filter({ has: staff.getByText("nexus", { exact: true }) })
+  const nexus = async (held: string) => { await staff.reload(); await expect(card.getByText(held, { exact: true })).toBeVisible() }
+  await nexus("0 of 2 granted")
+  // Who else is here, and so who administers Auth, is not theirs to see.
+  await staff.getByRole("link", { name: "Members", exact: true }).click()
+  await expect(staff.getByRole("heading", { name: "You can’t see this organization’s members", exact: true })).toBeVisible()
+  await staff.getByRole("link", { name: "Overview", exact: true }).click()
+
+  // A fresh installation allows this organization only what administers Auth: Nexus is allowed first, and nothing is lost.
+  await page.getByRole("link", { name: "Roles", exact: true }).first().click()
+  await expect(button(page, "New app role")).toBeDisabled()
+  await page.getByRole("status").getByRole("link", { name: "Allowed permissions", exact: true }).click()
+  for (const action of ["read", "command"]) await page.getByRole("checkbox", { name: `nexus:box:${action}`, exact: true }).click()
+  await button(page, "Save ceiling").click()
+  await expect(page.getByText("Ceiling saved.", { exact: false })).toBeVisible()
+  await page.getByRole("link", { name: "Roles", exact: true }).first().click()
+  await button(page, "New app role").click()
+  const create = page.getByRole("dialog", { name: "New app role" })
+  await create.getByLabel("Name", { exact: true }).fill("Nexus reader")
+  await expect(create.getByRole("checkbox", { name: /^(auth|sso):/ })).toHaveCount(0)
+  await create.getByRole("checkbox", { name: "nexus:box:read", exact: true }).click()
+  await button(create, "Save role").click()
+  await expect(create).toBeHidden()
+
+  const role = page.getByRole("group", { name: "Nexus reader", exact: true })
+  await expect(role.getByText("0 people", { exact: true })).toBeVisible()
+  await button(role, "People with Nexus reader").click()
+  const people = page.getByRole("dialog", { name: "People with Nexus reader" })
+  await people.getByRole("combobox", { name: "Search people", exact: true }).fill("putri")
+  await people.getByRole("option", { name: new RegExp(`^${PEOPLE.putri.name}`) }).click()
+  await button(people, "Save people").click()
+  await expect(people.getByText("No changes", { exact: true })).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(role.getByText("1 person", { exact: true })).toBeVisible()
+  await nexus("1 of 2 granted")
+
+  // Editing what the role allows reaches the people who hold it.
+  await button(role, "Edit Nexus reader").click()
+  const edit = page.getByRole("dialog", { name: "Edit Nexus reader" })
+  await edit.getByRole("checkbox", { name: "nexus:box:command", exact: true }).click()
+  await button(edit, "Save role").click()
+  await expect(edit).toBeHidden()
+  await nexus("2 of 2 granted")
+
+  // The same role, taken away from the person's side.
+  await page.getByRole("link", { name: "Members", exact: true }).click()
+  await page.getByRole("link", { name: `Edit roles of ${PEOPLE.putri.name}`, exact: true }).click()
+  const option = page.getByRole("option", { name: /^Nexus reader/ })
+  await expect(option).toHaveAttribute("aria-checked", "true")
+  await option.click()
+  await button(page, "Save roles").click()
+  await expect(option).toHaveAttribute("aria-checked", "false")
+  await nexus("0 of 2 granted")
+  await page.getByRole("link", { name: "Roles", exact: true }).first().click()
+  await hold(page, button(role, "Delete Nexus reader"))
+  await expect(page.getByRole("heading", { name: "No app roles yet", exact: true })).toBeVisible()
+
+  await page.getByRole("link", { name: "Members", exact: true }).click()
+  await expect(button(page, `Remove ${PEOPLE.dewi.name}`)).toHaveCount(0) // platform staff are managed on their own page
+  await hold(page, button(page, `Remove ${PEOPLE.putri.name}`))
+  await expect(page.getByText(PEOPLE.putri.email, { exact: true })).toBeHidden()
+  await context.close()
+})
 
 test("register an application", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"])

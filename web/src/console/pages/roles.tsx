@@ -16,9 +16,14 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { isOrgAdmin, PageHeader, useMe } from "../shell"
 import { BUILTIN, appsAtom, ba, ceilingAtom, fromMap, toMap } from "../data"
 import { orgRolesQuery, rolesSource, useRefreshAccess, type OrgRole } from "../directory-data"
+import { PlatformRoles } from "./app-roles"
 import { PermissionList, PermissionGrid } from "./permission-grid"
 
 export function Roles({ orgId }: { orgId: string }) {
+  return useMe().orgs.find((o) => o.id === orgId)?.pinned ? <PlatformRoles orgId={orgId} /> : <TenantRoles orgId={orgId} />
+}
+
+function TenantRoles({ orgId }: { orgId: string }) {
   const me = useMe()
   const refresh = useRefreshAccess()
   const roles = useQuery(orgRolesQuery(me, orgId))
