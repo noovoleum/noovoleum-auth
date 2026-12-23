@@ -115,7 +115,7 @@ for (const person of [PEOPLE.devi, PEOPLE.raisal]) {
     await expect(page.getByText("No changes", { exact: true })).toBeVisible()
     await page.reload() // what the server stored, not what the page remembers
     await page.getByRole("link", { name: "All members", exact: true }).click()
-    await expect(roles.getByRole("listitem")).toHaveText(["dispatcher", "admin"])
+    await expect(roles.getByRole("listitem")).toHaveText(["admin", "dispatcher"])
 
     await hold(page, button(page, `Remove ${PEOPLE.putri.name}`))
     await page.reload()

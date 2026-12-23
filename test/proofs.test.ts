@@ -7997,7 +7997,7 @@ describe("F1B org members", () => {
     const [won, lost] = [engineResult.status, nativeResult.status].sort()
     expect(won).toBe(200)
     // 409 when both reach the owner rule; 400 (native) or 403 (engine) when the loser was already removed on arrival.
-    expect([400, 403, 409]).toContain(lost)
+    expect([400, 403, 409]).toContain(lost!)
     expect(await ownerCount(dual)).toBe(1)
     await qa(`delete from organization where id=$1`, [solo])
     expect(await q(`select id from member where "organizationId"=$1`, [solo])).toEqual([])
