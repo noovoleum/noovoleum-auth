@@ -33,7 +33,8 @@ Ground rules:
      remove plain members and manage the templates (Members and App access). That never reaches a
      `platform_*` role: a member who holds one is managed on Platform staff only. Removing someone's
      last platform role ends the membership, and their app access with it, unless they also hold
-     the plain `member` role.
+     another role there (`member`, or an old `owner` or `admin`): then the access sets they are in
+     still apply until they are taken out of them.
 
    | Role | `auth:` permissions (summary) | Can never |
    |---|---|---|

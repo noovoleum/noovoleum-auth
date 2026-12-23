@@ -165,7 +165,7 @@ function SetDialog({ orgId, set, apps, allowed, onClose }: {
   const [error, setError] = useState<string | null>(null)
   // The server refuses a permission its app no longer registers or this organization is no longer allowed, so an edit drops it.
   const offered = new Set(apps.flatMap((a) => a.permissions).filter(allowed))
-  const permissions = [...selected].filter((p) => offered.has(p))
+  const permissions = [...selected].filter((p) => offered.has(p)), dropped = [...selected].filter((p) => !offered.has(p))
   const save = async (event: FormEvent) => {
     event.preventDefault()
     if (busy) return
@@ -176,7 +176,7 @@ function SetDialog({ orgId, set, apps, allowed, onClose }: {
       toast.success(`${name.trim()} saved`)
       onClose(true)
     } catch (e) {
-      setError(e instanceof ApiError && e.code === "template_version" ? (set ? "Someone else changed this access set. Close this and open it again." : "An access set with this name already exists.") : message(e))
+      setError(e instanceof ApiError && e.code === "template_version" ? (set ? "Someone else changed this access set. Close this and open it again." : "Another access set has this name, a very similar one, or had it before. Choose a different name.") : message(e))
       setBusy(false)
     }
   }
@@ -196,6 +196,7 @@ function SetDialog({ orgId, set, apps, allowed, onClose }: {
             <PermissionGrid apps={apps} selected={selected} allowed={allowed} readOnly={busy}
               onToggle={(p, on) => setSelected((s) => { const n = new Set(s); on ? n.add(p) : n.delete(p); return n })} />
           </ScrollArea>
+          {dropped.length > 0 && <p role="status" className="text-sm text-muted-foreground [overflow-wrap:anywhere]">Saving removes permissions this set can no longer give: {dropped.join(", ")}.</p>}
           {permissions.length > TEMPLATE_MAX && <p role="alert" className="text-sm text-destructive">An access set holds up to {TEMPLATE_MAX} permissions, and this one has {permissions.length}. Split it into two.</p>}
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <DialogFooter>

@@ -180,12 +180,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         "eligible": org not in closed, "more_members": False, "roles": [c["role"] for c in custom_roles] if org == "nusantara" else [],
                         "members": [{**m["user"], "member_id": m["id"], "role": m["role"]} for m in rosters[org]]})
                 writes.append((method, "/".join(parts), body))
-                operator, tenant = viewer.get("orgManage"), bool({"owner", "admin"} & set((role_in(org) or "").split(","))) and org not in closed
+                operator, tenant = viewer.get("orgManage"), bool({"owner", "admin"} & set((role_in(org) or "").split(","))) and org not in closed and org != "noovoleum"
                 if len(parts) == 1:  # the organization itself: its status
                     assert operator and method == "PATCH", writes[-1]
                     (closed.add if body["status"] == "suspended" else closed.discard)(org)
                     return answer(r, "save", {"ok": True})
-                if not operator and not (tenant and method != "PATCH") or (org == "noovoleum" and (method == "PATCH" or (method == "POST" and body["role"] != "member"))):
+                if (not operator and not (tenant and method != "PATCH")) or (org == "noovoleum" and (method == "PATCH" or (method == "POST" and body["role"] != "member"))):
                     return refuse(r, 403, "forbidden")
                 if org in closed:
                     return refuse(r, 409, "inactive_org")
