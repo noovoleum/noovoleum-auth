@@ -42,7 +42,11 @@ const url = (v: unknown) => {
 }
 
 type Field = (v: unknown) => unknown
-const member = { orgId: id, userId: id, role: identifier, via: (v: unknown) => v === "invitation" || v === "leave" ? v : undefined }
+/** A member's stored roles, comma separated (member_role_canonical). Several together outgrow one identifier, and an event
+ *  without its role is refused, which would block the change itself. No length limit: what is stored must stay removable. */
+const memberRoles = (v: unknown) => typeof v === "string" && /^[a-z][a-z0-9_-]{0,63}(,[a-z][a-z0-9_-]{0,63})*$/.test(v) ? v : undefined
+const member = { orgId: id, userId: id, role: memberRoles, via: (v: unknown) => v === "invitation" || v === "leave" ? v : undefined }
+const templateIds = (v: unknown) => Array.isArray(v) ? v.filter((x) => typeof x === "string" && /^[a-z][a-z0-9_-]{0,47}$/.test(x)) : undefined
 const role = { orgId: id, role: identifier, permission: permissions }
 const session = { sessionId: id, userId: id, apps: list }
 const organization = { orgId: id, previousStatus: status, status }
@@ -60,9 +64,10 @@ const fields = {
   "role.update": role,
   "member.add": member,
   "member.remove": member,
-  "member.role": { ...member, previousRole: identifier },
-  "invitation.create": { orgId: id, role: identifier },
-  "invitation.cancel": { orgId: id, role: identifier },
+  "member.role": { ...member, previousRole: memberRoles },
+  "member.app_roles": { orgId: id, userId: id, added: templateIds, removed: templateIds },
+  "invitation.create": { orgId: id, role: memberRoles },
+  "invitation.cancel": { orgId: id, role: memberRoles },
   "staff.roles": { orgId: id, userId: id, previousRoles: list, roles: list },
   "user.created": { userId: id },
   "user.deleted": { userId: id },

@@ -86,8 +86,19 @@ org; no other org's ceiling may contain them.
    - An absent or empty ceiling grants **nothing**. The only stored wildcards are `*:*` and `<app>:*`.
      They are expanded against the current catalog at evaluation and never include reserved apps
      outside the platform org.
+   - **Templates** are named sets of app permissions linked to single members. The console calls the
+     platform org's templates **app roles**. They add to the role
+     grants above and never carry `auth:*`, `platform:*` or `system:*`. In the platform org they are
+     the only source of app permissions and carry no `sso:*` either. That limit is applied both when
+     a template is saved and when access is computed. The org's ceiling still applies: a fresh
+     installation allows it only the platform owner's `auth:` permissions, so an app is allowed there first.
+   - A platform org entry in a token lists in `roles` only what effectively grants something in that audience's app,
+     so an app never learns which `platform_*` roles a person holds.
    - There are no deny rules in v1.
 6. **Roles.**
+   - A member can hold several roles; what they may do is all of them together. One change names the roles
+     it adds and removes. Nobody changes their own, and only an owner adds, changes or removes
+     an owner. The provider's own organization routes hold the same rules and take an active owner or admin.
    - Role identity is the role row id, not its name.
    - Rename updates every member reference in the same transaction.
    - Deleting a role is rejected while it is assigned. Deleted role names are tombstoned, so they are
@@ -98,6 +109,8 @@ org; no other org's ceiling may contain them.
      create/accept reject it in every org except the platform org, at the shared write boundary.
      Role names outside the §2 grammar are rejected before Better Auth case-folds them.
    - Tenant roles `owner` / `admin` / `member` stay tenant-only and carry no reserved-app permission.
+     A plain `member` of the platform org holds nothing until a template is linked (§3.5),
+     and cannot list the other members: only holders of a platform role can.
 
 ## 4. Access tokens (users)
 

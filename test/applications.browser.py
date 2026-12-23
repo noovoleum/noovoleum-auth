@@ -323,20 +323,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(system_scope).to_be_visible()
             page.go_forward()
             expect(tenant_scope).to_be_visible()
-            def save_role(route):
-                if route.request.method == "DELETE":
-                    tenant["members"].clear()
-                else:
-                    assert route.request.method == "PATCH" and route.request.post_data_json == {"role": "dispatcher"}
-                    tenant["members"][0]["role"] = "dispatcher"
+            def remove_member(route):
+                assert route.request.method == "DELETE"
+                tenant["members"].clear()
                 route.fulfill(json={"ok": True})
-            page.route("**/v1/engine/orgs/willow/members/member-1", save_role)
-            role_select = page.get_by_role("combobox", name="Role for Nara Putri")
-            role_select.select_option("dispatcher")
-            with page.expect_response("**/v1/engine/orgs/willow/members/member-1") as saved:
-                page.get_by_role("button", name="Save role", exact=True).click()
-            assert saved.value.ok
-            expect(role_select).to_have_value("dispatcher")
+            page.route("**/v1/engine/orgs/willow/members/member-1", remove_member)
+            edit_roles = page.get_by_role("link", name="Edit roles of Nara Putri", exact=True)
+            expect(edit_roles).to_have_attribute("href", "/orgs/willow/members/member-1")
             shot("organization-detail")
             remove = page.get_by_role("button", name="Remove member", exact=True)
             before = remove.bounding_box()
@@ -349,9 +342,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert remove.bounding_box() == before, (remove.bounding_box(), before)
             page.mouse.up()
             page.wait_for_timeout(1400)
-            expect(role_select).to_have_count(1)
+            expect(edit_roles).to_have_count(1)
             hold(page.get_by_role("button", name="Remove member", exact=True))
-            expect(role_select).to_have_count(0)
+            expect(edit_roles).to_have_count(0)
             user["apps"] = [{"id": "dispatch-console", "title": "Dispatch Console", "href": None, "icon": "/fixture-missing.png", "organizations": []}]
             page.route("**/fixture-missing.png", lambda r: r.fulfill(status=403))
             page.goto(origin + "/system/users")

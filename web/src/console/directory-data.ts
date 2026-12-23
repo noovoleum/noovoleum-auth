@@ -59,6 +59,7 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "last_owner") throw fail("The last owner cannot be removed. Make another member an owner first.")
     if (code === "inactive_org") throw fail("This organization is not active.")
     if (code === "protected_member") throw fail("This membership is protected.")
+    if (code === "too_many_roles") throw fail("One person can hold up to 50 roles here.")
     if (code === "invalid_roles") throw fail("Choose only the roles listed here.")
     if (res.status === 429) throw fail("Too many attempts. Try again in five minutes.")
     throw fail(res.status===401 || res.status===403 ? "You don’t have access to this action." : res.status===409 ? "This change conflicts with current state." : res.status===404 ? "Not found." : "Could not complete the request.")
@@ -88,7 +89,11 @@ const directory = (me: Me): Source => me.orgRead ? "directory" : undefined
 /** The members and the roles come in one directory answer: queries asking at the same time share one request for it. */
 const readDirectory = (client: QueryClient, me: Me, orgId: string) => client.fetchQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), staleTime: 0 })
 const roleIn = (me: Me, orgId: string) => me.orgs.find((o) => o.id === orgId)?.role
-export const membersSource = (me: Me, orgId: string): Source => roleIn(me, orgId) !== undefined ? "native" : directory(me)
+export const membersSource = (me: Me, orgId: string): Source => {
+  const org = me.orgs.find((o) => o.id === orgId)
+  // Who administers Auth is for platform staff: a plain member of the platform organization is there for app access only.
+  return org && (!org.pinned || org.role.split(",").some((r) => r.startsWith("platform_"))) ? "native" : directory(me)
+}
 // ponytail: goes by role name. A custom role given `ac:read` through the API (this console never grants it) is told it cannot
 // read roles; carry the real permission on /v1/me if such roles come into use.
 export const rolesSource = (me: Me, orgId: string): Source =>
@@ -122,6 +127,19 @@ export const orgRolesQuery = (me: Me, orgId: string) => {
       : ((await readDirectory(client, me, orgId)).roles ?? []).map((role) => ({ id: role, role })),
   })
 }
+
+/** An app role: a named list of app permissions in the platform organization, where custom roles do not exist (CONTRACT §3.5).
+ *  The server keeps it as a template. `members` holds member ids. */
+export type AppRole = { id: string; name: string; permissions: string[]; version: number; members: string[] }
+export const appRolePath = (orgId: string, id?: string) => `${path("orgs", orgId)}/templates${id ? `/${id}` : ""}`
+/** For holders of `auth:org:manage` only: the caller sets `enabled`. */
+export const appRolesQuery = (orgId: string, userId: string) => queryOptions({
+  queryKey: ["org", orgId, "app-roles", userId],
+  retry: false,
+  queryFn: async ({ signal }) => (await json<{ items: AppRole[] }>(appRolePath(orgId), { signal })).items,
+})
+export const changeMemberRoles = (orgId: string, memberId: string, add: string[], remove: string[]) =>
+  json(`${path("orgs", orgId)}/members/${encodeURIComponent(memberId)}/roles`, { method: "PATCH", body: JSON.stringify({ add, remove }) })
 
 /** After any change to an organization, its members or its roles: refetches every page's copy of them, and the shell's own
  *  view of who you are (a change can add you to an organization, or close one you are in). It does not wait for that view:

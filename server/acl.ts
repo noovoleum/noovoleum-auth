@@ -10,12 +10,11 @@ import { ManifestError } from "./manifest-error.ts"
 import { FLUSH_OUTBOX_NOW, migrateAudit, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { migrateKeyRotationRequests } from "./key-rotation-requests.ts"
 import { migrateElevationRequests } from "./elevation-requests.ts"
+import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
 export const MIGRATION_VERSION = 5
-/** Deferred application approval workflows: no tenant role/template implicitly enables these writes. */
-export const approvalOwnedWrite = (p: string) => /:(?:[^:]*\.)?(?:stations?|pric(?:e|es|ing))(?:\.[^:]*)?:/.test(p) && !/:(read|list|view)$/.test(p)
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -957,15 +956,17 @@ const split = (p: string) => [p.slice(0, p.lastIndexOf(":")), p.slice(p.lastInde
 export async function roleGuard(ctx: any) {
   if (!["/organization/create-role", "/organization/update-role"].includes(ctx.path)) return
   await loadCatalog()
-  const perm: Perms = ctx.body?.permission ?? ctx.body?.data?.permission ?? {}
+  // Exactly the field the provider saves: a decoy in the other place must not be what gets checked.
+  const perm: Perms = (ctx.path === "/organization/create-role" ? ctx.body?.permission : ctx.body?.data?.permission) ?? {}
   const unknown = Object.entries(perm).flatMap(([r, acts]) =>
-    r in statements ? acts.filter((a) => !statements[r]!.includes(a)).map((a) => `${r}:${a}`) : [r])
+    Object.hasOwn(statements, r) ? acts.filter((a) => !statements[r]!.includes(a)).map((a) => `${r}:${a}`) : [r])
   if (unknown.length) throw new APIError("BAD_REQUEST", { message: `unregistered permission: ${unknown.join(", ")}` })
   const session = await getSessionFromCtx(ctx)
   const orgId: string | undefined = ctx.body?.organizationId ?? session?.session.activeOrganizationId ?? undefined
   if (!orgId) return
-  const { allowed } = await ceiling(orgId)
-  const over = Object.entries(perm).flatMap(([r, acts]) => (builtin.has(r) ? [] : acts.filter((a) => !allowed(r, a)).map((a) => `${r}:${a}`)))
+  // Every ceiling on the path counts (§4.4), and what administers Auth is never in a custom role, whatever the ceiling says.
+  const ceilings = await Promise.all(((await chains([orgId])).get(orgId)?.path ?? [orgId]).map((id) => ceiling(id)))
+  const over = Object.entries(perm).flatMap(([r, acts]) => (builtin.has(r) ? [] : acts.filter((a) => /^(auth|platform|system):/.test(r) || !ceilings.every((x) => x.allowed(r, a))).map((a) => `${r}:${a}`)))
   if (over.length) throw new APIError("FORBIDDEN", { message: `outside org ceiling: ${over.join(", ")}` })
   let role: unknown = ctx.body?.role ?? ctx.body?.roleName
   if (role === undefined && typeof ctx.body?.roleId === "string") {
@@ -1046,9 +1047,18 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
       groups[scope].roles.push(role)
       for (const p of perms) groups[scope].perms.add(p)
     }
+    const { rows: linked } = await c.query<{ id: string; permissions: string[] }>(
+      `select t.id, t.permissions from acl_attachment a join acl_template t on t.org_id = a.org_id and t.id = a.template_id
+       join member m on m.id = a.member_id and m."organizationId" = a.org_id
+       where a.org_id = $1 and m."userId" = $2`, [m.id, userId])
+    const allowed = await onPath(ancestry.path)
     if (m.id === pid) {
-      // B1: in the platform org only code-defined platform roles count (they carry no applies_to_descendants flag).
-      for (const n of names) if (PLATFORM_ROLES[n]) add("org", n, PLATFORM_ROLES[n]!)
+      // B1: in the platform org only code-defined platform roles count (they carry no applies_to_descendants flag), plus
+      // app permissions from linked templates. Tenant and custom roles still grant nothing here. Each is listed only where
+      // it grants something, so an app never learns who administers Auth.
+      const grant = (role: string, perms: string[]) => { const mine = perms.filter((p) => known.has(p) && prefixes.some((x) => p.startsWith(x)) && allowed(p)); if (mine.length) add("org", role, mine) }
+      for (const n of names) if (Object.hasOwn(PLATFORM_ROLES, n)) grant(n, PLATFORM_ROLES[n]!)
+      for (const t of linked) grant(`template_${t.id}`, t.permissions.filter(platformOrgGrantable))
     } else {
       const { rows: dyn } = await c.query<{ role: string; permission: string; sub: boolean | null }>(
         `select role, permission, "appliesToDescendants" sub from "organizationRole" where "organizationId" = $1 and role = any($2)`, [m.id, names])
@@ -1061,13 +1071,8 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
         }
       }
       for (const d of dyn) add(d.sub ? "subtree" : "org", d.role, Object.entries(JSON.parse(d.permission) as Perms).flatMap(([r, acts]) => acts.map((a) => `${r}:${a}`)))
-      const { rows: linked } = await c.query<{ id: string; permissions: string[] }>(
-        `select t.id, t.permissions from acl_attachment a join acl_template t on t.org_id = a.org_id and t.id = a.template_id
-         join member m on m.id = a.member_id and m."organizationId" = a.org_id
-         where a.org_id = $1 and m."userId" = $2`, [m.id, userId])
       for (const t of linked) add("org", `template_${t.id}`, t.permissions.filter((p) => !/^(auth|platform|system):/.test(p)))
     }
-    const allowed = await onPath(ancestry.path)
     for (const scope of ["org", "subtree"] as const) {
       const permissions = [...groups[scope].perms].filter((p) => known.has(p) && (m.id === pid || (!/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p))) && prefixes.some((x) => p.startsWith(x)) && allowed(p)).sort()
       if (!permissions.length) continue

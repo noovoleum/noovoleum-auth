@@ -15,7 +15,7 @@ Ground rules:
 ## 0. Who is a platform admin
 
 1. **The platform org.** It is the root org (`kind: platform`, slug `noovoleum`). It cannot be deleted or
-   re-classified. Platform staff are members of it.
+   re-classified. Platform staff are members of it, and so are people who only need app access.
 2. **Platform roles are fixed, not editable (C01, N1).**
    - Their `auth:*` permissions are defined in code and versioned with the contract.
    - They are **not** Better Auth predefined roles, which would be valid in every org. Their names are
@@ -29,6 +29,12 @@ Ground rules:
      `owner`; in the platform org that membership grants nothing. Assigning, removing or inviting any
      `platform_*` role requires `auth:platform.staff:manage` plus step-up, and `platform_owner` changes
      also follow §1.
+   - **App access there comes from templates only** (contract §3.5). Holders of `auth:org:manage` add and
+     remove plain members and manage the templates, shown as app roles (Members and Roles). That never reaches a
+     `platform_*` role: a member who holds one is managed on Platform staff only. Removing someone's
+     last platform role ends the membership, and their app access with it, unless they also hold
+     another role there (`member`, or an old `owner` or `admin`): then the app roles they hold
+     still apply until they are taken away.
 
    | Role | `auth:` permissions (summary) | Can never |
    |---|---|---|
@@ -192,7 +198,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 | Sessions | `session.end_requested` (with the step-up spend), then `session.ended` or `session.end_failed`; `session.grant_revoked` |
 | Users | `user.created\|updated\|banned\|unbanned\|deleted\|restored` |
 | Orgs | `org.created\|renamed\|reparented\|status_changed\|deleted\|restored`, `org.ceiling.updated` |
-| Members / roles | `member.added\|removed\|role_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
+| Members / roles | `member.added\|removed\|role_changed\|app_roles_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
 | Apps / clients | `app.registered\|audience\|permission_removed\|permission_restored`, `client.created\|updated\|secret_rotated\|disabled` |
 | Platform | `platform.staff_changed`, `platform.owner_change_requested\|approved`, `recovery.enabled\|used`, `settings.updated`, `key.rotated`, `key_rotation.requested`, `key_rotation.completed`, `key_rotation.failed`, `impersonation.enabled\|started\|ended` |
 | Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed`, `audit.pii_erased`, `audit.split` (the one-way PII split of historical rows, `{ rows }`), `audit.unknown` (an unknown event name in production), `security.alert` (deduplicated detection output) |

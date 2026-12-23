@@ -1,7 +1,7 @@
 """Members workspace against the built SPA with synthetic HTTP fixtures (no live accounts or secrets).
 
-Covers adding an existing user, refusal draft preservation, hold-to-remove, role descriptions and
-custom-role permission counts, 50-member long-name/long-role layout at desktop/breakpoint/phone
+Covers adding an existing user, refusal draft preservation, hold-to-remove, several roles per person through the
+searchable picker, app roles in the platform organization, role descriptions, 50-member long-name/long-role layout at desktop/breakpoint/phone
 widths, light/dark themes, phone touch targets, and who may read what
 (custom roles, the platform organization, an operator outside the organization). Screenshots are synthetic-fixture renders.
 """
@@ -99,6 +99,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             rosters = {"nusantara": deepcopy(NUSANTARA), "bangchak": [member("somchai", "owner")],
                        "noovoleum": [member("dewi", "platform_owner"), member("raisal", "platform_security")]}
             custom_roles = [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
+            app_roles = [{"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
+                         {"id": "warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []}]
             closed, viewer = set(), {"id": "raisal"}
             writes, reads, refused = [], [], []
             # `hold` names what to keep waiting ("me", or the nth directory read); `parked` keeps the answer as it was when asked.
@@ -167,6 +169,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def engine(r):
                 method, parts = r.request.method, [unquote(p) for p in urlsplit(r.request.url).path.split("/")[4:]]
                 org, body = parts[0], r.request.post_data_json if r.request.post_data else None
+                if method == "GET" and parts[1:] == ["templates"]:
+                    assert org == "noovoleum", parts
+                    return r.fulfill(json={"items": app_roles}) if viewer.get("orgManage") else refuse(r, 403, "forbidden")
                 if method == "GET":
                     assert len(parts) == 1, parts
                     reads.append(org)
@@ -180,12 +185,28 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         "eligible": org not in closed, "more_members": False, "roles": [c["role"] for c in custom_roles] if org == "nusantara" else [],
                         "members": [{**m["user"], "member_id": m["id"], "role": m["role"]} for m in rosters[org]]})
                 writes.append((method, "/".join(parts), body))
-                operator, tenant = viewer.get("orgManage"), bool({"owner", "admin"} & set((role_in(org) or "").split(","))) and org not in closed
+                operator, tenant = viewer.get("orgManage"), bool({"owner", "admin"} & set((role_in(org) or "").split(","))) and org not in closed and org != "noovoleum"
                 if len(parts) == 1:  # the organization itself: its status
                     assert operator and method == "PATCH", writes[-1]
                     (closed.add if body["status"] == "suspended" else closed.discard)(org)
                     return answer(r, "save", {"ok": True})
-                if not operator and not (tenant and method != "PATCH") or org == "noovoleum":
+                if parts[-1] == "roles":
+                    assert method == "PATCH" and set(body) == {"add", "remove"} and body["add"] + body["remove"], writes[-1]
+                    if not operator and not tenant:
+                        return refuse(r, 403, "forbidden")
+                    if org in closed:
+                        return refuse(r, 409, "inactive_org")
+                    target = next(m for m in rosters[org] if m["id"] == parts[2])
+                    if org == "noovoleum":
+                        for role in app_roles:
+                            role["members"] = [m for m in role["members"] if not (m == parts[2] and role["id"] in body["remove"])] + ([parts[2]] if role["id"] in body["add"] else [])
+                        return r.fulfill(json={"ok": True})
+                    held, mine = target["role"].split(","), (role_in(org) or "").split(",")
+                    if target["user"]["id"] == viewer["id"] or any(t.startswith("platform_") for t in held) or ("owner" in held + body["add"] and "owner" not in mine):
+                        return refuse(r, 403, "protected_member")
+                    target["role"] = ",".join([t for t in held if t not in body["remove"]] + [t for t in body["add"] if t not in held]) or "member"
+                    return r.fulfill(json={"ok": True})
+                if (not operator and not (tenant and method != "PATCH")) or (org == "noovoleum" and (method == "PATCH" or (method == "POST" and body["role"] != "member"))):
                     return refuse(r, 403, "forbidden")
                 if org in closed:
                     return refuse(r, 409, "inactive_org")
@@ -197,7 +218,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(status=201, json={"id": f"m-{user}"})
                 target = next(m for m in rosters[org] if m["id"] == parts[2])
                 held = target["role"].split(",")
-                if any(t.startswith("platform_") for t in held) or (operator and not tenant and ("owner" in held or target["user"]["id"] == viewer["id"])):
+                if any(t.startswith("platform_") for t in held) or (operator and not tenant and target["user"]["id"] == viewer["id"]) or ("owner" in held and "owner" not in (role_in(org) or "").split(",")):
                     return refuse(r, 403, "protected_member")
                 if method == "PATCH":
                     target["role"] = body["role"]
@@ -218,6 +239,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/me", me)
             page.route("**/api/auth/organization/*?organizationId=*", native)
             page.route("**/v1/engine/orgs/**", engine)
+
+            def edit_roles(name):
+                """A link while it can be used, a disabled button while access is being checked."""
+                return page.get_by_label(f"Edit roles of {name}", exact=True)
+
+            def held_by(name):
+                return page.get_by_role("list", name=f"Roles of {name}", exact=True).get_by_role("listitem")
 
             def visit(path):
                 """An in-app navigation: the query cache and the browser history survive it, unlike page.goto."""
@@ -280,14 +308,56 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert writes[-1] == ("POST", "nusantara/members", {"email": "putri@nusantara.example", "role": "admin"}), writes
             shot("added")
 
-            devi_role = page.get_by_role("combobox", name="Role of devi@nusantara.example", exact=True)
-            expect(devi_role).to_have_text("admin")
-            devi_role.click()
-            expect(page.get_by_role("option", name="owner", exact=True)).to_contain_text(BUILTIN_DESCRIPTIONS["owner"])
-            expect(page.get_by_role("option", name="admin", exact=True)).to_contain_text(BUILTIN_DESCRIPTIONS["admin"])
-            expect(page.get_by_role("option", name="member", exact=True)).to_contain_text(BUILTIN_DESCRIPTIONS["member"])
-            expect(page.get_by_role("option", name="dispatcher", exact=True)).to_contain_text("1 permission")
-            page.keyboard.press("Escape")
+            expect(held_by("Devi Lestari")).to_have_text(["admin"])
+            expect(edit_roles("Raisal Wardana")).to_have_count(0)  # nobody changes their own
+            edit_roles("Devi Lestari").click()
+            expect(page.get_by_role("heading", name="Devi Lestari", exact=True)).to_be_visible()
+            search, option = page.get_by_role("combobox", name="Search roles", exact=True), lambda name: page.get_by_role("option", name=re.compile(f"^{name}"))
+            expect(option("owner")).to_contain_text(BUILTIN_DESCRIPTIONS["owner"])
+            expect(option("admin")).to_have_attribute("aria-checked", "true")
+            expect(option("dispatcher")).to_contain_text("nexus:box:read")
+            expect(option("dispatcher")).to_have_attribute("aria-checked", "false")
+            save = page.get_by_role("button", name="Save roles", exact=True)
+            expect(save).to_be_disabled()
+            if phone:
+                assert option("dispatcher").bounding_box()["height"] >= 44
+            shot("roles")
+            writes.clear()
+            search.fill("box:read")  # by what a role allows, not only by its name
+            expect(page.get_by_role("option")).to_have_count(1)
+            page.keyboard.press("Enter")
+            search.fill("no such role")
+            expect(page.get_by_text("No roles match.", exact=True)).to_be_visible()
+            search.fill("")
+            expect(option("dispatcher")).to_have_attribute("aria-checked", "true")
+            expect(page.get_by_text("1 added, not saved yet", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Undo", exact=True).click()
+            expect(option("dispatcher")).to_have_attribute("aria-checked", "false")
+            assert writes == [], writes
+            option("dispatcher").click()
+            option("admin").click()
+            expect(page.get_by_text("1 added, 1 removed, not saved yet", exact=True)).to_be_visible()
+            shot("roles-changed")
+            save.click()
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            assert writes == [("PATCH", "nusantara/members/m-devi/roles", {"add": ["dispatcher"], "remove": ["admin"]})], writes
+            page.get_by_role("button", name=re.compile("^Selected")).click()
+            expect(page.get_by_role("option")).to_have_count(1)
+            # Refused by the server: the choice stays, with the reason.
+            page.get_by_role("button", name=re.compile("^All")).click()
+            closed.add("nusantara")
+            option("admin").click()
+            save.click()
+            expect(page.get_by_text("You don’t have access to this action.", exact=True)).to_be_visible()
+            expect(option("admin")).to_have_attribute("aria-checked", "true")
+            closed.clear()
+            page.get_by_role("link", name="All members", exact=True).click()
+            expect(held_by("Devi Lestari")).to_have_text(["dispatcher"])
+            visit("/orgs/nusantara/members/m-raisal")
+            expect(page.get_by_text("Another administrator has to change your own roles.", exact=True)).to_be_visible()
+            visit("/orgs/nusantara/members/m-nobody")
+            expect(page.get_by_role("heading", name="This person isn’t in the list", exact=True)).to_be_visible()
+            visit("/orgs/nusantara/members")
 
             writes.clear()
             hold(page.get_by_role("button", name="Remove Sari Wulandari", exact=True))
@@ -306,7 +376,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert writes[1:] == [("DELETE", "nusantara/members/m-budi", None)], writes
             shot("removed")
 
-            # The platform organization is read-only here, and platform_security may not read its roles: the page says so.
+            # The platform organization is read-only for platform_security, who may not read its roles either: the page says so.
             page.goto(origin + "/orgs/noovoleum/members")
             expect(page.get_by_text("Raisal Wardana (you)", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
@@ -314,12 +384,63 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.locator("p[role=alert], [data-slot=alert]")).to_have_count(0)
             shot("platform-org")
             page.goto(origin + "/orgs/noovoleum/roles")
-            expect(page.get_by_role("heading", name="You can’t see custom roles here", exact=True)).to_be_visible()
-            expect(page.get_by_role("button", name="New role", exact=True)).to_have_count(0)
+            expect(page.get_by_text("Your access doesn’t include managing app roles.", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Auth roles", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="New app role", exact=True)).to_have_count(0)
             expect(page.locator("p[role=alert], [data-slot=card-content][role=alert]")).to_have_count(0)
             shot("roles-not-readable")
             page.goto(origin + "/orgs/noovoleum/overview")
             expect(page.get_by_text("Your access doesn’t include these.", exact=True)).to_be_visible()
+
+            # With auth:org:manage it takes plain members, for app access: no role to choose or change, and platform staff stay.
+            rosters["noovoleum"][1]["role"] = "platform_admin"
+            sign_in_as("raisal", platformRead=True, orgRead=True, orgManage=True)
+            writes.clear()
+            page.goto(origin + "/orgs/noovoleum/members")
+            page.get_by_role("button", name="Add member", exact=True).click()
+            joining = page.get_by_role("dialog", name="Add member")
+            expect(joining.get_by_role("combobox")).to_have_count(0)
+            joining.get_by_label("Email", exact=True).fill("sari@nusantara.example")
+            shot("platform-org-add")
+            joining.get_by_role("button", name="Add member", exact=True).click()
+            expect(joining).to_have_count(0)
+            assert writes == [("POST", "noovoleum/members", {"email": "sari@nusantara.example", "role": "member"})], writes
+            expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
+            expect(page.get_by_role("combobox")).to_have_count(0)
+            expect(page.get_by_role("button", name="Remove Dewi Anggraini", exact=True)).to_have_count(0)
+            shot("platform-org-manage")
+            # App roles, for staff and for yourself too. Auth roles are named, and changed elsewhere.
+            expect(held_by("Dewi Anggraini")).to_have_text(["Auth Owner"])
+            writes.clear()
+            for who, name in (("m-sari", "Sari Wulandari"), ("m-raisal", "Raisal Wardana")):
+                edit_roles(name).click()
+                expect(page.get_by_role("heading", name=name, exact=True)).to_be_visible()
+                expect(page.get_by_role("option", name=re.compile("^(owner|admin|platform_)"))).to_have_count(0)
+                page.get_by_role("option", name=re.compile("^Warden user")).click()
+                page.get_by_role("button", name="Save roles", exact=True).click()
+                expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+                assert writes.pop() == ("PATCH", f"noovoleum/members/{who}/roles", {"add": ["warden_user"], "remove": []})
+                page.get_by_role("link", name="All members", exact=True).click()
+            expect(held_by("Sari Wulandari")).to_have_text(["Warden user"])
+            expect(held_by("Raisal Wardana")).to_have_text(["Auth Admin", "Warden user"])
+            visit("/orgs/noovoleum/roles")
+            page.get_by_role("button", name="People with Warden user", exact=True).click()
+            people = page.get_by_role("dialog", name="People with Warden user")
+            expect(people.get_by_role("option", name=re.compile("^Sari"))).to_have_attribute("aria-checked", "true")
+            shot("role-people")
+            people.get_by_role("option", name=re.compile("^Sari")).click()
+            people.get_by_role("option", name=re.compile("^Dewi")).click()
+            people.get_by_role("button", name="Save people", exact=True).click()
+            expect(people.get_by_text("No changes", exact=True)).to_be_visible()
+            assert [w[1:] for w in writes] == [("noovoleum/members/m-dewi/roles", {"add": ["warden_user"], "remove": []}), ("noovoleum/members/m-sari/roles", {"add": [], "remove": ["warden_user"]})], writes
+            page.keyboard.press("Escape")
+            expect(people).to_have_count(0)
+            shot("platform-roles")
+            visit("/orgs/noovoleum/members")
+            hold(page.get_by_role("button", name="Remove Sari Wulandari", exact=True))
+            expect(page.get_by_text("Sari Wulandari", exact=True)).to_have_count(0)
+            rosters["noovoleum"][1]["role"] = "platform_security"
+            writes.clear()
 
             # A custom-role member reads the list and changes nothing.
             rosters["nusantara"][:] = deepcopy(NUSANTARA)
@@ -329,24 +450,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
 
-            # An admin does not change an owner's role. Removing one is allowed while another owner remains; a stale list is
-            # still refused by the server, and a list that shows one owner offers no removal. Staff rows are never removed.
+            # An admin neither changes nor removes an owner, and staff rows are never removed.
             rosters["nusantara"][:] = [*deepcopy(NUSANTARA), member("wulan", "owner,dispatcher"), member("tono", "platform_admin")]
             rosters["nusantara"][1]["role"] = "admin,dispatcher"
             sign_in_as("devi")
             page.goto(origin + "/orgs/nusantara/members")
-            expect(page.get_by_role("combobox", name="Role of budi@nusantara.example", exact=True)).to_be_visible()
-            for owner in ("raisal@noovoleum.example", "wulan@nusantara.example"):
-                expect(page.get_by_role("combobox", name=f"Role of {owner}", exact=True)).to_have_count(0)
-            expect(page.get_by_role("button", name="Remove Wulan Pertiwi", exact=True)).to_be_visible()
+            expect(edit_roles("Budi Santoso")).to_be_visible()
+            for owner in ("Raisal Wardana", "Wulan Pertiwi"):
+                expect(edit_roles(owner)).to_have_count(0)
+                expect(page.get_by_role("button", name=f"Remove {owner}", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Remove Budi Santoso", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Remove Tono Hartono", exact=True)).to_have_count(0)
             shot("admin")
-            rosters["nusantara"][:] = [m for m in rosters["nusantara"] if m["id"] != "m-wulan"]
-            hold(page.get_by_role("button", name="Remove Raisal Wardana", exact=True))
-            expect(page.get_by_text("The last owner cannot be removed. Make another member an owner first.", exact=True)).to_be_visible()
-            page.goto(origin + "/orgs/nusantara/members")
-            expect(page.get_by_role("button", name="Remove Budi Santoso", exact=True)).to_be_visible()
-            expect(page.get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
 
             # A suspended organization is read-only for its owner.
             rosters["nusantara"][:] = deepcopy(NUSANTARA)
@@ -355,7 +470,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/orgs/nusantara/members")
             expect(page.get_by_text("This organization is not active, so its members can’t be changed.", exact=True)).to_be_visible()
             expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
-            for control in (page.get_by_role("button", name="Add member", exact=True), page.get_by_role("button", name="Remove Devi Lestari", exact=True), page.get_by_role("combobox", name="Role of devi@nusantara.example", exact=True)):
+            for control in (page.get_by_role("button", name="Add member", exact=True), page.get_by_role("button", name="Remove Devi Lestari", exact=True), edit_roles("Devi Lestari")):
                 expect(control).to_have_count(0)
             shot("inactive")
             closed.clear()
@@ -449,16 +564,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_be_visible()
             expect(page.get_by_role("columnheader", name="Since")).to_have_count(0)
-            expect(page.get_by_role("combobox", name="Role of raisal@noovoleum.example", exact=True)).to_have_count(0)
+            expect(edit_roles("Raisal Wardana")).to_have_count(0)
             expect(page.get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
             shot("operator")
             before = len(reads)
-            sari_role = page.get_by_role("combobox", name="Role of sari@nusantara.example", exact=True)
+            sari_role = edit_roles("Sari Wulandari")
             sari_role.click()
-            expect(page.get_by_role("option", name="owner", exact=True)).to_have_count(0)
-            page.get_by_role("option", name="dispatcher", exact=True).click()
-            expect(sari_role).to_have_text("dispatcher")
-            assert writes == [("PATCH", "nusantara/members/m-sari", {"role": "dispatcher"})], writes
+            expect(page.get_by_role("option", name=re.compile("^admin"))).to_be_visible()
+            expect(page.get_by_role("option", name=re.compile("^owner"))).to_have_count(0)
+            page.get_by_role("option", name=re.compile("^dispatcher")).click()
+            page.get_by_role("button", name="Save roles", exact=True).click()
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            assert writes == [("PATCH", "nusantara/members/m-sari/roles", {"add": ["dispatcher"], "remove": []})], writes
             assert len(reads) > before, "the list is read again after a change"
             # Its Overview names the organization and leaves out the operator's own access.
             visit("/orgs/nusantara/overview")
@@ -554,22 +671,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             edit_org.click()
             expect(page.locator("select[name=status]")).to_have_value("suspended")
             closed.clear()
-
-            # A list read that began before a change does not come back over it.
-            reads.clear()
-            hold_next[0] = 2  # the roles are asked for once the rows are in
-            page.goto(origin + "/orgs/nusantara/members")
-            sari_role.click()
-            wait_parked("the roles")
-            page.get_by_role("option", name="admin", exact=True).click()
-            expect(page.get_by_text("Role updated to admin", exact=True)).to_be_visible()
-            release()
-            expect(sari_role).to_have_text("admin")
-            page.wait_for_timeout(200)
-            expect(sari_role).to_be_focused()
-            sari_role.click()
-            expect(page.get_by_role("option", name="dispatcher")).to_be_visible()
-            page.keyboard.press("Escape")
 
             # Suspending an organization you administer: the save is done, and nothing is offered until the console knows your access again.
             rosters["nusantara"].append(member("dewi", "admin"))
@@ -720,37 +821,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 return issues;
             }""")
             assert not overflow, f"large {width}px {theme} layout overflow: {overflow[:5]}"
-
-            long_role_trigger = page.get_by_role("combobox", name="Role of muhammad.raditya.kusumawijaya.prawiranegara@operations.nusantara.example", exact=True)
-            expect(long_role_trigger).to_have_attribute("title", "regional_station_operations_lead")
-            expect(long_role_trigger).to_have_text("regional_station_operations_lead")
-            val_style = long_role_trigger.locator("span").first.evaluate("e => ({ overflow: getComputedStyle(e).overflow, textOverflow: getComputedStyle(e).textOverflow })")
-            assert val_style["overflow"] == "hidden" and val_style["textOverflow"] == "ellipsis", val_style
             if phone:
-                assert long_role_trigger.bounding_box()["height"] >= 44
-                assert page.get_by_role("button", name="Remove Muhammad Raditya Kusumawijaya Prawiranegara", exact=True).bounding_box()["height"] >= 44
-
+                for control in (page.get_by_label("Edit roles of Muhammad Raditya Kusumawijaya Prawiranegara", exact=True), page.get_by_role("button", name="Remove Muhammad Raditya Kusumawijaya Prawiranegara", exact=True)):
+                    assert control.bounding_box()["height"] >= 44
             if screenshots and width in (1440, 390):
                 page.screenshot(path=f"{screenshots}/members-large-{width}-{theme}.png", animations="disabled")
-
-            long_role_trigger.click()
-            page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")
-            expect(page.get_by_role("option", name="regional_station_operations_lead", exact=True)).to_contain_text("5 permissions")
-            expect(page.get_by_role("option", name="dispatcher", exact=True)).to_contain_text("1 permission")
-            expect(page.get_by_role("option", name="station_observer_readonly_audit", exact=True)).to_contain_text("0 permissions")
-            expect(page.get_by_role("option", name="owner", exact=True)).to_contain_text(BUILTIN_DESCRIPTIONS["owner"])
-            popup_box = page.evaluate("""() => {
-                const lb = [...document.querySelectorAll('[role="listbox"]')].find(e => e.getBoundingClientRect().width > 0);
-                if (!lb) return null;
-                const r = lb.getBoundingClientRect();
-                return { left: r.left, right: r.right, width: r.width, sw: lb.scrollWidth, cw: lb.clientWidth, innerWidth };
-            }""")
-            assert popup_box and popup_box["left"] >= 0 and popup_box["right"] <= width + 1 and popup_box["sw"] <= popup_box["cw"] + 1, f"large {width}px {theme} popup overflow: {popup_box}"
-            if phone:
-                assert page.get_by_role("option", name="regional_station_operations_lead", exact=True).evaluate("e => parseFloat(getComputedStyle(e).height)") >= 44
+            finding = page.get_by_role("searchbox", name="Search members", exact=True)
+            finding.fill("regional_station raditya")
+            expect(page.locator("tbody tr")).to_have_count(1)
+            finding.fill("nobody at all")
+            expect(page.get_by_text("No members match.", exact=True)).to_be_visible()
+            finding.fill("raditya")
+            page.get_by_label("Edit roles of Muhammad Raditya Kusumawijaya Prawiranegara", exact=True).click()
+            expect(page.get_by_role("option", name=re.compile("^regional_station_operations_lead"))).to_have_attribute("aria-checked", "true")
+            expect(page.get_by_role("option", name=re.compile("^station_observer_readonly_audit"))).to_contain_text("0 permissions")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"large {width}px {theme}: the picker overflows"
             if screenshots and width in (1440, 390):
-                page.screenshot(path=f"{screenshots}/members-large-select-{width}-{theme}.png", animations="disabled")
-            page.keyboard.press("Escape")
+                page.screenshot(path=f"{screenshots}/members-large-roles-{width}-{theme}.png", animations="disabled")
 
             assert not errors, errors
             context.close()

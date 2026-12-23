@@ -51,6 +51,8 @@ function forbiddenKey(v: unknown): string | null {
 
 type ValueRule = (v: unknown) => boolean
 const text = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 4096
+/** A stored role list has no length limit (audit-write.ts memberRoles). */
+const roleText = (v: unknown) => typeof v === "string" && v.length > 0
 const nullableText = (v: unknown): v is string | null => v === null || text(v)
 const textList = (v: unknown): v is string[] => Array.isArray(v) && v.every(text)
 const bool = (v: unknown): v is boolean => typeof v === "boolean"
@@ -67,9 +69,9 @@ const valueRules: Record<string, ValueRule> = {
   app: text,
   permission: (v) => text(v) || permissionMap(v),
   permissions: permissionMap,
-  role: text,
+  role: roleText,
   roles: textList,
-  previous_role: text,
+  previous_role: roleText,
   previous_roles: textList,
   previous_status: text,
   status: text,
@@ -148,6 +150,7 @@ const auditEventRules: Record<string, EventRule> = {
   "org.member.added": memberEvent,
   "org.member.removed": memberEvent,
   "org.member.role_changed": { required: ["org_id", "user_id", "role", "previous_role"] },
+  "org.member.app_roles_changed": { required: ["org_id", "user_id", "added", "removed"] },
   "org.invitation.created": { required: ["org_id", "role"] },
   "org.invitation.cancelled": { required: ["org_id", "role"] },
   "platform.staff.roles_updated": { required: ["org_id", "user_id", "roles"] },
@@ -261,6 +264,7 @@ export const semanticType: Record<string, string> = {
   "member.add": "org.member.added",
   "member.remove": "org.member.removed",
   "member.role": "org.member.role_changed",
+  "member.app_roles": "org.member.app_roles_changed",
   "invitation.create": "org.invitation.created",
   "invitation.cancel": "org.invitation.cancelled",
   "staff.roles": "platform.staff.roles_updated",
