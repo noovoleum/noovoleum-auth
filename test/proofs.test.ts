@@ -15276,6 +15276,43 @@ syncBuiltinESMExports();`)
       expect(["8.8.8.8", "192.0.1.1", "198.20.0.1", "223.255.255.255", "2606:4700:4700::1111", "::ffff:8.8.8.8"].filter(isPrivateIp)).toEqual([])
     }, 60_000)
 
+    test("r8 another client ID at the same issuer: with accounts linked, only an Owner who is linked and stays the same person may move to it", async () => {
+      await activate()
+      await seedLink("authentik", "staff-sub", ids["staff@agrinas.test"]!)
+      const first = await active(), move = async () => outcome(await atIdp(await start({ clientId: "another-client" })))
+      expect(await move()).toBe("owner_not_linked")
+      expect(await active()).toBe(first)
+      // A new secret or other domains for the same client: no link needed.
+      await activate()
+      await activate({ clientSecret: undefined, domains: [] })
+      expect(await view()).toMatchObject({ clientId: "staff-client", domains: [], links: 1 })
+      await seedLink("authentik", "owner-sub", owner.uid)
+      idp.setClaims({ sub: "another-sub" })
+      expect(await move()).toBe("subject_changed")
+      idp.setClaims({ sub: "owner-sub" })
+      expect(await move()).toBe("saved")
+      expect(await view()).toMatchObject({ clientId: "another-client", links: 2 })
+      // With no links there is nobody to move.
+      await qa(`delete from account where "providerId"='authentik'`)
+      await activate()
+    }, 60_000)
+
+    test("r9 userinfo: a profile that does not name the ID token's subject is nobody's, at sign-in and at account-info", async () => {
+      await activate()
+      await seedLink("authentik", "owner-sub", owner.uid)
+      idp.setClaims({ email: "" }) // an ID token without an address sends us to userinfo
+      const profile = { sub: "owner-sub", email: owner.email, email_verified: true }
+      idp.answers["/userinfo"] = () => Response.json(profile)
+      expect((await staffSignIn()).email).toBe(owner.email)
+      const [{ id }] = await q(`select id from account where "providerId"='authentik' and "userId"=$1`, [owner.uid])
+      const info = async () => { const r = await req(host, `/api/auth/account-info?accountId=${id}`, { jar: owner.jar }); return [r.status, (await r.json()).user?.email] }
+      expect(await info()).toEqual([200, owner.email])
+      for (const sub of [undefined, null, "", "somebody-else"]) {
+        idp.answers["/userinfo"] = () => Response.json({ ...profile, sub })
+        expect([sub, await info(), (await staffSignIn()).email]).toEqual([sub, [401, undefined], undefined])
+      }
+    }, 60_000)
+
     test("the table takes no unattributed write and holds one connection and one candidate at most", async () => {
       const put = (slot: string) => [`insert into staff_sso(slot,id,config,user_id,session_id,expires_at) values($1,$2,'x','u','s',now())`, [slot, randomUUID()]] as const
       await expect(db.query(...put("active") as unknown as [string, unknown[]])).rejects.toThrow(/unattributed write to staff_sso/)

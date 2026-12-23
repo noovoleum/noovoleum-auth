@@ -85,11 +85,15 @@ export async function buildStaffProvider(context: AuthContext, oidc: StaffOidc):
     endSessionEndpoint: oidc.endSessionEndpoint, scopes: ["openid", "email", "profile"], pkce: true, requireEmailVerification: true,
     accountSubject: ({ profile }) => text(profile.sub) ? profile.sub : "",
     getToken: ({ code, redirectURI, codeVerifier }) => askTokens({ grant_type: "authorization_code", code, redirect_uri: redirectURI, ...(codeVerifier && { code_verifier: codeVerifier }) }),
-    // The plugin has verified the ID token by now, and compares its subject with the one returned here.
+    // The plugin has verified the ID token by now. It compares subjects only when the profile names one, so a userinfo answer
+    // without one is refused here: it could be anybody's.
     getUserInfo: async ({ idToken, accessToken }) => {
-      let profile: Record<string, unknown> = idToken ? decodeJwt(idToken) : {}
-      if (!text(profile.email) && oidc.userInfoEndpoint && accessToken)
+      const claims: Record<string, unknown> = idToken ? decodeJwt(idToken) : {}
+      let profile = claims
+      if (!text(claims.email) && oidc.userInfoEndpoint && accessToken) {
         profile = await fetchJsonObject(oidc.userInfoEndpoint, { headers: { authorization: `Bearer ${accessToken}` } })
+        if (!text(profile.sub) || profile.sub !== claims.sub) return null
+      }
       return { ...profile, emailVerified: profile.email_verified, image: profile.picture } as never
     },
   }] })

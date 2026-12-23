@@ -199,9 +199,10 @@ async function testOutcome(u: URL, raw: string | null, liveSession: () => Promis
     const next = await openStaff(row.config), now = await currentStaff(c)
     if ((now?.id ?? null) !== next.base) return "staff_sso_changed"
     if (await movesLinkedAccounts(c, next.oidc.issuer, now)) return "issuer_change_linked"
-    // Another application on the same server may name people differently. While accounts are linked, only an Owner who is
-    // linked too can show that it does not.
-    const elsewhere = !!now && canonicalIssuer(now.issuer) !== canonicalIssuer(next.oidc.issuer) && await linkCount(c, ssoProvider) > 0
+    // Another application on the same server, told by its issuer or its client ID, may name people differently. While accounts
+    // are linked, only an Owner who is linked too can show that it does not.
+    const elsewhere = !!now && (now.clientId !== next.oidc.clientId || canonicalIssuer(now.issuer) !== canonicalIssuer(next.oidc.issuer))
+      && await linkCount(c, ssoProvider) > 0
     const refused = await refusedIdentity(c, who.userId, seen, elsewhere)
     if (refused) return refused
     const before = await effectiveSsoDomains(c)

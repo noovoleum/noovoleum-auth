@@ -62,13 +62,13 @@ purpose; `finishStaffTest` takes it before Better Auth sees the request.
 | Signature, issuer, audience, expiry, nonce | callback | `id_token_invalid` |
 | Verified address, equal to the Owner's | callback, under the lock | `email_not_verified`, `email_mismatch` |
 | The subject the Owner is already linked with, and nobody else's | callback, under the lock | `subject_changed`, `subject_taken` |
-| Another issuer on the same server while accounts are linked: this Owner is linked too | under the lock | `owner_not_linked` |
+| Another issuer or client ID on the same server while accounts are linked: this Owner is linked too | under the lock | `owner_not_linked` |
 | Same person, session, candidate bytes and base connection, within 10 minutes | callback, under the lock | `session_changed`, `candidate_changed`, `staff_sso_changed`, `expired_state` |
 
-**Another server** means another origin. **Another issuer** on the same server, such as a second Authentik application, is
-allowed, but it may name people differently, so an Owner without a link proves nothing for the others. Issuers are compared
-without the case of scheme and host, a default port or a trailing slash. What is stored, and what the ID token's `iss` has to
-equal, is the exact text the server published.
+**Another server** means another origin. **Another issuer or client ID** on the same server, such as a second Authentik
+application, is allowed, but it may name people differently, so an Owner without a link proves nothing for the others. A new
+secret or other email domains alone stay open to them. Issuers are compared without the case of scheme and host, a default
+port or a trailing slash. What is stored, and what the ID token's `iss` has to equal, is the exact text the server published.
 
 A refusal leaves the connection in use untouched. **Test sign-in** runs the same checks on the connection in use and writes
 nothing.
@@ -83,6 +83,4 @@ after. `sso.staff.reset` records the way back, `cli sso reset`. Neither carries 
 - With no connection configured and links left over, a new connection is refused: nothing says which server they belong to.
   Put the old server's settings back in the environment, or have the links removed, first.
 - The address guard resolves a name before the fetch and does not pin the address, like the per-organization connections.
-- The same issuer with another client is not treated as another issuer. A server that shares one issuer between applications
-  and names people per application could still change the subjects; an unlinked Owner's test would not show it.
 - The test proves one Owner's account. Another person's account at the same server is not checked.
