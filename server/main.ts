@@ -768,10 +768,11 @@ const ApiRoutes = HttpApiBuilder.layer(Api, { openapiPath: "/v1/openapi.json" })
   Layer.provide([SessionAuthLive, RegistrationAuthLive]),
 )
 
+const Static = HttpStaticServer.layer({ root: webRoot, spa: true, index: "index.html", cacheControl: "no-cache" })
 // Vite content-hashes everything under dist/web/assets, so an edge (Cloudflare) and browsers keep it for a year without
 // revalidating through the tunnel; the SPA shell and unhashed files stay no-cache so a deploy is picked up immediately.
-const Assets = HttpStaticServer.layer({ root: webRoot, prefix: "/assets", cacheControl: "public, max-age=31536000, immutable" })
-const Static = HttpStaticServer.layer({ root: webRoot, spa: true, index: "index.html", cacheControl: "no-cache" })
+// A prefixed route sees the URL without its prefix, so this root is the assets directory itself.
+const Assets = HttpStaticServer.layer({ root: `${webRoot}/assets`, prefix: "/assets", cacheControl: "public, max-age=31536000, immutable" })
 
 // The server adapter wraps every request in HttpMiddleware.tracer (W3C traceparent honoured, 5xx marks the span Error, http.* semantic
 // attributes; the router adds http.route), so nothing is added here; the span names come from Servers below.
