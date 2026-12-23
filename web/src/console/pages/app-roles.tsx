@@ -112,7 +112,7 @@ function AppRoleRow({ orgId, role, known, stale, canEdit, edit, give, refresh }:
     <div className="flex flex-wrap gap-1">
       <Button variant="outline" size="sm" disabled={stale} aria-label={`People with ${role.name}`} onClick={give}>People</Button>
       <Button variant="outline" size="sm" disabled={!canEdit || stale} aria-label={`Edit ${role.name}`} onClick={edit}>Edit</Button>
-      <ConfirmButton mode="hold" label="Delete" variant="ghost" size="sm" disabled={stale} aria-label={`Delete ${role.name}`} description={`Delete ${role.name}. Everyone who holds it loses this access.`} onConfirm={remove} />
+      <ConfirmButton mode="hold" label="Delete" variant="ghost" size="sm" disabled={stale} aria-label={`Delete ${role.name}`} description={`Delete ${role.name}. People with this role now: ${role.members.length}. They lose what it allows.`} onConfirm={remove} />
     </div>
     {error && <p role="alert" className="text-sm text-destructive lg:col-span-3">{error}</p>}
   </div>

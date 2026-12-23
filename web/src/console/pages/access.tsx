@@ -198,39 +198,24 @@ function OrgEdit({ item, onDone }: { item?: Detail; onDone: () => void }) {
     </fieldset>
   </form>
 }
-function MemberRole({ org, member, roles }: { org: string; member: NonNullable<Detail["members"]>[number]; roles: string[] }) {
+function MemberActions({ org, member }: { org: string; member: NonNullable<Detail["members"]>[number] }) {
   const refresh = useRefreshAccess()
-  const [busy,setBusy] = useState(false), [error,setError] = useState("")
-  const options = [...new Set([member.role,"admin","member",...roles.filter((r) => r !== "owner" && !r.startsWith("platform_"))])]
-  return <form className="space-y-1" key={member.role} onSubmit={async (event) => {
-    event.preventDefault()
-    if (busy) return
-    const role = new FormData(event.currentTarget).get("role")
-    setBusy(true); setError("")
-    try {
-      await json(`${path("orgs",org)}/members/${encodeURIComponent(member.member_id)}`, {method:"PATCH",body:JSON.stringify({role})})
-      await refresh()
-    } catch (e) { setError(e instanceof Error ? e.message : "Could not update the role.") }
-    finally { setBusy(false) }
-  }}>
-    <fieldset disabled={busy} className="flex flex-wrap items-center gap-2">
-      <NativeSelect name="role" aria-label={`Role for ${member.name}`} className="w-40" defaultValue={member.role}>
-        {options.map((role) => <option key={role}>{role}</option>)}
-      </NativeSelect>
-      <Button size="sm" variant="outline">{busy ? "Saving…" : "Save role"}</Button>
+  const [error,setError] = useState("")
+  return <div className="space-y-1">
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-muted-foreground [overflow-wrap:anywhere]">{member.role.split(",").join(", ")}</span>
+      <Button asChild size="sm" variant="outline"><Link to="/orgs/$orgId/members/$memberId" params={{ orgId: org, memberId: member.member_id }} aria-label={`Edit roles of ${member.name}`}>Edit roles</Link></Button>
       <ConfirmButton size="sm" variant="ghost" mode="hold" label="Remove member" description="This does not delete their account."
         onConfirm={async () => {
-          if (busy) return
-          setBusy(true); setError("")
+          setError("")
           try {
             await json(`${path("orgs",org)}/members/${encodeURIComponent(member.member_id)}`, {method:"DELETE"})
             await refresh()
           } catch (e) { setError(e instanceof Error ? e.message : "Could not remove the member.") }
-          finally { setBusy(false) }
         }} />
-    </fieldset>
+    </div>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-  </form>
+  </div>
 }
 export type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: React.ReactNode; session?: boolean
   onSuccess?: (result: { ok?: boolean; id?: string; [key: string]: unknown }) => void
@@ -395,7 +380,7 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
             : <ul className="divide-y rounded-lg border bg-card">{org ? item.members?.map((m) => <li key={m.member_id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-sm">
         <span className="[overflow-wrap:anywhere]"><span className="font-medium">{m.name}</span> · <span className="text-muted-foreground">{m.email}</span></span>
         {me.orgManage && item.eligible && !item.pinned && m.id !== me.user.id && !m.role.split(",").some((r) => r === "owner" || r.toLowerCase().startsWith("platform_"))
-          ? <MemberRole org={id} member={m} roles={item.roles ?? []} /> : <span className="text-muted-foreground">{m.role}</span>}
+          ? <MemberActions org={id} member={m} /> : <span className="text-muted-foreground">{m.role}</span>}
       </li>) : item.memberships?.map((m) => <li key={m.id} className="flex flex-wrap justify-between gap-2 px-4 py-2.5 text-sm">
         {me.orgRead ? <Link to="/system/organizations/$id" params={{id:m.id}} className="underline underline-offset-4">{m.name}</Link> : <span>{m.name}</span>}
         <span className="text-muted-foreground">{m.role}</span>

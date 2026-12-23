@@ -255,7 +255,7 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
     <QueryState pending={query.isPending} pendingLabel="Loading this member" error={query.error} errorTitle="Could not load this member" onRetry={() => void query.refetch()} retrying={query.isFetching}>
       {!member ? <EmptyState icon={Users} title="This person isn’t in the list" description={query.data?.more ? "Only the first 100 members can be opened here." : "They may have been removed from this organization."} />
         : !rights(member).canSetRole ? <EmptyState icon={Users} title="You can’t change this person’s roles" description={member.user.id === me.user.id ? "Another administrator has to change your own roles." : "Your access doesn’t include it."} />
-        : <section className="grid max-w-3xl gap-3" aria-label="Roles">
+        : <section className="grid max-w-3xl grid-cols-1 gap-3" aria-label="Roles">
             <SectionHeader title={pinned ? "App roles" : "Roles"} description={pinned
               ? "Each one opens an app or a part of it. They never give access to run Auth."
               : "As many as they need. Changes apply at their next token refresh, within 5 minutes."} />
@@ -304,7 +304,7 @@ export function Members({ orgId }: { orgId: string }) {
           <AddMemberDialog orgId={orgId} roles={pinned ? null : roleNames} roleCounts={roleCounts} checking={checking} close={() => setAddOpen(false)} added={refresh} />
         </Dialog>
       )}
-      {myRole && <p className="text-sm text-muted-foreground">Your organization role: <span className="capitalize">{myRole.split(",").map((role) => role.replaceAll("_", " ")).map((role) => role.charAt(0).toUpperCase() + role.slice(1)).join(", ")}</span></p>}
+      {myRole && !pinned && <p className="text-sm text-muted-foreground">Your organization role: <span className="capitalize">{myRole.split(",").map((role) => role.replaceAll("_", " ")).map((role) => role.charAt(0).toUpperCase() + role.slice(1)).join(", ")}</span></p>}
       {pinned && canEdit && <p className="text-sm text-muted-foreground">Add staff here, then give them app roles with Edit roles. Auth administrators are managed under <Link className="underline underline-offset-4" to="/system/staff">Platform staff</Link>.</p>}
       {mayEdit && active === false && <p role="status" className="text-sm text-muted-foreground">This organization is not active, so its members can’t be changed.</p>}
       {canAdd && !pinned && !rolesReadable && <p className="text-sm text-muted-foreground">Your access doesn’t include this organization’s custom roles, so only built-in roles are offered.</p>}

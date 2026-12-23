@@ -345,6 +345,15 @@ async function policyAdmin(user: string, org: string, c: Reader) {
 }
 const auditMember = (c: Reader, actor: string, what: AuditEvent, detail: Record<string, unknown>) =>
   writeAudit(c, `user:${actor}`, what, detail)
+/** Links and unlinks templates (app roles) for one member, with one audit event naming what really changed. */
+const changeAppRoles = async (c: Reader, actor: string, org: string, member: string, add: string[], remove: string[]) => {
+  const removed = (await c.query<{id: string}>(`delete from acl_attachment where org_id=$1 and member_id=$2 and template_id=any($3) returning template_id id`,[org,member,remove])).rows.map((x) => x.id).sort()
+  const added = (await c.query<{id: string}>(`insert into acl_attachment(org_id,template_id,member_id) select $1,t,$2 from unnest($3::text[]) t on conflict do nothing returning template_id id`,[org,member,add])).rows.map((x) => x.id).sort()
+  if (!added.length && !removed.length) return
+  const { userId } = (await c.query<{userId: string}>(`select "userId" from member where id=$1`,[member])).rows[0]!
+  await auditMember(c,actor,"member.app_roles",{ orgId:org, userId, added, removed })
+}
+const permissionsByResource = (perms: string[]) => Object.fromEntries(Object.entries(Object.groupBy(perms, (p) => p.slice(0,p.lastIndexOf(":")))).map(([resource,own]) => [resource,own!.map((p) => p.slice(resource.length+1))]))
 const isPlatformRole = (role: string) => Object.hasOwn(PLATFORM_ROLES, role)
 /** Staff roles this page assigns. Developer access keeps its own toggle and ceiling check (CONSOLE §3). */
 const STAFF_ROLES = Object.keys(PLATFORM_ROLES).filter((role) => role !== "platform_developer")
@@ -1829,8 +1838,7 @@ export async function engine(r: Request) {
         if (!target) return err(404,"not_found")
         if (pinned) {
           if ((await c.query(`select id from acl_template where org_id=$1 and id=any($2)`,[org,add])).rowCount !== add.length) return err(400,"invalid_role")
-          await c.query(`delete from acl_attachment where org_id=$1 and member_id=$2 and template_id=any($3)`,[org,member,remove])
-          await c.query(`insert into acl_attachment(org_id,template_id,member_id) select $1,t,$2 from unnest($3::text[]) t on conflict do nothing`,[org,member,add])
+          await changeAppRoles(c,s.userId,org,member,add,remove)
           return reply({ ok:true })
         }
         const held = roleTokens(target.role), isOwner = (role: string | undefined) => roleTokens(role ?? "").includes("owner")
@@ -1841,7 +1849,8 @@ export async function engine(r: Request) {
         if (custom.some(reservedMemberRole) || (await c.query(`select distinct role from "organizationRole" where "organizationId"=$1 and role=any($2)`,[org,custom])).rowCount !== custom.length) return err(400,"invalid_role")
         const next = [...held.filter((x) => !remove.includes(x)), ...add.filter((x) => !held.includes(x))]
         const role = next.join(",") || "member"
-        if (next.length > 50) return err(400,"too_many_roles")
+        // Someone already above the limit can still have roles taken away, a few at a time.
+        if (next.length > 50 && next.length >= held.length) return err(400,"too_many_roles")
         if (role !== target.role) {
           await c.query(`update member set role=$2 where id=$1`,[member,role])
           await auditMember(c,s.userId,"member.role",{ orgId:org, userId:target.userId, previousRole:target.role, role })
@@ -1856,8 +1865,8 @@ export async function engine(r: Request) {
         if (p[4] === "members" && ID.test(p[5] ?? "")) {
           const member = p[5]!
           if (!(await c.query(`select 1 from member where id=$1 and "organizationId"=$2`,[member,org])).rowCount) return err(404,"not_found")
-          if (r.method === "PUT") await c.query(`insert into acl_attachment values($1,$2,$3) on conflict do nothing`,[org,id,member])
-          else if (r.method === "DELETE") await c.query(`delete from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`,[org,id,member])
+          if (r.method === "PUT") await changeAppRoles(c,s.userId,org,member,[id],[])
+          else if (r.method === "DELETE") await changeAppRoles(c,s.userId,org,member,[],[id])
           else return err(404,"not_found")
           return reply({ ok:true })
         }
@@ -1875,6 +1884,7 @@ export async function engine(r: Request) {
         if (old && old.version !== b.version-1) return err(409,"template_version")
         if (!old && b.version !== 1) return err(409,"template_version")
         await c.query(`insert into acl_template values($1,$2,$3,$4,$5) on conflict(org_id,id) do update set name=excluded.name,permissions=excluded.permissions,version=excluded.version`,[org,id,b.name,JSON.stringify([...new Set(b.permissions)].sort()),b.version])
+        await writeAudit(c,`user:${s.userId}`,old ? "role.update" : "role.create",{ orgId:org, role:`template_${id}`, permission:permissionsByResource([...new Set(b.permissions as string[])].sort()) })
         return reply({ id,version:b.version })
       })
       return err(404,"not_found")

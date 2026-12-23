@@ -34,7 +34,7 @@ export function AssignPicker({ noun, items, held, inherited, disabled, save }: {
   const add = changed.filter(direct), remove = changed.filter((id) => !direct(id))
   const shown = view === "all" ? items : items.filter((i) => has(i.id) || held.has(i.id))
   const off = disabled || busy
-  const toggle = (id: string) => { if (!off) { setError(null); setDraft((d) => new Map(d).set(id, !direct(id))) } }
+  const toggle = (id: string) => { if (!off) { setError(null); setDraft((d) => { const next = new Map(d), on = !direct(id); if (on === held.has(id)) next.delete(id); else next.set(id, on); return next }) } }
   const submit = async () => {
     setBusy(true)
     setError(null)
@@ -43,15 +43,15 @@ export function AssignPicker({ noun, items, held, inherited, disabled, save }: {
     finally { setBusy(false) }
   }
   return (
-    <div className="grid gap-3">
+    <div className="grid min-w-0 grid-cols-1 gap-3">
       <ToggleGroup type="single" variant="outline" size="sm" value={view} onValueChange={(v) => { if (v) setView(v) }} aria-label={`Which ${noun.many} to show`} className="justify-self-start">
-        <ToggleGroupItem value="all">All {items.length}</ToggleGroupItem>
-        <ToggleGroupItem value="selected">Selected {items.filter((i) => has(i.id)).length}</ToggleGroupItem>
+        <ToggleGroupItem value="all" className="flex-none px-3">All {items.length}</ToggleGroupItem>
+        <ToggleGroupItem value="selected" className="flex-none px-3">Selected {items.filter((i) => has(i.id)).length}</ToggleGroupItem>
       </ToggleGroup>
       <div className="overflow-hidden rounded-lg border bg-card">
         <Command className="h-auto rounded-none bg-transparent">
           <CommandInput placeholder={`Search ${noun.many}`} />
-          <CommandList className="h-[22rem] max-h-[50svh]" aria-label={noun.many} aria-multiselectable>
+          <CommandList className={cn("max-h-[50svh]", items.length > 6 && "h-[22rem]")} aria-label={noun.many} aria-multiselectable>
             <CommandEmpty>No {noun.many} match.</CommandEmpty>
             {[...new Set(shown.map((i) => i.group))].map((group) => {
               const rows = shown.filter((i) => i.group === group)

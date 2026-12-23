@@ -30,7 +30,7 @@ const LABEL: Record<string, string> = {
   "org.created": "Org created", "org.status.changed": "Org status", "role.changed": "Role changed", "member.invited": "Member invited",
   "permission.updated": "Permission updated", "permission.added": "Permission added", "permission.removed": "Permission removed",
   "app.merged": "App merged", "app.registered": "App registered", "launch.updated": "Launch settings updated",
-  "audit.exported": "Audit exported", "member.role": "Member role changed", "invitation.create": "Invitation sent",
+  "audit.exported": "Audit exported", "member.role": "Member role changed", "member.app_roles": "App roles changed", "invitation.create": "Invitation sent",
   "member.add": "Member added", "role.create": "Role created", "ceiling": "Allowed permissions changed",
   "register": "App permissions registered", "organization.status": "Organization status changed", "oauth.consent.granted": "OAuth consent granted",
   "platform.elevation.requested": "Elevation requested", "platform.elevation.approved": "Elevation approved",

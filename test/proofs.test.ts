@@ -15786,6 +15786,14 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       expect(await change(admin.jar, m.worker, { add: long })).toEqual([400, "too_many_roles"]) // `member` is the 51st
       expect(await change(admin.jar, m.worker, { add: long.slice(1) })).toBe(200)
       expect((await q(`select detail->>'role' role from acl_audit where what='member.role' and detail->>'userId'=$1 order by id desc limit 1`, [worker.id]))[0]!.role).toBe(["member", ...long.slice(1)].join(","))
+      // Above the limit, and longer than any other audit field: roles still come off a few at a time, and none go on.
+      const many = Array.from({ length: 80 }, (_, i) => `old_${String(i).padStart(2, "0")}_${"y".repeat(50)}`)
+      await qa(`update member set role=$2 where id=$1`, [m.worker, many.join(",")])
+      expect(await change(admin.jar, m.worker, { add: ["p26_reader"] })).toEqual([400, "too_many_roles"])
+      expect(await change(admin.jar, m.worker, { add: ["p26_reader"], remove: [many[0]] })).toEqual([400, "too_many_roles"])
+      expect(await change(admin.jar, m.worker, { remove: [many[0]] })).toBe(200)
+      expect(await workerRole()).toBe(many.slice(1).join(","))
+      expect((await q(`select detail from acl_audit where what='member.role' and detail->>'userId'=$1 order by id desc limit 1`, [worker.id]))[0]!.detail).toMatchObject({ previousRole: many.join(","), role: many.slice(1).join(",") })
       expect((await call(admin.jar, org, `/members/${m.worker}`, "DELETE")).status).toBe(200)
 
       // The platform org: the names are app roles, for managers of organizations only, and the stored role never moves.
@@ -15799,7 +15807,16 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       expect(await opens(worker.jar)).toBe("code")
       const list = async () => ((await call(operator.jar, pin, "/templates")).body.items as { id: string; members: string[] }[]).find((t) => t.id === id)!.members
       expect(await list()).toEqual([staff, self].sort())
+      expect(await change(operator.jar, staff, { add: [id] }, pin)).toBe(200) // held already: nothing changes, nothing is recorded
       expect(await change(operator.jar, staff, { remove: [id] }, pin)).toBe(200)
+      // The older one-link route records the same way.
+      expect((await call(operator.jar, pin, `/templates/${id}/members/${staff}`, "PUT", {})).status).toBe(200)
+      expect((await call(operator.jar, pin, `/templates/${id}/members/${staff}`, "DELETE")).status).toBe(200)
+      const recorded = [[[id], []], [[], [id]], [[id], []], [[], [id]]].map(([added, removed]) => ({ added, removed }))
+      expect(await q(`select actor,detail from acl_audit where what='member.app_roles' and detail->>'userId'=$1 order by id`, [worker.id]))
+        .toEqual(recorded.map((x) => ({ actor: `user:${operator.id}`, detail: { orgId: pin, userId: worker.id, ...x } })))
+      expect(await q(`select data->'added' added,data->'removed' removed from event_outbox where class='audit' and type='org.member.app_roles_changed' and data->>'user_id'=$1 order by at,event_id`, [worker.id])).toHaveLength(recorded.length)
+      expect(await q(`select detail from acl_audit where what='role.create' and detail->>'role'=$1`, [`template_${id}`])).toEqual([{ detail: { orgId: pin, role: `template_${id}`, permission: { "nexus:box": ["read"] } } }])
       expect([await opens(worker.jar), await list(), (await memberOf(pin, worker.id)).role, (await memberOf(pin, operator.id)).role]).toEqual(["no_app_access", [self], "member", "platform_admin"])
     } finally {
       await qa(`delete from acl_template where org_id=$1 and id=$2`, [pin, id])
