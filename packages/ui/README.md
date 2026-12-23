@@ -51,7 +51,7 @@ export function Layout() {
     <AppShell
       app={{ id: "nexus", title: "Nexus" }}
       apps={apps}
-      crumbs={[{ label: org.name, link: <Link to="/" /> }, { label: "Stations" }]}
+      crumbs={[{ label: "Stations" }]}
       onSearch={openPalette /* yours; runs from the search button and Ctrl/Cmd+K */}
       account={{ name: "Ari Pratama", email: "ari@staff.example", onSignOut: signOut }}
       scope={<ScopeSelector label="organization" items={orgs} current={org} onSelect={setOrgId} />}
@@ -65,20 +65,20 @@ export function Layout() {
 
 | Slot | Holds | Keep out |
 |---|---|---|
-| App bar, left | App selector, then the breadcrumb | Organization switcher, page actions |
+| App bar, left | App selector, `ScopeSelector` (organization), then the breadcrumb | Page actions |
 | App bar, right | Search, theme, account | Navigation, counts |
-| Sidebar, top | `ScopeSelector`: what the pages below it are about | App name or logo |
-| Sidebar | This app's pages in groups; `count` when something waits | Links to other apps, everything at once |
+| Sidebar | The pages of the area you are in; `count` when something waits | Links to other apps, related pages that could be tabs |
+| Sidebar, foot | A `bottom` group: the way into a separate area. Below it, the collapse button and `footer`, one short line such as the version | Account pages |
 
 - `link` is a link element without children (`<Link to="…" />` or `<a href="…" />`); the shell fills it in. If your router marks
   parent links as current, turn that off (TanStack Router: `activeOptions={{ exact: true }}`), because the shell sets
   `aria-current` from `active`.
 - The app selector always lists the current app first, so it shows even when `apps` is empty. Other apps are plain links; pass
   `onSelectApp(id)` to switch in place.
-- Give a nav group a `label` to make it fold. Only the group holding the current page starts open (the first one when none
-  does), and a folded group shows the sum of its counts. Groups without a label always show.
-- An area with its own pages, such as Developer, gets its own `nav`: a "Back to app" link in the first group, then only that
-  area's pages. Link to it from the main sidebar with one entry.
+- The sidebar never folds or reorders: pass the same `nav` on every page of an area. A group's `label` is only a heading.
+- What is not about one organization, such as platform settings, is an area of its own: one link to it in a `bottom` group, and
+  there a `nav` that starts with "Back to app" and no `scope`.
+- On a phone the breadcrumb moves to the top of the page when the bar holds a `scope`, and shows only with two steps or more.
 - The sidebar collapses to icons (Ctrl/Cmd+B, remembered per browser) and becomes a drawer below 768 px.
 - `fullBleed` gives the page the whole area below the bar, for a map or an embedded reference. `height` renders a preview.
 
@@ -87,6 +87,8 @@ Other IDs use a generic grid; an app's `icon` overrides its mark.
 
 Exports: `AppShell`, `ScopeSelector` and their types, `AppIcon`, `Logo`, `ThemeToggle`, `useHtmlDark`, `setTheme`,
 `THEME_BOOT_SCRIPT`, `cn`.
+
+0.5.0 moves `scope` from the sidebar to the app bar and the collapse button to the foot of the sidebar. Labelled groups no longer fold. `footer` is new.
 
 0.4.0 removes `TopBar`, `TopBarBrand` and `AppSwitcher`; `AppShell` replaces all three.
 The `SwitcherApp` type is now `ShellApp`.

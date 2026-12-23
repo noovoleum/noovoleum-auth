@@ -2,6 +2,8 @@
 
 **Status:** implemented — AUTH-46 (D7), delivered in PR #107. The original survey measured `origin/main` `bfbf00a0` (2026-12-08); the rendered static mockups live in [contract/mockups/console-consolidation/](../mockups/console-consolidation/index.html).
 
+**Superseded for navigation (owner decision, 2026-12-23):** the platform's pages left the organization sidebar. They are an area of their own, Platform settings, opened from the foot of the sidebar; its entries are Users, Organizations, Applications, Audit log and General. Platform staff, Approvals and Sessions are tabs of Users, and Allowed permissions is a tab of Roles; each keeps its own URL and permission. The organization selector is in the app bar and nothing in the sidebar folds. Sidebar counts and §4 question 5 below describe the earlier layout.
+
 ## Glossary
 
 | Term | Meaning |

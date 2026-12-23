@@ -1,11 +1,11 @@
 "use client"
 // The Noovoleum app shell: one app bar over one sidebar, the same in every frontend.
-//   App bar  app selector / breadcrumb ................ search, theme, account
-//   Sidebar  scope selector (organization), then the app's navigation
+//   App bar  app / scope (organization) / breadcrumb ... search, theme, account
+//   Sidebar  the pages of the area you are in; collapse at the foot
 // The host passes data and its router's link elements; it never styles the frame.
-import { cloneElement, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
-import type { CSSProperties, ReactElement, ReactNode } from "react"
-import { Check, ChevronDown, ChevronRight, ChevronsUpDown, LogOut, Moon, PanelLeft, Search, Sun, X } from "lucide-react"
+import { cloneElement, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
+import type { CSSProperties, FocusEvent, ReactElement, ReactNode } from "react"
+import { Check, ChevronDown, LogOut, Moon, PanelLeft, PanelLeftClose, PanelLeftOpen, Search, Sun, X } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import { Command, CommandEmpty, CommandInput, CommandItem, CommandList, CommandSeparator } from "@ui-sdk/react/command"
 import { Drawer, DrawerBackdrop, DrawerContent, DrawerTitle } from "@ui-sdk/react/drawer"
@@ -23,8 +23,7 @@ type CurrentApp = Omit<ShellApp, "href">
 /** One step of the breadcrumb. `link` is the router's link element without children; the last step has none. */
 export type Crumb = { label: string; link?: ReactElement; title?: string }
 export type NavItem = { title: string; icon: LucideIcon; link: ReactElement; active?: boolean; count?: number }
-/** A group with a `label` folds: only the one holding the current page starts open, or the first when none does.
- *  A group without one always shows. `name` is what screen readers hear. */
+/** `label` is an optional heading; `name` is what screen readers hear. Nothing folds: the list stays put as you move. */
 export type NavGroup = { name: string; label?: string; items: NavItem[]; bottom?: boolean }
 /** `keywords` are extra words the search finds it by, such as a slug. */
 export type ScopeItem = { id: string; name: string; detail?: string; keywords?: string[] }
@@ -79,16 +78,17 @@ function AppSelector({ app, apps, onSelect, footer }: { app: CurrentApp; apps: S
   )
 }
 
-function Crumbs({ crumbs }: { crumbs: Crumb[] }) {
+/** `inline` is the phone's copy at the top of the page, for when the bar holds a scope and has no room. */
+function Crumbs({ crumbs, inline = false, className }: { crumbs: Crumb[]; inline?: boolean; className?: string }) {
   return (
-    <nav aria-label="Breadcrumb" className="min-w-0 flex-1">
-      {/* One line from md up. A phone stacks the last two steps, so neither is cut short. */}
-      <ol className="flex min-w-0 text-sm max-md:flex-col max-md:pl-1 md:items-center">
+    <nav aria-label="Breadcrumb" className={cn("min-w-0", !inline && "flex-1", className)}>
+      {/* One line from md up. A phone stacks the last two steps in the bar, so neither is cut short. */}
+      <ol className={cn("flex min-w-0 text-sm", inline ? "items-center" : "max-md:flex-col max-md:pl-1 md:items-center")}>
         {crumbs.map((c, i) => {
           const last = i === crumbs.length - 1
           return (
-            <li key={i} title={c.title} className={cn("flex min-w-0 items-center", last ? "max-md:leading-tight" : "max-md:text-xs max-md:leading-tight md:shrink-[2]", i < crumbs.length - 2 && "max-md:hidden")}>
-              <span aria-hidden="true" className="px-1.5 text-muted-foreground/50 select-none max-md:hidden">/</span>
+            <li key={i} title={c.title} className={cn("flex min-w-0 items-center", !last && "md:shrink-[2]", !inline && (last ? "max-md:leading-tight" : "max-md:text-xs max-md:leading-tight"), !inline && i < crumbs.length - 2 && "max-md:hidden")}>
+              <span aria-hidden="true" className={cn("px-1.5 text-muted-foreground/50 select-none", inline ? i === 0 && "hidden" : "max-md:hidden")}>/</span>
               {c.link && !last
                 ? cloneElement(c.link as ReactElement<Record<string, unknown>>, { className: "truncate rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring", children: c.label })
                 : <span aria-current={last ? "page" : undefined} className={cn("truncate", last ? "font-medium" : "text-muted-foreground")}>{c.label}</span>}
@@ -124,37 +124,31 @@ function AccountMenu({ name, email, badge, items = [], onSignOut }: ShellAccount
   )
 }
 
-// ---------- sidebar ----------
-
-const Side = createContext({ rail: false, close: () => {} })
-
-/** What the navigation below it is about, usually the organization. Goes in the shell's `scope`. */
+/** What the pages in the sidebar are about, usually the organization. Goes in the shell's `scope`. */
 export function ScopeSelector({ label, items, current, onSelect, actions = [] }: {
   /** The kind of thing being chosen, in lower case: "organization". */
   label: string
   items: ScopeItem[]
+  /** Its `detail` shows in the bar only when it is not one of `items`: the person is somewhere that is not theirs. */
   current?: ScopeItem
   onSelect: (id: string) => void
   actions?: { title: string; icon: LucideIcon; onSelect: () => void }[]
 }) {
-  const { rail, close } = useContext(Side)
   const [open, setOpen] = useState(false)
-  const pick = (f: () => void) => () => { setOpen(false); close(); f() }
+  const pick = (f: () => void) => () => { setOpen(false); f() }
   const tile = (s: ScopeItem, size: string) => <span aria-hidden="true" className={cn("grid shrink-0 place-items-center rounded-md bg-primary/10 font-semibold text-primary", size)}>{initials(s.name)}</span>
   const option = cn(row, "data-highlighted:bg-accent [&_svg]:size-4 [&_svg]:text-muted-foreground")
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger aria-label={`Switch ${label} (current: ${current?.name ?? "none"})`} title={rail ? current?.name : undefined}
-        className={cn("flex w-full items-center gap-2 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring",
-          rail ? "h-8 justify-center" : "h-10 border bg-background px-1.5 pointer-coarse:h-12 shadow-xs transition-colors hover:bg-accent data-open:bg-accent dark:bg-input/30")}>
-        {tile(current ?? { id: "", name: "?" }, "size-6 text-[10px]")}
-        {!rail && <>
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-[13px] leading-tight font-semibold">{current?.name ?? `Choose ${label}`}</span>
-            {current?.detail && <span className="block truncate text-[11px] leading-tight text-muted-foreground">{current.detail}</span>}
-          </span>
-          <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-        </>}
+      <PopoverTrigger aria-label={`Switch ${label} (current: ${current?.name ?? "none"})`}
+        className="flex h-8 max-w-72 min-w-0 items-center gap-2 rounded-md px-1.5 text-sm font-semibold outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring data-open:bg-accent pointer-coarse:h-11">
+        {tile(current ?? { id: "", name: "?" }, "size-5 text-[9px]")}
+        {/* A phone stacks the two, so the name keeps the width. */}
+        <span className="flex min-w-0 items-center gap-2 max-md:flex-col max-md:items-start max-md:gap-0 max-md:leading-tight">
+          <span className="max-w-full truncate">{current?.name ?? `Choose ${label}`}</span>
+          {current?.detail && !items.some((s) => s.id === current.id) && <span className="shrink-0 text-[11px] font-normal whitespace-nowrap text-muted-foreground md:rounded md:border md:px-1">{current.detail}</span>}
+        </span>
+        <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
       </PopoverTrigger>
       <PopoverContent align="start" sideOffset={6} className={cn(popup, "w-72 max-w-[calc(100vw-1rem)]")}>
         <Command autoHighlight>
@@ -181,64 +175,42 @@ export function ScopeSelector({ label, items, current, onSelect, actions = [] }:
   )
 }
 
-const badge = "rounded-full bg-primary/10 px-1.5 text-[11px] font-semibold text-primary tabular-nums"
+// ---------- sidebar ----------
 
-function SideNav({ scope, nav, rail, close }: { scope?: ReactNode; nav: NavGroup[]; rail: boolean; close: () => void }) {
-  const groups = nav.filter((g) => g.items.length > 0)
-  const folding = groups.filter((g) => g.label)
-  // Moving to another group opens it and folds the one left behind; until then a group stays as the person set it.
-  const here = folding.find((g) => g.items.some((n) => n.active)) ?? folding[0]
-  // `open` alone is not enough: React only writes it when it changes, and the person may have folded or opened a group by hand.
-  const navRef = useRef<HTMLElement>(null)
-  const page = groups.flatMap((g) => g.items.filter((n) => n.active).map((n) => `${g.name}/${n.title}`))[0]
-  useLayoutEffect(() => {
-    navRef.current?.querySelectorAll("details").forEach((d) => { d.open = d.dataset.group === here?.name })
-  }, [page, here?.name])
-  const list = (g: NavGroup) => (
-    <ul aria-label={g.name} className="grid">
-      {g.items.map((n) => {
-        const link = cloneElement(n.link as ReactElement<Record<string, unknown>>, {
-          "aria-current": n.active ? "page" : undefined,
-          className: cn("flex h-7 min-w-0 items-center gap-2 rounded-md px-2 text-[13px] outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sidebar-ring pointer-coarse:h-11 [&_svg]:size-3.5 [&_svg]:shrink-0",
-            rail && "justify-center", n.active ? "bg-sidebar-accent font-medium [&_svg]:text-primary" : "text-sidebar-foreground/80 hover:text-sidebar-foreground [&_svg]:text-muted-foreground"),
-          children: <>
-            <n.icon aria-hidden="true" />
-            <span className={rail ? "sr-only" : "min-w-0 flex-1 truncate"}>{n.title}</span>
-            {!rail && !!n.count && <span className={badge}>{n.count}</span>}
-          </>,
-        })
-        return (
-          <li key={n.title} className="min-w-0">
-            {rail
-              ? <Tooltip delay={0}><TooltipTrigger render={link} /><TooltipContent side="right" sideOffset={8} className="z-50 rounded-md bg-foreground px-2.5 py-1 text-xs text-background">{n.title}</TooltipContent></Tooltip>
-              : link}
-          </li>
-        )
-      })}
-    </ul>
-  )
+const sideRow = "flex h-7 w-full min-w-0 items-center gap-2 rounded-md px-2 text-[13px] outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sidebar-ring pointer-coarse:h-11 [&_svg]:size-3.5 [&_svg]:shrink-0"
+const railTouch = "pointer-coarse:px-px" // leaves 44 px of the 48
+const smallPrint = "min-w-0 truncate text-[11px] text-muted-foreground tabular-nums"
+const sideIdle = "text-sidebar-foreground/80 hover:text-sidebar-foreground [&_svg]:text-muted-foreground"
+
+function SideNav({ nav, rail }: { nav: NavGroup[]; rail: boolean }) {
   return (
-    <Side.Provider value={{ rail, close }}>
-      {scope && <div className="p-2 pb-0">{scope}</div>}
-      <nav ref={navRef} aria-label="Main" className="flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto p-2">
-        {groups.map((g) => {
-          if (!g.label) return <div key={g.name} className={cn(g.bottom && "mt-auto")}>{list(g)}</div>
-          const waiting = g.items.reduce((n, i) => n + (i.count ?? 0), 0)
-          return (
-            <details key={g.name} data-group={g.name} open={g === here} className={cn("group/fold", g.bottom && "mt-auto")}>
-              <summary title={rail ? g.label : undefined}
-                className={cn("flex h-7 cursor-default list-none items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground outline-none transition-colors select-none hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sidebar-ring pointer-coarse:h-11 [&::-webkit-details-marker]:hidden", rail && "justify-center")}>
-                <span className={rail ? "sr-only" : "min-w-0 flex-1 truncate"}>{g.label}</span>
-                {/* A folded group still says that something in it waits. */}
-                {!rail && waiting > 0 && <span className={cn(badge, "group-open/fold:hidden")}>{waiting}</span>}
-                <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 transition-transform group-open/fold:rotate-90 motion-reduce:transition-none" />
-              </summary>
-              {list(g)}
-            </details>
-          )
-        })}
-      </nav>
-    </Side.Provider>
+    <nav aria-label="Main" className={cn("flex min-h-0 flex-1 flex-col gap-3 overflow-x-hidden overflow-y-auto p-2", rail && railTouch)}>
+      {nav.filter((g) => g.items.length > 0).map((g, i) => (
+        <div key={g.name} className={cn(g.bottom && "mt-auto")}>
+          {g.label && (rail ? i > 0 && <div aria-hidden="true" className="mx-1 mb-3 h-px bg-sidebar-border" />
+            : <p aria-hidden="true" className="px-2 pb-1 text-xs font-medium text-muted-foreground">{g.label}</p>)}
+          <ul aria-label={g.name} className="grid">
+            {g.items.map((n) => {
+              const link = cloneElement(n.link as ReactElement<Record<string, unknown>>, {
+                "aria-current": n.active ? "page" : undefined,
+                className: cn(sideRow, rail && "justify-center", n.active ? "bg-sidebar-accent font-medium [&_svg]:text-primary" : sideIdle),
+                children: <>
+                  <n.icon aria-hidden="true" />
+                  <span className={rail ? "sr-only" : "min-w-0 flex-1 truncate"}>{n.title}</span>
+                  {!rail && !!n.count && <span className="rounded-full bg-primary/10 px-1.5 text-[11px] font-semibold text-primary tabular-nums">{n.count}</span>}
+                </>,
+              })
+              return (
+                <li key={n.title} className="min-w-0">
+                  {/* Always wrapped, so collapsing keeps the link that has focus. */}
+                  <Tooltip delay={0} disabled={!rail}><TooltipTrigger render={link} /><TooltipContent side="right" sideOffset={8} className="z-50 rounded-md bg-foreground px-2.5 py-1 text-xs text-background">{n.title}</TooltipContent></Tooltip>
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      ))}
+    </nav>
   )
 }
 
@@ -254,7 +226,7 @@ const onPhoneChange = (f: () => void) => {
 }
 const never = () => () => {}
 
-export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSearch, account, actions, scope, nav, fullBleed = false, height, children }: {
+export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSearch, account, actions, scope, nav, footer, fullBleed = false, height, children }: {
   app: CurrentApp
   /** The other apps this person can open; the host supplies them and each app controls its own access. */
   apps?: ShellApp[]
@@ -268,8 +240,12 @@ export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSe
   account?: ShellAccount
   /** Extra controls before the theme button. Navigation and counts belong in the sidebar. */
   actions?: ReactNode
+  /** A `ScopeSelector`, between the app and the breadcrumb. Leave it out in an area that is not about one scope. */
   scope?: ReactNode
+  /** The pages of this area. With none, there is no sidebar. */
   nav: NavGroup[]
+  /** One short line at the foot of the sidebar, beside the collapse button: the app's version. */
+  footer?: ReactNode
   /** The page fills the frame and scrolls itself, such as a map or an embedded reference. */
   fullBleed?: boolean
   /** A preview of this height instead of the whole window; global shortcuts stay off. */
@@ -283,15 +259,16 @@ export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSe
   useLayoutEffect(() => { if (!preview) setRail(savedRail()) }, [preview])
   const phone = useSyncExternalStore(onPhoneChange, () => matchMedia(PHONE).matches, () => false)
   const mac = useSyncExternalStore(never, () => /Mac/.test(navigator.platform), () => false)
-  const sideId = useId()
   const toggler = useRef<HTMLButtonElement>(null)
   const Main = preview ? "div" : "main" // a preview is not the page's landmark
   const close = useCallback(() => setOpen(false), [])
+  const hasSide = nav.some((g) => g.items.length > 0)
   const toggle = useCallback(() => {
+    if (!hasSide) return
     if (phone) return setOpen((o) => !o)
     setRail(!rail)
     if (!preview) try { localStorage.setItem(RAIL_KEY, rail ? "0" : "1") } catch { /* storage blocked: lasts for this page */ }
-  }, [phone, rail, preview])
+  }, [hasSide, phone, rail, preview])
 
   useEffect(() => {
     if (preview) return
@@ -306,17 +283,32 @@ export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSe
   }, [preview, toggle, onSearch])
   // The drawer is the phone sidebar: rotating or widening past the breakpoint closes it.
   useEffect(close, [phone, close])
+  // Going to another area can remove the link or button that led there, even this whole shell. Focus then moves to the page.
+  const held = useRef<Element | null>(null)
+  const holdsFocus = {
+    onFocus: (e: FocusEvent) => { held.current = e.currentTarget.contains(e.target) ? e.target : null },
+    onBlur: () => { held.current = null },
+  }
+  useLayoutEffect(() => () => {
+    const el = held.current
+    if (el && !preview) setTimeout(() => {
+      if (el.isConnected || held.current !== el) return
+      held.current = null // once: a later render must not move focus again
+      if ((document.activeElement ?? document.body) === document.body) document.getElementById("main")?.focus({ preventScroll: true })
+    })
+  })
 
   return (
     <div data-slot="app-shell" style={{ "--shell-height": height ?? "100dvh" } as CSSProperties}
       className={cn("flex flex-col bg-background text-foreground", preview ? "isolate h-(--shell-height) overflow-auto" : "min-h-(--shell-height)")}>
-      <header className="sticky top-0 z-20 flex h-12 shrink-0 items-center gap-1 border-b bg-background px-2">
+      <header {...holdsFocus} className="sticky top-0 z-20 flex h-12 shrink-0 items-center gap-1 border-b bg-background px-2">
         {/* Moves focus itself: the fragment may belong to the page or its router. */}
         {!preview && <a href="#main" onClick={(e) => { e.preventDefault(); document.getElementById("main")?.focus() }} className="sr-only rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground focus:not-sr-only focus:absolute focus:left-2 focus:z-30">Skip to content</a>}
-        <button ref={toggler} type="button" className={iconButton} aria-label="Toggle sidebar" aria-expanded={phone ? open : !rail} aria-controls={phone ? undefined : sideId} onClick={toggle}><PanelLeft aria-hidden="true" /></button>
+        {hasSide && <button ref={toggler} type="button" className={cn(iconButton, "md:hidden")} aria-label="Toggle sidebar" aria-expanded={open} onClick={toggle}><PanelLeft aria-hidden="true" /></button>}
         <AppSelector app={app} apps={apps} onSelect={onSelectApp} footer={appsFooter} />
-        <Crumbs crumbs={crumbs} />
-        <div className="flex shrink-0 items-center gap-1">
+        {scope && <><span aria-hidden="true" className="shrink-0 text-muted-foreground/50 select-none">/</span>{scope}</>}
+        <Crumbs crumbs={crumbs} className={cn(scope && "max-md:hidden")} />
+        <div className="ml-auto flex shrink-0 items-center gap-1">
           {onSearch && (
             <button type="button" onClick={onSearch} aria-label="Open search" aria-keyshortcuts={preview ? undefined : "Meta+K Control+K"}
               className={cn(iconButton, "md:mr-1 md:w-56 md:justify-start md:gap-2 md:border md:px-2.5 md:text-sm md:shadow-xs md:max-lg:w-40")}>
@@ -330,10 +322,16 @@ export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSe
         </div>
       </header>
       <div className="flex flex-1">
-        <aside id={sideId} data-slot="app-sidebar" data-rail={rail || undefined}
+        {hasSide && <aside {...holdsFocus} data-slot="app-sidebar" data-rail={rail || undefined}
           className={cn("sticky top-12 hidden h-[calc(var(--shell-height)-3rem)] shrink-0 flex-col self-start border-r bg-sidebar text-sidebar-foreground md:flex", rail ? "w-12" : "w-56")}>
-          <SideNav scope={scope} nav={nav} rail={rail} close={close} />
-        </aside>
+          <SideNav nav={nav} rail={rail} />
+          <div className={cn("flex items-center gap-1 border-t px-2 py-1", rail && railTouch)}>
+            <button type="button" aria-label={rail ? "Expand sidebar" : "Collapse sidebar"} title={rail ? "Expand sidebar" : "Collapse sidebar"} onClick={toggle} className={cn(iconButton, "size-7 [&_svg]:size-3.5", rail && "w-full pointer-coarse:w-full")}>
+              {rail ? <PanelLeftOpen aria-hidden="true" /> : <PanelLeftClose aria-hidden="true" />}
+            </button>
+            {!rail && footer && <div className={smallPrint}>{footer}</div>}
+          </div>
+        </aside>}
         <Drawer side="left" open={open} onOpenChange={setOpen}>
           <DrawerBackdrop className="fixed inset-0 z-50 bg-black/50" />
           {/* A link may lead to a page with a shell of its own; the button that opened this drawer is then gone. */}
@@ -344,12 +342,13 @@ export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSe
               <span className="truncate">{app.title}</span>
               <button type="button" className={iconButton} aria-label="Close sidebar" onClick={close}><X aria-hidden="true" /></button>
             </div>
-            <SideNav scope={scope} nav={nav} rail={false} close={close} />
+            <SideNav nav={nav} rail={false} />
+            {footer && <div className={cn(smallPrint, "shrink-0 border-t px-4 py-2")}>{footer}</div>}
           </DrawerContent>
         </Drawer>
         <Main id={preview ? undefined : "main"} tabIndex={-1}
           className={cn("min-w-0 flex-1 outline-none", fullBleed && "h-[calc(var(--shell-height)-3rem)] overflow-hidden")}>
-          {fullBleed ? children : <div className="mx-auto flex w-full max-w-[75rem] flex-col gap-4 px-4 py-5 md:px-8 md:py-7">{children}</div>}
+          {fullBleed ? children : <div className="mx-auto flex w-full max-w-[75rem] flex-col gap-4 px-4 py-5 md:px-8 md:py-7">{scope && crumbs.length > 1 && <Crumbs crumbs={crumbs} inline className="md:hidden" />}{children}</div>}
         </Main>
       </div>
     </div>

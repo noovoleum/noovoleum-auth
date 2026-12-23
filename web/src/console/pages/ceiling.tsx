@@ -30,7 +30,7 @@ export function CeilingPage({ orgId }: { orgId: string }) {
 
   return (
     <>
-      <PageHeader title="Ceiling" description="The most this organisation can ever grant, whatever its own roles say. Set by Noovoleum platform admins."
+      <PageHeader title="Allowed permissions" description="The most this organisation can ever grant, whatever its own roles say. Set by Noovoleum platform admins."
         actions={admin && !everything && AsyncResult.isSuccess(apps) && hasPermissions && (
           <Button onClick={() => save({ params: { orgId }, payload: { permissions: toMap(selected) } }).then((x) => {
             if (x._tag === "Success") { toast.success("Ceiling saved. Applies at each member's next token refresh."); refresh() }

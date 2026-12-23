@@ -141,9 +141,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("columnheader", name="User agent")).to_have_count(0)
             shot("sessions-pii-hidden")
 
-            nav = open_sidebar()
-            expect(nav.get_by_role("link", name="Sessions", exact=True)).to_have_attribute("href", "/system/sessions")
-            close_sidebar()
+            expect(page.get_by_role("navigation", name="Users pages").locator("[aria-current=page]")).to_have_text(["Sessions"])
 
             state["pii"] = True
             page.reload()
@@ -206,10 +204,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.reload()
             expect(page.get_by_role("alert").filter(has_text="You don’t have permission to view sessions.")).to_be_visible()
             nav = open_sidebar()
-            nav.locator("summary", has_text="Operations").click()
-            expect(nav.get_by_role("link", name="Applications", exact=True)).to_have_count(1)
-            expect(nav.get_by_role("link", name="Sessions", exact=True)).to_have_count(0)
+            expect(nav.get_by_role("link", name="Users", exact=True)).to_be_visible()
             close_sidebar()
+            expect(page.get_by_role("link", name="Sessions", exact=True)).to_have_count(0)
             ME["sessionRead"] = True
             ME["sessionRevoke"] = True
 

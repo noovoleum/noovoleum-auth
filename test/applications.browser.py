@@ -290,8 +290,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("link", name="Nusantara Retired").get_by_text("Deleted", exact=True)).to_be_visible()
             page.get_by_role("button", name="Show deleted", exact=True).click()
             expect(page.get_by_role("link", name="Nusantara Retired")).to_have_count(0)
-            system_scope = page.get_by_title("System · all organizations", exact=True)
-            tenant_scope = page.get_by_title("Organization · Willow Services", exact=True)
+            system_scope = page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Platform settings", exact=True)
+            tenant_scope = page.get_by_role("navigation", name="Breadcrumb").get_by_text("Willow Services", exact=True)
             expect(system_scope).to_be_visible()
             mode["v"] = "fail"  # the detail page's first parent-options load fails, the retry meets a stalled cursor
             page.get_by_role("link", name="Willow Services willow active").click()
@@ -530,7 +530,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             authority["mfaEnabled"] = True  # the operator just completed authenticator enrolment above
             page.goto(origin + "/applications")
             expect(page.get_by_role("heading", name="Applications", exact=True)).to_be_visible()
-            expect(page.get_by_title("System · all organizations", exact=True)).to_be_visible()
+            expect(page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Platform settings", exact=True)).to_be_visible()
             partner = page.get_by_role("link", name="Partner Portal", exact=True)
             expect(partner).to_be_visible()
             expect(page.get_by_text("Disabled", exact=True)).to_have_count(1)
@@ -909,6 +909,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("register-step-up", allow_animations=True)
             with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/apps/sample-oauth")):
                 register_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            for _ in range(50):  # the request is announced just before its handler above holds it
+                if pending_registration:
+                    break
+                page.wait_for_timeout(100)
             route, result = pending_registration.pop()
             route.fulfill(status=201, json=result)
             expect(register_step_up).to_have_count(0)
@@ -921,7 +925,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="sample-oauth", exact=True)).to_be_visible()
             expect(page.get_by_text(placeholder, exact=True)).to_have_count(0)
             page.goto(origin + "/orgs/cedar/members")
-            expect(page.get_by_title("Organization · Cedar Logistics", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Switch organization (current: Cedar Logistics)", exact=True)).to_be_visible()
             expect(page.get_by_text("Your organization role: Admin", exact=True)).to_be_visible()
             shot("members")
             page.keyboard.press("Control+k")
@@ -950,11 +954,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.get_by_role("button", name="Retry", exact=True).click()
                 expect(partner).to_be_visible()
                 if width > 800:
+                    # Applications belong to the platform, so there is no organization to switch here.
+                    expect(page.get_by_role("button", name="Switch organization", exact=False)).to_have_count(0)
+                    page.get_by_role("link", name="Back to app", exact=True).click()
+                    expect(page).to_have_url(origin + "/")  # opened directly, so there is no page to go back to
                     page.get_by_role("button", name="Switch organization", exact=False).click()
                     page.get_by_role("option", name="Cedar Logistics admin", exact=True).click()
-                    expect(page.get_by_title("Organization · Cedar Logistics", exact=True)).to_be_visible()
-                    page.go_back()
-                    expect(page.get_by_title("System · all organizations", exact=True)).to_be_visible()
+                    expect(page.get_by_role("button", name="Switch organization (current: Cedar Logistics)", exact=True)).to_be_visible()
             empty_apps = lambda r: r.fulfill(json={"items": []})
             page.route("**/v1/engine/apps", empty_apps)
             page.goto(origin + "/applications")

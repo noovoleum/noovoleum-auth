@@ -6,6 +6,7 @@ the org audit page and the /registered-apps redirect. Screenshots are synthetic-
 import json
 import os
 import re
+from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -159,7 +160,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def dismiss_toasts():
                 # Stacked toasts intercept pointer clicks (and cover controls on phones); close them programmatically.
-                page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
+                for _ in range(20):  # one may still be on its way in
+                    page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
+                    page.wait_for_timeout(100)
+                    if not page.locator("[data-slot=toast]").count():
+                        break
                 expect(page.locator("[data-slot=toast]")).to_have_count(0)
 
             def badge(perm):
@@ -172,6 +177,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if phone:
                     page.get_by_role("button", name="Toggle sidebar", exact=True).click()
                     expect(page.get_by_role("dialog", name="Sidebar")).to_be_visible()
+                    page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")  # it slides in
                 return page.get_by_role("dialog", name="Sidebar") if phone else page.locator("[data-slot=app-sidebar]")
 
             def close_sidebar():
@@ -180,86 +186,96 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
 
             def open_switcher():
-                open_sidebar().get_by_role("button", name=re.compile("^Switch organization")).click()
+                page.get_by_role("button", name=re.compile("^Switch organization")).click()
 
             def expect_org(name):
-                expect(open_sidebar().get_by_role("button", name=f"Switch organization (current: {name})", exact=True)).to_be_visible()
-                close_sidebar()
+                expect(page.get_by_role("banner").get_by_role("button", name=f"Switch organization (current: {name})", exact=True)).to_be_visible()
 
             crumbs = page.get_by_role("navigation", name="Breadcrumb")
 
-            # 1. My apps with no remembered org: first membership; nav order with Settings last in Operations.
+            # 1. My apps with no remembered org: first membership. The sidebar holds that organization's pages, and one way
+            # into the platform's at its foot; nothing of the platform is mixed in.
             page.goto(origin + "/")
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
             expect_org("Nusantara Energi")
             nav = open_sidebar()
-            groups = nav.get_by_role("list").evaluate_all("lists => lists.map(l => l.getAttribute('aria-label'))")
-            assert groups == ["Organization", "More"], groups  # Operations is folded
-            expect(nav.get_by_role("list", name="More").get_by_role("link")).to_have_text(["My apps", "Developer"])
-            nav.locator("summary", has_text="Operations").click()
-            system_items = nav.get_by_role("list", name="Operations").get_by_role("link").all_inner_texts()
-            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Sessions", "Applications", "System audit log", "System settings"], system_items
+            org_items = ["Overview", "Members", "Roles", "Single sign-on", "Audit log", "Platform settings"]
+            expect(nav.get_by_role("link")).to_have_text(org_items)
+            # The version, at the foot. The build behind it is for platform staff, so here it is not a link (system suite: it is).
+            built = os.environ.get("VITE_CREATED")  # the build's, when the suite runs beside it
+            version = datetime.fromisoformat(built).astimezone(timezone.utc).strftime("%Y.%m%d.%H%M") if built else "Development build"
+            expect(nav.get_by_text(version, exact=True)).to_be_visible()
+            if not phone:  # app, organization, breadcrumb
+                spots = [page.get_by_role("button", name=re.compile("^Switch app")), page.get_by_role("button", name=re.compile("^Switch organization")), crumbs]
+                spots = [s.bounding_box()["x"] for s in spots]
+                assert spots == sorted(spots), spots
             expect(nav.get_by_role("link", name="Overview", exact=True)).to_have_attribute("href", "/orgs/nusantara/overview")
             expect(nav.get_by_role("link", name="Audit log", exact=True)).to_have_attribute("href", "/orgs/nusantara/audit")
-            for gone in ("App permissions", "Sign out", "Account security", "Developer tools", "API docs"):
-                expect(nav.get_by_text(gone, exact=True)).to_have_count(0)
-            expect(nav.locator("[aria-current=page]")).to_have_text(["My apps"])
             close_sidebar()
             if phone:
-                for name in ("Account menu", "Switch app (current: Auth)", "Toggle sidebar", "Open search"):
+                for name in ("Account menu", "Switch app (current: Auth)", "Switch organization (current: Nusantara Energi)", "Toggle sidebar", "Open search"):
                     assert page.get_by_role("button", name=name, exact=True).bounding_box()["height"] >= 44, name
 
-            # 1c. Only the group you are in is open: moving to the other one folds the first, and it opens again on the way back.
-            def fold(name):
-                return nav.locator("details", has=page.locator("summary", has_text=name))
-            page.goto(origin + "/orgs/nusantara/members")
-            nav = open_sidebar()
-            expect(fold("Organization")).to_have_attribute("open", "")
-            expect(fold("Operations")).not_to_have_attribute("open", "")
-            nav.locator("summary", has_text="Operations").press("Enter")  # by keyboard
-            nav.get_by_role("link", name="Applications", exact=True).click()
-            expect(page).to_have_url(re.compile("/applications"))
-            nav = open_sidebar()
-            expect(fold("Operations")).to_have_attribute("open", "")
-            expect(fold("Organization")).not_to_have_attribute("open", "")
-            expect(nav.get_by_role("link", name="Members", exact=True)).to_have_count(0)
-            shot("folded")
-            if phone:
-                for target in (nav.locator("summary").first, nav.get_by_role("link", name="Users", exact=True)):
-                    assert target.bounding_box()["height"] >= 44
-            nav.locator("summary", has_text="Organization").press("Enter")
-            nav.get_by_role("link", name="Members", exact=True).click()
-            expect(page).to_have_url(origin + "/orgs/nusantara/members")
-            nav = open_sidebar()
-            expect(fold("Organization")).to_have_attribute("open", "")
-            expect(fold("Operations")).not_to_have_attribute("open", "")
-            expect(nav.locator("[aria-current=page]")).to_have_text(["Members"])
-            close_sidebar()
-            # A group folded or opened by hand on My apps does not outlive the next page: that page's group opens, the other folds.
-            for by_hand in ("Organization", "Operations"):
-                page.goto(origin + "/")
+            # 1c. The list is the same, in the same place, on every page of the organization.
+            spots = []
+            for path, current in (("overview", "Overview"), ("members", "Members"), ("ceiling", "Roles"), ("audit", "Audit log")):
+                page.goto(origin + f"/orgs/nusantara/{path}")
                 nav = open_sidebar()
-                nav.locator("summary", has_text=by_hand).click()
+                expect(nav.get_by_role("link")).to_have_text(org_items)
+                expect(nav.locator("[aria-current=page]")).to_have_text([current])
+                spots.append([nav.get_by_role("link", name=n, exact=True).bounding_box() for n in org_items])
+                if phone:
+                    assert spots[-1][0]["height"] >= 44
                 close_sidebar()
-                page.keyboard.press("Control+k")
-                page.get_by_placeholder("Jump to an organisation or page…").fill("Nusantara Energi members")
-                page.get_by_role("option", name="Members", exact=True).first.click()
-                expect(page).to_have_url(origin + "/orgs/nusantara/members")
-                nav = open_sidebar()
-                expect(fold("Organization")).to_have_attribute("open", "")
-                expect(fold("Operations")).not_to_have_attribute("open", "")
-                close_sidebar()
+            assert all(s == spots[0] for s in spots), spots
 
-            # 1d. Developer is a separate area with its own sidebar; Back to app returns to the page it was opened from.
+            # 1f. Allowed permissions is a tab of Roles.
+            page.goto(origin + "/orgs/nusantara/roles")
+            tabs = page.get_by_role("navigation", name="Roles pages")
+            expect(tabs.get_by_role("link")).to_have_text(["Roles", "Allowed permissions"])
+            tabs.get_by_role("link", name="Allowed permissions", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/nusantara/ceiling")
+            expect(tabs.locator("[aria-current=page]")).to_have_text(["Allowed permissions"])
+            expect(crumbs.locator("[aria-current=page]")).to_have_text("Allowed permissions")
+            shot("section-tabs")
+
+            # 1d. Platform settings is an area of its own: other pages, no organization in the bar, and a way back to where you were.
+            page.goto(origin + "/orgs/nusantara/members?from=test#kept")
+            open_sidebar().get_by_role("link", name="Platform settings", exact=True).click()
+            expect(page).to_have_url(origin + "/system/users")
+            if not phone:
+                expect(page.get_by_role("main")).to_be_focused()  # the link that led here went with the organization's sidebar
+                # Once only: when nothing has focus later, drawing the shell again leaves it that way.
+                page.evaluate("document.activeElement.blur()")
+                page.keyboard.press("Control+b")
+                page.keyboard.press("Control+b")
+                page.wait_for_timeout(200)
+                assert page.evaluate("document.activeElement === document.body")
+            expect(page.get_by_role("button", name=re.compile("^Switch organization"))).to_have_count(0)
+            expect(crumbs.get_by_role("listitem")).to_have_count(2)
+            expect(crumbs).to_contain_text("Platform settings")
+            people = page.get_by_role("navigation", name="Users pages")
+            expect(people.get_by_role("link")).to_have_text(["Users", "Sessions"])
+            nav = open_sidebar()
+            expect(nav.get_by_role("link")).to_have_text(["Back to app", "Users", "Organizations", "Applications", "Audit log", "General"])
+            shot("platform")
+            nav.get_by_role("link", name="Audit log", exact=True).click()
+            expect(page).to_have_url(origin + "/audit")
+            open_sidebar().get_by_role("link", name="Back to app", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/nusantara/members?from=test#kept")
+            expect_org("Nusantara Energi")
+
+            # 1g. Developer, from the account menu, is separate too. Back to app returns to the page it was opened from.
+            def open_developer():
+                page.get_by_role("button", name="Account menu", exact=True).click()
+                page.get_by_role("menuitem", name="Developer", exact=True).click()
+                expect(page).to_have_url(origin + "/dev")
             page.goto(origin + "/applications?q=part#kept")
-            open_sidebar().get_by_role("link", name="Developer", exact=True).click()
-            expect(page).to_have_url(origin + "/dev")
-            expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
-            if phone:  # the button that opened the drawer went with the console's shell
-                expect(page.get_by_role("main")).to_be_focused()
+            open_developer()
+            expect(page.get_by_role("menu")).to_have_count(0)
+            expect(page.get_by_role("main")).to_be_focused()  # the button that opened the menu went with the console's shell
             nav = open_sidebar()
             expect(nav.get_by_role("link")).to_have_text(["Back to app", "Developer tools", "Integration", "API docs"])
-            expect(nav.get_by_role("button", name=re.compile("^Switch organization"))).to_have_count(0)
             shot("developer")
             nav.get_by_role("link", name="Integration", exact=True).click()
             expect(page).to_have_url(origin + "/dev/integration")
@@ -272,17 +288,44 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + path)
                 expect(crumbs.get_by_text(step, exact=True)).to_be_visible()
                 expect(crumbs.get_by_role("link", name=step, exact=True)).to_have_count(0)
-            open_sidebar().get_by_role("link", name="Developer", exact=True).click()
-            expect(page).to_have_url(origin + "/dev")
+            open_developer()
             expect(open_sidebar().get_by_role("link", name="Back to app", exact=True)).to_have_attribute("href", "/")
             close_sidebar()
             page.unroute("**/v1/me", limited)
+
+            # 1h. Nobody without platform access is offered it, and a direct link there shows none of its pages.
+            page.route("**/v1/me", tenant := lambda r: r.fulfill(json={"user": ME["user"], "orgs": ORGS}))
+            page.goto(origin + "/")
+            nav = open_sidebar()
+            expect(nav.get_by_role("link", name="Members", exact=True)).to_be_visible()
+            expect(nav.get_by_role("link", name="Platform settings", exact=True)).to_have_count(0)
+            close_sidebar()
+            page.goto(origin + "/system/users")
+            expect(open_sidebar().get_by_role("link")).to_have_text(["Back to app"])
+            close_sidebar()
+            page.unroute("**/v1/me", tenant)
+            # Part of the platform: the link opens the first page this person can read, and nothing else is offered.
+            # Managing organizations without reading them opens no page at all.
+            for grant, pages in (({"sessionRead": True}, ["Sessions"]), ({"orgManage": True}, [])):
+                page.route("**/v1/me", partly := lambda r: r.fulfill(json={"user": ME["user"], "orgs": ORGS, **grant}))
+                page.goto(origin + "/")
+                nav = open_sidebar()
+                expect(nav.get_by_role("link", name="Members", exact=True)).to_be_visible()
+                way_in = nav.get_by_role("link", name="Platform settings", exact=True)
+                expect(way_in).to_have_count(len(pages))
+                if pages:
+                    way_in.click()
+                    expect(page).to_have_url(origin + "/system/sessions")
+                    nav = open_sidebar()
+                    expect(nav.get_by_role("link")).to_have_text(["Back to app", *pages])
+                close_sidebar()
+                page.unroute("**/v1/me", partly)
             page.goto(origin + "/")
 
-            # 1a. The toggle says whether the sidebar is open; the phone drawer has its own close button.
-            toggle = page.get_by_role("button", name="Toggle sidebar", exact=True)
-            expect(toggle).to_have_attribute("aria-expanded", "false" if phone else "true")
+            # 1a. The phone's drawer has its own close button.
             if phone:
+                toggle = page.get_by_role("button", name="Toggle sidebar", exact=True)
+                expect(toggle).to_have_attribute("aria-expanded", "false")
                 open_sidebar().get_by_role("button", name="Close sidebar", exact=True).click()
                 expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
 
@@ -300,14 +343,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             open_switcher()
             finder = page.get_by_role("combobox", name="Find organization")
             expect(finder).to_be_focused()
-            expect(page.get_by_role("option", name="Browse all organizations…", exact=True)).to_be_visible()
+            expect(page.get_by_role("option")).to_have_count(2)  # organizations only, nothing of the platform
             finder.fill("bcp")  # by slug
             expect(page.get_by_role("option", name="Nusantara Energi owner", exact=True)).to_have_count(0)
             page.get_by_role("option", name="Bangchak Partners member", exact=True).click()
             expect(page).to_have_url(origin + "/orgs/bangchak/overview")
-            expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)  # choosing closes the phone drawer
-            expect(crumbs.get_by_title("Organization · Bangchak Partners", exact=True)).to_be_visible()
-            expect(crumbs.locator("[aria-current=page]")).to_have_text("Overview")
+            if not phone:  # a phone's bar has no room for a single step, which the page heading repeats
+                expect(crumbs.locator("[aria-current=page]")).to_have_text("Overview")
             expect_org("Bangchak Partners")
             assert page.evaluate("localStorage.getItem('noov.auth.lastOrg.raisal')") == "bangchak"
 
@@ -337,19 +379,31 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("option", name=re.compile(r"^Nusantara Energi owner"))).to_be_visible()
             shot("org-switcher-open")
             page.keyboard.press("Escape")
-            close_sidebar()
 
             # 4b. Desktop: the sidebar collapses to icons that keep their names, and stays that way after a reload.
             if not phone:
+                members = page.locator("[data-slot=app-sidebar]").get_by_role("link", name="Members", exact=True)
+                members.focus()
                 page.keyboard.press("Control+b")
+                expect(members).to_be_focused()  # collapsing keeps your place
                 page.reload()
                 rail = page.locator("[data-slot=app-sidebar][data-rail]")
                 assert rail.bounding_box()["width"] == 48
                 rail.get_by_role("link", name="Members", exact=True).hover()
                 expect(page.get_by_role("tooltip")).to_have_text("Members")
-                expect(toggle).to_have_attribute("aria-expanded", "false")
                 shot("rail")
-                page.get_by_role("button", name="Toggle sidebar", exact=True).click()
+                # The button is at the foot of the sidebar, not in the bar.
+                rail.get_by_role("button", name="Expand sidebar", exact=True).click()
+                expect(rail).to_have_count(0)
+                collapse = page.locator("[data-slot=app-sidebar]").get_by_role("button", name="Collapse sidebar", exact=True)
+                assert collapse.bounding_box()["y"] > 840
+                expect(collapse).to_have_text("")
+                at = collapse.bounding_box()
+                collapse.click()
+                expect(rail).to_have_count(1)
+                now = rail.get_by_role("button", name="Expand sidebar", exact=True).bounding_box()
+                assert now["y"] == at["y"] and abs(now["x"] + now["width"] / 2 - at["x"] - at["width"] / 2) <= 2, (at, now)  # it stays under the pointer
+                page.keyboard.press("Control+b")
                 expect(rail).to_have_count(0)
 
             # 5. Account menu.
@@ -377,10 +431,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/me", outsider := lambda r: r.fulfill(json={"user": ME["user"], "orgs": orgs}))
                 page.goto(origin + "/orgs/elsewhere/overview")
                 expect(page.get_by_role("heading", name="You’re not in this organization", exact=True)).to_be_visible()
-                side = open_sidebar()
-                expect(side.get_by_text("Operator view", exact=True)).to_have_count(0)
-                expect(side.get_by_text("Not a member", exact=True)).to_have_count(len(orgs))
-                close_sidebar()
+                bar = page.get_by_role("banner")
+                expect(bar.get_by_text("Operator view", exact=True)).to_have_count(0)
+                expect(bar.get_by_text("Not a member", exact=True)).to_have_count(len(orgs))
                 expect(page.get_by_role("main").get_by_role("link", name="My apps", exact=True)).to_have_count(0 if orgs else 1)
                 page.unroute("**/v1/me", outsider)
 
@@ -553,7 +606,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 9. ⌘K follows the new nav; /registered-apps is gone.
             page.keyboard.press("Control+k")
             palette = page.get_by_role("dialog")
-            expect(palette.get_by_role("option", name="System audit log", exact=True)).to_be_visible()
+            expect(palette.get_by_role("group", name="Platform settings").get_by_role("option", name="Audit log", exact=True)).to_be_visible()
             expect(palette.get_by_role("option", name="App permissions", exact=True)).to_have_count(0)
             page.get_by_placeholder("Jump to an organisation or page…").fill("Bangchak Partners audit")
             palette.get_by_role("option", name="Audit log", exact=True).click()

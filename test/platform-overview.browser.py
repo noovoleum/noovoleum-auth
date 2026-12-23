@@ -1,6 +1,6 @@
 """Platform overview (AUTH-8, CONSOLE §2 page 1) against the built SPA with synthetic HTTP fixtures.
 
-Covers the System nav's System settings item (capability-gated), the merged settings page's overview
+Covers the platform area's General item (capability-gated), the merged settings page's overview
 section (?section=overview) fact tiles including the C15 "unknown" state, the ⌘K palette entry, and
 the section-refusal alert shown without `auth:platform:read`.
 Screenshots are synthetic-fixture renders.
@@ -98,20 +98,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     page.keyboard.press("Escape")
                     expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
 
-            # 1. Nav: System settings last in the Operations group when the capability is present.
+            # 1. Nav: General last in the platform area when the capability is present.
             page.goto(origin + "/")
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
             nav = open_sidebar()
-            nav.locator("summary", has_text="Operations").click()  # folded until you are in it
-            system_items = nav.get_by_role("list", name="Operations").get_by_role("link").all_inner_texts()
-            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Platform staff", "Approvals", "Sessions", "Applications", "System audit log", "System settings"], system_items
-            expect(nav.get_by_role("link", name="System settings")).to_have_attribute("href", "/system/settings")
+            nav.get_by_role("link", name="Platform settings", exact=True).click()
+            expect(page).to_have_url(origin + "/system/users")
+            expect(page.get_by_role("navigation", name="Users pages").get_by_role("link")).to_have_text(["Users", "Platform staff", "Approvals", "Sessions"])
+            nav = open_sidebar()
+            expect(nav.get_by_role("list", name="Platform settings").get_by_role("link")).to_have_text(["Users", "Organizations", "Applications", "Audit log", "General"])
+            expect(nav.get_by_role("link", name="General", exact=True)).to_have_attribute("href", "/system/settings")
 
             # 2. The merged settings page defaults to Security policy; the overview section
             #    deep-links at ?section=overview with fact tiles + source footnotes and the C15 unknown tile.
-            nav.get_by_role("link", name="System settings").click()
+            nav.get_by_role("link", name="General", exact=True).click()
             expect(page).to_have_url(origin + "/system/settings")
-            expect(page.get_by_role("heading", name="Settings", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="General", exact=True)).to_be_visible()
             page.goto(origin + "/system/settings?section=overview")
             expect(page.get_by_role("heading", name="Platform overview", exact=True)).to_be_visible()
             expect(page.get_by_text("412", exact=True)).to_be_visible()
@@ -128,7 +130,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # 3. ⌘K palette follows the nav.
             page.keyboard.press("Control+k")
-            expect(page.get_by_role("dialog").get_by_role("option", name="System settings", exact=True)).to_be_visible()
+            expect(page.get_by_role("dialog").get_by_role("option", name="General", exact=True)).to_be_visible()
             page.keyboard.press("Escape")
 
             # 4. Without the capability: no nav item, and the overview deep link shows the
@@ -139,9 +141,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/")
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
             nav = open_sidebar()
-            nav.locator("summary", has_text="Operations").click()  # folded until you are in it
-            system_items = nav.get_by_role("list", name="Operations").get_by_role("link").all_inner_texts()
-            assert [s.strip() for s in system_items] == ["Users", "Organizations", "Sessions", "Applications", "System audit log", "System settings"], system_items
+            nav.get_by_role("link", name="Platform settings", exact=True).click()
+            expect(page).to_have_url(origin + "/system/users")
+            expect(page.get_by_role("navigation", name="Users pages").get_by_role("link")).to_have_text(["Users", "Sessions"])
+            nav = open_sidebar()
+            expect(nav.get_by_role("list", name="Platform settings").get_by_role("link")).to_have_text(["Users", "Organizations", "Applications", "Audit log", "General"])
             close_sidebar()
             page.goto(origin + "/system/overview")
             expect(page).to_have_url(origin + "/system/settings?section=overview")

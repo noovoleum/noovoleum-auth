@@ -12,7 +12,7 @@ import { SettingsLayout, type SettingsSectionDef } from "../components/settings-
 import { QueryState } from "../components/query-state"
 import { cn } from "@/lib/utils"
 import { columnHeadClass } from "@/components/ui/table"
-import { PageHeader, SectionHeader, useMe } from "../shell"
+import { canOpenSection, PageHeader, SectionHeader, useMe } from "../shell"
 import { json } from "../directory-data"
 import { ConfirmUserAction } from "./access"
 import { SecuritySection } from "./system-settings"
@@ -31,8 +31,7 @@ const SECTIONS: (SettingsSectionDef & { id: SystemSection })[] = [
 export function SystemSettingsPage({ section }: { section?: SystemSection }) {
   const me = useMe()
   const navigate = useNavigate()
-  const allowed = SECTIONS.filter((s) =>
-    s.id === "overview" ? me.platformRead : s.id === "security" ? me.settingsRead : me.systemRead)
+  const allowed = SECTIONS.filter((s) => canOpenSection(me, s.id))
   // No deep link: default to the security policy section. A deep-linked section
   // without the capability is a refusal, not a silent redirect to another section.
   const requested = section
@@ -43,7 +42,7 @@ export function SystemSettingsPage({ section }: { section?: SystemSection }) {
     : requested ?? (allowed.find((s) => s.id === "security") ?? allowed[0])?.id
   const select = (id: string) => void navigate({ to: "/system/settings", search: { section: id as SystemSection } })
   return <>
-    <PageHeader title="Settings" description="Security policy, signing keys, and runtime provenance for this identity provider." />
+    <PageHeader title="General" description="Security policy, signing keys, and runtime provenance for this identity provider." />
     {allowed.length === 0
       ? <p role="alert" className="text-sm">You don’t have permission to view any system settings.</p>
       : <SettingsLayout sections={allowed} active={active} onSelect={select}>

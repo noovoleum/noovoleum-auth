@@ -17,7 +17,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { columnHeadClass } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
 import { cn } from "@/lib/utils"
-import { PageHeader, SectionHeader, useMe } from "../shell"
+import { PageHeader, SectionHeader, tabLink, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { appsAtom, metaAtom, myAppsAtom } from "../data"
 import { ApiError } from "../directory-data"
@@ -285,14 +285,13 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   if (query.isPending) return <Skeleton className="h-40 w-full" aria-label="Loading application" />
   const unavailable = query.error instanceof AppRequestError && [401, 403, 404].includes(query.error.status)
   if (!client || unavailable) return <LoadFailure error={query.error} message="Could not load this application." retry={() => void query.refetch()} />
-  const tab = "-mb-px inline-flex min-h-11 shrink-0 items-center border-b-2 border-transparent text-sm text-muted-foreground hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:font-semibold aria-[current=page]:text-foreground"
   const canEdit = appManage === true && !query.isRefetchError
   return <>
     {stepUp && <ConfirmUserAction action={stepUp} blocked={query.isRefetchError} close={() => setStepUp(undefined)} refresh={refreshDetail} />}
     <PageHeader title={client.display_name ?? client.app} description={client.display_name && client.display_name !== client.app ? `${client.app} · OAuth client` : "OAuth client"} />
     <nav ref={sections} aria-label="Application sections" className="flex gap-6 overflow-x-auto border-b">
       {([[detailPath, "Overview"], [oauthPath, "OAuth"], [redirectsPath, "Redirect URIs"], [permissionsPath, "Permissions"], [agentsPath, "Agents"]] as const).map(([to, label]) =>
-        <Link key={to} to={to} params={{ app }} search={{ q }} activeOptions={{ exact: true }} className={tab}>{label}</Link>)}
+        <Link key={to} to={to} params={{ app }} search={{ q }} activeOptions={{ exact: true }} className={tabLink}>{label}</Link>)}
     </nav>
     {query.isRefetchError && <LoadFailure error={query.error} message="Could not refresh this application. Retry before making more changes." retry={() => void query.refetch()} />}
     {current === "redirects" ? <Redirects key={app} client={client} canEdit={canEdit} patchApp={patchApp} />
