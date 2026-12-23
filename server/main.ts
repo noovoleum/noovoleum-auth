@@ -768,11 +768,14 @@ const ApiRoutes = HttpApiBuilder.layer(Api, { openapiPath: "/v1/openapi.json" })
   Layer.provide([SessionAuthLive, RegistrationAuthLive]),
 )
 
+// Vite content-hashes everything under dist/web/assets, so an edge (Cloudflare) and browsers keep it for a year without
+// revalidating through the tunnel; the SPA shell and unhashed files stay no-cache so a deploy is picked up immediately.
+const Assets = HttpStaticServer.layer({ root: webRoot, prefix: "/assets", cacheControl: "public, max-age=31536000, immutable" })
 const Static = HttpStaticServer.layer({ root: webRoot, spa: true, index: "index.html", cacheControl: "no-cache" })
 
 // The server adapter wraps every request in HttpMiddleware.tracer (W3C traceparent honoured, 5xx marks the span Error, http.* semantic
 // attributes; the router adds http.route), so nothing is added here; the span names come from Servers below.
-const Main = HttpRouter.serve(Layer.mergeAll(ApiRoutes, Extra, Static, Security, Problems)).pipe(
+const Main = HttpRouter.serve(Layer.mergeAll(ApiRoutes, Extra, Assets, Static, Security, Problems)).pipe(
   Layer.provide(NodeHttpServer.layer(createServer, { port: Number(env.PORT ?? 3998) })),
 )
 
@@ -783,7 +786,7 @@ const Installer = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/v1/setup", (req) => setupRequest(req, "private"))
   yield* router.add("POST", "/v1/setup", (req) => setupRequest(req, "private"))
 }))
-const PrivateSetup = HttpRouter.serve(Layer.mergeAll(Installer, Static, Security, Problems)).pipe(
+const PrivateSetup = HttpRouter.serve(Layer.mergeAll(Installer, Assets, Static, Security, Problems)).pipe(
   Layer.provide(NodeHttpServer.layer(createServer, { host: "127.0.0.1", port: setupPort })),
   Layer.fresh,
 )

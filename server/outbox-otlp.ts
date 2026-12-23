@@ -162,7 +162,7 @@ const requestBody = (rows: OutboxRow[], epoch: string) => JSON.stringify({
   resourceLogs: [{
     resource: {
       attributes: [
-        // The product name; Maple renames the Deployment name it derives for this pod's stdout logs to the same value (shared with the traces from server/telemetry.ts).
+        // The workload name (the Deployment), which Maple also derives for this pod's stdout logs; shared with the traces from server/telemetry.ts.
         stringAttribute("service.name", SERVICE_NAME),
         stringAttribute("service.version", SERVICE_VERSION),
       ],
