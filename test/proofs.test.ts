@@ -13257,6 +13257,8 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
     const clientId = "stub-client"
     const clientSecret = "stub-client-secret"
     let doc: Record<string, unknown> = {}, ttl = "10m"
+    /** A test's own answer for a path; undefined falls through to the stub's. */
+    const answers: Record<string, (r: Request) => Response | Promise<Response> | undefined> = {}
     const codes = new Map<string, { challenge?: string; nonce?: string; clientId: string; claims: Claims }>()
     const accessTokens = new Map<string, Claims>()
     let baseUrl = ""
@@ -13272,8 +13274,10 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
     const srv = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
+      idleTimeout: 60, // a held answer must end by the server's own time limit, not by this stub's
       fetch: async (r: Request) => {
-        const u = new URL(r.url)
+        const u = new URL(r.url), own = answers[u.pathname]?.(r)
+        if (own) return own
         if (u.pathname === "/.well-known/openid-configuration" || u.pathname === "/.well-known/openid-configuration-alt") return Response.json(doc)
         if (u.pathname === "/jwks") return Response.json({ keys: [{ ...publicJwk, kid: KID, alg: "ES256", use: "sig" }] })
         if (u.pathname === "/authorize") {
@@ -13338,6 +13342,7 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
       setDoc: (patch: Record<string, unknown>) => { doc = { ...doc, ...patch } },
       setClaims: (c: Partial<Claims>) => { claims = { ...claims, ...c } },
       setTtl: (next: string) => { ttl = next },
+      answers,
       close: () => { srv.stop(true) },
     }
   }
@@ -14887,8 +14892,13 @@ syncBuiltinESMExports();`)
         expect(await rows()).toEqual([])
         expect(await on(port, staffSignIn)).toMatchObject({ at: envIdp.base, client: "env-client", email: owner.email })
         expect((await staffSignIn()).to).toBeUndefined()
+        const resets = (await audits("sso.staff.reset")).length
         expect(await cli("sso", "reset")).toContain("nothing changed")
-        expect(await audits("sso.staff.reset")).toHaveLength(1)
+        expect(await audits("sso.staff.reset")).toHaveLength(resets)
+        await qa(`delete from account where "providerId"='authentik'`)
+        await start()
+        expect(await cli("sso", "reset")).toContain("unfinished change deleted")
+        expect([await rows(), (await audits("sso.staff.reset")).length]).toEqual([[], resets + 1])
       } finally { await stopServer(second); envIdp.close() }
     }, 120_000)
 
@@ -14910,6 +14920,9 @@ syncBuiltinESMExports();`)
           expect(await view()).toMatchObject({ state: "unreadable" })
           expect((await view()).issuer).toBeUndefined()
           expect((await save()).body.code).toBe("staff_sso_unreadable")
+          // The provider that is asked for is the one in the path, whatever a form body names.
+          const posted = await authPost("/callback/authentik", { provider: "google", code: "c", state: "s" })
+          expect([posted.status, posted.headers.get("location")]).toEqual([302, `${ORIGIN}/sign-in?error=staff_sso_unavailable`])
           expect((await signIn(host, "staff@agrinas.test"))).toBeTruthy() // expects 200 inside
         })
         const before = (await q(`select count(*)::int n from session`))[0].n
@@ -14997,14 +15010,21 @@ syncBuiltinESMExports();`)
       await refuses("id_token_invalid", async () => { const url = await start(); url.searchParams.set("client_id", "another-client"); return outcome(await atIdp(url)) })
       await refuses("id_token_invalid", async () => { const url = await start(); url.searchParams.set("nonce", "another-nonce"); return outcome(await atIdp(url)) })
       await refuses("id_token_invalid", async () => { const url = await start(); idp.setTtl("-5m"); return outcome(await atIdp(url)) })
-      const forger = await mkIdp()
-      try { await refuses("id_token_invalid", async () => { idp.setDoc({ jwks_uri: `${forger.base}/jwks` }); return outcome(await atIdp(await start())) }) } finally { forger.close() }
+      const forger = await mkIdp(), otherKeys = await (await fetch(`${forger.base}/jwks`)).json()
+      forger.close()
+      idp.answers["/other-keys"] = () => Response.json(otherKeys)
+      await refuses("id_token_invalid", async () => { idp.setDoc({ jwks_uri: `${idp.base}/other-keys` }); return outcome(await atIdp(await start())) })
       await refuses("token_exchange_failed", async () => { const back = await atIdp(await start()); back.searchParams.set("code", "made-up"); return outcome(back) })
       await refuses("access_denied", async () => { const back = await atIdp(await start()); back.searchParams.delete("code"); back.searchParams.set("error", "access_denied"); return outcome(back) })
       // The state: damaged, too old, of the other flow.
       await refuses("invalid_state", async () => { const back = await atIdp(await start()); back.searchParams.set("state", `${back.searchParams.get("state")!.split(".")[0]}.AAAA`); return outcome(back) })
       await refuses("expired_state", async () => { const back = await atIdp(await start()); back.searchParams.set("state", craftState({ purpose: "staff", at: Date.now() - 11 * 60_000 })); return outcome(back) })
       await refuses("expired_state", async () => { const back = await atIdp(await start()); await qa(`update staff_sso set expires_at=now()-interval '1 second' where slot='pending'`); return outcome(back) })
+      await refuses("invalid_state", async () => {
+        const back = await atIdp(await start()), payload = JSON.parse(Buffer.from(back.searchParams.get("state")!.split(".")[0]!, "base64url").toString())
+        back.searchParams.set("state", craftState({ ...payload, providerId: "zitadel" }))
+        return outcome(back)
+      })
       const linkState = await atIdp(await start()); linkState.searchParams.set("state", craftState({ at: Date.now() }))
       expect(await land(linkState)).not.toContain("staff=")
       // And the other way: a staff state is nothing to the callback of an organization's own connection.
@@ -15050,11 +15070,8 @@ syncBuiltinESMExports();`)
         expect((await audits("sso.staff.updated")).at(-1)!.detail).toMatchObject({ secretRotated: false, before: ["noov.test"], after: [] })
         const second = await active()
         expect(second).not.toBe(first)
-        // Kept for another client, another server, or a token endpoint elsewhere: it would be handed to someone it was not issued by.
+        // Kept for another client or another server: it would be handed to someone it was not issued by.
         expect((await save({ clientSecret: "", clientId: "another" })).body.code).toBe("client_secret_required")
-        idp.setDoc({ token_endpoint: `${other.base}/token` })
-        expect((await save({ clientSecret: "" })).body.code).toBe("client_secret_required")
-        idp.setDoc({ token_endpoint: `${idp.base}/token` })
         await qa(`delete from account where "providerId"='authentik'`)
         expect((await save({ issuer: other.base, clientSecret: "" })).body.code).toBe("client_secret_required")
         // A link made while the test is out counts as well.
@@ -15119,13 +15136,145 @@ syncBuiltinESMExports();`)
       const old = await atIdp(await go())
       await activate({ clientId: "staff-client-3" })
       expect(await outcome(old)).toBe("staff_sso_changed")
+      expect(await view()).toMatchObject({ clientId: "staff-client-3" })
 
       const evidence = JSON.stringify([await q(`select * from acl_audit`), await q(`select * from audit_event`), await q(`select * from event_outbox`), await q(`select * from auth_settings`), await q(`select * from staff_sso`)])
       const log = await Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`).text() + (serverTail.get(server!)?.tail.err ?? "")
-      expect(secrets.length).toBeGreaterThan(5)
-      expect(seen.length).toBeGreaterThan(20)
+      // What this test alone produced: two saved secrets, and the page's own read among the answers.
+      expect(secrets.length).toBeGreaterThanOrEqual(2)
+      expect(seen.some((body) => body.includes('"clientId":"staff-client-3"'))).toBe(true)
       for (const s of secrets) for (const [where, haystack] of [["response", seen.join("\n")], ["log", log], ["database", evidence]] as const) expect([where, haystack.includes(s)]).toEqual([where, false])
     }, 120_000)
+
+    // ---- the independent review of a21749f ----
+    test("r1 endpoints: a document may name no endpoint on another host, with accounts linked or without", async () => {
+      const other = await mkIdp()
+      try {
+        for (const linked of [false, true]) {
+          if (linked) { await activate(); await seedLink("authentik", "owner-sub", owner.uid) }
+          for (const endpoint of ["authorization_endpoint", "token_endpoint", "jwks_uri", "userinfo_endpoint", "end_session_endpoint"]) {
+            idp.resetDoc(); idp.setDoc({ issuer: idp.base, [endpoint]: `${other.base}/x` })
+            const r = await save()
+            expect([linked, endpoint, r.status, r.body.code]).toEqual([linked, endpoint, 400, "endpoint_not_allowed"])
+          }
+          idp.resetDoc(); idp.setDoc({ issuer: idp.base })
+        }
+      } finally { other.close() }
+    }, 60_000)
+
+    test("r2 another application on the same server: with accounts linked, only an Owner who is linked and stays the same person may move to it", async () => {
+      const staff = ids["staff@agrinas.test"]!, app2 = `${idp.base}/app2/`
+      const doc2 = { ...await (await fetch(idp.docUrl)).json() as object, issuer: app2 }
+      idp.answers["/app2/.well-known/openid-configuration"] = () => Response.json(doc2)
+      const move = async () => { const url = await start({ issuer: app2 }); idp.setDoc({ issuer: app2 }); return outcome(await atIdp(url)) }
+      await activate()
+      await seedLink("authentik", "staff-sub", staff)
+      const first = await active()
+      expect(await move()).toBe("owner_not_linked")
+      expect(await active()).toBe(first)
+      // Not another issuer: only written differently. The Owner needs no link, and what is stored is what the server published.
+      idp.setDoc({ issuer: `${idp.base}/` })
+      await activate({ issuer: idp.base.replace("http://", "HTTP://") })
+      expect((await view()).issuer).toBe(`${idp.base}/`)
+      // Linked, but somebody else there; then the same person.
+      await seedLink("authentik", "owner-sub", owner.uid)
+      idp.setClaims({ sub: "another-sub" })
+      expect(await move()).toBe("subject_changed")
+      idp.setClaims({ sub: "owner-sub" })
+      expect(await move()).toBe("saved")
+      expect((await view()).issuer).toBe(app2)
+      // With no links there is nobody to move.
+      await qa(`delete from account where "providerId"='authentik'`)
+      idp.setDoc({ issuer: idp.base })
+      await activate()
+    }, 60_000)
+
+    test("r4 redirects: neither the test nor a real sign-in follows one from the token, key or userinfo endpoint", async () => {
+      const keys = await (await fetch(`${idp.base}/jwks`)).json(), hits: string[] = []
+      const profile = { sub: "owner-sub", email: owner.email, email_verified: true }
+      const target = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (r) => { const at = new URL(r.url).pathname; hits.push(at); return Response.json(at === "/jwks" ? keys : profile) } })
+      const fresh = async () => {
+        for (const path of Object.keys(idp.answers)) delete idp.answers[path]
+        idp.setClaims({ email: owner.email })
+        await qa(`delete from account where "providerId"='authentik'`)
+        await activate()
+        await seedLink("authentik", "owner-sub", owner.uid)
+      }
+      try {
+        // An ID token without an address sends us to userinfo; answered directly, that works.
+        await fresh(); idp.setClaims({ email: "" }); idp.answers["/userinfo"] = () => Response.json(profile)
+        expect([(await staffSignIn()).email, await outcome(await atIdp(await start()))]).toEqual([owner.email, "saved"])
+        for (const [path, status, why] of [["/token", 307, "token_exchange_failed"], ["/jwks", 302, "id_token_invalid"], ["/userinfo", 302, "id_token_invalid"]] as const) {
+          await fresh()
+          if (path === "/userinfo") idp.setClaims({ email: "" })
+          idp.answers[path] = () => new Response(null, { status, headers: { location: `http://127.0.0.1:${target.port}${path}` } })
+          const real = await staffSignIn(), tested = await outcome(await atIdp(await start()))
+          expect([path, real.email, tested, hits]).toEqual([path, undefined, why, []])
+        }
+      } finally { target.stop(true) }
+    }, 60_000)
+
+    test("r4 time limit: a token or userinfo endpoint that never answers is given up on, and its request is aborted", async () => {
+      await activate()
+      await seedLink("authentik", "owner-sub", owner.uid)
+      const aborted: string[] = []
+      let reached!: () => void
+      const holding = new Promise<void>((done) => { reached = done })
+      const hold = (what: string, r: Request) => { r.signal.addEventListener("abort", () => aborted.push(what)); reached(); return new Promise<Response>(() => {}) }
+      let first = true
+      idp.answers["/token"] = (r) => { if (!first) return undefined; first = false; return hold("token", r) }
+      idp.answers["/userinfo"] = (r) => hold("userinfo", r)
+      const one = staffSignIn()
+      await holding
+      idp.setClaims({ email: "" })
+      const both = await Promise.race([Promise.all([one, staffSignIn()]), Bun.sleep(20_000).then(() => "still waiting" as const)])
+      expect(both === "still waiting" ? both : both.map((r) => r.email)).toEqual([undefined, undefined])
+      await Bun.sleep(200)
+      expect(aborted.sort()).toEqual(["token", "userinfo"])
+    }, 60_000)
+
+    test("r5 discovery: an answer that is not a JSON object, or is too large, is a plain refusal here and for an organization's connection", async () => {
+      const org = await mkOrg("doc"), mgr = await mkManager(org, "doc"), good = await (await fetch(idp.docUrl)).json() as object
+      try {
+        for (const [what, body] of [["null", "null"], ["array", "[]"], ["text", '"x"'], ["not JSON", "<html>"], ["2 MiB", JSON.stringify({ ...good, pad: "x".repeat(2 * 1024 * 1024) })]] as const) {
+          idp.answers["/.well-known/openid-configuration"] = () => new Response(body, { headers: { "content-type": "application/json" } })
+          const mine = await save(), theirs = await engineCall(mgr.jar, "POST", "sso/connections", { organizationId: org.id, providerId: `doc-${hex()}`, domain: `doc-${hex()}.example`,
+            discoveryUrl: idp.docUrl, clientId: "c", clientSecret: "s", confirm: true, method: "totp", code: "000000" })
+          expect([what, mine.status, mine.body?.code, theirs.status, theirs.body?.code]).toEqual([what, 400, "discovery_failed", 400, "discovery_failed"])
+        }
+      } finally { await mgr.su.cleanup() }
+    }, 60_000)
+
+    test("r6 a sign-in under way keeps the provider it started with: an unverified person is refused although the saved row becomes unreadable meanwhile", async () => {
+      await activate()
+      const email = `staff-held-${hex()}@noov.test`, uid = await cli("user", email, "Held")
+      await seedLink("authentik", "held-sub", uid)
+      await qa(`update "user" set "emailVerified"=false where id=$1`, [uid])
+      idp.setClaims({ sub: "held-sub", email, emailVerified: false })
+      let reached!: () => void, release!: () => void
+      const holding = new Promise<void>((done) => { reached = done }), released = new Promise<void>((done) => { release = done })
+      // Held at the token endpoint: past the hook, before the address is judged.
+      idp.answers["/token"] = (r) => {
+        delete idp.answers["/token"]
+        reached()
+        return r.text().then(async (body) => { await released; return fetch(`${idp.base}/token`, { method: "POST", body, headers: { "content-type": "application/x-www-form-urlencoded" } }) })
+      }
+      const signing = staffSignIn()
+      await holding
+      await qa(`update staff_sso set config='not-a-ciphertext', id=$1 where slot='active'`, [randomUUID()])
+      expect(await staffSignIn()).toEqual({ status: 503, code: "staff_sso_unavailable" })
+      release()
+      const held = await signing
+      expect([held.email, held.to?.includes("error=")]).toEqual([undefined, true])
+      expect(await q(`select id from session where "userId"=$1`, [uid])).toEqual([])
+    }, 60_000)
+
+    test("r7 addresses: every range that is not the public internet is refused before a request, embedded IPv4 included", async () => {
+      for (const at of ["192.0.0.8", "198.18.0.1", "224.0.0.1", "240.0.0.1", "[64:ff9b::a00:1]", "[64:ff9b:1::1]", "[::ffff:0:a00:1]", "[fec0::1]", "[ff02::1]", "[100::1]", "[2002:a00:1::]", "[2001:0:1::1]", "[::ffff:10.0.0.1]", "[::a00:1]", "[fd00::1]", "10.0.0.1"])
+        expect([at, (await save({ issuer: `https://${at}` })).body.code]).toEqual([at, "invalid_issuer"])
+      const { isPrivateIp } = await import("../server/egress.ts")
+      expect(["8.8.8.8", "192.0.1.1", "198.20.0.1", "223.255.255.255", "2606:4700:4700::1111", "::ffff:8.8.8.8"].filter(isPrivateIp)).toEqual([])
+    }, 60_000)
 
     test("the table takes no unattributed write and holds one connection and one candidate at most", async () => {
       const put = (slot: string) => [`insert into staff_sso(slot,id,config,user_id,session_id,expires_at) values($1,$2,'x','u','s',now())`, [slot, randomUUID()]] as const

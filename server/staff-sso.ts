@@ -14,7 +14,7 @@ import { issuer as authIssuer, origin, sealSecret } from "./keys.ts"
 import { ManifestError } from "./manifest-error.ts"
 import { effectiveSsoDomains, normalizeSsoDomains, writeSsoDomains } from "./settings.ts"
 import { beginLink, completeOidcConfig, configHash, idpLinkRefusal, isStaffState, linkCount, readLinkState } from "./sso.ts"
-import { appliedStaff, buildStaffProvider, currentStaff, discoveryUrlOf, environmentConnection, openStaff, ssoProvider, StaffUnreadable, syncStaffProvider, type StaffCurrent, type StaffSealed } from "./staff-connection.ts"
+import { buildStaffProvider, currentStaff, discoveryUrlOf, environmentConnection, openStaff, ssoProvider, staffProvider, StaffUnreadable, type StaffCurrent, type StaffSealed } from "./staff-connection.ts"
 
 export const STAFF_MANAGE = "auth:sso:manage"
 /** The redirect URI of a real staff sign-in, which is the one the test uses. */
@@ -28,6 +28,9 @@ type Who = { userId: string; sessionId: string }
 
 const err = (status: number, code: string): never => { throw new ManifestError(status, code) }
 const originOf = (url: string) => { try { return new URL(url).origin } catch { return null } }
+/** The one way issuers are compared: the case of scheme and host, a default port and a trailing slash make no other issuer.
+ *  What is stored, and what an ID token's `iss` has to equal, stays the exact text the server published. */
+const canonicalIssuer = (issuer: string) => { try { return new URL(issuer).href.replace(/\/$/, "") } catch { return null } }
 const readable = async <A>(read: Promise<A>) => read.catch((e) => e instanceof StaffUnreadable ? err(409, "staff_sso_unreadable") : Promise.reject(e))
 /** The same fence as every other authorization change. */
 async function locked<A>(f: (c: Reader) => Promise<A>): Promise<A> {
@@ -73,16 +76,14 @@ export async function prepareStaff(b: Record<string, unknown>, userId: string): 
   const now = await readable(currentStaff())
   if (await movesLinkedAccounts(pool, issuer, now)) return err(409, "issuer_change_linked")
   // An empty secret keeps the saved one, for the server and the client it belongs to only: it is about to be sent to the
-  // token endpoint of whatever address was typed.
+  // address that was typed, whose endpoints are all on that server (completeOidcConfig).
   const given = b.clientSecret as string | undefined
   const kept = !given && now && now.clientId === clientId && originOf(now.issuer) === originOf(issuer) ? now.clientSecret : undefined
   const clientSecret = given || kept
   if (!clientSecret) return err(400, "client_secret_required")
-  const found = await completeOidcConfig({ discoveryUrl: discoveryUrlOf(issuer), clientId, clientSecret, strict: true })
+  const found = await completeOidcConfig({ discoveryUrl: new URL(discoveryUrlOf(issuer)).href, clientId, clientSecret, strict: true })
   if (!found.ok) return err(400, found.code === "invalid_discovery_url" ? "invalid_issuer" : found.code)
-  const bare = (v: string) => v.replace(/\/$/, "")
-  if (bare(found.config.issuer) !== bare(issuer)) return err(400, "issuer_mismatch")
-  if (kept && originOf(found.config.tokenEndpoint) !== originOf(issuer)) return err(400, "client_secret_required")
+  if (canonicalIssuer(found.config.issuer) !== canonicalIssuer(issuer)) return err(400, "issuer_mismatch")
   return { v: 1, providerId: ssoProvider, oidc: found.config, domains, secretRotated: !!given, base: now?.id ?? null }
 }
 
@@ -105,13 +106,10 @@ export async function storeStaffCandidate(sealed: StaffSealed, who: Who, verify:
 export async function testCurrentStaff(who: Who): Promise<string> {
   if (!await platformCapability(who.userId, STAFF_MANAGE)) return err(403, "forbidden")
   if (!await readable(currentStaff())) return err(404, "not_found")
-  const context = await authContext()
-  const provider = await providerInUse(context)
-  if (!provider) return err(409, "discovery_failed")
-  return signInUrl(provider, context.secret, who, CURRENT, String(appliedStaff()))
+  const context = await authContext(), now = await staffProvider(context)
+  if (!now?.provider) return err(409, "discovery_failed")
+  return signInUrl(now.provider, context.secret, who, CURRENT, String(now.id))
 }
-const providerInUse = async (context: AuthContext) =>
-  await syncStaffProvider(context) ? context.socialProviders.find((p) => p.id === ssoProvider) : undefined
 
 async function signInUrl(provider: Provider, secret: string, who: Who, rowId: string, cfgHash: string) {
   const link = beginLink(secret, { providerId: ssoProvider, rowId, ...who, cfgHash }, Date.now(), "staff")
@@ -120,8 +118,9 @@ async function signInUrl(provider: Provider, secret: string, who: Who, rowId: st
 }
 
 type Seen = { sub: string; email: string; verified: boolean }
-/** Whether what came back is this Owner, under the identity the console already knows them by. */
-async function refusedIdentity(c: Reader, userId: string, seen: Seen): Promise<string | null> {
+/** Whether what came back is this Owner, under the identity the console already knows them by. `mustBeLinked`: an Owner
+ *  without a link has no such identity, so their sign-in says nothing about everyone else's. */
+async function refusedIdentity(c: Reader, userId: string, seen: Seen, mustBeLinked = false): Promise<string | null> {
   const { rows: [user] } = await c.query<{ email: string }>(`select email from "user" where id=$1`, [userId])
   if (!seen.verified) return "email_not_verified"
   if (!user || seen.email.toLowerCase() !== user.email.toLowerCase()) return "email_mismatch"
@@ -129,7 +128,8 @@ async function refusedIdentity(c: Reader, userId: string, seen: Seen): Promise<s
     `select "userId","accountId" from account where "providerId"=$1 and ("userId"=$2 or "accountId"=$3)`, [ssoProvider, userId, seen.sub])
   if (rows.some((r) => r.accountId === seen.sub && r.userId !== userId)) return "subject_taken"
   const own = rows.filter((r) => r.userId === userId)
-  return own.length && !own.some((r) => r.accountId === seen.sub) ? "subject_changed" : null
+  if (!own.length) return mustBeLinked ? "owner_not_linked" : null
+  return own.some((r) => r.accountId === seen.sub) ? null : "subject_changed"
 }
 
 type Pending = { id: string; config: string; user_id: string; session_id: string; live: boolean }
@@ -159,6 +159,7 @@ async function testOutcome(u: URL, raw: string | null, liveSession: () => Promis
   const state = readLinkState(context.secret, raw, Date.now(), "staff")
   if (!state.ok) return state.code
   const { payload: link, verifier } = state
+  if (link.providerId !== ssoProvider) return "invalid_state"
   const who = await liveSession()
   if (!who || !await activeUser(who.userId)) return "unauthorized"
   if (who.userId !== link.userId || who.sessionId !== link.sessionId) return "session_changed"
@@ -169,8 +170,9 @@ async function testOutcome(u: URL, raw: string | null, liveSession: () => Promis
 
   let provider: Provider | undefined
   if (link.rowId === CURRENT) {
-    provider = await providerInUse(context)
-    if (!provider || String(appliedStaff()) !== link.cfgHash) return "staff_sso_changed"
+    const now = await staffProvider(context)
+    provider = now?.provider
+    if (!provider || String(now!.id) !== link.cfgHash) return "staff_sso_changed"
   } else {
     const row = await pendingRow(pool)
     if (!matches(row, link.rowId, link.cfgHash, who)) return "candidate_changed"
@@ -197,7 +199,10 @@ async function testOutcome(u: URL, raw: string | null, liveSession: () => Promis
     const next = await openStaff(row.config), now = await currentStaff(c)
     if ((now?.id ?? null) !== next.base) return "staff_sso_changed"
     if (await movesLinkedAccounts(c, next.oidc.issuer, now)) return "issuer_change_linked"
-    const refused = await refusedIdentity(c, who.userId, seen)
+    // Another application on the same server may name people differently. While accounts are linked, only an Owner who is
+    // linked too can show that it does not.
+    const elsewhere = !!now && canonicalIssuer(now.issuer) !== canonicalIssuer(next.oidc.issuer) && await linkCount(c, ssoProvider) > 0
+    const refused = await refusedIdentity(c, who.userId, seen, elsewhere)
     if (refused) return refused
     const before = await effectiveSsoDomains(c)
     await c.query(`delete from staff_sso where slot='active'`)
@@ -212,7 +217,8 @@ async function testOutcome(u: URL, raw: string | null, liveSession: () => Promis
 /** `cli sso reset`: delete the saved connection and any candidate, so the environment's applies again. */
 export const resetStaff = () => locked(async (c) => {
   const { rows } = await c.query<{ slot: string }>(`delete from staff_sso returning slot`)
-  if (!rows.some((r) => r.slot === "active")) return "no saved connection: nothing changed"
+  if (!rows.length) return "no saved connection: nothing changed"
   await writeAudit(c, "system:cli", "sso.staff.reset", { providerId: ssoProvider, organizationId: await platformOrgId(c) })
+  if (!rows.some((r) => r.slot === "active")) return "unfinished change deleted: the connection in use is the same as before"
   return environmentConnection ? "saved connection deleted: the environment's applies" : "saved connection deleted: staff sign-in is off (no environment connection)"
 })

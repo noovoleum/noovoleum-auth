@@ -257,7 +257,7 @@ const STAFF_REFUSALS: Record<string, string> = {
   issuer_change_linked: "People’s accounts are linked to the current server, so the issuer can’t move to another one. The same person could be someone else there.",
   discovery_failed: "We couldn’t reach the identity provider at that issuer. Check the address and that the server is up.",
   discovery_incomplete: "The identity provider’s configuration is missing addresses we need for sign-in.",
-  endpoint_not_allowed: "The identity provider’s configuration points to an address that isn’t public or doesn’t use https://.",
+  endpoint_not_allowed: "The identity provider’s configuration points to an address that isn’t on the issuer’s own server.",
   staff_sso_changed: "The connection changed in the meantime. Check the current settings, then try again.",
   staff_sso_unreadable: "The saved settings can’t be read. An operator has to reset them on the server first.",
   forbidden: "Only a platform Owner can change this connection.",
@@ -275,11 +275,12 @@ const STAFF_REFUSALS: Record<string, string> = {
   email_not_verified: "The identity provider doesn’t confirm that your email address is verified.",
   email_mismatch: "You signed in there with a different email address. Use your own account.",
   subject_changed: "The identity provider knows you under a different ID than before. Everyone’s links would break.",
+  owner_not_linked: "This is a different application, and people’s accounts are linked to the current one. Your own account isn’t linked, so your test can’t show that theirs would still match. Link yours under Account security first, or ask an Owner who is linked.",
   subject_taken: "The identity provider’s ID for you belongs to another person here.",
   unavailable: "Something went wrong during the test. Try again.",
 }
 const staffNotice = (code: string) => code === "saved" ? "The test sign-in worked. The new settings are in use."
-  : code === "test_ok" ? "The test sign-in worked." : `${STAFF_REFUSALS[code] ?? STAFF_REFUSALS.unavailable} The current settings are unchanged.`
+  : code === "test_ok" ? "The test sign-in worked." : `${STAFF_REFUSALS[Object.hasOwn(STAFF_REFUSALS, code) ? code : "unavailable"]} The current settings are unchanged.`
 const providerName = (id: string) => id === "zitadel" ? "Zitadel" : "Authentik"
 
 function StaffForm({ staff, close, refresh }: { staff: Staff; close: () => void; refresh: () => Promise<unknown> }) {

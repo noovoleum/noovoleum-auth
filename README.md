@@ -47,7 +47,8 @@ Org members/invites/roles afterwards: Better Auth organization + admin APIs.
 ### Staff sign-in connection
 A platform Owner can view and change the staff SSO connection on the Noovoleum organization's **Single sign-on** page. A saved connection wins over `AUTHENTIK_*` / `ZITADEL_*` and applies on every instance without a restart. It works with none of those set.
 - **Once, on an installation older than this feature:** the platform organization's stored ceiling does not include the new permission. Turn on `auth:sso` → `manage` under **Allowed permissions** of the Noovoleum organization. Until then the page is read-only, for Owners too. Fresh installations have it.
-- **Way back:** `node dist/server/server/cli.js sso reset` deletes the saved connection and any change waiting for its test, so the variables apply again. It is audited as `sso.staff.reset`. Use it when the saved settings lock people out or cannot be read.
+- **Way back:** `node dist/server/server/cli.js sso reset` deletes the saved connection and any change waiting for its test, so the variables apply again. It is audited as `sso.staff.reset` whenever it deleted something. Use it when the saved settings lock people out or cannot be read.
+- **The provider name comes from the environment:** `zitadel` while `ZITADEL_ISSUER` is set, otherwise `authentik`. Accounts and the callback URL use that name, so a connection saved under one is refused under the other. Keep `ZITADEL_ISSUER` (with its client ID and secret) set, or reset and save again.
 - **`KEY_ENCRYPTION_SECRET` encrypts the saved connection**, or `BETTER_AUTH_SECRET` when that is not set, as for signing keys. After changing it, staff SSO is refused, and does not fall back to the variables, until the connection is reset. Other ways to sign in keep working.
 - **Rolling back to an earlier release:** it ignores the saved connection and uses the variables. Keep them correct for as long as you may roll back.
 

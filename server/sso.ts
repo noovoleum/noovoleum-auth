@@ -10,6 +10,7 @@ import { DEFAULT_MAX_SAML_METADATA_SIZE, deriveSAMLServiceProviderPolicy, valida
 import * as samlifyNs from "samlify"
 import { DOMParser } from "@xmldom/xmldom"
 import { writeAudit } from "./audit-write.ts"
+import { fetchJsonObject, isPrivateIp, readCapped } from "./egress.ts"
 import { chains, orgAccess, platformCapability } from "./acl.ts"
 import { issuer, origin } from "./keys.ts"
 import { activeUser, asActor, pool, type Reader } from "./db.ts"
@@ -60,27 +61,6 @@ export const RESERVED_PROVIDER_IDS = (configured: string[]) => [
 /** Loopback targets are for a local stub IdP, so only a server that is itself on a loopback name may use them. Told from
  *  our own address, not NODE_ENV: `bun build` replaces that with a constant, which left the check off in every image. */
 const localServer = /^(localhost|.+\.localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(origin).hostname)
-/** Runtime egress guard: resolved metadata/discovery targets must be globally routable. */
-export function isPrivateIp(addr: string): boolean {
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(addr)
-  if (v4) {
-    const a = Number(v4[1]), b = Number(v4[2])
-    return a === 10 || a === 127 || a === 0 || (a === 100 && b >= 64 && b <= 127)
-      || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)
-  }
-  const low = addr.toLowerCase()
-  if (low === "::" || low === "::1") return true
-  const mapped = /^(?:::ffff:|::)(?:(\d+\.\d+\.\d+\.\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(low)
-  if (mapped) {
-    if (mapped[1]) return isPrivateIp(mapped[1])
-    const hi = parseInt(mapped[2]!, 16), lo = parseInt(mapped[3]!, 16)
-    return isPrivateIp(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`)
-  }
-  const first = /^([0-9a-f]{1,4}):/.exec(low)
-  if (!first) return false
-  const n = parseInt(first[1]!, 16)
-  return (n & 0xfe00) === 0xfc00 || (n & 0xffc0) === 0xfe80
-}
 const isLoopbackIp = (addr: string) => addr.startsWith("127.") || addr === "::1"
 /** Resolve once and refuse non-global addresses before a server-side fetch. ponytail: resolve-then-refuse, not
  *  address-pinned; a DNS rebind between lookup and connect is out of scope. */
@@ -94,27 +74,6 @@ async function fetchTargetAllowed(raw: string): Promise<"ok" | "blocked" | "unre
     if (!(isLoopbackIp(address) ? localServer : !isPrivateIp(address))) return "blocked"
   return "ok"
 }
-/** Read a body stream up to `limit` bytes, cancelling it as soon as the next chunk would exceed the cap. */
-async function readCapped(stream: ReadableStream<Uint8Array> | null, limit: number):
-  Promise<{ ok: true; text: string } | { ok: false; reason: "too_large" | "read_error" }> {
-  if (!stream) return { ok: true, text: "" }
-  const reader = stream.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      total += value.byteLength
-      if (total > limit) { void reader.cancel().catch(() => {}); return { ok: false, reason: "too_large" } }
-      chunks.push(value)
-    }
-  } catch {
-    void reader.cancel().catch(() => {})
-    return { ok: false, reason: "read_error" }
-  }
-  return { ok: true, text: Buffer.concat(chunks).toString("utf8") }
-}
 /** §5: a connection stores a complete, validated OIDC configuration — nothing is discovered at sign-in while links
  *  stand. Registration fetches discovery once, checks the issuer and stores what it found (camelCase keys, the exact
  *  shape the plugin reads back at sign-in). */
@@ -126,7 +85,8 @@ export type CompleteOidcConfig = {
 
 export async function completeOidcConfig(input: {
   discoveryUrl: unknown; clientId: unknown; clientSecret: unknown; pkce?: unknown
-  /** The staff connection: no redirect is followed, and every endpoint discovery names passes the same guard as its URL. */
+  /** The staff connection: no redirect is followed, and every endpoint is on the server that was asked. Whoever answers for
+   *  one of them signs people in, so a document must not hand that to another host. */
   strict?: boolean
 }): Promise<{ ok: true; config: CompleteOidcConfig & { endSessionEndpoint?: string } } | { ok: false; code: string }> {
   const { discoveryUrl, clientId, clientSecret } = input
@@ -135,11 +95,7 @@ export async function completeOidcConfig(input: {
   if (typeof clientSecret !== "string" || !clientSecret) return { ok: false, code: "invalid_client_secret" }
   if (input.strict && !entryPointUrl(discoveryUrl) || await fetchTargetAllowed(discoveryUrl) === "blocked") return { ok: false, code: "invalid_discovery_url" }
   let doc: Record<string, unknown>
-  try {
-    const res = await fetch(discoveryUrl, { signal: AbortSignal.timeout(10_000), ...(input.strict && { redirect: "error" as const }) })
-    if (!res.ok) return { ok: false, code: "discovery_failed" }
-    doc = await res.json() as Record<string, unknown>
-  } catch { return { ok: false, code: "discovery_failed" } }
+  try { doc = await fetchJsonObject(discoveryUrl, input.strict ? {} : { redirect: "follow" }) } catch { return { ok: false, code: "discovery_failed" } }
   const pick = (...keys: string[]) => keys.map((k) => doc[k]).find((v) => typeof v === "string" && v) as string | undefined
   const issuer = pick("issuer")
   const authorizationEndpoint = pick("authorization_endpoint")
@@ -149,7 +105,7 @@ export async function completeOidcConfig(input: {
   if (!issuer || !authorizationEndpoint || !tokenEndpoint || !jwksEndpoint) return { ok: false, code: "discovery_incomplete" }
   const endSessionEndpoint = input.strict ? pick("end_session_endpoint") : undefined
   if (input.strict) for (const endpoint of [authorizationEndpoint, tokenEndpoint, jwksEndpoint, userInfoEndpoint, endSessionEndpoint])
-    if (endpoint && (!entryPointUrl(endpoint) || await fetchTargetAllowed(endpoint) !== "ok")) return { ok: false, code: "endpoint_not_allowed" }
+    if (endpoint && (!entryPointUrl(endpoint) || new URL(endpoint).origin !== new URL(discoveryUrl).origin)) return { ok: false, code: "endpoint_not_allowed" }
   // §5: what discovery found is what gets stored — the endpoints, the discovery URL and the issuer as published.
   const config: CompleteOidcConfig = {
     issuer, discoveryEndpoint: discoveryUrl, authorizationEndpoint, tokenEndpoint, jwksEndpoint,
