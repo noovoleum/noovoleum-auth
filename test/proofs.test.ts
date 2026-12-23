@@ -14827,6 +14827,7 @@ syncBuiltinESMExports();`)
       member = (await q(`select id,role from member where "organizationId"=$1 and "userId"=$2`, [pin, uid]))[0]!
       savedCeiling = JSON.stringify(Object.fromEntries((await q<{ resource: string; actions: string[] }>(
         `select resource,array_agg(action) actions from acl_org_ceiling where org_id=$1 group by resource`, [pin])).map((r) => [r.resource, r.actions])))
+      await ensureUsableOwner(pin)
       await qa(`update member set role='platform_owner' where id=$1`, [member.id])
       await cli("ceiling", "noovoleum", JSON.stringify(CEILING))
       await qa(`delete from account where "providerId"='authentik'`)
@@ -14843,8 +14844,8 @@ syncBuiltinESMExports();`)
     afterAll(async () => {
       await qa(`delete from staff_sso`); await qa(`delete from auth_settings where key=$1`, [KEY]); await qa(`delete from account where "providerId"='authentik'`)
       await su?.cleanup()
-      await qa(`update member set role=$2 where id=$1`, [member.id, member.role]).catch(() => {})
-      await cli("ceiling", "noovoleum", savedCeiling).catch(() => {})
+      await qa(`update member set role=$2 where id=$1`, [member.id, member.role])
+      await cli("ceiling", "noovoleum", savedCeiling)
     })
 
     test("with no environment: test, then save; it applies at once here and in a second process, wins over that one's environment, and the CLI reset gives it back", async () => {
@@ -16288,8 +16289,8 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       expect([self.orgManage, self.staffManage, self.orgRead]).toEqual([false, false, false])
       expect(await outcome(await call(staff.jar, "/templates"))).toEqual([403, "forbidden"])
       // Nor does it reach the staff sign-in connection: not to read it, and not to start a change or a test.
-      for (const [path, method] of [["sso/staff", "GET"], ["sso/staff", "POST"], ["sso/staff/test", "POST"]] as const)
-        expect([path, method, (await req(host, `/v1/engine/${path}`, { method, jar: staff.jar, headers: { ...json(0), origin: ORIGIN }, ...(method === "POST" && { body: JSON.stringify({ confirm: true }) }) })).status]).toEqual([path, method, 403])
+      for (const [path, method, body] of [["sso/staff", "GET", undefined], ["sso/staff", "POST", { confirm: true }], ["sso/staff/test", "POST", {}]] as const)
+        expect([path, method, (await req(host, `/v1/engine/${path}`, { method, jar: staff.jar, headers: { ...json(0), origin: ORIGIN }, ...(body && { body: JSON.stringify(body) }) })).status]).toEqual([path, method, 403])
       // The operator's own administration is untouched by holding a template.
       expect((await me(operator.jar)).orgManage).toBe(true)
 
