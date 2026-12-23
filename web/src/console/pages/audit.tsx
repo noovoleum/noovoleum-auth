@@ -139,7 +139,8 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
   const [exporting, setExporting] = useState(false)
   const base = orgId ? `/v1/orgs/${encodeURIComponent(orgId)}/audit` : "/v1/audit"
   const query = useInfiniteQuery({
-    queryKey: ["audit", orgId ?? "system", filters],
+    // Rows read with other access are not shown again: the server is asked, and it decides.
+    queryKey: ["audit", orgId ?? "system", me.user.id, !!me.auditRead, !!me.auditPiiRead, me.orgs.find((o) => o.id === orgId)?.role, filters],
     initialPageParam: "",
     queryFn: ({ pageParam, signal }) => json<AuditPageData>(`${base}${qs(filters, pageParam || undefined)}`, { signal }),
     getNextPageParam: (last) => last.next ?? undefined,

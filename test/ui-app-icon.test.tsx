@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test"
 import { renderToStaticMarkup } from "react-dom/server"
-import { AppIcon, TopBarBrand } from "../packages/ui/src/index"
+import { AppIcon, AppShell } from "../packages/ui/src/index"
 
-test("shared app marks resolve by ID and preserve explicit top-bar icons", () => {
+test("shared app marks resolve by ID and the app selector keeps an explicit icon", () => {
   const icon = (appId: string) => renderToStaticMarkup(<AppIcon appId={appId} />)
   const warden = icon("warden")
   const nexus = icon("nexus")
@@ -14,8 +14,9 @@ test("shared app marks resolve by ID and preserve explicit top-bar icons", () =>
   expect(icon("wellspring")).toContain("lucide-layout-grid")
   expect(icon("constructor")).toBe(icon("wellspring"))
   expect(warden).toContain('aria-hidden="true"')
-  expect(renderToStaticMarkup(<TopBarBrand appId="warden" title="Warden" />)).toContain("rotate(120 64 55.95)")
-  const override = renderToStaticMarkup(<TopBarBrand appId="warden" title="Warden" icon={<span>Custom icon</span>} />)
+  const bar = (icon?: React.ReactNode) => renderToStaticMarkup(<AppShell app={{ id: "warden", title: "Warden", icon }} crumbs={[]} nav={[]}>page</AppShell>)
+  expect(bar()).toContain("rotate(120 64 55.95)")
+  const override = bar(<span>Custom icon</span>)
   expect(override).toContain("Custom icon")
   expect(override).not.toContain("rotate(120 64 55.95)")
 })

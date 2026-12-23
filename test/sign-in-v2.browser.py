@@ -322,6 +322,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     page.get_by_role("button", name="pilot@example.test Last used").click()
                 assert request.value.post_data_json["provider"] == "microsoft"
                 assert "x-noov-remember-sign-in" not in request.value.headers
+                expect(page).to_have_url(origin + "/")  # leaving while it navigates aborts the next goto
                 page.unroute("**/api/auth/sign-in/social")
                 page.goto("about:blank")
                 page.goto(origin + "/sign-in")
