@@ -305,6 +305,8 @@ beforeAll(async () => {
   env.REGISTRY_EGRESS_PINS=JSON.stringify({[`registry.test:${REG_PORT}`]:"127.0.0.1"})
   // CI builds only the server. Give its console route a real static fallback.
   await Bun.write(`${REG_DIR}/web/index.html`, "<!doctype html><title>Noovoleum Auth</title>")
+  // Vite-style content-hashed asset: must be served immutable (edge/browsers never revalidate it through the tunnel).
+  await Bun.write(`${REG_DIR}/web/assets/fixture-abc123.js`, "/* hashed asset fixture */")
   env.WEB_ROOT = pathToFileURL(`${REG_DIR}/web`).href
   await Bun.write(`${REG_DIR}/private-design/design.html`, "<!doctype html><title>Private design fixture</title>")
   await Bun.write(`${REG_DIR}/private-design/assets/fixture.js`, "/* private asset fixture */")
@@ -346,6 +348,20 @@ afterAll(async () => {
   await db?.end()
   if(!externalFixture)await sh(["docker", "rm", "-f", PGC]).catch(() => {})
   else if(externalValidated)console.log("OWNED_PG_FIXTURE_COMPLETE",externalFixture.namespace) // creator deletes exact namespace after evidence collection
+})
+
+test("hashed web assets are immutable at the edge; the SPA shell stays revalidatable", async () => {
+  const host = new URL(ORIGIN).host
+  const asset = await req(host, "/assets/fixture-abc123.js", { headers: { accept: "*/*" } })
+  expect(asset.status).toBe(200)
+  expect(await asset.text()).toBe("/* hashed asset fixture */")
+  expect(asset.headers.get("cache-control")).toBe("public, max-age=31536000, immutable")
+  // A missing asset is a 404, never the SPA shell.
+  expect((await req(host, "/assets/missing.js", { headers: { accept: "*/*" } })).status).toBe(404)
+  const shell = await req(host, "/sign-in", { headers: { accept: "text/html" } })
+  expect(shell.status).toBe(200)
+  // The shell (and anything the security layer tightens it to) must always revalidate, never be immutable.
+  expect(shell.headers.get("cache-control")).toMatch(/^no-(cache|store)\b/)
 })
 
 test("first-owner bootstrap in the browser is atomic and grants real platform access", async () => {
@@ -10898,8 +10914,8 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
       expect(request.headers.authorization).toBe("Bearer fixture")
       const records = recordsOf(request)
       expect(records).toHaveLength(2)
-      // One service with this pod's stdout logs (Maple renames the Deployment name it derives for them to the product name) and with its traces.
-      expect(Object.fromEntries((request.body.resourceLogs[0].resource.attributes as any[]).map((a) => [a.key, a.value]))["service.name"]).toEqual({ stringValue: "noovoleum-auth" })
+      // One service with this pod's stdout logs (Maple names them after the Deployment, the same workload name) and with its traces.
+      expect(Object.fromEntries((request.body.resourceLogs[0].resource.attributes as any[]).map((a) => [a.key, a.value]))["service.name"]).toEqual({ stringValue: "noovoleum-auth-server" })
       for (const [i, row] of rows.filter((r) => r.class === "audit").entries()) {
         const record = records[i]!
         const attributes = attributesOf(record)
@@ -15634,7 +15650,7 @@ describe("maple wiring: OTLP traces from the shipping runtime reach the collecto
       expect(requests.length).toBeGreaterThan(0)
       expect(requests.every((r) => r.path === "/v1/traces" && r.contentType.includes("application/json"))).toBe(true)
       const resource = Object.fromEntries((requests[0]!.body.resourceSpans[0].resource.attributes as any[]).map((a: any) => [a.key, a.value]))
-      expect(resource["service.name"]).toEqual({ stringValue: "noovoleum-auth" })
+      expect(resource["service.name"]).toEqual({ stringValue: "noovoleum-auth-server" })
       expect(resource["service.version"]).toEqual({ stringValue: "proof-sha" })
 
       // Server spans (kind 2): semantic-convention attributes, Unset status for a 2xx and a 4xx (only 5xx is an Error), the router's route.
