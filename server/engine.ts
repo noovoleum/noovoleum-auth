@@ -1802,7 +1802,9 @@ export async function engine(r: Request) {
         const target = (await c.query<{role: string; userId: string}>(`select role,"userId" from member where id=$1 and "organizationId"=$2`,[member,org])).rows[0]
         if (!target) return err(404,"not_found")
         const owner = roleTokens(target.role).includes("owner")
-        if (hasStaffRole(target.role) || (operator && !tenant && (target.userId === s.userId || owner))) return err(403,"protected_member")
+        // Only an owner removes an owner; an operator from outside changes neither owners nor themselves.
+        const mine = owner && tenant ? (await c.query<{role: string}>(`select role from member where "organizationId"=$1 and "userId"=$2`,[org,s.userId])).rows[0]?.role : undefined
+        if (hasStaffRole(target.role) || (operator && !tenant && target.userId === s.userId) || (owner && !roleTokens(mine ?? "").includes("owner"))) return err(403,"protected_member")
         if (r.method === "DELETE") {
           if (owner) {
             const rows = (await c.query<{role: string}>(`select role from member where "organizationId"=$1 for update`,[org])).rows

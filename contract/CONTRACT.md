@@ -97,7 +97,8 @@ org; no other org's ceiling may contain them.
    - There are no deny rules in v1.
 6. **Roles.**
    - A member can hold several roles; what they may do is all of them together. One change names the roles
-     it adds and removes. Nobody changes their own, and only an owner adds or changes an owner.
+     it adds and removes. Nobody changes their own, and only an owner adds, changes or removes
+     an owner. The provider's own organization routes hold the same rules and take an active owner or admin.
    - Role identity is the role row id, not its name.
    - Rename updates every member reference in the same transaction.
    - Deleting a role is rejected while it is assigned. Deleted role names are tombstoned, so they are

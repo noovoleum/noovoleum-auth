@@ -197,8 +197,8 @@ function MemberRow({ orgId, member, appRoles, pinned, checking, canEdit, canSetR
   </>
 }
 
-/** Who may change what here, for the list and for one person's page: the same limits as the server's. Only an owner changes an
- *  owner, the last owner stays, nobody changes their own role, and an operator from outside touches neither owners nor staff.
+/** Who may change what here, for the list and for one person's page: the same limits as the server's. Only an owner changes or
+ *  removes an owner, the last owner stays, nobody changes their own role, and an operator from outside touches neither owners nor staff.
  *  In the platform organization the roles given here are app roles, so anyone there can hold them, staff and yourself included. */
 function useMembers(orgId: string) {
   const me = useMe()
@@ -220,7 +220,7 @@ function useMembers(orgId: string) {
     const other = canEdit && m.user.id !== me.user.id
     return {
       canSetRole: pinned ? canEdit : other && !isStaff(m.role) && (isOwner(myRole) && admin || !isOwner(m.role)),
-      canRemove: other && !isStaff(m.role) && (admin ? !(soleOwner && isOwner(m.role)) : !isOwner(m.role)),
+      canRemove: other && !isStaff(m.role) && (!isOwner(m.role) || (admin && isOwner(myRole) && !soleOwner)),
     }
   }
   return { me, org, myRole, pinned, query, members, mayEdit, active, canEdit, checking: meWaiting || unknown, appRoles, rights }

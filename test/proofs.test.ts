@@ -7967,7 +7967,6 @@ describe("F1B org members", () => {
     const soloMember = await memberId(solo, aId)
     for (const [path, body] of [
       ["remove-member", { organizationId: solo, memberIdOrEmail: soloMember }],
-      ["update-member-role", { organizationId: solo, memberId: soloMember, role: "member" }],
       ["leave", { organizationId: solo }],
     ] as const) {
       const refused = await native(a, path, body)
@@ -7975,6 +7974,9 @@ describe("F1B org members", () => {
       expect((await refused.json()).code).toBe("last_owner")
       expect(await memberId(solo, aId)).toBe(soloMember)
     }
+
+    expect((await native(a, "update-member-role", { organizationId: solo, memberId: soloMember, role: "member" })).status).toBe(403) // nobody changes their own role
+    expect(await ownerCount(solo)).toBe(1)
 
     await cli("member", soloSlug, devi, "member")
     const tx = await db.connect()
@@ -15775,6 +15777,41 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       }
       expect(await change(owner.jar, randomUUID(), { add: ["admin"] })).toEqual([404, "not_found"])
       expect(await workerRole()).toBe("member")
+      // The provider's own routes hold the same rules.
+      const native = async (jar: Jar, path: string, body: Record<string, unknown>) => {
+        const r = await req(host, `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+        return { status: r.status, body: await r.json() }
+      }
+      await qa(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt") values($1,$2,'p26_helper',$3,now())`, [randomUUID(), org, JSON.stringify({ member: ["update", "delete"], invitation: ["create"], ac: ["create", "update"] })])
+      await qa(`update member set role='member,p26_helper' where id=$1`, [m.worker])
+      const invited = `p26r-invitee-${suffix}@noov.test`
+      for (const [jar, path, body] of [
+        [worker.jar, "update-member-role", { memberId: m.worker, role: "admin" }],
+        [worker.jar, "update-member-role", { memberId: m.admin, role: "member" }],
+        [worker.jar, "remove-member", { memberIdOrEmail: m.admin }],
+        [worker.jar, "invite-member", { email: invited, role: "admin" }],
+        [worker.jar, "create-role", { role: "p26_made", permission: {} }],
+        [admin.jar, "update-member-role", { memberId: m.admin, role: ["admin", "p26_reader"] }],
+        [owner.jar, "update-member-role", { memberId: m.owner, role: "member" }],
+        // The permissions checked are the ones saved, and none of them administers Auth.
+        [admin.jar, "update-role", { roleName: "p26_spare", permission: {}, data: { permission: { "auth:org": ["manage"] } } }],
+        [admin.jar, "create-role", { role: "p26_made", permission: { "auth:org": ["manage"] } }],
+      ] as const) expect([path, (await native(jar, path, { organizationId: org, ...body })).status]).toEqual([path, 403])
+      expect(await q(`select role,permission from "organizationRole" where "organizationId"=$1 and role in ('p26_spare','p26_made')`, [org])).toEqual([{ role: "p26_spare", permission: JSON.stringify({ "nexus:box": ["read"] }) }])
+      expect(await q(`select 1 from invitation where "organizationId"=$1`, [org])).toEqual([])
+      expect([await workerRole(), (await memberOf(org, admin.id)).role]).toEqual(["member,p26_helper", "admin"])
+      expect((await call(admin.jar, org, `/members/${m.second}`, "DELETE")).body.code).toBe("protected_member") // an owner is removed by an owner
+      await qa(`update organization set status='suspended' where id=$1`, [org])
+      expect((await native(owner.jar, "update-member-role", { organizationId: org, memberId: m.worker, role: "p26_reader" })).status).toBe(403)
+      await qa(`update organization set status='active' where id=$1`, [org])
+      expect((await native(owner.jar, "update-member-role", { organizationId: org, memberId: m.worker, role: "member" })).status).toBe(200)
+      // Invited, then added by hand: accepting the invitation afterwards does not make a second membership.
+      const invitation = await native(owner.jar, "invite-member", { organizationId: org, email: support.email, role: "admin" })
+      expect(invitation.status).toBe(200)
+      expect((await call(owner.jar, org, "/members", "POST", { email: support.email, role: "member" })).status).toBe(201)
+      expect((await native(support.jar, "accept-invitation", { invitationId: invitation.body.id })).status).toBe(400)
+      expect(await q(`select role from member where "organizationId"=$1 and "userId"=$2`, [org, support.id])).toEqual([{ role: "member" }])
+
       // Both owners take the other's role away at once: one of them stays an owner.
       const race = await Promise.all([change(owner.jar, m.second, { remove: ["owner"] }), change(second.jar, m.owner, { remove: ["owner"] })])
       expect(race.filter((r) => r === 200)).toHaveLength(1)

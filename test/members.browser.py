@@ -218,7 +218,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(status=201, json={"id": f"m-{user}"})
                 target = next(m for m in rosters[org] if m["id"] == parts[2])
                 held = target["role"].split(",")
-                if any(t.startswith("platform_") for t in held) or (operator and not tenant and ("owner" in held or target["user"]["id"] == viewer["id"])):
+                if any(t.startswith("platform_") for t in held) or (operator and not tenant and target["user"]["id"] == viewer["id"]) or ("owner" in held and "owner" not in (role_in(org) or "").split(",")):
                     return refuse(r, 403, "protected_member")
                 if method == "PATCH":
                     target["role"] = body["role"]
@@ -450,8 +450,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
 
-            # An admin does not change an owner's role. Removing one is allowed while another owner remains; a stale list is
-            # still refused by the server, and a list that shows one owner offers no removal. Staff rows are never removed.
+            # An admin neither changes nor removes an owner, and staff rows are never removed.
             rosters["nusantara"][:] = [*deepcopy(NUSANTARA), member("wulan", "owner,dispatcher"), member("tono", "platform_admin")]
             rosters["nusantara"][1]["role"] = "admin,dispatcher"
             sign_in_as("devi")
@@ -459,15 +458,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(edit_roles("Budi Santoso")).to_be_visible()
             for owner in ("Raisal Wardana", "Wulan Pertiwi"):
                 expect(edit_roles(owner)).to_have_count(0)
-            expect(page.get_by_role("button", name="Remove Wulan Pertiwi", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name=f"Remove {owner}", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Remove Budi Santoso", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Remove Tono Hartono", exact=True)).to_have_count(0)
             shot("admin")
-            rosters["nusantara"][:] = [m for m in rosters["nusantara"] if m["id"] != "m-wulan"]
-            hold(page.get_by_role("button", name="Remove Raisal Wardana", exact=True))
-            expect(page.get_by_text("The last owner cannot be removed. Make another member an owner first.", exact=True)).to_be_visible()
-            page.goto(origin + "/orgs/nusantara/members")
-            expect(page.get_by_role("button", name="Remove Budi Santoso", exact=True)).to_be_visible()
-            expect(page.get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
 
             # A suspended organization is read-only for its owner.
             rosters["nusantara"][:] = deepcopy(NUSANTARA)
