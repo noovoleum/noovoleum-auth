@@ -59,6 +59,7 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "last_owner") throw fail("The last owner cannot be removed. Make another member an owner first.")
     if (code === "inactive_org") throw fail("This organization is not active.")
     if (code === "protected_member") throw fail("This membership is protected.")
+    if (code === "too_many_roles") throw fail("One person can hold up to 50 roles here.")
     if (code === "invalid_roles") throw fail("Choose only the roles listed here.")
     if (res.status === 429) throw fail("Too many attempts. Try again in five minutes.")
     throw fail(res.status===401 || res.status===403 ? "You don’t have access to this action." : res.status===409 ? "This change conflicts with current state." : res.status===404 ? "Not found." : "Could not complete the request.")

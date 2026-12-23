@@ -1837,12 +1837,14 @@ export async function engine(r: Request) {
         if (hasStaffRole(target.role) || target.userId === s.userId) return err(403,"protected_member")
         // Only an owner makes an owner, or changes one.
         if ((isOwner(target.role) || add.includes("owner")) && !(tenant && isOwner(rows.find((row) => row.userId === s.userId)?.role))) return err(403,"protected_member")
-        for (const name of add) if (name !== "owner") await assignableMemberRole(c,org,name)
+        const custom = add.filter((x) => !["owner","admin","member"].includes(x))
+        if (custom.some(reservedMemberRole) || (await c.query(`select distinct role from "organizationRole" where "organizationId"=$1 and role=any($2)`,[org,custom])).rowCount !== custom.length) return err(400,"invalid_role")
         const next = [...held.filter((x) => !remove.includes(x)), ...add.filter((x) => !held.includes(x))]
-        if (!next.length) next.push("member")
-        if (next.join(",") !== target.role) {
-          await c.query(`update member set role=$2 where id=$1`,[member,next.join(",")])
-          await auditMember(c,s.userId,"member.role",{ orgId:org, userId:target.userId, previousRoles:held, roles:next })
+        const role = next.join(",") || "member"
+        if (next.length > 50) return err(400,"too_many_roles")
+        if (role !== target.role) {
+          await c.query(`update member set role=$2 where id=$1`,[member,role])
+          await auditMember(c,s.userId,"member.role",{ orgId:org, userId:target.userId, previousRole:target.role, role })
         }
         return reply({ ok:true })
       })

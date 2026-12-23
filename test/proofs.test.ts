@@ -7994,8 +7994,10 @@ describe("F1B org members", () => {
     const engineRemove = req(host, `/v1/engine/orgs/${dual}/members/${dualA}`, { jar: b, method: "DELETE", headers: { origin: ORIGIN } })
     const nativeRemove = native(a, "remove-member", { organizationId: dual, memberIdOrEmail: dualB })
     const [engineResult, nativeResult] = await Promise.all([engineRemove, nativeRemove])
-    const statuses = [engineResult.status, nativeResult.status].sort()
-    expect(statuses).toEqual([200, 409])
+    const [won, lost] = [engineResult.status, nativeResult.status].sort()
+    expect(won).toBe(200)
+    // 409 when both reach the owner rule; 400 (native) or 403 (engine) when the loser was already removed on arrival.
+    expect([400, 403, 409]).toContain(lost)
     expect(await ownerCount(dual)).toBe(1)
     await qa(`delete from organization where id=$1`, [solo])
     expect(await q(`select id from member where "organizationId"=$1`, [solo])).toEqual([])
@@ -15753,7 +15755,7 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       expect(await workerRole()).toBe("member,p26_reader,p26_commander")
       expect(await held(worker.jar, org)).toEqual(["nexus:box:command", "nexus:box:read"])
       const [row] = await q(`select actor,detail from acl_audit where what='member.role' and detail->>'userId'=$1 order by id desc limit 1`, [worker.id])
-      expect(row).toMatchObject({ actor: `user:${admin.id}`, detail: { orgId: org, previousRoles: ["member"], roles: ["member", "p26_reader", "p26_commander"] } })
+      expect(row).toMatchObject({ actor: `user:${admin.id}`, detail: { orgId: org, previousRole: "member", role: "member,p26_reader,p26_commander" } })
       // Two editors at once: neither change is lost.
       expect(await Promise.all([change(owner.jar, m.worker, { remove: ["p26_reader"] }), change(admin.jar, m.worker, { add: ["p26_spare"] })])).toEqual([200, 200])
       expect((await workerRole()).split(",").sort()).toEqual(["member", "p26_commander", "p26_spare"])
@@ -15777,6 +15779,14 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       const race = await Promise.all([change(owner.jar, m.second, { remove: ["owner"] }), change(second.jar, m.owner, { remove: ["owner"] })])
       expect(race.filter((r) => r === 200)).toHaveLength(1)
       expect(await q(`select 1 from member where "organizationId"=$1 and 'owner'=any(string_to_array(role,','))`, [org])).toHaveLength(1)
+
+      // Many long names: the change, its audit row and the removal all hold; only the count is limited.
+      const long = Array.from({ length: 50 }, (_, i) => `p26_${String(i).padStart(2, "0")}_${"x".repeat(50)}`)
+      for (const role of long) await qa(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt") values($1,$2,$3,'{}',now())`, [randomUUID(), org, role])
+      expect(await change(admin.jar, m.worker, { add: long })).toEqual([400, "too_many_roles"]) // `member` is the 51st
+      expect(await change(admin.jar, m.worker, { add: long.slice(1) })).toBe(200)
+      expect((await q(`select detail->>'role' role from acl_audit where what='member.role' and detail->>'userId'=$1 order by id desc limit 1`, [worker.id]))[0]!.role).toBe(["member", ...long.slice(1)].join(","))
+      expect((await call(admin.jar, org, `/members/${m.worker}`, "DELETE")).status).toBe(200)
 
       // The platform org: the names are app roles, for managers of organizations only, and the stored role never moves.
       expect((await call(operator.jar, pin, "/members", "POST", { email: worker.email, role: "member" })).status).toBe(201)

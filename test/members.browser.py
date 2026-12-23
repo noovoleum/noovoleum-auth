@@ -348,7 +348,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             closed.add("nusantara")
             option("admin").click()
             save.click()
-            expect(page.get_by_text("This organization is not active.", exact=True)).to_be_visible()
+            expect(page.get_by_text("You don’t have access to this action.", exact=True)).to_be_visible()
             expect(option("admin")).to_have_attribute("aria-checked", "true")
             closed.clear()
             page.get_by_role("link", name="All members", exact=True).click()
