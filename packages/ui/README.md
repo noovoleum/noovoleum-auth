@@ -1,7 +1,7 @@
 # @noovoleum/ui
 
 The Noovoleum design standard, owned by **noovoleum-auth**. Every Noovoleum frontend imports it so the brand, theme and the
-cross-app shell (top bar + app switcher) look and behave the same everywhere.
+app shell (app bar and sidebar) look and behave the same everywhere.
 
 Living gallery: `https://auth.noovoleum.dev/dev/design-system#app-shell`.
 
@@ -30,28 +30,66 @@ Peer deps: `react`/`react-dom` 19, `tailwindcss` 4, `tw-animate-css`. Popups use
 
 ## Use
 
-```tsx
-import { AppSwitcher, ThemeToggle, TopBar, TopBarBrand } from "@noovoleum/ui"
+`AppShell` is the whole frame: one app bar over one sidebar. An app passes data and its router's link elements, and never
+styles the frame itself.
 
-<TopBar>
-  <TopBarBrand appId="nexus" title="Nexus" subtitle="Fleet telemetry" />
-  <AppSwitcher current="nexus" apps={apps /* supplied by the host app */} />
-  <ThemeToggle />
-</TopBar>
+```tsx
+import { useState } from "react"
+import { Link, Outlet } from "@tanstack/react-router"
+import { MapPin } from "lucide-react"
+import { AppShell, ScopeSelector } from "@noovoleum/ui"
+import type { ScopeItem, ShellApp } from "@noovoleum/ui"
+
+// From your API: the other apps this person can open, and their organizations.
+const apps: ShellApp[] = [{ id: "warden", title: "Warden", description: "Field operations", href: "https://warden.example" }]
+const orgs: ScopeItem[] = [{ id: "org_1", name: "Nusantara Energi", detail: "owner", keywords: ["nusantara"] }]
+
+export function Layout() {
+  const [orgId, setOrgId] = useState("org_1")
+  const org = orgs.find((o) => o.id === orgId)!
+  return (
+    <AppShell
+      app={{ id: "nexus", title: "Nexus" }}
+      apps={apps}
+      crumbs={[{ label: org.name, link: <Link to="/" /> }, { label: "Stations" }]}
+      onSearch={openPalette /* yours; runs from the search button and Ctrl/Cmd+K */}
+      account={{ name: "Ari Pratama", email: "ari@staff.example", onSignOut: signOut }}
+      scope={<ScopeSelector label="organization" items={orgs} current={org} onSelect={setOrgId} />}
+      nav={[{ name: "Organization", items: [{ title: "Stations", icon: MapPin, link: <Link to="/stations" />, active: true, count: 3 }] }]}
+    >
+      <Outlet />
+    </AppShell>
+  )
+}
 ```
 
-`TopBar` centres its row at `max-w-7xl` for full-width shells; apps with a side nav pass `contentClassName` (e.g.
-`"max-w-none h-14 justify-between px-4 py-0"`) to align it with their content.
+| Slot | Holds | Keep out |
+|---|---|---|
+| App bar, left | App selector, then the breadcrumb | Organization switcher, page actions |
+| App bar, right | Search, theme, account | Navigation, counts |
+| Sidebar, top | `ScopeSelector`: what the pages below it are about | App name or logo |
+| Sidebar | This app's pages in groups; `count` when something waits | Links to other apps, everything at once |
 
-`AppSwitcher`: other apps are plain links by default; pass `onSelect(id)` for client-side routing. The current app never
-navigates — choosing it just closes the menu, so the host keeps its in-page state.
+- `link` is a link element without children (`<Link to="…" />` or `<a href="…" />`); the shell fills it in. If your router marks
+  parent links as current, turn that off (TanStack Router: `activeOptions={{ exact: true }}`), because the shell sets
+  `aria-current` from `active`.
+- The app selector always lists the current app first, so it shows even when `apps` is empty. Other apps are plain links; pass
+  `onSelectApp(id)` to switch in place.
+- Give a nav group a `label` to make it fold. Only the group holding the current page starts open (the first one when none
+  does), and a folded group shows the sum of its counts. Groups without a label always show.
+- An area with its own pages, such as Developer, gets its own `nav`: a "Back to app" link in the first group, then only that
+  area's pages. Link to it from the main sidebar with one entry.
+- The sidebar collapses to icons (Ctrl/Cmd+B, remembered per browser) and becomes a drawer below 768 px.
+- `fullBleed` gives the page the whole area below the bar, for a map or an embedded reference. `height` renders a preview.
 
 `AppIcon` renders the shared marks by app ID: `auth`, `ucoapp`, `warden`, and `nexus` (also used for `nexus-link`).
-Other IDs use a generic grid. `TopBarBrand` opts in via `appId`; `AppSwitcher` uses each entry’s `id` by default.
-Existing explicit `icon` props still override these defaults.
+Other IDs use a generic grid; an app's `icon` overrides its mark.
 
-Exports: `Logo`, `AppIcon`, `TopBar`, `TopBarBrand`, `AppSwitcher` (+ `SwitcherApp`), `ThemeToggle`, `useHtmlDark`, `setTheme`,
+Exports: `AppShell`, `ScopeSelector` and their types, `AppIcon`, `Logo`, `ThemeToggle`, `useHtmlDark`, `setTheme`,
 `THEME_BOOT_SCRIPT`, `cn`.
+
+0.4.0 removes `TopBar`, `TopBarBrand` and `AppSwitcher`; `AppShell` replaces all three.
+The `SwitcherApp` type is now `ShellApp`.
 
 Theme contract: the `dark` class on `<html>`; `localStorage.theme` (`"dark" | "light"`) overrides the OS preference
 (blocked storage falls back to the OS preference).

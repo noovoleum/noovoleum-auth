@@ -158,13 +158,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=design)
             expect(toast).to_be_visible()
             shot("toast")
 
-            # AppSwitcher (@noovoleum/ui) popover: picking an app switches the specimen and closes.
+            # AppShell (@noovoleum/ui): picking an app or an organization changes the live specimen and closes the popup.
             section("app-shell")
             page.get_by_role("button", name="Switch app").first.click()
             expect(page.get_by_text("Noovoleum apps", exact=True)).to_be_visible()
             page.get_by_role("button", name="Warden Field operations").click()
             expect(page.get_by_text("Noovoleum apps", exact=True)).to_be_hidden()
+            expect(page.get_by_role("button", name="Switch app (current: Warden)", exact=True)).to_be_visible()
+            if width < 768:
+                page.get_by_role("button", name="Toggle sidebar", exact=True).click()
+            page.get_by_role("button", name="Switch organization", exact=False).click()
+            page.get_by_role("option", name="Nusantara admin", exact=True).click()
+            expect(page.get_by_text("Warden for Nusantara", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Dago Atas", exact=True).click()
+            expect(page.get_by_role("navigation", name="Breadcrumb").locator("[aria-current=page]")).to_have_text("Dago Atas")
 
             assert not errors, errors
             page.close()
-            print(f"PASS primitives {width}px {theme}: dialog, alert dialog, sheet, popover, menu, select, switch, tabs, collapsible, radio, toggle group, tooltip, command, toast, app switcher")
+            print(f"PASS primitives {width}px {theme}: dialog, alert dialog, sheet, popover, menu, select, switch, tabs, collapsible, radio, toggle group, tooltip, command, toast, app shell")

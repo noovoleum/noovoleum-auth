@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import { Boxes, Building2, ChartLine, Check, Fingerprint, KeyRound, Minus, Radio, ShieldHalf, Truck, Users, UsersRound, type LucideIcon } from "lucide-react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import { PageHeader, SectionHeader, useMe } from "../shell"
 import { appsAtom, ceilingAtom, splitPermission } from "../data"
@@ -30,7 +31,8 @@ export function Overview({ orgId }: { orgId: string }) {
   const pct = total ? Math.round((allowed / total) * 100) : 0
   const measured = AsyncResult.isSuccess(apps) && AsyncResult.isSuccess(ceiling)
   const mine = new Set(org?.permissions)
-  if (!org && !me.orgRead) return <EmptyState icon={Building2} title="You’re not in this organization" description="Its overview is for its members. Ask one of its administrators to add you." />
+  if (!org && !me.orgRead) return <EmptyState icon={Building2} title="You’re not in this organization" description="Its overview is for its members. Ask one of its administrators to add you."
+    action={!me.orgs.length && <Button asChild variant="outline" size="sm"><Link to="/">My apps</Link></Button>} />
   // Nothing else on this page notices an organization that does not exist.
   if (!org && (!detail.data || detail.isError)) return <QueryState pending={detail.isPending} pendingLabel="Loading organization" error={detail.error} errorTitle="Could not load this organization"
     onRetry={() => void detail.refetch()} retrying={detail.isFetching}>{null}</QueryState>

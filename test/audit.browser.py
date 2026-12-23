@@ -145,7 +145,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert "before=cursor-2" in requests[-1], requests[-1]
             shot("main")
 
-            # Expandable detail JSON on the row named by its visible action; the header scope popover stays closed.
+            # Expandable detail JSON on the row named by its visible action; the app selector stays closed.
             row = page.locator('[data-audit-row="member.role"]:visible').first
             detail_button = row.locator("[data-detail-toggle]")
             detail_button.click()
@@ -155,7 +155,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(row.locator("pre")).to_contain_text("b***@nusantara.example")
             # The row names its event by the semantic type the Type filter matches, not by the internal evidence name.
             expect(row.get_by_text("org.member.role_changed", exact=True)).to_be_visible()
-            expect(page.get_by_label("Switch organization", exact=False)).to_have_attribute("aria-expanded", "false")
+            expect(page.get_by_label("Switch app", exact=False)).to_have_attribute("aria-expanded", "false")
             shot("detail")
 
             # Filters are applied as query parameters and can be cleared.

@@ -10898,8 +10898,8 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
       expect(request.headers.authorization).toBe("Bearer fixture")
       const records = recordsOf(request)
       expect(records).toHaveLength(2)
-      // One service with this pod's stdout logs (Maple derives the Deployment name for them) and with its traces.
-      expect(Object.fromEntries((request.body.resourceLogs[0].resource.attributes as any[]).map((a) => [a.key, a.value]))["service.name"]).toEqual({ stringValue: "noovoleum-auth-auth" })
+      // One service with this pod's stdout logs (Maple renames the Deployment name it derives for them to the product name) and with its traces.
+      expect(Object.fromEntries((request.body.resourceLogs[0].resource.attributes as any[]).map((a) => [a.key, a.value]))["service.name"]).toEqual({ stringValue: "noovoleum-auth" })
       for (const [i, row] of rows.filter((r) => r.class === "audit").entries()) {
         const record = records[i]!
         const attributes = attributesOf(record)
@@ -15754,7 +15754,7 @@ describe("maple wiring: OTLP traces from the shipping runtime reach the collecto
       expect(requests.length).toBeGreaterThan(0)
       expect(requests.every((r) => r.path === "/v1/traces" && r.contentType.includes("application/json"))).toBe(true)
       const resource = Object.fromEntries((requests[0]!.body.resourceSpans[0].resource.attributes as any[]).map((a: any) => [a.key, a.value]))
-      expect(resource["service.name"]).toEqual({ stringValue: "noovoleum-auth-auth" })
+      expect(resource["service.name"]).toEqual({ stringValue: "noovoleum-auth" })
       expect(resource["service.version"]).toEqual({ stringValue: "proof-sha" })
 
       // Server spans (kind 2): semantic-convention attributes, Unset status for a 2xx and a 4xx (only 5xx is an Error), the router's route.

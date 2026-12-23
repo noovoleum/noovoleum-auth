@@ -15,7 +15,7 @@ import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { QueryState } from "../components/query-state"
-import { PageCrumbs, PageHeader, SectionHeader, useMe } from "../shell"
+import { PageHeader, SectionHeader, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { metaAtom } from "../data"
 import { Code } from "../sign-in"
@@ -381,7 +381,6 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
   const members = org ? item.members : item.memberships
   const memberEmpty = !members?.length
   return <>
-    <PageCrumbs current={item.name}><Link to={org ? "/system/organizations" : "/system/users"}>{org ? "Organizations" : "Users"}</Link></PageCrumbs>
     <PageHeader title={item.name} description={<span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">{org ? item.kind : item.email}{" · "}<StatusWord word={status} />{org && !item.eligible && item.status === "active" ? <span>· Access blocked by ancestry</span> : null}</span>}
       actions={org && me.orgManage && !item.pinned && !editing ? <Button variant="outline" disabled={query.fetchStatus !== "idle"} onClick={()=>setEditing(true)}>Edit organization</Button> : null} />
     {action && <ConfirmUserAction action={action} close={()=>setAction(undefined)} refresh={refresh} />}

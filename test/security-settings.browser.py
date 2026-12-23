@@ -139,9 +139,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def open_sidebar():
                 if phone:
-                    page.get_by_role("button", name="Toggle Sidebar").first.click()
+                    page.get_by_role("button", name="Toggle sidebar", exact=True).click()
                     expect(page.get_by_role("dialog", name="Sidebar")).to_be_visible()
-                return page.get_by_role("dialog", name="Sidebar") if phone else page.locator("[data-slot=sidebar-container]")
+                return page.get_by_role("dialog", name="Sidebar") if phone else page.locator("[data-slot=app-sidebar]")
 
             # 1. One row per setting with configured, effective, when-it-applies and the source note: a dense table
             # on desktop, stacked rows showing all four labelled values on the phone.

@@ -148,7 +148,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 expect(page).to_have_url(f"{origin}/system/users/user-new")
                 expect(page.get_by_role("heading", name=NEW_NAME, exact=True)).to_be_visible()
-                expect(page.get_by_text(f"{NEW_EMAIL} can now sign in with an email code.", exact=True)).to_be_visible()
+                expect(page.locator("[data-slot=toast-title]", has_text=f"{NEW_EMAIL} can now sign in with an email code.")).to_be_visible()  # not its announced copy
                 shot("users-add-success")
 
                 # A refusal about the draft returns to the editable form with the draft intact (R-pr66 N1).

@@ -3,8 +3,8 @@ import { FetchHttpClient, HttpMiddleware, UrlParams } from "effect/http"
 import { OtlpSerialization, OtlpTracer } from "effect/observability"
 import { Layer } from "effect"
 
-/** The k8s Deployment name. Maple derives the same service.name for this pod's stdout logs, so logs, audit records and traces read as one service. */
-export const SERVICE_NAME = process.env.OTEL_SERVICE_NAME ?? "noovoleum-auth-auth"
+/** The product name. Maple's collector renames the Deployment name (`noovoleum-auth-auth`, which it derives for this pod's stdout logs) to this, so logs, audit records and traces read as one service. */
+export const SERVICE_NAME = process.env.OTEL_SERVICE_NAME ?? "noovoleum-auth"
 export const SERVICE_VERSION = process.env.OTEL_SERVICE_VERSION ?? process.env.SOURCE_SHA ?? "dev"
 
 /**

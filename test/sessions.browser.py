@@ -119,9 +119,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def open_sidebar():
                 if phone:
-                    page.get_by_role("button", name="Toggle Sidebar").first.click()
+                    page.get_by_role("button", name="Toggle sidebar", exact=True).click()
                     expect(page.get_by_role("dialog", name="Sidebar")).to_be_visible()
-                return page.get_by_role("dialog", name="Sidebar") if phone else page.locator("[data-slot=sidebar-container]")
+                return page.get_by_role("dialog", name="Sidebar") if phone else page.locator("[data-slot=app-sidebar]")
 
             def close_sidebar():
                 if phone:
@@ -206,6 +206,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.reload()
             expect(page.get_by_role("alert").filter(has_text="You don’t have permission to view sessions.")).to_be_visible()
             nav = open_sidebar()
+            nav.locator("summary", has_text="Operations").click()
+            expect(nav.get_by_role("link", name="Applications", exact=True)).to_have_count(1)
             expect(nav.get_by_role("link", name="Sessions", exact=True)).to_have_count(0)
             close_sidebar()
             ME["sessionRead"] = True
