@@ -16228,7 +16228,7 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       for (const p of [staff, legacy, operator]) expect(await opens(p.jar, nexus)).toBe("no_app_access")
 
       // A template never takes a permission that administers Auth or its sign-in connections.
-      for (const p of ["auth:org:manage", "platform:any:read", "system:any:read", "sso:connection:manage", "nexus:station:write"])
+      for (const p of ["auth:org:manage", "auth:sso:manage", "platform:any:read", "system:any:read", "sso:connection:manage", "nexus:station:write"])
         expect(await outcome(await call(operator.jar, `/templates/${id}`, "PUT", { name: "Nexus users", permissions: ["nexus:box:read", p], version: 1 }))).toEqual([400, "invalid_template"])
       for (const jar of [support.jar, legacy.jar, staff.jar]) {
         expect(await outcome(await call(jar, "/templates"))).toEqual([403, "forbidden"])
@@ -16282,11 +16282,14 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       for (const p of [operator, support]) expect((await native(p.jar, `get-full-organization?organizationId=${pin}`)).status).toBe(200)
 
       // Reserved permissions written into the row behind the API still grant nothing.
-      await qa(`update acl_template set permissions=$3 where org_id=$1 and id=$2`, [pin, id, JSON.stringify(["auth:org:manage", "auth:platform.staff:manage", "nexus:box:read", "sso:connection:manage"])])
+      await qa(`update acl_template set permissions=$3 where org_id=$1 and id=$2`, [pin, id, JSON.stringify(["auth:org:manage", "auth:platform.staff:manage", "auth:sso:manage", "nexus:box:read", "sso:connection:manage"])])
       const self = await me(staff.jar)
       expect(self.orgs.find((o) => o.id === pin)!.permissions).toEqual(["nexus:box:read"])
       expect([self.orgManage, self.staffManage, self.orgRead]).toEqual([false, false, false])
       expect(await outcome(await call(staff.jar, "/templates"))).toEqual([403, "forbidden"])
+      // Nor does it reach the staff sign-in connection: not to read it, and not to start a change or a test.
+      for (const [path, method] of [["sso/staff", "GET"], ["sso/staff", "POST"], ["sso/staff/test", "POST"]] as const)
+        expect([path, method, (await req(host, `/v1/engine/${path}`, { method, jar: staff.jar, headers: { ...json(0), origin: ORIGIN }, ...(method === "POST" && { body: JSON.stringify({ confirm: true }) }) })).status]).toEqual([path, method, 403])
       // The operator's own administration is untouched by holding a template.
       expect((await me(operator.jar)).orgManage).toBe(true)
 
