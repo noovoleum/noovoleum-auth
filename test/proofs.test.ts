@@ -15716,6 +15716,88 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
     }
   }, 120_000)
+
+  test("several roles per person: one change adds and takes away, owners are changed by owners only, and app roles use the same route in the platform org", async () => {
+    const host = new URL(ORIGIN).host, suffix = randomBytes(5).toString("hex"), slug = `p26-${suffix}`, id = `p26_role_${suffix}`
+    const pin = await ORG("noovoleum")
+    const savedCeiling: Record<string, string[]> = {}
+    for (const x of await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])) (savedCeiling[x.resource] ??= []).push(x.action)
+    const people: Record<"owner" | "second" | "admin" | "worker" | "operator" | "support", { id: string; jar: Jar; email: string }> = {} as never
+    const memberOf = async (org: string, user: string) => (await q<{ id: string; role: string }>(`select id,role from member where "organizationId"=$1 and "userId"=$2`, [org, user]))[0]!
+    let org = ""
+    const call = async (jar: Jar, at: string, path: string, method = "GET", body?: unknown) => {
+      const r = await req(host, `/v1/engine/orgs/${at}${path}`, { method, jar, headers: { ...json(0), origin: ORIGIN }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+      return { status: r.status, body: await r.json() }
+    }
+    const change = async (jar: Jar, member: string, body: unknown, at = org) => { const r = await call(jar, at, `/members/${member}/roles`, "PATCH", body); return r.status === 200 ? 200 : [r.status, r.body.code] }
+    const held = async (jar: Jar, at: string) => (decodeJwt((await login(jar, nexus)).access_token) as { orgs: { id: string; permissions: string[] }[] }).orgs.find((o) => o.id === at)?.permissions
+    const opens = async (jar: Jar) => { const url = await authorize(A_HOST, jar, nexus, pkce().challenge); return url.searchParams.get("code") ? "code" : url.searchParams.get("error_description") }
+    try {
+      for (const who of ["owner", "second", "admin", "worker", "operator", "support"] as const) {
+        const email = `p26r-${who}-${suffix}@noov.test`
+        people[who] = { id: await cli("user", email, `P26 ${who}`), email, jar: await signIn(A_HOST, email) }
+      }
+      const { owner, second, admin, worker, operator, support } = people
+      org = await cli("org", slug, "P26 roles", owner.email)
+      await cli("ceiling", slug, JSON.stringify({ "*": ["*"] }))
+      await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+      for (const [p, role] of [[second, "owner"], [admin, "admin"], [worker, "member"]] as const) await cli("member", slug, p.email, role)
+      for (const [p, role] of [[operator, "platform_admin"], [support, "platform_support"]] as const) await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), pin, p.id, role])
+      for (const [role, action] of [["p26_reader", "read"], ["p26_commander", "command"], ["p26_spare", "read"]] as const)
+        await qa(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), org, role, JSON.stringify({ "nexus:box": [action] })])
+      const m = { owner: (await memberOf(org, owner.id)).id, second: (await memberOf(org, second.id)).id, admin: (await memberOf(org, admin.id)).id, worker: (await memberOf(org, worker.id)).id }
+      const workerRole = async () => (await memberOf(org, worker.id)).role
+
+      // Two roles at once, and the token carries both.
+      expect(await change(admin.jar, m.worker, { add: ["p26_reader", "p26_commander"] })).toBe(200)
+      expect(await workerRole()).toBe("member,p26_reader,p26_commander")
+      expect(await held(worker.jar, org)).toEqual(["nexus:box:command", "nexus:box:read"])
+      const [row] = await q(`select actor,detail from acl_audit where what='member.role' and detail->>'userId'=$1 order by id desc limit 1`, [worker.id])
+      expect(row).toMatchObject({ actor: `user:${admin.id}`, detail: { orgId: org, previousRoles: ["member"], roles: ["member", "p26_reader", "p26_commander"] } })
+      // Two editors at once: neither change is lost.
+      expect(await Promise.all([change(owner.jar, m.worker, { remove: ["p26_reader"] }), change(admin.jar, m.worker, { add: ["p26_spare"] })])).toEqual([200, 200])
+      expect((await workerRole()).split(",").sort()).toEqual(["member", "p26_commander", "p26_spare"])
+      expect(await change(operator.jar, m.worker, { remove: ["member", "p26_commander", "p26_spare"] })).toBe(200)
+      expect(await workerRole()).toBe("member") // never without a role
+
+      // Only real roles of this organization, never a platform role, and only a change that says something.
+      for (const add of [["platform_admin"], ["PLATFORM_ADMIN"], ["p26_none"], ["p26_reader,owner"], [7]]) expect(await change(owner.jar, m.worker, { add })).toEqual([400, "invalid_role"])
+      for (const body of [{}, { add: [] }, { add: ["admin"], remove: ["admin"] }, { role: "admin" }]) expect(await change(owner.jar, m.worker, body)).toEqual([400, "invalid_request"])
+      // Nobody else's business, nobody's own, and an owner only by an owner.
+      for (const p of [worker, support]) expect(await change(p.jar, m.admin, { add: ["p26_reader"] })).toEqual([403, "forbidden"])
+      expect(await change(admin.jar, m.admin, { add: ["p26_reader"] })).toEqual([403, "protected_member"])
+      expect(await change(owner.jar, m.owner, { remove: ["owner"] })).toEqual([403, "protected_member"])
+      for (const p of [admin, operator]) {
+        expect(await change(p.jar, m.worker, { add: ["owner"] })).toEqual([403, "protected_member"])
+        expect(await change(p.jar, m.owner, { remove: ["owner"] })).toEqual([403, "protected_member"])
+      }
+      expect(await change(owner.jar, randomUUID(), { add: ["admin"] })).toEqual([404, "not_found"])
+      expect(await workerRole()).toBe("member")
+      // Both owners take the other's role away at once: one of them stays an owner.
+      const race = await Promise.all([change(owner.jar, m.second, { remove: ["owner"] }), change(second.jar, m.owner, { remove: ["owner"] })])
+      expect(race.filter((r) => r === 200)).toHaveLength(1)
+      expect(await q(`select 1 from member where "organizationId"=$1 and 'owner'=any(string_to_array(role,','))`, [org])).toHaveLength(1)
+
+      // The platform org: the names are app roles, for managers of organizations only, and the stored role never moves.
+      expect((await call(operator.jar, pin, "/members", "POST", { email: worker.email, role: "member" })).status).toBe(201)
+      const staff = (await memberOf(pin, worker.id)).id, self = (await memberOf(pin, operator.id)).id
+      expect((await call(operator.jar, pin, `/templates/${id}`, "PUT", { name: "P26 role", permissions: ["nexus:box:read"], version: 1 })).status).toBe(200)
+      for (const p of [support, worker]) expect(await change(p.jar, staff, { add: [id] }, pin)).toEqual([403, "forbidden"])
+      for (const name of ["owner", "admin", "platform_admin", "p26_reader"]) expect(await change(operator.jar, staff, { add: [name] }, pin)).toEqual([400, "invalid_role"])
+      expect(await opens(worker.jar)).toBe("no_app_access")
+      for (const member of [staff, self]) expect(await change(operator.jar, member, { add: [id] }, pin)).toBe(200)
+      expect(await opens(worker.jar)).toBe("code")
+      const list = async () => ((await call(operator.jar, pin, "/templates")).body.items as { id: string; members: string[] }[]).find((t) => t.id === id)!.members
+      expect(await list()).toEqual([staff, self].sort())
+      expect(await change(operator.jar, staff, { remove: [id] }, pin)).toBe(200)
+      expect([await opens(worker.jar), await list(), (await memberOf(pin, worker.id)).role, (await memberOf(pin, operator.id)).role]).toEqual(["no_app_access", [self], "member", "platform_admin"])
+    } finally {
+      await qa(`delete from acl_template where org_id=$1 and id=$2`, [pin, id])
+      if (org) await qa(`update organization set deleted_at=now() where id=$1`, [org])
+      for (const p of Object.values(people)) await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, p.id])
+      await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
+    }
+  }, 120_000)
 })
 
 describe("maple wiring: OTLP traces from the shipping runtime reach the collector as Maple reads them", () => {

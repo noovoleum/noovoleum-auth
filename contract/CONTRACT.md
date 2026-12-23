@@ -86,7 +86,8 @@ org; no other org's ceiling may contain them.
    - An absent or empty ceiling grants **nothing**. The only stored wildcards are `*:*` and `<app>:*`.
      They are expanded against the current catalog at evaluation and never include reserved apps
      outside the platform org.
-   - **Templates** are named sets of app permissions linked to single members. They add to the role
+   - **Templates** are named sets of app permissions linked to single members. The console calls the
+     platform org's templates **app roles**. They add to the role
      grants above and never carry `auth:*`, `platform:*` or `system:*`. In the platform org they are
      the only source of app permissions and carry no `sso:*` either. That limit is applied both when
      a template is saved and when access is computed. The org's ceiling still applies: a fresh
@@ -95,6 +96,8 @@ org; no other org's ceiling may contain them.
      so an app never learns which `platform_*` roles a person holds.
    - There are no deny rules in v1.
 6. **Roles.**
+   - A member can hold several roles; what they may do is all of them together. One change names the roles
+     it adds and removes. Nobody changes their own, and only an owner adds or changes an owner.
    - Role identity is the role row id, not its name.
    - Rename updates every member reference in the same transaction.
    - Deleting a role is rejected while it is assigned. Deleted role names are tombstoned, so they are

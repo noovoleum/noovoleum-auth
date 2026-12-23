@@ -60,7 +60,7 @@ const fields = {
   "role.update": role,
   "member.add": member,
   "member.remove": member,
-  "member.role": { ...member, previousRole: identifier },
+  "member.role": { ...member, previousRole: identifier, previousRoles: list, roles: list },
   "invitation.create": { orgId: id, role: identifier },
   "invitation.cancel": { orgId: id, role: identifier },
   "staff.roles": { orgId: id, userId: id, previousRoles: list, roles: list },

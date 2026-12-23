@@ -127,6 +127,19 @@ export const orgRolesQuery = (me: Me, orgId: string) => {
   })
 }
 
+/** An app role: a named list of app permissions in the platform organization, where custom roles do not exist (CONTRACT §3.5).
+ *  The server keeps it as a template. `members` holds member ids. */
+export type AppRole = { id: string; name: string; permissions: string[]; version: number; members: string[] }
+export const appRolePath = (orgId: string, id?: string) => `${path("orgs", orgId)}/templates${id ? `/${id}` : ""}`
+/** For holders of `auth:org:manage` only: the caller sets `enabled`. */
+export const appRolesQuery = (orgId: string, userId: string) => queryOptions({
+  queryKey: ["org", orgId, "app-roles", userId],
+  retry: false,
+  queryFn: async ({ signal }) => (await json<{ items: AppRole[] }>(appRolePath(orgId), { signal })).items,
+})
+export const changeMemberRoles = (orgId: string, memberId: string, add: string[], remove: string[]) =>
+  json(`${path("orgs", orgId)}/members/${encodeURIComponent(memberId)}/roles`, { method: "PATCH", body: JSON.stringify({ add, remove }) })
+
 /** After any change to an organization, its members or its roles: refetches every page's copy of them, and the shell's own
  *  view of who you are (a change can add you to an organization, or close one you are in). It does not wait for that view:
  *  `meAtom` is `waiting` until it is in, and whoever offers changes by it holds them back that long. Pass `false` for a

@@ -1809,10 +1809,47 @@ export async function engine(r: Request) {
         }
         return reply({ ok:true })
       })
+      // Several roles per person: a change names what it adds and what it takes away, so two editors never undo each other
+      // from an old copy. In the platform org a role here is an app role (a linked template); platform roles go through /staff.
+      if (p[0] === "orgs" && p[2] === "members" && p.length === 5 && p[4] === "roles" && r.method === "PATCH") return transaction(async (c) => {
+        const [,org,,member] = p
+        if (!org || !member || !ID.test(org) || !ID.test(member)) return err(400,"invalid_id")
+        const names = (v: unknown): string[] => v === undefined ? [] : Array.isArray(v) && v.length <= 64 && v.every((x) => typeof x === "string" && MEMBER_ROLE.test(x)) ? [...new Set(v as string[])] : err(400,"invalid_role")
+        const add = names(b.add), remove = names(b.remove)
+        if (Object.keys(b).some((k) => !["add","remove"].includes(k)) || !(add.length + remove.length) || add.some((x) => remove.includes(x))) return err(400,"invalid_request")
+        const pinned = org === await platformOrgId(c)
+        const operator = await platformCapability(s.userId,"auth:org:manage",c)
+        const tenant = !pinned && await tenantAdmin(s.userId,org,c)
+        if (!operator && !tenant) return err(403,"forbidden")
+        if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
+        // The roster is locked and the actor is read from it: two owners removing each other at once leave one. Nobody changes
+        // their own role and only an owner changes an owner, so the last one always stays.
+        const rows = (await c.query<{id: string; userId: string; role: string}>(`select id,"userId",role from member where "organizationId"=$1 order by id for update`,[org])).rows
+        const target = rows.find((row) => row.id === member)
+        if (!target) return err(404,"not_found")
+        if (pinned) {
+          if ((await c.query(`select id from acl_template where org_id=$1 and id=any($2)`,[org,add])).rowCount !== add.length) return err(400,"invalid_role")
+          await c.query(`delete from acl_attachment where org_id=$1 and member_id=$2 and template_id=any($3)`,[org,member,remove])
+          await c.query(`insert into acl_attachment(org_id,template_id,member_id) select $1,t,$2 from unnest($3::text[]) t on conflict do nothing`,[org,member,add])
+          return reply({ ok:true })
+        }
+        const held = roleTokens(target.role), isOwner = (role: string | undefined) => roleTokens(role ?? "").includes("owner")
+        if (hasStaffRole(target.role) || target.userId === s.userId) return err(403,"protected_member")
+        // Only an owner makes an owner, or changes one.
+        if ((isOwner(target.role) || add.includes("owner")) && !(tenant && isOwner(rows.find((row) => row.userId === s.userId)?.role))) return err(403,"protected_member")
+        for (const name of add) if (name !== "owner") await assignableMemberRole(c,org,name)
+        const next = [...held.filter((x) => !remove.includes(x)), ...add.filter((x) => !held.includes(x))]
+        if (!next.length) next.push("member")
+        if (next.join(",") !== target.role) {
+          await c.query(`update member set role=$2 where id=$1`,[member,next.join(",")])
+          await auditMember(c,s.userId,"member.role",{ orgId:org, userId:target.userId, previousRoles:held, roles:next })
+        }
+        return reply({ ok:true })
+      })
       if (p[0] === "orgs" && ID.test(p[1] ?? "") && p[2] === "templates") return transaction(async (c) => {
         const org = p[1]!, id = p[3]
         await policyAdmin(s.userId,org,c)
-        if (r.method === "GET" && !id) return reply({items:(await c.query(`select id,name,permissions,version from acl_template where org_id=$1 order by id`,[org])).rows})
+        if (r.method === "GET" && !id) return reply({items:(await c.query(`select id,name,permissions,version,array(select member_id from acl_attachment a where a.org_id=t.org_id and a.template_id=t.id order by member_id) members from acl_template t where org_id=$1 order by id`,[org])).rows})
         if (!id || !/^[a-z][a-z0-9_-]{0,47}$/.test(id)) return err(400,"invalid_template")
         if (p[4] === "members" && ID.test(p[5] ?? "")) {
           const member = p[5]!

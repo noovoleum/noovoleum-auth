@@ -30,11 +30,11 @@ Ground rules:
      `platform_*` role requires `auth:platform.staff:manage` plus step-up, and `platform_owner` changes
      also follow §1.
    - **App access there comes from templates only** (contract §3.5). Holders of `auth:org:manage` add and
-     remove plain members and manage the templates (Members and App access). That never reaches a
+     remove plain members and manage the templates, shown as app roles (Members and Roles). That never reaches a
      `platform_*` role: a member who holds one is managed on Platform staff only. Removing someone's
      last platform role ends the membership, and their app access with it, unless they also hold
-     another role there (`member`, or an old `owner` or `admin`): then the access sets they are in
-     still apply until they are taken out of them.
+     another role there (`member`, or an old `owner` or `admin`): then the app roles they hold
+     still apply until they are taken away.
 
    | Role | `auth:` permissions (summary) | Can never |
    |---|---|---|

@@ -1,0 +1,89 @@
+// Choosing from a long list: search it, tick what applies, save once. The same control gives a person roles and a role people.
+import { useState } from "react"
+import { Check } from "lucide-react"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { cn } from "@/lib/utils"
+
+export type PickItem = { id: string; name: string; group: string; detail?: string }
+
+const Mark = ({ state }: { state: "direct" | "inherited" | "none" }) => (
+  <span aria-hidden className={cn("grid size-4.5 shrink-0 place-items-center rounded-[5px] border",
+    state === "direct" ? "border-primary bg-primary text-primary-foreground" : state === "inherited" ? "border-transparent bg-foreground/15 text-foreground/65" : "border-foreground/35")}>
+    {state !== "none" && <Check className="size-3.5 text-current" strokeWidth={3} />}
+  </span>
+)
+
+/** `held` is what the server says now; only the differences are kept here and sent, so a refreshed list never undoes them and
+ *  they never undo somebody else's change. `inherited` names where an item also comes from: it shows a muted check, and
+ *  ticking it gives it directly as well. */
+export function AssignPicker({ noun, items, held, inherited, disabled, save }: {
+  noun: { one: string; many: string }; items: PickItem[]; held: ReadonlySet<string>; inherited?: ReadonlyMap<string, string[]>; disabled?: boolean
+  save: (add: string[], remove: string[]) => Promise<unknown>
+}) {
+  const [draft, setDraft] = useState<ReadonlyMap<string, boolean>>(new Map())
+  const [view, setView] = useState("all")
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const direct = (id: string) => draft.get(id) ?? held.has(id)
+  const from = (id: string) => inherited?.get(id) ?? []
+  const has = (id: string) => direct(id) || from(id).length > 0
+  const changed = items.filter((i) => direct(i.id) !== held.has(i.id)).map((i) => i.id)
+  const add = changed.filter(direct), remove = changed.filter((id) => !direct(id))
+  const shown = view === "all" ? items : items.filter((i) => has(i.id) || held.has(i.id))
+  const off = disabled || busy
+  const toggle = (id: string) => { if (!off) { setError(null); setDraft((d) => new Map(d).set(id, !direct(id))) } }
+  const submit = async () => {
+    setBusy(true)
+    setError(null)
+    try { await save(add, remove); setDraft(new Map()) }
+    catch (e) { setError(e instanceof Error ? e.message : "Could not save the change.") }
+    finally { setBusy(false) }
+  }
+  return (
+    <div className="grid gap-3">
+      <ToggleGroup type="single" variant="outline" size="sm" value={view} onValueChange={(v) => { if (v) setView(v) }} aria-label={`Which ${noun.many} to show`} className="justify-self-start">
+        <ToggleGroupItem value="all">All {items.length}</ToggleGroupItem>
+        <ToggleGroupItem value="selected">Selected {items.filter((i) => has(i.id)).length}</ToggleGroupItem>
+      </ToggleGroup>
+      <div className="overflow-hidden rounded-lg border bg-card">
+        <Command className="h-auto rounded-none bg-transparent">
+          <CommandInput placeholder={`Search ${noun.many}`} />
+          <CommandList className="h-[22rem] max-h-[50svh]" aria-label={noun.many} aria-multiselectable>
+            <CommandEmpty>No {noun.many} match.</CommandEmpty>
+            {[...new Set(shown.map((i) => i.group))].map((group) => {
+              const rows = shown.filter((i) => i.group === group)
+              return <CommandGroup key={group} heading={<span className="flex justify-between gap-3"><span>{group}</span><span className="tabular-nums">{rows.filter((i) => has(i.id)).length} of {rows.length}</span></span>}>
+                {rows.map((i) => {
+                  const on = direct(i.id), via = from(i.id)
+                  return <CommandItem key={i.id} value={i.id} keywords={[i.name, i.group, i.detail ?? ""]} disabled={off} aria-checked={on ? true : via.length ? "mixed" : false} onSelect={() => toggle(i.id)} className="gap-3 py-2 touch:min-h-11">
+                    <Mark state={on ? "direct" : via.length ? "inherited" : "none"} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block font-medium [overflow-wrap:anywhere]">{i.name}</span>
+                      {i.detail && <span className="block truncate text-xs text-muted-foreground" title={i.detail}>{i.detail}</span>}
+                    </span>
+                    {via.length > 0 && <Badge variant="secondary" className="max-w-[45%]" title={via.join(", ")}><span className="truncate">{on ? "Also from" : "From"} {via.join(", ")}</span></Badge>}
+                  </CommandItem>
+                })}
+              </CommandGroup>
+            })}
+          </CommandList>
+        </Command>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2">
+          <p role="status" className="text-sm text-muted-foreground">{changed.length ? `${[add.length && `${add.length} added`, remove.length && `${remove.length} removed`].filter(Boolean).join(", ")}, not saved yet` : "No changes"}</p>
+          <div className="flex gap-2">
+            <Button type="button" variant="outline" size="sm" disabled={busy || !changed.length} onClick={() => { setDraft(new Map()); setError(null) }}>Undo</Button>
+            <Button type="button" size="sm" disabled={off || !changed.length} onClick={() => void submit()}>{busy ? "Saving…" : `Save ${noun.many}`}</Button>
+          </div>
+        </div>
+      </div>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {!!inherited?.size && <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+        <span className="inline-flex items-center gap-1.5"><Mark state="direct" />Given directly</span>
+        <span className="inline-flex items-center gap-1.5"><Mark state="inherited" />From a group</span>
+      </div>}
+    </div>
+  )
+}
