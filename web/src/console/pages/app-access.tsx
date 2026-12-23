@@ -196,7 +196,7 @@ function SetDialog({ orgId, set, apps, allowed, onClose }: {
             <PermissionGrid apps={apps} selected={selected} allowed={allowed} readOnly={busy}
               onToggle={(p, on) => setSelected((s) => { const n = new Set(s); on ? n.add(p) : n.delete(p); return n })} />
           </ScrollArea>
-          {dropped.length > 0 && <p role="status" className="text-sm text-muted-foreground [overflow-wrap:anywhere]">Saving removes permissions this set can no longer give: {dropped.join(", ")}.</p>}
+          {dropped.length > 0 && <p role="status" className="text-sm text-muted-foreground [overflow-wrap:anywhere]">Saving removes permissions this set can no longer give: {dropped.join(", ")}.{!permissions.length && " Choose at least one other permission to save."}</p>}
           {permissions.length > TEMPLATE_MAX && <p role="alert" className="text-sm text-destructive">An access set holds up to {TEMPLATE_MAX} permissions, and this one has {permissions.length}. Split it into two.</p>}
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <DialogFooter>
