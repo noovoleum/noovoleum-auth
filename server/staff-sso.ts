@@ -22,6 +22,8 @@ export const STAFF_CALLBACK = `${authIssuer}/callback/${ssoProvider}`
 const STAFF_KEYS = ["issuer", "clientId", "clientSecret", "domains", "confirm", "method", "code"]
 const CURRENT = "current" // the row id in the state of a test that changes nothing
 type Provider = AuthContext["socialProviders"][number]
+/** The library types its context by our exact options, which its own general type does not accept. */
+const authContext = () => auth.$context as unknown as Promise<AuthContext>
 type Who = { userId: string; sessionId: string }
 
 const err = (status: number, code: string): never => { throw new ManifestError(status, code) }
@@ -95,7 +97,7 @@ export async function storeStaffCandidate(sealed: StaffSealed, who: Who, verify:
     await c.query(`insert into staff_sso(slot,id,config,user_id,session_id,expires_at) values('pending',$1,$2,$3,$4,clock_timestamp()+interval '10 minutes')`,
       [id, config, who.userId, who.sessionId])
   })
-  const context = await auth.$context
+  const context = await authContext()
   return signInUrl(await buildStaffProvider(context, sealed.oidc), context.secret, who, id, configHash(config))
 }
 
@@ -103,7 +105,7 @@ export async function storeStaffCandidate(sealed: StaffSealed, who: Who, verify:
 export async function testCurrentStaff(who: Who): Promise<string> {
   if (!await platformCapability(who.userId, STAFF_MANAGE)) return err(403, "forbidden")
   if (!await readable(currentStaff())) return err(404, "not_found")
-  const context = await auth.$context
+  const context = await authContext()
   const provider = await providerInUse(context)
   if (!provider) return err(409, "discovery_failed")
   return signInUrl(provider, context.secret, who, CURRENT, String(appliedStaff()))
@@ -153,7 +155,7 @@ export async function finishStaffTest(request: Request, liveSession: () => Promi
   return new Response(null, { status: 302, headers: { location: `${origin}/orgs/${await platformOrgId()}/sso?staff=${outcome}`, "cache-control": "no-store" } })
 }
 async function testOutcome(u: URL, raw: string | null, liveSession: () => Promise<Who | null>): Promise<string> {
-  const context = await auth.$context
+  const context = await authContext()
   const state = readLinkState(context.secret, raw, Date.now(), "staff")
   if (!state.ok) return state.code
   const { payload: link, verifier } = state
