@@ -13256,7 +13256,7 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
     let claims: Claims = { sub: `sub-${hex()}`, email: `stub-${hex()}@idp.example`, emailVerified: true, name: "Stub User" }
     const clientId = "stub-client"
     const clientSecret = "stub-client-secret"
-    let doc: Record<string, unknown> = {}
+    let doc: Record<string, unknown> = {}, ttl = "10m"
     const codes = new Map<string, { challenge?: string; nonce?: string; clientId: string; claims: Claims }>()
     const accessTokens = new Map<string, Claims>()
     let baseUrl = ""
@@ -13305,7 +13305,7 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
           }
           if (rec.nonce) payload.nonce = rec.nonce
           const idToken = await new SignJWT(payload).setProtectedHeader({ alg: "ES256", kid: KID })
-            .setIssuedAt().setExpirationTime("10m").sign(signingKey)
+            .setIssuedAt().setExpirationTime(ttl).sign(signingKey)
           const at = `at-${randomBytes(8).toString("hex")}`
           accessTokens.set(at, rec.claims)
           return Response.json({ token_type: "Bearer", access_token: at, expires_in: 300, id_token: idToken })
@@ -13337,6 +13337,7 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
       base: baseUrl, docUrl: `${baseUrl}/.well-known/openid-configuration`, clientId, clientSecret, currentConfig, resetDoc,
       setDoc: (patch: Record<string, unknown>) => { doc = { ...doc, ...patch } },
       setClaims: (c: Partial<Claims>) => { claims = { ...claims, ...c } },
+      setTtl: (next: string) => { ttl = next },
       close: () => { srv.stop(true) },
     }
   }
@@ -14748,6 +14749,389 @@ syncBuiltinESMExports();`)
       await expect(db.query(`update "ssoProvider" set "samlConfig"=$2 where "providerId"=$1`, [c.providerId, JSON.stringify(samlConfigOf(c.providerId, mkIdp()))]))
         .rejects.toThrow(/unattributed write to ssoProvider/)
       expect(await snapshot()).toEqual(before)
+    })
+  })
+
+  // ---- the staff sign-in connection, saved from the console (contract/designs/staff-sso-settings.md) ----------------
+  // The main proof server has no AUTHENTIK_* at all, so everything here also proves the page works on a fresh install.
+  describe("f sso staff connection", () => {
+    const KEY = "signin.sso_email_domains"
+    const secrets: string[] = [], seen: string[] = [] // every client secret used, every response body received
+    let pin = "", owner: { uid: string; email: string; jar: Jar }, elsewhere: Jar, su: Awaited<ReturnType<typeof enrollStepUp>>
+    let member: { id: string; role: string }, savedCeiling = "", idp: Awaited<ReturnType<typeof stubIdp>>
+    const CEILING = { "auth:sso": ["manage"], "auth:org": ["read"], "auth:settings": ["read", "manage"], "auth:session": ["revoke"] }
+    const mkIdp = async () => { const s = await stubIdp(); s.setDoc({ issuer: s.base }); return s }
+    const secret = () => { const s = `staff-secret-${randomBytes(12).toString("hex")}`; secrets.push(s); return s }
+    const call = async (jar: Jar | undefined, method: "GET" | "POST", path: string, body?: unknown) => {
+      const r = await engineCall(jar, method, path, body)
+      seen.push(r.text)
+      return r
+    }
+    /** A code that is always unspent: these proofs are about the connection, the replay rule has its own. */
+    const code = async () => {
+      await qa(`delete from verification where starts_with(identifier,$1) or identifier=$2`, [`noov:step-up-used:${owner.uid}:`, `noov:step-up-attempt:${owner.uid}`])
+      return { method: "totp", code: totp(su.secret) }
+    }
+    const save = async (over: Record<string, unknown> = {}, jar = owner.jar) =>
+      call(jar, "POST", "sso/staff", { issuer: idp.base, clientId: "staff-client", clientSecret: secret(), domains: ["noov.test"], confirm: true, ...await code(), ...over })
+    /** Save, and expect to be sent to the identity provider. */
+    const start = async (over: Record<string, unknown> = {}) => {
+      const r = await save(over)
+      expect([r.status, typeof r.body?.authorizeUrl]).toEqual([200, "string"])
+      return new URL(r.body.authorizeUrl)
+    }
+    /** The browser at the identity provider: where it is sent back to. */
+    const atIdp = async (url: URL) => new URL((await fetch(url, { redirect: "manual" })).headers.get("location")!)
+    const land = async (back: URL, jar = owner.jar) => {
+      const r = await req(host, `${back.pathname}${back.search}`, { jar, headers: { accept: "text/html", "sec-fetch-mode": "navigate" } })
+      expect(r.status).toBe(302)
+      const to = new URL(r.headers.get("location")!, ORIGIN)
+      return `${to.pathname}${to.search}`
+    }
+    const outcome = async (back: URL, jar = owner.jar) => {
+      const to = await land(back, jar), prefix = `/orgs/${pin}/sso?staff=`
+      expect(to.startsWith(prefix)).toBe(true)
+      return to.slice(prefix.length)
+    }
+    const activate = async (over: Record<string, unknown> = {}) => expect(await outcome(await atIdp(await start(over)))).toBe("saved")
+    const rows = () => q<{ slot: string; id: string; config: string }>(`select slot,id::text,config from staff_sso order by slot`)
+    const active = async () => (await rows()).find((r) => r.slot === "active")?.id ?? null
+    const audits = (what: string) => q(`select actor,detail from acl_audit where what=$1 order by id`, [what])
+    const view = async () => (await call(owner.jar, "GET", "sso/staff")).body
+    const meta = async () => (await req(host, "/v1/meta")).json() as Promise<{ sso: boolean; ssoProvider: string; ssoDomains: string[] }>
+    /** A real staff sign-in in a new browser: which client it was sent as, to which server, and who came out. */
+    const staffSignIn = async () => {
+      const jar: Jar = {}
+      const r = await authPost("/sign-in/social", { provider: "authentik", callbackURL: "/" }, jar)
+      const body = await r.json() as { url?: string; code?: string }
+      seen.push(JSON.stringify(body))
+      if (!body.url) return { status: r.status, code: body.code }
+      const url = new URL(body.url), to = await land(await atIdp(url), jar)
+      const me = await (await req(host, "/v1/me", { jar })).json() as { user?: { email: string } }
+      return { to, at: url.origin, client: url.searchParams.get("client_id"), email: me.user?.email }
+    }
+    const on = async <A>(port: number, f: () => Promise<A>) => { reqBase = `http://127.0.0.1:${port}`; try { return await f() } finally { reqBase = BASE } }
+
+    beforeAll(async () => {
+      pin = await ORG("noovoleum")
+      const uid = ids["owner@noov.test"]!
+      member = (await q(`select id,role from member where "organizationId"=$1 and "userId"=$2`, [pin, uid]))[0]!
+      savedCeiling = JSON.stringify(Object.fromEntries((await q<{ resource: string; actions: string[] }>(
+        `select resource,array_agg(action) actions from acl_org_ceiling where org_id=$1 group by resource`, [pin])).map((r) => [r.resource, r.actions])))
+      await qa(`update member set role='platform_owner' where id=$1`, [member.id])
+      await cli("ceiling", "noovoleum", JSON.stringify(CEILING))
+      await qa(`delete from account where "providerId"='authentik'`)
+      elsewhere = await signIn(host, "owner@noov.test") // before the authenticator: a password alone is no session after it
+      owner = { uid, email: "owner@noov.test", jar: await signIn(host, "owner@noov.test") }
+      su = await enrollStepUp(host, owner.jar, uid)
+    }, 120_000)
+    beforeEach(async () => {
+      idp = await mkIdp()
+      idp.setClaims({ sub: "owner-sub", email: owner.email, emailVerified: true })
+      await qa(`delete from staff_sso`); await qa(`delete from auth_settings where key=$1`, [KEY]); await qa(`delete from account where "providerId"='authentik'`)
+    })
+    afterEach(() => { idp.close() })
+    afterAll(async () => {
+      await qa(`delete from staff_sso`); await qa(`delete from auth_settings where key=$1`, [KEY]); await qa(`delete from account where "providerId"='authentik'`)
+      await su?.cleanup()
+      await qa(`update member set role=$2 where id=$1`, [member.id, member.role]).catch(() => {})
+      await cli("ceiling", "noovoleum", savedCeiling).catch(() => {})
+    })
+
+    test("with no environment: test, then save; it applies at once here and in a second process, wins over that one's environment, and the CLI reset gives it back", async () => {
+      const envIdp = await mkIdp(), port = await freePort()
+      envIdp.setClaims({ sub: "owner-sub", email: owner.email, emailVerified: true })
+      const second = await spawnAlt(port, { AUTHENTIK_ISSUER: envIdp.base, AUTHENTIK_CLIENT_ID: "env-client", AUTHENTIK_CLIENT_SECRET: secret() })
+      try {
+        await seedLink("authentik", "owner-sub", owner.uid)
+        // No saved row: nothing here, the environment there.
+        expect(await view()).toEqual({ state: "none", providerId: "authentik", redirectUri: `${ISSUER}/callback/authentik`, links: 1, domains: [], canManage: true })
+        expect((await meta()).sso).toBe(false)
+        expect((await staffSignIn()).to).toBeUndefined()
+        expect(await on(port, staffSignIn)).toEqual({ to: "/", at: envIdp.base, client: "env-client", email: owner.email })
+        expect(await on(port, view)).toMatchObject({ state: "connected", source: "environment", issuer: envIdp.base, clientId: "env-client" })
+
+        // A link stands and this process knows no connection it could belong to: not a move anyone may make from here.
+        expect((await save()).body.code).toBe("issuer_change_linked")
+        await qa(`delete from account where "providerId"='authentik'`)
+        const url = await start()
+        expect([url.origin, url.searchParams.get("client_id"), url.searchParams.get("redirect_uri"), url.searchParams.get("code_challenge_method")])
+          .toEqual([idp.base, "staff-client", `${ISSUER}/callback/authentik`, "S256"])
+        // Stored, not in use.
+        expect((await rows()).map((r) => r.slot)).toEqual(["pending"])
+        expect([(await view()).state, (await meta()).sso]).toEqual(["none", false])
+        expect(await outcome(await atIdp(url))).toBe("saved")
+
+        await seedLink("authentik", "owner-sub", owner.uid)
+        expect((await rows()).map((r) => r.slot)).toEqual(["active"])
+        expect(await view()).toEqual({ state: "connected", source: "saved", issuer: idp.base, clientId: "staff-client", providerId: "authentik",
+          redirectUri: `${ISSUER}/callback/authentik`, links: 1, domains: ["noov.test"], canManage: true })
+        expect(await meta()).toMatchObject({ sso: true, ssoProvider: "authentik", ssoDomains: ["noov.test"] })
+        const saved = { to: "/", at: idp.base, client: "staff-client", email: owner.email }
+        expect(await staffSignIn()).toEqual(saved)
+        expect(await on(port, staffSignIn)).toEqual(saved)
+        // The activation, its email domains and its audit row are one commit, attributed to the Owner.
+        expect((await audits("sso.staff.updated")).at(-1)).toEqual({ actor: `user:${owner.uid}`, detail: { providerId: "authentik", organizationId: pin, issuer: idp.base,
+          secretRotated: true, before: [], after: ["noov.test"] } })
+        // System settings tells the same story, and the domains stay editable there without an environment connection.
+        const settings = (await call(owner.jar, "GET", "settings")).body.items as { key: string }[]
+        expect(settings.find((s) => s.key === "signin.sso")).toMatchObject({ effective: true, source: "database", applies: "live" })
+        expect(settings.find((s) => s.key === KEY)).toMatchObject({ effective: ["noov.test"], editable: true })
+
+        // An edit that only changes the client: the next sign-in in both processes uses it.
+        await activate({ clientId: "staff-client-2" })
+        for (const at of [PORT, port]) expect(await on(at, staffSignIn)).toMatchObject({ client: "staff-client-2", email: owner.email })
+
+        expect(await cli("sso", "reset")).toContain("saved connection deleted")
+        expect((await audits("sso.staff.reset")).at(-1)).toEqual({ actor: "system:cli", detail: { providerId: "authentik", organizationId: pin } })
+        expect(await rows()).toEqual([])
+        expect(await on(port, staffSignIn)).toMatchObject({ at: envIdp.base, client: "env-client", email: owner.email })
+        expect((await staffSignIn()).to).toBeUndefined()
+        expect(await cli("sso", "reset")).toContain("nothing changed")
+        expect(await audits("sso.staff.reset")).toHaveLength(1)
+      } finally { await stopServer(second); envIdp.close() }
+    }, 120_000)
+
+    test("a saved row that cannot be read refuses the staff sign-in, never falls back to the environment, and leaves the other ways in", async () => {
+      const envIdp = await mkIdp(), port = await freePort()
+      envIdp.setClaims({ sub: "owner-sub", email: owner.email, emailVerified: true })
+      const second = await spawnAlt(port, { AUTHENTIK_ISSUER: envIdp.base, AUTHENTIK_CLIENT_ID: "env-client", AUTHENTIK_CLIENT_SECRET: secret() })
+      try {
+        await seedLink("authentik", "owner-sub", owner.uid)
+        // A sign-in already under way when the row goes bad ends in words, not in a session.
+        const jar: Jar = {}
+        const under = await on(port, async () => new URL((await (await authPost("/sign-in/social", { provider: "authentik", callbackURL: "/" }, jar)).json() as { url: string }).url))
+        await qa(`insert into staff_sso(slot,id,config,user_id) values('active',$1,'not-a-ciphertext',$2)`, [randomUUID(), owner.uid])
+        for (const at of [PORT, port]) await on(at, async () => {
+          expect(await staffSignIn()).toEqual({ status: 503, code: "staff_sso_unavailable" })
+          const linking = await authPost("/link-social", { provider: "authentik", callbackURL: "/" }, { ...owner.jar })
+          expect([linking.status, (await linking.json() as { code: string }).code]).toEqual([503, "staff_sso_unavailable"])
+          expect((await meta()).sso).toBe(false)
+          expect(await view()).toMatchObject({ state: "unreadable" })
+          expect((await view()).issuer).toBeUndefined()
+          expect((await save()).body.code).toBe("staff_sso_unreadable")
+          expect((await signIn(host, "staff@agrinas.test"))).toBeTruthy() // expects 200 inside
+        })
+        const before = (await q(`select count(*)::int n from session`))[0].n
+        expect(await on(port, async () => land(await atIdp(under), jar))).toBe("/sign-in?error=staff_sso_unavailable")
+        expect((await q(`select count(*)::int n from session`))[0].n).toBe(before)
+        // A row from another provider id, sealed with the right key, is as unusable as one that does not decrypt.
+        await cli("sso", "reset")
+        expect(await on(port, staffSignIn)).toMatchObject({ client: "env-client", email: owner.email })
+      } finally { await stopServer(second); envIdp.close() }
+    }, 120_000)
+
+    test("an environment server that was down at boot and comes back does not take over from a saved connection", async () => {
+      const deadPort = await freePort(), port = await freePort(), dead = `http://127.0.0.1:${deadPort}`
+      const second = await spawnAlt(port, { AUTHENTIK_ISSUER: dead, AUTHENTIK_CLIENT_ID: "env-client", AUTHENTIK_CLIENT_SECRET: secret() })
+      const revived = Bun.serve({ hostname: "127.0.0.1", port: deadPort, fetch: () => Response.json({ issuer: dead, authorization_endpoint: `${dead}/authorize`, token_endpoint: `${dead}/token`, jwks_uri: `${dead}/jwks` }) })
+      try {
+        await activate()
+        await seedLink("authentik", "owner-sub", owner.uid)
+        for (let n = 0; n < 2; n++) expect(await on(port, staffSignIn)).toMatchObject({ at: idp.base, client: "staff-client", email: owner.email })
+        // The retry itself still works once the environment applies again.
+        await cli("sso", "reset")
+        const r = await on(port, async () => (await authPost("/sign-in/social", { provider: "authentik", callbackURL: "/" }, {})).json() as Promise<{ url: string }>)
+        expect(new URL(r.url).origin).toBe(dead)
+      } finally { await stopServer(second); revived.stop(true) }
+    }, 120_000)
+
+    test("only a platform Owner with a fresh code and the confirm gesture may change it; other platform roles read at most", async () => {
+      const uid = await cli("user", `staff-role-${hex()}@noov.test`, "Staff role"), id = randomUUID()
+      const email = (await q(`select email from "user" where id=$1`, [uid]))[0].email
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [id, pin, uid])
+      const jar = await signIn(host, email)
+      try {
+        for (const [role, reads] of [["platform_admin", true], ["platform_auditor", true], ["platform_support", true], ["platform_security", false], ["platform_developer", false], ["owner", false]] as const) {
+          await qa(`update member set role=$2 where id=$1`, [id, role])
+          const got = await call(jar, "GET", "sso/staff")
+          expect([role, got.status, got.body?.canManage]).toEqual([role, reads ? 200 : 403, reads ? false : undefined])
+          expect([role, (await save({}, jar)).body.code]).toEqual([role, "forbidden"])
+          expect([role, (await call(jar, "POST", "sso/staff/test", {})).status]).toEqual([role, 403])
+        }
+        const tenant = await signIn(host, "owner@agrinas.test")
+        expect([(await call(tenant, "GET", "sso/staff")).status, (await save({}, tenant)).status, (await call(tenant, "POST", "sso/staff/test", {})).status]).toEqual([403, 403, 403])
+        expect([(await call(undefined, "GET", "sso/staff")).status, (await save({}, {})).status]).toEqual([401, 401])
+        // The capability that manages an organization's own connection means nothing here.
+        const mgr = await mkManager(await mkOrg("staffno"), "staffno")
+        expect((await save({ ...await mgr.su.next() }, mgr.jar)).body.code).toBe("forbidden")
+
+        expect((await save({ method: undefined, code: undefined })).body.code).toBe("step_up_required")
+        expect((await save({ code: "000000" })).body.code).toMatch(/^step_up_(failed|required)$/)
+        for (const confirm of [undefined, false, "true"]) expect((await save({ confirm })).body.code).toBe("confirm_required")
+        // A code is good for one change: the same one again is refused, and the first change stays the one waiting.
+        const once = { issuer: idp.base, clientId: "staff-client", clientSecret: secret(), domains: [], confirm: true, ...await code() }
+        expect((await call(owner.jar, "POST", "sso/staff", once)).status).toBe(200)
+        const waiting = await rows()
+        expect((await call(owner.jar, "POST", "sso/staff", { ...once, clientId: "replayed" })).body.code).toBe("step_up_replayed")
+        expect([waiting.length, await rows()]).toEqual([1, waiting])
+        await qa(`delete from staff_sso`)
+        // The ceiling takes the capability from an Owner too.
+        await cli("ceiling", "noovoleum", JSON.stringify({ ...CEILING, "auth:sso": [] }))
+        expect((await save()).body.code).toBe("forbidden")
+        expect(await view()).toMatchObject({ canManage: false })
+        expect(await rows()).toEqual([])
+      } finally {
+        await cli("ceiling", "noovoleum", JSON.stringify(CEILING))
+        await qa(`delete from member where id=$1`, [id])
+      }
+    }, 120_000)
+
+    test("what comes back has to be this Owner, in this session, for this change: every other answer leaves the connection alone and says why", async () => {
+      await activate()
+      await seedLink("authentik", "owner-sub", owner.uid)
+      const before = await active(), written = (await audits("sso.staff.updated")).length
+      const refuses = async (why: string, run: () => Promise<string>) => {
+        idp.resetDoc(); idp.setDoc({ issuer: idp.base }); idp.setTtl("10m"); idp.setClaims({ sub: "owner-sub", email: owner.email, emailVerified: true })
+        expect([why, await run()]).toEqual([why, why])
+        expect([why, await active(), (await audits("sso.staff.updated")).length]).toEqual([why, before, written])
+      }
+      const withClaims = (claims: Parameters<typeof idp.setClaims>[0]) => async () => { const url = await start(); idp.setClaims(claims); return outcome(await atIdp(url)) }
+      await refuses("subject_changed", withClaims({ sub: "someone-else" }))
+      await refuses("email_mismatch", withClaims({ email: "other@noov.test" }))
+      await refuses("email_not_verified", withClaims({ emailVerified: false }))
+      await seedLink("authentik", "taken-sub", ids["staff@agrinas.test"]!)
+      await refuses("subject_taken", withClaims({ sub: "taken-sub" }))
+      // The ID token: another issuer, audience, nonce or key, or out of time.
+      await refuses("id_token_invalid", async () => { const url = await start(); idp.setDoc({ issuer: "https://elsewhere.example" }); return outcome(await atIdp(url)) })
+      await refuses("id_token_invalid", async () => { const url = await start(); url.searchParams.set("client_id", "another-client"); return outcome(await atIdp(url)) })
+      await refuses("id_token_invalid", async () => { const url = await start(); url.searchParams.set("nonce", "another-nonce"); return outcome(await atIdp(url)) })
+      await refuses("id_token_invalid", async () => { const url = await start(); idp.setTtl("-5m"); return outcome(await atIdp(url)) })
+      const forger = await mkIdp()
+      try { await refuses("id_token_invalid", async () => { idp.setDoc({ jwks_uri: `${forger.base}/jwks` }); return outcome(await atIdp(await start())) }) } finally { forger.close() }
+      await refuses("token_exchange_failed", async () => { const back = await atIdp(await start()); back.searchParams.set("code", "made-up"); return outcome(back) })
+      await refuses("access_denied", async () => { const back = await atIdp(await start()); back.searchParams.delete("code"); back.searchParams.set("error", "access_denied"); return outcome(back) })
+      // The state: damaged, too old, of the other flow.
+      await refuses("invalid_state", async () => { const back = await atIdp(await start()); back.searchParams.set("state", `${back.searchParams.get("state")!.split(".")[0]}.AAAA`); return outcome(back) })
+      await refuses("expired_state", async () => { const back = await atIdp(await start()); back.searchParams.set("state", craftState({ purpose: "staff", at: Date.now() - 11 * 60_000 })); return outcome(back) })
+      await refuses("expired_state", async () => { const back = await atIdp(await start()); await qa(`update staff_sso set expires_at=now()-interval '1 second' where slot='pending'`); return outcome(back) })
+      const linkState = await atIdp(await start()); linkState.searchParams.set("state", craftState({ at: Date.now() }))
+      expect(await land(linkState)).not.toContain("staff=")
+      // And the other way: a staff state is nothing to the callback of an organization's own connection.
+      const staffState = (await atIdp(await start())).search
+      expect(ssoOfRedirect(await engineCall(owner.jar, "GET", `sso/link/callback${staffState}`))).toBe("invalid_state")
+      expect(await active()).toBe(before)
+      // The session: another one of the same person, another person's, none.
+      await refuses("session_changed", async () => outcome(await atIdp(await start()), elsewhere))
+      await refuses("session_changed", async () => outcome(await atIdp(await start()), await signIn(host, "staff@agrinas.test")))
+      await refuses("unauthorized", async () => outcome(await atIdp(await start()), {}))
+      // The candidate: replaced by a newer save, or altered in place.
+      await refuses("candidate_changed", async () => { const back = await atIdp(await start()); await start({ clientId: "newer" }); return outcome(back) })
+      await refuses("candidate_changed", async () => { const back = await atIdp(await start()); await qa(`update staff_sso set config=(select config from staff_sso where slot='active') where slot='pending'`); return outcome(back) })
+      // The capability is read again when it counts.
+      await refuses("forbidden", async () => {
+        const back = await atIdp(await start())
+        await cli("ceiling", "noovoleum", JSON.stringify({ ...CEILING, "auth:sso": [] }))
+        try { return await outcome(back) } finally { await cli("ceiling", "noovoleum", JSON.stringify(CEILING)) }
+      })
+      // The connection was reset while the test was out: what it was compared against is gone.
+      const late = await atIdp(await start())
+      await qa(`delete from staff_sso where slot='active'`)
+      expect(await outcome(late)).toBe("staff_sso_changed")
+      expect(await active()).toBeNull()
+      // Once used, the same answer from the identity provider activates nothing again.
+      await qa(`delete from account where "providerId"='authentik'`)
+      const back = await atIdp(await start())
+      expect([await outcome(back), await outcome(back)]).toEqual(["saved", "candidate_changed"])
+      expect((await audits("sso.staff.updated")).length).toBe(written + 1)
+    }, 180_000)
+
+    test("another server is refused while accounts are linked, before and after the test, and allowed without; the saved secret goes only where it belongs", async () => {
+      await activate()
+      const other = await mkIdp()
+      other.setClaims({ sub: "owner-sub", email: owner.email, emailVerified: true })
+      try {
+        await seedLink("authentik", "owner-sub", owner.uid)
+        const first = await active()
+        expect((await save({ issuer: other.base })).body.code).toBe("issuer_change_linked")
+        expect((await save({ issuer: other.base, method: undefined, code: undefined })).body.code).toBe("issuer_change_linked") // said before a code is asked for
+        // The same server, the same person: allowed, with the secret kept.
+        await activate({ clientSecret: undefined, domains: [] })
+        expect((await audits("sso.staff.updated")).at(-1)!.detail).toMatchObject({ secretRotated: false, before: ["noov.test"], after: [] })
+        const second = await active()
+        expect(second).not.toBe(first)
+        // Kept for another client, another server, or a token endpoint elsewhere: it would be handed to someone it was not issued by.
+        expect((await save({ clientSecret: "", clientId: "another" })).body.code).toBe("client_secret_required")
+        idp.setDoc({ token_endpoint: `${other.base}/token` })
+        expect((await save({ clientSecret: "" })).body.code).toBe("client_secret_required")
+        idp.setDoc({ token_endpoint: `${idp.base}/token` })
+        await qa(`delete from account where "providerId"='authentik'`)
+        expect((await save({ issuer: other.base, clientSecret: "" })).body.code).toBe("client_secret_required")
+        // A link made while the test is out counts as well.
+        const url = await start({ issuer: other.base })
+        await seedLink("authentik", "owner-sub", owner.uid)
+        expect(await outcome(await atIdp(url))).toBe("issuer_change_linked")
+        expect(await active()).toBe(second)
+        await qa(`delete from account where "providerId"='authentik'`)
+        await activate({ issuer: other.base })
+        expect(await view()).toMatchObject({ issuer: other.base })
+      } finally { other.close() }
+    }, 120_000)
+
+    test("discovery: only a public https server whose endpoints are public too, under the issuer that was typed, with no redirect followed", async () => {
+      const codeOf = async (over: Record<string, unknown> = {}) => { const r = await save(over); return [r.status, r.body.code] }
+      for (const issuer of ["", "not a url", "http://10.0.0.8", "https://10.0.0.8", "https://169.254.169.254", "http://example.com", `${idp.base}?x=1`, "file:///etc/passwd"])
+        expect([issuer, ...await codeOf({ issuer })]).toEqual([issuer, 400, "invalid_issuer"])
+      for (const endpoint of ["authorization_endpoint", "token_endpoint", "jwks_uri", "userinfo_endpoint", "end_session_endpoint"]) for (const at of ["https://10.0.0.8/x", "http://example.com/x"]) {
+        idp.resetDoc(); idp.setDoc({ issuer: idp.base, [endpoint]: at })
+        expect([endpoint, at, ...await codeOf()]).toEqual([endpoint, at, 400, "endpoint_not_allowed"])
+      }
+      idp.resetDoc()
+      expect(await codeOf()).toEqual([400, "issuer_mismatch"]) // the stub's document names `${base}/issuer`
+      const hop = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.redirect(idp.docUrl, 302) })
+      try { expect(await codeOf({ issuer: `http://127.0.0.1:${hop.port}` })).toEqual([400, "discovery_failed"]) } finally { hop.stop(true) }
+      expect(await codeOf({ domains: ["not a domain"] })).toEqual([400, "invalid_domain"])
+      expect(await codeOf({ clientId: "" })).toEqual([400, "invalid_client_id"])
+      expect(await codeOf({ scopes: ["admin"] })).toEqual([400, "invalid_request"])
+      // The stub is reachable only because this server is on a loopback name. Under a public one, over http or https: refused.
+      idp.setDoc({ issuer: idp.base })
+      const port = await freePort(), publicOrigin = "https://auth.noov.test", deployed = await spawnAlt(port, { ISSUER: `${publicOrigin}/api/auth` })
+      try {
+        for (const issuer of [idp.base, "https://127.0.0.1:1", "https://localhost:1"]) {
+          const body = JSON.stringify({ issuer, clientId: "staff-client", clientSecret: secret(), domains: [], confirm: true, ...await code() })
+          const r = await on(port, () => req(host, "/v1/engine/sso/staff", { method: "POST", jar: owner.jar, headers: { ...json(0), origin: publicOrigin }, body }))
+          expect([issuer, r.status, (await r.json() as { code: string }).code]).toEqual([issuer, 400, "invalid_issuer"])
+        }
+        // An organization's own SAML sign-in address goes through the same rule, and is never fetched.
+        const org = await mkOrg("loop"), mgr = await mkManager(org, "loop")
+        try {
+          const body = JSON.stringify({ organizationId: org.id, providerId: `saml-${hex()}`, domain: `loop-${hex()}.example`, protocol: "saml", confirm: true, method: "totp", code: "000000",
+            idpEntityId: "https://idp.example", ssoUrl: "http://127.0.0.1:1/sso", certificate: "not a certificate" })
+          const r = await on(port, () => req(host, "/v1/engine/sso/connections", { method: "POST", jar: mgr.jar, headers: { ...json(0), origin: publicOrigin }, body }))
+          expect([r.status, (await r.json() as { code: string }).code]).toEqual([400, "invalid_sso_url"])
+        } finally { await mgr.su.cleanup() }
+      } finally { await stopServer(deployed) }
+      expect(await rows()).toEqual([])
+    }, 120_000)
+
+    test("testing the connection in use proves it and writes nothing; no client secret appears in a response, a log, an audit row or the table", async () => {
+      expect((await call(owner.jar, "POST", "sso/staff/test", {})).status).toBe(404)
+      await activate()
+      await seedLink("authentik", "owner-sub", owner.uid)
+      const before = [await rows(), await snapshot()]
+      const go = async () => new URL((await call(owner.jar, "POST", "sso/staff/test", {})).body.authorizeUrl)
+      expect(await outcome(await atIdp(await go()))).toBe("test_ok")
+      idp.setClaims({ sub: "someone-else" })
+      expect(await outcome(await atIdp(await go()))).toBe("subject_changed")
+      expect([await rows(), await snapshot()]).toEqual(before)
+      // A test started before a change does not answer for the connection after it.
+      idp.setClaims({ sub: "owner-sub" })
+      const old = await atIdp(await go())
+      await activate({ clientId: "staff-client-3" })
+      expect(await outcome(old)).toBe("staff_sso_changed")
+
+      const evidence = JSON.stringify([await q(`select * from acl_audit`), await q(`select * from audit_event`), await q(`select * from event_outbox`), await q(`select * from auth_settings`), await q(`select * from staff_sso`)])
+      const log = await Bun.file(`${process.env.TMPDIR ?? "/tmp"}/noov-proofs-server-${PORT}.log`).text() + (serverTail.get(server!)?.tail.err ?? "")
+      expect(secrets.length).toBeGreaterThan(5)
+      expect(seen.length).toBeGreaterThan(20)
+      for (const s of secrets) for (const [where, haystack] of [["response", seen.join("\n")], ["log", log], ["database", evidence]] as const) expect([where, haystack.includes(s)]).toEqual([where, false])
+    }, 120_000)
+
+    test("the table takes no unattributed write and holds one connection and one candidate at most", async () => {
+      const put = (slot: string) => [`insert into staff_sso(slot,id,config,user_id,session_id,expires_at) values($1,$2,'x','u','s',now())`, [slot, randomUUID()]] as const
+      await expect(db.query(...put("active") as unknown as [string, unknown[]])).rejects.toThrow(/unattributed write to staff_sso/)
+      for (const slot of ["active", "pending"]) { await qa(...put(slot) as unknown as [string, unknown[]]); await expect(qa(...put(slot) as unknown as [string, unknown[]])).rejects.toThrow(/duplicate key/) }
+      await expect(qa(...put("third") as unknown as [string, unknown[]])).rejects.toThrow(/check constraint/)
     })
   })
 })

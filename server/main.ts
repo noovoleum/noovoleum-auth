@@ -9,8 +9,10 @@ import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
-import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
+import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoProvider, supportedClaims } from "./auth.ts"
 import { effectiveSsoDomains } from "./settings.ts"
+import { staffSignInOn } from "./staff-connection.ts"
+import { finishStaffTest } from "./staff-sso.ts"
 import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens, ELEVATION_REQUEST, ELEVATION_DECIDE } from "./acl.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
@@ -66,13 +68,13 @@ const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
   h.handle("meta", () => db(async () => {
     // A fault in the SSO-domain row or its read hides only the SSO button (fail closed: an empty list would mean
     // everyone); email, social and passkey discovery never depend on that row.
-    let sso = ssoEnabled, domains: string[] = []
+    let sso = false, domains: string[] = []
     try {
       // ponytail: fixed 750 ms budget for the domains read; make it configurable if production latency needs it.
       // A stalled read degrades exactly like a rejected one: SSO hidden for this response, everything else normal.
       let timer: ReturnType<typeof setTimeout>
-      domains = await Promise.race([
-        effectiveSsoDomains(discoveryPool).finally(() => clearTimeout(timer)),
+      ;[domains, sso] = await Promise.race([
+        Promise.all([effectiveSsoDomains(discoveryPool), staffSignInOn(discoveryPool)]).finally(() => clearTimeout(timer)),
         new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("sso domains read timed out")), 750) }),
       ])
     }
@@ -335,6 +337,12 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
         })
         if (handled) return handled
       }
+      // A test sign-in of the staff connection comes back to the real redirect URI; its state is ours, not Better Auth's.
+      const tested = await finishStaffTest(web, async () => {
+        const { active } = await auth.api.noovLiveSession({ headers: web.headers })
+        return active ? { userId: active.user.id, sessionId: active.session.id } : null
+      })
+      if (tested) return tested
       const enrollment = web.method === "POST" && ENROLMENT_ROUTES.has(url.pathname.replace(/^\/api\/auth/, ""))
       let enrollmentSession: Awaited<ReturnType<typeof auth.api.noovLiveSession>>["active"] | undefined
       let uid: string | undefined

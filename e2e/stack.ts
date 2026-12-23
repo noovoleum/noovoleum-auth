@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url"
 import { resolve } from "node:path"
 import { createOTP } from "@better-auth/utils/otp"
 import { base32 } from "@better-auth/utils/base32"
+import { exportJWK, generateKeyPair, SignJWT } from "jose"
 import pg from "pg"
 import { IDP, ORIGIN, PEOPLE, type Person } from "./people.ts"
 
@@ -31,7 +32,8 @@ const run = async (cmd: string[], env: Record<string, string | undefined> = proc
 
 // ---- stub staff IdP --------------------------------------------------------------------------------------------------
 // The generic OIDC provider reads discovery, exchanges the code and reads userinfo. The "login" is the login_hint the
-// sign-in page passes; the code and the access token are just that address. `/totp` hands a test the person's next
+// sign-in page passes; the code is that address with the request's nonce and client, for the signed ID token, and the
+// access token is the address. `/totp` hands a test the person's next
 // unused authenticator code, so replay protection holds across specs, retries and workers.
 const factors = new Map<string, { secret: string; used: Set<number> }>()
 let ready = false
@@ -46,19 +48,27 @@ async function nextCode(email: string) {
     await Bun.sleep(500)
   }
 }
+const idKey = await generateKeyPair("ES256")
+const jwks = { keys: [{ ...await exportJWK(idKey.publicKey), kid: "e2e", alg: "ES256", use: "sig" }] }
 const idp = Bun.serve({ port: Number(new URL(IDP).port), hostname: "localhost", idleTimeout: 90, async fetch(r) {
   const u = new URL(r.url)
   if (u.pathname === "/ready") return new Response(null, { status: ready ? 200 : 503 })
   if (u.pathname === "/totp") return nextCode(u.searchParams.get("email") ?? "")
   if (u.pathname === "/.well-known/openid-configuration") return Response.json({ issuer: IDP, authorization_endpoint: `${IDP}/authorize`,
-    token_endpoint: `${IDP}/token`, userinfo_endpoint: `${IDP}/userinfo` })
+    token_endpoint: `${IDP}/token`, userinfo_endpoint: `${IDP}/userinfo`, jwks_uri: `${IDP}/jwks` })
+  if (u.pathname === "/jwks") return Response.json(jwks)
   if (u.pathname === "/authorize") {
     const back = new URL(u.searchParams.get("redirect_uri")!)
     back.searchParams.set("state", u.searchParams.get("state")!)
-    back.searchParams.set("code", u.searchParams.get("login_hint") ?? "")
+    back.searchParams.set("code", btoa(JSON.stringify({ email: u.searchParams.get("login_hint") ?? "", nonce: u.searchParams.get("nonce") ?? undefined, aud: u.searchParams.get("client_id") })))
     return Response.redirect(back.href, 302)
   }
-  if (u.pathname === "/token") return Response.json({ access_token: new URLSearchParams(await r.text()).get("code"), token_type: "Bearer", expires_in: 300 })
+  if (u.pathname === "/token") {
+    const { email, nonce, aud } = JSON.parse(atob(new URLSearchParams(await r.text()).get("code") ?? "")) as { email: string; nonce?: string; aud: string }
+    const id_token = await new SignJWT({ email, email_verified: true, name: email, ...(nonce && { nonce }) }).setProtectedHeader({ alg: "ES256", kid: "e2e" })
+      .setIssuer(IDP).setSubject(email).setAudience(aud).setIssuedAt().setExpirationTime("5m").sign(idKey.privateKey)
+    return Response.json({ access_token: email, id_token, token_type: "Bearer", expires_in: 300 })
+  }
   if (u.pathname === "/userinfo") {
     const email = r.headers.get("authorization")?.slice("Bearer ".length) ?? ""
     return Response.json({ id: email, sub: email, email, email_verified: true, name: email })

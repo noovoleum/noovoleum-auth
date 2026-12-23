@@ -192,3 +192,34 @@ test("filter the audit log", async ({ page }) => {
   await button(page, "Clear filters").click()
   await expect(rows).toHaveCount(all)
 })
+
+// Last: from here on staff sign-in uses the connection saved in this journey, and only for its email domain.
+test("change the staff sign-in connection, and sign in with it", async ({ page, browser }) => {
+  await signIn(page, PEOPLE.raisal)
+  await openOrg(page, "Noovoleum")
+  await page.getByRole("link", { name: "Single sign-on", exact: true }).click()
+  await expect(page.getByText(IDP, { exact: true })).toBeVisible()
+  await button(page, "Edit connection").click()
+  const form = page.getByRole("region", { name: "Edit connection" })
+  await form.getByLabel("Client ID", { exact: true }).fill("e2e-second")
+  await form.getByLabel("New client secret", { exact: true }).fill("a-second-synthetic-secret")
+  await form.getByLabel("Email domains", { exact: true }).fill("noovoleum.example")
+  await button(form, "Test, then save").hover()
+  await page.mouse.down() // a press and hold; the form stays, so `hold` has nothing to wait for
+  await expect(page.getByRole("dialog", { name: "Test, then save" })).toBeVisible()
+  await page.mouse.up()
+  // The code sends the browser to the identity provider and back: the new settings are in use only because that worked.
+  await stepUp(page, "Test, then save", PEOPLE.raisal)
+  await expect(page.getByText("The test sign-in worked. The new settings are in use.", { exact: true })).toBeVisible()
+  await expect(page).toHaveURL(/\/sso$/)
+  await page.reload()
+  await expect(page.getByText("e2e-second", { exact: true })).toBeVisible()
+  expect((await page.content()).includes("a-second-synthetic-secret")).toBe(false)
+
+  const context = await browser.newContext()
+  const fresh = await context.newPage()
+  const sent = fresh.waitForRequest((r) => r.url().startsWith(`${IDP}/authorize`))
+  await signIn(fresh, PEOPLE.dewi)
+  expect(new URL((await sent).url()).searchParams.get("client_id")).toBe("e2e-second")
+  await context.close()
+})

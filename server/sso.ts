@@ -57,8 +57,10 @@ export const RESERVED_PROVIDER_IDS = (configured: string[]) => [
   "credential", "passkey", "google", "microsoft", "authentik", "zitadel", ...configured,
 ]
 
-/** Runtime egress guard: resolved metadata/discovery targets must be globally routable. Loopback stays usable outside
- *  production for the local stub IdP (same rule as entryPointUrl's http allowance). */
+/** Loopback targets are for a local stub IdP, so only a server that is itself on a loopback name may use them. Told from
+ *  our own address, not NODE_ENV: `bun build` replaces that with a constant, which left the check off in every image. */
+const localServer = /^(localhost|.+\.localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(origin).hostname)
+/** Runtime egress guard: resolved metadata/discovery targets must be globally routable. */
 export function isPrivateIp(addr: string): boolean {
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(addr)
   if (v4) {
@@ -88,9 +90,8 @@ async function fetchTargetAllowed(raw: string): Promise<"ok" | "blocked" | "unre
   let addresses: { address: string }[]
   try { addresses = await lookup(host, { all: true }) } catch { return "unresolved" }
   if (!addresses.length) return "unresolved"
-  const loopback = process.env.NODE_ENV !== "production"
   for (const { address } of addresses)
-    if (!(isLoopbackIp(address) ? loopback : !isPrivateIp(address))) return "blocked"
+    if (!(isLoopbackIp(address) ? localServer : !isPrivateIp(address))) return "blocked"
   return "ok"
 }
 /** Read a body stream up to `limit` bytes, cancelling it as soon as the next chunk would exceed the cap. */
@@ -125,15 +126,17 @@ export type CompleteOidcConfig = {
 
 export async function completeOidcConfig(input: {
   discoveryUrl: unknown; clientId: unknown; clientSecret: unknown; pkce?: unknown
-}): Promise<{ ok: true; config: CompleteOidcConfig } | { ok: false; code: string }> {
+  /** The staff connection: no redirect is followed, and every endpoint discovery names passes the same guard as its URL. */
+  strict?: boolean
+}): Promise<{ ok: true; config: CompleteOidcConfig & { endSessionEndpoint?: string } } | { ok: false; code: string }> {
   const { discoveryUrl, clientId, clientSecret } = input
   if (typeof discoveryUrl !== "string" || !/^https?:\/\/[^\s]+$/.test(discoveryUrl)) return { ok: false, code: "invalid_discovery_url" }
   if (typeof clientId !== "string" || !clientId) return { ok: false, code: "invalid_client_id" }
   if (typeof clientSecret !== "string" || !clientSecret) return { ok: false, code: "invalid_client_secret" }
-  if (await fetchTargetAllowed(discoveryUrl) === "blocked") return { ok: false, code: "invalid_discovery_url" }
+  if (input.strict && !entryPointUrl(discoveryUrl) || await fetchTargetAllowed(discoveryUrl) === "blocked") return { ok: false, code: "invalid_discovery_url" }
   let doc: Record<string, unknown>
   try {
-    const res = await fetch(discoveryUrl, { signal: AbortSignal.timeout(10_000) })
+    const res = await fetch(discoveryUrl, { signal: AbortSignal.timeout(10_000), ...(input.strict && { redirect: "error" as const }) })
     if (!res.ok) return { ok: false, code: "discovery_failed" }
     doc = await res.json() as Record<string, unknown>
   } catch { return { ok: false, code: "discovery_failed" } }
@@ -144,13 +147,16 @@ export async function completeOidcConfig(input: {
   const jwksEndpoint = pick("jwks_uri")
   const userInfoEndpoint = pick("userinfo_endpoint")
   if (!issuer || !authorizationEndpoint || !tokenEndpoint || !jwksEndpoint) return { ok: false, code: "discovery_incomplete" }
+  const endSessionEndpoint = input.strict ? pick("end_session_endpoint") : undefined
+  if (input.strict) for (const endpoint of [authorizationEndpoint, tokenEndpoint, jwksEndpoint, userInfoEndpoint, endSessionEndpoint])
+    if (endpoint && (!entryPointUrl(endpoint) || await fetchTargetAllowed(endpoint) !== "ok")) return { ok: false, code: "endpoint_not_allowed" }
   // §5: what discovery found is what gets stored — the endpoints, the discovery URL and the issuer as published.
   const config: CompleteOidcConfig = {
     issuer, discoveryEndpoint: discoveryUrl, authorizationEndpoint, tokenEndpoint, jwksEndpoint,
     ...(userInfoEndpoint ? { userInfoEndpoint } : {}),
     clientId, clientSecret, pkce: input.pkce !== false, scopes: ["openid", "email", "profile"],
   }
-  return { ok: true, config }
+  return { ok: true, config: endSessionEndpoint ? { ...config, endSessionEndpoint } : config }
 }
 
 const TXT_HOST = "_noovoleum-auth"
@@ -305,14 +311,14 @@ const spTuple = (cfg: SAMLConfig) => {
     }
   } catch { return fallback }
 }
-/** Loopback http metadata/sign-in URLs stay a non-production convenience; anything else must be https. */
+/** Loopback http metadata/sign-in URLs are for a server on a loopback name; anything else must be https. */
 const entryPointUrl = (v: unknown): v is string => {
   if (typeof v !== "string") return false
   let u: URL
   try { u = new URL(v) } catch { return false }
   if (u.username || u.password) return false
   if (u.protocol === "https:") return true
-  return process.env.NODE_ENV !== "production" && u.protocol === "http:"
+  return localServer && u.protocol === "http:"
     && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)
 }
 const spAcsUrl = (cfg: SAMLConfig) => spTuple(cfg).acsUrls[0] ?? null
@@ -442,7 +448,8 @@ export async function linkCount(c: Reader, providerId: string): Promise<number> 
 // callback to this session, this user, this row and the exact stored config the authorization was built against.
 // The PKCE verifier never travels: it is derived from the signed body, so intercepting code+state buys nothing
 // (review F3/F8) and the state carries no ids a third-party IdP could read beyond the config hash.
-export type LinkState = { v: 1; purpose: "link"; providerId: string; rowId: string; userId: string; sessionId: string; cfgHash: string; nonce: string; at: number }
+/** `staff`: a test sign-in of the staff connection (staff-sso.ts). A state of one purpose is refused by the other's callback. */
+export type LinkState = { v: 1; purpose: "link" | "staff"; providerId: string; rowId: string; userId: string; sessionId: string; cfgHash: string; nonce: string; at: number }
 const LINK_STATE_TTL_MS = 10 * 60_000
 /** §5: sha256 of the stored protocol config text as stored, so any edit of the connection changes what a pending link expects. */
 export const configHash = (oidcConfig: string) => createHash("sha256").update(oidcConfig).digest("hex")
@@ -450,9 +457,9 @@ export const configHash = (oidcConfig: string) => createHash("sha256").update(oi
 // recomputed from the signed body instead of riding in it (F3).
 const linkStateKey = (secret: string) => createHmac("sha256", secret).update("noov:sso-link-state").digest()
 const linkVerifier = (secret: string, body: string) => createHmac("sha256", secret).update(`noov:sso-link-pkce.${body}`).digest("base64url")
-export function beginLink(secret: string, input: { providerId: string; rowId: string; userId: string; sessionId: string; cfgHash: string }, now = Date.now()) {
+export function beginLink(secret: string, input: { providerId: string; rowId: string; userId: string; sessionId: string; cfgHash: string }, now = Date.now(), purpose: LinkState["purpose"] = "link") {
   const nonce = randomBytes(32).toString("base64url")
-  const payload: LinkState = { v: 1, purpose: "link", ...input, nonce, at: now }
+  const payload: LinkState = { v: 1, purpose, ...input, nonce, at: now }
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url")
   const verifier = linkVerifier(secret, body)
   return {
@@ -460,7 +467,7 @@ export function beginLink(secret: string, input: { providerId: string; rowId: st
     nonce, verifier, challenge: createHash("sha256").update(verifier).digest("base64url"),
   }
 }
-export function readLinkState(secret: string, raw: string | null, now = Date.now()): { ok: true; payload: LinkState; verifier: string } | { ok: false; code: "invalid_state" | "expired_state" } {
+export function readLinkState(secret: string, raw: string | null, now = Date.now(), purpose: LinkState["purpose"] = "link"): { ok: true; payload: LinkState; verifier: string } | { ok: false; code: "invalid_state" | "expired_state" } {
   const [body, sig, extra] = (raw ?? "").split(".")
   if (!body || !sig || extra !== undefined) return { ok: false, code: "invalid_state" }
   const want = createHmac("sha256", linkStateKey(secret)).update(body).digest("base64url")
@@ -469,13 +476,18 @@ export function readLinkState(secret: string, raw: string | null, now = Date.now
   if (got.length !== expected.length || !timingSafeEqual(got, expected)) return { ok: false, code: "invalid_state" }
   let payload: Partial<LinkState>
   try { payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as Partial<LinkState> } catch { return { ok: false, code: "invalid_state" } }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload) || payload.v !== 1 || payload.purpose !== "link"
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) || payload.v !== 1 || payload.purpose !== purpose
     || typeof payload.providerId !== "string" || typeof payload.rowId !== "string" || typeof payload.userId !== "string" || typeof payload.sessionId !== "string"
     || typeof payload.cfgHash !== "string" || typeof payload.nonce !== "string"
     || typeof payload.at !== "number" || !Number.isFinite(payload.at)) return { ok: false, code: "invalid_state" }
   // Ten minutes from issuance; a future timestamp is refused unless within a minute of clock drift.
   if (now - payload.at > LINK_STATE_TTL_MS || payload.at - now > 60_000) return { ok: false, code: "expired_state" }
   return { ok: true, payload: payload as LinkState, verifier: linkVerifier(secret, body) }
+}
+/** Whether a state claims to be a staff connection test, before its signature is checked: a damaged one is then refused in
+ *  that flow's words and never reaches Better Auth, whose own states are not of this shape. */
+export const isStaffState = (raw: string | null) => {
+  try { return (JSON.parse(Buffer.from((raw ?? "").split(".")[0]!, "base64url").toString("utf8")) as { purpose?: unknown } | null)?.purpose === "staff" } catch { return false }
 }
 /** §3 row 2: an IdP refusal redirect becomes one of our codes; its `error_description` is never echoed or stored. */
 export const idpLinkRefusal = (error: string | null): string => error === "access_denied" ? "access_denied" : "sso_refused"

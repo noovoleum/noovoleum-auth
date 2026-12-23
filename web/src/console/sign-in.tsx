@@ -61,6 +61,7 @@ const NOT_AVAILABLE = "That sign-in method isn't available. Use your email inste
 // email code exists is only known once the page's settings have loaded, and this page shows the ways the account does have.
 // The row is offered for an account on the SSO domains only, so the sentence stays conditional.
 const SSO_NOT_LINKED = "That sign-in method isn't linked to this account yet. Sign in another way. If SSO is available under Account security, link it there; if it is not, ask your administrator."
+const SSO_UNAVAILABLE = "Single sign-on isn’t available right now. Sign in another way, and tell your administrator."
 // The method this tab left for, so the refusal that comes back can name the next step. Per tab: another tab's start is
 // not this page's, and a provider that returns in a different tab, or blocked storage, gets the ordinary message.
 // Taken when read; the provider's own return address is not touched (it may be a signed query).
@@ -217,7 +218,7 @@ export function SignIn() {
     history.replaceState(null, "", `${location.pathname}${q.size ? `?${q}` : ""}${location.hash}`)
     setStep({ kind: "start" })
     const fromSso = refused === "account_not_linked" && pendingMethod.take() === "sso"
-    setError(fromSso ? SSO_NOT_LINKED : NOT_AVAILABLE)
+    setError(refused === "staff_sso_unavailable" ? SSO_UNAVAILABLE : fromSso ? SSO_NOT_LINKED : NOT_AVAILABLE)
   }, [])
   useEffect(() => {
     const controller = new AbortController()

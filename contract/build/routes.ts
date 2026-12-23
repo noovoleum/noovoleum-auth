@@ -126,6 +126,7 @@ const OURS: Record<string, Class> = {
   "POST /v1/engine/sso/connections/:providerId/challenge": "public-v1", "POST /v1/engine/sso/connections/:providerId/verify": "public-v1",
   "POST /v1/engine/sso/connections/:providerId/delete": "public-v1", "GET /v1/engine/sso/connections/:providerId/sp-metadata": "public-v1",
   "POST /v1/engine/sso/link": "public-v1", "GET /v1/engine/sso/link/callback": "public-v1",
+  "GET /v1/engine/sso/staff": "public-v1", "POST /v1/engine/sso/staff": "public-v1", "POST /v1/engine/sso/staff/test": "public-v1", // the staff sign-in connection
   "GET /v1/engine/users": "public-v1", "POST /v1/engine/users": "public-v1", "GET /v1/engine/users/:id": "public-v1", "PATCH /v1/engine/users/:id": "public-v1",
   "POST /v1/engine/users/:id/sessions/:sid": "public-v1", "PATCH /v1/engine/users/:id/developer": "public-v1",
   "POST /v1/engine/users/:id/delete": "public-v1", "POST /v1/engine/users/:id/restore": "public-v1",

@@ -3,6 +3,7 @@
 // validated again on every read: unresolved or corrupt configuration fails closed instead of falling back.
 import { accessTokenTtl, emailFrom, normalizeSsoDomains, refreshTokenTtl, socialSignIn, ssoDomains, ssoEnabled, ssoProvider } from "./auth.ts"
 import { issuer } from "./keys.ts"
+import { staffSignInOn } from "./staff-connection.ts"
 import type { Reader } from "./db.ts"
 
 export const SSO_DOMAINS_KEY = "signin.sso_email_domains"
@@ -114,7 +115,17 @@ export async function securitySettings(c: Reader): Promise<SecuritySetting[]> {
   // means the table cannot be projected honestly.
   for (const row of rows) if (row.key !== SSO_DOMAINS_KEY) throw new Error(`unsupported stored setting ${row.key}`)
   const stored = new Map(rows.map((row) => [row.key, row.value]))
-  return SECURITY_SETTINGS.map((definition) => {
+  // A connection saved from the console decides whether staff sign-in is on; without one the environment does, as before.
+  const saved = !!(await c.query(`select 1 from staff_sso where slot='active'`)).rowCount, on = saved ? await staffSignInOn(c) : ssoEnabled
+  const fromConsole = { applies: "live" as const, source: "database" as const,
+    note: on ? "Saved on the platform organization’s Single sign-on page." : "The saved connection can’t be read, so staff sign-in is off." }
+  const staff: Record<string, Partial<SecuritySetting>> = saved ? {
+    "signin.sso": { ...fromConsole, configured: on, effective: on },
+    "signin.sso_provider": { ...fromConsole, configured: on ? ssoProvider : "none" },
+    [SSO_DOMAINS_KEY]: { editable: on, note: on ? ssoDomainsNote : "Inactive until SSO is enabled" },
+  } : {}
+  return SECURITY_SETTINGS.map((coded) => {
+    const definition = { ...coded, ...staff[coded.key] }
     let configured = definition.configured
     let source: SettingSource = definition.source
     if (stored.has(definition.key)) {
@@ -127,10 +138,10 @@ export async function securitySettings(c: Reader): Promise<SecuritySetting[]> {
     // mounted. Values the provider mounts at boot remain effective at their boot-time value even if a future
     // migration stores a newer configured value.
     const effective = definition.key === SSO_DOMAINS_KEY
-      ? (ssoEnabled ? configured : [])
+      ? (on ? configured : [])
       : definition.applies === "live" ? configured : definition.effective
     // With SSO off the row is inactive: the empty effective list is not a staged change, so nothing is pending.
-    const inactive = definition.key === SSO_DOMAINS_KEY && !ssoEnabled
+    const inactive = definition.key === SSO_DOMAINS_KEY && !on
     return { ...definition, configured, effective, source, pending: !inactive && JSON.stringify(configured) !== JSON.stringify(effective) }
   })
 }

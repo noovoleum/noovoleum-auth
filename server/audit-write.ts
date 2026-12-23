@@ -96,6 +96,8 @@ const fields = {
   "sso.connection.deleted": { providerId: id, organizationId: id, domain: identifier, links: idList },
   // §3 row 2: the signed-in link binds an account row; the subject is opaque and may be any bounded safe text.
   "sso.connection.linked": { providerId: id, organizationId: id, accountSubject: verbatim },
+  "sso.staff.updated": { providerId: id, organizationId: id, issuer: verbatim, secretRotated: bool, before: list, after: list },
+  "sso.staff.reset": { providerId: id, organizationId: id },
   "platform.elevation.requested": { requestId: id, orgId: id, userId: id, roles: list, decisionDeadline: instant },
   "platform.elevation.approved": { requestId: id, orgId: id, userId: id, roles: list, previousRoles: list },
   "platform.elevation.self_approved": { requestId: id, orgId: id, userId: id, roles: list, previousRoles: list },

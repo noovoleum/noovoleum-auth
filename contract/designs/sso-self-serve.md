@@ -12,7 +12,7 @@ independent review before any code.
 | Term | Meaning |
 |---|---|
 | Connection | One organization's identity provider: an OIDC client configuration or a SAML IdP configuration, plus the email domain it answers for |
-| Staff IdP | The one platform-wide federation configured by env today (`AUTHENTIK_*` or `ZITADEL_*`), provider id `authentik` or `zitadel` |
+| Staff IdP | The one platform-wide federation, configured by env (`AUTHENTIK_*` or `ZITADEL_*`) or by a platform Owner in the console ([staff-sso-settings.md](staff-sso-settings.md)), provider id `authentik` or `zitadel` |
 | Domain authority | Proof that the organization controls a domain: a DNS TXT record on that domain, checked by Auth |
 | JIT | Just-in-time account creation at a first SSO sign-in |
 | Link | An `account` row binding an IdP identity (provider id + subject) to a user |

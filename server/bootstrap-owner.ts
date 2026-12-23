@@ -12,9 +12,9 @@ const ownerPermissions = PLATFORM_ROLES.platform_owner!
 // fresh-install check must know this seed exactly, or no fresh deployment can ever bootstrap.
 const ssoPermissions = ["sso:connection:read", "sso:connection:manage"]
 const ssoAudience = `${origin}/sso`
-// Decision 1(a): the elevation capabilities are auth-app catalog rows (owner-list seed), optional for a deployment
-// whose owner ceiling predates them; no tenant role holds them.
-const elevationPermissions = [ELEVATION_REQUEST, ELEVATION_DECIDE]
+// Decision 1(a): the elevation capabilities, and changing the staff sign-in, are auth-app catalog rows (owner-list seed),
+// optional for a deployment whose owner ceiling predates them; no tenant role holds them.
+const laterPermissions = [ELEVATION_REQUEST, ELEVATION_DECIDE, "auth:sso:manage"]
 const emailField = z.string().trim().toLowerCase().max(254).email()
 const input = z.strictObject({
   name: z.string().trim().min(1).max(128),
@@ -99,8 +99,8 @@ async function setupPlatform(c: Reader) {
 
 async function hasOwnerCeiling(id: string, c: Reader) {
   const effective = new Set(await pathCeiling([id], "auth", c))
-  // Developer reads and the elevation capabilities are optional for setup; preserve an existing owner ceiling on upgrade.
-  return ownerPermissions.every((p) => PLATFORM_ROLES.platform_developer!.includes(p) || elevationPermissions.includes(p) || effective.has(p))
+  // Developer reads and the later capabilities are optional for setup; preserve an existing owner ceiling on upgrade.
+  return ownerPermissions.every((p) => PLATFORM_ROLES.platform_developer!.includes(p) || laterPermissions.includes(p) || effective.has(p))
 }
 
 export const setupStatus = () => readSnapshot(setupPlatform)

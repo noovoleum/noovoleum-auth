@@ -8,6 +8,7 @@
 //   cli audit erase --user <id> | --email <addr>   (owner DB role; legal holds block erasure)
 //   cli audit sink-reconciled <sink> <epoch> <first-seq> <last-seq>
 //   cli key rotate [--alg ES256|RS256] [delaySeconds>=86400 | --force <n>] | cli key rotate --requests
+//   cli sso reset   (delete the staff sign-in connection saved from the console; the environment's applies again)
 import { once } from "node:events"
 import { randomUUID } from "node:crypto"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
@@ -21,6 +22,7 @@ import { addKey, migrateKeys, origin } from "./keys.ts"
 import { serveOldestKeyRotationRequest } from "./key-rotation-requests.ts"
 import { hashSecret } from "./guards.ts"
 import { provisionAppFromCLI } from "./engine.ts"
+import { resetStaff } from "./staff-sso.ts"
 import { prepareInstallation, sendOwnerInvite, SetupError } from "./bootstrap-owner.ts"
 
 const [cmd, ...a] = process.argv.slice(2)
@@ -28,7 +30,7 @@ const env = process.env
 const flag = (name: string) => a.flatMap((v, i) => (v === name && a[i + 1] ? [a[i + 1]!] : []))
 
 // CLI writes are attributed (CONSOLE §4.2) and count as platform-admin actions.
-await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "key"].includes(cmd ?? "") ? ` ${a[0] ?? ""}` : ""}`.trim(), system: true }, async () => {
+await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "key", "sso"].includes(cmd ?? "") ? ` ${a[0] ?? ""}` : ""}`.trim(), system: true }, async () => {
   if (cmd !== "setup-email" && cmd !== "audit" && env.RUN_MIGRATIONS !== "0") { // `cli migrate` = only this block (run as the owner/migration role, M6)
     await (await getMigrations(auth.options)).runMigrations()
     await migrate(cmd === "migrate")
@@ -226,6 +228,9 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
     // m9 backfill: user-flow clients with no explicit scope inherit the global list (machine scopes included).
     await pool.query(`update "oauthClient" set scopes = '["openid","profile","email","offline_access"]' where scopes is null`)
     console.log("ok")
+  } else if (cmd === "sso") {
+    if (a.length !== 1 || a[0] !== "reset") throw new Error("usage: cli sso reset")
+    console.log(await resetStaff())
   } else if (cmd === "platform") {
     // N1 upgrade path: pin an EXISTING org as the platform org (write-once; run as the migration role).
     const id = await orgId(a[0]!)
@@ -233,6 +238,6 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
     if (pid !== id) throw new Error(`platform org already pinned: ${pid}`)
     console.log(pid) // idempotent for the same org
   } else {
-    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | key rotate | key rotate --requests | org | member | ceiling | audit erase --user <id> | audit erase --email <addr> | audit sink-reconciled")
+    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | key rotate | key rotate --requests | org | member | ceiling | audit erase --user <id> | audit erase --email <addr> | audit sink-reconciled | sso reset")
   }
 }).finally(() => pool.end())

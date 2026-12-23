@@ -12,6 +12,9 @@ export const issuer = process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/
 export const origin = new URL(issuer).origin
 // m5: a dedicated secret, so rotating BETTER_AUTH_SECRET (cookies/HMAC) never makes signing keys undecryptable.
 const secret = () => process.env.KEY_ENCRYPTION_SECRET ?? process.env.BETTER_AUTH_SECRET!
+/** The same at-rest encryption for another module's secret (staff-connection.ts). `openSecret` throws on anything this key did not seal. */
+export const sealSecret = (data: string) => symmetricEncrypt({ key: secret(), data })
+export const openSecret = (data: string) => symmetricDecrypt({ key: secret(), data })
 export type Alg = "ES256" | "RS256"
 const TABLE = { ES256: "signing_key", RS256: "signing_key_rsa" } as const
 export const keyTable = (alg: Alg) => {

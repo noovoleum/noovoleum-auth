@@ -184,6 +184,8 @@ const auditEventRules: Record<string, EventRule> = {
   // §3 row 2: account_subject is not required — writeAudit drops address-shaped values from detail, so an IdP using the
   // address as its subject still links; the connection and organization are always recorded.
   "sso.connection.linked": { required: ["provider_id", "org_id"] },
+  "sso.staff.updated": { required: ["provider_id", "org_id"], values: { before: textList, after: textList } },
+  "sso.staff.reset": { required: ["provider_id", "org_id"] },
   "platform.elevation.requested": { required: ["request_id", "org_id", "user_id", "roles", "decision_deadline"], values: { decision_deadline: instant } },
   "platform.elevation.approved": { required: ["request_id", "org_id", "user_id", "roles", "previous_roles"] },
   "platform.elevation.self_approved": { required: ["request_id", "org_id", "user_id", "roles", "previous_roles"] },

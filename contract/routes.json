@@ -1141,6 +1141,21 @@
   },
   {
     "method": "GET",
+    "path": "/v1/engine/sso/staff",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/sso/staff",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/sso/staff/test",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
     "path": "/v1/engine/staff",
     "class": "public-v1"
   },

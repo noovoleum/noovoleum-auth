@@ -13,7 +13,7 @@ import { migrateElevationRequests } from "./elevation-requests.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 4
+export const MIGRATION_VERSION = 5
 /** Deferred application approval workflows: no tenant role/template implicitly enables these writes. */
 export const approvalOwnedWrite = (p: string) => /:(?:[^:]*\.)?(?:stations?|pric(?:e|es|ing))(?:\.[^:]*)?:/.test(p) && !/:(read|list|view)$/.test(p)
 
@@ -45,7 +45,7 @@ export const PLATFORM_ROLES: Record<string, string[]> = {
   platform_auditor: ["auth:platform:read", "auth:org:read", "auth:user:read", "auth:app:read", "auth:session:read", "auth:audit:read", "auth:settings:read", "auth:system:read"],
   platform_support: ["auth:user:read", "auth:org:read", "auth:invitation:resend", "auth:session:revoke"],
 }
-PLATFORM_ROLES.platform_owner = [...new Set(["auth:platform.staff:manage", ELEVATION_REQUEST, ELEVATION_DECIDE, ...Object.values(PLATFORM_ROLES).flat()])].sort()
+PLATFORM_ROLES.platform_owner = [...new Set(["auth:platform.staff:manage", "auth:sso:manage", ELEVATION_REQUEST, ELEVATION_DECIDE, ...Object.values(PLATFORM_ROLES).flat()])].sort()
 /** CONSOLE §1: the application precheck uses the same SQL usability predicate as the deferred database trigger;
  *  the trigger remains the final serialized authority at commit. */
 export async function assertPlatformOwners(c: Reader) {
@@ -135,6 +135,12 @@ export async function migrate(backfillAudit = false) {
     alter table "ssoProvider" add column if not exists "domainVerified" boolean;
     alter table "ssoProvider" add column if not exists "domainVerificationToken" text not null default '';
     alter table "ssoProvider" alter column "userId" drop not null;
+    -- The staff sign-in connection saved from the console, and at most one change waiting for its test sign-in
+    -- (staff-connection.ts). config is encrypted whole. No active row: the environment's connection applies.
+    create table if not exists staff_sso (
+      slot text primary key check (slot in ('active','pending')), id uuid not null unique, config text not null,
+      user_id text not null, session_id text, expires_at timestamptz, created_at timestamptz not null default clock_timestamp(),
+      check (slot = 'active' or (session_id is not null and expires_at is not null)));
     create table if not exists noov_platform (one boolean primary key default true check (one), org_id text not null unique);
     create table if not exists noov_schema_version (one boolean primary key default true check (one), version integer not null, updated_at timestamptz not null default now());
     insert into noov_schema_version (one, version) values (true, ${MIGRATION_VERSION})
@@ -481,7 +487,7 @@ const AUDITED: Record<string, "privileged" | "open"> = {
   oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", key_rotation_request: "privileged", elevation_request: "privileged", noov_platform: "privileged",
   acl_template: "privileged", acl_attachment: "privileged", auth_settings: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged", acl_registry: "privileged",
-  ssoProvider: "privileged",
+  ssoProvider: "privileged", staff_sso: "privileged",
   passkey: "open",
 }
 const AUDIT_TRIGGERS = `

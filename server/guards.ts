@@ -14,6 +14,7 @@ import { base32 } from "@better-auth/utils/base32"
 import { APIError, addOAuthServerContext, createAuthMiddleware, getOAuthState, getSessionFromCtx, setShouldSkipSessionRefresh } from "better-auth/api"
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { restoreMagicOffer } from "./magic-link.ts"
+import { useSavedStaffProvider } from "./staff-connection.ts"
 // The exact parser better-call builds every endpoint context with (pinned 1.4.4 via better-auth): our cookie decision
 // must agree with the one getSignedCookie/getSession make (review r1 B3).
 import { parseCookies } from "better-call"
@@ -693,6 +694,7 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
 })
 
 export const beforeHook = createAuthMiddleware(async (ctx) => {
+  await useSavedStaffProvider(ctx)
   // SSO §5 / §6.3: the plugin's own connection-management routes are refused outright (providersLimit: 0 answers
   // registration with "disabled"; the exact-path ones sit in disabledPaths too, and the parameterized ones are cut
   // here because disabledPaths compares literal paths). Of the SAML routes only the ACS and the SP metadata answer,

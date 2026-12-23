@@ -16,6 +16,7 @@ import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.t
 import { afterHook, beforeHook, codeIssuance, hashSecret, organizationHooks, sessionAuthMethod, verifySecret } from "./guards.ts"
 import { authenticator } from "./enrollment.ts"
 import { signInLock } from "./signin-lock.ts"
+import { discoveryUrlOf, environmentConnection, ssoEnabled, ssoProvider } from "./staff-connection.ts"
 import { microsoftSignIn } from "./microsoft.ts"
 import { codeEmail, magicLinkEmail } from "./code-email.ts"
 import { emailMagicLinks } from "./magic-link.ts"
@@ -34,15 +35,9 @@ export async function seedResources() {
 
 export const accessTokenTtl = Number(env.ACCESS_TOKEN_TTL ?? 300)
 export const refreshTokenTtl = Number(env.REFRESH_TOKEN_TTL ?? 30 * 24 * 3600)
-// The database rule noov_sso_link_verifies (engine-store.ts) names both ids: a new one needs both places.
-export const ssoProvider = env.ZITADEL_ISSUER ? "zitadel" : "authentik"
-export const ssoEnabled = !!(env.ZITADEL_ISSUER || env.AUTHENTIK_ISSUER)
+export { ssoEnabled, ssoProvider }
 /** OIDC claims_supported. The provider also bounds signed `claims.userinfo` names by it; the consent page maps them. */
 export const supportedClaims = ["sub", "email", "email_verified", "name", "picture", "sid", "auth_time"]
-const ssoIssuer = env.ZITADEL_ISSUER || env.AUTHENTIK_ISSUER
-const ssoClientId = env.ZITADEL_ISSUER ? env.ZITADEL_CLIENT_ID : env.AUTHENTIK_CLIENT_ID
-const ssoClientSecret = env.ZITADEL_ISSUER ? env.ZITADEL_CLIENT_SECRET : env.AUTHENTIK_CLIENT_SECRET
-if (ssoEnabled && (!ssoClientId || !ssoClientSecret)) throw new Error("Federated login requires its provider client ID and secret")
 
 // §4.3 / §4.3a access-token claims. Machine tokens (no user) get only `nv`. Org entries are for the token's application
 // audience; the §4.5 size budget is enforced in the signer (keys.ts), which sees the final compact JWT.
@@ -190,12 +185,13 @@ const passkeys = signInLock(passkey({
 const m2mTtl = Number(env.M2M_TOKEN_TTL ?? 300)
 if (!Number.isInteger(m2mTtl) || m2mTtl < 60 || m2mTtl > 600) throw new Error("M2M_TOKEN_TTL must be an integer in [60, 600] seconds (§5)")
 
-const federation = ssoEnabled
+// The environment's connection. One saved from the console takes its place at run time (staff-connection.ts).
+const federation = environmentConnection
   ? [genericOAuth({ config: [{
       providerId: ssoProvider,
-      clientId: ssoClientId!,
-      clientSecret: ssoClientSecret!,
-      discoveryUrl: `${ssoIssuer!.replace(/\/$/, "")}/.well-known/openid-configuration`,
+      clientId: environmentConnection.clientId,
+      clientSecret: environmentConnection.clientSecret,
+      discoveryUrl: discoveryUrlOf(environmentConnection.issuer),
       scopes: ["openid", "email", "profile"],
       pkce: true,
       requireEmailVerification: true,

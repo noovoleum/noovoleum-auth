@@ -1,5 +1,6 @@
-import { useId, useState, type ReactNode } from "react"
+import { useEffect, useId, useState, type ReactNode } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { Link } from "@tanstack/react-router"
 import { Copy, Download, Fingerprint, Plus } from "lucide-react"
 import { toast } from "@/components/ui/toast"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -241,7 +242,152 @@ function TxtPanel({ c }: { c: Connection }) {
   </div>
 }
 
+// ---- the platform organization's own connection: the staff sign-in (contract/designs/staff-sso-settings.md) ----
+type Staff = { state: "connected" | "none" | "unreadable"; source?: "saved" | "environment"; providerId: string; issuer?: string; clientId?: string
+  domains: string[]; redirectUri: string; links: number; canManage: boolean }
+const STAFF_URL = "/v1/engine/sso/staff"
+/** Why a change or a test was refused: before leaving for the identity provider, or on the way back (`?staff=`). */
+const STAFF_REFUSALS: Record<string, string> = {
+  ...REFUSALS,
+  invalid_issuer: "Enter the issuer as a public address starting with https://.",
+  invalid_domain: "Enter email domains as bare names such as example.com, separated by commas.",
+  client_secret_required: "Enter the client secret. The saved one is only reused for the same server and client ID.",
+  invalid_client_secret: "That client secret can’t be used. Copy it again from your identity provider.",
+  issuer_mismatch: "That address answers for a different issuer. Copy the issuer exactly as your identity provider shows it.",
+  issuer_change_linked: "People’s accounts are linked to the current server, so the issuer can’t move to another one. The same person could be someone else there.",
+  discovery_failed: "We couldn’t reach the identity provider at that issuer. Check the address and that the server is up.",
+  discovery_incomplete: "The identity provider’s configuration is missing addresses we need for sign-in.",
+  endpoint_not_allowed: "The identity provider’s configuration points to an address that isn’t public or doesn’t use https://.",
+  staff_sso_changed: "The connection changed in the meantime. Check the current settings, then try again.",
+  staff_sso_unreadable: "The saved settings can’t be read. An operator has to reset them on the server first.",
+  forbidden: "Only a platform Owner can change this connection.",
+  not_found: "There is no connection to test yet.",
+  candidate_changed: "These settings were replaced or already used. Start again from Edit connection.",
+  expired_state: "The test took longer than 10 minutes. Start it again.",
+  invalid_state: "The answer from the identity provider didn’t match this test. Start it again.",
+  session_changed: "The test was started in another session. Start it again here.",
+  unauthorized: "Your session ended during the test. Sign in and start it again.",
+  access_denied: "The identity provider refused the sign-in.",
+  sso_refused: "The identity provider refused the sign-in.",
+  missing_code: "The identity provider sent no sign-in code.",
+  token_exchange_failed: "The identity provider didn’t accept the client ID and secret.",
+  id_token_invalid: "The identity provider’s answer couldn’t be verified: its signature, issuer, client or time is wrong.",
+  email_not_verified: "The identity provider doesn’t confirm that your email address is verified.",
+  email_mismatch: "You signed in there with a different email address. Use your own account.",
+  subject_changed: "The identity provider knows you under a different ID than before. Everyone’s links would break.",
+  subject_taken: "The identity provider’s ID for you belongs to another person here.",
+  unavailable: "Something went wrong during the test. Try again.",
+}
+const staffNotice = (code: string) => code === "saved" ? "The test sign-in worked. The new settings are in use."
+  : code === "test_ok" ? "The test sign-in worked." : `${STAFF_REFUSALS[code] ?? STAFF_REFUSALS.unavailable} The current settings are unchanged.`
+const providerName = (id: string) => id === "zitadel" ? "Zitadel" : "Authentik"
+
+function StaffForm({ staff, close, refresh }: { staff: Staff; close: () => void; refresh: () => Promise<unknown> }) {
+  const id = useId()
+  const [issuer, setIssuer] = useState(staff.issuer ?? ""), [clientId, setClientId] = useState(staff.clientId ?? "")
+  const [clientSecret, setClientSecret] = useState(""), [domains, setDomains] = useState(staff.domains.join(", "))
+  const [error, setError] = useState(""), [step, setStep] = useState<UserAction>()
+  const isNew = staff.state === "none"
+  const begin = () => {
+    setError("")
+    setStep({ title: "Test, then save", url: STAFF_URL, method: "POST",
+      description: `Next you sign in at ${providerName(staff.providerId)} with your own account. The new settings are used only if that works.`,
+      fields: { issuer: issuer.trim(), clientId: clientId.trim(), ...(clientSecret && { clientSecret }), domains: domains.split(/[\s,]+/).filter(Boolean), confirm: true },
+      back: (e) => {
+        if (e.code === "step_up_required" || !Object.hasOwn(STAFF_REFUSALS, e.code ?? "")) return false
+        setError(STAFF_REFUSALS[e.code!]!); setStep(undefined)
+        return true
+      },
+      onSuccess: (result) => { location.assign(String(result.authorizeUrl)) } })
+  }
+  const field = (name: string, label: string, value: string, set: (v: string) => void, extra: { type?: string; placeholder?: string; hint?: string } = {}) => <Field>
+    <FieldLabel htmlFor={`${id}-${name}`}>{label}</FieldLabel>
+    <Input id={`${id}-${name}`} type={extra.type ?? "text"} value={value} onChange={(e) => set(e.target.value)} placeholder={extra.placeholder}
+      autoComplete={extra.type === "password" ? "new-password" : "off"} autoCapitalize="none" spellCheck={false} maxLength={2048} />
+    {extra.hint && <p className="text-xs text-muted-foreground">{extra.hint}</p>}
+  </Field>
+  return <section aria-label={isNew ? "Set up connection" : "Edit connection"} className="rounded-lg border bg-card">
+    <h2 className="border-b px-4 py-2.5 text-sm font-semibold">{isNew ? "Set up connection" : "Edit connection"}</h2>
+    <form className="grid gap-4 p-4" onSubmit={(e) => e.preventDefault()}>
+      <div className="grid gap-4 sm:grid-cols-2">
+        {field("issuer", "Issuer", issuer, setIssuer, { placeholder: "https://idp.example.com/application/o/noovoleum/" })}
+        {field("client", "Client ID", clientId, setClientId, { placeholder: `From ${providerName(staff.providerId)}` })}
+        {field("secret", isNew ? "Client secret" : "New client secret", clientSecret, setClientSecret, { type: "password", placeholder: isNew ? "" : "Leave empty to keep", hint: "Never shown again after saving." })}
+        {field("domains", "Email domains", domains, setDomains, { placeholder: "example.com", hint: "Who sees the SSO button. Separate with commas; empty shows it to everyone." })}
+      </div>
+      {isNew && <RedirectUri uri={staff.redirectUri} />}
+      <p className="text-sm">You test the new settings with your own account first. {isNew ? "They are saved only if that sign-in works." : "The current ones stay in use until that sign-in works."}</p>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="flex flex-wrap gap-2">
+        <ConfirmButton mode="hold" label="Test, then save" disabled={!issuer.trim() || !clientId.trim() || (isNew && !clientSecret)} description="Then confirm with a code." onConfirm={begin} />
+        <Button type="button" variant="outline" onClick={close}>Cancel</Button>
+      </div>
+    </form>
+    {step && <ConfirmUserAction action={step} close={() => setStep(undefined)} refresh={refresh} />}
+  </section>
+}
+const RedirectUri = ({ uri }: { uri: string }) => <dl className="text-sm"><Fact label="Redirect URI">
+  <span className="flex min-w-0 items-center gap-2"><code className="min-w-0 text-xs [overflow-wrap:anywhere]">{uri}</code>
+  <Button type="button" variant="outline" size="sm" aria-label="Copy redirect URI" onClick={() => void copy(uri)}><Copy aria-hidden /> Copy</Button></span>
+  <span className="text-xs text-muted-foreground">Allow this address at your identity provider.</span></Fact></dl>
+
+function StaffSso({ orgId }: { orgId: string }) {
+  const me = useMe(), cache = useQueryClient()
+  // The outcome the callback redirected back with; read once, then taken out of the address.
+  const [outcome, setOutcome] = useState(() => new URLSearchParams(location.search).get("staff") ?? "")
+  useEffect(() => { if (new URLSearchParams(location.search).has("staff")) history.replaceState(history.state, "", location.pathname) }, [])
+  const [editing, setEditing] = useState(false), [busy, setBusy] = useState(false)
+  const query = useQuery({ queryKey: ["staff-sso", me.user.id], retry: false, staleTime: 0, queryFn: ({ signal }) => json<Staff>(STAFF_URL, { signal }) })
+  const refresh = () => cache.invalidateQueries({ queryKey: ["staff-sso"] })
+  const edit = () => { setOutcome(""); setEditing(true) }
+  const test = async () => {
+    setBusy(true); setOutcome("")
+    try { location.assign((await json<{ authorizeUrl: string }>(`${STAFF_URL}/test`, { method: "POST", body: "{}" })).authorizeUrl) }
+    catch (e) { setOutcome((e as Refused).code ?? "unavailable"); setBusy(false) }
+  }
+  const staff = query.data, worked = outcome === "saved" || outcome === "test_ok"
+  return <>
+    <PageHeader title="Single sign-on" description="How people with a Noovoleum email sign in." />
+    {outcome && <Alert variant={worked ? "default" : "destructive"} role={worked ? "status" : "alert"}><AlertDescription>{staffNotice(outcome)}</AlertDescription></Alert>}
+    {query.isPending ? <Skeleton className="h-56 w-full" aria-label="Loading connection" />
+      : !staff ? <div role="alert" className="flex items-center gap-3 text-sm"><span>{query.error instanceof ApiError && query.error.status === 403 ? "You don’t have permission to view this connection." : "Could not load the connection."}</span>
+        <Button variant="outline" size="sm" onClick={() => void query.refetch()}>Retry</Button></div>
+      : staff.state === "none" ? !editing && <EmptyState icon={Fingerprint} title="No single sign-on connection yet"
+        description={staff.canManage ? "Connect your identity provider so staff can sign in with it." : "Staff sign-in isn’t connected to an identity provider."}
+        action={staff.canManage ? <Button onClick={edit}><Plus aria-hidden />Set up connection</Button> : undefined} />
+      : <section aria-label={providerName(staff.providerId)} className="rounded-lg border bg-card">
+        <div className="flex flex-wrap items-start justify-between gap-2 border-b px-4 py-2.5">
+          <div><h2 className="text-sm font-semibold">{providerName(staff.providerId)}</h2><p className="text-xs text-muted-foreground">OpenID Connect{staff.source === "environment" && " · set in the server’s configuration"}</p></div>
+          {staff.state === "connected" ? <Badge variant="outline" className="border-positive/50 text-positive">Connected</Badge>
+            : <Badge variant="outline" className="border-destructive/50 text-destructive">Not working</Badge>}
+        </div>
+        {staff.state === "unreadable" ? <p className="px-4 py-3 text-sm">The saved settings can’t be read, so staff single sign-on is off. Other ways to sign in still work. An operator has to reset the connection on the server.</p>
+          : <dl className="grid gap-x-6 gap-y-3 px-4 py-3 text-sm sm:grid-cols-2">
+            <Fact label="Email domains">{staff.domains.join(", ") || "Every address"}</Fact>
+            <Fact label="Issuer"><code className="text-xs">{staff.issuer}</code></Fact>
+            <Fact label="Client ID"><code className="text-xs">{staff.clientId}</code></Fact>
+            <Fact label="Client secret">Saved, never shown</Fact>
+            <Fact label="Linked accounts">{staff.links}</Fact>
+          </dl>}
+        {staff.state === "connected" && <div className="px-4 pb-3"><RedirectUri uri={staff.redirectUri} /></div>}
+        {staff.canManage && staff.state === "connected" && !editing && <div className="flex flex-wrap gap-2 border-t px-4 py-3">
+          <Button size="sm" onClick={edit}>Edit connection</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void test()}>Test sign-in</Button>
+        </div>}
+      </section>}
+    {staff && !staff.canManage && <p className="text-sm text-muted-foreground">{me.platformOwner
+      ? <>This organization isn’t allowed to change its connection yet. Turn on “manage” for sso, in the auth app, under <Link to="/orgs/$orgId/ceiling" params={{ orgId }} className="underline underline-offset-4">Allowed permissions</Link>.</>
+      : "Only a platform Owner can change this connection."}</p>}
+    {editing && staff && <StaffForm staff={staff} close={() => setEditing(false)} refresh={refresh} />}
+  </>
+}
+
+/** The platform organization's page is the staff sign-in; every other organization has its own connections. */
 export function SsoPage({ orgId }: { orgId: string }) {
+  const me = useMe()
+  return me.orgs.find((o) => o.id === orgId)?.pinned ? <StaffSso orgId={orgId} /> : <OrgSso orgId={orgId} />
+}
+function OrgSso({ orgId }: { orgId: string }) {
   const me = useMe()
   const cache = useQueryClient()
   const org = me.orgs.find((o) => o.id === orgId)

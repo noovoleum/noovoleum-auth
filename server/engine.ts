@@ -1,7 +1,7 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
 import type { SAMLConfig } from "@better-auth/sso"
-import { auth, emailFrom, sendCode, sendMail, ssoEnabled } from "./auth.ts"
+import { auth, emailFrom, sendCode, sendMail } from "./auth.ts"
 import { addressInUrl, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { ownerAddedEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
@@ -16,6 +16,8 @@ import { appOverview } from "./my-apps.ts"
 import { SSO_DOMAINS_KEY, normalizeSsoDomains, securitySettings, writeSsoDomains } from "./settings.ts"
 import { CONNECTION_ID, OIDC_KEYS, RESERVED_PROVIDER_IDS, SAML_KEYS, beginLink, completeOidcConfig, completeSamlConfig, configHash, connectionIdentity, domainClaimable, idpLinkRefusal, linkCount, linkReturn, normalizeDomain, presentConnection, readLinkState, requestChallengeToken, samlLinkRequest, samlSigningCerts, spMetadataXml, ssoCapable, ssoReadable, strandedAccounts, verifyChallenge, verifyLinkIdToken } from "./sso.ts"
 import { socialSignIn } from "./auth.ts"
+import { staffSignInOn } from "./staff-connection.ts"
+import { prepareStaff, staffView, STAFF_MANAGE, storeStaffCandidate, testCurrentStaff } from "./staff-sso.ts"
 import { PNG } from "pngjs"
 import { z } from "zod"
 
@@ -112,7 +114,7 @@ const pinnedRole = async (c: Reader, user: string) => {
 // One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
 // POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
 // step-up token or a trusted-device cookie.
-const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage", "auth:org:manage", "sso:connection:manage", "auth:remote.elevation:request", "auth:remote.elevation:decide"]
+const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage", "auth:org:manage", "sso:connection:manage", STAFF_MANAGE, "auth:remote.elevation:request", "auth:remote.elevation:decide"]
 export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown, authorized?: (c: Reader) => Promise<boolean>) {
   const permissions = Array.isArray(required) ? required : [required]
   // The platform path (platformPermissions) or an org-scoped gate supplied by the route: a connection action's
@@ -639,6 +641,7 @@ const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((meth
   || (p[0] === "elevation-requests" && method === "POST" && (p.length === 1 || (p.length === 3 && p[2] === "approve")))
   || (p[0] === "system" && method === "POST" && p.length === 2 && p[1] === "key-rotation-requests")
   || (p[0] === "sso" && p[1] === "connections" && method === "POST" && (p.length === 2 || p.length === 3 || p.length === 4))
+  || (p[0] === "sso" && p[1] === "staff" && method === "POST" && p.length === 2)
   || (p[0] === "apps" && method === "PATCH" && p.length === 2)
   || (p[0] === "apps" && method === "POST" && (p.length === 2
     || (p.length === 3 && ["rotate-secret", "revoke-old"].includes(p[2] ?? ""))))
@@ -832,7 +835,7 @@ export async function engine(r: Request) {
           if (JSON.stringify(outside) !== JSON.stringify(expected)) throw new ManifestError(409, "setting_changed", "setting_changed", { current: outside })
           if (JSON.stringify(outside) === JSON.stringify(value)) return reply({ unchanged: true })
         }
-        if (!ssoEnabled) return err(409,"sso_disabled")
+        if (!await staffSignInOn()) return err(409,"sso_disabled")
         const verify = await stepUp(s.userId,s.id,"auth:settings:manage",b.method,b.code)
         return transaction(async (c) => {
           const before = await configured(c)
@@ -1036,6 +1039,26 @@ export async function engine(r: Request) {
             })
             return reply({ ok: true, links: removed.length })
           })
+        }
+        return err(404, "not_found")
+      }
+      if (p[0] === "sso" && p[1] === "staff") {
+        // The staff sign-in connection, on the platform organization's own page: whoever may read that page reads it, and
+        // only a platform Owner changes it (staff-sso.ts).
+        if (r.method === "GET" && p.length === 2) return readSnapshot(async (c) => {
+          const pin = await platformOrgId(c)
+          if (!pin || !await ssoReadable(c, s.userId, pin)) return err(403, "forbidden")
+          return reply(await staffView(c, s.userId))
+        })
+        const who = { userId: s.userId, sessionId: s.id }
+        if (r.method === "POST" && p.length === 2) {
+          const change = await prepareStaff(b, s.userId)
+          const verify = await stepUp(s.userId, s.id, STAFF_MANAGE, b.method, b.code)
+          return reply({ authorizeUrl: await storeStaffCandidate(change, who, verify) })
+        }
+        if (r.method === "POST" && p.length === 3 && p[2] === "test") {
+          if (Object.keys(b).length) return err(400, "invalid_request")
+          return reply({ authorizeUrl: await testCurrentStaff(who) })
         }
         return err(404, "not_found")
       }

@@ -573,7 +573,9 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
    address. A later sign-in through the IdP leaves the account's name and address its own; on the account row it
    updates the link's stored tokens. The row is offered for the configured SSO email domains, and a link that already
    exists stays listed there whatever the domains say, so it can be removed like any other provider, never as the last
-   way to sign in.
+   way to sign in. The connection to that IdP comes from the environment, or from the console when a platform Owner
+   saved one there; the saved one wins, and one that cannot be read refuses staff SSO instead of falling back
+   ([staff-sso-settings.md](designs/staff-sso-settings.md)). The provider id and the callback URL are the same for both.
 8. `GET /v1/me/apps` returns `{id, title, href}[]` for the signed-in session. It lists active registered apps with an explicit HTTPS launch URL and at least one current effective permission for the user. No match returns `[]`. The launch URL is platform-managed (`auth:app:manage`) in Registered apps, separate from the OAuth audience, callback URLs and permission manifest. Clearing the URL hides the app from the launcher without changing app access. Each destination still enforces its own access.
 9. Account self-deletion (required by UU PDP) must exist before the public self-serve launch; it is
    designed separately.
