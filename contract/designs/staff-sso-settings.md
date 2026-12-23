@@ -13,7 +13,7 @@ can take over every linked account, Owners included. Every check below fails clo
 |---|---|
 | none | the environment (`AUTHENTIK_*` / `ZITADEL_*`), or is off when that is empty |
 | readable | the saved one, on every instance, from the next request |
-| not readable (another `BETTER_AUTH_SECRET`, a damaged row) | nothing: refused with `staff_sso_unavailable`. Never the environment. Other methods keep working |
+| not readable (another encryption secret, a damaged row) | nothing: refused with `staff_sso_unavailable`. Never the environment. Other methods keep working |
 
 `staff_sso` holds at most one `active` and one `pending` row. `config` is encrypted as a whole, endpoints included, with the
 mechanism that protects signing keys. Its writes need an attributed actor, like `ssoProvider`. Email domains stay in
