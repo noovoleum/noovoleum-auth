@@ -306,7 +306,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # mapped one, never the generic 409 wording or a raw code.
             REFUSAL_TEXT = {
                 "conflict": "already has a connection", "discovery_failed": "couldn’t fetch the discovery URL",
-                "discovery_incomplete": "missing endpoints", "invalid_domain": "bare name",
+                "discovery_incomplete": "missing endpoints", "endpoint_not_allowed": "must be a public https:// address", "invalid_domain": "bare name",
                 "invalid_discovery_url": "starting with https://", "invalid_client_id": "client ID from your identity",
                 "invalid_client_secret": "never shown again", "provider_id_reserved": "reserved for another sign-in method",
                 "confirm_required": "press-and-hold button", "no_challenge": "Challenge the domain first",

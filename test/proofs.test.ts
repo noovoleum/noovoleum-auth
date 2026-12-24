@@ -13490,6 +13490,50 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
     }
   }, 120_000)
 
+  test("f sso addresses: this server contacts only public https hosts for a connection, at save and at link, and loopback only when it is on loopback itself", async () => {
+    const idp = await stubIdp(), org = await mkOrg("egress"), mgr = await mkManager(org, "egress")
+    const hop = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.redirect(idp.docUrl, 302) })
+    let answer = ""
+    const raw = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(answer, { headers: { "content-type": "application/json" } }) })
+    const body = (discoveryUrl: string) => ({ organizationId: org.id, providerId: `sso-${hex()}`, domain: `c-${hex()}.example`, discoveryUrl,
+      clientId: idp.clientId, clientSecret: idp.clientSecret, confirm: true, method: "totp", code: "000000" })
+    const save = async (discoveryUrl: string) => { const r = await engineCall(mgr.jar, "POST", "sso/connections", body(discoveryUrl)); return [r.status, r.body?.code] }
+    try {
+      for (const at of ["192.0.0.8", "198.18.0.1", "224.0.0.1", "240.0.0.1", "10.0.0.1", "169.254.169.254", "[64:ff9b::a00:1]", "[64:ff9b:1::1]", "[::ffff:0:a00:1]", "[fec0::1]", "[ff02::1]", "[2002:a00:1::]", "[::ffff:10.0.0.1]", "[::a00:1]", "[fd00::1]"])
+        expect([at, ...await save(`https://${at}/.well-known/openid-configuration`)]).toEqual([at, 400, "invalid_discovery_url"])
+      expect(await save("http://example.com/.well-known/openid-configuration")).toEqual([400, "invalid_discovery_url"])
+      expect(await save(`http://127.0.0.1:${hop.port}/x`)).toEqual([400, "discovery_failed"]) // a redirect is not followed
+      for (const [what, text] of [["null", "null"], ["array", "[]"], ["text", '"x"'], ["not JSON", "<html>"], ["2 MiB", JSON.stringify({ issuer: idp.base, pad: "x".repeat(2 * 1024 * 1024) })]] as const) {
+        answer = text
+        expect([what, ...await save(`http://127.0.0.1:${raw.port}/x`)]).toEqual([what, 400, "discovery_failed"])
+      }
+      for (const endpoint of ["authorization_endpoint", "token_endpoint", "jwks_uri", "userinfo_endpoint"]) for (const at of ["http://example.com/x", ...(endpoint === "authorization_endpoint" ? [] : ["https://10.0.0.8/x"])]) {
+        idp.resetDoc(); idp.setDoc({ [endpoint]: at })
+        expect([endpoint, at, ...await save(idp.docUrl)]).toEqual([endpoint, at, 400, "endpoint_not_allowed"])
+      }
+      idp.resetDoc()
+
+      // A connection stored before the check: linking does not call the address in it.
+      const old = await seedConnection(org.id, { config: { ...idp.currentConfig(), tokenEndpoint: "https://10.0.0.8/token" }, domain: `old-${hex()}.example`, domainVerified: true })
+      const authorize = await startLink(mgr.jar, old.providerId), back = new URL((await fetch(authorize, { redirect: "manual" })).headers.get("location")!)
+      const linked = await engineCall(mgr.jar, "GET", `sso/link/callback${back.search}`)
+      expect([linked.status, linked.location]).toEqual([302, `${ORIGIN}/account/security?sso=token_exchange_failed`])
+
+      // The stub answers only because this server is on a loopback name. The same build under a public name refuses it.
+      const port = await freePort(), publicOrigin = "https://auth.noov.test", deployed = await spawnAlt(port, { ISSUER: `${publicOrigin}/api/auth` })
+      try {
+        reqBase = `http://127.0.0.1:${port}`
+        const post = async (fields: Record<string, unknown>) => {
+          const r = await req(host, "/v1/engine/sso/connections", { method: "POST", jar: mgr.jar, headers: { ...json(0), origin: publicOrigin }, body: JSON.stringify(fields) })
+          return [r.status, (await r.json() as { code?: string }).code]
+        }
+        for (const url of [idp.docUrl, "https://127.0.0.1:1/x", "https://localhost:1/x"]) expect([url, ...await post(body(url))]).toEqual([url, 400, "invalid_discovery_url"])
+        const { discoveryUrl: _d, clientId: _c, clientSecret: _s, ...rest } = body("")
+        expect(await post({ ...rest, protocol: "saml", idpEntityId: "https://idp.example", ssoUrl: "http://127.0.0.1:1/sso", certificate: "not a certificate" })).toEqual([400, "invalid_sso_url"])
+      } finally { reqBase = BASE; await stopServer(deployed) }
+    } finally { await mgr.su.cleanup(); hop.stop(true); raw.stop(true); idp.close() }
+  }, 120_000)
+
   test("f sso create conflicts: duplicate org, domain and providerId and an unclaimable staff domain leave the rows untouched and do not consume the proof", async () => {
     const idp = await stubIdp()
     const orgA = await mkOrg("confa")

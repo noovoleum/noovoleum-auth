@@ -6,6 +6,7 @@ import { X509Certificate, createHash, createHmac, randomBytes, randomUUID, timin
 import { domainToASCII } from "node:url"
 import { createRemoteJWKSet, decodeJwt } from "jose"
 import { verifyProviderIdToken } from "@better-auth/core/oauth2"
+import { isPublicRoutableHost } from "@better-auth/core/utils/host"
 import { DEFAULT_MAX_SAML_METADATA_SIZE, deriveSAMLServiceProviderPolicy, validateSAMLTimestamp, type SAMLConfig } from "@better-auth/sso"
 import * as samlifyNs from "samlify"
 import { DOMParser } from "@xmldom/xmldom"
@@ -57,28 +58,9 @@ export const RESERVED_PROVIDER_IDS = (configured: string[]) => [
   "credential", "passkey", "google", "microsoft", "authentik", "zitadel", ...configured,
 ]
 
-/** Runtime egress guard: resolved metadata/discovery targets must be globally routable. Loopback stays usable outside
- *  production for the local stub IdP (same rule as entryPointUrl's http allowance). */
-export function isPrivateIp(addr: string): boolean {
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(addr)
-  if (v4) {
-    const a = Number(v4[1]), b = Number(v4[2])
-    return a === 10 || a === 127 || a === 0 || (a === 100 && b >= 64 && b <= 127)
-      || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)
-  }
-  const low = addr.toLowerCase()
-  if (low === "::" || low === "::1") return true
-  const mapped = /^(?:::ffff:|::)(?:(\d+\.\d+\.\d+\.\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(low)
-  if (mapped) {
-    if (mapped[1]) return isPrivateIp(mapped[1])
-    const hi = parseInt(mapped[2]!, 16), lo = parseInt(mapped[3]!, 16)
-    return isPrivateIp(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`)
-  }
-  const first = /^([0-9a-f]{1,4}):/.exec(low)
-  if (!first) return false
-  const n = parseInt(first[1]!, 16)
-  return (n & 0xfe00) === 0xfc00 || (n & 0xffc0) === 0xfe80
-}
+/** Loopback targets are for a local stub IdP, so only a server that is itself on a loopback name may use them. Told from
+ *  our own address, not NODE_ENV: `bun build` replaces that with a constant, which left loopback open in every image. */
+const localServer = /^(localhost|.+\.localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(origin).hostname)
 const isLoopbackIp = (addr: string) => addr.startsWith("127.") || addr === "::1"
 /** Resolve once and refuse non-global addresses before a server-side fetch. ponytail: resolve-then-refuse, not
  *  address-pinned; a DNS rebind between lookup and connect is out of scope. */
@@ -88,13 +70,15 @@ async function fetchTargetAllowed(raw: string): Promise<"ok" | "blocked" | "unre
   let addresses: { address: string }[]
   try { addresses = await lookup(host, { all: true }) } catch { return "unresolved" }
   if (!addresses.length) return "unresolved"
-  const loopback = process.env.NODE_ENV !== "production"
   for (const { address } of addresses)
-    if (!(isLoopbackIp(address) ? loopback : !isPrivateIp(address))) return "blocked"
+    if (!(isLoopbackIp(address) ? localServer : isPublicRoutableHost(address))) return "blocked"
   return "ok"
 }
+/** Whether this server may call an address that an organization's administrator, or their identity provider, gave us. */
+export const mayContact = async (url: unknown) => entryPointUrl(url) && await fetchTargetAllowed(url) === "ok"
+export const PROVIDER_JSON_MAX = 1024 * 1024
 /** Read a body stream up to `limit` bytes, cancelling it as soon as the next chunk would exceed the cap. */
-async function readCapped(stream: ReadableStream<Uint8Array> | null, limit: number):
+export async function readCapped(stream: ReadableStream<Uint8Array> | null, limit: number):
   Promise<{ ok: true; text: string } | { ok: false; reason: "too_large" | "read_error" }> {
   if (!stream) return { ok: true, text: "" }
   const reader = stream.getReader()
@@ -127,15 +111,18 @@ export async function completeOidcConfig(input: {
   discoveryUrl: unknown; clientId: unknown; clientSecret: unknown; pkce?: unknown
 }): Promise<{ ok: true; config: CompleteOidcConfig } | { ok: false; code: string }> {
   const { discoveryUrl, clientId, clientSecret } = input
-  if (typeof discoveryUrl !== "string" || !/^https?:\/\/[^\s]+$/.test(discoveryUrl)) return { ok: false, code: "invalid_discovery_url" }
+  if (!entryPointUrl(discoveryUrl)) return { ok: false, code: "invalid_discovery_url" }
   if (typeof clientId !== "string" || !clientId) return { ok: false, code: "invalid_client_id" }
   if (typeof clientSecret !== "string" || !clientSecret) return { ok: false, code: "invalid_client_secret" }
   if (await fetchTargetAllowed(discoveryUrl) === "blocked") return { ok: false, code: "invalid_discovery_url" }
   let doc: Record<string, unknown>
   try {
-    const res = await fetch(discoveryUrl, { signal: AbortSignal.timeout(10_000) })
-    if (!res.ok) return { ok: false, code: "discovery_failed" }
-    doc = await res.json() as Record<string, unknown>
+    // A followed redirect would skip the address check above.
+    const res = await fetch(discoveryUrl, { redirect: "error", signal: AbortSignal.timeout(10_000) })
+    const read = res.ok ? await readCapped(res.body, PROVIDER_JSON_MAX) : undefined
+    const value: unknown = read?.ok ? JSON.parse(read.text) : undefined
+    if (!value || typeof value !== "object" || Array.isArray(value)) return { ok: false, code: "discovery_failed" }
+    doc = value as Record<string, unknown>
   } catch { return { ok: false, code: "discovery_failed" } }
   const pick = (...keys: string[]) => keys.map((k) => doc[k]).find((v) => typeof v === "string" && v) as string | undefined
   const issuer = pick("issuer")
@@ -144,6 +131,9 @@ export async function completeOidcConfig(input: {
   const jwksEndpoint = pick("jwks_uri")
   const userInfoEndpoint = pick("userinfo_endpoint")
   if (!issuer || !authorizationEndpoint || !tokenEndpoint || !jwksEndpoint) return { ok: false, code: "discovery_incomplete" }
+  // The document names what this server calls later, with the client secret. Other hosts are fine (Google uses several).
+  if (!entryPointUrl(authorizationEndpoint)) return { ok: false, code: "endpoint_not_allowed" }
+  for (const url of [tokenEndpoint, jwksEndpoint, userInfoEndpoint]) if (url && !await mayContact(url)) return { ok: false, code: "endpoint_not_allowed" }
   // §5: what discovery found is what gets stored — the endpoints, the discovery URL and the issuer as published.
   const config: CompleteOidcConfig = {
     issuer, discoveryEndpoint: discoveryUrl, authorizationEndpoint, tokenEndpoint, jwksEndpoint,
@@ -305,14 +295,14 @@ const spTuple = (cfg: SAMLConfig) => {
     }
   } catch { return fallback }
 }
-/** Loopback http metadata/sign-in URLs stay a non-production convenience; anything else must be https. */
+/** Loopback http metadata/sign-in URLs are for a server on a loopback name; anything else must be https. */
 const entryPointUrl = (v: unknown): v is string => {
   if (typeof v !== "string") return false
   let u: URL
   try { u = new URL(v) } catch { return false }
   if (u.username || u.password) return false
   if (u.protocol === "https:") return true
-  return process.env.NODE_ENV !== "production" && u.protocol === "http:"
+  return localServer && u.protocol === "http:"
     && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)
 }
 const spAcsUrl = (cfg: SAMLConfig) => spTuple(cfg).acsUrls[0] ?? null

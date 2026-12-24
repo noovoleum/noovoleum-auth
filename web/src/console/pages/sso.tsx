@@ -48,6 +48,7 @@ const REFUSALS: Record<string, string> = {
   confirm_required: "Use the press-and-hold button to confirm, then try again.",
   step_up_required: "This needs a fresh code from your authenticator app or email. Try again.",
   invalid_request: "The request was incomplete. Check every field and try again.",
+  endpoint_not_allowed: "The discovery document names an address we can’t use. Every endpoint must be a public https:// address.",
   invalid_discovery_url: "Enter the discovery URL starting with https://.",
   invalid_client_id: "Enter the client ID from your identity provider.",
   invalid_client_secret: "Enter the client secret from your identity provider. It is never shown again, so enter it each time you save.",

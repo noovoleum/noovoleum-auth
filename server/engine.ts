@@ -15,7 +15,7 @@ import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
 import { SSO_DOMAINS_KEY, normalizeSsoDomains, securitySettings, writeSsoDomains } from "./settings.ts"
-import { CONNECTION_ID, OIDC_KEYS, RESERVED_PROVIDER_IDS, SAML_KEYS, beginLink, completeOidcConfig, completeSamlConfig, configHash, connectionIdentity, domainClaimable, idpLinkRefusal, linkCount, linkReturn, normalizeDomain, presentConnection, readLinkState, requestChallengeToken, samlLinkRequest, samlSigningCerts, spMetadataXml, ssoCapable, ssoReadable, strandedAccounts, verifyChallenge, verifyLinkIdToken } from "./sso.ts"
+import { CONNECTION_ID, OIDC_KEYS, RESERVED_PROVIDER_IDS, SAML_KEYS, beginLink, completeOidcConfig, completeSamlConfig, configHash, connectionIdentity, domainClaimable, idpLinkRefusal, linkCount, linkReturn, mayContact, PROVIDER_JSON_MAX, readCapped, normalizeDomain, presentConnection, readLinkState, requestChallengeToken, samlLinkRequest, samlSigningCerts, spMetadataXml, ssoCapable, ssoReadable, strandedAccounts, verifyChallenge, verifyLinkIdToken } from "./sso.ts"
 import { socialSignIn } from "./auth.ts"
 import { PNG } from "pngjs"
 import { z } from "zod"
@@ -1230,6 +1230,8 @@ export async function engine(r: Request) {
             || typeof clientSecret !== "string" || !clientSecret || typeof expectedIssuer !== "string" || !expectedIssuer
             || typeof jwksEndpoint !== "string" || !jwksEndpoint) return linkReturn("sso_provider_changed")
           // §3: code exchange (form POST, PKCE verifier, same redirect_uri as the authorization; JSON or form answer).
+          // Checked again here: the row can be older than the check at save, and a name can point elsewhere by now.
+          if (!await mayContact(tokenEndpoint) || !await mayContact(jwksEndpoint)) return linkReturn("token_exchange_failed")
           let tokens: Record<string, unknown> | null = null
           try {
             const res = await fetch(tokenEndpoint, {
@@ -1242,8 +1244,9 @@ export async function engine(r: Request) {
               }),
               signal: AbortSignal.timeout(10_000),
             })
-            if (res.ok) {
-              const text = await res.text()
+            const read = res.ok ? await readCapped(res.body, PROVIDER_JSON_MAX) : undefined
+            if (read?.ok) {
+              const text = read.text
               let body: unknown
               try { body = JSON.parse(text) } catch { body = Object.fromEntries(new URLSearchParams(text)) }
               if (body && typeof body === "object" && !Array.isArray(body)) tokens = body as Record<string, unknown>
