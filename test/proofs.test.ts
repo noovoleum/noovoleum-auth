@@ -4240,11 +4240,11 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       Buffer.from(jwk.x, "base64url"), Buffer.from([0x22, 0x58, 0x20]), Buffer.from(jwk.y, "base64url")])
     await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,$2,$3,$4,$5,'singleDevice',false,now())`,
       [randomUUID(), cose.toString("base64"), userId, id, counter])
-    const answer = (challenge: string, { verified = true, from = ORIGIN, count = 0 } = {}) => {
+    const answer = (challenge: string, { verified = true, from = ORIGIN, count = 0, rp = new URL(ISSUER).hostname, forged = false } = {}) => {
       const clientData = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge, origin: from, crossOrigin: false }))
       const counted = Buffer.alloc(4); counted.writeUInt32BE(count)
-      const authData = Buffer.concat([createHash("sha256").update(new URL(ISSUER).hostname).digest(), Buffer.from([verified ? 0x05 : 0x01]), counted])
-      const signature = signDer("sha256", Buffer.concat([authData, createHash("sha256").update(clientData).digest()]), { key: privateKey, dsaEncoding: "der" })
+      const authData = Buffer.concat([createHash("sha256").update(rp).digest(), Buffer.from([verified ? 0x05 : 0x01]), counted])
+      const signature = signDer("sha256", forged ? randomBytes(69) : Buffer.concat([authData, createHash("sha256").update(clientData).digest()]), { key: privateKey, dsaEncoding: "der" })
       return { id, rawId: id, type: "public-key", clientExtensionResults: {},
         response: { clientDataJSON: clientData.toString("base64url"), authenticatorData: authData.toString("base64url"), signature: signature.toString("base64url") } }
     }
@@ -4253,6 +4253,34 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
   const askPasskey = (who: Jar = jar, origin = ORIGIN) => req(A_HOST, "/v1/step-up/passkey", { method: "POST", jar: who, headers: { origin } })
   const challengeFor = async (who: Jar = jar) => (await (await askPasskey(who)).json() as { challenge: string }).challenge
   const dropPasskeys = () => qa(`delete from passkey where "userId"=any($1::text[])`, [[operatorId, secondId, codelessId]])
+
+  /** The same request twice, each past its check before either can spend the proof. The held fence stops both checks; the
+   *  table lock queued behind them lets both finish first and keeps both spends waiting (row locks are not a queue). */
+  const atOnce = async (send: () => Promise<Response>) => {
+    const fence = await db.connect(), gate = await db.connect()
+    let both: Promise<Response>[] = [], turn: Promise<unknown> | undefined
+    try {
+      await fence.query("begin")
+      await fence.query(`select revision from acl_revision where one for update`)
+      const { rows: [{ pid }] } = await fence.query("select pg_backend_pid() pid")
+      both = [send(), send()]
+      for (const p of both) void p.catch(() => {})
+      for (let n = 0; (await q(`select 1 from pg_stat_activity where datname=current_database() and wait_event_type='Lock' and query like 'select revision from acl_revision%'`)).length < 2; n++) {
+        if (n > 2000) throw new Error("the two requests never waited together")
+        await Bun.sleep(5)
+      }
+      turn = gate.query("begin; lock table acl_revision in exclusive mode; commit")
+      void turn.catch(() => {})
+      await blockedBy(pid, "begin; lock table acl_revision%")
+      await fence.query("rollback")
+      return await Promise.all(both.map((p) => p.then(outcome)))
+    } finally {
+      await fence.query("rollback").catch(() => {})
+      fence.release()
+      await Promise.allSettled([...both, turn])
+      gate.release()
+    }
+  }
 
   test("a passkey confirms exactly one action: this session's challenge, user verification, the account's own key", async () => {
     try {
@@ -4303,11 +4331,22 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
   test("one passkey answer sent twice at once confirms exactly one action", async () => {
     try {
       const key = await softPasskey(operatorId), code = key.answer(await challengeFor())
-      const both = await Promise.all([1, 2].map(() => suspend({ suspended: true, method: "passkey", code }).then(outcome)))
-      expect(both.map(([status]) => status).sort()).toEqual([200, 403])
-      // Refused where its challenge is checked, or where it is spent, whichever the other request reached first.
-      expect(["step_up_passkey_failed", "step_up_required"]).toContain(both.find(([status]) => status === 403)![1])
+      const both = await atOnce(() => suspend({ suspended: true, method: "passkey", code }))
+      expect(both.sort(([a], [b]) => a - b)).toEqual([[200, undefined], [403, "step_up_required"]]) // refused where it is spent
       expect([await banned(), (await q(`select 1 from verification where identifier=$1`, [`noov:step-up-passkey:${operatorId}:${sid}`])).length]).toEqual([true, 0])
+    } finally { await dropPasskeys() }
+  })
+
+  test("a wrong signature or another RP ID confirms nothing, and five wrong answers stop every way to confirm", async () => {
+    try {
+      const key = await softPasskey(operatorId), challenge = await challengeFor()
+      const confirm = (code: unknown, method = "passkey") => suspend({ suspended: true, method, code }).then(outcome)
+      await send()
+      expect(await confirm(key.answer(challenge, { rp: "elsewhere.test" }))).toEqual([403, "step_up_passkey_failed"])
+      for (let n = 0; n < 4; n++) expect(await confirm(key.answer(challenge, { forged: true }))).toEqual([403, "step_up_passkey_failed"])
+      expect(await confirm(key.answer(challenge))).toEqual([429, "step_up_rate_limit"])
+      expect(await confirm(codeIn(), "email")).toEqual([429, "step_up_rate_limit"])
+      expect(await banned()).toBe(false)
     } finally { await dropPasskeys() }
   })
 
@@ -4316,8 +4355,8 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       const key = await softPasskey(operatorId)
       let live = ""
       for (let n = 0; n < 10; n++) live = await challengeFor()
-      expect(await outcome(await askPasskey())).toEqual([429, "step_up_rate_limit"])
-      expect(await outcome(await askPasskey(await signIn(A_HOST, operator)))).toEqual([429, "step_up_rate_limit"]) // the account's limit, not the session's
+      expect(await outcome(await askPasskey())).toEqual([429, "step_up_passkey_limit"])
+      expect(await outcome(await askPasskey(await signIn(A_HOST, operator)))).toEqual([429, "step_up_passkey_limit"]) // the account's limit, not the session's
       expect((await suspend({ suspended: true, method: "passkey", code: key.answer(live) })).status).toBe(200)
     } finally { await dropPasskeys() }
   })
@@ -4341,8 +4380,8 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       expect(await outcome(await register(who, proof))).toEqual([403, "step_up_required"]) // spent
       const key = await softPasskey(codelessId)
       const answer = { method: "passkey", code: key.answer(await challengeFor(who)) }
-      const both = await Promise.all([register(who, answer), register(who, answer)]) // at once: still good once
-      expect(both.map((r) => r.status).sort()).toEqual([200, 403])
+      const both = await atOnce(() => register(who, answer)) // still good once
+      expect(both.sort(([a], [b]) => a - b)).toEqual([[200, undefined], [403, "step_up_required"]])
       expect(await outcome(await register(who, answer))).toEqual([403, "step_up_passkey_failed"])
     } finally { await dropPasskeys() }
   })
@@ -12397,6 +12436,25 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
     })
     expect(rows.map((r) => r.type)).toEqual(["audit.organization.update"])
     expect(rows[0]!.data).toMatchObject({ table: "organization", operation: "update", row_id: org.id })
+  }, 30_000)
+
+  test("a passkey counter that moves first does not lend its audit id to the action's event", async () => {
+    const org = await newOrg("counter"), userId = await cli("user", `f7r-counter-${tag}@noov.test`, "F7 Counter"), id = `f7r-${tag}`
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'none',$2,$1,1,'singleDevice',false,now())`, [id, userId])
+    try {
+      const rows = await added("sql.passkey-counter", () => forOrg(org.id), async () => {
+        const c = await db.connect()
+        try {
+          await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+          await c.query(`update passkey set counter=2 where id=$1`, [id])
+          await c.query(`update organization set name=name||'!' where id=$1`, [org.id])
+          await c.query(`select public.noov_stage(jsonb_build_object('k','semantic','t','org.updated','s',$1::text,'p','[]'::jsonb,'d',jsonb_build_object('org_id',$2::text)))`, [`org:${org.id}`, org.id])
+          await c.query("commit")
+        } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+      })
+      expectOne(rows, "org.updated", { org_id: org.id })
+      expect(await q(`select tbl from audit_event where id=$1`, [rows[0]!.data.audit_event_id])).toEqual([{ tbl: "organization" }])
+    } finally { await qa(`delete from passkey where id=$1`, [id]) }
   }, 30_000)
 
   test("org role create and update (roleGuard runs on pool before the write): one row each", async () => {

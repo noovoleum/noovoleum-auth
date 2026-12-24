@@ -148,7 +148,8 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     verification, that the key is the account's own, and that a key which counts its uses has moved forward. A passkey
     sign-in, or its challenge, is never a step-up. Tries share the same per-user limit as codes.
   - Adding a passkey (Account security) takes a step-up of its own, because a passkey can then confirm critical actions: a
-    session alone cannot add one. `/api/auth/passkey/generate-register-options` takes the confirmation in an
+    session alone cannot add one. A passkey added before this rule existed confirms actions too, so check those with their
+    owners when upgrading. `/api/auth/passkey/generate-register-options` takes the confirmation in an
     `x-auth-confirm` header (`{method, code}` as JSON). Any account can ask for its code with `purpose: "passkey"`. An
     account with no passkey, no authenticator and no emailed codes sets up an authenticator first.
     `GET /v1/me` carries an optional `passkey` boolean: true when the account has one.

@@ -59,6 +59,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.add_init_script("""window.passkeyPrompt = 'ok'
                     PublicKeyCredential.parseRequestOptionsFromJSON = (o) => o
                     navigator.credentials.get = ({ publicKey, signal }) => new Promise((yes, no) => {
+                        window.passkeyAsked = true
                         signal?.addEventListener('abort', () => { window.passkeyAborted = true; no(new DOMException('', 'AbortError')) })
                         if (window.passkeyPrompt === 'ok') yes({ toJSON: () => ({ id: 'key-1', challenge: publicKey.challenge }) })
                         if (window.passkeyPrompt === 'no') no(new DOMException('', 'NotAllowedError'))
@@ -177,9 +178,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(confirm.get_by_role("alert").filter(has_text="No passkey was used. Try again, or use another way.")).to_be_visible()
                 shot("step-up-passkey-dismissed")
                 # Choosing another way withdraws a prompt that is still open, and there is a way back.
-                page.evaluate("window.passkeyPrompt = 'wait'")
+                page.evaluate("window.passkeyPrompt = 'wait'; window.passkeyAsked = false")
                 use.click()
                 expect(confirm.get_by_text("Follow the prompt from your browser or device.")).to_be_visible()
+                page.wait_for_function("window.passkeyAsked")  # the text also shows while the challenge is still on its way
                 confirm.get_by_role("button", name="Use authenticator OTP instead", exact=True).click()
                 expect(confirm.get_by_label("Authenticator code", exact=True)).to_be_focused()
                 assert page.evaluate("window.passkeyAborted") is True

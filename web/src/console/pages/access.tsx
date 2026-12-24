@@ -286,8 +286,10 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
     finally { if (prompt.current === mine) setWorking(false) }
   }
   const send = async () => {
+    const mine = prompt.current = new AbortController() // the send itself is not cancelled; its late answer changes nothing here
     setWorking(true); setError("")
-    try { await mail.send() } catch (e) { setError(e instanceof Error ? e.message : "Could not send the code.") } finally { setWorking(false) }
+    try { await mail.send() } catch (e) { if (!mine.signal.aborted) setError(e instanceof Error ? e.message : "Could not send the code.") }
+    finally { if (prompt.current === mine) setWorking(false) }
   }
   if (!way) return <div className="space-y-4">
     <p className="text-sm">This needs a passkey, an authenticator code or an emailed code, and none is available for your account.</p>

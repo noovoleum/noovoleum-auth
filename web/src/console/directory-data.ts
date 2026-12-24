@@ -28,6 +28,7 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "step_up_replayed") throw fail("That authenticator code was already used. Wait for the next one.")
     if (code === "step_up_passkey_failed") throw fail("That passkey didn’t confirm this. Try again, or use another way.")
     if (code === "step_up_passkey_unavailable") throw fail("This account has no passkey to use. Use another way.")
+    if (code === "step_up_passkey_limit") throw fail("Too many passkey requests. Try again in a minute.")
     if (code === "SESSION_NOT_FRESH") throw fail("Sign in again first. This needs a sign-in from the last 24 hours.")
     if (code === "step_up_email_unavailable") throw fail("Email codes aren’t available here. Use your authenticator app.")
     // The 30 s wait may belong to an earlier dialog or page, which showed no countdown.

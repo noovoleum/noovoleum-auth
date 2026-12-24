@@ -229,7 +229,7 @@ async function passkeyChallenge(r: Request) {
   return asActor({ actor: `user:${userId}`, userId, op: "step-up.passkey" }, () => transaction(async (c) => {
     const { rows } = await c.query<{ id: string; transports: string | null }>(`select "credentialID" id,transports from passkey where "userId"=$1 order by "createdAt",id`, [userId])
     if (!rows.length) return err(404,"step_up_passkey_unavailable")
-    if (!await tick(c, `noov:step-up-challenge:${userId}`, 10, "1 minute")) return err(429,"step_up_rate_limit")
+    if (!await tick(c, `noov:step-up-challenge:${userId}`, 10, "1 minute")) return err(429,"step_up_passkey_limit")
     await c.query(`delete from verification where identifier=$1`, [identifier])
     await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '2 minutes',now(),now())`, [randomUUID(), identifier, challenge])
     return reply({ challenge, rpId: passkeyRp.id, timeout: 120_000, userVerification: "required",
@@ -446,15 +446,15 @@ async function staffChange(c: Reader, actor: string, id: string, roles: string[]
   if (n.after >= 2 && n.both && [...added, ...removed].some((r) => r === "platform_owner" || r === "platform_security")) return err(409,"separation_of_duties")
   return { pin, target, role, current, changed: added.length + removed.length > 0, ownerAdded: added.includes("platform_owner") }
 }
-/** CONSOLE §1: adding an owner, directly or by an approved request, raises an external alert to every owner after commit.
+/** CONSOLE §1: adding an owner, directly or by an approved request, raises an external alert to every owner. Reads who is
+ *  told, and about whom, in the transaction that adds the owner, so a later change cannot shorten it; call the result after commit.
  *  ponytail: fire-and-forget like sign-in codes; a pod stopping mid-send drops it, the audit row stays. */
-function alertOwners(pin: string, addedId: string, actor: string) {
-  if (!emailFrom) return console.error("Owner alert skipped: no email sender configured")
-  void readSnapshot(async (c) => (await c.query<{email: string; name: string; added: boolean; actor: boolean}>(`select u.email,u.name,u.id=$2 added,u.id=$3 actor
-      from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and 'platform_owner'=any(string_to_array(m.role,','))`,[pin,addedId,actor])).rows)
-    .then((owners) => { const added = owners.find((o) => o.added), by = owners.find((o) => o.actor)
-      for (const o of owners) void sendMail(o.email, () => ownerAddedEmail(added?.name ?? "", added?.email ?? "", by?.name ?? "")) })
-    .catch(() => console.error("Owner alert failed"))
+async function ownerAlert(c: Reader, pin: string, addedId: string, actor: string) {
+  if (!emailFrom) return () => console.error("Owner alert skipped: no email sender configured")
+  const { rows: owners } = await c.query<{email: string; name: string; added: boolean; actor: boolean}>(`select u.email,u.name,u.id=$2 added,u.id=$3 actor
+      from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and 'platform_owner'=any(string_to_array(m.role,','))`,[pin,addedId,actor])
+  const added = owners.find((o) => o.added), by = owners.find((o) => o.actor)
+  return () => { for (const o of owners) void sendMail(o.email, () => ownerAddedEmail(added?.name ?? "", added?.email ?? "", by?.name ?? "")) }
 }
 /** §6 step 3: the F2b usability predicate plus platform ownership, one row per user. */
 const isUsableOwner = async (c: Reader, userId: string) => !!(await c.query(
@@ -1650,7 +1650,7 @@ export async function engine(r: Request) {
         // State refusals also come first (read-only), so the console can return to the form before asking for a code.
         await readSnapshot((c) => staffChange(c,actor,id,next))
         const verify = await stepUp(actor,s.id,"auth:platform.staff:manage",b.method,b.code)
-        const change = await transaction(async (c) => {
+        const alert = await transaction(async (c) => {
           await verify(c)
           const change = await staffChange(c,actor,id,next)
           if (change.changed) {
@@ -1664,9 +1664,9 @@ export async function engine(r: Request) {
             // CONSOLE §1 through the F2a invariant: the owner quorum is checked after the write and before commit.
             await assertPlatformOwners(c)
           }
-          return change
+          return change.ownerAdded ? ownerAlert(c, change.pin, id, actor) : undefined
         })
-        if (change.ownerAdded) alertOwners(change.pin, id, actor)
+        alert?.()
         return reply({ok:true})
       }
       if (p[0] === "elevation-requests" && p.length === 1 && r.method === "GET") return readSnapshot(async (c) => {
@@ -1706,7 +1706,7 @@ export async function engine(r: Request) {
           await elevationDecideCheck(c, actor, row)
         })
         const verify = await stepUp(actor, s.id, ELEVATION_DECIDE, b.method, b.code)
-        const applied = await transaction(async (c) => {
+        const alert = await transaction(async (c) => {
           await verify(c)
           const row = (await c.query<ElevationRequestRow>(`select * from elevation_request where id=$1 for update`, [id])).rows[0]
           if (!row) return err(404, "not_found")
@@ -1733,9 +1733,9 @@ export async function engine(r: Request) {
             { requestId: row.id, orgId: change.pin, userId: row.subject_id, roles: requested, previousRoles: change.current })
           // CONSOLE §1 through the F2a invariant: the owner quorum is checked after the write and before commit.
           await assertPlatformOwners(c)
-          return { change, subject: row.subject_id }
+          return change.ownerAdded ? ownerAlert(c, change.pin, row.subject_id, actor) : undefined
         })
-        if (applied.change.ownerAdded) alertOwners(applied.change.pin, applied.subject, actor)
+        alert?.()
         return reply({ ok: true })
       }
       if (p[0] === "elevation-requests" && p.length === 3 && p[2] === "deny" && r.method === "POST") {
