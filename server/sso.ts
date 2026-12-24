@@ -4,6 +4,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { lookup, resolveTxt } from "node:dns/promises"
 import { X509Certificate, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
+import { setTimeout as sleep } from "node:timers/promises"
 import { domainToASCII } from "node:url"
 import { createRemoteJWKSet, customFetch, decodeJwt } from "jose"
 import { verifyProviderIdToken } from "@better-auth/core/oauth2"
@@ -66,13 +67,14 @@ const isLoopbackIp = (addr: string) => addr.startsWith("127.") || addr === "::1"
 /** What the address itself says, before any lookup: safe to tell the administrator who typed it. */
 const publicName = (url: string) => { const host = new URL(url).hostname; return isPublicRoutableHost(host) || localServer && isLoopbackHost(host) }
 /** Whether this server may call an address that an organization's administrator, or their identity provider, gave us. A name
- *  that does not resolve and one that resolves inside our network get the same answer. ponytail: resolve-then-refuse, not
- *  address-pinned; a DNS rebind between lookup and connect is out of scope. */
+ *  that does not resolve, one that takes over five seconds and one that resolves inside our network get the same answer.
+ *  ponytail: resolve-then-refuse, not address-pinned; a DNS rebind between lookup and connect is out of scope. */
 async function mayContact(url: unknown): Promise<boolean> {
   if (!entryPointUrl(url) || !publicName(url)) return false
-  const addresses = await lookup(new URL(url).hostname.replace(/^\[|\]$/g, ""), { all: true }).catch(() => [])
+  const addresses = await Promise.race([lookup(new URL(url).hostname.replace(/^\[|\]$/g, ""), { all: true }).catch(() => []), sleep(5_000, [], { ref: false })])
   return addresses.length > 0 && addresses.every(({ address }) => isLoopbackIp(address) ? localServer : isPublicRoutableHost(address))
 }
+const mayContactAll = async (urls: unknown[]) => (await Promise.all(urls.map(mayContact))).every(Boolean)
 const PROVIDER_JSON_MAX = 1024 * 1024
 /** Read a body stream up to `limit` bytes, cancelling it as soon as the next chunk would exceed the cap. */
 async function readCapped(stream: ReadableStream<Uint8Array> | null, limit: number):
@@ -102,8 +104,8 @@ export async function providerFetch(input: unknown, init: RequestInit = {}, max 
   const failed = (status = 502) => new Response(null, { status })
   try {
     const url = String(input)
-    if (!await mayContact(url)) return failed()
     const signal = AbortSignal.any([AbortSignal.timeout(10_000), ...(init.signal ? [init.signal] : [])])
+    if (!await mayContact(url)) return failed()
     const res = await nodeFetch(url, { ...init, redirect: "manual", signal })
     const read = await readCapped(res.body, max)
     return read.ok ? new Response(read.text || null, { status: res.status, headers: res.headers }) : failed(read.reason === "too_large" ? 413 : 502)
@@ -130,9 +132,9 @@ export async function connectionSignIn(path: string, run: () => Promise<Response
     return new Response(null, { status: res.status, headers })
   }
   const body = await res.clone().json().catch(() => null) as { url?: unknown; code?: unknown } | null
-  // A SAML answer has no redirect_uri: this server contacts nobody for it.
-  const back = res.ok && typeof body?.url === "string" ? new URL(body.url).searchParams.get("redirect_uri") : null
-  const refused = res.ok ? back !== null && !await usable(back.split("/sso/callback/")[1])
+  // The plugin always sets an OIDC redirect_uri to our callback. A SAML address can carry one of its own, and we contact nobody for it.
+  const back = res.ok && typeof body?.url === "string" ? new URL(body.url).searchParams.get("redirect_uri")?.split("/sso/callback/")[1] : undefined
+  const refused = res.ok ? back !== undefined && !await usable(back)
     : /^(discovery_|oidc_endpoint_|issuer_mismatch|unsupported_token_)/.test(String(body?.code))
   return refused ? Response.json({ code: "sso_unavailable", message: "Your organization’s sign-in can’t be used right now. Sign in another way, or tell your administrator." },
     { status: 400, headers: { "cache-control": "no-store" } }) : res
@@ -141,8 +143,7 @@ export async function connectionSignIn(path: string, run: () => Promise<Response
 async function usable(providerId: string | undefined): Promise<boolean> {
   const row = (await pool.query<{ oidcConfig: string | null }>(`select "oidcConfig" from "ssoProvider" where "providerId"=$1`, [providerId])).rows[0]
   const cfg = JSON.parse(row?.oidcConfig ?? "{}") as Partial<CompleteOidcConfig>
-  for (const url of [cfg.tokenEndpoint, cfg.jwksEndpoint, ...(cfg.userInfoEndpoint ? [cfg.userInfoEndpoint] : [])]) if (!await mayContact(url)) return false
-  return true
+  return mayContactAll([cfg.tokenEndpoint, cfg.jwksEndpoint, ...(cfg.userInfoEndpoint ? [cfg.userInfoEndpoint] : [])])
 }
 
 /** §5: a connection stores a complete, validated OIDC configuration — nothing is discovered at sign-in while links
@@ -177,7 +178,7 @@ export async function completeOidcConfig(input: {
   if (!issuer || !authorizationEndpoint || !tokenEndpoint || !jwksEndpoint) return { ok: false, code: "discovery_incomplete" }
   // The document names what this server calls later, with the client secret. Other hosts are fine (Google uses several).
   if (!entryPointUrl(authorizationEndpoint)) return { ok: false, code: "endpoint_not_allowed" }
-  for (const url of [tokenEndpoint, jwksEndpoint, userInfoEndpoint]) if (url && !await mayContact(url)) return { ok: false, code: "endpoint_not_allowed" }
+  if (!await mayContactAll([tokenEndpoint, jwksEndpoint, userInfoEndpoint].filter(Boolean))) return { ok: false, code: "endpoint_not_allowed" }
   // §5: what discovery found is what gets stored — the endpoints, the discovery URL and the issuer as published.
   const config: CompleteOidcConfig = {
     issuer, discoveryEndpoint: discoveryUrl, authorizationEndpoint, tokenEndpoint, jwksEndpoint,
