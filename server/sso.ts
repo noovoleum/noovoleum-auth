@@ -68,7 +68,8 @@ const isLoopbackIp = (addr: string) => addr.startsWith("127.") || addr === "::1"
 const publicName = (url: string) => { const host = new URL(url).hostname; return isPublicRoutableHost(host) || localServer && isLoopbackHost(host) }
 /** Whether this server may call an address that an organization's administrator, or their identity provider, gave us. A name
  *  that does not resolve, one that takes over five seconds and one that resolves inside our network get the same answer.
- *  ponytail: resolve-then-refuse, not address-pinned; a DNS rebind between lookup and connect is out of scope. */
+ *  ponytail: resolve-then-refuse, not address-pinned, so a name can change before the connection. Pin it with an undici Agent whose
+ *  `connect.lookup` is this check. */
 async function mayContact(url: unknown): Promise<boolean> {
   if (!entryPointUrl(url) || !publicName(url)) return false
   const addresses = await Promise.race([lookup(new URL(url).hostname.replace(/^\[|\]$/g, ""), { all: true }).catch(() => []), sleep(5_000, [], { ref: false })])
@@ -118,11 +119,12 @@ const connectionScope = new AsyncLocalStorage<true>()
 globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) =>
   connectionScope.getStore() ? providerFetch(input, init) : nodeFetch(input, init)) as typeof fetch
 export const CONNECTION_SIGN_IN = /^\/api\/auth\/(sign-in\/sso\/?|sso\/callback(\/.*)?)$/
-/** Run the plugin's sign-in or callback. A connection with an address we may not call stops before the callback: from there on
- *  the plugin tells a name inside our network from one that does not exist, by its code and by whether it asks for a token.
- *  Its refusals name the host and the address it resolved to, so a redirect keeps only the code. */
-export async function connectionSignIn(path: string, run: () => Promise<Response>): Promise<Response> {
-  if (!path.includes("/sign-in/") && !await usable(path.split("/sso/callback/")[1]))
+/** Run the plugin's sign-in or callback. A callback with a code for a connection that is not `usable` stops here; without a code,
+ *  or with the provider's own refusal, the plugin contacts nobody and returns it to where the sign-in began. The plugin's refusals
+ *  name the host and the address it resolved to, so a redirect keeps only the code. */
+export async function connectionSignIn(url: URL, run: () => Promise<Response>): Promise<Response> {
+  const { code, error } = Object.fromEntries(url.searchParams) // a repeated parameter is a 400 in the plugin
+  if (!url.pathname.includes("/sign-in/") && code && !error && !await usable(url.pathname.split("/sso/callback/")[1]))
     return new Response(null, { status: 302, headers: { location: `${origin}/sign-in?error=invalid_provider`, "cache-control": "no-store" } })
   const res = await connectionScope.run(true, run)
   const to = res.headers.get("location")
@@ -139,9 +141,11 @@ export async function connectionSignIn(path: string, run: () => Promise<Response
   return refused ? Response.json({ code: "sso_unavailable", message: "Your organization’s sign-in can’t be used right now. Sign in another way, or tell your administrator." },
     { status: 400, headers: { "cache-control": "no-store" } }) : res
 }
-/** Whether every address this server calls for an OIDC connection may be called now. */
+/** Whether an OIDC connection is verified and every address this server calls for it may be called now. Past this the plugin
+ *  tells a name inside our network from one that does not exist, by its code and by whether it asks for a token. How long a
+ *  refused start of sign-in takes still differs a little between the two. */
 async function usable(providerId: string | undefined): Promise<boolean> {
-  const row = (await pool.query<{ oidcConfig: string | null }>(`select "oidcConfig" from "ssoProvider" where "providerId"=$1`, [providerId])).rows[0]
+  const row = (await pool.query<{ oidcConfig: string | null }>(`select "oidcConfig" from "ssoProvider" where "providerId"=$1 and "domainVerified" is true`, [providerId])).rows[0]
   const cfg = JSON.parse(row?.oidcConfig ?? "{}") as Partial<CompleteOidcConfig>
   return mayContactAll([cfg.tokenEndpoint, cfg.jwksEndpoint, ...(cfg.userInfoEndpoint ? [cfg.userInfoEndpoint] : [])])
 }

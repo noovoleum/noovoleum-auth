@@ -375,7 +375,7 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
       const actor: Actor = { actor: uid ? `user:${uid}` : "", op, userId: uid, enrollmentSession }
       try {
         return await asActor(actor, async () => {
-          const response = CONNECTION_SIGN_IN.test(url.pathname) ? await connectionSignIn(url.pathname, () => auth.handler(web)) : await auth.handler(web)
+          const response = CONNECTION_SIGN_IN.test(url.pathname) ? await connectionSignIn(url, () => auth.handler(web)) : await auth.handler(web)
           // The organization plugin answers some last-owner writes before SQL, and reports the deferred invariant after SQL.
           // Both are the same domain conflict outwardly; keep the provider's raw database detail out of the response either way.
           if (web.method === "POST" && /^\/api\/auth\/organization\/(remove-member|update-member-role|leave)$/.test(url.pathname) && [400, 500].includes(response.status)) {

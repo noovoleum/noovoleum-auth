@@ -13595,6 +13595,14 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
         idp.oversize("/jwks")
         expect(await link()).toBe("id_token_invalid")
         idp.oversize("")
+
+        // The provider's own refusal still reaches the page that began the sign-in; a code for an unverified connection stops here.
+        const jar: Jar = {}, start = await readResp(await authPost("/sign-in/sso", { providerId: old.providerId, callbackURL: "/account/security", errorCallbackURL: "/sign-in" }, jar))
+        await store({ tokenEndpoint: "https://10.0.0.8/token" })
+        const callback = async (id: string, query: string) => (await req(host, `/api/auth/sso/callback/${id}?${query}`, { jar })).headers.get("location")!.replace(ORIGIN, "")
+        expect(await callback(old.providerId, `error=access_denied&state=${new URL(start.body.url).searchParams.get("state")}`)).toBe("/sign-in?error=access_denied")
+        const pending = await seedConnection((await mkOrg("egressu")).id, { config: idp.currentConfig(), domain: `new-${hex()}.example`, domainVerified: false })
+        expect(await callback(pending.providerId, "code=x&state=x")).toBe("/sign-in?error=invalid_provider")
       } finally { reqBase = BASE; await stopServer(near) }
 
       // The stub answers only because this server is on a loopback name. The same build under a public name refuses it.
