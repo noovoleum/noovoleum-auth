@@ -100,7 +100,8 @@ export function AccessRequests({ children }: { children: ReactNode }) {
   const items = query.data?.items ?? []
   const pending = items.filter((row) => row.status === "pending").sort((a, b) => a.decision_deadline.localeCompare(b.decision_deadline) || a.id.localeCompare(b.id))
   const history = items.filter((row) => row.status !== "pending")
-  const refresh = () => cache.invalidateQueries({ queryKey: ["elevation-requests"] })
+  // An approval changes the list of admins between the two tables as well.
+  const refresh = () => Promise.all([["elevation-requests"], ["staff"]].map((queryKey) => cache.invalidateQueries({ queryKey })))
   const refusal = (e: Error & { code?: string }) => {
     const code = e.code ?? ""
     if (code === "step_up_required") return false

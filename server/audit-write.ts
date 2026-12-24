@@ -133,9 +133,8 @@ const subjectFields: Partial<Record<AuditEvent, readonly (keyof typeof piiFields
 /** Storage allowlist, including nested shapes. No arbitrary JSON reaches the durable evidence. */
 function prepareAudit(what: string, input: unknown, legacy = false) {
   const known = Object.hasOwn(fields, what)
-  if (!known && !legacy && process.env.NODE_ENV !== "production") throw new Error("Unknown audit event")
   const source = object(input) ? input : {}
-  // A production typo leaves an honest, payload-free receipt rather than leaking a caller-controlled action or detail.
+  // The type checker catches a typo. A name that gets past it leaves an honest, payload-free receipt rather than leaking a caller-controlled action or detail.
   const pii = directPii(legacy ? source : Object.fromEntries((known ? subjectFields[what as AuditEvent] ?? [] : []).map((key) => [key, source[key]])))
   const detail = Object.fromEntries(Object.entries(known ? fields[what as AuditEvent] : { orgId: id, userId: id }).flatMap(([key, check]) => {
     const value = source[key]

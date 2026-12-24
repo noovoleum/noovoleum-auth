@@ -8,6 +8,7 @@ import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX } from "../shared/grants.ts"
 import { cleanRedirect, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { changelog } from "./changelog.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
 import { insertKeyRotationRequest, listKeyRotationRequests } from "./key-rotation-requests.ts"
 import type { ElevationRequestRow } from "./elevation-requests.ts"
@@ -16,7 +17,7 @@ import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
 import { SSO_DOMAINS_KEY, normalizeSsoDomains, securitySettings, writeSsoDomains } from "./settings.ts"
-import { CONNECTION_ID, OIDC_KEYS, RESERVED_PROVIDER_IDS, SAML_KEYS, beginLink, completeOidcConfig, completeSamlConfig, configHash, connectionIdentity, domainClaimable, idpLinkRefusal, linkCount, linkReturn, normalizeDomain, presentConnection, readLinkState, requestChallengeToken, samlLinkRequest, samlSigningCerts, spMetadataXml, ssoCapable, ssoReadable, strandedAccounts, verifyChallenge, verifyLinkIdToken } from "./sso.ts"
+import { CONNECTION_ID, OIDC_KEYS, RESERVED_PROVIDER_IDS, SAML_KEYS, beginLink, completeOidcConfig, completeSamlConfig, configHash, connectionIdentity, domainClaimable, idpLinkRefusal, linkCount, linkReturn, entryPointUrl, normalizeDomain, providerFetch, presentConnection, readLinkState, requestChallengeToken, samlLinkRequest, samlSigningCerts, spMetadataXml, ssoCapable, ssoReadable, strandedAccounts, verifyChallenge, verifyLinkIdToken } from "./sso.ts"
 import { socialSignIn } from "./auth.ts"
 import { PNG } from "pngjs"
 import { z } from "zod"
@@ -585,6 +586,104 @@ export async function provisionApp(c: Reader,user: string,app: string,b: Record<
 }
 export const provisionAppFromCLI = (user: string,app: string,b: Record<string,any>) => transaction((c)=>provisionApp(c,user,app,b))
 
+// Console actions that more than one caller runs. Each takes the caller's open transaction or snapshot and returns the
+// body, not a Response. The caller checks the shape of any ID it passes, and for listApps, readApp and readOrg also the
+// permission.
+const listApps = async (c: Reader) => {
+  const rows = (await c.query(`select ${appFields} from ${appJoin} order by a.app`)).rows
+  const items = []
+  for (const row of rows) items.push(await withRegistryDiff(c, row))
+  return { items }
+}
+const readApp = async (c: Reader, app: string) =>
+  ({ ...(await withRegistryDiff(c,(await c.query(`select ${appFields} from ${appJoin} where a.app=$1`,[app])).rows[0])), agent_clients: await agentClients(c,app) })
+const ORG_FIELDS = `id,name,slug,kind,status,deleted_at,"parentId" parent_id`
+const readOrg = async (c: Reader, id: string) => {
+  const item = (await c.query(`select ${ORG_FIELDS} from organization where id=$1`,[id])).rows[0]
+  if (!item) return err(404,"not_found")
+  const members = (await c.query(`select u.id,u.name,u.email,m.id member_id,m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 order by u.name,u.id limit 101`,[id])).rows
+  const roles = (await c.query(`select role from "organizationRole" where "organizationId"=$1 order by role limit 101`,[id])).rows
+  return { ...item, pinned: id===await platformOrgId(c), eligible: (await chains([id],c)).get(id)?.eligible ?? false,
+    members: members.slice(0,100), more_members: members.length>100, roles: roles.slice(0,100).map((r) => r.role) }
+}
+const addMember = async (c: Reader, actor: string, org: string, b: Record<string,any>) => {
+  if (Object.keys(b).some((k) => !["email","role"].includes(k)) || typeof b.email !== "string" || b.email.length > 254 || /[\u0000-\u001f\u007f]/.test(b.email)) return err(400,"invalid_request")
+  const email = b.email.trim().toLowerCase()
+  if (!MEMBER_EMAIL.test(email)) return err(400,"invalid_request")
+  const requestedRole = memberRoleName(b.role)
+  const operator = await platformCapability(actor,"auth:org:manage",c)
+  const tenant = await tenantAdmin(actor,org,c)
+  if (!operator && !tenant) return err(403,"forbidden")
+  // The platform org takes plain members here, for app access by template; platform roles go through /staff.
+  if (org === await platformOrgId(c) && requestedRole !== "member") return err(403,"forbidden")
+  if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
+  const role = await assignableMemberRole(c,org,requestedRole)
+  const target = (await c.query<{id: string}>(`select id from "user" where lower(email)=$1`,[email])).rows[0]
+  if (!target) return err(404,"user_not_found")
+  if ((await c.query(`select 1 from member where "organizationId"=$1 and "userId"=$2`,[org,target.id])).rowCount) return err(409,"member_exists")
+  const member = randomUUID()
+  await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`,[member,org,target.id,role])
+  await auditMember(c,actor,"member.add",{ orgId:org, userId:target.id, role })
+  return { id: member }
+}
+const changeMemberRoles = async (c: Reader, actor: string, org: string, member: string, b: Record<string,any>) => {
+  const names = (v: unknown): string[] => v === undefined ? [] : Array.isArray(v) && v.length <= 64 && v.every((x) => typeof x === "string" && MEMBER_ROLE.test(x)) ? [...new Set(v as string[])] : err(400,"invalid_role")
+  const add = names(b.add), remove = names(b.remove)
+  if (Object.keys(b).some((k) => !["add","remove"].includes(k)) || !(add.length + remove.length) || add.some((x) => remove.includes(x))) return err(400,"invalid_request")
+  const pinned = org === await platformOrgId(c)
+  const operator = await platformCapability(actor,"auth:org:manage",c)
+  const tenant = !pinned && await tenantAdmin(actor,org,c)
+  if (!operator && !tenant) return err(403,"forbidden")
+  if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
+  // The roster is locked and the actor is read from it: two owners removing each other at once leave one. Nobody changes
+  // their own role and only an owner changes an owner, so the last one always stays.
+  const rows = (await c.query<{id: string; userId: string; role: string}>(`select id,"userId",role from member where "organizationId"=$1 order by id for update`,[org])).rows
+  const target = rows.find((row) => row.id === member)
+  if (!target) return err(404,"not_found")
+  if (pinned) {
+    if ((await c.query(`select id from acl_template where org_id=$1 and id=any($2)`,[org,add])).rowCount !== add.length) return err(400,"invalid_role")
+    await changeAppRoles(c,actor,org,member,add,remove)
+    return { ok:true }
+  }
+  const held = roleTokens(target.role), isOwner = (role: string | undefined) => roleTokens(role ?? "").includes("owner")
+  if (hasStaffRole(target.role) || target.userId === actor) return err(403,"protected_member")
+  // Only an owner makes an owner, or changes one.
+  if ((isOwner(target.role) || add.includes("owner")) && !(tenant && isOwner(rows.find((row) => row.userId === actor)?.role))) return err(403,"protected_member")
+  const custom = add.filter((x) => !["owner","admin","member"].includes(x))
+  if (custom.some(reservedMemberRole) || (await c.query(`select distinct role from "organizationRole" where "organizationId"=$1 and role=any($2)`,[org,custom])).rowCount !== custom.length) return err(400,"invalid_role")
+  const next = [...held.filter((x) => !remove.includes(x)), ...add.filter((x) => !held.includes(x))]
+  const role = next.join(",") || "member"
+  // Someone already above the limit can still have roles taken away, a few at a time.
+  if (next.length > 50 && next.length >= held.length) return err(400,"too_many_roles")
+  if (role !== target.role) {
+    await c.query(`update member set role=$2 where id=$1`,[member,role])
+    await auditMember(c,actor,"member.role",{ orgId:org, userId:target.userId, previousRole:target.role, role })
+  }
+  return { ok:true }
+}
+const APP_ROLE_ID = /^[a-z][a-z0-9_-]{0,47}$/
+const listAppRoles = async (c: Reader, actor: string, org: string) => {
+  await policyAdmin(actor,org,c)
+  return {items:(await c.query(`select id,name,permissions,version,array(select member_id from acl_attachment a where a.org_id=t.org_id and a.template_id=t.id order by member_id) members from acl_template t where org_id=$1 order by id`,[org])).rows}
+}
+const saveAppRole = async (c: Reader, actor: string, org: string, id: string, b: Record<string,any>) => {
+  await policyAdmin(actor,org,c)
+  if (!APP_ROLE_ID.test(id)) return err(400,"invalid_template")
+  if (!Array.isArray(b.permissions) || b.permissions.length>TEMPLATE_MAX || !b.permissions.every((p: unknown) => typeof p === "string" && p.length<=128 && PERM.test(p) && !/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p))
+    || typeof b.name !== "string" || !b.name.length || b.name.length>128 || !Number.isSafeInteger(b.version) || b.version<1) return err(400,"invalid_template")
+  if (org === await platformOrgId(c) && !(b.permissions as string[]).every(platformOrgGrantable)) return err(400,"invalid_template")
+  const ancestry = (await chains([org],c)).get(org)!
+  const apps = [...new Set((b.permissions as string[]).map((p) => p.split(":")[0]!))]
+  const allowed = new Set((await Promise.all(apps.map((app) => pathCeiling(ancestry.path,app,c)))).flat())
+  if (!b.permissions.every((p: string) => allowed.has(p))) return err(403,"outside_ceiling")
+  const old = (await c.query(`select version from acl_template where org_id=$1 and id=$2`,[org,id])).rows[0]
+  if (old && old.version !== b.version-1) return err(409,"template_version")
+  if (!old && b.version !== 1) return err(409,"template_version")
+  await c.query(`insert into acl_template values($1,$2,$3,$4,$5) on conflict(org_id,id) do update set name=excluded.name,permissions=excluded.permissions,version=excluded.version`,[org,id,b.name,JSON.stringify([...new Set(b.permissions)].sort()),b.version])
+  await writeAudit(c,`user:${actor}`,old ? "role.update" : "role.create",{ orgId:org, role:`template_${id}`, permission:permissionsByResource([...new Set(b.permissions as string[])].sort()) })
+  return { id,version:b.version }
+}
+
 async function consumer(r: Request, parts: string[], u: URL) {
   // R-pr84 B1: the forward runs before engine's empty-segment guard (the route checker pins that prologue), so the
   // machine routes apply #66's refusal themselves, first, before any token check: `authorization/` or `changes/` is 404.
@@ -871,6 +970,7 @@ export async function engine(r: Request) {
             checked_at,
             keys,
             rotation_requests,
+            changelog,
           })
         })
       }
@@ -1142,9 +1242,8 @@ export async function engine(r: Request) {
           try { parsed = JSON.parse(row.oidcConfig) } catch { return err(409, "sso_provider_changed") }
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return err(409, "sso_provider_changed")
           const cfg = parsed as Record<string, unknown>
-          if (typeof cfg.authorizationEndpoint !== "string" || typeof cfg.clientId !== "string") return err(409, "sso_provider_changed")
-          let authorize: URL
-          try { authorize = new URL(cfg.authorizationEndpoint) } catch { return err(409, "sso_provider_changed") }
+          if (!entryPointUrl(cfg.authorizationEndpoint) || typeof cfg.clientId !== "string") return err(409, "sso_provider_changed")
+          const authorize = new URL(cfg.authorizationEndpoint)
           const link = beginLink(secret, { providerId, rowId: row.id, userId: s.userId, sessionId: s.id, cfgHash: configHash(row.oidcConfig) })
           authorize.searchParams.set("response_type", "code")
           authorize.searchParams.set("client_id", cfg.clientId)
@@ -1188,25 +1287,22 @@ export async function engine(r: Request) {
             || typeof clientSecret !== "string" || !clientSecret || typeof expectedIssuer !== "string" || !expectedIssuer
             || typeof jwksEndpoint !== "string" || !jwksEndpoint) return linkReturn("sso_provider_changed")
           // §3: code exchange (form POST, PKCE verifier, same redirect_uri as the authorization; JSON or form answer).
+          // The address is checked again: the row can be older than the check at save, and a name can point elsewhere by now.
           let tokens: Record<string, unknown> | null = null
-          try {
-            const res = await fetch(tokenEndpoint, {
-              method: "POST",
-              redirect: "error", // F9: a 307/308 from the token endpoint would resend the secret, code and verifier elsewhere.
-              headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-              body: new URLSearchParams({
-                grant_type: "authorization_code", code, redirect_uri: LINK_CALLBACK, client_id: clientId,
-                client_secret: clientSecret, code_verifier: linkVerifier,
-              }),
-              signal: AbortSignal.timeout(10_000),
-            })
-            if (res.ok) {
-              const text = await res.text()
-              let body: unknown
-              try { body = JSON.parse(text) } catch { body = Object.fromEntries(new URLSearchParams(text)) }
-              if (body && typeof body === "object" && !Array.isArray(body)) tokens = body as Record<string, unknown>
-            }
-          } catch { tokens = null }
+          const res = await providerFetch(tokenEndpoint, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+            body: new URLSearchParams({
+              grant_type: "authorization_code", code, redirect_uri: LINK_CALLBACK, client_id: clientId,
+              client_secret: clientSecret, code_verifier: linkVerifier,
+            }),
+          })
+          if (res.ok) {
+            const text = await res.text()
+            let body: unknown
+            try { body = JSON.parse(text) } catch { body = Object.fromEntries(new URLSearchParams(text)) }
+            if (body && typeof body === "object" && !Array.isArray(body)) tokens = body as Record<string, unknown>
+          }
           if (!tokens) return linkReturn("token_exchange_failed")
           if (typeof tokens.id_token !== "string" || !tokens.id_token) return linkReturn("id_token_invalid")
           // §3: signature, issuer, audience, expiry and nonce are verified against the stored JWKS and config before any
@@ -1254,12 +1350,7 @@ export async function engine(r: Request) {
       if (p[0] === "apps") {
         if (!await platform(s.userId, pool,r.method==="GET")) return err(403, "forbidden")
         const app = p[1]
-        if (!app && r.method === "GET") return readSnapshot(async (c) => {
-          const rows = (await c.query(`select ${appFields} from ${appJoin} order by a.app`)).rows
-          const items = []
-          for (const row of rows) items.push(await withRegistryDiff(c, row))
-          return reply({ items })
-        })
+        if (!app && r.method === "GET") return readSnapshot(async (c) => reply(await listApps(c)))
         if (!app || !APP.test(app) || ["auth","system","platform"].includes(app)) return err(400, "invalid_app")
         if (p[2] === "pull" && p.length === 3 && r.method === "POST") {
           if (Object.keys(b).length) return err(400,"invalid_request")
@@ -1413,7 +1504,7 @@ export async function engine(r: Request) {
             return reply(await provisionApp(c,s.userId,app,b),201)
           }
           if (!a) return err(404,"not_found")
-          if (r.method === "GET" && !p[2]) return reply({ ...(await withRegistryDiff(c,(await c.query(`select ${appFields} from ${appJoin} where a.app=$1`,[app])).rows[0])), agent_clients: await agentClients(c,app) })
+          if (r.method === "GET" && !p[2]) return reply(await readApp(c,app))
           if (r.method === "POST" && p.length === 3 && ["rotate-secret","revoke-old"].includes(p[2]!)) {
             const row = (await c.query(`select "clientSecret" secret from "oauthClient" where "clientId"=$1 for update`,[a.client_id])).rows[0]
             const current = row.secret.split(" ")[0]
@@ -1731,7 +1822,7 @@ export async function engine(r: Request) {
           const q = (u.searchParams.get("q") ?? "").trim().slice(0,100), after = u.searchParams.get("after") ?? ""
           if (after && !ID.test(after)) return err(400,"invalid_cursor")
           const fields = isUser ? `id,name,email,${usernameOf('"user".id')} username,deleted_at,(coalesce(banned,false) and ("banExpires" is null or "banExpires">now())) suspended`
-            : `id,name,slug,kind,status,deleted_at,"parentId" parent_id`
+            : ORG_FIELDS
           const table = isUser ? `"user"` : `organization`
           const deleted = u.searchParams.get("deleted")
           if (deleted !== null && deleted !== "true") return err(400,"invalid_filter")
@@ -1741,20 +1832,17 @@ export async function engine(r: Request) {
               (strpos(lower(name),lower($2))>0 or strpos(lower(${search}),lower($2))>0) order by id limit 51`,[after,q])).rows
             return reply({ items: rows.slice(0,50), next: rows.length>50 ? rows[49]!.id : null })
           }
-          const item = (await c.query(`select ${fields} from ${table} where id=$1`,[await recordId(c, isUser ? "users" : "orgs", id)])).rows[0]
+          const found = await recordId(c, isUser ? "users" : "orgs", id)
+          if (!found) return err(404,"not_found")
+          if (!isUser) return reply(await readOrg(c,found))
+          const item = (await c.query(`select ${fields} from ${table} where id=$1`,[found])).rows[0]
           if (!item) return err(404,"not_found")
-          if (isUser) {
-            const memberships = (await c.query(`select o.id,o.name,m.role from member m join organization o on o.id=m."organizationId" where m."userId"=$1 order by o.name,o.id limit 101`,[item.id])).rows
-            const sessions = await platformCapability(s.userId,"auth:session:read",c) ? (await c.query(`select id,"createdAt" created_at,"expiresAt" expires_at from session where "userId"=$1 and "expiresAt">now() order by "expiresAt" desc limit 50`,[item.id])).rows : null
-            const staffRole = (await pinnedRole(c,item.id))?.role ?? ""
-            const protected_user = item.id===actor || hasStaffRole(staffRole)
-            return reply({ ...item, protected_user, developer: roleTokens(staffRole).some((role)=>role==="platform_developer"),
-              developer_editable: item.id!==actor && !item.suspended && !hasOwnerRole(staffRole), memberships: memberships.slice(0,100), more_memberships: memberships.length>100, apps: await appOverview(item.id,c), sessions })
-          }
-          const members = (await c.query(`select u.id,u.name,u.email,m.id member_id,m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 order by u.name,u.id limit 101`,[item.id])).rows
-          const roles = (await c.query(`select role from "organizationRole" where "organizationId"=$1 order by role limit 101`,[item.id])).rows
-          return reply({ ...item, pinned: item.id===await platformOrgId(c), eligible: (await chains([item.id],c)).get(item.id)?.eligible ?? false,
-            members: members.slice(0,100), more_members: members.length>100, roles: roles.slice(0,100).map((r) => r.role) })
+          const memberships = (await c.query(`select o.id,o.name,m.role from member m join organization o on o.id=m."organizationId" where m."userId"=$1 order by o.name,o.id limit 101`,[item.id])).rows
+          const sessions = await platformCapability(s.userId,"auth:session:read",c) ? (await c.query(`select id,"createdAt" created_at,"expiresAt" expires_at from session where "userId"=$1 and "expiresAt">now() order by "expiresAt" desc limit 50`,[item.id])).rows : null
+          const staffRole = (await pinnedRole(c,item.id))?.role ?? ""
+          const protected_user = item.id===actor || hasStaffRole(staffRole)
+          return reply({ ...item, protected_user, developer: roleTokens(staffRole).some((role)=>role==="platform_developer"),
+            developer_editable: item.id!==actor && !item.suspended && !hasOwnerRole(staffRole), memberships: memberships.slice(0,100), more_memberships: memberships.length>100, apps: await appOverview(item.id,c), sessions })
         })
         if (isUser && !id && r.method === "POST") {
           if (Object.keys(b).some((k) => !["email","name","method","code"].includes(k))) return err(400,"invalid_request")
@@ -1827,24 +1915,7 @@ export async function engine(r: Request) {
       if (p[0] === "orgs" && p[2] === "members" && p.length === 3 && r.method === "POST") return transaction(async (c) => {
         const org = p[1]
         if (!org || !ID.test(org)) return err(400,"invalid_id")
-        if (Object.keys(b).some((k) => !["email","role"].includes(k)) || typeof b.email !== "string" || b.email.length > 254 || /[\u0000-\u001f\u007f]/.test(b.email)) return err(400,"invalid_request")
-        const email = b.email.trim().toLowerCase()
-        if (!MEMBER_EMAIL.test(email)) return err(400,"invalid_request")
-        const requestedRole = memberRoleName(b.role)
-        const operator = await platformCapability(s.userId,"auth:org:manage",c)
-        const tenant = await tenantAdmin(s.userId,org,c)
-        if (!operator && !tenant) return err(403,"forbidden")
-        // The platform org takes plain members here, for app access by template; platform roles go through /staff.
-        if (org === await platformOrgId(c) && requestedRole !== "member") return err(403,"forbidden")
-        if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
-        const role = await assignableMemberRole(c,org,requestedRole)
-        const target = (await c.query<{id: string}>(`select id from "user" where lower(email)=$1`,[email])).rows[0]
-        if (!target) return err(404,"user_not_found")
-        if ((await c.query(`select 1 from member where "organizationId"=$1 and "userId"=$2`,[org,target.id])).rowCount) return err(409,"member_exists")
-        const member = randomUUID()
-        await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`,[member,org,target.id,role])
-        await auditMember(c,s.userId,"member.add",{ orgId:org, userId:target.id, role })
-        return reply({ id: member },201)
+        return reply(await addMember(c,s.userId,org,b),201)
       })
       if (p[0] === "orgs" && p[2] === "members" && p.length === 4 && (r.method === "PATCH" || r.method === "DELETE")) return transaction(async (c) => {
         const [,org,,member] = p
@@ -1884,45 +1955,13 @@ export async function engine(r: Request) {
       if (p[0] === "orgs" && p[2] === "members" && p.length === 5 && p[4] === "roles" && r.method === "PATCH") return transaction(async (c) => {
         const [,org,,member] = p
         if (!org || !member || !ID.test(org) || !ID.test(member)) return err(400,"invalid_id")
-        const names = (v: unknown): string[] => v === undefined ? [] : Array.isArray(v) && v.length <= 64 && v.every((x) => typeof x === "string" && MEMBER_ROLE.test(x)) ? [...new Set(v as string[])] : err(400,"invalid_role")
-        const add = names(b.add), remove = names(b.remove)
-        if (Object.keys(b).some((k) => !["add","remove"].includes(k)) || !(add.length + remove.length) || add.some((x) => remove.includes(x))) return err(400,"invalid_request")
-        const pinned = org === await platformOrgId(c)
-        const operator = await platformCapability(s.userId,"auth:org:manage",c)
-        const tenant = !pinned && await tenantAdmin(s.userId,org,c)
-        if (!operator && !tenant) return err(403,"forbidden")
-        if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
-        // The roster is locked and the actor is read from it: two owners removing each other at once leave one. Nobody changes
-        // their own role and only an owner changes an owner, so the last one always stays.
-        const rows = (await c.query<{id: string; userId: string; role: string}>(`select id,"userId",role from member where "organizationId"=$1 order by id for update`,[org])).rows
-        const target = rows.find((row) => row.id === member)
-        if (!target) return err(404,"not_found")
-        if (pinned) {
-          if ((await c.query(`select id from acl_template where org_id=$1 and id=any($2)`,[org,add])).rowCount !== add.length) return err(400,"invalid_role")
-          await changeAppRoles(c,s.userId,org,member,add,remove)
-          return reply({ ok:true })
-        }
-        const held = roleTokens(target.role), isOwner = (role: string | undefined) => roleTokens(role ?? "").includes("owner")
-        if (hasStaffRole(target.role) || target.userId === s.userId) return err(403,"protected_member")
-        // Only an owner makes an owner, or changes one.
-        if ((isOwner(target.role) || add.includes("owner")) && !(tenant && isOwner(rows.find((row) => row.userId === s.userId)?.role))) return err(403,"protected_member")
-        const custom = add.filter((x) => !["owner","admin","member"].includes(x))
-        if (custom.some(reservedMemberRole) || (await c.query(`select distinct role from "organizationRole" where "organizationId"=$1 and role=any($2)`,[org,custom])).rowCount !== custom.length) return err(400,"invalid_role")
-        const next = [...held.filter((x) => !remove.includes(x)), ...add.filter((x) => !held.includes(x))]
-        const role = next.join(",") || "member"
-        // Someone already above the limit can still have roles taken away, a few at a time.
-        if (next.length > 50 && next.length >= held.length) return err(400,"too_many_roles")
-        if (role !== target.role) {
-          await c.query(`update member set role=$2 where id=$1`,[member,role])
-          await auditMember(c,s.userId,"member.role",{ orgId:org, userId:target.userId, previousRole:target.role, role })
-        }
-        return reply({ ok:true })
+        return reply(await changeMemberRoles(c,s.userId,org,member,b))
       })
       if (p[0] === "orgs" && ID.test(p[1] ?? "") && p[2] === "templates") return transaction(async (c) => {
         const org = p[1]!, id = p[3]
+        if (r.method === "GET" && !id) return reply(await listAppRoles(c,s.userId,org))
         await policyAdmin(s.userId,org,c)
-        if (r.method === "GET" && !id) return reply({items:(await c.query(`select id,name,permissions,version,array(select member_id from acl_attachment a where a.org_id=t.org_id and a.template_id=t.id order by member_id) members from acl_template t where org_id=$1 order by id`,[org])).rows})
-        if (!id || !/^[a-z][a-z0-9_-]{0,47}$/.test(id)) return err(400,"invalid_template")
+        if (!id || !APP_ROLE_ID.test(id)) return err(400,"invalid_template")
         if (p[4] === "members" && ID.test(p[5] ?? "")) {
           const member = p[5]!
           if (!(await c.query(`select 1 from member where id=$1 and "organizationId"=$2`,[member,org])).rowCount) return err(404,"not_found")
@@ -1934,19 +1973,7 @@ export async function engine(r: Request) {
         if (r.method === "GET") return reply({items:(await c.query(`select member_id from acl_attachment where org_id=$1 and template_id=$2 order by member_id`,[org,id])).rows})
         if (r.method === "DELETE") { await c.query(`delete from acl_template where org_id=$1 and id=$2`,[org,id]); return reply({ ok:true }) }
         if (r.method !== "PUT") return err(404,"not_found")
-        if (!Array.isArray(b.permissions) || b.permissions.length>TEMPLATE_MAX || !b.permissions.every((p: unknown) => typeof p === "string" && p.length<=128 && PERM.test(p) && !/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p))
-          || typeof b.name !== "string" || !b.name.length || b.name.length>128 || !Number.isSafeInteger(b.version) || b.version<1) return err(400,"invalid_template")
-        if (org === await platformOrgId(c) && !(b.permissions as string[]).every(platformOrgGrantable)) return err(400,"invalid_template")
-        const ancestry = (await chains([org],c)).get(org)!
-        const apps = [...new Set((b.permissions as string[]).map((p) => p.split(":")[0]!))]
-        const allowed = new Set((await Promise.all(apps.map((app) => pathCeiling(ancestry.path,app,c)))).flat())
-        if (!b.permissions.every((p: string) => allowed.has(p))) return err(403,"outside_ceiling")
-        const old = (await c.query(`select version from acl_template where org_id=$1 and id=$2`,[org,id])).rows[0]
-        if (old && old.version !== b.version-1) return err(409,"template_version")
-        if (!old && b.version !== 1) return err(409,"template_version")
-        await c.query(`insert into acl_template values($1,$2,$3,$4,$5) on conflict(org_id,id) do update set name=excluded.name,permissions=excluded.permissions,version=excluded.version`,[org,id,b.name,JSON.stringify([...new Set(b.permissions)].sort()),b.version])
-        await writeAudit(c,`user:${s.userId}`,old ? "role.update" : "role.create",{ orgId:org, role:`template_${id}`, permission:permissionsByResource([...new Set(b.permissions as string[])].sort()) })
-        return reply({ id,version:b.version })
+        return reply(await saveAppRole(c,s.userId,org,id,b))
       })
       return err(404,"not_found")
     }))

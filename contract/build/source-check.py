@@ -106,10 +106,19 @@ def check_workflows(ci, dev, prod):
     assert 'id-token: write' in dev
     assert 'ACTIONS_ID_TOKEN_REQUEST_TOKEN' in prod and 'ACTIONS_ID_TOKEN_REQUEST_URL' in prod
     assert 'aws sts assume-role-with-web-identity' in prod
+    # AWS keys handed to later steps are masked first, or every release prints them. Production keeps them in one step.
+    mask = """          jq -er '.Credentials | .AccessKeyId, .SecretAccessKey, .SessionToken | "::add-mask::\\(.)"' <<<"$CREDS"\n"""
+    assumed = dev.split('aws sts assume-role-with-web-identity')[1:]
+    assert len(assumed) == 2 and all(mask in s and s.index(mask) < s.index('>> "$GITHUB_ENV"') for s in assumed)
+    assert 'GITHUB_ENV' not in prod and 'GITHUB_OUTPUT' not in prod
     assert 'branches: [main]' in dev
     assert 'branches: [main]' not in ci and '  workflow_dispatch:' in ci  # manual re-fire for stalled pull_request delivery (2026-12-17 incident)
     assert '  workflow_dispatch:' in prod and 'branches:' not in prod
     assert 'needs: [publish]' in dev
+    # The changelog is main's history. A shallower checkout or a missing line would ship a short or empty one, silently.
+    for text in (ci[ci.index('\n  container:\n'):ci.index('\n  hygiene:\n')], dev[dev.index('\n  publish:\n'):dev.index('\n  sync-nonprod:\n')]):
+        log = "          git log --first-parent -100 --format='%x1e%cI%x1f%s%x1f%b' > server/changelog.txt\n"
+        assert 'fetch-depth: 100 ' in text and text.count(log) == 1 and text.index(log) < text.index('docker buildx build')
     assert 'if: (github.event_name == \'push\' || github.event_name == \'workflow_dispatch\')' in dev
     assert 'refs/heads/main' in dev
     assert 'sync-nonprod' in dev and 'values-dev.yaml' in dev
@@ -172,6 +181,9 @@ def main():
     reject(check_workflows, ci.replace('            runner: blacksmith-4vcpu-ubuntu-2404-arm\n', '            runner: blacksmith-4vcpu-ubuntu-2404-arm\n          - arch: amd64\n            runner: ubuntu-24.04\n', 1), dev, prod)
     reject(check_workflows, ci, dev.replace("github.ref == 'refs/heads/main'", 'true'), prod)
     reject(check_workflows, ci, dev, prod.replace("vars.AUTH_PROD_ENABLED == 'true'", 'true'))
+    for job in ('publish', 'sync-nonprod'):  # either job alone would leak
+        head, tail = dev.split(f'\n  {job}:\n', 1)
+        reject(check_workflows, ci, f'{head}\n  {job}:\n' + re.sub(r'(?m)^.*::add-mask::.*\n', '', tail, count=1), prod)
     reject(check_workflows, ci.replace('  pull_request:\n', '  pull_request:\n  "push":\n', 1), dev, prod)
     reject(check_workflows, ci.replace('  pull_request:\n', '  pull_request:\n  push: {}\n', 1), dev, prod)
     reject(check_workflows, ci.replace('  hygiene:\n', '  "Deploy": # x\n    runs-on: ubuntu-latest\n  hygiene:\n', 1), dev, prod)
@@ -196,6 +208,8 @@ def main():
         reject(check_workflows, ci.replace('      - name: Owner journeys\n', f'      - name: Owner journeys\n        {condition}\n', 1), dev, prod)
         reject(check_workflows, ci.replace('run: timeout 480 bun run e2e\n', f'run: timeout 480 bun run e2e\n        {condition}\n', 1), dev, prod)
         reject(check_workflows, ci.replace('      # Everything in a trace', f'      # A comment\n        {condition}\n      # Everything in a trace', 1), dev, prod)
+    reject(check_workflows, ci, dev.replace('fetch-depth: 100', 'fetch-depth: 1'), prod)
+    reject(check_workflows, ci, dev.replace(' > server/changelog.txt', ''), prod)
     head, tail = ci.split('\n  e2e:\n', 1)
     reject(check_workflows, head + '\n  e2e:\n' + tail.replace('    if: ', '    if: false && ', 1), dev, prod)
     gate = ci[ci.index('      - name: Route inventory is current\n'):ci.index('      - name: Build full server and web\n')]

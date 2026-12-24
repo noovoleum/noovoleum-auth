@@ -98,7 +98,7 @@ const sessions = createRoute({ getParentRoute: () => shell, path: "/system/sessi
 // Merged System settings (CONSOLE §2 pages 1+10+11): one page, deep-linked by section.
 // The old /system/overview and /system/system paths keep working as redirects.
 const systemSearch = (search: Record<string, unknown>) => ({
-  section: (search.section === "overview" || search.section === "security" || search.section === "keys" ? search.section : undefined) as SystemSection | undefined,
+  section: (search.section === "overview" || search.section === "security" || search.section === "keys" || search.section === "changelog" ? search.section : undefined) as SystemSection | undefined,
 })
 const systemSettings = createRoute({ getParentRoute: () => shell, path: "/system/settings", validateSearch: systemSearch,
   component: () => <SystemSettingsPage section={systemSettings.useSearch().section} /> })

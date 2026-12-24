@@ -67,7 +67,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
-                state = {"manage": True, "staff": staff_fixture(), "refuse": None, "late": None, "hold": False, "more": False,
+                state = {"manage": True, "staff": staff_fixture(), "refuse": None, "late": None, "hold": False, "more": False, "users_down": False,
                          # No requests here: this suite only files them; the approvals suite has the queue.
                          "elevations": []}
                 patches, held, elevation_posts = [], [], []
@@ -85,12 +85,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/setup", lambda r: r.fulfill(status=404, json={"code": "not_found"}))
                 page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
                 page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[]))
-                page.route("**/v1/engine/users?*", lambda r: r.fulfill(json={"items": [
+                page.route("**/v1/engine/users?*", lambda r: r.fulfill(**problem("unavailable", 503)) if state["users_down"] else r.fulfill(json={"items": [
                     {"id": "tono", "name": "Tono Hartono", "email": "tono@cedar.example", "suspended": False}], "next": None} if "after=devi-a" in r.request.url else {"items": [
                     {"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "suspended": False},
                     {"id": "rina", "name": "Rina Putri", "email": "rina@cedar.example", "suspended": True},
                     {"id": "devi", "name": "Devi Lestari", "email": "devi@noovoleum.example", "suspended": False},
-                    {"id": "devi-a", "name": "Devi Anggraini", "email": "devi@bangchak.example", "suspended": False}], "next": "devi-a"}))
+                    {"id": "devi-a", "name": "Devi Anggraini", "email": "devi@cendana.example", "suspended": False}], "next": "devi-a"}))
 
                 def staff_read(r):
                     if state["hold"]:
@@ -293,6 +293,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.get_by_role("dialog").get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
                 expect(row("Sari Wulandari").get_by_text("Auditor", exact=True)).to_be_visible()
                 assert patches[-1] == {"roles": ["platform_auditor"], "method": "totp", "code": CODE}, patches
+
+                # The list outgrows its first 200 while the picker is open, and a reread of users fails: nobody can be
+                # picked, and Retry reads the users again although some are shown.
+                page.clock.fast_forward(31_000)
+                state.update(more=True, users_down=True)
+                open_picker.click()
+                expect(page.get_by_text("Showing the first 200.")).to_be_visible()
+                expect(picker.get_by_role("alert")).to_be_visible()
+                expect(picker.get_by_role("button", name="Add Devi Anggraini")).to_be_disabled()
+                state["users_down"] = False
+                with page.expect_response(lambda r: "/v1/engine/users?" in r.url and r.ok):
+                    picker.get_by_role("button", name="Retry", exact=True).click()
+                expect(picker.get_by_role("alert")).to_have_count(0)
+                expect(picker.get_by_role("button", name="Add Devi Anggraini")).to_be_disabled()
 
                 # 4b. A truncated list can't tell who already holds roles, so Add is off with a sentence saying why.
                 state["more"] = True

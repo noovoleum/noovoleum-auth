@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react"
 import { Link } from "@tanstack/react-router"
 import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react"
+import { Cause, Option } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { Plus, ShieldHalf } from "lucide-react"
 import { toast } from "@/components/ui/toast"
@@ -100,8 +101,9 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     setBusy(true)
     const done = await save({ params: { orgId }, payload: { permissions: toMap(selected) } })
     setBusy(false)
-    if (done._tag === "Success") { toast.success("Apps and features saved. Members get the change within 5 minutes."); refresh() }
-    else toast.error("Could not save apps and features")
+    if (done._tag === "Success") { toast.success("Apps and features saved. Members get the change within 5 minutes."); refresh(); return }
+    const error = Option.getOrUndefined(Cause.findErrorOption(done.cause))
+    toast.error(error?._tag === "Forbidden" ? error.message : "Could not save apps and features")
   }
   return <>
     <PageHeader title={APPS_AND_FEATURES} description="What this organization can use. No role there can allow more than this."

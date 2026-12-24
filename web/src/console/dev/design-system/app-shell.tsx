@@ -85,7 +85,7 @@ export function AppShellPage() {
             nav={[
               { name: "Organization", items: [item("overview", "Overview", Gauge), item("stations", "Stations", MapPin, attention), item("members", "Members", Users)] },
               { name: "More", bottom: true, items: [item("settings", "Settings", Settings)] },
-            ]} footer="2026.1223.0242">
+            ]} footer="v2026.1223.0242">
             {view.page === "overview" && <>
               <PageHeader title="Overview" description={`${app.title} for ${org.name}`} actions={<Button size="sm" onClick={() => toast.info("The add station form opens here")}>Add station</Button>} />
               {facts([["Stations", String(stations.length)], ["Attention", String(attention)], ["Stored", `${stations.reduce((n, s) => n + s.litres, 0).toLocaleString("en-US")} L`], ["Members", String(members.length)]])}
