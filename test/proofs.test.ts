@@ -4148,8 +4148,8 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     const attempt = `noov:step-up-attempt:${operatorId}`
     if (!misses) await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt")
       values($1,$2,'0',clock_timestamp()+interval '5 minutes',now(),now())`, [randomUUID(), attempt])
-    const holder = await db.connect()
-    let correct: ReturnType<typeof confirm> | undefined, incorrect: ReturnType<typeof confirm> | undefined
+    const holder = await db.connect(), gate = await db.connect()
+    let correct: ReturnType<typeof confirm> | undefined, incorrect: ReturnType<typeof confirm> | undefined, turn: Promise<unknown> | undefined
     try {
       await holder.query("begin")
       await holder.query(`select id from verification where identifier=$1 for update`, [attempt])
@@ -4160,7 +4160,13 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       const [{ pid: verifier }] = await q(`select pid from pg_stat_activity where $1=any(pg_blocking_pids(pid))`, [pid])
       incorrect = confirm(wrong)
       void incorrect.catch(() => {})
-      await blockedBy(verifier, "select revision from acl_revision%") // first in line for the fence once verification commits
+      await blockedBy(verifier, "select revision from acl_revision%")
+      // Row locks are not a queue: once verification commits, the correct request's own next transaction can take the
+      // fence before the miss wakes up. Table locks are: this one waits for the two running transactions, and that next
+      // one waits for it, so the miss always goes first.
+      turn = gate.query("begin; lock table acl_revision in exclusive mode; commit")
+      void turn.catch(() => {})
+      await blockedBy(verifier, "begin; lock table acl_revision%")
       await holder.query("rollback")
       expect(await incorrect).toEqual([403, "step_up_failed"])
       expect(await correct).toEqual(misses ? [403, "step_up_required"] : [200, undefined])
@@ -4170,7 +4176,8 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     } finally {
       await holder.query("rollback").catch(() => {})
       holder.release()
-      await Promise.allSettled([correct, incorrect])
+      await Promise.allSettled([correct, incorrect, turn])
+      gate.release()
     }
   })
 
