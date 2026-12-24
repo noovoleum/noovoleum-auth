@@ -44,6 +44,8 @@ jobs:
             --role-arn "arn:aws:iam::307946680298:role/GitHubActions-NonProd" \
             --role-session-name "noovoleum-auth-publish-$GITHUB_SHA" \
             --web-identity-token "$OIDC" --duration-seconds 900)
+          # GITHUB_ENV values are printed at the top of every later step. Mask them before they get there.
+          jq -er '.Credentials | .AccessKeyId, .SecretAccessKey, .SessionToken | "::add-mask::\(.)"' <<<"$CREDS"
           {
             echo "AWS_ACCESS_KEY_ID=$(jq -er '.Credentials.AccessKeyId' <<<"$CREDS")"
             echo "AWS_SECRET_ACCESS_KEY=$(jq -er '.Credentials.SecretAccessKey' <<<"$CREDS")"
@@ -92,6 +94,8 @@ jobs:
             --role-arn "arn:aws:iam::307946680298:role/GitHubActions-NonProd" \
             --role-session-name "noovoleum-auth-sync-$GITHUB_SHA" \
             --web-identity-token "$OIDC" --duration-seconds 900)
+          # GITHUB_ENV values are printed at the top of every later step. Mask them before they get there.
+          jq -er '.Credentials | .AccessKeyId, .SecretAccessKey, .SessionToken | "::add-mask::\(.)"' <<<"$CREDS"
           {
             echo "AWS_ACCESS_KEY_ID=$(jq -er '.Credentials.AccessKeyId' <<<"$CREDS")"
             echo "AWS_SECRET_ACCESS_KEY=$(jq -er '.Credentials.SecretAccessKey' <<<"$CREDS")"
