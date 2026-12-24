@@ -185,6 +185,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             system["changelog"] = []
             page.reload()
             expect(page.get_by_role("heading", name="No changelog in this build", exact=True)).to_be_visible()
+            # Opened from a link, the last section's own tab is in view, on a phone too.
+            expect(page.get_by_role("navigation", name="Settings sections").get_by_role("button", name="Changelog", exact=True)).to_be_in_viewport(ratio=1)
             page.goto(origin + "/system/settings?section=keys")
 
             # 2. Missing fields read Unknown, never "NaN days", a blank or an eligibility claim.
