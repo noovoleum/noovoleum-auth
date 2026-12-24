@@ -1185,7 +1185,7 @@ test("v3 system directory uses scoped authority and live organization eligibilit
       expect([await at(`two-${tag}`),await at(`sql-${tag}`)]).toEqual([two,two])
       await expect(qa(`update organization set slug=$2 where id=$1`,[one,`two-${tag}`])).rejects.toThrow("another organization")
       // A person opens by id and by every username they have had.
-      const who = ids["staff@agrinas.test"]!, person = async (ref: string) => (await (await req(host,`/v1/engine/users/${ref}`,{jar:actor})).json()).id
+      const who = ids["staff@cendana.test"]!, person = async (ref: string) => (await (await req(host,`/v1/engine/users/${ref}`,{jar:actor})).json()).id
       const handle = (await (await req(host,"/v1/me",{jar:staff})).json()).user.username as string
       expect((await send("/v1/engine/me","PATCH",{username:`staff-${tag}`},staff))[0]).toBe(200)
       expect([await person(who),await person(handle),await person(`staff-${tag}`)]).toEqual([who,who,who])
@@ -1881,7 +1881,7 @@ describe("P8 review closures (R-proofs)", () => {
     expect(loc ? new URL(loc, BASE).searchParams.get("code") : null).toBeNull()
   })
   test("an organization's owner changes its name only: not the slug, the logo or the metadata", async () => {
-    const org = await ORG("agrinas"), [saved] = await q(`select name,slug from organization where id=$1`, [org])
+    const org = await ORG("cendana"), [saved] = await q(`select name,slug from organization where id=$1`, [org])
     const [row] = await q(`select u.email from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and 'owner'=any(string_to_array(m.role,',')) limit 1`, [org])
     const owner = await signIn(A_HOST, row!.email)
     try {
