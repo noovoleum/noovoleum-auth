@@ -96,7 +96,11 @@ reserved), one domain, `issuer`, and either an OIDC configuration (discovery URL
 configuration (IdP metadata XML or entity id, entry point, signing certificates). The table joins the audited set and
 the ACL lock like `acl_app`: its writes are `privileged`, so one that changes a column has to be attributed
 ([server/acl.ts:183–190](../../server/acl.ts#L183-L190)). An organization has at most one connection; a domain
-belongs to at most one connection.
+belongs to at most one connection. The server contacts only
+public `https` hosts for a connection: the discovery or metadata address and, for OIDC, every endpoint the document names, checked when it is
+saved and again on every request, in linking and in sign-in. It follows no redirect, and waits ten seconds for at most 1 MiB (SAML metadata: 100 KiB). A name that does
+not resolve and one that resolves inside our network get the same answer, and the plugin's own error text never leaves the server.
+Loopback is allowed only when Auth itself runs on a loopback name.
 
 - A domain in `SSO_EMAIL_DOMAINS` cannot be claimed: the staff IdP owns it.
 - A domain is claimed only after its TXT record is seen. Until then the connection can be edited and deleted, and

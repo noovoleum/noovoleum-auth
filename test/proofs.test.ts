@@ -13312,7 +13312,8 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
     let claims: Claims = { sub: `sub-${hex()}`, email: `stub-${hex()}@idp.example`, emailVerified: true, name: "Stub User" }
     const clientId = "stub-client"
     const clientSecret = "stub-client-secret"
-    let doc: Record<string, unknown> = {}
+    let doc: Record<string, unknown> = {}, padded = "", slow = false
+    const pad = (path: string) => padded === path ? { pad: "x".repeat(2 * 1024 * 1024) } : {}
     const codes = new Map<string, { challenge?: string; nonce?: string; clientId: string; claims: Claims }>()
     const accessTokens = new Map<string, Claims>()
     let baseUrl = ""
@@ -13328,10 +13329,11 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
     const srv = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
+      idleTimeout: 30, // Bun's own ten seconds would end the slow answer for us
       fetch: async (r: Request) => {
         const u = new URL(r.url)
         if (u.pathname === "/.well-known/openid-configuration" || u.pathname === "/.well-known/openid-configuration-alt") return Response.json(doc)
-        if (u.pathname === "/jwks") return Response.json({ keys: [{ ...publicJwk, kid: KID, alg: "ES256", use: "sig" }] })
+        if (u.pathname === "/jwks") return Response.json({ keys: [{ ...publicJwk, kid: KID, alg: "ES256", use: "sig" }], ...pad("/jwks") })
         if (u.pathname === "/authorize") {
           const code = `code-${randomBytes(8).toString("hex")}`
           const challenge = u.searchParams.get("code_challenge")
@@ -13350,6 +13352,7 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
         }
         if (u.pathname === "/token" && r.method === "POST") {
           const form = new URLSearchParams(await r.text())
+          if (slow) await Bun.sleep(11_000)
           const rec = codes.get(form.get("code") ?? "")
           if (!rec) return Response.json({ error: "invalid_grant" }, { status: 400 })
           const verifier = form.get("code_verifier")
@@ -13364,13 +13367,13 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
             .setIssuedAt().setExpirationTime("10m").sign(signingKey)
           const at = `at-${randomBytes(8).toString("hex")}`
           accessTokens.set(at, rec.claims)
-          return Response.json({ token_type: "Bearer", access_token: at, expires_in: 300, id_token: idToken })
+          return Response.json({ token_type: "Bearer", access_token: at, expires_in: 300, id_token: idToken, ...pad("/token") })
         }
         if (u.pathname === "/userinfo") {
           const tok = (r.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "")
           const c = accessTokens.get(tok)
           if (!c) return Response.json({ error: "invalid_token" }, { status: 401 })
-          return Response.json({ sub: c.sub, email: c.email, email_verified: c.emailVerified, name: c.name })
+          return Response.json({ sub: c.sub, email: c.email, email_verified: c.emailVerified, name: c.name, ...pad("/userinfo") })
         }
         return new Response("not found", { status: 404 })
       },
@@ -13393,6 +13396,8 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
       base: baseUrl, docUrl: `${baseUrl}/.well-known/openid-configuration`, clientId, clientSecret, currentConfig, resetDoc,
       setDoc: (patch: Record<string, unknown>) => { doc = { ...doc, ...patch } },
       setClaims: (c: Partial<Claims>) => { claims = { ...claims, ...c } },
+      oversize: (path: "" | "/jwks" | "/token" | "/userinfo") => { padded = path },
+      slowToken: (on: boolean) => { slow = on },
       close: () => { srv.stop(true) },
     }
   }
@@ -13541,6 +13546,110 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
       idp.close()
     }
   }, 120_000)
+
+  test("f sso addresses: this server contacts only public https hosts for a connection, at save, link and sign-in, and loopback only when it is on loopback itself", async () => {
+    const idp = await stubIdp(), org = await mkOrg("egress"), mgr = await mkManager(org, "egress")
+    const hop = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.redirect(idp.docUrl, 302) })
+    let answer = "", hits = 0
+    const inside = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { hits++; return Response.json({}) } }), at = `http://127.0.0.1:${inside.port}`
+    const raw = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(answer, { headers: { "content-type": "application/json" } }) })
+    const body = (discoveryUrl: string) => ({ organizationId: org.id, providerId: `sso-${hex()}`, domain: `c-${hex()}.example`, discoveryUrl,
+      clientId: idp.clientId, clientSecret: idp.clientSecret, confirm: true, method: "totp", code: "000000" })
+    const save = async (discoveryUrl: string) => { const r = await engineCall(mgr.jar, "POST", "sso/connections", body(discoveryUrl)); return [r.status, r.body?.code] }
+    try {
+      for (const at of ["192.0.0.8", "198.18.0.1", "224.0.0.1", "240.0.0.1", "10.0.0.1", "169.254.169.254", "[64:ff9b::a00:1]", "[64:ff9b:1::1]", "[::ffff:0:a00:1]", "[fec0::1]", "[ff02::1]", "[2002:a00:1::]", "[::ffff:10.0.0.1]", "[::a00:1]", "[fd00::1]"])
+        expect([at, ...await save(`https://${at}/.well-known/openid-configuration`)]).toEqual([at, 400, "invalid_discovery_url"])
+      expect(await save("http://example.com/.well-known/openid-configuration")).toEqual([400, "invalid_discovery_url"])
+      expect(await save(`http://127.0.0.1:${hop.port}/x`)).toEqual([400, "discovery_failed"]) // a redirect is not followed
+      for (const [what, text] of [["null", "null"], ["array", "[]"], ["text", '"x"'], ["not JSON", "<html>"], ["2 MiB", JSON.stringify({ issuer: idp.base, pad: "x".repeat(2 * 1024 * 1024) })]] as const) {
+        answer = text
+        expect([what, ...await save(`http://127.0.0.1:${raw.port}/x`)]).toEqual([what, 400, "discovery_failed"])
+      }
+      for (const endpoint of ["authorization_endpoint", "token_endpoint", "jwks_uri", "userinfo_endpoint"]) for (const at of ["http://example.com/x", ...(endpoint === "authorization_endpoint" ? [] : ["https://10.0.0.8/x"])]) {
+        idp.resetDoc(); idp.setDoc({ [endpoint]: at })
+        expect([endpoint, at, ...await save(idp.docUrl)]).toEqual([endpoint, at, 400, "endpoint_not_allowed"])
+      }
+      idp.resetDoc()
+
+      // A connection stored before the check: linking does not call the address in it.
+      const old = await seedConnection(org.id, { config: { ...idp.currentConfig(), tokenEndpoint: "https://10.0.0.8/token" }, domain: `old-${hex()}.example`, domainVerified: true })
+      const authorize = await startLink(mgr.jar, old.providerId), back = new URL((await fetch(authorize, { redirect: "manual" })).headers.get("location")!)
+      const linked = await engineCall(mgr.jar, "GET", `sso/link/callback${back.search}`)
+      expect([linked.status, linked.location]).toEqual([302, `${ORIGIN}/account/security?sso=token_exchange_failed`])
+      const store = (config: Record<string, unknown>) => qa(`update "ssoProvider" set "oidcConfig"=$2 where "providerId"=$1`, [old.providerId, JSON.stringify({ ...idp.currentConfig(), ...config })])
+
+      // Sign-in makes its requests inside the plugin, through the global fetch. An answer over 1 MiB stops it only while each of
+      // the three still passes our guard: if a plugin upgrade goes around it, this fails. Only the code comes back.
+      const nearPort = await freePort(), near = await spawnAlt(nearPort, { TRUSTED_ORIGINS: `${env.TRUSTED_ORIGINS},${idp.base}` })
+      try {
+        await store({})
+        reqBase = `http://127.0.0.1:${nearPort}`
+        const signIn = async () => {
+          const jar: Jar = {}, start = await readResp(await authPost("/sign-in/sso", { providerId: old.providerId, callbackURL: "/account/security", errorCallbackURL: "/sign-in" }, jar))
+          const back = new URL((await fetch(start.body.url, { redirect: "manual" })).headers.get("location")!)
+          return (await req(host, `${back.pathname}${back.search}`, { jar })).headers.get("location")!.replace(ORIGIN, "")
+        }
+        const link = async () => {
+          const back = new URL((await fetch(await startLink(mgr.jar, old.providerId), { redirect: "manual" })).headers.get("location")!)
+          return new URL((await engineCall(mgr.jar, "GET", `sso/link/callback${back.search}`)).location!).searchParams.get("sso")
+        }
+        expect(await signIn()).toBe("/sign-in?error=account_not_linked")
+        for (const path of ["/token", "/jwks", "/userinfo"] as const) { idp.oversize(path); expect([path, await signIn()]).toEqual([path, "/sign-in?error=invalid_provider"]) }
+        idp.oversize("/jwks")
+        expect(await link()).toBe("id_token_invalid")
+        idp.oversize("")
+        idp.slowToken(true) // eleven seconds; we wait ten
+        expect(await signIn()).toBe("/sign-in?error=invalid_provider")
+        idp.slowToken(false)
+
+        // The provider's own refusal still reaches the page that began the sign-in; a code for an unverified connection stops here.
+        const callback = async (id: string, query: string, jar: Jar = {}) => (await req(host, `/api/auth/sso/callback/${id}?${query}`, { jar })).headers.get("location")!.replace(ORIGIN, "")
+        for (const [query, error] of [["error=access_denied", "access_denied"], ["code=x&error=access_denied", "access_denied"], ["", "invalid_request"]] as const) {
+          await store({})
+          const jar: Jar = {}, start = await readResp(await authPost("/sign-in/sso", { providerId: old.providerId, callbackURL: "/account/security", errorCallbackURL: "/sign-in" }, jar))
+          await store({ tokenEndpoint: "https://10.0.0.8/token" })
+          expect([query, await callback(old.providerId, `${query}&state=${new URL(start.body.url).searchParams.get("state")}`, jar)]).toEqual([query, `/sign-in?error=${error}`])
+        }
+        const pending = await seedConnection((await mkOrg("egressu")).id, { config: idp.currentConfig(), domain: `new-${hex()}.example`, domainVerified: false })
+        expect(await callback(pending.providerId, "code=x&state=x")).toBe("/sign-in?error=invalid_provider")
+      } finally { reqBase = BASE; await stopServer(near) }
+
+      // The stub answers only because this server is on a loopback name. The same build under a public name refuses it.
+      const port = await freePort(), publicOrigin = "https://auth.noov.test", deployed = await spawnAlt(port, { ISSUER: `${publicOrigin}/api/auth`, TRUSTED_ORIGINS: `${publicOrigin},${at}` })
+      try {
+        reqBase = `http://127.0.0.1:${port}`
+        const post = async (fields: Record<string, unknown>) => {
+          const r = await req(host, "/v1/engine/sso/connections", { method: "POST", jar: mgr.jar, headers: { ...json(0), origin: publicOrigin }, body: JSON.stringify(fields) })
+          return [r.status, (await r.json() as { code?: string }).code]
+        }
+        for (const url of [idp.docUrl, "https://127.0.0.1:1/x", "https://localhost:1/x"]) expect([url, ...await post(body(url))]).toEqual([url, 400, "invalid_discovery_url"])
+        const { discoveryUrl: _d, clientId: _c, clientSecret: _s, ...rest } = body("")
+        expect(await post({ ...rest, protocol: "saml", idpEntityId: "https://idp.example", ssoUrl: "http://127.0.0.1:1/sso", certificate: "not a certificate" })).toEqual([400, "invalid_sso_url"])
+        expect(await post({ ...rest, protocol: "saml", metadataUrl: "https://127.0.0.1:1/x" })).toEqual([400, "invalid_metadata_url"])
+
+        // Stored before the check, and with an address the plugin itself lets through because its origin is trusted: neither
+        // sign-in nor a link calls it, and the answer names no address.
+        const send = async (path: string, fields: Record<string, unknown>, jar: Jar) => readResp(await req(host, path, { method: "POST", jar, headers: { ...json(0), origin: publicOrigin }, body: JSON.stringify(fields) }))
+        const authorizationEndpoint = "https://idp.example/authorize", inner = (base: string) => ({ authorizationEndpoint, tokenEndpoint: `${base}/token`, jwksEndpoint: `${base}/jwks`, userInfoEndpoint: undefined })
+        for (const base of [at, "https://localhost:1", "https://no-such-host.invalid"]) {
+          await store(inner(base))
+          const r = await send("/api/auth/sign-in/sso", { providerId: old.providerId, callbackURL: "/account/security" }, {})
+          expect([base, r.status, r.body?.code, r.text.includes(new URL(base).hostname)]).toEqual([base, 400, "sso_unavailable", false])
+          for (const path of [`/${old.providerId}`, ""]) {
+            const cb = await req(host, `/api/auth/sso/callback${path}?code=x&state=x`, {})
+            expect([base, path, cb.status, cb.headers.get("location")]).toEqual([base, path, 302, `${publicOrigin}/sign-in?error=invalid_provider`])
+          }
+        }
+        await store(inner(at))
+        const begun = await send("/v1/engine/sso/link", { providerId: old.providerId }, mgr.jar)
+        const done = await engineCall(mgr.jar, "GET", `sso/link/callback?code=x&state=${encodeURIComponent(new URL(begun.body.authorizeUrl).searchParams.get("state")!)}`)
+        expect([done.location, hits]).toEqual([`${publicOrigin}/account/security?sso=token_exchange_failed`, 0])
+        await store({ ...inner(at), authorizationEndpoint: "http://idp.example/authorize" })
+        const plain = await send("/v1/engine/sso/link", { providerId: old.providerId }, mgr.jar)
+        expect([plain.status, plain.body?.code]).toEqual([409, "sso_provider_changed"])
+      } finally { reqBase = BASE; await stopServer(deployed) }
+    } finally { await mgr.su.cleanup(); hop.stop(true); raw.stop(true); inside.stop(true); idp.close() }
+  }, 180_000)
 
   test("f sso create conflicts: duplicate org, domain and providerId and an unclaimable staff domain leave the rows untouched and do not consume the proof", async () => {
     const idp = await stubIdp()
@@ -14445,7 +14554,8 @@ syncBuiltinESMExports();`)
     test("f saml sign-in by domain: unknown and unverified refuse without a redirect; a verified connection redirects to the IdP with an AuthnRequest bound to it", async () => {
       const idp = mkIdp()
       const orgV = await mkOrg("samlsv"), orgU = await mkOrg("samlsu")
-      const v = await seedSaml(orgV.id, idp, { domainVerified: true })
+      // The IdP's address may carry a redirect_uri of its own; it is not our OIDC callback and does not stop the sign-in.
+      const v = await seedSaml(orgV.id, { ...idp, ssoUrl: `${idp.ssoUrl}?redirect_uri=https%3A%2F%2Fapp.example%2Fdone` }, { domainVerified: true })
       const u = await seedSaml(orgU.id, idp, { domainVerified: false })
       const before = await snapshot()
       const unknown = await startSaml(`nobody-${hex()}@unclaimed-${hex()}.example`)
@@ -14455,6 +14565,7 @@ syncBuiltinESMExports();`)
       const open = await startSaml(`v-${hex()}@${v.domain}`)
       expect([open.r.status, open.r.body?.redirect]).toEqual([200, true])
       expect(`${open.url!.origin}${open.url!.pathname}`).toBe(idp.ssoUrl)
+      expect(open.url!.searchParams.get("redirect_uri")).toBe("https://app.example/done")
       expect(open.relayState).toBeTruthy()
       expect(open.request).toContain(`AssertionConsumerServiceURL="${v.sp.acsUrl}"`)
       expect(open.request).toContain(`>${v.sp.entityId}</`)
