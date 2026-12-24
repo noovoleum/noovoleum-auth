@@ -580,7 +580,8 @@ export async function provisionApp(c: Reader,user: string,app: string,b: Record<
 export const provisionAppFromCLI = (user: string,app: string,b: Record<string,any>) => transaction((c)=>provisionApp(c,user,app,b))
 
 // Console actions that more than one caller runs. Each takes the caller's open transaction or snapshot and returns the
-// body, not a Response. listApps, readApp and readOrg check no permission: the caller does that first.
+// body, not a Response. The caller checks the shape of any ID it passes, and for listApps, readApp and readOrg also the
+// permission.
 const listApps = async (c: Reader) => {
   const rows = (await c.query(`select ${appFields} from ${appJoin} order by a.app`)).rows
   const items = []
@@ -598,8 +599,7 @@ const readOrg = async (c: Reader, id: string) => {
   return { ...item, pinned: id===await platformOrgId(c), eligible: (await chains([id],c)).get(id)?.eligible ?? false,
     members: members.slice(0,100), more_members: members.length>100, roles: roles.slice(0,100).map((r) => r.role) }
 }
-const addMember = async (c: Reader, actor: string, org: string | undefined, b: Record<string,any>) => {
-  if (!org || !ID.test(org)) return err(400,"invalid_id")
+const addMember = async (c: Reader, actor: string, org: string, b: Record<string,any>) => {
   if (Object.keys(b).some((k) => !["email","role"].includes(k)) || typeof b.email !== "string" || b.email.length > 254 || /[\u0000-\u001f\u007f]/.test(b.email)) return err(400,"invalid_request")
   const email = b.email.trim().toLowerCase()
   if (!MEMBER_EMAIL.test(email)) return err(400,"invalid_request")
@@ -619,8 +619,7 @@ const addMember = async (c: Reader, actor: string, org: string | undefined, b: R
   await auditMember(c,actor,"member.add",{ orgId:org, userId:target.id, role })
   return { id: member }
 }
-const changeMemberRoles = async (c: Reader, actor: string, org: string | undefined, member: string | undefined, b: Record<string,any>) => {
-  if (!org || !member || !ID.test(org) || !ID.test(member)) return err(400,"invalid_id")
+const changeMemberRoles = async (c: Reader, actor: string, org: string, member: string, b: Record<string,any>) => {
   const names = (v: unknown): string[] => v === undefined ? [] : Array.isArray(v) && v.length <= 64 && v.every((x) => typeof x === "string" && MEMBER_ROLE.test(x)) ? [...new Set(v as string[])] : err(400,"invalid_role")
   const add = names(b.add), remove = names(b.remove)
   if (Object.keys(b).some((k) => !["add","remove"].includes(k)) || !(add.length + remove.length) || add.some((x) => remove.includes(x))) return err(400,"invalid_request")
@@ -1854,7 +1853,11 @@ export async function engine(r: Request) {
           return reply({ ok:true })
         })
       }
-      if (p[0] === "orgs" && p[2] === "members" && p.length === 3 && r.method === "POST") return transaction(async (c) => reply(await addMember(c,s.userId,p[1],b),201))
+      if (p[0] === "orgs" && p[2] === "members" && p.length === 3 && r.method === "POST") return transaction(async (c) => {
+        const org = p[1]
+        if (!org || !ID.test(org)) return err(400,"invalid_id")
+        return reply(await addMember(c,s.userId,org,b),201)
+      })
       if (p[0] === "orgs" && p[2] === "members" && p.length === 4 && (r.method === "PATCH" || r.method === "DELETE")) return transaction(async (c) => {
         const [,org,,member] = p
         if (!org || !member || !ID.test(org) || !ID.test(member)) return err(400,"invalid_id")
@@ -1890,7 +1893,11 @@ export async function engine(r: Request) {
       })
       // Several roles per person: a change names what it adds and what it takes away, so two editors never undo each other
       // from an old copy. In the platform org a role here is an app role (a linked template); platform roles go through /staff.
-      if (p[0] === "orgs" && p[2] === "members" && p.length === 5 && p[4] === "roles" && r.method === "PATCH") return transaction(async (c) => reply(await changeMemberRoles(c,s.userId,p[1],p[3],b)))
+      if (p[0] === "orgs" && p[2] === "members" && p.length === 5 && p[4] === "roles" && r.method === "PATCH") return transaction(async (c) => {
+        const [,org,,member] = p
+        if (!org || !member || !ID.test(org) || !ID.test(member)) return err(400,"invalid_id")
+        return reply(await changeMemberRoles(c,s.userId,org,member,b))
+      })
       if (p[0] === "orgs" && ID.test(p[1] ?? "") && p[2] === "templates") return transaction(async (c) => {
         const org = p[1]!, id = p[3]
         if (r.method === "GET" && !id) return reply(await listAppRoles(c,s.userId,org))
