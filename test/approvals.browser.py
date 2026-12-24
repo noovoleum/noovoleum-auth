@@ -136,7 +136,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         raise AssertionError(f"unexpected elevation action {action}")
                     return r.fulfill(json={"ok": True})
 
-                page.route("**/v1/engine/staff", lambda r: r.fulfill(json={"items": [{"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "roles": ["platform_owner"], "suspended": False}], "more": False, "owners": 1, "usable_owners": 1}))
+                page.route("**/v1/engine/staff", lambda r: r.fulfill(json={"items": [{"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "roles": ["platform_owner"], "suspended": False}]
+                    + ([{"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": ["platform_support"], "suspended": False}] if find_row("elev-soon")["status"] == "approved" else []),
+                    "more": False, "owners": 1, "usable_owners": 1}))
                 page.route("**/v1/engine/elevation-requests/**", decide)
                 page.route("**/v1/engine/elevation-requests", lambda r: r.fulfill(json={"can_request": True, "items": state["elevations"]}))
 
@@ -216,6 +218,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(confirm).to_have_count(0)
                 assert posts[-1] == {"action": "approve", "id": "elev-soon", "body": {"method": "totp", "code": CODE}}, posts
                 expect(page.locator('[data-elevation-id="elev-soon"]')).to_contain_text("Approved")
+                expect(page.get_by_role("list", name="Instance admins")).to_contain_text("Sari Wulandari")
                 dismiss_toasts()
 
                 # 4. Deny is deliberate but does not spend a step-up code; with both rows resolved the empty state is honest.

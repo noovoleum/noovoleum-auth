@@ -753,8 +753,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # Apps and features, in Instance settings. Nothing to choose until an app publishes something.
             ceilings, saved = {"nusantara": {"everything": False, "permissions": ["auth:org:read", "warden:device:*"]}}, []
+            refusal = []
 
             def ceiling(r):
+                if r.request.method == "PUT" and refusal:
+                    return r.fulfill(status=403, json={"_tag": "Forbidden", "message": refusal.pop()})
                 if r.request.method == "PUT":
                     saved.append(r.request.post_data_json)
                     ceilings["nusantara"] = {"everything": False, "permissions": sorted(f"{res}:{a}" for res, acts in saved[-1]["permissions"].items() for a in acts)}
@@ -796,6 +799,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(save).to_be_disabled()
             # Saving replaces the whole ceiling, so what this page does not show has to go back with it.
             assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["commissioning"]}}], saved
+            # A refusal says why, and keeps the choice.
+            refusal.append("This would remove access from the people who run Auth")
+            nexus_read = page.get_by_role("checkbox", name="nexus:box:read", exact=True)
+            nexus_read.click()
+            save.click()
+            expect(page.get_by_label("Notifications").get_by_text("This would remove access from the people who run Auth", exact=True)).to_be_visible()
+            expect(nexus_read).not_to_be_checked()
+            nexus_read.click()
+            expect(save).to_be_disabled()
             if not phone:
                 page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Nusantara Energi", exact=True).click()
                 expect(apps.get_by_role("listitem").first).to_have_text("NexusAll features")

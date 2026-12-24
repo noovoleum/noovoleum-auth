@@ -199,6 +199,7 @@ test("give staff access to an app in the Noovoleum organization", async ({ page,
   await expect(page.getByRole("heading", { name: "No roles yet", exact: true })).toBeVisible()
 
   await page.getByRole("link", { name: "Members", exact: true }).click()
+  await expect(button(page, `Remove ${PEOPLE.putri.name}`)).toBeVisible() // the list is in
   await expect(button(page, `Remove ${PEOPLE.dewi.name}`)).toHaveCount(0) // instance admins are managed on their own page
   await hold(page, button(page, `Remove ${PEOPLE.putri.name}`))
   await expect(page.getByText(PEOPLE.putri.email, { exact: true })).toBeHidden()
