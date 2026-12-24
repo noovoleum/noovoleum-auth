@@ -918,17 +918,24 @@ export async function setCustomPermissions(app: string, userId: string, body: un
   } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
 }
 
+/** Returns why it was refused, or nothing. A person (`attribution`) can never take from the platform org what its admins act
+ *  by: that would lock all of them out at once. The operator CLI can. */
 export async function setCeiling(orgId: string, permissions: Perms, actor: string, attribution?: { userId: string; email: string }) {
   const c = await pool.connect()
   try {
     await c.query("begin")
     await c.query(`select revision from acl_revision where one for update`)
-    if (attribution && !await platformCapability(attribution.userId,"auth:org.ceiling:manage",c)) { await c.query("rollback");return false }
+    if (attribution && !await platformCapability(attribution.userId,"auth:org.ceiling:manage",c)) { await c.query("rollback");return "Current ceiling capability required" }
+    const before = attribution && orgId === await platformOrgId(c) ? await ceiling(orgId, c) : undefined
     await c.query(`delete from acl_org_ceiling where org_id = $1`, [orgId])
     for (const [r, acts] of Object.entries(permissions)) for (const a of acts) await c.query(`insert into acl_org_ceiling values ($1,$2,$3)`, [orgId, r, a])
+    const after = before && await ceiling(orgId, c)
+    if (before && after && PLATFORM_ROLES.platform_owner!.some((p) => before.allowed(...split(p)) && !after.allowed(...split(p)))) {
+      await c.query("rollback")
+      return "This would remove access from the people who run Auth"
+    }
     await writeAudit(c, actor, "ceiling", { orgId, permissions }, attribution)
     await c.query("commit")
-    return true
   } catch (e) {
     await c.query("rollback")
     throw e

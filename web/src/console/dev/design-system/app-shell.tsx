@@ -80,12 +80,12 @@ export function AppShellPage() {
         <div className="overflow-hidden rounded-lg border">
           <AppShell height="42rem" app={app} apps={APPS} onSelectApp={(id) => { setAppId(id); setView({ page: "overview" }) }} appsFooter={<a href="#app-shell">All my apps</a>}
             crumbs={crumbs} onSearch={() => toast.info("The app opens its command palette here")}
-            account={{ name: "Ari Pratama", email: "ari@staff.example", badge: "Platform owner", items: [{ title: "Account security", icon: Lock, link: <a href="#app-shell" /> }], onSignOut: () => toast.info("The app signs out here") }}
+            account={{ name: "Ari Pratama", email: "ari@staff.example", badge: "Instance owner", items: [{ title: "Account security", icon: Lock, link: <a href="#app-shell" /> }], onSignOut: () => toast.info("The app signs out here") }}
             scope={<ScopeSelector label="organization" items={ORGS} current={org} onSelect={(id) => { setOrgId(id); setView((v) => ({ page: v.page })) }} />}
             nav={[
               { name: "Organization", items: [item("overview", "Overview", Gauge), item("stations", "Stations", MapPin, attention), item("members", "Members", Users)] },
               { name: "More", bottom: true, items: [item("settings", "Settings", Settings)] },
-            ]} footer="2026.1223.0242">
+            ]} footer="v2026.1223.0242">
             {view.page === "overview" && <>
               <PageHeader title="Overview" description={`${app.title} for ${org.name}`} actions={<Button size="sm" onClick={() => toast.info("The add station form opens here")}>Add station</Button>} />
               {facts([["Stations", String(stations.length)], ["Attention", String(attention)], ["Stored", `${stations.reduce((n, s) => n + s.litres, 0).toLocaleString("en-US")} L`], ["Members", String(members.length)]])}
@@ -125,7 +125,7 @@ export function AppShellPage() {
                 ["App bar, left", "App, then organization, then the breadcrumb", "Page actions"],
                 ["App bar, right", "Search, theme, account", "Navigation, counts, approvals"],
                 ["Sidebar", "The organization's pages, the same list on every one of them. A count when something waits", "Links to other apps, folding groups, related pages that could be tabs"],
-                ["Separate area", "What is not about one organization, such as Platform settings: \"Back to app\" first, then only its pages, and no organization in the bar", "The organization's pages"],
+                ["Separate area", "What is not about one organization, such as Instance settings: \"Back to app\" first, then only its pages, and no organization in the bar", "The organization's pages"],
                 ["Sidebar, foot", "The way into a separate area; below it, the collapse button and the app's version", "Account pages"],
                 ["Page header", "Title, one line of context, the page's actions", "A second breadcrumb"],
               ].map(([slot, holds, out]) => <TableRow key={slot}><TableCell className="font-medium">{slot}</TableCell><TableCell className="whitespace-normal">{holds}</TableCell><TableCell className="whitespace-normal text-muted-foreground">{out}</TableCell></TableRow>)}

@@ -1441,6 +1441,11 @@ describe("P3 pooled-connection audit attribution (CONSOLE §4.2)", () => {
     const platform=await ORG("noovoleum")
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt")values('p3-platform',$1,$2,'platform_admin',now())`,[platform,ids["admin@noov.test"]])
     await cli("ceiling","noovoleum",JSON.stringify({"*":["*"]}))
+    // Replacing the platform org's own ceiling must not lock out everyone who runs Auth, the caller included.
+    const own = (permissions: Record<string, string[]>) => req(A_HOST, `/v1/orgs/${platform}/ceiling`, { method: "PUT", jar: admin, headers: json(0), body: JSON.stringify({ permissions }) })
+    for (const lost of [{}, { "nexus:box": ["read"] }] as Record<string, string[]>[]) expect((await own(lost)).status).toBe(403)
+    expect(await q(`select resource,action from acl_org_ceiling where org_id=$1`, [platform])).toEqual([{ resource: "*", action: "*" }])
+    expect((await own({ "*": ["*"] })).status).toBe(200)
     const N = 12
     const start = Number((await q(`select coalesce(max(id),0)::int m from audit_event`))[0].m)
     await Promise.all(Array.from({ length: N }, (_, i) => {
@@ -2766,6 +2771,44 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     } finally {
       if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
       else await qa(`delete from member where id='p19-platform'`)
+      await cli("ceiling", "noovoleum", savedCeiling)
+    }
+  })
+
+  test("org ceiling: members and platform organization readers read it; anyone else gets the same 403 whether or not the org exists", async () => {
+    const agr = await ORG("agrinas"), platform = await ORG("noovoleum")
+    const owner = await signIn(host(), "owner@agrinas.test"), plain = await signIn(host(), "staff@agrinas.test"), admin = await signIn(host(), "admin@noov.test")
+    const read = async (jar: Jar, org: string) => {
+      const r = await req(host(), `/v1/orgs/${org}/ceiling`, { jar, headers: { accept: "application/json" } })
+      return { status: r.status, body: await r.json() }
+    }
+    const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
+    const savedCeiling = await ceilingOf(platform)
+    try {
+      expect((await read({}, agr)).status).toBe(401)
+      const refused = await read(owner, platform)
+      expect(refused.status).toBe(403)
+      expect(await read(owner, "no-such-org")).toEqual(refused)
+      // Any member, with no management role: the console shows this page to all of them.
+      const [stored] = await q(`select count(*)::int n from acl_org_ceiling where org_id=$1`, [agr])
+      expect(stored.n).toBeGreaterThan(0)
+      for (const jar of [plain, owner]) {
+        const own = await read(jar, agr)
+        expect([own.status, own.body.permissions.length]).toEqual([200, stored.n])
+      }
+      // Platform staff who are not members of Agrinas: only with the capability to read organizations or change ceilings.
+      expect((await q(`select 1 from member where "organizationId"=$1 and "userId"=$2`, [agr, ids["admin@noov.test"]]))).toEqual([])
+      if (adminMember) await qa(`update member set role='platform_admin' where id=$1`, [adminMember.id])
+      else await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values('p19-ceiling',$1,$2,'platform_admin',now())`, [platform, ids["admin@noov.test"]])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["read"] }))
+      expect(await read(admin, agr)).toEqual(refused)
+      for (const capability of [{ "auth:org": ["read"] }, { "auth:org.ceiling": ["manage"] }]) {
+        await cli("ceiling", "noovoleum", JSON.stringify(capability))
+        expect((await read(admin, agr)).status).toBe(200)
+      }
+    } finally {
+      if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
+      else await qa(`delete from member where id='p19-ceiling'`)
       await cli("ceiling", "noovoleum", savedCeiling)
     }
   })
@@ -4148,8 +4191,8 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     const attempt = `noov:step-up-attempt:${operatorId}`
     if (!misses) await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt")
       values($1,$2,'0',clock_timestamp()+interval '5 minutes',now(),now())`, [randomUUID(), attempt])
-    const holder = await db.connect()
-    let correct: ReturnType<typeof confirm> | undefined, incorrect: ReturnType<typeof confirm> | undefined
+    const holder = await db.connect(), gate = await db.connect()
+    let correct: ReturnType<typeof confirm> | undefined, incorrect: ReturnType<typeof confirm> | undefined, turn: Promise<unknown> | undefined
     try {
       await holder.query("begin")
       await holder.query(`select id from verification where identifier=$1 for update`, [attempt])
@@ -4160,7 +4203,13 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       const [{ pid: verifier }] = await q(`select pid from pg_stat_activity where $1=any(pg_blocking_pids(pid))`, [pid])
       incorrect = confirm(wrong)
       void incorrect.catch(() => {})
-      await blockedBy(verifier, "select revision from acl_revision%") // first in line for the fence once verification commits
+      await blockedBy(verifier, "select revision from acl_revision%")
+      // Row locks are not a queue: once verification commits, the correct request's own next transaction can take the
+      // fence before the miss wakes up. Table locks are: this one waits for the two running transactions, and that next
+      // one waits for it, so the miss always goes first.
+      turn = gate.query("begin; lock table acl_revision in exclusive mode; commit")
+      void turn.catch(() => {})
+      await blockedBy(verifier, "begin; lock table acl_revision%")
       await holder.query("rollback")
       expect(await incorrect).toEqual([403, "step_up_failed"])
       expect(await correct).toEqual(misses ? [403, "step_up_required"] : [200, undefined])
@@ -4170,7 +4219,8 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     } finally {
       await holder.query("rollback").catch(() => {})
       holder.release()
-      await Promise.allSettled([correct, incorrect])
+      await Promise.allSettled([correct, incorrect, turn])
+      gate.release()
     }
   })
 
@@ -8327,6 +8377,8 @@ describe("F3A overview", () => {
       const jar = await signIn(A_HOST, auditor)
       const me = await (await req(H(), "/v1/me", { jar })).json()
       expect([me.platformRead, me.user.platformAdmin]).toEqual([true, true])
+      // Reading the platform is not changing what an organization has.
+      expect(me.ceilingManage).toBe(false)
       expect((await overview(jar)).status).toBe(200)
     } finally {
       await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [platform, await uid(auditor)])
@@ -9512,8 +9564,8 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
         for (let n = 0; mails.length < 2 && n < 100; n++) await Bun.sleep(50)
         expect(mails.map((m) => m.to[0]).sort()).toEqual([operatorEmail, second.email].sort())
         for (const m of mails) {
-          expect(m.subject).toBe("A second Noovoleum platform owner was added")
-          expect(m.text).toContain(`F3B operator added F3B second-owner (${second.email}) as a platform owner.`)
+          expect(m.subject).toBe("A second Noovoleum instance owner was added")
+          expect(m.text).toContain(`F3B operator added F3B second-owner (${second.email}) as an instance owner.`)
         }
         const rows = await q(`select actor,detail from acl_audit where what='staff.roles' and detail->>'userId'=any($1) order by at desc`, [[second.id, operatorId]])
         expect(rows.map((r) => [r.actor, r.detail.userId, r.detail.previousRoles, r.detail.roles])).toEqual([

@@ -2,15 +2,16 @@ import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { Boxes, Building2, ChartLine, Check, Fingerprint, KeyRound, Minus, Radio, ShieldHalf, Truck, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Boxes, Building2, ChartLine, Check, Fingerprint, KeyRound, Minus, Radio, Truck, Users, UsersRound, type LucideIcon } from "lucide-react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import { PageHeader, SectionHeader, useMe } from "../shell"
-import { appsAtom, ceilingAtom, splitPermission } from "../data"
-import { directoryDetailQuery, membersSource, orgMembersQuery, orgRolesQuery, rolesSource } from "../directory-data"
+import { appsAtom, splitPermission } from "../data"
+import { directoryDetailQuery, membersSource, orgMembersQuery, orgRole, orgRolesQuery, rolesSource } from "../directory-data"
 import { EmptyState } from "@/components/ui/empty-state"
 import { QueryState } from "../components/query-state"
+import { OrgAppsNote } from "./ceiling"
 
 export const APP_ICON: Record<string, LucideIcon> = { nexus: Radio, warden: Truck, wellspring: ChartLine, ucoapp: UsersRound }
 
@@ -21,15 +22,10 @@ export function Overview({ orgId }: { orgId: string }) {
   const membersReadable = !org || membersSource(me, orgId) !== undefined
   const members = useQuery({ ...orgMembersQuery(me, orgId), enabled: !!org && membersReadable })
   const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: !!org && source !== undefined })
-  // A platform operator outside this organization sees its counts, all from this one answer, without the parts about their own access.
+  // An instance admin outside this organization sees its counts, all from this one answer, without the parts about their own access.
   const detail = useQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), enabled: !org && !!me.orgRead })
   const apps = useAtomValue(appsAtom)
-  const ceiling = useAtomValue(ceilingAtom(orgId))
   const appList = AsyncResult.isSuccess(apps) ? apps.value : []
-  const total = appList.reduce((n, a) => n + a.permissions.length, 0)
-  const allowed = AsyncResult.isSuccess(ceiling) ? (ceiling.value.everything ? total : ceiling.value.permissions.length) : 0
-  const pct = total ? Math.round((allowed / total) * 100) : 0
-  const measured = AsyncResult.isSuccess(apps) && AsyncResult.isSuccess(ceiling)
   const mine = new Set(org?.permissions)
   if (!org && !me.orgRead) return <EmptyState icon={Building2} title="You’re not in this organization" description="Its overview is for its members. Ask one of its administrators to add you."
     action={!me.orgs.length && <Button asChild variant="outline" size="sm"><Link to="/">My apps</Link></Button>} />
@@ -43,15 +39,14 @@ export function Overview({ orgId }: { orgId: string }) {
   return (
     <>
       <PageHeader title={(org ?? detail.data!).name} description={org
-        ? <>Your role here is <span className="rounded-md border px-1.5 py-0.5 font-mono text-xs text-foreground">{org.role}</span></>
-        : "Operator view. You are not a member of this organization."} />
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        ? orgRole(org.role) ? <>Your role here is <span className="rounded-md border px-1.5 py-0.5 font-mono text-xs text-foreground">{orgRole(org.role)}</span></> : "You have no role in this organization."
+        : "Viewing as an instance admin. You are not a member of this organization."} />
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
         <Stat icon={Users} label="Members" value={memberCount} to={membersReadable ? "members" : undefined} orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">{membersReadable ? "Manage members →" : "Your access doesn’t include these."}</p>} />
         <Stat icon={KeyRound} label="Custom roles" value={roleCount} to={source ? "roles" : undefined} orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">{source ? "plus owner, admin, member" : "Your access doesn’t include these."}</p>} />
-        <Stat icon={ShieldHalf} label="Ceiling" value={measured ? `${pct}%` : "–"} to="ceiling" orgId={orgId}
-          foot={measured && <div className="mt-3"><div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary" style={{ width: `${pct}%` }} /></div><p className="mt-1.5 text-xs text-muted-foreground">{allowed} of {total} allowed</p></div>} />
         {org && <Stat icon={Fingerprint} label="Your permissions" value={org.permissions.length} foot={<p className="mt-1 text-xs text-muted-foreground">across {new Set(org.permissions.map((p) => p.split(":")[0])).size} apps</p>} />}
       </div>
+      <OrgAppsNote orgId={orgId} pinned={org?.pinned === true} />
       {org && <section className="mt-2 space-y-3">
         <SectionHeader title="Your access by app" description="What each app receives in your sign-in token." />
         <div className="grid gap-4 md:grid-cols-2">
@@ -90,7 +85,7 @@ export function Overview({ orgId }: { orgId: string }) {
   )
 }
 
-function Stat({ icon: Icon, label, value, foot, to, orgId }: { icon: LucideIcon; label: string; value: string | number; foot?: React.ReactNode; to?: "members" | "roles" | "ceiling"; orgId?: string }) {
+function Stat({ icon: Icon, label, value, foot, to, orgId }: { icon: LucideIcon; label: string; value: string | number; foot?: React.ReactNode; to?: "members" | "roles"; orgId?: string }) {
   const body = (
     <Card className={cn("h-full gap-0", to && "transition-colors hover:bg-muted/40")}>
       <CardContent>

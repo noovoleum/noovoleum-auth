@@ -32,7 +32,7 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "step_up_send_budget") throw fail("Too many codes were sent to this address in 15 minutes. Try again later.")
     if (code === "sessions_remain") throw fail("Retry suspension to end the remaining sessions before reactivating.")
     if (code === "owner_invariant") throw fail("Keep at least one active owner with two-step verification and no more than three owners in total.")
-    if (code === "pinned_org") throw fail("The platform organization cannot be deleted or moved.")
+    if (code === "pinned_org") throw fail("Noovoleum’s own organization cannot be deleted or moved.")
     if (code === "org_has_children") throw fail("Move this organization’s children elsewhere first, including deleted ones.")
     if (code === "parent_deleted") throw fail("Restore the parent organization first.")
     if (code === "parent_not_found") throw fail("The new parent organization is missing or deleted.")
@@ -88,10 +88,20 @@ type Source = "native" | "directory" | undefined
 const directory = (me: Me): Source => me.orgRead ? "directory" : undefined
 /** The members and the roles come in one directory answer: queries asking at the same time share one request for it. */
 const readDirectory = (client: QueryClient, me: Me, orgId: string) => client.fetchQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), staleTime: 0 })
+/** What an instance admin can be, by the stored role. Named apart from an organization's own owner and admin; no
+ *  organization page shows them. */
+export const INSTANCE_ROLE: Record<string, string> = {
+  platform_owner: "Instance owner", platform_admin: "Instance manager", platform_security: "Security manager",
+  platform_auditor: "Auditor", platform_support: "Support", platform_developer: "Developer",
+}
+const isInstanceRole = (role: string) => role.startsWith("platform_") // reserved: no organization role may start so
+/** Someone's roles in the organization itself; empty for someone who is only an instance admin. */
+export const orgRole = (role: string) => role.split(",").filter((r) => r && !isInstanceRole(r)).join(", ")
+export const instanceRoles = (role: string) => role.split(",").filter(isInstanceRole).map((r) => INSTANCE_ROLE[r] ?? r)
 const roleIn = (me: Me, orgId: string) => me.orgs.find((o) => o.id === orgId)?.role
 export const membersSource = (me: Me, orgId: string): Source => {
   const org = me.orgs.find((o) => o.id === orgId)
-  // Who administers Auth is for platform staff: a plain member of the platform organization is there for app access only.
+  // Who administers Auth is for instance admins: a plain member of the platform organization is there for app access only.
   return org && (!org.pinned || org.role.split(",").some((r) => r.startsWith("platform_"))) ? "native" : directory(me)
 }
 // ponytail: goes by role name. A custom role given `ac:read` through the API (this console never grants it) is told it cannot

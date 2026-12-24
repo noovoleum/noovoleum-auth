@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react"
 import { useNavigate } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { KeyRound, LayoutGrid, ShieldCheck } from "lucide-react"
+import { KeyRound, LayoutGrid, ListChecks, ShieldCheck } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -12,13 +12,13 @@ import { SettingsLayout, type SettingsSectionDef } from "../components/settings-
 import { QueryState } from "../components/query-state"
 import { cn } from "@/lib/utils"
 import { columnHeadClass } from "@/components/ui/table"
-import { canOpenSection, PageHeader, SectionHeader, useMe } from "../shell"
+import { canOpenSection, PageHeader, SectionHeader, useMe, built, versionOf } from "../shell"
 import { json } from "../directory-data"
 import { ConfirmUserAction } from "./access"
 import { SecuritySection } from "./system-settings"
 import { OverviewSection } from "./system-overview"
 
-export type SystemSection = "overview" | "security" | "keys"
+export type SystemSection = "overview" | "security" | "keys" | "changelog"
 
 // Merged System settings page (CONSOLE §2 pages 1, 10 and 11): one destination
 // with a section nav, deep-linkable via ?section=. Old paths redirect here.
@@ -26,6 +26,7 @@ const SECTIONS: (SettingsSectionDef & { id: SystemSection })[] = [
   { id: "overview", label: "Overview", icon: LayoutGrid },
   { id: "security", label: "Security policy", icon: ShieldCheck },
   { id: "keys", label: "Signing keys & build", icon: KeyRound },
+  { id: "changelog", label: "Changelog", icon: ListChecks },
 ]
 
 export function SystemSettingsPage({ section }: { section?: SystemSection }) {
@@ -48,7 +49,7 @@ export function SystemSettingsPage({ section }: { section?: SystemSection }) {
       : <SettingsLayout sections={allowed} active={active} onSelect={select}>
           {requested && !allowed.some((s) => s.id === requested)
             ? <p role="alert" className="text-sm">You don’t have permission to view this section.</p>
-            : <>{active === "overview" && <OverviewSection />}{active === "security" && <SecuritySection />}{active === "keys" && <KeysSection />}</>}
+            : <>{active === "overview" && <OverviewSection />}{active === "security" && <SecuritySection />}{active === "keys" && <KeysSection />}{active === "changelog" && <ChangelogSection />}</>}
         </SettingsLayout>}
   </>
 }
@@ -78,7 +79,9 @@ type SystemInfo = {
   checked_at: string
   keys: SigningKey[]
   rotation_requests?: RotationRequest[]
+  changelog?: Release[]
 }
+type Release = { at: string; kind: "new" | "fixed" | "changed" | "internal"; title: string; pr: number | null; url: string | null }
 
 const systemQuery = (userId: string) => ({
   queryKey: ["system", userId],
@@ -169,7 +172,7 @@ function KeysSection() {
             headingLevel={3}
             icon={KeyRound}
             title="No signing keys stored"
-            description="Tokens cannot be signed until a platform operator provisions a signing key."
+            description="Tokens cannot be signed until an operator provisions a signing key."
             action={<Button variant="outline" disabled={refreshing} onClick={() => void query.refetch()}>{refreshing ? "Refreshing…" : "Refresh"}</Button>}
           />}
           <section aria-labelledby="rotation-requests" className="space-y-3">
@@ -199,5 +202,39 @@ function KeysSection() {
         description: "Create an audited request. The operator CLI publishes the key when it processes the request. The key can sign 24 hours after publication.",
         onSuccess: () => toast.success("Rotation request added") }}
       close={() => setRequesting(null)} refresh={refreshSystem} />}
+  </section>
+}
+
+const KIND = { new: ["New", "default"], fixed: ["Fixed", "secondary"], changed: ["Changed", "secondary"], internal: ["Internal", "outline"] } as const
+
+/** What each release changed, newest first. The version at the foot of the sidebar opens it. */
+function ChangelogSection() {
+  const me = useMe()
+  const query = useQuery({ ...systemQuery(me.user.id), enabled: !!me.systemRead })
+  const releases = query.data?.changelog ?? []
+  return <section className="space-y-3">
+    <SectionHeader title="Changelog" description="Every change merged to main is a release, newest first. Its version is the time of the merge, in UTC." />
+    <QueryState
+      pending={query.isPending}
+      pendingLabel="Loading changelog"
+      error={query.isError ? query.error : null}
+      errorTitle="Could not load the changelog."
+      onRetry={() => void query.refetch()}
+    >
+      {releases.length ? <Card className="gap-0 overflow-hidden py-0">
+        <ol aria-label="Releases" className="divide-y">
+          {releases.map((r) => {
+            const at = new Date(r.at)
+            const [label, variant] = KIND[r.kind]
+            return <li key={r.at + r.title} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-baseline gap-x-4 gap-y-1 px-4 py-3 text-sm sm:grid-cols-[9rem_5rem_minmax(0,1fr)_auto]">
+              <span className="font-mono text-xs text-muted-foreground" title={at.toLocaleString()}>{versionOf(at)}</span>
+              <Badge variant={variant}>{label}</Badge>
+              <span className="order-last col-span-3 min-w-0 [overflow-wrap:anywhere] first-letter:uppercase sm:order-none sm:col-span-1"><span>{r.title}</span>{at.getTime() === built?.getTime() && <Badge variant="outline" className="ml-2">This version</Badge>}</span>
+              {r.url && <a href={r.url} target="_blank" rel="noreferrer" aria-label={`Pull request ${r.pr}`} className="w-fit rounded-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline pointer-coarse:inline-flex pointer-coarse:min-h-11 pointer-coarse:items-center">#{r.pr}</a>}
+            </li>
+          })}
+        </ol>
+      </Card> : <EmptyState headingLevel={3} icon={ListChecks} title="No changelog in this build" description="Released images carry one. A development build does not." />}
+    </QueryState>
   </section>
 }

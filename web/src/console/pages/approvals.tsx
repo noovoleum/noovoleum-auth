@@ -1,19 +1,16 @@
-// Dedicated platform-role approvals queue (D8): pending elevation requests first by decision deadline,
-// then the recent closed rows. Decisions reuse the console's step-up and deliberate-confirmation organisms.
-import { useEffect, useState } from "react"
-import { Link } from "@tanstack/react-router"
+// Requests for instance roles (D8), around the Instance admins list: the pending ones above it by decision deadline, the
+// recent closed ones below. Decisions reuse the console's step-up and deliberate-confirmation organisms.
+import { useEffect, useState, type ReactNode } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { createColumnHelper, rowSortingFeature, tableFeatures, useTable } from "@tanstack/react-table"
-import { Check, Lock } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { EmptyRow, EmptyState } from "@/components/ui/empty-state"
 import { toast } from "@/components/ui/toast"
 import { DataTable } from "../components/data-table"
 import { QueryState } from "../components/query-state"
 import { ConfirmButton } from "../confirm"
-import { json } from "../directory-data"
-import { PageHeader, SectionHeader, useMe } from "../shell"
+import { INSTANCE_ROLE, json } from "../directory-data"
+import { SectionHeader, useMe } from "../shell"
 import { ConfirmUserAction, type UserAction } from "./access"
 
 type Elevation = {
@@ -35,14 +32,6 @@ type Elevation = {
 }
 type Elevations = { can_request: boolean; items: Elevation[] }
 
-const ROLE_LABEL: Record<string, string> = {
-  platform_owner: "Owner",
-  platform_admin: "Admin",
-  platform_security: "Security",
-  platform_auditor: "Auditor",
-  platform_support: "Support",
-  platform_developer: "Developer",
-}
 const STATUS_LABEL: Record<Elevation["status"], string> = { pending: "Pending", approved: "Approved", denied: "Denied", cancelled: "Cancelled", expired: "Expired" }
 const REQUEST_REFUSALS = ["invalid_request", "invalid_roles", "request_pending", "no_change", "inactive_user", "no_approval_needed",
   "requester_ineligible", "separation_of_duties", "forbidden", "request_closed", "request_expired", "second_owner_required", "owner_invariant"]
@@ -83,7 +72,7 @@ function statusBadge(row: Elevation) {
 }
 
 function roleBadges(row: Elevation) {
-  return <div className="flex flex-wrap gap-1">{row.roles.map((role) => <Badge key={role} variant={role === "platform_owner" ? "default" : "outline"}>{ROLE_LABEL[role] ?? role}</Badge>)}</div>
+  return <div className="flex flex-wrap gap-1">{row.roles.map((role) => <Badge key={role} variant={role === "platform_owner" ? "default" : "outline"}>{INSTANCE_ROLE[role] ?? role}</Badge>)}</div>
 }
 
 function subjectCell(row: Elevation) {
@@ -100,7 +89,7 @@ function decisionBy(row: Elevation) {
   return <>—</>
 }
 
-export function ApprovalsPage() {
+export function AccessRequests({ children }: { children: ReactNode }) {
   const me = useMe()
   const cache = useQueryClient()
   const canSee = me.platformRead === true
@@ -111,7 +100,8 @@ export function ApprovalsPage() {
   const items = query.data?.items ?? []
   const pending = items.filter((row) => row.status === "pending").sort((a, b) => a.decision_deadline.localeCompare(b.decision_deadline) || a.id.localeCompare(b.id))
   const history = items.filter((row) => row.status !== "pending")
-  const refresh = () => cache.invalidateQueries({ queryKey: ["elevation-requests"] })
+  // An approval changes the list of admins between the two tables as well.
+  const refresh = () => Promise.all([["elevation-requests"], ["staff"]].map((queryKey) => cache.invalidateQueries({ queryKey })))
   const refusal = (e: Error & { code?: string }) => {
     const code = e.code ?? ""
     if (code === "step_up_required") return false
@@ -129,17 +119,17 @@ export function ApprovalsPage() {
   const approve = (row: Elevation) => {
     setNotice("")
     setAction({
-      title: `Approve elevation for ${row.subject.name}`,
-      description: `Grants ${row.roles.map((role) => ROLE_LABEL[role] ?? role).join(", ")}. ${row.roles.includes("platform_owner") ? "Another active owner with two-step verification approves this owner addition." : "The change is applied in the same step as this confirmation."}`,
+      title: `Approve access for ${row.subject.name}`,
+      description: `Grants ${row.roles.map((role) => INSTANCE_ROLE[role] ?? role).join(", ")}. ${row.roles.includes("platform_owner") ? "Another active owner with two-step verification approves this owner addition." : "The change is applied in the same step as this confirmation."}`,
       url: `/v1/engine/elevation-requests/${encodeURIComponent(row.id)}/approve`, method: "POST", fields: {},
       back: refusal,
-      onSuccess: () => toast.success("Elevation approved"),
+      onSuccess: () => toast.success("Access approved"),
     })
   }
 
   const pendingColumns = elevationHelper.columns([
     elevationHelper.display({
-      id: "subject", header: "Subject", meta: { className: "min-w-44 whitespace-normal" },
+      id: "subject", header: "Person", meta: { className: "min-w-44 whitespace-normal" },
       cell: ({ row }) => subjectCell(row.original),
     }),
     elevationHelper.display({
@@ -159,9 +149,9 @@ export function ApprovalsPage() {
       cell: ({ row }) => {
         const r = row.original
         return <div className="flex items-center justify-end gap-1.5">
-          {r.can_approve && Date.parse(r.decision_deadline) > Date.now() && <Button type="button" size="sm" aria-label={`Approve elevation for ${r.subject.name}`} onClick={() => approve(r)}>Approve</Button>}
-          {r.can_deny && <ConfirmButton mode="double" size="sm" variant="outline" label="Deny" aria-label={`Deny elevation for ${r.subject.name}`} description="Close this request without granting the roles." onConfirm={() => simple(r, "deny")} />}
-          {r.can_cancel && <ConfirmButton mode="double" size="sm" variant="ghost" label="Cancel request" aria-label={`Cancel elevation request for ${r.subject.name}`} description="Withdraw this request." onConfirm={() => simple(r, "cancel")} />}
+          {r.can_approve && Date.parse(r.decision_deadline) > Date.now() && <Button type="button" size="sm" aria-label={`Approve access for ${r.subject.name}`} onClick={() => approve(r)}>Approve</Button>}
+          {r.can_deny && <ConfirmButton mode="double" size="sm" variant="outline" label="Deny" aria-label={`Deny access for ${r.subject.name}`} description="Close this request without granting the roles." onConfirm={() => simple(r, "deny")} />}
+          {r.can_cancel && <ConfirmButton mode="double" size="sm" variant="ghost" label="Cancel request" aria-label={`Cancel request for ${r.subject.name}`} description="Withdraw this request." onConfirm={() => simple(r, "cancel")} />}
           {!r.can_approve && !r.can_deny && !r.can_cancel && <span className="text-xs text-muted-foreground">No action for you</span>}
         </div>
       },
@@ -173,7 +163,7 @@ export function ApprovalsPage() {
       cell: ({ row }) => statusBadge(row.original),
     }),
     elevationHelper.display({
-      id: "subject", header: "Subject", meta: { className: "min-w-32 whitespace-normal" },
+      id: "subject", header: "Person", meta: { className: "min-w-32 whitespace-normal" },
       cell: ({ row }) => subjectCell(row.original),
     }),
     elevationHelper.display({
@@ -197,36 +187,22 @@ export function ApprovalsPage() {
   const historyTable = useTable({ features: elevationFeatures, columns: historyColumns, data: history })
 
   return <>
-    <PageHeader title="Approvals" description="Platform-role elevation requests. Decide before the 24-hour deadline; expired requests close automatically."
-      actions={me.elevationRequest === true ? <Button asChild variant="outline"><Link to="/system/staff">Request elevation</Link></Button> : null} />
-    {!canSee ? <EmptyState icon={Lock} title="You don’t have access to approvals" description="Viewing elevation requests needs platform read access." />
-      : <QueryState
-        pending={query.isPending}
-        pendingLabel="Loading approvals"
-        error={query.isError ? query.error : null}
-        errorTitle="Could not load approvals"
-        onRetry={() => void query.refetch()}
-        retrying={query.isRefetching}
-        rows={5}
-      >
-        <div className="space-y-6">
-          {me.elevationDecide !== true && <p className="text-sm text-muted-foreground">You can view requests. Approving or denying them needs the elevation decision permission.</p>}
-          {notice && <p role="alert" className="text-sm text-destructive">{notice}</p>}
-          <section aria-label="Pending elevation requests" className="space-y-3">
-            <SectionHeader title="Pending requests" description="Ordered by decision deadline. Approval uses a fresh authenticator or emailed code." />
-            {pending.length ? <DataTable table={pendingTable} columnCount={pendingColumns.length} tableClassName="w-full"
-              rowAttrs={(row) => ({ "data-elevation-id": row.id, "data-elevation-status": row.status })} />
-              : <EmptyState icon={Check} title="No pending elevation requests" description="When someone asks for a platform role, the request appears here with its decision deadline."
-                  action={query.data?.can_request ? <Button asChild variant="outline"><Link to="/system/staff">Request elevation</Link></Button> : undefined} />}
-          </section>
-          <section aria-label="Recent elevation history" className="space-y-3">
-            <SectionHeader title="Recent history" description="The latest approved, denied, cancelled and expired requests." />
-            {history.length ? <DataTable table={historyTable} columnCount={historyColumns.length} tableClassName="w-full"
-              rowAttrs={(row) => ({ "data-elevation-id": row.id, "data-elevation-status": row.status })} />
-              : <EmptyRow>No closed elevation requests yet.</EmptyRow>}
-          </section>
-        </div>
-      </QueryState>}
+    {query.isError && <QueryState pending={false} pendingLabel="" error={query.error} errorTitle="Could not load access requests"
+      onRetry={() => void query.refetch()} retrying={query.isRefetching}>{null}</QueryState>}
+    {notice && <p role="alert" className="text-sm text-destructive">{notice}</p>}
+    {pending.length > 0 && <section aria-label="Pending access requests" className="space-y-3">
+      <SectionHeader title="Waiting for a decision" description={me.elevationDecide === true
+        ? "Adding an instance owner needs a second owner’s approval. A request nobody decides closes at its deadline."
+        : "You can view requests. Approving or denying them needs the permission to decide."} />
+      <DataTable table={pendingTable} columnCount={pendingColumns.length} tableClassName="w-full"
+        rowAttrs={(row) => ({ "data-elevation-id": row.id, "data-elevation-status": row.status })} />
+    </section>}
+    {children}
+    {history.length > 0 && <section aria-label="Recent access requests" className="space-y-3">
+      <SectionHeader title="Recent requests" />
+      <DataTable table={historyTable} columnCount={historyColumns.length} tableClassName="w-full"
+        rowAttrs={(row) => ({ "data-elevation-id": row.id, "data-elevation-status": row.status })} />
+    </section>}
     {action && <ConfirmUserAction action={action} blocked={query.isFetching} close={() => setAction(undefined)} refresh={refresh} />}
   </>
 }
