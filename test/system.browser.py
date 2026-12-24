@@ -41,6 +41,7 @@ REPO = "https://github.com/noovoleum/noovoleum-auth/pull/"
 BUILT = os.environ.get("VITE_CREATED")  # the build's, when the suite runs beside it
 CHANGELOG = [{"at": at, "kind": kind, "title": title, "pr": pr, "url": pr and f"{REPO}{pr}"} for at, kind, title, pr in [
     (BUILT or "2026-12-23T23:16:04+07:00", "changed", "Platform settings as its own area, and a sidebar that stays still", 134),
+    ("2026-12-23T23:16:01+07:00", "internal", "a merge in the same minute, so with the same version", 133),
     ("2026-12-23T16:00:24+07:00", "new", "app roles for staff in the Noovoleum organization, several roles per person", 130),
     ("2026-12-23T09:22:34+07:00", "fixed", "service name is the product name", 131),
     ("2026-12-22T12:35:35+07:00", "internal", "balance the server tests and skip them on UI-only PRs", 127),
@@ -173,12 +174,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             rows = page.get_by_role("list", name="Releases").get_by_role("listitem")
             expect(rows).to_have_count(len(CHANGELOG))
             for text in ("v2026.1223.0900", "New", "app roles for staff in the Noovoleum organization, several roles per person"):
-                expect(rows.nth(1).get_by_text(text, exact=True)).to_be_visible()
-            pull = rows.nth(1).get_by_role("link", name="Pull request 130", exact=True)
+                expect(rows.nth(2).get_by_text(text, exact=True)).to_be_visible()
+            pull = rows.nth(2).get_by_role("link", name="Pull request 130", exact=True)
             expect(pull).to_have_attribute("href", REPO + "130")
             if phone:
                 assert pull.bounding_box()["height"] >= 44, pull.bounding_box()
-            expect(rows.nth(4).get_by_role("link")).to_have_count(0)
+            expect(rows.nth(5).get_by_role("link")).to_have_count(0)
             expect(page.get_by_text("This version", exact=True)).to_have_count(1 if BUILT else 0)
             shot("system-changelog")
             system["changelog"] = []

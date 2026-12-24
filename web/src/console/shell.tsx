@@ -158,9 +158,9 @@ function backLink(me: Me | undefined, from: Place | undefined): LinkProps {
 // When this build's commit was made, in UTC: each deploy reads differently. The commit itself is for platform staff only,
 // and so is the changelog this links them to; the bundle is public, so it never carries either.
 const created = new Date(import.meta.env.VITE_CREATED ?? "")
-const built = Number.isNaN(created.getTime()) ? undefined : created
+export const built = Number.isNaN(created.getTime()) ? undefined : created
 export const versionOf = (date: Date) => date.toISOString().replace(/^(\d+)-(\d+)-(\d+)T(\d+):(\d+).*/, "v$1.$2$3.$4$5")
-export const VERSION = built ? versionOf(built) : "Development build"
+const VERSION = built ? versionOf(built) : "Development build"
 export function Version({ me }: { me?: Me }) {
   const title = built && `Built from the code of ${built.toLocaleString()}`
   return me?.systemRead

@@ -12,7 +12,7 @@ import { SettingsLayout, type SettingsSectionDef } from "../components/settings-
 import { QueryState } from "../components/query-state"
 import { cn } from "@/lib/utils"
 import { columnHeadClass } from "@/components/ui/table"
-import { canOpenSection, PageHeader, SectionHeader, useMe, VERSION, versionOf } from "../shell"
+import { canOpenSection, PageHeader, SectionHeader, useMe, built, versionOf } from "../shell"
 import { json } from "../directory-data"
 import { ConfirmUserAction } from "./access"
 import { SecuritySection } from "./system-settings"
@@ -224,12 +224,12 @@ function ChangelogSection() {
       {releases.length ? <Card className="gap-0 overflow-hidden py-0">
         <ol aria-label="Releases" className="divide-y">
           {releases.map((r) => {
-            const version = versionOf(new Date(r.at))
+            const at = new Date(r.at)
             const [label, variant] = KIND[r.kind]
             return <li key={r.at + r.title} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-baseline gap-x-4 gap-y-1 px-4 py-3 text-sm sm:grid-cols-[9rem_5rem_minmax(0,1fr)_auto]">
-              <span className="font-mono text-xs text-muted-foreground" title={new Date(r.at).toLocaleString()}>{version}</span>
+              <span className="font-mono text-xs text-muted-foreground" title={at.toLocaleString()}>{versionOf(at)}</span>
               <Badge variant={variant}>{label}</Badge>
-              <span className="order-last col-span-3 min-w-0 [overflow-wrap:anywhere] first-letter:uppercase sm:order-none sm:col-span-1"><span>{r.title}</span>{version === VERSION && <Badge variant="outline" className="ml-2">This version</Badge>}</span>
+              <span className="order-last col-span-3 min-w-0 [overflow-wrap:anywhere] first-letter:uppercase sm:order-none sm:col-span-1"><span>{r.title}</span>{at.getTime() === built?.getTime() && <Badge variant="outline" className="ml-2">This version</Badge>}</span>
               {r.url && <a href={r.url} target="_blank" rel="noreferrer" aria-label={`Pull request ${r.pr}`} className="w-fit rounded-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline pointer-coarse:inline-flex pointer-coarse:min-h-11 pointer-coarse:items-center">#{r.pr}</a>}
             </li>
           })}

@@ -15,7 +15,7 @@ export function releases(text: string): Release[] {
     const squash = /^(.*) \(#(\d+)\)$/.exec(subject)
     const full = (merge && body.trim().split("\n")[0]) || squash?.[1] || subject
     const [, type = "", title = full] = /^([a-z]+)(?:\([^)]*\))?!?: +(.+)$/.exec(full) ?? []
-    const kind = KINDS[type]
+    const kind = Object.hasOwn(KINDS, type) ? KINDS[type] : undefined
     const pr = Number(merge?.[1] ?? squash?.[2]) || null
     // An area prefix such as "ui:" is not a kind; it stays in the title.
     return { at, kind: kind ?? "changed", title: kind ? title : full, pr, url: pr ? `https://github.com/noovoleum/noovoleum-auth/pull/${pr}` : null }
