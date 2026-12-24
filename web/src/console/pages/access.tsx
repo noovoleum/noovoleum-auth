@@ -289,7 +289,10 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
     setWorking(true); setError("")
     try { await mail.send() } catch (e) { setError(e instanceof Error ? e.message : "Could not send the code.") } finally { setWorking(false) }
   }
-  if (!way) return <p className="text-sm">This needs a passkey, an authenticator code or an emailed code, and none is available for your account.</p>
+  if (!way) return <div className="space-y-4">
+    <p className="text-sm">This needs a passkey, an authenticator code or an emailed code, and none is available for your account.</p>
+    <DialogFooter>{back}<Button variant="outline" type="button" onClick={onCancel}>Cancel</Button></DialogFooter>
+  </div>
   return <form onSubmit={(event) => {
     event.preventDefault()
     if (way !== "passkey") onProof({ method: way, code: String(new FormData(event.currentTarget).get("code") ?? "") })

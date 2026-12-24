@@ -219,7 +219,8 @@ export async function stepUp(actor: string, sid: string, required: string | stri
 }
 
 /** POST /v1/step-up/passkey: the WebAuthn request options for one confirmation by this session. One live challenge per
- *  session, two minutes; a new one replaces the old. It is not a sign-in challenge, and a sign-in's answer is not taken here. */
+ *  session, two minutes; a new one replaces the old. At most ten a minute per user: each is a write under the ACL lock.
+ *  It is not a sign-in challenge, and a sign-in's answer is not taken here. */
 async function passkeyChallenge(r: Request) {
   if (r.headers.get("origin") !== origin) return err(403, "invalid_origin")
   const { active: s } = await auth.api.noovLiveSession({ headers: r.headers })
@@ -228,6 +229,7 @@ async function passkeyChallenge(r: Request) {
   return asActor({ actor: `user:${userId}`, userId, op: "step-up.passkey" }, () => transaction(async (c) => {
     const { rows } = await c.query<{ id: string; transports: string | null }>(`select "credentialID" id,transports from passkey where "userId"=$1 order by "createdAt",id`, [userId])
     if (!rows.length) return err(404,"step_up_passkey_unavailable")
+    if (!await tick(c, `noov:step-up-challenge:${userId}`, 10, "1 minute")) return err(429,"step_up_rate_limit")
     await c.query(`delete from verification where identifier=$1`, [identifier])
     await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '2 minutes',now(),now())`, [randomUUID(), identifier, challenge])
     return reply({ challenge, rpId: passkeyRp.id, timeout: 120_000, userVerification: "required",

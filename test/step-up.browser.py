@@ -298,6 +298,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(confirm.get_by_role("link", name="Account security")).to_have_attribute("href", "/account/security")
                 shot("step-up-unavailable")
                 assert patches[-1]["code"] == CODE, "the unavailable dialog must not send anything"
+                confirm.get_by_role("button", name="Cancel", exact=True).click()
+                expect(confirm).to_have_count(0)
 
                 # 6. Account security, an account with no local password: a session alone is not enough. The enrolment
                 #    needs the code mailed to this session, on the step that starts it and on the one that confirms it.

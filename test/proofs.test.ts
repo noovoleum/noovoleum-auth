@@ -4255,6 +4255,28 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     } finally { await dropPasskeys() }
   })
 
+  test("one passkey answer sent twice at once confirms exactly one action", async () => {
+    try {
+      const key = await softPasskey(operatorId), code = key.answer(await challengeFor())
+      const both = await Promise.all([1, 2].map(() => suspend({ suspended: true, method: "passkey", code }).then(outcome)))
+      expect(both.map(([status]) => status).sort()).toEqual([200, 403])
+      // Refused where its challenge is checked, or where it is spent, whichever the other request reached first.
+      expect(["step_up_passkey_failed", "step_up_required"]).toContain(both.find(([status]) => status === 403)![1])
+      expect([await banned(), (await q(`select 1 from verification where identifier=$1`, [`noov:step-up-passkey:${operatorId}:${sid}`])).length]).toEqual([true, 0])
+    } finally { await dropPasskeys() }
+  })
+
+  test("at most ten passkey challenges a minute per user, and a refused request leaves the live one usable", async () => {
+    try {
+      const key = await softPasskey(operatorId)
+      let live = ""
+      for (let n = 0; n < 10; n++) live = await challengeFor()
+      expect(await outcome(await askPasskey())).toEqual([429, "step_up_rate_limit"])
+      expect(await outcome(await askPasskey(await signIn(A_HOST, operator)))).toEqual([429, "step_up_rate_limit"]) // the account's limit, not the session's
+      expect((await suspend({ suspended: true, method: "passkey", code: key.answer(live) })).status).toBe(200)
+    } finally { await dropPasskeys() }
+  })
+
   test("adding a passkey takes a confirmation: a code for any account, the passkey it already has, each good once", async () => {
     const register = (who: Jar, proof?: unknown) => req(A_HOST, "/api/auth/passkey/generate-register-options",
       { jar: who, headers: proof === undefined ? {} : { "x-auth-confirm": typeof proof === "string" ? proof : JSON.stringify(proof) } })
@@ -4274,7 +4296,8 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       expect(await outcome(await register(who, proof))).toEqual([403, "step_up_required"]) // spent
       const key = await softPasskey(codelessId)
       const answer = { method: "passkey", code: key.answer(await challengeFor(who)) }
-      expect((await register(who, answer)).status).toBe(200)
+      const both = await Promise.all([register(who, answer), register(who, answer)]) // at once: still good once
+      expect(both.map((r) => r.status).sort()).toEqual([200, 403])
       expect(await outcome(await register(who, answer))).toEqual([403, "step_up_passkey_failed"])
     } finally { await dropPasskeys() }
   })
@@ -9672,6 +9695,33 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
         await qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, target.id])
       }
     })
+  }, 120_000)
+
+  test("two owner additions at once cannot pass three: the one that commits second is refused", async () => {
+    const third = await user("cap-third"), fourth = await user("cap-fourth"), before = await receipts(), proof = await fresh()
+    // Same fence as above: two owners at the preflight, three once the other addition has committed.
+    const fence = await db.connect()
+    let pending: Promise<Response> | undefined
+    try {
+      await fence.query("begin")
+      await fence.query(`select revision from acl_revision where one for update`)
+      const { rows: [{ pid }] } = await fence.query("select pg_backend_pid() pid")
+      pending = staff(operatorJar, fourth.id, { roles: ["platform_owner"], ...proof })
+      for (let n = 0; !(await q(`select 1 from pg_stat_activity where datname=current_database() and $1=any(pg_blocking_pids(pid))`, [pid])).length; n++) {
+        if (n > 2000) throw new Error("the role change never waited for the ACL fence")
+        await Bun.sleep(5)
+      }
+      await fence.query("select set_config('noov.actor', 'test:fixture', true)")
+      await fence.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, third.id])
+      await fence.query("commit")
+      expect(await outcome(await pending)).toEqual([409, "owner_invariant"])
+      expect([await roleOf(third.id), await roleOf(fourth.id), await receipts()]).toEqual(["platform_owner", null, before])
+    } finally {
+      await fence.query("rollback").catch(() => {})
+      fence.release()
+      await pending?.catch(() => {})
+      await qaRepair(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [third.id, fourth.id]])
+    }
   }, 120_000)
 
   // Last: it leaves the operator without a usable second factor.

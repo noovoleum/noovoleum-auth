@@ -144,7 +144,7 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     not authorize these writes. Staff/owner suspension and session termination remain protected.
   - A passkey confirms with `method: "passkey"` and the browser's assertion as `code`. `POST /v1/step-up/passkey` gives the
     session its WebAuthn request options: one live challenge per session, two minutes, replaced by the next request and
-    spent by the one action that commits with it. The server checks the challenge, the Auth origin and RP ID, user
+    spent by the one action that commits with it; at most ten requests per user in a minute. The server checks the challenge, the Auth origin and RP ID, user
     verification, that the key is the account's own, and that a key which counts its uses has moved forward. A passkey
     sign-in, or its challenge, is never a step-up. Tries share the same per-user limit as codes.
   - Adding a passkey (Account security) takes a step-up of its own, because a passkey can then confirm critical actions: a
