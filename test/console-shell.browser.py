@@ -37,7 +37,7 @@ ORGS = [
     {"id": "bangchak", "slug": "bcp-th", "name": "Bangchak Partners", "role": "member", "permissions": []},
 ]
 ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": True}, "orgs": ORGS,
-      "platformOwner": True, "appRead": True, "appManage": True, "settingsRead": True, "auditRead": True, "orgRead": True,
+      "platformOwner": True, "platformDeveloper": True, "appRead": True, "appManage": True, "settingsRead": True, "auditRead": True, "orgRead": True,
       "orgManage": True, "userRead": True, "sessionRead": True}
 MEMBERS = [{"id": f"m{i}", "role": role, "createdAt": "2026-10-01T03:00:00Z", "user": {"id": u, "name": n, "email": f"{u}@nusantara.example"}}
            for i, (u, n, role) in enumerate([("raisal", "Raisal Wardana", "owner"), ("devi", "Devi Lestari", "admin"), ("budi", "Budi Santoso", "dispatcher"), ("sari", "Sari Wulandari", "member")])]
@@ -194,12 +194,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             crumbs = page.get_by_role("navigation", name="Breadcrumb")
 
             # 1. My apps with no remembered org: first membership. The sidebar holds that organization's pages, and one way
-            # into the platform's at its foot; nothing of the platform is mixed in.
+            # into the platform's and into Developer at its foot; nothing of either is mixed in.
             page.goto(origin + "/")
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
             expect_org("Nusantara Energi")
             nav = open_sidebar()
-            org_items = ["Overview", "Members", "Roles", "Single sign-on", "Audit log", "Instance settings"]
+            org_items = ["Overview", "Members", "Roles", "Audit log", "General", "Single sign-on", "Developer", "Instance settings"]
             expect(nav.get_by_role("link")).to_have_text(org_items)
             # The version, at the foot. The build behind it is for instance admins, so here it is not a link (system suite: it is).
             built = os.environ.get("VITE_CREATED")  # the build's, when the suite runs beside it
@@ -218,7 +218,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # 1c. The list is the same, in the same place, on every page of the organization.
             spots = []
-            for path, current in (("overview", "Overview"), ("members", "Members"), ("roles", "Roles"), ("audit", "Audit log")):
+            for path, current in (("overview", "Overview"), ("members", "Members"), ("roles", "Roles"), ("audit", "Audit log"), ("settings", "General")):
                 page.goto(origin + f"/orgs/nusantara/{path}")
                 nav = open_sidebar()
                 expect(nav.get_by_role("link")).to_have_text(org_items)
@@ -261,22 +261,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page).to_have_url(origin + "/orgs/nusantara/members?from=test#kept")
             expect_org("Nusantara Energi")
 
-            # 1g. Developer, from the account menu, is separate too. Back to app returns to the page it was opened from.
-            def open_developer():
-                page.get_by_role("button", name="Account menu", exact=True).click()
-                page.get_by_role("menuitem", name="Developer", exact=True).click()
-                expect(page).to_have_url(origin + "/dev")
-            page.goto(origin + "/applications?q=part#kept")
-            open_developer()
-            expect(page.get_by_role("menu")).to_have_count(0)
-            expect(page.get_by_role("main")).to_be_focused()  # the button that opened the menu went with the console's shell
+            # 1g. Developer, from the foot of the sidebar, is separate too. Back to app returns to the page it was opened from.
+            page.goto(origin + "/orgs/nusantara/members?from=test#kept")
+            open_sidebar().get_by_role("link", name="Developer", exact=True).click()
+            expect(page).to_have_url(origin + "/dev")
+            if not phone:
+                expect(page.get_by_role("main")).to_be_focused()  # the link that led here went with the console's shell
             nav = open_sidebar()
             expect(nav.get_by_role("link")).to_have_text(["Back to app", "Developer tools", "Integration", "API docs"])
             shot("developer")
             nav.get_by_role("link", name="Integration", exact=True).click()
             expect(page).to_have_url(origin + "/dev/integration")
             open_sidebar().get_by_role("link", name="Back to app", exact=True).click()
-            expect(page).to_have_url(origin + "/applications?q=part#kept")
+            expect(page).to_have_url(origin + "/orgs/nusantara/members?from=test#kept")
 
             # 1e. Neither the breadcrumb nor Back to app leads to a page this person cannot open.
             page.route("**/v1/me", limited := lambda r: r.fulfill(json={**ME, "appRead": False, "userRead": False}))
@@ -284,7 +281,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + path)
                 expect(crumbs.get_by_text(step, exact=True)).to_be_visible()
                 expect(crumbs.get_by_role("link", name=step, exact=True)).to_have_count(0)
-            open_developer()
+            page.keyboard.press("Control+k")
+            page.get_by_role("dialog").get_by_role("option", name="Developer tools", exact=True).click()
+            expect(page).to_have_url(origin + "/dev")
             expect(open_sidebar().get_by_role("link", name="Back to app", exact=True)).to_have_attribute("href", "/")
             close_sidebar()
             page.unroute("**/v1/me", limited)
@@ -294,7 +293,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/")
             nav = open_sidebar()
             expect(nav.get_by_role("link", name="Members", exact=True)).to_be_visible()
-            expect(nav.get_by_role("link", name="Instance settings", exact=True)).to_have_count(0)
+            for name in ("Instance settings", "Developer"):
+                expect(nav.get_by_role("link", name=name, exact=True)).to_have_count(0)
             close_sidebar()
             page.goto(origin + "/system/users")
             expect(open_sidebar().get_by_role("link")).to_have_text(["Back to app"])
@@ -343,7 +343,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             finder.fill("bcp")  # by slug
             expect(page.get_by_role("option", name="Nusantara Energi owner", exact=True)).to_have_count(0)
             page.get_by_role("option", name="Bangchak Partners member", exact=True).click()
-            expect(page).to_have_url(origin + "/orgs/bangchak/overview")
+            expect(page).to_have_url(origin + "/orgs/bcp-th/overview")
             if not phone:  # a phone's bar has no room for a single step, which the page heading repeats
                 expect(crumbs.locator("[aria-current=page]")).to_have_text("Overview")
             expect_org("Bangchak Partners")
@@ -355,7 +355,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
             expect_org("Bangchak Partners")
             nav = open_sidebar()
-            expect(nav.get_by_role("link", name="Overview", exact=True)).to_have_attribute("href", "/orgs/bangchak/overview")
+            expect(nav.get_by_role("link", name="Overview", exact=True)).to_have_attribute("href", "/orgs/bcp-th/overview")
             close_sidebar()
             shot("my-apps")
             # A stale or foreign remembered id falls back to the first membership.
@@ -407,11 +407,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             menu = page.get_by_role("menu")
             for text in ("Raisal Wardana", "raisal@noovoleum.example", "Instance owner"):
                 expect(menu.get_by_text(text, exact=True)).to_be_visible()
-            expect(menu.get_by_role("menuitem", name="Account security")).to_be_visible()
+            expect(menu.get_by_role("menuitem", name="Account settings")).to_be_visible()
             expect(menu.get_by_role("menuitem", name="Sign out")).to_be_visible()
             shot("account-menu")
-            menu.get_by_role("menuitem", name="Account security").click()
-            expect(page).to_have_url(origin + "/account/security")
+            menu.get_by_role("menuitem", name="Account settings").click()
+            expect(page).to_have_url(origin + "/account")
+            expect(open_sidebar().get_by_role("link")).to_have_text(["Back to app", "General", "Security", "Devices"])
+            close_sidebar()
 
             # 5b. No launchable app yet: the app selector is still there, with this app in it.
             page.route("**/v1/me/apps", no_apps := lambda r: r.fulfill(json=[]))
@@ -606,7 +608,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(palette.get_by_role("option", name="App permissions", exact=True)).to_have_count(0)
             page.get_by_placeholder("Jump to an organisation or page…").fill("Bangchak Partners audit")
             palette.get_by_role("option", name="Audit log", exact=True).click()
-            expect(page).to_have_url(origin + "/orgs/bangchak/audit")
+            expect(page).to_have_url(origin + "/orgs/bcp-th/audit")
             assert page.evaluate("localStorage.getItem('noov.auth.lastOrg.raisal')") == "bangchak"
             page.goto(origin + "/registered-apps")
             expect(page.get_by_role("heading", name="Applications", exact=True)).to_be_visible()

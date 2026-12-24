@@ -11,6 +11,7 @@ import { cleanRedirect, hashSecret, hasPassword, mailedCode, stripLoopbackRedire
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
 import { insertKeyRotationRequest, listKeyRotationRequests } from "./key-rotation-requests.ts"
 import type { ElevationRequestRow } from "./elevation-requests.ts"
+import { recordId, SLUG, USERNAME, usernameOf } from "./identity.ts"
 import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
@@ -81,6 +82,11 @@ function checkedIcon(bytes: Buffer) {
   if (encoded.length>256*1024) return err(400,"invalid_icon")
   return encoded
 }
+const PICTURE = { "content-type":"image/png", "cache-control":"private, no-store", "x-content-type-options":"nosniff" }
+const setAvatar = (c: Reader, table: "user_avatar" | "org_avatar", id: string, png: Buffer | null) => png
+  ? c.query(`insert into ${table}(id,png) values($1,$2) on conflict (id) do update set png=excluded.png,updated_at=now()`,[id,png])
+  : c.query(`delete from ${table} where id=$1`,[id])
+const slugTaken = (e: unknown) => { if ((e as { code?: string }).code === "23505") return err(409, "slug_taken"); throw e }
 const appFields = `a.app,a.audience,a.client_id,a.registry_url,reg.hash registry_hash,reg.fetched_at registry_fetched_at,reg.error registry_error,
   case when a.registry_url is not null and (reg.fetched_at is null or reg.fetched_at < clock_timestamp() - interval '2 hours') then true else false end registry_stale,
   reg.candidate is not null registry_candidate,
@@ -785,7 +791,57 @@ export async function engine(r: Request) {
           return reply({ ok:true })
         })
       }
+      if (p[0] === "me" && p[1] === "avatar" && p.length === 2) {
+        if (r.method === "GET") return readSnapshot(async (c) => {
+          const png = (await c.query<{ png: Buffer }>(`select png from user_avatar where id=$1`,[s.userId])).rows[0]?.png
+          if (!png) return err(404,"not_found")
+          return new Response(new Uint8Array(png), { headers: PICTURE })
+        })
+        if (r.method !== "PUT" && r.method !== "DELETE") return err(404,"not_found")
+        const png = r.method === "PUT" ? checkedIcon(await boundedBody(r)) : null
+        return transaction(async (c) => {
+          await setAvatar(c,"user_avatar",s.userId,png)
+          await c.query(`update "user" set "updatedAt"=now() where id=$1`,[s.userId]) // the audited row of this change
+          return reply({ ok:true })
+        })
+      }
+      if (p[0] === "orgs" && p[2] === "avatar" && p.length === 3 && ID.test(p[1] ?? "")) {
+        const org = p[1]!
+        if (r.method === "GET") return readSnapshot(async (c) => {
+          if (!(await c.query(`select 1 from member where "organizationId"=$1 and "userId"=$2`,[org,s.userId])).rowCount && !await platformCapability(s.userId,"auth:org:read",c)) return err(403,"forbidden")
+          const png = (await c.query<{ png: Buffer }>(`select png from org_avatar where id=$1`,[org])).rows[0]?.png
+          if (!png) return err(404,"not_found")
+          return new Response(new Uint8Array(png), { headers: PICTURE })
+        })
+        if (r.method !== "PUT" && r.method !== "DELETE") return err(404,"not_found")
+        const may = async (c: Reader) => await tenantAdmin(s.userId,org,c) || await platformCapability(s.userId,"auth:org:manage",c)
+        if (!await may(pool)) return err(403,"forbidden")
+        const png = r.method === "PUT" ? checkedIcon(await boundedBody(r)) : null
+        return transaction(async (c) => {
+          if (!await may(c)) return err(403,"forbidden")
+          // Also the audited row of this change.
+          if (!(await c.query(`update organization set name=name where id=$1`,[org])).rowCount) return err(404,"not_found")
+          await setAvatar(c,"org_avatar",org,png)
+          return reply({ ok:true })
+        })
+      }
       const b = r.method === "GET" || r.method === "DELETE" ? {} : await data(r)
+      if (p[0] === "me" && p.length === 1 && r.method === "PATCH") {
+        if (Object.keys(b).some((k) => k !== "username") || typeof b.username !== "string" || !USERNAME.test(b.username)) return err(400,"invalid_username")
+        return transaction(async (c) => {
+          // An id wins over a username in an address, so nobody may be called what somebody's id is.
+          if ((await c.query(`select 1 from "user" where id=$1`,[b.username])).rowCount) return err(409,"username_taken")
+          await c.query(`update "user" set "updatedAt"=now() where id=$1`,[s.userId]) // takes acl_revision, so two changes cannot cross
+          // Names are kept for good, so one person cannot collect them without end.
+          const had = (await c.query<{ username: string }>(`select username from user_handle where user_id=$1`,[s.userId])).rows
+          if (had.length >= 10 && !had.some((h) => h.username === b.username)) return err(409,"username_limit")
+          if (!(await c.query(`insert into user_handle(username,user_id) values($2,$1)
+            on conflict (username) do update set since=clock_timestamp() where user_handle.user_id=excluded.user_id`,[s.userId,b.username])).rowCount) return err(409,"username_taken")
+          // Who and when. The names are personal, so they stay in user_handle and out of the append-only log.
+          await writeAudit(c, `user:${s.userId}`, "user.username_changed", { userId: s.userId })
+          return reply({ ok:true })
+        })
+      }
       if (p[0] === "system") {
         if (p.length === 2 && p[1] === "key-rotation-requests" && r.method === "POST") {
           if (Object.keys(b).some((k) => !["alg", "method", "code"].includes(k))) return err(400, "invalid_request")
@@ -1674,7 +1730,7 @@ export async function engine(r: Request) {
           if (!await platformCapability(actor,isUser ? "auth:user:read" : "auth:org:read",c)) return err(403,"forbidden")
           const q = (u.searchParams.get("q") ?? "").trim().slice(0,100), after = u.searchParams.get("after") ?? ""
           if (after && !ID.test(after)) return err(400,"invalid_cursor")
-          const fields = isUser ? `id,name,email,deleted_at,(coalesce(banned,false) and ("banExpires" is null or "banExpires">now())) suspended`
+          const fields = isUser ? `id,name,email,${usernameOf('"user".id')} username,deleted_at,(coalesce(banned,false) and ("banExpires" is null or "banExpires">now())) suspended`
             : `id,name,slug,kind,status,deleted_at,"parentId" parent_id`
           const table = isUser ? `"user"` : `organization`
           const deleted = u.searchParams.get("deleted")
@@ -1685,19 +1741,19 @@ export async function engine(r: Request) {
               (strpos(lower(name),lower($2))>0 or strpos(lower(${search}),lower($2))>0) order by id limit 51`,[after,q])).rows
             return reply({ items: rows.slice(0,50), next: rows.length>50 ? rows[49]!.id : null })
           }
-          const item = (await c.query(`select ${fields} from ${table} where id=$1`,[id])).rows[0]
+          const item = (await c.query(`select ${fields} from ${table} where id=$1`,[await recordId(c, isUser ? "users" : "orgs", id)])).rows[0]
           if (!item) return err(404,"not_found")
           if (isUser) {
-            const memberships = (await c.query(`select o.id,o.name,m.role from member m join organization o on o.id=m."organizationId" where m."userId"=$1 order by o.name,o.id limit 101`,[id])).rows
-            const sessions = await platformCapability(s.userId,"auth:session:read",c) ? (await c.query(`select id,"createdAt" created_at,"expiresAt" expires_at from session where "userId"=$1 and "expiresAt">now() order by "expiresAt" desc limit 50`,[id])).rows : null
-            const staffRole = (await pinnedRole(c,id))?.role ?? ""
-            const protected_user = id===actor || hasStaffRole(staffRole)
+            const memberships = (await c.query(`select o.id,o.name,m.role from member m join organization o on o.id=m."organizationId" where m."userId"=$1 order by o.name,o.id limit 101`,[item.id])).rows
+            const sessions = await platformCapability(s.userId,"auth:session:read",c) ? (await c.query(`select id,"createdAt" created_at,"expiresAt" expires_at from session where "userId"=$1 and "expiresAt">now() order by "expiresAt" desc limit 50`,[item.id])).rows : null
+            const staffRole = (await pinnedRole(c,item.id))?.role ?? ""
+            const protected_user = item.id===actor || hasStaffRole(staffRole)
             return reply({ ...item, protected_user, developer: roleTokens(staffRole).some((role)=>role==="platform_developer"),
-              developer_editable: id!==actor && !item.suspended && !hasOwnerRole(staffRole), memberships: memberships.slice(0,100), more_memberships: memberships.length>100, apps: await appOverview(id,c), sessions })
+              developer_editable: item.id!==actor && !item.suspended && !hasOwnerRole(staffRole), memberships: memberships.slice(0,100), more_memberships: memberships.length>100, apps: await appOverview(item.id,c), sessions })
           }
-          const members = (await c.query(`select u.id,u.name,u.email,m.id member_id,m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 order by u.name,u.id limit 101`,[id])).rows
-          const roles = (await c.query(`select role from "organizationRole" where "organizationId"=$1 order by role limit 101`,[id])).rows
-          return reply({ ...item, pinned: id===await platformOrgId(c), eligible: (await chains([id],c)).get(id)?.eligible ?? false,
+          const members = (await c.query(`select u.id,u.name,u.email,m.id member_id,m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 order by u.name,u.id limit 101`,[item.id])).rows
+          const roles = (await c.query(`select role from "organizationRole" where "organizationId"=$1 order by role limit 101`,[item.id])).rows
+          return reply({ ...item, pinned: item.id===await platformOrgId(c), eligible: (await chains([item.id],c)).get(item.id)?.eligible ?? false,
             members: members.slice(0,100), more_members: members.length>100, roles: roles.slice(0,100).map((r) => r.role) })
         })
         if (isUser && !id && r.method === "POST") {
@@ -1744,23 +1800,26 @@ export async function engine(r: Request) {
           const name: unknown = b.name
           if (name !== undefined && (typeof name !== "string" || !name.trim() || name.length>100 || /[\u0000-\u001f\u007f]/.test(name))) return err(400,"invalid_name")
           if (!id) {
-            if (Object.keys(b).some((k) => !["name","slug"].includes(k)) || typeof name !== "string" || typeof b.slug !== "string" || !/^[a-z0-9][a-z0-9-]{1,62}$/.test(b.slug)) return err(400,"invalid_org")
+            if (Object.keys(b).some((k) => !["name","slug"].includes(k)) || typeof name !== "string" || typeof b.slug !== "string" || !SLUG.test(b.slug)) return err(400,"invalid_org")
             const newId = randomUUID()
-            await c.query(`insert into organization(id,name,slug,"createdAt",kind,status) values($1,$2,$3,now(),'partner','active')`,[newId,name.trim(),b.slug])
+            await c.query(`insert into organization(id,name,slug,"createdAt",kind,status) values($1,$2,$3,now(),'partner','active')`,[newId,name.trim(),b.slug]).catch(slugTaken)
             // A cross-tenant operator doesn't become a tenant member by creating the org.
             return reply({ id: newId },201)
           }
-          if (Object.keys(b).some((k) => !["name","status"].includes(k)) || (name===undefined && b.status===undefined) ||
+          if (Object.keys(b).some((k) => !["name","slug","status"].includes(k)) || (name===undefined && b.slug===undefined && b.status===undefined) ||
+            (b.slug!==undefined && (typeof b.slug !== "string" || !SLUG.test(b.slug))) ||
             (b.status!==undefined && b.status!=="active" && b.status!=="suspended")) return err(400,"invalid_org")
           if (id===await platformOrgId(c)) return err(403,"pinned_org")
-          const row = (await c.query(`select name,status from organization where id=$1 for update`,[id])).rows[0]
+          const row = (await c.query(`select name,slug,status from organization where id=$1 for update`,[id])).rows[0]
           if (!row) return err(404,"not_found")
           if (b.status!==undefined && !["active","suspended"].includes(row.status)) return err(409,"invalid_transition")
           const nextName = typeof name === "string" ? name.trim() : row.name
           const nextStatus = b.status ?? row.status
-          if (nextName!==row.name || nextStatus!==row.status) {
-            await c.query(`update organization set name=$2,status=$3 where id=$1`,[id,nextName,nextStatus])
-            await writeAudit(c, `user:${actor}`, nextStatus!==row.status ? "organization.status" : "organization.rename", { orgId:id, previousStatus:row.status, status:nextStatus })
+          const nextSlug = b.slug ?? row.slug // the old one keeps answering: trigger noov_org_slug
+          if (nextName!==row.name || nextSlug!==row.slug || nextStatus!==row.status) {
+            await c.query(`update organization set name=$2,slug=$4,status=$3 where id=$1`,[id,nextName,nextStatus,nextSlug]).catch(slugTaken)
+            await writeAudit(c, `user:${actor}`, nextStatus!==row.status ? "organization.status" : "organization.rename", { orgId:id, previousStatus:row.status, status:nextStatus,
+              ...(nextSlug!==row.slug && { previousSlug:row.slug, slug:nextSlug }) })
           }
           return reply({ ok:true })
         })

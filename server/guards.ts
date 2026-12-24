@@ -506,7 +506,7 @@ async function targetOrgs(body: Record<string, any>, activeOrg: string | null | 
 }
 /** Native org POSTs a session actor may still make on the platform org (B1): everything else goes through the CLI/
  *  /v1/admin adapter, so tenant owner/admin of the platform org can neither rename/delete it nor edit its roles/members. */
-const PLATFORM_ORG_SESSION_OK = new Set(["/organization/set-active", "/organization/has-permission", "/organization/check-slug"])
+const PLATFORM_ORG_SESSION_OK = new Set(["/organization/set-active", "/organization/has-permission"])
 
 type OrgSession = Awaited<ReturnType<typeof getSessionFromCtx>>
 /** Native reads that name an org's members and their roles. In the platform org that is who administers Auth, so they are for
@@ -532,6 +532,11 @@ async function orgWriteGuard(ctx: Ctx, session: OrgSession) {
     : body.organizationId || session.session.activeOrganizationId
   if (!org) return // the provider answers: nothing to act on
   if (!await tenantAdmin(session.user.id, String(org), pool)) throw forbidden("Only an owner or admin of an active organization can do this")
+  if (ctx.path === "/organization/update") {
+    // The name only: a slug is an instance admin's to change (engine), and the picture has its own checked route.
+    if (Object.keys(body.data ?? {}).some((k) => k !== "name")) throw new APIError("BAD_REQUEST", { code: "invalid_field", message: "Only the name can be changed here." })
+    checkName(body.data?.name, 100)
+  }
   if (ctx.path === "/organization/update-member-role" && await one(`select 1 from member where id = $1 and "userId" = $2`, [String(body.memberId ?? ""), session.user.id]))
     throw forbidden("Nobody changes their own role")
 }
@@ -667,9 +672,11 @@ function validName(c: Ctx) {
   const body = c.body ?? {}
   if ("image" in body) throw new APIError("BAD_REQUEST", { code: "invalid_field", message: "That field can't be changed here." })
   if (!("name" in body)) return
-  const name = body.name
-  if (typeof name !== "string" || !name.trim() || name !== name.trim() || name.length > NAME_MAX || HIDDEN.test(name))
-    throw new APIError("BAD_REQUEST", { code: "invalid_name", message: `Use 1 to ${NAME_MAX} characters for the name.` })
+  checkName(body.name, NAME_MAX)
+}
+function checkName(name: unknown, max: number) {
+  if (typeof name !== "string" || !name.trim() || name !== name.trim() || name.length > max || HIDDEN.test(name))
+    throw new APIError("BAD_REQUEST", { code: "invalid_name", message: `Use 1 to ${max} characters for the name.` })
 }
 
 // ---- the one hooks.before -----------------------------------------------------------------------------------------

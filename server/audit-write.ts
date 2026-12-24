@@ -49,7 +49,7 @@ const member = { orgId: id, userId: id, role: memberRoles, via: (v: unknown) => 
 const templateIds = (v: unknown) => Array.isArray(v) ? v.filter((x) => typeof x === "string" && /^[a-z][a-z0-9_-]{0,47}$/.test(x)) : undefined
 const role = { orgId: id, role: identifier, permission: permissions }
 const session = { sessionId: id, userId: id, apps: list }
-const organization = { orgId: id, previousStatus: status, status }
+const organization = { orgId: id, previousStatus: status, status, previousSlug: identifier, slug: identifier }
 const orgLifecycle = { orgId: id }
 // A null parent is the root move: keep the null so the receipt says where the organization went.
 const nullableId = (v: unknown) => (v === null ? null : id(v))
@@ -72,6 +72,7 @@ const fields = {
   "user.created": { userId: id },
   "user.deleted": { userId: id },
   "user.restored": { userId: id },
+  "user.username_changed": { userId: id },
   "org.deleted": orgLifecycle,
   "org.restored": orgLifecycle,
   "org.reparented": reparent,

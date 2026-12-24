@@ -1,16 +1,19 @@
-import type { ComponentType } from "react"
+import { createContext, useContext, type ComponentType } from "react"
+import { useQuery } from "@tanstack/react-query"
 import { createRootRoute, createRoute, createRouter, Navigate, Outlet } from "@tanstack/react-router"
 import { SignIn } from "./sign-in"
 import { Consent } from "./consent"
 import { Setup, getSetup } from "./setup"
-import { Shell } from "./shell"
+import { findOrg, Shell, useAddress, useMe } from "./shell"
+import { directoryDetailQuery } from "./directory-data"
 import { Directory, DirectoryDetail, MyApps } from "./pages/access"
-import { AccountSecurity } from "./pages/account-security"
+import { AccountDevices, AccountGeneral, AccountSecurity } from "./pages/account-security"
 import { Overview } from "./pages/overview"
 import { MemberRoles, Members } from "./pages/members"
 import { Roles } from "./pages/roles"
 import { OrgAppsPage } from "./pages/ceiling"
 import { SsoPage } from "./pages/sso"
+import { OrgSettings } from "./pages/org-settings"
 import { ApplicationsPage, ClientPage, RegisterApplication } from "./pages/applications"
 import { SystemSettingsPage, type SystemSection } from "./pages/system"
 import { AuditPage, OrgAuditPage } from "./pages/audit"
@@ -29,10 +32,25 @@ const setup = createRoute({ getParentRoute: () => root, path: "/setup", loader: 
   component: () => <Setup status={setup.useLoaderData()} /> })
 const shell = createRoute({ getParentRoute: () => root, id: "shell", component: Shell })
 const index = createRoute({ getParentRoute: () => shell, path: "/", component: MyApps })
-const account = createRoute({ getParentRoute: () => shell, path: "/account/security", component: AccountSecurity })
-const org = createRoute({ getParentRoute: () => shell, path: "/orgs/$orgId" })
+const account = createRoute({ getParentRoute: () => shell, path: "/account", component: AccountGeneral })
+const accountSecurity = createRoute({ getParentRoute: () => shell, path: "/account/security", component: AccountSecurity })
+const accountDevices = createRoute({ getParentRoute: () => shell, path: "/account/devices", component: AccountDevices })
+const org = createRoute({ getParentRoute: () => shell, path: "/orgs/$orgId", component: OrgScope })
+const OrgId = createContext("")
+/** Addresses carry the slug and pages work with the id. An id or an earlier slug moves to the address in use now. */
+function OrgScope() {
+  const me = useMe(), { orgId: ref } = org.useParams()
+  const mine = findOrg(me, ref)
+  const outside = useQuery({ ...directoryDetailQuery("orgs", me.user.id, ref), enabled: !mine && !!me.orgRead })
+  const found = mine ?? (me.orgRead ? outside.data : undefined)
+  const moved = useAddress(ref, found?.slug)
+  // Not `isPending`: a failed read is pending again once the page below mounts and reads it too, which would take the page
+  // away and bring it back without end. After the first answer the page shows its own loading, error and Retry.
+  if (moved || (!mine && me.orgRead && !outside.isFetched)) return <p role="status" className="text-sm text-muted-foreground">Loading organization…</p>
+  return <OrgId.Provider value={found?.id ?? ref}><Outlet /></OrgId.Provider> // unknown: the page says so
+}
 // Keyed by organization: a draft or an open dialog must not follow you into the next one, where it would be saved.
-const orgPage = (Page: ComponentType<{ orgId: string }>) => () => { const { orgId } = org.useParams(); return <Page key={orgId} orgId={orgId} /> }
+const orgPage = (Page: ComponentType<{ orgId: string }>) => () => { const orgId = useContext(OrgId); return <Page key={orgId} orgId={orgId} /> }
 const orgIndex = createRoute({ getParentRoute: () => org, path: "/", component: () => <Navigate from={org.fullPath} to="overview" /> })
 const overview = createRoute({ getParentRoute: () => org, path: "/overview", component: orgPage(Overview) })
 const members = createRoute({ getParentRoute: () => org, path: "/members", component: orgPage(Members) })
@@ -40,8 +58,9 @@ const roles = createRoute({ getParentRoute: () => org, path: "/roles", component
 // What an organization has is set in Instance settings; its own Roles page says which apps that is.
 const ceiling = createRoute({ getParentRoute: () => org, path: "/ceiling", component: () => <Navigate from={org.fullPath} to="roles" replace /> })
 const memberRoles = createRoute({ getParentRoute: () => org, path: "/members/$memberId",
-  component: () => { const { orgId, memberId } = memberRoles.useParams(); return <MemberRoles key={`${orgId}/${memberId}`} orgId={orgId} memberId={memberId} /> } })
+  component: () => { const orgId = useContext(OrgId), { memberId } = memberRoles.useParams(); return <MemberRoles key={`${orgId}/${memberId}`} orgId={orgId} memberId={memberId} /> } })
 const sso = createRoute({ getParentRoute: () => org, path: "/sso", component: orgPage(SsoPage) })
+const orgSettings = createRoute({ getParentRoute: () => org, path: "/settings", component: orgPage(OrgSettings) })
 const orgAudit = createRoute({ getParentRoute: () => org, path: "/audit", component: orgPage(OrgAuditPage) })
 const appSearch = (search: Record<string, unknown>) => ({ q: typeof search.q === "string" ? search.q.slice(0, 100) : "" })
 const applications = createRoute({ getParentRoute: () => shell, path: "/applications", validateSearch: appSearch,
@@ -59,11 +78,19 @@ const permissions = createRoute({ getParentRoute: () => shell, path: "/applicati
 const agents = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/agents", validateSearch: appSearch,
   component: () => <ClientPage app={agents.useParams().app} q={agents.useSearch().q} tab="agents" /> })
 const users = createRoute({ getParentRoute: () => shell, path: "/system/users", component: () => <Directory key="users" kind="users" /> })
-const user = createRoute({ getParentRoute: () => shell, path: "/system/users/$id", component: () => <DirectoryDetail key={user.useParams().id} kind="users" id={user.useParams().id} /> })
+const user = createRoute({ getParentRoute: () => shell, path: "/system/users/$id", component: () => <DirectoryDetail key={user.useParams().id} kind="users" record={user.useParams().id} /> })
 const organizations = createRoute({ getParentRoute: () => shell, path: "/system/organizations", component: () => <Directory key="orgs" kind="orgs" /> })
-const organization = createRoute({ getParentRoute: () => shell, path: "/system/organizations/$id", component: () => <DirectoryDetail key={organization.useParams().id} kind="orgs" id={organization.useParams().id} /> })
+const organization = createRoute({ getParentRoute: () => shell, path: "/system/organizations/$id", component: () => <DirectoryDetail key={organization.useParams().id} kind="orgs" record={organization.useParams().id} /> })
 const organizationApps = createRoute({ getParentRoute: () => shell, path: "/system/organizations/$id/apps",
-  component: () => <OrgAppsPage key={organizationApps.useParams().id} orgId={organizationApps.useParams().id} /> })
+  component: OrganizationApps })
+function OrganizationApps() {
+  const me = useMe(), { id: ref } = organizationApps.useParams()
+  const org = useQuery({ ...directoryDetailQuery("orgs", me.user.id, ref), enabled: !!me.orgRead })
+  const moved = useAddress(ref, org.data?.slug)
+  if (moved || (me.orgRead && !org.isFetched)) return // see OrgScope <p role="status" className="text-sm text-muted-foreground">Loading organization…</p>
+  const orgId = org.data?.id ?? ref
+  return <OrgAppsPage key={orgId} orgId={orgId} />
+}
 const staff = createRoute({ getParentRoute: () => shell, path: "/system/staff", component: PlatformStaff })
 // Requests for instance roles are at the top of Instance admins.
 const approvals = createRoute({ getParentRoute: () => shell, path: "/approvals", component: () => <Navigate to="/system/staff" replace /> })
@@ -91,7 +118,7 @@ const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integr
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, org.addChildren([orgIndex, overview, members, memberRoles, roles, ceiling, sso, orgAudit]), applications, register, client, oauth, redirects, permissions, agents, users, user, organizations, organization, organizationApps, staff, approvals, sessions, systemOverview, systemSettings, system, apps, audit])]),
+  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, accountSecurity, accountDevices, org.addChildren([orgIndex, overview, members, memberRoles, roles, ceiling, sso, orgSettings, orgAudit]), applications, register, client, oauth, redirects, permissions, agents, users, user, organizations, organization, organizationApps, staff, approvals, sessions, systemOverview, systemSettings, system, apps, audit])]),
   defaultPreload: "intent",
 })
 

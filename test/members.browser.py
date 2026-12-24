@@ -592,6 +592,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             down[0] = True
             page.goto(origin + "/orgs/nusantara/overview")
             expect(page.get_by_text("Could not load this organization", exact=True)).to_be_visible()
+            settled = len(reads)
+            page.wait_for_timeout(1500)
+            assert len(reads) == settled, f"a failed read is not repeated by itself: {len(reads) - settled} more"
             down[0] = False
             page.get_by_role("button", name="Retry", exact=True).click()
             expect(page.get_by_role("link").filter(has_text="Members").filter(has_text="4")).to_be_visible()

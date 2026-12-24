@@ -27,6 +27,9 @@ export const Meta = Schema.Struct({
 export const OrgAccess = Schema.Struct({
   id: Schema.String,
   slug: Schema.String,
+  /** Slugs it had before; links with one still open it. */
+  aliases: Schema.optional(Schema.Array(Schema.String)),
+  image: Schema.optional(Schema.String),
   name: Schema.String,
   role: Schema.String,
   /** True only for the pinned platform organization. */
@@ -37,7 +40,7 @@ export const OrgAccess = Schema.Struct({
   permissions: Schema.Array(Schema.String),
 })
 export const Me = Schema.Struct({
-  user: Schema.Struct({ id: Schema.String, email: Schema.String, name: Schema.String, platformAdmin: Schema.Boolean }),
+  user: Schema.Struct({ id: Schema.String, email: Schema.String, name: Schema.String, username: Schema.optional(Schema.String), image: Schema.optional(Schema.String), platformAdmin: Schema.Boolean }),
   orgs: Schema.Array(OrgAccess),
   platformOwner: Schema.optional(Schema.Boolean),
   platformDeveloper: Schema.optional(Schema.Boolean),

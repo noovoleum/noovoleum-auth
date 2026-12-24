@@ -49,7 +49,7 @@ Companion: `CONSOLE.md` (system console). §11 replaces `REGISTRATION.md`.
 | Thing | Rule |
 |---|---|
 | User id (`sub`), org id, client id | Opaque ASCII, 1–64 bytes, `[A-Za-z0-9_-]`. Never reused. Compared byte-for-byte; never trimmed, case-folded or parsed. Consumers key users by `sub`, never by email. |
-| Org slug | `^[a-z0-9][a-z0-9-]{1,62}$`. MAY change. For display and URLs only; **never** an authorization or data key. |
+| Org slug | `^[a-z0-9][a-z0-9-]{1,62}$`. MAY change (instance admins only); an organization keeps every slug it has had, so an old link still opens it and no other organization can take one. For display and URLs only; **never** an authorization or data key. |
 | App id | `^[a-z][a-z0-9_-]{1,31}$`. Never reassigned, even after deletion. |
 | Action | `^[a-z][a-z0-9_-]{0,31}$` |
 | Resource | One or more dot-separated segments, each `^[a-z][a-z0-9_-]{0,31}$` (`box`, `box.firmware`, `admin.menus`). Dots are a namespace only, never a wildcard. |

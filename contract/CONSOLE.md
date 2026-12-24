@@ -165,7 +165,9 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     secret still decrypts or produces a valid code.
     The password sign-in of an account cannot be unlinked, and an account that already has an authenticator cannot
     verify a code through that route again.
-    Account security also lets a person rename themselves (`/update-user`, 1–120 characters, email read-only), remove
+    Account settings has three pages. General: name (`/update-user`, 1–120 characters), username
+    (`PATCH /v1/engine/me`, unique, 2–39 of `a-z0-9-`; everyone starts with one made from their name and keeps every one they have had, at most ten) and picture
+    (`PUT|DELETE /v1/engine/me/avatar`, PNG up to 256 × 256, re-encoded); the email address is read-only. Security and Devices let a person remove
     passkeys, unlink Google/Microsoft, list their sessions and sign out one or all others. `/unlink-account` and
     `/passkey/delete-passkey` refuse (`403 last_sign_in_method`) when nothing else would let the account sign in: another
     linked account, a passkey, a password, or the email code (only where `/v1/meta` `emailCode` is true). A linked account counts only while its provider
@@ -210,7 +212,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 | Sign-in | `auth.signup`, `auth.login.succeeded\|failed`, `auth.mfa.challenged\|failed`, `auth.password.reset_requested\|reset`, `auth.email.verified`, `auth.logout`, `auth.stepup` |
 | OAuth | `oauth.consent`, `oauth.code.issued`, `oauth.refresh.reuse_detected`, `oauth.refresh.failed`, `oauth.token.revoked`, `oauth.denied.no_app_access` (all unsampled). Token issuance counts are **metrics**, not audit events, and carry an explicit route-inventory exemption |
 | Sessions | `session.end_requested` (with the step-up spend), then `session.ended` or `session.end_failed`; `session.grant_revoked` |
-| Users | `user.created\|updated\|banned\|unbanned\|deleted\|restored` |
+| Users | `user.created\|updated\|banned\|unbanned\|deleted\|restored\|username_changed` |
 | Orgs | `org.created\|renamed\|reparented\|status_changed\|deleted\|restored`, `org.ceiling.updated` |
 | Members / roles | `member.added\|removed\|role_changed\|app_roles_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
 | Apps / clients | `app.registered\|audience\|permission_removed\|permission_restored`, `client.created\|updated\|secret_rotated\|disabled` |

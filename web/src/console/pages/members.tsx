@@ -20,7 +20,7 @@ import { ApiError, appRolesQuery, changeMemberRoles, json, membersSource, orgMem
 import { AssignPicker, type PickItem } from "../components/assign-picker"
 import { QueryState } from "../components/query-state"
 import { ConfirmButton } from "../confirm"
-import { isOrgAdmin, PageHeader, SectionHeader, useMe } from "../shell"
+import { isOrgAdmin, orgRef, PageHeader, SectionHeader, useMe } from "../shell"
 
 const membersPath = (orgId: string, member?: string) => `${path("orgs", orgId)}/members${member ? `/${encodeURIComponent(member)}` : ""}`
 const tokens = (role: string) => role.split(",")
@@ -142,6 +142,7 @@ function RoleBadges({ member, appRoles, pinned }: { member: OrgMember; appRoles:
 function MemberRow({ orgId, member, appRoles, pinned, checking, canEdit, canSetRole, canRemove, self, showSince, mobile, refresh }: {
   orgId: string; member: OrgMember; appRoles: readonly AppRole[]; pinned: boolean; checking: boolean; canEdit: boolean; canSetRole: boolean; canRemove: boolean; self: boolean; showSince: boolean; mobile: boolean; refresh: () => Promise<unknown>
 }) {
+  const me = useMe()
   const [error, setError] = useState<string | null>(null)
   const remove = async () => {
     setError(null)
@@ -161,7 +162,7 @@ function MemberRow({ orgId, member, appRoles, pinned, checking, canEdit, canSetR
   const actions = <>
     {canSetRole && (checking
       ? <Button variant="outline" size="sm" disabled aria-label={label}>Edit roles</Button>
-      : <Button asChild variant="outline" size="sm"><Link to="/orgs/$orgId/members/$memberId" params={{ orgId, memberId: member.id }} aria-label={label}>Edit roles</Link></Button>)}
+      : <Button asChild variant="outline" size="sm"><Link to="/orgs/$orgId/members/$memberId" params={{ orgId: orgRef(me, orgId), memberId: member.id }} aria-label={label}>Edit roles</Link></Button>)}
     {canRemove && <ConfirmButton mode="hold" label="Remove" variant="ghost" size="sm" disabled={checking}
       description={`Remove ${memberName(member)} from this organization. This does not delete their account.`}
       aria-label={`Remove ${memberName(member)}`} onConfirm={remove} />}
@@ -233,7 +234,7 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
   const { me, myRole, pinned, query, members, canEdit, checking, appRoles, rights } = useMembers(orgId)
   const custom = useQuery({ ...orgRolesQuery(me, orgId), enabled: canEdit && !pinned && rolesSource(me, orgId) !== undefined })
   const member = members.find((m) => m.id === memberId)
-  const back = <Button asChild variant="outline"><Link to="/orgs/$orgId/members" params={{ orgId }}>All members</Link></Button>
+  const back = <Button asChild variant="outline"><Link to="/orgs/$orgId/members" params={{ orgId: orgRef(me, orgId) }}>All members</Link></Button>
   const held = new Set(!member ? [] : pinned ? (appRoles.data ?? []).filter((r) => r.members.includes(memberId)).map((r) => r.id) : tokens(member.role).filter((r) => r !== "member"))
   const counts = customRoleCounts(custom.data ?? [])
   const items: PickItem[] = pinned
@@ -261,7 +262,7 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
             {!pinned && rolesSource(me, orgId) === undefined && <p className="text-sm text-muted-foreground">Your access doesn’t include this organization’s custom roles, so only built-in roles are offered.</p>}
             <QueryState pending={list.isLoading} pendingLabel="Loading roles" error={pinned ? appRoles.error : null} errorTitle="Could not load the roles" onRetry={() => void list.refetch()} retrying={list.isFetching}>
               {items.length === 0
-                ? <EmptyState icon={KeyRound} title="No roles yet" description="Create one first, for example “Warden user”." action={<Button asChild><Link to="/orgs/$orgId/roles" params={{ orgId }}>Go to Roles</Link></Button>} />
+                ? <EmptyState icon={KeyRound} title="No roles yet" description="Create one first, for example “Warden user”." action={<Button asChild><Link to="/orgs/$orgId/roles" params={{ orgId: orgRef(me, orgId) }}>Go to Roles</Link></Button>} />
                 : <AssignPicker noun={{ one: "role", many: "roles" }} items={items} held={held} disabled={checking}
                     save={async (add, remove) => {
                       await changeMemberRoles(orgId, memberId, add, remove)

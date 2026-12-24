@@ -422,7 +422,7 @@
   {
     "method": "POST",
     "path": "/api/auth/organization/check-slug",
-    "class": "public-canonical"
+    "class": "disabled"
   },
   {
     "method": "POST",
@@ -985,6 +985,26 @@
     "class": "public-v1"
   },
   {
+    "method": "PATCH",
+    "path": "/v1/engine/me",
+    "class": "public-v1"
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/engine/me/avatar",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/me/avatar",
+    "class": "public-v1"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/engine/me/avatar",
+    "class": "public-v1"
+  },
+  {
     "method": "GET",
     "path": "/v1/engine/orgs",
     "class": "public-v1"
@@ -1002,6 +1022,21 @@
   {
     "method": "PATCH",
     "path": "/v1/engine/orgs/:id",
+    "class": "public-v1"
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/engine/orgs/:id/avatar",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/orgs/:id/avatar",
+    "class": "public-v1"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/engine/orgs/:id/avatar",
     "class": "public-v1"
   },
   {

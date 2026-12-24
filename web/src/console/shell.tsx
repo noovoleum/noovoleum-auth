@@ -29,13 +29,30 @@ function rememberedOrg(me: Me): Org | undefined {
 function remember(userId: string, orgId: string) {
   try { localStorage.setItem(lastOrgKey(userId), orgId) } catch { /* storage blocked: default to the first membership */ }
 }
+/** The membership an address names: by id, by slug, or by a slug the organization had before. */
+export const findOrg = (me: Me, ref: string | undefined): Org | undefined =>
+  me.orgs.find((o) => o.id === ref) ?? me.orgs.find((o) => o.slug === ref) ?? me.orgs.find((o) => !!ref && o.aliases?.includes(ref))
+/** Moves an address that names a record by its id, or by a name it had before, to the name in use now; true while it does.
+ *  An effect and not <Navigate>, which navigates again on every render until the new address is in place. */
+export function useAddress(ref: string, address: string | null | undefined) {
+  const navigate = useNavigate(), { pathname } = useLocation()
+  const moved = !!address && address !== ref
+  const at = pathname.startsWith("/orgs/") ? 2 : 3 // where the record is: /orgs/<ref>/…, /system/<kind>/<ref>/…
+  React.useEffect(() => {
+    if (moved) void navigate({ to: pathname.split("/").map((part, i) => i === at ? address : part).join("/") as "/", search: true, hash: true, replace: true })
+    // Once per address, not once per step of the navigation.
+  }, [ref, address])
+  return moved
+}
+/** How links name an organization: its slug, or the id until that is known. */
+export const orgRef = (me: Me, id: string) => findOrg(me, id)?.slug ?? id
 /** The org this page is about (URL), else the remembered one. `inUrl` is false on non-org routes; `member` is false when
  *  an operator opens an org they don't belong to (its pages still work; we just don't know its name here). */
 function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolean } {
   const me = useMe()
   const { orgId } = useParams({ strict: false }) as { orgId?: string }
   if (!orgId) return { org: rememberedOrg(me), inUrl: false, member: true }
-  const fromUrl = me.orgs.find((o) => o.id === orgId)
+  const fromUrl = findOrg(me, orgId)
   return { org: fromUrl ?? outsideOrg(orgId), inUrl: true, member: !!fromUrl }
 }
 const outsideOrg = (id: string): Org => ({ id, slug: id, name: "Organization", role: "", permissions: [] })
@@ -57,7 +74,7 @@ export function Shell() {
 
 /** `at` is the entry's path; it stays current on the pages below it. `keywords` are extra words ⌘K finds it by.
  *  Entries with the same `section` are one sidebar item, named after the first one shown, and tabs on the page. */
-type Entry = { section?: string; title: string; icon: LucideIcon; at: string; link: LinkProps; show: boolean; exact?: boolean; keywords?: string[] }
+type Entry = { section?: string; title: string; icon: LucideIcon; at: string; link: LinkProps; show: boolean; exact?: boolean; keywords?: string[]; settings?: boolean }
 
 // Single sign-on: a member holding a connection capability, or an instance admin who can read organizations (SSO §5).
 // ponytail: visibility, like the page's own gating, reads this member's own org entry only — an ancestor's
@@ -66,13 +83,14 @@ const canSeeSso = (me: Me, org: Org) => !!me.orgRead || org.permissions.some((p)
 
 function orgEntries(me: Me, org: Org): Entry[] {
   const page = (id: string, title: string, icon: LucideIcon, show = true): Entry =>
-    ({ title, icon, show, keywords: [id], at: `/orgs/${org.id}/${id}`, link: { to: `/orgs/$orgId/${id}` as "/orgs/$orgId/overview", params: { orgId: org.id } } })
+    ({ title, icon, show, keywords: [id], at: `/orgs/${org.slug}/${id}`, link: { to: `/orgs/$orgId/${id}` as "/orgs/$orgId/overview", params: { orgId: org.slug } } })
   return [
     page("overview", "Overview", Gauge),
     page("members", "Members", Users),
     page("roles", "Roles", KeyRound),
-    page("sso", "Single sign-on", Fingerprint, canSeeSso(me, org)),
     page("audit", "Audit log", History, canReadOrgAudit(me, org)),
+    { ...page("settings", "General", Settings), settings: true },
+    { ...page("sso", "Single sign-on", Fingerprint, canSeeSso(me, org)), settings: true, keywords: ["sso", "domains", "identity provider"] },
   ]
 }
 
@@ -101,8 +119,17 @@ export const developerEntries = (me: Me | undefined): Entry[] => [
 
 const personalEntries: Entry[] = [
   { title: "My apps", icon: LayoutGrid, at: "/", exact: true, link: { to: "/" }, show: true },
-  { title: "Account security", icon: Lock, at: "/account/security", link: { to: "/account/security" }, show: true },
 ]
+const ACCOUNT = "Account settings"
+/** What is about the signed-in person, wherever they work. An area of its own, opened from the account menu. */
+const accountEntries: Entry[] = [
+  { title: "General", icon: UserRound, at: "/account", exact: true, link: { to: "/account" }, show: true, keywords: ["profile", "name", "username", "avatar"] },
+  { title: "Security", icon: Lock, at: "/account/security", link: { to: "/account/security" }, show: true, keywords: ["passkey", "authenticator", "sign-in"] },
+  { title: "Devices", icon: MonitorSmartphone, at: "/account/devices", link: { to: "/account/devices" }, show: true, keywords: ["sessions", "sign out"] },
+]
+const isAccount = (pathname: string) => /^\/account(\/|$)/.test(pathname)
+/** Developer is for people whose role includes it; its public pages stay reachable by address. */
+const isDeveloper = (me: Me) => !!(me.platformDeveloper || me.devDesignRead || me.devDocsRead)
 
 export const isAt = (e: Entry, pathname: string) => pathname === e.at || (!e.exact && pathname.startsWith(`${e.at}/`))
 // The router marks a link current on every page below its target; the shell decides that itself.
@@ -146,8 +173,8 @@ function backLink(me: Me | undefined, from: Place | undefined): LinkProps {
   if (!me || from?.userId !== me.user.id) return { to: "/" }
   const { pathname, link } = from
   const orgId = /^\/orgs\/([^/]+)/.exec(pathname)?.[1]
-  const org = me.orgs.find((o) => o.id === orgId) ?? (orgId && me.orgRead ? outsideOrg(orgId) : undefined)
-  const entries = [...personalEntries, ...platformEntries(me), ...(org ? orgEntries(me, org) : [])]
+  const org = findOrg(me, orgId) ?? (orgId && me.orgRead ? outsideOrg(orgId) : undefined)
+  const entries = [...personalEntries, ...accountEntries, ...platformEntries(me), ...(org ? orgEntries(me, org) : [])]
   if (!entries.some((e) => canOpen(me, e, pathname))) return { to: "/" }
   const { section } = link.search as { section?: SystemSection }
   return pathname === "/system/settings" && section && !canOpenSection(me, section) ? { to: "/system/settings", search: { section: undefined } } : link
@@ -180,10 +207,9 @@ export function useShellApps(me: Me | undefined): ShellApp[] {
   return AsyncResult.isSuccess(apps) ? [...apps.value] : []
 }
 export const accountOf = (me: Me): ShellAccount => ({
-  name: me.user.name, email: me.user.email, badge: staffLabel(me) ?? undefined,
+  name: me.user.name, email: me.user.email, image: me.user.image, badge: staffLabel(me) ?? undefined,
   items: [
-    { title: "Account security", icon: Lock, link: <Link to="/account/security" /> },
-    { title: "Developer", icon: Boxes, link: <Link to="/dev" /> },
+    { title: ACCOUNT, icon: Settings, link: <Link to="/account" /> },
   ],
   onSignOut: async () => {
     await fetch("/api/auth/sign-out", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })
@@ -205,7 +231,7 @@ function Frame() {
     // The address is already /dev while this frame is on its way out.
     if (/^\/dev(\/|$)/.test(pathname)) return
     left.any = { userId: me.user.id, pathname, link: { to: pathname, search, hash } as LinkProps }
-    if (!isPlatform(pathname)) left.app = left.any
+    if (!isPlatform(pathname) && !isAccount(pathname)) left.app = left.any
   }, [me.user.id, pathname, search, hash])
 
   // A directory record, or an organization this operator is not a member of: the name comes from the directory.
@@ -222,7 +248,7 @@ function Frame() {
   const inOrg = org ? orgEntries(me, org) : []
   const inPlatform = platformEntries(me)
   const platformHome = inPlatform.find((e) => e.show)
-  const platform = isPlatform(pathname)
+  const platform = isPlatform(pathname), account = isAccount(pathname)
 
   // Where you are, after the app and the organization, which have their own selectors in the bar.
   const sectionStep = (entries: Entry[], page: Entry): Crumb[] => {
@@ -234,6 +260,8 @@ function Frame() {
     if (orgPage) return [...sectionStep(inOrg, orgPage), { label: orgPage.title }]
     const own = personalEntries.find((e) => isAt(e, pathname))
     if (own) return [{ label: own.title }]
+    const mine = accountEntries.find((e) => isAt(e, pathname))
+    if (mine) return [{ label: ACCOUNT, link: linkTo(accountEntries[0]!.link) }, { label: mine.title }]
     const page = inPlatform.find((e) => isAt(e, pathname))
     if (!page) return []
     const client = /^\/applications\/clients\/([^/]+)/.exec(pathname)?.[1]
@@ -264,15 +292,19 @@ function Frame() {
     <>
       <AppShell app={AUTH_APP} apps={apps} appsFooter={<Link to="/">All my apps</Link>}
         crumbs={trail()} onSearch={find} account={accountOf(me)}
-        scope={!platform && (me.orgs.length > 0 || (inUrl && me.orgRead)) && (
+        scope={!platform && !account && (me.orgs.length > 0 || (inUrl && me.orgRead)) && (
           <ScopeSelector label="organization" onSelect={selectOrg}
-            items={me.orgs.map((o) => ({ id: o.id, name: o.name, detail: role(o), keywords: [o.slug] }))}
-            current={org && { id: org.id, name: orgName!, detail: member ? role(org) : me.orgRead ? "Viewing as instance admin" : "Not a member" }} />
+            items={me.orgs.map((o) => ({ id: o.id, name: o.name, image: o.image, detail: role(o), keywords: [o.slug] }))}
+            current={org && { id: org.id, name: orgName!, image: org.image, detail: member ? role(org) : me.orgRead ? "Viewing as instance admin" : "Not a member" }} />
         )}
-        // My apps is in the app selector; Account security and Developer are in the account menu.
-        nav={platform ? [backNav(me, left.app), { name: PLATFORM, items: toNav(inPlatform, pathname) }] : [
-          { name: "Organization", items: toNav(inOrg, pathname) },
-          { name: "Platform", bottom: true, items: platformHome ? [{ title: PLATFORM, icon: ServerCog, link: linkTo(platformHome.link) }] : [] },
+        // My apps is in the app selector; Account settings are in the account menu.
+        nav={platform ? [backNav(me, left.app), { name: PLATFORM, items: toNav(inPlatform, pathname) }] : account ? [backNav(me, left.app), { name: ACCOUNT, items: toNav(accountEntries, pathname) }] : [
+          { name: "Organization", items: toNav(inOrg.filter((e) => !e.settings), pathname) },
+          { name: "Settings", label: "Settings", items: toNav(inOrg.filter((e) => e.settings), pathname) },
+          { name: "More", bottom: true, items: [
+            ...(isDeveloper(me) ? [{ title: "Developer", icon: Boxes, link: linkTo({ to: "/dev" }) }] : []),
+            ...(platformHome ? [{ title: PLATFORM, icon: ServerCog, link: linkTo(platformHome.link) }] : []),
+          ] },
         ]} footer={<Version me={me} />}>
         <SectionTabs entries={platform ? inPlatform : inOrg} pathname={pathname} />
         <Outlet />
@@ -287,6 +319,7 @@ export function Jump({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
   const navigate = useNavigate()
   const groups: { key: string; heading: string; orgId?: string; entries: Entry[] }[] = [
     { key: "personal", heading: "Personal", entries: personalEntries },
+    { key: "account", heading: ACCOUNT, entries: accountEntries },
     ...me.orgs.map((o) => ({ key: o.id, heading: o.name, orgId: o.id, entries: orgEntries(me, o) })),
     { key: "developer", heading: "Developer", entries: developerEntries(me) },
     { key: "platform", heading: PLATFORM, entries: platformEntries(me) },

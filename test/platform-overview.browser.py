@@ -131,7 +131,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # 3. ⌘K palette follows the nav.
             page.keyboard.press("Control+k")
-            expect(page.get_by_role("dialog").get_by_role("option", name="General", exact=True)).to_be_visible()
+            expect(page.get_by_role("dialog").get_by_role("group", name="Instance settings", exact=True).get_by_role("option", name="General", exact=True)).to_be_visible()
             page.keyboard.press("Escape")
 
             # 4. Without the capability: no nav item, and the overview deep link shows the
