@@ -101,8 +101,7 @@ for (const m of css.matchAll(/border-radius:([^;}]+)/g)) ok(["var(--r-sm)", "var
 ok(!/url\(/.test(css) && !/(src|href)="(https?:)?\/\//.test(allHtml) && !/fetch\(|XMLHttpRequest|WebSocket/.test(js), "no network assets or requests");
 ok(!/#[0-9a-f]{3,8}\b/i.test(js.replace(/&#\d+;/g, "")), "hard-coded colour in approvals.js");
 const everything = [js, css, allHtml, read("NOTES.md"), ...allRendered].join("\n");
-ok(!/agrinas/i.test(everything), "banned name Agrinas appears");
-ok(!/\b(SW|AGR)-[A-Z]{2}-\d/.test(everything) && /NS-JK-01042/.test(everything), "station IDs use the NS- prefix");
+ok(!/\bSW-[A-Z]{2}-\d/.test(everything) && /NS-JK-01042/.test(everything), "station IDs use the NS- prefix");
 
 // 5. Contrast: every text token on every surface it sits on, both themes (WCAG AA 4.5:1 for 12-13px text).
 const tokens = block => Object.fromEntries([...block.matchAll(/--([a-z0-9-]+):(#[0-9a-f]{3,8})/gi)].map(m => [m[1], m[2]]));

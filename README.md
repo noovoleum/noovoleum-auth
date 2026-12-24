@@ -1,6 +1,6 @@
 # noovoleum-auth
 
-External identity provider for partner orgs (Agrinas, Bangchak, …). Better Auth + OAuth 2.1/OIDC provider plugin.
+External identity provider for partner organizations. Better Auth + OAuth 2.1/OIDC provider plugin.
 Staff can also sign in with **Continue with SSO**, federated from Zitadel or Authentik (whichever is configured by env; Zitadel wins if both).
 
 Services (Nexus, Warden, ucoapp admin, …) are plain OIDC clients:
@@ -39,7 +39,7 @@ An existing pinned deployment with no owner or bootstrap receipt needs no databa
 No self sign-up. Passwords go via env, never argv.
 ```sh
 PASSWORD=… node dist/server/server/cli.js user ops@partner.com "Partner Ops" [admin]
-node dist/server/server/cli.js org agrinas Agrinas ops@partner.com
+node dist/server/server/cli.js org cendana Cendana ops@partner.com
 ADMIN_EMAIL=… PASSWORD=… RESOURCE=https://nexus-api… node dist/server/server/cli.js client nexus https://nexus…/callback   # prints {"client_id","client_secret"}
 ```
 Org members/invites/roles afterwards: Better Auth organization + admin APIs.
@@ -84,3 +84,8 @@ No development runtime is permitted on Terminus;
 fxbuilder/fxcompute remain suspended. Existing private runtime configuration must
 not be overwritten with examples or the planned company issuer. UI mockups remain
 unapproved concepts; dev API/design-board delivery is separate scope.
+
+## License
+
+Copyright (C) 2026 Noovoleum. Licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`),
+except `packages/ui` (`@noovoleum/ui`), which is [MIT](packages/ui/LICENSE).

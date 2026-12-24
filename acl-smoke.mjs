@@ -33,9 +33,9 @@ check("register nexus -> 200", r.status === 200, JSON.stringify(await r.json()))
 r = await reg({ "Box!": ["read"] }); check("bad permission name -> 400", r.status === 400, r.status);
 r = await reg({ box: ["read", "command"], firmware: ["deploy"] }); // idempotent re-register
 
-const owner = await signIn("owner@agrinas.test", PW);
+const owner = await signIn("owner@cendana.test", PW);
 const orgs = await (await call(owner, "/api/auth/organization/list")).json();
-const agr = orgs.find((o) => o.slug === "agrinas").id;
+const agr = orgs.find((o) => o.slug === "cendana").id;
 
 // 2. partner owner creates a role at runtime from the registered catalog
 r = await call(owner, "/api/auth/organization/create-role", { organizationId: agr, role: "site_manager", permission: { "nexus:box": ["read"] } });
@@ -49,7 +49,7 @@ check("partner owner cannot raise own ceiling -> 403", r.status === 403, r.statu
 
 // 3. assign the dynamic role to a member
 const full = await (await call(owner, `/api/auth/organization/get-full-organization?organizationId=${agr}`)).json();
-const staff = full.members.find((m) => m.user.email === "staff@agrinas.test");
+const staff = full.members.find((m) => m.user.email === "staff@cendana.test");
 r = await call(owner, "/api/auth/organization/update-member-role", { organizationId: agr, memberId: staff.id, role: "site_manager" });
 check("assign site_manager -> 200", r.status === 200, r.status);
 
@@ -59,14 +59,14 @@ const challenge = crypto.createHash("sha256").update(verifier).digest("base64url
 const qs = new URLSearchParams({ response_type: "code", client_id: cid, redirect_uri: "https://nexus.test/cb", scope: "openid profile email offline_access", state: "s", code_challenge: challenge, code_challenge_method: "S256", resource: AUD });
 r = await fetch(`${B}/api/auth/oauth2/authorize?${qs}`, { redirect: "manual", headers: { accept: "text/html" } });
 const signed = new URL(r.headers.get("location") ?? (await r.json()).url, B).search.slice(1);
-r = await fetch(`${B}/api/auth/sign-in/email`, { method: "POST", headers: J, body: JSON.stringify({ email: "staff@agrinas.test", password: PW, oauth_query: signed }) });
+r = await fetch(`${B}/api/auth/sign-in/email`, { method: "POST", headers: J, body: JSON.stringify({ email: "staff@cendana.test", password: PW, oauth_query: signed }) });
 const code = new URL((await r.json()).url).searchParams.get("code");
 const basic = "Basic " + Buffer.from(`${cid}:${cs}`).toString("base64");
 const tok = async (body) => (await fetch(`${B}/api/auth/oauth2/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", authorization: basic }, body: new URLSearchParams(body) })).json();
 let t = await tok({ grant_type: "authorization_code", code, redirect_uri: "https://nexus.test/cb", code_verifier: verifier, resource: AUD });
-const perms = (at) => JSON.parse(Buffer.from(at.split(".")[1], "base64url")).orgs.find((o) => o.slug === "agrinas");
+const perms = (at) => JSON.parse(Buffer.from(at.split(".")[1], "base64url")).orgs.find((o) => o.slug === "cendana");
 let p = perms(t.access_token);
-check("token: agrinas role + nexus:box:read", JSON.stringify(p.roles) === '["site_manager"]' && JSON.stringify(p.permissions) === '["nexus:box:read"]', JSON.stringify(p));
+check("token: cendana role + nexus:box:read", JSON.stringify(p.roles) === '["site_manager"]' && JSON.stringify(p.permissions) === '["nexus:box:read"]', JSON.stringify(p));
 
 // 5. edit the role live; next token refresh reflects it, no redeploy
 r = await call(owner, "/api/auth/organization/update-role", { organizationId: agr, roleName: "site_manager", data: { permission: { "nexus:box": ["read", "command"] } } });
