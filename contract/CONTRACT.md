@@ -396,9 +396,9 @@ the issuer is identical everywhere.
 ## 8. App registration
 
 ### 8.0 Onboarding a new app
-1. A platform admin creates the app in the console (page 7) or with `cli app create <app> --audience <url>`.
+1. An instance admin creates the app in the console (page 7) or with `cli app create <app> --audience <url>`.
    This creates the app id, its API audience, and one confidential OAuth client bound to it, with
-   machine scopes `apps:register` and `decisions`. The secret is shown once. A platform admin may
+   machine scopes `apps:register` and `decisions`. The secret is shown once. An instance admin may
    change the API audience later from the Applications page (under step-up); changing it re-points
    the app's client binding, drops old-audience bindings for its agent clients (which must be
    re-provisioned), and leaves already-minted access tokens valid until they expire (default 5 min).
@@ -416,7 +416,7 @@ the issuer is identical everywhere.
    (audiences are derived from the configured issuer origin, never hardcoded).
    The server authorizes by the client's own app binding (`azp` ↔ `{app}`), so app A can never
    register app B. Tokens carrying `orgs` or `sid` are rejected.
-2. **Audience.** A platform admin sets `audience` when the app is created and may later change it
+2. **Audience.** An instance admin sets `audience` when the app is created and may later change it
    on the Applications page (re-pointing the app's client binding and dropping old-audience bindings
    for its agent clients; already-minted access tokens stay valid until they expire (default 5 min). The
    audience is not part of the PUT body.
@@ -541,7 +541,7 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
 3. **The apps an org can use are set by its ceiling.** Self-serve orgs are created under the app's
    `pool` org (e.g. `traceability-customers`, ceiling `traceability:*` only). Because ceilings nest
    (§3.5), other apps are structurally unreachable.
-4. **Registration policy per client.** A platform admin sets it; the default is `closed`, and an
+4. **Registration policy per client.** An instance admin sets it; the default is `closed`, and an
    unknown value is treated as `closed`.
    - `closed`: invitation only.
    - `self_serve_org`: anyone with a verified email creates their own org under the pool and becomes

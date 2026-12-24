@@ -49,8 +49,16 @@ export const overviewAtom = AuthApi.query("console", "overview", { reactivityKey
 export const ceilingAtom = Atom.family((orgId: string) => AuthApi.query("console", "ceiling", { params: { orgId }, reactivityKeys: [`ceiling:${orgId}`] }))
 export const setCeiling = AuthApi.mutation("console", "setCeiling")
 
+const APP_TITLE: Record<string, string> = { sso: "Single sign-on", ucoapp: "UcoApp" }
+/** An app by its id, where only its permissions are at hand. */
+export const appTitle = (app: string) => APP_TITLE[app] ?? app.charAt(0).toUpperCase() + app.slice(1)
 export const permissionKey = (resource: string, action: string) => `${resource}:${action}`
 export const splitPermission = (p: string) => [p.slice(0, p.lastIndexOf(":")), p.slice(p.lastIndexOf(":") + 1)] as const
+/** Whether an organization's ceiling covers `p`: the server's own rule, where either half may be stored as `*`. */
+export const allows = (ceiling: { everything: boolean; permissions: readonly string[] }, p: string) => {
+  const [r, a] = splitPermission(p)
+  return ceiling.everything || [p, `${r}:*`, `*:${a}`].some((x) => ceiling.permissions.includes(x))
+}
 export const toMap = (perms: Iterable<string>) => {
   const m: Record<string, string[]> = {}
   for (const p of perms) { const [r, a] = splitPermission(p); (m[r] ??= []).push(a) }

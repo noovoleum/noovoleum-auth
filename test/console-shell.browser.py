@@ -199,9 +199,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
             expect_org("Nusantara Energi")
             nav = open_sidebar()
-            org_items = ["Overview", "Members", "Roles", "Single sign-on", "Audit log", "Platform settings"]
+            org_items = ["Overview", "Members", "Roles", "Single sign-on", "Audit log", "Instance settings"]
             expect(nav.get_by_role("link")).to_have_text(org_items)
-            # The version, at the foot. The build behind it is for platform staff, so here it is not a link (system suite: it is).
+            # The version, at the foot. The build behind it is for instance admins, so here it is not a link (system suite: it is).
             built = os.environ.get("VITE_CREATED")  # the build's, when the suite runs beside it
             version = datetime.fromisoformat(built).astimezone(timezone.utc).strftime("%Y.%m%d.%H%M") if built else "Development build"
             expect(nav.get_by_text(version, exact=True)).to_be_visible()
@@ -218,7 +218,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # 1c. The list is the same, in the same place, on every page of the organization.
             spots = []
-            for path, current in (("overview", "Overview"), ("members", "Members"), ("ceiling", "Roles"), ("audit", "Audit log")):
+            for path, current in (("overview", "Overview"), ("members", "Members"), ("roles", "Roles"), ("audit", "Audit log")):
                 page.goto(origin + f"/orgs/nusantara/{path}")
                 nav = open_sidebar()
                 expect(nav.get_by_role("link")).to_have_text(org_items)
@@ -229,20 +229,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 close_sidebar()
             assert all(s == spots[0] for s in spots), spots
 
-            # 1f. Allowed permissions is a tab of Roles.
-            page.goto(origin + "/orgs/nusantara/roles")
-            tabs = page.get_by_role("navigation", name="Roles pages")
-            expect(tabs.get_by_role("link")).to_have_text(["Roles", "Allowed permissions"])
-            tabs.get_by_role("link", name="Allowed permissions", exact=True).click()
-            expect(page).to_have_url(origin + "/orgs/nusantara/ceiling")
-            expect(tabs.locator("[aria-current=page]")).to_have_text(["Allowed permissions"])
-            expect(crumbs.locator("[aria-current=page]")).to_have_text("Allowed permissions")
-            shot("section-tabs")
+            # 1f. What the organization has is not a page of its own: the old address leads to Roles, which names the apps.
+            page.goto(origin + "/orgs/nusantara/ceiling")
+            expect(page).to_have_url(origin + "/orgs/nusantara/roles")
+            expect(page.get_by_text("This organization has Nexus.", exact=False)).to_be_visible()
+            shot("org-roles")
 
-            # 1d. Platform settings is an area of its own: other pages, no organization in the bar, and a way back to where you were.
+            # 1d. Instance settings is an area of its own: other pages, no organization in the bar, and a way back to where you were.
             page.goto(origin + "/orgs/nusantara/members?from=test#kept")
-            open_sidebar().get_by_role("link", name="Platform settings", exact=True).click()
-            expect(page).to_have_url(origin + "/system/users")
+            open_sidebar().get_by_role("link", name="Instance settings", exact=True).click()
+            expect(page).to_have_url(origin + "/system/organizations")
             if not phone:
                 expect(page.get_by_role("main")).to_be_focused()  # the link that led here went with the organization's sidebar
                 # Once only: when nothing has focus later, drawing the shell again leaves it that way.
@@ -253,13 +249,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert page.evaluate("document.activeElement === document.body")
             expect(page.get_by_role("button", name=re.compile("^Switch organization"))).to_have_count(0)
             expect(crumbs.get_by_role("listitem")).to_have_count(2)
-            expect(crumbs).to_contain_text("Platform settings")
-            people = page.get_by_role("navigation", name="Users pages")
-            expect(people.get_by_role("link")).to_have_text(["Users", "Sessions"])
+            expect(crumbs).to_contain_text("Instance settings")
             nav = open_sidebar()
-            expect(nav.get_by_role("link")).to_have_text(["Back to app", "Users", "Organizations", "Applications", "Audit log", "General"])
+            expect(nav.get_by_role("link")).to_have_text(["Back to app", "Organizations", "Users", "Applications", "Audit log", "General"])
             shot("platform")
-            nav.get_by_role("link", name="Audit log", exact=True).click()
+            nav.get_by_role("link", name="Users", exact=True).click()
+            expect(page.get_by_role("navigation", name="Users pages").get_by_role("link")).to_have_text(["Users", "Sessions"])
+            open_sidebar().get_by_role("link", name="Audit log", exact=True).click()
             expect(page).to_have_url(origin + "/audit")
             open_sidebar().get_by_role("link", name="Back to app", exact=True).click()
             expect(page).to_have_url(origin + "/orgs/nusantara/members?from=test#kept")
@@ -298,7 +294,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/")
             nav = open_sidebar()
             expect(nav.get_by_role("link", name="Members", exact=True)).to_be_visible()
-            expect(nav.get_by_role("link", name="Platform settings", exact=True)).to_have_count(0)
+            expect(nav.get_by_role("link", name="Instance settings", exact=True)).to_have_count(0)
             close_sidebar()
             page.goto(origin + "/system/users")
             expect(open_sidebar().get_by_role("link")).to_have_text(["Back to app"])
@@ -311,7 +307,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + "/")
                 nav = open_sidebar()
                 expect(nav.get_by_role("link", name="Members", exact=True)).to_be_visible()
-                way_in = nav.get_by_role("link", name="Platform settings", exact=True)
+                way_in = nav.get_by_role("link", name="Instance settings", exact=True)
                 expect(way_in).to_have_count(len(pages))
                 if pages:
                     way_in.click()
@@ -409,7 +405,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 5. Account menu.
             page.get_by_role("button", name="Account menu", exact=True).click()
             menu = page.get_by_role("menu")
-            for text in ("Raisal Wardana", "raisal@noovoleum.example", "Platform owner"):
+            for text in ("Raisal Wardana", "raisal@noovoleum.example", "Instance owner"):
                 expect(menu.get_by_text(text, exact=True)).to_be_visible()
             expect(menu.get_by_role("menuitem", name="Account security")).to_be_visible()
             expect(menu.get_by_role("menuitem", name="Sign out")).to_be_visible()
@@ -425,14 +421,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(launcher.get_by_role("link")).to_have_count(0)
             page.unroute("**/v1/me/apps", no_apps)
 
-            # 5c. An organization this person has nothing to do with is not an "operator view", and with no
+            # 5c. An organization this person has nothing to do with is not viewed as an instance admin, and with no
             # memberships there is no selector to point at.
             for orgs in (ORGS[:1], []):
                 page.route("**/v1/me", outsider := lambda r: r.fulfill(json={"user": ME["user"], "orgs": orgs}))
                 page.goto(origin + "/orgs/elsewhere/overview")
                 expect(page.get_by_role("heading", name="You’re not in this organization", exact=True)).to_be_visible()
                 bar = page.get_by_role("banner")
-                expect(bar.get_by_text("Operator view", exact=True)).to_have_count(0)
+                expect(bar.get_by_text("Viewing as instance admin", exact=True)).to_have_count(0)
                 expect(bar.get_by_text("Not a member", exact=True)).to_have_count(len(orgs))
                 expect(page.get_by_role("main").get_by_role("link", name="My apps", exact=True)).to_have_count(0 if orgs else 1)
                 page.unroute("**/v1/me", outsider)
@@ -606,7 +602,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 9. ⌘K follows the new nav; /registered-apps is gone.
             page.keyboard.press("Control+k")
             palette = page.get_by_role("dialog")
-            expect(palette.get_by_role("group", name="Platform settings").get_by_role("option", name="Audit log", exact=True)).to_be_visible()
+            expect(palette.get_by_role("group", name="Instance settings").get_by_role("option", name="Audit log", exact=True)).to_be_visible()
             expect(palette.get_by_role("option", name="App permissions", exact=True)).to_have_count(0)
             page.get_by_placeholder("Jump to an organisation or page…").fill("Bangchak Partners audit")
             palette.get_by_role("option", name="Audit log", exact=True).click()

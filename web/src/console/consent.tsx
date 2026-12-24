@@ -149,7 +149,7 @@ export function Consent() {
                 </div>
                 <dl className="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-1.5 rounded-lg bg-muted p-3 text-[13px]">
                   <dt className="text-muted-foreground">Returns to</dt><dd className="font-semibold break-words">{breakable(ctx.redirectHost)}</dd>
-                  <dt className="text-muted-foreground">Registered by</dt><dd>Noovoleum platform admins</dd>
+                  <dt className="text-muted-foreground">Registered by</dt><dd>Noovoleum administrators</dd>
                 </dl>
               </>}
               {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}

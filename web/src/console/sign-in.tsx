@@ -464,7 +464,7 @@ export function SignIn() {
       {ssoHere && ssoButton(email.trim() || undefined)}
       {foot}
       {setup && <p className="mt-2 border-t pt-3.5 text-center text-[13px]">
-        <a href="/setup" className="inline-flex min-h-11 items-center font-semibold text-primary no-underline">Set up the first platform owner</a>
+        <a href="/setup" className="inline-flex min-h-11 items-center font-semibold text-primary no-underline">Set up the first instance owner</a>
       </p>}
     </form>
   }

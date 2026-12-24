@@ -49,6 +49,8 @@ export const Me = Schema.Struct({
   systemRead: Schema.optional(Schema.Boolean),
   systemManage: Schema.optional(Schema.Boolean),
   orgRead: Schema.optional(Schema.Boolean), orgManage: Schema.optional(Schema.Boolean),
+  /** May replace an organization's ceiling (`auth:org.ceiling:manage`). */
+  ceilingManage: Schema.optional(Schema.Boolean),
   userRead: Schema.optional(Schema.Boolean), userManage: Schema.optional(Schema.Boolean),
   staffManage: Schema.optional(Schema.Boolean),
   /** Priority-ordered elevation request capabilities (Decision 1a). */
@@ -143,9 +145,9 @@ export class ConsoleGroup extends HttpApiGroup.make("console")
     HttpApiEndpoint.get("ceiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, success: Ceiling })
       .annotate(OpenApi.Summary, "What an org may ever grant"),
     HttpApiEndpoint.put("setCeiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, payload: SetCeiling, success: Ceiling, error: Forbidden })
-      .annotate(OpenApi.Summary, "Replace an org ceiling (platform admin)"),
+      .annotate(OpenApi.Summary, "Replace an org ceiling (instance admin)"),
     HttpApiEndpoint.get("audit", "/v1/audit", { query: AuditQuery, success: AuditPage, error: [Forbidden, InvalidRequest] })
-      .annotate(OpenApi.Summary, "Filtered access-control changes, keyset-paged (platform admin)"),
+      .annotate(OpenApi.Summary, "Filtered access-control changes, keyset-paged (instance admin)"),
     HttpApiEndpoint.get("orgAudit", "/v1/orgs/:orgId/audit", { params: OrgId, query: AuditQuery, success: AuditPage, error: [Forbidden, InvalidRequest] })
       .annotate(OpenApi.Summary, "Filtered changes in one organization, keyset-paged (its owners and admins, or platform audit readers)"),
     HttpApiEndpoint.get("overview", "/v1/admin/overview", { success: PlatformOverview, error: Forbidden })
