@@ -13618,11 +13618,12 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
 
       // The stub answers only because this server is on a loopback name. The same build under a public name refuses it.
       // There, `moved.example` is a public address the first time it is asked and 127.0.0.1 after that.
-      await Bun.write(`${REG_DIR}/moved-dns.mjs`, `import { createRequire, syncBuiltinESMExports } from "node:module";
+      await Bun.write(`${REG_DIR}/moved-dns.mjs`, `import { writeFileSync } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 const require = createRequire(import.meta.url), dns = require("node:dns"), later = require("node:dns/promises"), { prototype } = later.Resolver;
 const { lookup } = dns, { lookup: lookupLater } = later, { resolve4, resolve6 } = prototype, moved = (host) => host === "moved.example";
 let asked = 0;
-const next = () => asked++ ? "127.0.0.1" : "93.184.216.34";
+const next = () => { writeFileSync(${JSON.stringify(`${REG_DIR}/moved-dns.asked`)}, String(++asked)); return asked > 1 ? "127.0.0.1" : "93.184.216.34" };
 dns.lookup = (host, options, done) => moved(host) ? queueMicrotask(() => options.all ? done(null, [{ address: next(), family: 4 }]) : done(null, next(), 4)) : lookup(host, options, done);
 later.lookup = async (host, options) => moved(host) ? [{ address: next(), family: 4 }] : lookupLater(host, options);
 prototype.resolve4 = async function (host, ...rest) { return moved(host) ? [next()] : resolve4.call(this, host, ...rest) };
@@ -13640,7 +13641,8 @@ syncBuiltinESMExports();`)
         }
         for (const url of [idp.docUrl, "https://127.0.0.1:1/x", "https://localhost:1/x"]) expect([url, ...await post(body(url))]).toEqual([url, 400, "invalid_discovery_url"])
         // The name passes the check, then moves inside before the connection: nothing reaches the listener, not even a TLS hello.
-        expect([...await post(body(`https://moved.example:${listener.port}/x`)), touched]).toEqual([400, "discovery_failed", 0])
+        // Asked exactly twice, once for each: otherwise the refusal would have another cause.
+        expect([...await post(body(`https://moved.example:${listener.port}/x`)), touched, await Bun.file(`${REG_DIR}/moved-dns.asked`).text()]).toEqual([400, "discovery_failed", 0, "2"])
         const { discoveryUrl: _d, clientId: _c, clientSecret: _s, ...rest } = body("")
         expect(await post({ ...rest, protocol: "saml", idpEntityId: "https://idp.example", ssoUrl: "http://127.0.0.1:1/sso", certificate: "not a certificate" })).toEqual([400, "invalid_sso_url"])
         expect(await post({ ...rest, protocol: "saml", metadataUrl: "https://127.0.0.1:1/x" })).toEqual([400, "invalid_metadata_url"])

@@ -68,13 +68,14 @@ const isLoopbackIp = (addr: string) => addr.startsWith("127.") || addr === "::1"
 /** What the address itself says, before any lookup: safe to tell the administrator who typed it. */
 const publicName = (url: string) => { const host = new URL(url).hostname; return isPublicRoutableHost(host) || localServer && isLoopbackHost(host) }
 /** The addresses of a host, or none when this server may not connect to one of them. A name is asked from DNS directly, for at most
- *  five seconds: `lookup` runs on Node's few shared threads, where one organization's silent DNS would hold up another's sign-in. */
+ *  five seconds: `lookup` runs on Node's few shared threads, where one organization's silent DNS would have another's name refused.
+ *  The plugin's own check when a sign-in starts still uses `lookup`, so there a silent DNS can delay others. */
 async function allowedAddresses(host: string): Promise<{ address: string; family: number }[]> {
   let found: { address: string; family: number }[]
   if (isIP(host) || isLoopbackHost(host)) found = await lookup(host, { all: true }).catch(() => [])
   else {
-    // Two seconds for each name server, so that a second one is still asked when the first is silent.
-    const dns = new Resolver({ timeout: 2_000, tries: 1 }), stop = setTimeout(() => dns.cancel(), 5_000)
+    // Short enough to ask again within the five seconds, or to ask a second name server, when an answer is lost.
+    const dns = new Resolver({ timeout: 1_000, tries: 2 }), stop = setTimeout(() => dns.cancel(), 5_000)
     const [v4, v6] = await Promise.all([dns.resolve4(host).catch(() => []), dns.resolve6(host).catch(() => [])])
     clearTimeout(stop)
     found = [...v4.map((address) => ({ address, family: 4 })), ...v6.map((address) => ({ address, family: 6 }))]
