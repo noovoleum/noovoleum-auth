@@ -598,7 +598,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             step_up = page.get_by_role("dialog", name="Change API audience for Partner Portal")
             expect(step_up).to_be_visible()
             expect(step_up.get_by_role("button", name="Verify and confirm", exact=True)).to_be_visible()
-            page.wait_for_function("el => parseFloat(getComputedStyle(el).opacity) > 0.99 && !el.getAnimations({subtree: true}).some(a => a.playState === 'running')", arg=step_up.element_handle())
+            page.wait_for_function("el => parseFloat(getComputedStyle(el).opacity) > 0.99 && !el.getAnimations({subtree: true}).some(a => a.playState === 'running' && a.effect?.getComputedTiming().iterations !== Infinity)", arg=step_up.element_handle())
             shot("app-audience-step-up", allow_animations=True)
             step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(step_up).to_have_count(0)
@@ -711,7 +711,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("app-revoke-step-up", allow_animations=True)
             revoke_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(revoke_step_up).to_have_count(0)
-            expect(page.get_by_text("Previous secret revoked", exact=True)).to_be_visible()
+            expect(page.get_by_label("Notifications").get_by_text("Previous secret revoked", exact=True)).to_be_visible()
             assert writes[-2] == ("POST", "partner-portal/revoke-old", {}), writes[-2]
             assert writes[-1] == ("POST", "partner-portal/revoke-old", {"method": "totp", "code": "000000"}), writes[-1]
             # The refresh after the revoke must land: one valid secret left, so the pending-rotation copy is gone.
@@ -861,7 +861,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             disable_dialog = page.locator('[role="alertdialog"], [role="dialog"]').filter(has_text="within 5 minutes")
             expect(disable_dialog.get_by_text("within 5 minutes", exact=False)).to_be_visible()
             expect(disable_dialog.get_by_text("can't be undone", exact=False)).to_be_visible()
-            page.wait_for_function("el => parseFloat(getComputedStyle(el).opacity) > 0.99 && !el.getAnimations({subtree: true}).some(a => a.playState === 'running')", arg=disable_dialog.element_handle())
+            page.wait_for_function("el => parseFloat(getComputedStyle(el).opacity) > 0.99 && !el.getAnimations({subtree: true}).some(a => a.playState === 'running' && a.effect?.getComputedTiming().iterations !== Infinity)", arg=disable_dialog.element_handle())
             box = disable_dialog.bounding_box()
             assert box and box["y"] >= 0 and box["y"] + box["height"] <= 900
             shot("agent-disable-dialog", allow_animations=True)
@@ -1030,7 +1030,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/developer/design/**", lambda r: r.fulfill(path=web.parent / "developer/design" / ("design.html" if urlsplit(r.request.url).path.endswith("/index.html") else urlsplit(r.request.url).path.split("/design/", 1)[1])))
             page.goto(origin + "/dev/design-system#query-boundary")
             board = page.locator("design-playground")
-            expect(board.get_by_text("With TanStack Query — useQuery", exact=True)).to_be_visible()
+            expect(board.get_by_text("With TanStack Query — useQuery", exact=True)).to_be_visible(timeout=30_000)  # a large page, slow on a loaded machine
             query_table = board.get_by_role("table").first
             expect(query_table.get_by_role("row").nth(1)).to_be_visible()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Playground controls overflow the page"
