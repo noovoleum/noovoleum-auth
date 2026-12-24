@@ -13620,17 +13620,18 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
 
       // The stub answers only because this server is on a loopback name. The same build under a public name refuses it.
       // There, `moved.example` is a public address the first time it is asked and 127.0.0.1 after that.
-      await Bun.write(`${REG_DIR}/moved-dns.mjs`, `import { writeFileSync } from "node:fs";
+      await Bun.write(`${REG_DIR}/moved-dns.mjs`, `import { appendFileSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 const require = createRequire(import.meta.url), dns = require("node:dns"), later = require("node:dns/promises"), { prototype } = later.Resolver;
 const { lookup } = dns, { lookup: lookupLater } = later, { resolve4, resolve6 } = prototype, moved = (host) => host === "moved.example";
 let asked = 0;
 const next = () => { writeFileSync(${JSON.stringify(`${REG_DIR}/moved-dns.asked`)}, String(++asked)); return asked > 1 ? "127.0.0.1" : "93.184.216.34" };
 dns.lookup = (host, options, done) => moved(host) ? queueMicrotask(() => options.all ? done(null, [{ address: next(), family: 4 }]) : done(null, next(), 4)) : lookup(host, options, done);
-later.lookup = async (host, options) => { if (host.endsWith(".invalid")) writeFileSync(${JSON.stringify(`${REG_DIR}/system-lookup.asked`)}, host); return moved(host) ? [{ address: next(), family: 4 }] : lookupLater(host, options) };
+later.lookup = async (host, options) => { if (host.endsWith(".invalid")) appendFileSync(${JSON.stringify(`${REG_DIR}/system-lookup.asked`)}, host + "\\n"); return moved(host) ? [{ address: next(), family: 4 }] : lookupLater(host, options) };
 prototype.resolve4 = async function (host, ...rest) { return moved(host) ? [next()] : resolve4.call(this, host, ...rest) };
 prototype.resolve6 = async function (host, ...rest) { return moved(host) ? [] : resolve6.call(this, host, ...rest) };
-syncBuiltinESMExports();`)
+syncBuiltinESMExports();
+void (await import("node:dns/promises")).lookup("control.invalid", { all: true }).catch(() => {});`)
       const port = await freePort(), publicOrigin = "https://auth.noov.test", deployed = await spawnAlt(port, { ISSUER: `${publicOrigin}/api/auth`, TRUSTED_ORIGINS: `${publicOrigin},${at}`,
         NODE_OPTIONS: `--import ${pathToFileURL(`${REG_DIR}/moved-dns.mjs`).href}` })
       let touched = 0
@@ -13662,8 +13663,8 @@ syncBuiltinESMExports();`)
             expect([base, path, cb.status, cb.headers.get("location")]).toEqual([base, path, 302, `${publicOrigin}/sign-in?error=invalid_provider`])
           }
         }
-        // The plugin's own lookup of `no-such-host.invalid` did not go through Node's shared threads.
-        expect(await Bun.file(`${REG_DIR}/system-lookup.asked`).exists()).toBe(false)
+        // The plugin's own lookup of `no-such-host.invalid` did not go through Node's shared threads. The control shows it would be seen.
+        expect([...new Set((await Bun.file(`${REG_DIR}/system-lookup.asked`).text()).trim().split("\n"))]).toEqual(["control.invalid"])
         await store(inner(at))
         const begun = await send("/v1/engine/sso/link", { providerId: old.providerId }, mgr.jar)
         const done = await engineCall(mgr.jar, "GET", `sso/link/callback?code=x&state=${encodeURIComponent(new URL(begun.body.authorizeUrl).searchParams.get("state")!)}`)

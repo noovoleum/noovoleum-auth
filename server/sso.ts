@@ -150,7 +150,7 @@ syncBuiltinESMExports()
 export const CONNECTION_SIGN_IN = /^\/api\/auth\/(sign-in\/sso\/?|sso\/callback(\/.*)?)$/
 /** Run the plugin's sign-in or callback. A callback with a code for a connection that is not `usable` stops here; without a code,
  *  or with the provider's own refusal, the plugin contacts nobody and returns it to where the sign-in began. The plugin's refusals
- *  name the host and the address it resolved to, so a redirect keeps only the code. */
+ *  can name the host, so a redirect keeps only the code. */
 export async function connectionSignIn(url: URL, run: () => Promise<Response>): Promise<Response> {
   const { code, error } = Object.fromEntries(url.searchParams) // a repeated parameter is a 400 in the plugin
   if (!url.pathname.includes("/sign-in/") && code && !error && !await usable(url.pathname.split("/sso/callback/")[1]))
@@ -170,9 +170,9 @@ export async function connectionSignIn(url: URL, run: () => Promise<Response>): 
   return refused ? Response.json({ code: "sso_unavailable", message: "Your organization’s sign-in can’t be used right now. Sign in another way, or tell your administrator." },
     { status: 400, headers: { "cache-control": "no-store" } }) : res
 }
-/** Whether an OIDC connection is verified and every address this server calls for it may be called now. Past this the plugin
- *  tells a name inside our network from one that does not exist, by its code and by whether it asks for a token. How long a
- *  refused start of sign-in takes still differs a little between the two. */
+/** Whether an OIDC connection is verified and every address this server calls for it may be called now. The plugin does not stop
+ *  at a refused name: without this it would send the person to the provider, and a callback would ask for a token first. How long
+ *  a refused start of sign-in takes still differs a little between a name inside our network and one that does not exist. */
 async function usable(providerId: string | undefined): Promise<boolean> {
   const row = (await pool.query<{ oidcConfig: string | null }>(`select "oidcConfig" from "ssoProvider" where "providerId"=$1 and "domainVerified" is true`, [providerId])).rows[0]
   const cfg = JSON.parse(row?.oidcConfig ?? "{}") as Partial<CompleteOidcConfig>
