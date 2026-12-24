@@ -15,7 +15,7 @@ import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
 import { appOverview } from "./my-apps.ts"
 import { SSO_DOMAINS_KEY, normalizeSsoDomains, securitySettings, writeSsoDomains } from "./settings.ts"
-import { CONNECTION_ID, OIDC_KEYS, RESERVED_PROVIDER_IDS, SAML_KEYS, beginLink, completeOidcConfig, completeSamlConfig, configHash, connectionIdentity, domainClaimable, idpLinkRefusal, linkCount, linkReturn, mayContact, PROVIDER_JSON_MAX, readCapped, normalizeDomain, presentConnection, readLinkState, requestChallengeToken, samlLinkRequest, samlSigningCerts, spMetadataXml, ssoCapable, ssoReadable, strandedAccounts, verifyChallenge, verifyLinkIdToken } from "./sso.ts"
+import { CONNECTION_ID, OIDC_KEYS, RESERVED_PROVIDER_IDS, SAML_KEYS, beginLink, completeOidcConfig, completeSamlConfig, configHash, connectionIdentity, domainClaimable, idpLinkRefusal, linkCount, linkReturn, entryPointUrl, normalizeDomain, providerFetch, presentConnection, readLinkState, requestChallengeToken, samlLinkRequest, samlSigningCerts, spMetadataXml, ssoCapable, ssoReadable, strandedAccounts, verifyChallenge, verifyLinkIdToken } from "./sso.ts"
 import { socialSignIn } from "./auth.ts"
 import { PNG } from "pngjs"
 import { z } from "zod"
@@ -1184,9 +1184,8 @@ export async function engine(r: Request) {
           try { parsed = JSON.parse(row.oidcConfig) } catch { return err(409, "sso_provider_changed") }
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return err(409, "sso_provider_changed")
           const cfg = parsed as Record<string, unknown>
-          if (typeof cfg.authorizationEndpoint !== "string" || typeof cfg.clientId !== "string") return err(409, "sso_provider_changed")
-          let authorize: URL
-          try { authorize = new URL(cfg.authorizationEndpoint) } catch { return err(409, "sso_provider_changed") }
+          if (!entryPointUrl(cfg.authorizationEndpoint) || typeof cfg.clientId !== "string") return err(409, "sso_provider_changed")
+          const authorize = new URL(cfg.authorizationEndpoint)
           const link = beginLink(secret, { providerId, rowId: row.id, userId: s.userId, sessionId: s.id, cfgHash: configHash(row.oidcConfig) })
           authorize.searchParams.set("response_type", "code")
           authorize.searchParams.set("client_id", cfg.clientId)
@@ -1230,28 +1229,22 @@ export async function engine(r: Request) {
             || typeof clientSecret !== "string" || !clientSecret || typeof expectedIssuer !== "string" || !expectedIssuer
             || typeof jwksEndpoint !== "string" || !jwksEndpoint) return linkReturn("sso_provider_changed")
           // §3: code exchange (form POST, PKCE verifier, same redirect_uri as the authorization; JSON or form answer).
-          // Checked again here: the row can be older than the check at save, and a name can point elsewhere by now.
-          if (!await mayContact(tokenEndpoint) || !await mayContact(jwksEndpoint)) return linkReturn("token_exchange_failed")
+          // The address is checked again: the row can be older than the check at save, and a name can point elsewhere by now.
           let tokens: Record<string, unknown> | null = null
-          try {
-            const res = await fetch(tokenEndpoint, {
-              method: "POST",
-              redirect: "error", // F9: a 307/308 from the token endpoint would resend the secret, code and verifier elsewhere.
-              headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-              body: new URLSearchParams({
-                grant_type: "authorization_code", code, redirect_uri: LINK_CALLBACK, client_id: clientId,
-                client_secret: clientSecret, code_verifier: linkVerifier,
-              }),
-              signal: AbortSignal.timeout(10_000),
-            })
-            const read = res.ok ? await readCapped(res.body, PROVIDER_JSON_MAX) : undefined
-            if (read?.ok) {
-              const text = read.text
-              let body: unknown
-              try { body = JSON.parse(text) } catch { body = Object.fromEntries(new URLSearchParams(text)) }
-              if (body && typeof body === "object" && !Array.isArray(body)) tokens = body as Record<string, unknown>
-            }
-          } catch { tokens = null }
+          const res = await providerFetch(tokenEndpoint, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+            body: new URLSearchParams({
+              grant_type: "authorization_code", code, redirect_uri: LINK_CALLBACK, client_id: clientId,
+              client_secret: clientSecret, code_verifier: linkVerifier,
+            }),
+          })
+          if (res.ok) {
+            const text = await res.text()
+            let body: unknown
+            try { body = JSON.parse(text) } catch { body = Object.fromEntries(new URLSearchParams(text)) }
+            if (body && typeof body === "object" && !Array.isArray(body)) tokens = body as Record<string, unknown>
+          }
           if (!tokens) return linkReturn("token_exchange_failed")
           if (typeof tokens.id_token !== "string" || !tokens.id_token) return linkReturn("id_token_invalid")
           // §3: signature, issuer, audience, expiry and nonce are verified against the stored JWKS and config before any

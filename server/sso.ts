@@ -1,12 +1,13 @@
 // SSO self-serve connections (contract/designs/sso-self-serve.md §2–§5): pure helpers for the engine's
 // /v1/engine/sso/connections routes. The route bodies live in engine.ts's dispatcher so capability, step-up,
 // the connection lock and the audit row stay in one visible order with every other engine action.
+import { AsyncLocalStorage } from "node:async_hooks"
 import { lookup, resolveTxt } from "node:dns/promises"
 import { X509Certificate, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { domainToASCII } from "node:url"
-import { createRemoteJWKSet, decodeJwt } from "jose"
+import { createRemoteJWKSet, customFetch, decodeJwt } from "jose"
 import { verifyProviderIdToken } from "@better-auth/core/oauth2"
-import { isPublicRoutableHost } from "@better-auth/core/utils/host"
+import { isLoopbackHost, isPublicRoutableHost } from "@better-auth/core/utils/host"
 import { DEFAULT_MAX_SAML_METADATA_SIZE, deriveSAMLServiceProviderPolicy, validateSAMLTimestamp, type SAMLConfig } from "@better-auth/sso"
 import * as samlifyNs from "samlify"
 import { DOMParser } from "@xmldom/xmldom"
@@ -62,23 +63,19 @@ export const RESERVED_PROVIDER_IDS = (configured: string[]) => [
  *  our own address, not NODE_ENV: `bun build` replaces that with a constant, which left loopback open in every image. */
 const localServer = /^(localhost|.+\.localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(origin).hostname)
 const isLoopbackIp = (addr: string) => addr.startsWith("127.") || addr === "::1"
-/** Resolve once and refuse non-global addresses before a server-side fetch. ponytail: resolve-then-refuse, not
+/** What the address itself says, before any lookup: safe to tell the administrator who typed it. */
+const publicName = (url: string) => { const host = new URL(url).hostname; return isPublicRoutableHost(host) || localServer && isLoopbackHost(host) }
+/** Whether this server may call an address that an organization's administrator, or their identity provider, gave us. A name
+ *  that does not resolve and one that resolves inside our network get the same answer. ponytail: resolve-then-refuse, not
  *  address-pinned; a DNS rebind between lookup and connect is out of scope. */
-async function fetchTargetAllowed(raw: string): Promise<"ok" | "blocked" | "unresolved"> {
-  let host: string
-  try { host = new URL(raw).hostname.replace(/^\[|\]$/g, "").split("%")[0]! } catch { return "blocked" }
-  let addresses: { address: string }[]
-  try { addresses = await lookup(host, { all: true }) } catch { return "unresolved" }
-  if (!addresses.length) return "unresolved"
-  for (const { address } of addresses)
-    if (!(isLoopbackIp(address) ? localServer : isPublicRoutableHost(address))) return "blocked"
-  return "ok"
+async function mayContact(url: unknown): Promise<boolean> {
+  if (!entryPointUrl(url) || !publicName(url)) return false
+  const addresses = await lookup(new URL(url).hostname.replace(/^\[|\]$/g, ""), { all: true }).catch(() => [])
+  return addresses.length > 0 && addresses.every(({ address }) => isLoopbackIp(address) ? localServer : isPublicRoutableHost(address))
 }
-/** Whether this server may call an address that an organization's administrator, or their identity provider, gave us. */
-export const mayContact = async (url: unknown) => entryPointUrl(url) && await fetchTargetAllowed(url) === "ok"
-export const PROVIDER_JSON_MAX = 1024 * 1024
+const PROVIDER_JSON_MAX = 1024 * 1024
 /** Read a body stream up to `limit` bytes, cancelling it as soon as the next chunk would exceed the cap. */
-export async function readCapped(stream: ReadableStream<Uint8Array> | null, limit: number):
+async function readCapped(stream: ReadableStream<Uint8Array> | null, limit: number):
   Promise<{ ok: true; text: string } | { ok: false; reason: "too_large" | "read_error" }> {
   if (!stream) return { ok: true, text: "" }
   const reader = stream.getReader()
@@ -98,6 +95,56 @@ export async function readCapped(stream: ReadableStream<Uint8Array> | null, limi
   }
   return { ok: true, text: Buffer.concat(chunks).toString("utf8") }
 }
+const nodeFetch = globalThis.fetch
+/** Every request this server makes for a connection: a checked address, no redirect followed, ten seconds, `max` bytes. It never
+ *  throws: refused, unreachable and too slow are all a 502, so the caller cannot tell them apart; too large is a 413. */
+export async function providerFetch(input: unknown, init: RequestInit = {}, max = PROVIDER_JSON_MAX): Promise<Response> {
+  const failed = (status = 502) => new Response(null, { status })
+  try {
+    const url = String(input)
+    if (!await mayContact(url)) return failed()
+    const signal = AbortSignal.any([AbortSignal.timeout(10_000), ...(init.signal ? [init.signal] : [])])
+    const res = await nodeFetch(url, { ...init, redirect: "manual", signal })
+    const read = await readCapped(res.body, max)
+    return read.ok ? new Response(read.text || null, { status: res.status, headers: res.headers }) : failed(read.reason === "too_large" ? 413 : 502)
+  } catch { return failed() }
+}
+
+// The SSO plugin makes its own requests at sign-in and has no option for how. It uses the global fetch, so inside its two
+// routes that is the guarded one; everywhere else it is Node's.
+const connectionScope = new AsyncLocalStorage<true>()
+globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) =>
+  connectionScope.getStore() ? providerFetch(input, init) : nodeFetch(input, init)) as typeof fetch
+export const CONNECTION_SIGN_IN = /^\/api\/auth\/(sign-in\/sso\/?|sso\/callback(\/.*)?)$/
+/** Run the plugin's sign-in or callback. A connection with an address we may not call stops before the callback: from there on
+ *  the plugin tells a name inside our network from one that does not exist, by its code and by whether it asks for a token.
+ *  Its refusals name the host and the address it resolved to, so a redirect keeps only the code. */
+export async function connectionSignIn(path: string, run: () => Promise<Response>): Promise<Response> {
+  if (!path.includes("/sign-in/") && !await usable(path.split("/sso/callback/")[1]))
+    return new Response(null, { status: 302, headers: { location: `${origin}/sign-in?error=invalid_provider`, "cache-control": "no-store" } })
+  const res = await connectionScope.run(true, run)
+  const to = res.headers.get("location")
+  if (to) {
+    const headers = new Headers(res.headers)
+    headers.set("location", to.replace(/&error_description=[^&#]*/g, "").replace(/([?&]error=)discovery_failed\b/, "$1invalid_provider"))
+    return new Response(null, { status: res.status, headers })
+  }
+  const body = await res.clone().json().catch(() => null) as { url?: unknown; code?: unknown } | null
+  // A SAML answer has no redirect_uri: this server contacts nobody for it.
+  const back = res.ok && typeof body?.url === "string" ? new URL(body.url).searchParams.get("redirect_uri") : null
+  const refused = res.ok ? back !== null && !await usable(back.split("/sso/callback/")[1])
+    : /^(discovery_|oidc_endpoint_|issuer_mismatch|unsupported_token_)/.test(String(body?.code))
+  return refused ? Response.json({ code: "sso_unavailable", message: "Your organization’s sign-in can’t be used right now. Sign in another way, or tell your administrator." },
+    { status: 400, headers: { "cache-control": "no-store" } }) : res
+}
+/** Whether every address this server calls for an OIDC connection may be called now. */
+async function usable(providerId: string | undefined): Promise<boolean> {
+  const row = (await pool.query<{ oidcConfig: string | null }>(`select "oidcConfig" from "ssoProvider" where "providerId"=$1`, [providerId])).rows[0]
+  const cfg = JSON.parse(row?.oidcConfig ?? "{}") as Partial<CompleteOidcConfig>
+  for (const url of [cfg.tokenEndpoint, cfg.jwksEndpoint, ...(cfg.userInfoEndpoint ? [cfg.userInfoEndpoint] : [])]) if (!await mayContact(url)) return false
+  return true
+}
+
 /** §5: a connection stores a complete, validated OIDC configuration — nothing is discovered at sign-in while links
  *  stand. Registration fetches discovery once, checks the issuer and stores what it found (camelCase keys, the exact
  *  shape the plugin reads back at sign-in). */
@@ -111,16 +158,13 @@ export async function completeOidcConfig(input: {
   discoveryUrl: unknown; clientId: unknown; clientSecret: unknown; pkce?: unknown
 }): Promise<{ ok: true; config: CompleteOidcConfig } | { ok: false; code: string }> {
   const { discoveryUrl, clientId, clientSecret } = input
-  if (!entryPointUrl(discoveryUrl)) return { ok: false, code: "invalid_discovery_url" }
+  if (!entryPointUrl(discoveryUrl) || !publicName(discoveryUrl)) return { ok: false, code: "invalid_discovery_url" }
   if (typeof clientId !== "string" || !clientId) return { ok: false, code: "invalid_client_id" }
   if (typeof clientSecret !== "string" || !clientSecret) return { ok: false, code: "invalid_client_secret" }
-  if (await fetchTargetAllowed(discoveryUrl) === "blocked") return { ok: false, code: "invalid_discovery_url" }
   let doc: Record<string, unknown>
   try {
-    // A followed redirect would skip the address check above.
-    const res = await fetch(discoveryUrl, { redirect: "error", signal: AbortSignal.timeout(10_000) })
-    const read = res.ok ? await readCapped(res.body, PROVIDER_JSON_MAX) : undefined
-    const value: unknown = read?.ok ? JSON.parse(read.text) : undefined
+    const res = await providerFetch(discoveryUrl)
+    const value: unknown = res.ok ? await res.json() : undefined
     if (!value || typeof value !== "object" || Array.isArray(value)) return { ok: false, code: "discovery_failed" }
     doc = value as Record<string, unknown>
   } catch { return { ok: false, code: "discovery_failed" } }
@@ -296,7 +340,7 @@ const spTuple = (cfg: SAMLConfig) => {
   } catch { return fallback }
 }
 /** Loopback http metadata/sign-in URLs are for a server on a loopback name; anything else must be https. */
-const entryPointUrl = (v: unknown): v is string => {
+export const entryPointUrl = (v: unknown): v is string => {
   if (typeof v !== "string") return false
   let u: URL
   try { u = new URL(v) } catch { return false }
@@ -383,15 +427,10 @@ export async function completeSamlConfig(input: Record<string, unknown>, provide
   } else {
     let xml = metadataXml
     if (metadataUrl !== undefined) {
-      if (!entryPointUrl(metadataUrl)) return fail("invalid_metadata_url")
-      if (await fetchTargetAllowed(metadataUrl) === "blocked") return fail("invalid_metadata_url")
-      try {
-        const res = await fetch(metadataUrl, { redirect: "error", signal: AbortSignal.timeout(10_000) })
-        if (!res.ok) return fail("metadata_fetch_failed")
-        const read = await readCapped(res.body, DEFAULT_MAX_SAML_METADATA_SIZE)
-        if (!read.ok) return fail(read.reason === "too_large" ? "invalid_saml_metadata" : "metadata_fetch_failed")
-        xml = read.text
-      } catch { return fail("metadata_fetch_failed") }
+      if (!entryPointUrl(metadataUrl) || !publicName(metadataUrl)) return fail("invalid_metadata_url")
+      const res = await providerFetch(metadataUrl, {}, DEFAULT_MAX_SAML_METADATA_SIZE)
+      if (!res.ok) return fail(res.status === 413 ? "invalid_saml_metadata" : "metadata_fetch_failed")
+      xml = await res.text()
     }
     if (typeof xml !== "string" || !xml.trim() || Buffer.byteLength(xml) > DEFAULT_MAX_SAML_METADATA_SIZE) return fail("invalid_saml_metadata")
     let parsed: ReturnType<typeof parseIdpMetadata>
@@ -473,7 +512,7 @@ export const idpLinkRefusal = (error: string | null): string => error === "acces
  *  audience, expiry and the link's nonce — before any claim is read (mirrors microsoft.ts's provider verifier). */
 export async function verifyLinkIdToken(input: { jwksEndpoint: string; issuer: string; clientId: string; idToken: string; nonce: string }): Promise<Record<string, unknown> | null> {
   let jwks: ReturnType<typeof createRemoteJWKSet>
-  try { jwks = createRemoteJWKSet(new URL(input.jwksEndpoint)) } catch { return null }
+  try { jwks = createRemoteJWKSet(new URL(input.jwksEndpoint), { [customFetch]: providerFetch }) } catch { return null }
   const ok = await verifyProviderIdToken({
     id: "sso-link",
     idToken: {
