@@ -1885,10 +1885,10 @@ describe("P8 review closures (R-proofs)", () => {
     const [row] = await q(`select u.email from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and 'owner'=any(string_to_array(m.role,',')) limit 1`, [org])
     const owner = await signIn(A_HOST, row!.email)
     try {
-      for (const data of [{ slug: "agrinas-x" }, { name: "Agrinas", slug: "agrinas-x" }, { logo: "https://evil.test/x.png" }, { metadata: { a: 1 } }, { name: " " }, {}])
+      for (const data of [{ slug: "other-x" }, { name: "Other", slug: "other-x" }, { logo: "https://evil.test/x.png" }, { metadata: { a: 1 } }, { name: " " }, {}])
         expect((await post(owner, "organization/update", { organizationId: org, data })).status).toBe(400)
-      expect((await post(owner, "organization/update", { organizationId: org, data: { name: "Agrinas renamed" } })).status).toBe(200)
-      expect((await q(`select name,slug from organization where id=$1`, [org]))[0]).toEqual({ name: "Agrinas renamed", slug: saved!.slug })
+      expect((await post(owner, "organization/update", { organizationId: org, data: { name: "Renamed" } })).status).toBe(200)
+      expect((await q(`select name,slug from organization where id=$1`, [org]))[0]).toEqual({ name: "Renamed", slug: saved!.slug })
     } finally { await qa(`update organization set name=$2 where id=$1`, [org, saved!.name]) }
   })
   test("M7: renaming the platform org is refused, and a different org taking the slug gains nothing", async () => {

@@ -87,8 +87,8 @@ def run(browser, origin, width, theme):
                 me["orgs"][0]["aliases"] = [me["orgs"][0]["slug"]]
             me["orgs"][0].update(body)
             return r.fulfill(json={"ok": True})
-        if ref in (OUTSIDE, "bangchak", "bangchak-old"):
-            return r.fulfill(json={"id": OUTSIDE, "slug": "bangchak", "name": "Bangchak Partners", "kind": "partner", "status": "active", "eligible": True, "members": [], "roles": []})
+        if ref in (OUTSIDE, "cendana", "cendana-old"):
+            return r.fulfill(json={"id": OUTSIDE, "slug": "cendana", "name": "Cendana Partners", "kind": "partner", "status": "active", "eligible": True, "members": [], "roles": []})
         if ref in (OID, "nusantara", "nusantara-old"):
             return r.fulfill(json={**me["orgs"][0], "kind": "partner", "status": "active", "members": [], "roles": []})
         r.fulfill(status=404, json={"code": "not_found"})
@@ -190,7 +190,7 @@ def run(browser, origin, width, theme):
     page.goto(origin + "/orgs/nusantara/settings")
     writes.clear()
     taken["slug"] = True
-    page.locator("#org-slug").fill("bangchak")
+    page.locator("#org-slug").fill("cendana")
     save.click()
     expect(page.locator("p[role=alert]")).to_contain_text("used it before")
     taken["slug"] = False
@@ -201,8 +201,8 @@ def run(browser, origin, width, theme):
     assert writes[-1] == ("PATCH", f"/v1/engine/orgs/{OID}", {"slug": "nusantara-energi"}), writes
 
     # Somebody else's organization and people, by id or by an old slug.
-    for start, end, title in ((f"/orgs/{OUTSIDE}/overview", "/orgs/bangchak/overview", None), ("/system/organizations/bangchak-old", "/system/organizations/bangchak", "Bangchak Partners"),
-                              (f"/system/organizations/{OUTSIDE}/apps", "/system/organizations/bangchak/apps", "Apps and features"), (f"/system/users/{UID}", "/system/users/devi-lestari-4f2a", "Devi Lestari")):
+    for start, end, title in ((f"/orgs/{OUTSIDE}/overview", "/orgs/cendana/overview", None), ("/system/organizations/cendana-old", "/system/organizations/cendana", "Cendana Partners"),
+                              (f"/system/organizations/{OUTSIDE}/apps", "/system/organizations/cendana/apps", "Apps and features"), (f"/system/users/{UID}", "/system/users/devi-lestari-4f2a", "Devi Lestari")):
         page.goto(origin + start)
         expect(page).to_have_url(origin + end)
         if title:
