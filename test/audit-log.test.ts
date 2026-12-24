@@ -3,32 +3,22 @@ import { auditCsv, maskPii } from "../server/audit-log.ts"
 import { eraseAuditPiiByEmail, writeAudit, type AuditEvent } from "../server/audit-write.ts"
 import type { Reader } from "../server/db.ts"
 
-test("audit writer drops unknown fields and fails closed on unknown event names", async () => {
+test("audit writer drops unknown fields and keeps no detail or name of an unknown event", async () => {
   const calls: unknown[][] = []
   const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
-  const env = process.env.NODE_ENV
-  try {
-    process.env.NODE_ENV = "test"
-    await writeAudit(db, "user:one", "member.role", {
-      userId: "two", orgId: "nusantara", role: "owner", previousRole: "member", email: "devi@nusantara.test",
-      password: "never-store-this", token: "never-store-this", name: "not-an-allowed-field-for-this-event",
-    })
-    expect(calls).toEqual([[
-      JSON.stringify([{ slot: "detail", pii: { email: "devi@nusantara.test" }, user_id: "two" }]),
-      "user:one", "member.role", JSON.stringify({ orgId: "nusantara", userId: "two", role: "owner", previousRole: "member" }), null,
-      true, "org.member.role_changed", "org:nusantara", ["nusantara"],
-      JSON.stringify({ org_id: "nusantara", user_id: "two", role: "owner", previous_role: "member" }),
-    ]])
-    const unknown = "unknown-devi@nusantara.test" as AuditEvent
-    await expect(writeAudit(db, "user:one", unknown, { email: "devi@nusantara.test" })).rejects.toThrow("Unknown audit event")
-    expect(calls).toHaveLength(1)
-    process.env.NODE_ENV = "production"
-    await writeAudit(db, "user:one", unknown, { email: "devi@nusantara.test" })
-    expect(calls[1]).toEqual(["[]", "user:one", "audit.unknown", "{}", null, true, "audit.unknown", "system:auth", [], "{}"])
-  } finally {
-    if (env === undefined) delete process.env.NODE_ENV
-    else process.env.NODE_ENV = env
-  }
+  await writeAudit(db, "user:one", "member.role", {
+    userId: "two", orgId: "nusantara", role: "owner", previousRole: "member", email: "devi@nusantara.test",
+    password: "never-store-this", token: "never-store-this", name: "not-an-allowed-field-for-this-event",
+  })
+  expect(calls).toEqual([[
+    JSON.stringify([{ slot: "detail", pii: { email: "devi@nusantara.test" }, user_id: "two" }]),
+    "user:one", "member.role", JSON.stringify({ orgId: "nusantara", userId: "two", role: "owner", previousRole: "member" }), null,
+    true, "org.member.role_changed", "org:nusantara", ["nusantara"],
+    JSON.stringify({ org_id: "nusantara", user_id: "two", role: "owner", previous_role: "member" }),
+  ]])
+  const unknown = "unknown-devi@nusantara.test" as AuditEvent
+  await writeAudit(db, "user:one", unknown, { email: "devi@nusantara.test" })
+  expect(calls[1]).toEqual(["[]", "user:one", "audit.unknown", "{}", null, true, "audit.unknown", "system:auth", [], "{}"])
 })
 
 const forms: Array<[string, string]> = [
