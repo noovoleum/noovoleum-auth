@@ -2,9 +2,11 @@
 // /v1/engine/sso/connections routes. The route bodies live in engine.ts's dispatcher so capability, step-up,
 // the connection lock and the audit row stay in one visible order with every other engine action.
 import { AsyncLocalStorage } from "node:async_hooks"
-import { Resolver, lookup, resolveTxt } from "node:dns/promises"
+import dns, { Resolver, resolveTxt } from "node:dns/promises"
+import { syncBuiltinESMExports } from "node:module"
 import { isIP } from "node:net"
 import { X509Certificate, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
+import { setTimeout as sleep } from "node:timers/promises"
 import { domainToASCII } from "node:url"
 import { createRemoteJWKSet, customFetch, decodeJwt } from "jose"
 import { Agent, fetch as undiciFetch } from "undici"
@@ -67,16 +69,16 @@ const localServer = /^(localhost|.+\.localhost|127\.0\.0\.1|\[::1\])$/.test(new 
 const isLoopbackIp = (addr: string) => addr.startsWith("127.") || addr === "::1"
 /** What the address itself says, before any lookup: safe to tell the administrator who typed it. */
 const publicName = (url: string) => { const host = new URL(url).hostname; return isPublicRoutableHost(host) || localServer && isLoopbackHost(host) }
+const nodeLookup = dns.lookup
 /** The addresses of a host, or none when this server may not connect to one of them. A name is asked from DNS directly, for at most
- *  five seconds: `lookup` runs on Node's few shared threads, where one organization's silent DNS would have another's name refused.
- *  The plugin's own check when a sign-in starts still uses `lookup`, so there a silent DNS can delay others. */
+ *  five seconds: Node's `lookup` runs on a few shared threads, where one organization's silent DNS would hold up the others. */
 async function allowedAddresses(host: string): Promise<{ address: string; family: number }[]> {
   let found: { address: string; family: number }[]
-  if (isIP(host) || isLoopbackHost(host)) found = await lookup(host, { all: true }).catch(() => [])
+  if (isIP(host) || isLoopbackHost(host)) found = await Promise.race([nodeLookup(host, { all: true }).catch(() => []), sleep(5_000, [], { ref: false })])
   else {
     // Short enough to ask again within the five seconds, or to ask a second name server, when an answer is lost.
-    const dns = new Resolver({ timeout: 1_000, tries: 2 }), stop = setTimeout(() => dns.cancel(), 5_000)
-    const [v4, v6] = await Promise.all([dns.resolve4(host).catch(() => []), dns.resolve6(host).catch(() => [])])
+    const resolver = new Resolver({ timeout: 1_000, tries: 2 }), stop = setTimeout(() => resolver.cancel(), 5_000)
+    const [v4, v6] = await Promise.all([resolver.resolve4(host).catch(() => []), resolver.resolve6(host).catch(() => [])])
     clearTimeout(stop)
     found = [...v4.map((address) => ({ address, family: 4 })), ...v6.map((address) => ({ address, family: 6 }))]
   }
@@ -137,11 +139,14 @@ export async function providerFetch(input: unknown, init: RequestInit = {}, max 
   } catch { return failed() }
 }
 
-// The SSO plugin makes its own requests at sign-in and has no option for how. It uses the global fetch, so inside its two
-// routes that is the guarded one; everywhere else it is Node's.
+// The SSO plugin makes its own requests and lookups at sign-in and has no option for how. It uses the global fetch and
+// `lookup` from node:dns/promises, so inside its two routes those are the guarded ones; everywhere else they are Node's.
+// A refused name has no addresses there, which the plugin lets pass: `usable` and `providerFetch` refuse it.
 const connectionScope = new AsyncLocalStorage<true>()
 globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) =>
   connectionScope.getStore() ? providerFetch(input, init) : nodeFetch(input, init)) as typeof fetch
+dns.lookup = ((host: string, options: { all: true }) => connectionScope.getStore() ? allowedAddresses(host) : nodeLookup(host, options)) as typeof dns.lookup
+syncBuiltinESMExports()
 export const CONNECTION_SIGN_IN = /^\/api\/auth\/(sign-in\/sso\/?|sso\/callback(\/.*)?)$/
 /** Run the plugin's sign-in or callback. A callback with a code for a connection that is not `usable` stops here; without a code,
  *  or with the provider's own refusal, the plugin contacts nobody and returns it to where the sign-in began. The plugin's refusals
