@@ -225,17 +225,20 @@ const FIELD_ERRORS = ["invalid_email", "invalid_name", "email_taken"]
 /** The code that POST /v1/step-up/email-code mails to the signed-in user: to confirm one critical action, (`enroll`) to
  *  add an authenticator on an account with no password, or (`passkey`) to add a passkey. Send, then a 30 s countdown before Resend. */
 export function useMailedCode(purpose: "confirm" | "enroll" | "passkey") {
-  const [sent, setSent] = useState(false), [wait, setWait] = useState(0)
+  const [sent, setSent] = useState(false), [wait, setWait] = useState(0), [pending, setPending] = useState(false)
   useEffect(() => {
     if (wait <= 0) return
     const t = setTimeout(() => setWait(wait - 1), 1000)
     return () => clearTimeout(t)
   }, [wait])
   const send = async () => {
-    await json("/v1/step-up/email-code", { method: "POST", ...(purpose !== "confirm" && { body: JSON.stringify({ purpose }) }) })
-    setSent(true); setWait(30)
+    setPending(true)
+    try {
+      await json("/v1/step-up/email-code", { method: "POST", ...(purpose !== "confirm" && { body: JSON.stringify({ purpose }) }) })
+      setSent(true); setWait(30)
+    } finally { setPending(false) }
   }
-  return { sent, wait, send }
+  return { sent, wait, pending, send }
 }
 /** Where the mailed code goes and how to ask for it; the same words in the step-up dialog and Account security. */
 export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail: ReturnType<typeof useMailedCode>; onSend: () => void }) {
@@ -243,7 +246,7 @@ export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail:
     <p>{mail.sent ? <>We emailed a 6-digit code to <b className="font-medium text-foreground">{email}</b>.</>
       : <>We’ll email a 6-digit code to <b className="font-medium text-foreground">{email}</b>.</>} It expires in 5 minutes; three wrong tries and you’ll need a new one.</p>
     {mail.sent && mail.wait > 0 ? <span aria-live="polite" className="inline-block text-muted-foreground">Resend code in {Math.floor(mail.wait / 60)}:{String(mail.wait % 60).padStart(2, "0")}</span>
-      : <Button type="button" variant="outline" size="sm" onClick={onSend}>{mail.sent ? "Resend code" : <><Mail aria-hidden /> Send code</>}</Button>}
+      : <Button type="button" variant="outline" size="sm" disabled={mail.pending} onClick={onSend}>{mail.sent ? "Resend code" : <><Mail aria-hidden /> Send code</>}</Button>}
   </div>
 }
 /** What the server takes as proof (`stepUp` in server/engine.ts): six digits, or the passkey's own answer. */

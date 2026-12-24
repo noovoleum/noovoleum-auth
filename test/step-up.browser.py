@@ -103,6 +103,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 def send_code(r):
                     sends.append((r.request.method, r.request.post_data_json))
+                    if state.get("held") is not None:
+                        return state["held"].append(r)
                     return r.fulfill(**state["send"]) if state["send"] else r.fulfill(json={"ok": True})
 
                 page.route("**/v1/step-up/email-code", send_code)
@@ -243,10 +245,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 confirm.get_by_role("button", name="Send code", exact=True).click()
                 expect(confirm.get_by_role("alert").filter(has_text="Too many codes sent. Wait a few seconds, then send a new code.")).to_be_visible()
                 expect(confirm.get_by_text("Resend code in", exact=False)).to_have_count(0)
-                state["send"] = None
+                state["send"], state["held"] = None, []
                 with page.expect_request("**/v1/step-up/email-code") as request:
                     confirm.get_by_role("button", name="Send code", exact=True).click()
                 assert (request.value.method, request.value.post_data) == ("POST", None)
+                # While the send is in flight the button is off, also after another way was opened; Cancel still works.
+                expect(confirm.get_by_role("button", name="Send code", exact=True)).to_be_disabled()
+                expect(confirm.get_by_role("button", name="Cancel", exact=True)).to_be_enabled()
+                confirm.get_by_role("button", name="Use authenticator OTP instead", exact=True).click()
+                confirm.get_by_role("button", name="Use email OTP instead", exact=True).click()
+                expect(confirm.get_by_role("button", name="Send code", exact=True)).to_be_disabled()
+                held, state["held"] = state["held"], None
+                for route in held:
+                    route.fulfill(json={"ok": True})
                 expect(confirm.get_by_role("alert")).to_have_count(0)
                 expect(confirm.get_by_text(f"We emailed a 6-digit code to {EMAIL}. It expires in 5 minutes; three wrong tries", exact=False)).to_be_visible()
                 expect(confirm.get_by_text("Resend code in 0:", exact=False)).to_be_visible()
