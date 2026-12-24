@@ -73,7 +73,8 @@ async function allowedAddresses(host: string): Promise<{ address: string; family
   let found: { address: string; family: number }[]
   if (isIP(host) || isLoopbackHost(host)) found = await lookup(host, { all: true }).catch(() => [])
   else {
-    const dns = new Resolver({ timeout: 5_000, tries: 1 }), stop = setTimeout(() => dns.cancel(), 5_000)
+    // Two seconds for each name server, so that a second one is still asked when the first is silent.
+    const dns = new Resolver({ timeout: 2_000, tries: 1 }), stop = setTimeout(() => dns.cancel(), 5_000)
     const [v4, v6] = await Promise.all([dns.resolve4(host).catch(() => []), dns.resolve6(host).catch(() => [])])
     clearTimeout(stop)
     found = [...v4.map((address) => ({ address, family: 4 })), ...v6.map((address) => ({ address, family: 6 }))]
