@@ -145,7 +145,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             state["pii"] = True
             page.reload()
-            expect(page.get_by_text("because your platform role includes audit PII access", exact=False)).to_be_visible()
+            expect(page.get_by_text("because your instance role includes audit PII access", exact=False)).to_be_visible()
             if phone:
                 expect(page.locator('section[aria-label="Session for Budi Santoso"]')).to_have_count(1)
                 expect(page.get_by_role("table")).to_have_count(0)

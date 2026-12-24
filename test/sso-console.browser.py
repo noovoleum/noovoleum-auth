@@ -189,7 +189,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 2. Hold, then the code: the server refuses the domain in words, and the draft comes back untouched.
             hold(create)
             enter_code("Create connection")
-            expect(form.get_by_role("alert").filter(has_text="That domain belongs to the platform’s own staff sign-in, so an organization can’t claim it.")).to_be_visible()
+            expect(form.get_by_role("alert").filter(has_text="That domain belongs to Noovoleum’s own staff sign-in, so an organization can’t claim it.")).to_be_visible()
             expect(form.get_by_label("Provider ID", exact=True)).to_have_value("acme-sso")
             expect(form.get_by_label("Client secret", exact=True)).to_have_value("DEMO ONLY — NOT A CREDENTIAL")
             expect(form.get_by_role("switch", name="Use PKCE", exact=True)).to_be_checked()

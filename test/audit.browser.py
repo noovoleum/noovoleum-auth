@@ -140,7 +140,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # Keyset load-more appends the cursor page instead of replacing the table.
             expect(event_row("app.registered")).to_be_visible()
             # A self-approved elevation keeps the (Self Approved) label on the Audit page too.
-            expect(event_row("platform.elevation.self_approved").get_by_text("Elevation approved (Self Approved)", exact=True)).to_be_visible()
+            expect(event_row("platform.elevation.self_approved").get_by_text("Access request approved (Self Approved)", exact=True)).to_be_visible()
             expect(event_row("member.role")).to_be_visible()
             assert "before=cursor-2" in requests[-1], requests[-1]
             shot("main")

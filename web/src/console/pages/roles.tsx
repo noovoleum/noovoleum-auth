@@ -1,5 +1,4 @@
 import { useState } from "react"
-import { Link } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
@@ -14,9 +13,10 @@ import { Input } from "@/components/ui/input"
 import { Field, FieldLabel } from "@/components/ui/field"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { isOrgAdmin, PageHeader, useMe } from "../shell"
-import { BUILTIN, appsAtom, ba, ceilingAtom, fromMap, toMap } from "../data"
+import { allows, BUILTIN, appsAtom, ba, ceilingAtom, fromMap, toMap } from "../data"
 import { orgRolesQuery, rolesSource, useRefreshAccess, type OrgRole } from "../directory-data"
 import { PlatformRoles } from "./app-roles"
+import { OrgAppsNote } from "./ceiling"
 import { PermissionList, PermissionGrid } from "./permission-grid"
 
 export function Roles({ orgId }: { orgId: string }) {
@@ -36,7 +36,7 @@ function TenantRoles({ orgId }: { orgId: string }) {
 
   const appList = AsyncResult.isSuccess(apps) ? apps.value : []
   const known = new Set(appList.flatMap((a) => a.permissions))
-  const allowed = (p: string) => !AsyncResult.isSuccess(ceiling) || ceiling.value.everything || ceiling.value.permissions.includes(p)
+  const allowed = (p: string) => !AsyncResult.isSuccess(ceiling) || allows(ceiling.value, p)
 
   const isEmpty = roles.data?.length === 0
 
@@ -44,12 +44,13 @@ function TenantRoles({ orgId }: { orgId: string }) {
     <>
       <PageHeader title="Roles" description="Each organisation defines its own roles. Changes reach members within 5 minutes, at their next token refresh."
         actions={canEdit && !isEmpty && <Button onClick={() => setEditing("new")}><Plus aria-hidden /> New role</Button>} />
+      <OrgAppsNote orgId={orgId} pinned={false} />
       <div className="grid gap-4 xl:grid-cols-2">
         <Card>
           <CardHeader><CardTitle>Built-in roles</CardTitle><CardDescription>In every organisation, not editable.</CardDescription></CardHeader>
           <CardContent className="grid gap-2 text-sm">
-            <p><span className="font-mono">owner</span> <span className="text-muted-foreground">· everything up to the ceiling</span></p>
-            <p><span className="font-mono">admin</span> <span className="text-muted-foreground">· manages members and roles</span></p>
+            <p><span className="font-mono">owner</span> <span className="text-muted-foreground">· full control, with every app it has</span></p>
+            <p><span className="font-mono">admin</span> <span className="text-muted-foreground">· manages members and roles, and can use every app it has</span></p>
             <p><span className="font-mono">member</span> <span className="text-muted-foreground">· no app access until given a role</span></p>
           </CardContent>
         </Card>
@@ -63,9 +64,7 @@ function TenantRoles({ orgId }: { orgId: string }) {
                 icon={KeyRound}
                 title="No custom roles yet"
                 description="Custom roles bundle app permissions so members receive only the access their work requires."
-                action={canEdit
-                  ? <Button onClick={() => setEditing("new")}><Plus aria-hidden />New role</Button>
-                  : <Button asChild variant="outline"><Link to="/orgs/$orgId/ceiling" params={{ orgId }}>View allowed permissions</Link></Button>}
+                action={canEdit && <Button onClick={() => setEditing("new")}><Plus aria-hidden />New role</Button>}
               />
             )
             : roles.data.map((r) => {
@@ -117,7 +116,7 @@ function RoleDialog({ orgId, role, apps, allowed, onClose }: {
       <DialogContent className="max-h-[90svh] sm:max-w-3xl" initialFocus="content">
         <DialogHeader>
           <DialogTitle>{role ? <>Edit <span className="font-mono">{role.role}</span></> : "New role"}</DialogTitle>
-          <DialogDescription>Pick what this role can do in each app. Locked cells are above this organisation's ceiling.</DialogDescription>
+          <DialogDescription>Pick what this role can do in each app. Locked cells are features this organization does not have.</DialogDescription>
         </DialogHeader>
         {!role && (
           <Field>

@@ -70,7 +70,7 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
             Destination: { ToAddresses: [email] },
             Content: { Simple: {
               Subject: { Data: "Set up your Noovoleum Auth owner account" },
-              Body: { Text: { Data: `Open this link to create the first Noovoleum Auth platform owner. It expires in 30 minutes. Do not forward it.\n\n${link}` } },
+              Body: { Text: { Data: `Open this link to create the first Noovoleum Auth instance owner. It expires in 30 minutes. Do not forward it.\n\n${link}` } },
             } },
           })
           await Promise.race([

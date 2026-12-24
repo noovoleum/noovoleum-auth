@@ -4,12 +4,12 @@ import { Link, Navigate, Outlet, useNavigate, useParams, useLocation, type LinkP
 import { useAtomValue } from "@effect/atom-react"
 import { useQuery } from "@tanstack/react-query"
 import { AsyncResult, Atom } from "effect/reactivity"
-import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, Check, FileCode2, Fingerprint, Gauge, History, KeyRound, LayoutGrid, Lock, MonitorSmartphone, Palette, Plug, ScrollText, ServerCog, Settings, ShieldHalf, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
+import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, FileCode2, Fingerprint, Gauge, History, KeyRound, LayoutGrid, Lock, MonitorSmartphone, Palette, Plug, ScrollText, ServerCog, Settings, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
 import { AppShell, ScopeSelector, type Crumb, type NavGroup, type ShellAccount, type ShellApp } from "@noovoleum/ui"
 import { Skeleton } from "@/components/ui/skeleton"
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
 import { meAtom, myAppsAtom } from "./data"
-import { directoryDetailQuery } from "./directory-data"
+import { directoryDetailQuery, INSTANCE_ROLE, orgRole } from "./directory-data"
 import type { Me as MeSchema } from "../../../shared/api.ts"
 import type { SystemSection } from "./pages/system"
 
@@ -41,8 +41,7 @@ function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolea
 const outsideOrg = (id: string): Org => ({ id, slug: id, name: "Organization", role: "", permissions: [] })
 export const isOrgAdmin = (role: string) => role.split(",").some((r) => r === "owner" || r === "admin")
 const canReadOrgAudit = (me: Me, org: Org) => isOrgAdmin(org.role) || !!me.auditRead
-const canSeeApprovals = (me: Me) => me.platformRead === true
-const staffLabel = (me: Me) => me.platformOwner ? "Platform owner" : me.platformDeveloper ? "Platform developer" : null
+const staffLabel = (me: Me) => me.platformOwner ? INSTANCE_ROLE.platform_owner! : me.platformDeveloper ? INSTANCE_ROLE.platform_developer! : null
 
 export function Shell() {
   const me = useAtomValue(meAtom)
@@ -60,19 +59,18 @@ export function Shell() {
  *  Entries with the same `section` are one sidebar item, named after the first one shown, and tabs on the page. */
 type Entry = { section?: string; title: string; icon: LucideIcon; at: string; link: LinkProps; show: boolean; exact?: boolean; keywords?: string[] }
 
-// Single sign-on: a member holding a connection capability, or platform staff who can read organizations (SSO §5).
+// Single sign-on: a member holding a connection capability, or an instance admin who can read organizations (SSO §5).
 // ponytail: visibility, like the page's own gating, reads this member's own org entry only — an ancestor's
 // subtree grant is invisible in the shell though the server allows it (review F4). Surface through /v1/me if used.
 const canSeeSso = (me: Me, org: Org) => !!me.orgRead || org.permissions.some((p) => p === "sso:connection:read" || p === "sso:connection:manage")
 
 function orgEntries(me: Me, org: Org): Entry[] {
-  const page = (id: string, title: string, icon: LucideIcon, show = true, section?: string): Entry =>
-    ({ title, icon, show, section, keywords: [id], at: `/orgs/${org.id}/${id}`, link: { to: `/orgs/$orgId/${id}` as "/orgs/$orgId/overview", params: { orgId: org.id } } })
+  const page = (id: string, title: string, icon: LucideIcon, show = true): Entry =>
+    ({ title, icon, show, keywords: [id], at: `/orgs/${org.id}/${id}`, link: { to: `/orgs/$orgId/${id}` as "/orgs/$orgId/overview", params: { orgId: org.id } } })
   return [
     page("overview", "Overview", Gauge),
     page("members", "Members", Users),
-    page("roles", "Roles", KeyRound, true, "roles"),
-    page("ceiling", "Allowed permissions", ShieldHalf, true, "roles"),
+    page("roles", "Roles", KeyRound),
     page("sso", "Single sign-on", Fingerprint, canSeeSso(me, org)),
     page("audit", "Audit log", History, canReadOrgAudit(me, org)),
   ]
@@ -80,16 +78,16 @@ function orgEntries(me: Me, org: Org): Entry[] {
 
 /** Everything about the platform as a whole, never one organization. An area of its own, opened from the foot of the sidebar. */
 const platformEntries = (me: Me): Entry[] => [
+  { title: "Organizations", icon: Building2, at: "/system/organizations", link: { to: "/system/organizations" }, show: !!me.orgRead, keywords: ["apps and features", "ceiling"] },
   { title: "Users", section: "users", icon: UserRound, at: "/system/users", link: { to: "/system/users" }, show: !!me.userRead },
-  { title: "Platform staff", section: "users", icon: UserCog, at: "/system/staff", link: { to: "/system/staff" }, show: !!me.platformRead },
-  { title: "Approvals", section: "users", icon: Check, at: "/approvals", link: { to: "/approvals" }, show: canSeeApprovals(me) },
   { title: "Sessions", section: "users", icon: MonitorSmartphone, at: "/system/sessions", link: { to: "/system/sessions" }, show: !!me.sessionRead },
-  { title: "Organizations", icon: Building2, at: "/system/organizations", link: { to: "/system/organizations" }, show: !!me.orgRead },
   { title: "Applications", icon: AppWindow, at: "/applications", link: { to: me.appRead ? "/applications" : "/applications/register", search: { q: "" } }, show: !!(me.appRead || me.appManage) },
+  { title: "Instance admins", icon: UserCog, at: "/system/staff", link: { to: "/system/staff" }, show: !!me.platformRead, keywords: ["approvals", "requests"] },
   { title: "Audit log", icon: ScrollText, at: "/audit", link: { to: "/audit" }, show: !!me.auditRead, keywords: ["system"] },
   { title: "General", icon: Settings, at: "/system/settings", link: { to: "/system/settings", search: { section: undefined } }, show: !!(me.settingsRead || me.systemRead || me.platformRead), keywords: ["system settings", "overview", "security", "signing keys", "changelog", "version"] },
 ]
-const PLATFORM = "Platform settings"
+const PLATFORM = "Instance settings"
+export const APPS_AND_FEATURES = "Apps and features"
 const isPlatform = (pathname: string) => /^\/(system|applications|approvals|audit)(\/|$)/.test(pathname)
 
 /** The Developer pages. They have a sidebar of their own (`developerNav`); the console's only links to the first. */
@@ -155,7 +153,7 @@ function backLink(me: Me | undefined, from: Place | undefined): LinkProps {
   return pathname === "/system/settings" && section && !canOpenSection(me, section) ? { to: "/system/settings", search: { section: undefined } } : link
 }
 
-// When this build's commit was made, in UTC: each deploy reads differently. The commit itself is for platform staff only,
+// When this build's commit was made, in UTC: each deploy reads differently. The commit itself is for instance admins only,
 // and so is the changelog this links them to; the bundle is public, so it never carries either.
 const created = new Date(import.meta.env.VITE_CREATED ?? "")
 export const built = Number.isNaN(created.getTime()) ? undefined : created
@@ -246,7 +244,9 @@ function Frame() {
       ...sectionStep(inPlatform, page),
       // Back to the list keeps the search it was opened from. No link to a list this person cannot read.
       { label: page.title, link: canOpen(me, page, page.at) ? linkTo(page.at === "/applications" ? { to: "/applications", search: { q } } : page.link) : undefined },
-      ...(leaf ? [{ label: leaf }] : []),
+      ...(leaf && record && pathname.endsWith("/apps")
+        ? [{ label: leaf, link: linkTo({ to: "/system/organizations/$id", params: { id: recordId! } } as LinkProps) }, { label: APPS_AND_FEATURES }]
+        : leaf ? [{ label: leaf }] : []),
     ]
   }
 
@@ -259,7 +259,7 @@ function Frame() {
     const same = here < 0 ? undefined : pages.find((e) => e.title === inOrg[here]!.title)
     void navigate((same ?? pages[0]!).link as { to: "/" })
   }
-  const role = (o: Org) => o.role.split(",").join(", ")
+  const role = (o: Org) => orgRole(o.role) || "No organization role"
 
   return (
     <>
@@ -268,7 +268,7 @@ function Frame() {
         scope={!platform && (me.orgs.length > 0 || (inUrl && me.orgRead)) && (
           <ScopeSelector label="organization" onSelect={selectOrg}
             items={me.orgs.map((o) => ({ id: o.id, name: o.name, detail: role(o), keywords: [o.slug] }))}
-            current={org && { id: org.id, name: orgName!, detail: member ? role(org) : me.orgRead ? "Operator view" : "Not a member" }} />
+            current={org && { id: org.id, name: orgName!, detail: member ? role(org) : me.orgRead ? "Viewing as instance admin" : "Not a member" }} />
         )}
         // My apps is in the app selector; Account security and Developer are in the account menu.
         nav={platform ? [backNav(me, left.app), { name: PLATFORM, items: toNav(inPlatform, pathname) }] : [

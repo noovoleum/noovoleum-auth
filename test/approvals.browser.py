@@ -136,6 +136,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         raise AssertionError(f"unexpected elevation action {action}")
                     return r.fulfill(json={"ok": True})
 
+                page.route("**/v1/engine/staff", lambda r: r.fulfill(json={"items": [{"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "roles": ["platform_owner"], "suspended": False}]
+                    + ([{"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": ["platform_support"], "suspended": False}] if find_row("elev-soon")["status"] == "approved" else []),
+                    "more": False, "owners": 1, "usable_owners": 1}))
                 page.route("**/v1/engine/elevation-requests/**", decide)
                 page.route("**/v1/engine/elevation-requests", lambda r: r.fulfill(json={"can_request": True, "items": state["elevations"]}))
 
@@ -155,20 +158,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(page.locator("[data-slot=toast]")).to_have_count(0)
 
                 # 1. The queue: deadline ordering, requester/subject/roles, row capabilities and a ticking countdown.
-                page.goto(origin + "/approvals")
-                expect(page.get_by_role("heading", name="Approvals", exact=True)).to_be_visible()
+                page.goto(origin + "/approvals")  # the old address
+                expect(page).to_have_url(origin + "/system/staff")
+                expect(page.get_by_role("heading", name="Instance admins", exact=True)).to_be_visible()
                 if not phone:
-                    expect(page.get_by_role("link", name="Approvals", exact=True)).to_have_attribute("href", "/approvals")
+                    expect(page.get_by_role("link", name="Instance admins", exact=True)).to_have_attribute("href", "/system/staff")
                     page.keyboard.press("Control+k")
                     jump = page.get_by_placeholder("Jump to an organisation or page…")
                     expect(jump).to_be_visible()
                     jump.fill("approv")
-                    expect(page.get_by_role("option", name="Approvals", exact=True)).to_be_visible()
+                    expect(page.get_by_role("option", name="Instance admins", exact=True)).to_be_visible()
                     page.keyboard.press("Escape")
                     page.keyboard.press("Escape")
                     expect(jump).to_have_count(0)
                     expect(page.locator("[data-slot=dialog-backdrop]")).to_have_count(0)
-                expect(page.get_by_role("heading", name="Pending requests", exact=True)).to_be_visible()
+                expect(page.get_by_role("heading", name="Waiting for a decision", exact=True)).to_be_visible()
                 ids = page.locator("[data-elevation-status=pending]").evaluate_all("rows => rows.map(row => row.dataset.elevationId)")
                 assert ids == ["elev-soon", "elev-later"], ids
                 soon = page.locator('[data-elevation-id="elev-soon"]')
@@ -178,21 +182,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(soon).to_contain_text("Devi Lestari")
                 expect(soon).to_contain_text("Support")
                 expect(later).to_contain_text("Budi Santoso")
-                expect(later).to_contain_text("Owner")
+                expect(later).to_contain_text("Instance owner")
                 countdown = soon.locator('[data-countdown="elev-soon"]')
                 before_countdown = countdown.inner_text()
                 assert "left to decide" in soon.inner_text()
                 expect(countdown).not_to_have_text(before_countdown, timeout=3000)
-                expect(soon.get_by_role("button", name="Approve elevation for Sari Wulandari", exact=True)).to_be_visible()
-                expect(soon.get_by_role("button", name="Deny elevation for Sari Wulandari", exact=True)).to_be_visible()
+                expect(soon.get_by_role("button", name="Approve access for Sari Wulandari", exact=True)).to_be_visible()
+                expect(soon.get_by_role("button", name="Deny access for Sari Wulandari", exact=True)).to_be_visible()
                 # Cancel belongs to the requester alone: elev-soon was requested by Devi, so the viewer gets no cancel affordance.
-                expect(soon.get_by_role("button", name="Cancel elevation request for Sari Wulandari", exact=True)).to_have_count(0)
+                expect(soon.get_by_role("button", name="Cancel request for Sari Wulandari", exact=True)).to_have_count(0)
                 # Second-owner rule: elev-later is an owner row requested by the viewer — no Approve for them; they can still withdraw it.
-                expect(later.get_by_role("button", name="Approve elevation for Budi Santoso", exact=True)).to_have_count(0)
-                expect(later.get_by_role("button", name="Cancel elevation request for Budi Santoso", exact=True)).to_be_visible()
+                expect(later.get_by_role("button", name="Approve access for Budi Santoso", exact=True)).to_have_count(0)
+                expect(later.get_by_role("button", name="Cancel request for Budi Santoso", exact=True)).to_be_visible()
 
                 # 2. History renders every closed shape, with the self-approval marker on the decider.
-                history = page.get_by_role("region", name="Recent elevation history")
+                history = page.get_by_role("region", name="Recent access requests")
                 self_row = history.locator('[data-elevation-id="elev-self"]')
                 expect(self_row).to_contain_text("Approved")
                 expect(self_row).to_contain_text("Devi Lestari")
@@ -204,8 +208,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("approvals-queue")
 
                 # 3. Approve behind step-up: the endpoint receives the authenticator method and code in the action body.
-                soon.get_by_role("button", name="Approve elevation for Sari Wulandari", exact=True).click()
-                confirm = page.get_by_role("dialog", name="Approve elevation for Sari Wulandari")
+                soon.get_by_role("button", name="Approve access for Sari Wulandari", exact=True).click()
+                confirm = page.get_by_role("dialog", name="Approve access for Sari Wulandari")
                 expect(confirm).to_be_visible()
                 expect(confirm.get_by_text("Grants Support.", exact=False)).to_be_visible()
                 expect(confirm.get_by_label("Authenticator code", exact=True)).to_be_focused()
@@ -214,16 +218,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(confirm).to_have_count(0)
                 assert posts[-1] == {"action": "approve", "id": "elev-soon", "body": {"method": "totp", "code": CODE}}, posts
                 expect(page.locator('[data-elevation-id="elev-soon"]')).to_contain_text("Approved")
+                expect(page.get_by_role("list", name="Instance admins")).to_contain_text("Sari Wulandari")
                 dismiss_toasts()
 
                 # 4. Deny is deliberate but does not spend a step-up code; with both rows resolved the empty state is honest.
-                deny = later.get_by_role("button", name="Deny elevation for Budi Santoso", exact=True)
+                deny = later.get_by_role("button", name="Deny access for Budi Santoso", exact=True)
                 deny.click()
                 expect(deny).to_contain_text("Click again to confirm")
                 deny.click()
-                expect(page.get_by_role("heading", name="No pending elevation requests", exact=True)).to_be_visible()
+                expect(page.get_by_role("region", name="Pending access requests")).to_have_count(0)
                 assert posts[-1] == {"action": "deny", "id": "elev-later", "body": {}}, posts
-                expect(page.get_by_text("When someone asks for a platform role, the request appears here with its decision deadline.")).to_be_visible()
                 expect(page.locator('[data-elevation-id="elev-later"]')).to_contain_text("Denied")
                 dismiss_toasts()
                 shot("approvals-empty")
