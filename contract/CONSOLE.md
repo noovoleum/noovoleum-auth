@@ -227,7 +227,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 | Members / roles | `member.added\|removed\|role_changed\|app_roles_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
 | Apps / clients | `app.registered\|audience\|permission_removed\|permission_restored`, `client.created\|updated\|secret_rotated\|disabled` |
 | Platform | `platform.staff_changed`, `platform.owner_change_requested\|approved`, `recovery.enabled\|used`, `settings.updated`, `key.rotated`, `key_rotation.requested`, `key_rotation.completed`, `key_rotation.failed`, `impersonation.enabled\|started\|ended` |
-| Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed`, `audit.pii_erased`, `audit.split` (the one-way PII split of historical rows, `{ rows }`), `audit.unknown` (an unknown event name in production), `security.alert` (deduplicated detection output) |
+| Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed`, `audit.pii_erased`, `audit.split` (the one-way PII split of historical rows, `{ rows }`), `audit.unknown` (an unknown event name), `security.alert` (deduplicated detection output) |
 
 ### 4.2 Correctness (C07, N11)
 - A change and its audit row are written **in the same transaction, by construction**. Security-state
@@ -362,9 +362,8 @@ Auth, oauth-provider or `/v1` route has no mapping.
   (fix and redeploy), or restore the database from the pre-migration backup together with the old image.
   Take that backup before deploying it. The rewrite is dated by one `audit.split` receipt. Sidecar rows can
   be changed or removed only by the migration role; a trigger enforces this, so an older image's grant
-  sweep cannot reopen them to the runtime role. An unknown event name throws (and, for writes in the
-  caller's transaction, its change rolls back) unless `NODE_ENV=production`, where it is written as
-  `audit.unknown` with no detail.
+  sweep cannot reopen them to the runtime role. An unknown event name is written as `audit.unknown` with
+  no detail, in every environment.
 - To erase a subject's console audit PII, run `cli audit erase --user <id>` with the migration database role,
   not the runtime role. The command is idempotent; it retains the evidence and marks the corresponding PII
   slots erased, writing an ids-only `audit.pii_erased` receipt (`system:cli`) when any slot changes. Any

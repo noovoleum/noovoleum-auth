@@ -144,8 +144,8 @@ export class ConsoleGroup extends HttpApiGroup.make("console")
     HttpApiEndpoint.get("myApps", "/v1/me/apps", { success: Schema.Array(LauncherApp) })
       .annotate(OpenApi.Summary, "Launch links for apps the signed-in user can access"),
     HttpApiEndpoint.get("apps", "/v1/apps", { success: Schema.Array(RegisteredApp) }).annotate(OpenApi.Summary, "Permission catalog registered by every app"),
-    HttpApiEndpoint.get("ceiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, success: Ceiling })
-      .annotate(OpenApi.Summary, "What an org may ever grant"),
+    HttpApiEndpoint.get("ceiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, success: Ceiling, error: Forbidden })
+      .annotate(OpenApi.Summary, "What an org may ever grant (its members, or platform staff who can read organizations)"),
     HttpApiEndpoint.put("setCeiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, payload: SetCeiling, success: Ceiling, error: Forbidden })
       .annotate(OpenApi.Summary, "Replace an org ceiling (instance admin)"),
     HttpApiEndpoint.get("audit", "/v1/audit", { query: AuditQuery, success: AuditPage, error: [Forbidden, InvalidRequest] })
