@@ -2781,9 +2781,9 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     const savedCeiling = await ceilingOf(platform)
     try {
       expect((await read({}, agr)).status).toBe(401)
-      const unknown = await read(owner, "no-such-org")
-      expect(unknown.status).toBe(403)
-      expect(await read(owner, platform)).toEqual(unknown)
+      const refused = await read(owner, platform)
+      expect(refused.status).toBe(403)
+      expect(await read(owner, "no-such-org")).toEqual(refused)
       // Any member, with no management role: the console shows this page to all of them.
       const [stored] = await q(`select count(*)::int n from acl_org_ceiling where org_id=$1`, [agr])
       expect(stored.n).toBeGreaterThan(0)
@@ -2796,7 +2796,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       if (adminMember) await qa(`update member set role='platform_admin' where id=$1`, [adminMember.id])
       else await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values('p19-ceiling',$1,$2,'platform_admin',now())`, [platform, ids["admin@noov.test"]])
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["read"] }))
-      expect(await read(admin, agr)).toEqual(unknown)
+      expect(await read(admin, agr)).toEqual(refused)
       for (const capability of [{ "auth:org": ["read"] }, { "auth:org.ceiling": ["manage"] }]) {
         await cli("ceiling", "noovoleum", JSON.stringify(capability))
         expect((await read(admin, agr)).status).toBe(200)
