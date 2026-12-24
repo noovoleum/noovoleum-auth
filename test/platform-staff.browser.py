@@ -242,6 +242,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 context.set_offline(True)
                 context.set_offline(False)
                 expect(confirm.get_by_text("Checking the current state before you can confirm…")).to_be_visible()
+                for _ in range(500):  # the page says so as the read starts, a moment before the request reaches this fixture
+                    if held:
+                        break
+                    page.wait_for_timeout(10)
                 assert len(held) == 1, held
                 count = len(patches)
                 expect(confirm.get_by_role("button", name="Verify and confirm")).to_be_disabled()
