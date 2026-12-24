@@ -3949,7 +3949,8 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
     expect([bare.status, (await bare.json()).code]).toEqual([403, "step_up_required"])
     const n = mail.length
     expect((await req(A_HOST, "/v1/step-up/email-code", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ purpose: "passkey" }) })).status).toBe(200)
-    const confirm = JSON.stringify({ method: "email", code: await codeIn("staff@agrinas.test", n) })
+    const { user } = await (await req(A_HOST, "/api/auth/get-session", { jar })).json()
+    const confirm = JSON.stringify({ method: "email", code: await codeIn(user.email, n) })
     const reg = await (await req(A_HOST, "/api/auth/passkey/generate-register-options", { jar, headers: { "x-auth-confirm": confirm } })).json()
     expect([reg.rp.id, reg.authenticatorSelection.userVerification, reg.authenticatorSelection.residentKey]).toEqual([new URL(ISSUER).hostname, "required", "required"])
     expect((await q(`select count(*)::int n from pg_trigger where tgrelid='passkey'::regclass and tgname='noov_audit'`))[0].n).toBe(1)
