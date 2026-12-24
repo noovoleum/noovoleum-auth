@@ -57,7 +57,7 @@ export function PlatformStaff() {
   return <>
     <PageHeader title="Instance admins" description="People who run Auth for every organization. What someone can do inside one organization is set there."
       actions={!!query.data?.items.length && addButton} />
-    {picking && query.data && <PickUser staff={query.data.items} ready={canWrite} close={() => setPicking(false)} onPick={(user) => { setPicking(false); setAdding(user) }} />}
+    {picking && query.data && <PickUser staff={query.data.items} ready={canWrite && !truncated} close={() => setPicking(false)} onPick={(user) => { setPicking(false); setAdding(user) }} />}
     {me.platformRead !== true ? <p role="alert">You don’t have access to instance admins.</p>
       : <AccessRequests><QueryState pending={query.isPending} pendingLabel="Loading instance admins" error={query.error} errorTitle="Could not load instance admins" onRetry={() => void query.refetch()} retrying={query.isFetching}>{query.data && <>
         <dl className="flex flex-wrap gap-x-6 gap-y-1 text-sm text-muted-foreground">
@@ -199,7 +199,7 @@ function PickUser({ staff, ready, close, onPick }: { staff: Member[]; ready: boo
             </li>
           })}</ul>}
       {query.isError && <div role="alert" className="flex flex-wrap items-center gap-3 text-sm"><span>{query.error.message}</span>
-        <Button variant="outline" size="sm" onClick={() => void (users.length ? query.fetchNextPage() : query.refetch())}>Retry</Button></div>}
+        <Button variant="outline" size="sm" onClick={() => void (query.isFetchNextPageError ? query.fetchNextPage() : query.refetch())}>Retry</Button></div>}
       {query.hasNextPage && !query.isError && <Button variant="secondary" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{query.isFetchingNextPage ? "Loading…" : "Load more"}</Button>}
     </div>
   </DialogContent></Dialog>
