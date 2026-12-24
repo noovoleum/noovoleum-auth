@@ -4,7 +4,7 @@
 // describe block, e.g. F3B platform staff) via LPT bin-packing across PROOFS_WORKERS concurrent
 // bun test processes, each with its own TMPDIR, ports, and ephemeral tmpfs Postgres container.
 import { mkdirSync, readFileSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { availableParallelism, tmpdir } from "node:os"
 import { resolve } from "node:path"
 
 interface Unit {
@@ -201,7 +201,9 @@ if (targets.length === 0) {
   }
 }
 
-const maxWorkers = Math.max(1, Number(process.env.PROOFS_WORKERS ?? "8") || 8)
+// Two per CPU: a worker mostly waits, but each runs its own server and PostgreSQL. Eight on a 2-vCPU runner starved
+// each other until a proof timed out, and bun then killed that worker's server under the proofs after it.
+const maxWorkers = Math.max(1, Number(process.env.PROOFS_WORKERS) || 2 * availableParallelism())
 const workerCount = Math.min(maxWorkers, targets.length)
 
 // Longest Processing Time (LPT) bin-packing by expected seconds for balanced workers.
@@ -222,7 +224,7 @@ console.log(
 const baseTmp = resolve(process.env.TMPDIR ?? tmpdir(), `proofs-parallel-${process.pid}`)
 mkdirSync(baseTmp, { recursive: true })
 
-// The slowest worker needs about 4 minutes on a 4-vCPU runner. One still running after 15 hangs, so it is stopped with
+// The slowest worker needs about 8 minutes on a 2-vCPU runner. One still running after 15 hangs, so it is stopped with
 // the evidence that tells a lock wait, a leftover child process and a stuck proof apart.
 const WORKER_LIMIT_MS = 15 * 60_000
 

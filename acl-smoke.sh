@@ -11,13 +11,13 @@ export DATABASE_URL=postgres://postgres:pw@127.0.0.1:$PORT_PG/postgres BETTER_AU
   BETTER_AUTH_SECRET=$(head -c 32 /dev/urandom | base64) RESOURCES=http://localhost:4000 TRUSTED_ORIGINS=http://localhost:3999 \
   PASSWORD=correct-horse-battery ADMIN_EMAIL=admin@noov.test ALLOW_DB_OWNER=1
 ${NODE:-node} dist/server/server/cli.js user admin@noov.test "Platform Admin" admin >/dev/null
-${NODE:-node} dist/server/server/cli.js user owner@agrinas.test "Agrinas Owner" >/dev/null
-${NODE:-node} dist/server/server/cli.js user staff@agrinas.test "Agrinas Staff" >/dev/null
+${NODE:-node} dist/server/server/cli.js user owner@cendana.test "Cendana Owner" >/dev/null
+${NODE:-node} dist/server/server/cli.js user staff@cendana.test "Cendana Staff" >/dev/null
 ${NODE:-node} dist/server/server/cli.js org noovoleum Noovoleum admin@noov.test --platform >/dev/null
-${NODE:-node} dist/server/server/cli.js org agrinas Agrinas owner@agrinas.test >/dev/null
-${NODE:-node} dist/server/server/cli.js member agrinas staff@agrinas.test member >/dev/null
+${NODE:-node} dist/server/server/cli.js org cendana Cendana owner@cendana.test >/dev/null
+${NODE:-node} dist/server/server/cli.js member cendana staff@cendana.test member >/dev/null
 ${NODE:-node} dist/server/server/cli.js ceiling noovoleum '{"*":["*"]}' >/dev/null
-${NODE:-node} dist/server/server/cli.js ceiling agrinas '{"nexus:box":["read","command"]}' >/dev/null
+${NODE:-node} dist/server/server/cli.js ceiling cendana '{"nexus:box":["read","command"]}' >/dev/null
 CLIENT=$(${NODE:-node} dist/server/server/cli.js app create nexus --audience http://localhost:4000 --redirect https://nexus.test/cb)
 CID=$(printf '%s' "$CLIENT" | tail -1 | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).client_id)')
 CS=$(printf '%s' "$CLIENT" | tail -1 | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).client_secret)')

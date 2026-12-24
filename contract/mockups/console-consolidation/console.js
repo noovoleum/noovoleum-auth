@@ -108,7 +108,7 @@
       memberships: [
         { org: "Noovoleum", kind: "platform", role: "platform_owner" },
         { org: "Nusantara Energi", kind: "partner", role: "owner" },
-        { org: "Bangchak Partners", kind: "partner", role: "member" },
+        { org: "Brantika Partners", kind: "partner", role: "member" },
       ],
       apps: [{ title: "Nexus", orgs: "Noovoleum, Nusantara Energi" }],
       sessions: [{ id: "ses_10b4", started: "08 Dec 2026, 09:10", expires: "15 Dec 2026 (in 7d)", apps: "Nexus" }],

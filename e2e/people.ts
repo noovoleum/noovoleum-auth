@@ -7,7 +7,7 @@ export const PEOPLE = {
   /** Platform owners, each with an authenticator; neither belongs to a customer organization. */
   raisal: { name: "Raisal Wardana", email: "raisal@noovoleum.example", platform: "platform_owner" },
   dewi: { name: "Dewi Anggraini", email: "dewi@noovoleum.example", platform: "platform_owner" },
-  /** Owns Nusantara Energi and Bangchak Retail. */
+  /** Owns Nusantara Energi and Brantika Retail. */
   devi: { name: "Devi Lestari", email: "devi@nusantara.example" },
   /** Holds Nusantara's custom role `dispatcher`. */
   budi: { name: "Budi Santoso", email: "budi@nusantara.example" },

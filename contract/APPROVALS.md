@@ -3,7 +3,7 @@
 Status: design, not implemented. Builds on CONTRACT.md R1.8 and CONSOLE.md R1.4. Nothing changes for
 existing permissions, tokens, `/v1/decisions` answers or SDK checks **until a platform admin activates
 a gated action** (§2.1), and activation is a deliberate, reviewed migration of that one action.
-`contract/MCP.md` (branch `design/mcp`) keeps its gateway, encryption, claim and execution rules for
+The MCP gateway design (MCP.md, kept outside this repository) keeps its gateway, encryption, claim and execution rules for
 agent tool calls; §9 fixes how MCP approvals share this store. Reviewed through rounds R0–R7
 (R0 BLOCK 6/8/1, R1 BLOCK 5/4/1, R2 BLOCK 16 partial 0/1/1, R3 BLOCK 10 partial 0/1/1, R4 BLOCK
 4 partial 0/1/0, R5 BLOCK 4 partial 1/0/1, R6 BLOCK 3 partial 1/0/0, R7 **SHIP** with D1 Minor
