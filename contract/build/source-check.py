@@ -83,7 +83,7 @@ def check_workflows(ci, dev, prod):
     assert ci.count(routes_gate) == 1 and ci.count('contract/build/routes.ts') == 1 and ci.index('Install full repository') < ci.index(routes_gate)
     for name in ('consumers', 'server-web', 'server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})', 'e2e', 'container (${{ matrix.arch }})', 'hygiene'):
         assert 'name: ' + name in ci
-    assert re.search(r'(?m)^        include:\n          - arch: arm64\n            runner: blacksmith-4vcpu-ubuntu-2404-arm\n', ci)
+    assert re.search(r'(?m)^        include:\n          - arch: arm64\n            runner: ubuntu-24.04-arm\n', ci)
     assert 'name: Deploy dev' in dev and 'branches: [main]' in dev and 'workflow_dispatch:' in dev
     assert job_ids(dev) == ['ci:', 'publish:', 'sync-nonprod:']
     assert 'needs: [ci]' in dev and dev.count('needs: [ci]') == 1
@@ -174,7 +174,7 @@ def main():
     reject(check_workflows, ci.replace('  pull_request:\n', '  pull_request:\n  push:\n', 1), dev, prod)
     reject(check_workflows, ci, dev.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n  pull_request:\n', 1), prod)
     reject(check_workflows, ci.replace('permissions:\n  contents: read\n', 'permissions:\n  contents: read\n  id-token: write\n', 1), dev, prod)
-    reject(check_workflows, ci.replace('            runner: blacksmith-4vcpu-ubuntu-2404-arm\n', '            runner: blacksmith-4vcpu-ubuntu-2404-arm\n          - arch: amd64\n            runner: ubuntu-24.04\n', 1), dev, prod)
+    reject(check_workflows, ci.replace('            runner: ubuntu-24.04-arm\n', '            runner: ubuntu-24.04-arm\n          - arch: amd64\n            runner: ubuntu-24.04\n', 1), dev, prod)
     reject(check_workflows, ci, dev.replace("github.ref == 'refs/heads/main'", 'true'), prod)
     reject(check_workflows, ci, dev, prod.replace("vars.AUTH_PROD_ENABLED == 'true'", 'true'))
     for job in ('publish', 'sync-nonprod'):  # either job alone would leak

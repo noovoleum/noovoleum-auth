@@ -16,10 +16,10 @@ jobs:
     uses: ./.github/workflows/ci.yml
   publish:
     # Immutable arm64 image for nonprod deploys (QA EKS nodes are arm64-only). main pushes or a main dispatch; OIDC -> GitHubActions-NonProd.
-    # Runs natively on blacksmith-4vcpu-ubuntu-2404-arm and reuses the BuildKit cache written by ci/container (arm64).
+    # Runs natively on ubuntu-24.04-arm and reuses the BuildKit cache written by ci/container (arm64).
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs: [ci]
-    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     permissions:
       contents: read
@@ -75,7 +75,7 @@ jobs:
     # automated path (Deploy prod is a manual, disabled placeholder until a prod target exists).
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs: [publish]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
