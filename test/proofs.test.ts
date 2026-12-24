@@ -6664,8 +6664,10 @@ describe("F2A owner invariant", () => {
         await c.query("select set_config('noov.actor','test:race',true)")
       }
       const firstDelete = one.query(`delete from passkey where id=$1`, [b.factorId])
-      const secondDelete = two.query(`delete from passkey where id=$1`, [a.factorId])
+      // The first delete takes the fence and keeps it until its commit. Sent together, the second could take it instead,
+      // and then this wait never ends: the second only commits further down.
       await firstDelete
+      const secondDelete = two.query(`delete from passkey where id=$1`, [a.factorId])
       const commit = async (client: pg.PoolClient, targetFactor: string, write: Promise<unknown>) => {
         const writeError = await write.then(() => null).catch((e) => e as pg.DatabaseError)
         if (writeError) return { targetFactor, status: "refused", code: writeError.code ?? null }
