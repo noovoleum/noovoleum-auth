@@ -69,8 +69,6 @@ const REFUSALS: Record<string, string> = {
   account_stranded: "Some accounts would keep no way to sign in.",
   forbidden: "You don’t have permission to change this connection.",
   not_found: "This connection no longer exists.",
-  step_up_replayed: "That code was already used. Wait for the next one and enter it fresh.",
-  step_up_rate_limit: "Too many attempts. Wait a few minutes, then request a new code.",
 }
 
 function refusal(e: Refused) {
@@ -90,7 +88,7 @@ function refusal(e: Refused) {
  *  which words it itself and lets the operator retry. */
 const take = (show: (message: string) => void, refresh?: () => void) => (e: Refused) => {
   const code = e.code ?? ""
-  if (code === "step_up_required" || !Object.hasOwn(REFUSALS, code)) return false
+  if (!Object.hasOwn(REFUSALS, code)) return false
   show(refusal(e))
   refresh?.()
   return true

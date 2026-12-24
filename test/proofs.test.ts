@@ -9576,7 +9576,7 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     const operator = await user("operator")
     operatorId = operator.id
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, operatorId])
-    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:platform": ["read"], "auth:platform.staff": ["manage"] }))
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:platform": ["read"], "auth:platform.staff": ["manage"], "auth:remote.elevation": ["decide"] }))
     ceilingCaptured = true
     operatorJar = await signIn(host, operator.email)
     const write = (path: string, body: unknown) => req(host, path, { jar: operatorJar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify(body) })
@@ -9688,7 +9688,7 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     }
   }
 
-  test("a sole owner holding security drops it, then adds a second and a third owner directly; each alert reaches every owner", async () => {
+  test("a sole owner holding security drops it, then adds owners directly and by an approved request; each alert reaches every owner", async () => {
     const at = await freePort(), base = `http://127.0.0.1:${at}`, mails: { to: string[]; subject: string; text: string }[] = []
     const ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
       if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
@@ -9701,7 +9701,7 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
       AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
       AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" })
     const second = await user("second-owner"), third = await user("third-owner"), fourth = await user("fourth-owner"), operatorEmail = `f3b-${hex}-operator@noov.test`
-    const was = reqBase
+    const was = reqBase, request = randomUUID()
     try {
       await waitHealthy(base, "the F3B alert server", own)
       reqBase = base
@@ -9743,9 +9743,20 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
         expect(mails.map((m) => m.to[0]).sort()).toEqual([operatorEmail, second.email, third.email].sort())
         // Three is the most there can be, and that is said before a code is asked for.
         expect(await outcome(await staff(operatorJar, fourth.id, { roles: ["platform_owner"] }))).toEqual([409, "owner_invariant"])
+        // An owner added by an approved request raises the same alert. The second owner asks, so it needs a factor to be usable.
+        mails.length = 0
+        await qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, third.id])
+        await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), second.id, randomUUID()])
+        await qaRepair(`insert into elevation_request(id,subject_id,requester_id,roles,created_at,decision_deadline) values($1,$2,$3,array['platform_owner'],now(),now()+interval '24 hours')`, [request, fourth.id, second.id])
+        const approved = await req(host, `/v1/engine/elevation-requests/${request}/approve`, { jar: operatorJar, method: "POST", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(await fresh()) })
+        expect([approved.status, await roleOf(fourth.id)]).toEqual([200, "platform_owner"])
+        for (let n = 0; mails.length < 3 && n < 100; n++) await Bun.sleep(50)
+        expect(mails.map((m) => m.to[0]).sort()).toEqual([operatorEmail, second.email, fourth.email].sort())
+        for (const m of mails) expect(m.text).toContain(`F3B operator added F3B fourth-owner (${fourth.email}) as an instance owner.`)
       })
     } finally {
-      await qaRepair(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [second.id, third.id]])
+      await qaRepair(`delete from elevation_request where id=$1`, [request])
+      await qaRepair(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [second.id, third.id, fourth.id]])
       reqBase = was
       await stopServer(own)
       ses.stop(true)
