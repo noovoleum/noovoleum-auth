@@ -2791,14 +2791,16 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
         const own = await read(jar, agr)
         expect([own.status, own.body.permissions.length]).toEqual([200, stored.n])
       }
-      // Platform staff who are not members of Agrinas: only with the capability to read organizations.
+      // Platform staff who are not members of Agrinas: only with the capability to read organizations or change ceilings.
       expect((await q(`select 1 from member where "organizationId"=$1 and "userId"=$2`, [agr, ids["admin@noov.test"]]))).toEqual([])
-      if (adminMember) await qa(`update member set role='platform_support' where id=$1`, [adminMember.id])
-      else await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values('p19-ceiling',$1,$2,'platform_support',now())`, [platform, ids["admin@noov.test"]])
+      if (adminMember) await qa(`update member set role='platform_admin' where id=$1`, [adminMember.id])
+      else await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values('p19-ceiling',$1,$2,'platform_admin',now())`, [platform, ids["admin@noov.test"]])
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["read"] }))
       expect(await read(admin, agr)).toEqual(unknown)
-      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["read"] }))
-      expect((await read(admin, agr)).status).toBe(200)
+      for (const capability of [{ "auth:org": ["read"] }, { "auth:org.ceiling": ["manage"] }]) {
+        await cli("ceiling", "noovoleum", JSON.stringify(capability))
+        expect((await read(admin, agr)).status).toBe(200)
+      }
     } finally {
       if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
       else await qa(`delete from member where id='p19-ceiling'`)
