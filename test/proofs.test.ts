@@ -13569,6 +13569,8 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
         idp.resetDoc(); idp.setDoc({ [endpoint]: at })
         expect([endpoint, at, ...await save(idp.docUrl)]).toEqual([endpoint, at, 400, "endpoint_not_allowed"])
       }
+      // The same through a name, which goes through the connection's own lookup: the document arrives, and its endpoint is refused.
+      expect(await save(idp.docUrl.replace("127.0.0.1", "localhost"))).toEqual([400, "endpoint_not_allowed"])
       idp.resetDoc()
 
       // A connection stored before the check: linking does not call the address in it.
@@ -13615,7 +13617,22 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
       } finally { reqBase = BASE; await stopServer(near) }
 
       // The stub answers only because this server is on a loopback name. The same build under a public name refuses it.
-      const port = await freePort(), publicOrigin = "https://auth.noov.test", deployed = await spawnAlt(port, { ISSUER: `${publicOrigin}/api/auth`, TRUSTED_ORIGINS: `${publicOrigin},${at}` })
+      // There, `moved.example` is a public address the first time it is asked and 127.0.0.1 after that.
+      await Bun.write(`${REG_DIR}/moved-dns.mjs`, `import { writeFileSync } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+const require = createRequire(import.meta.url), dns = require("node:dns"), later = require("node:dns/promises"), { prototype } = later.Resolver;
+const { lookup } = dns, { lookup: lookupLater } = later, { resolve4, resolve6 } = prototype, moved = (host) => host === "moved.example";
+let asked = 0;
+const next = () => { writeFileSync(${JSON.stringify(`${REG_DIR}/moved-dns.asked`)}, String(++asked)); return asked > 1 ? "127.0.0.1" : "93.184.216.34" };
+dns.lookup = (host, options, done) => moved(host) ? queueMicrotask(() => options.all ? done(null, [{ address: next(), family: 4 }]) : done(null, next(), 4)) : lookup(host, options, done);
+later.lookup = async (host, options) => moved(host) ? [{ address: next(), family: 4 }] : lookupLater(host, options);
+prototype.resolve4 = async function (host, ...rest) { return moved(host) ? [next()] : resolve4.call(this, host, ...rest) };
+prototype.resolve6 = async function (host, ...rest) { return moved(host) ? [] : resolve6.call(this, host, ...rest) };
+syncBuiltinESMExports();`)
+      let touched = 0
+      const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open(socket) { touched++; socket.end() }, data() {} } })
+      const port = await freePort(), publicOrigin = "https://auth.noov.test", deployed = await spawnAlt(port, { ISSUER: `${publicOrigin}/api/auth`, TRUSTED_ORIGINS: `${publicOrigin},${at}`,
+        NODE_OPTIONS: `--import ${pathToFileURL(`${REG_DIR}/moved-dns.mjs`).href}` })
       try {
         reqBase = `http://127.0.0.1:${port}`
         const post = async (fields: Record<string, unknown>) => {
@@ -13623,6 +13640,9 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
           return [r.status, (await r.json() as { code?: string }).code]
         }
         for (const url of [idp.docUrl, "https://127.0.0.1:1/x", "https://localhost:1/x"]) expect([url, ...await post(body(url))]).toEqual([url, 400, "invalid_discovery_url"])
+        // The name passes the check, then moves inside before the connection: nothing reaches the listener, not even a TLS hello.
+        // Asked exactly twice, once for each: otherwise the refusal would have another cause.
+        expect([...await post(body(`https://moved.example:${listener.port}/x`)), touched, await Bun.file(`${REG_DIR}/moved-dns.asked`).text()]).toEqual([400, "discovery_failed", 0, "2"])
         const { discoveryUrl: _d, clientId: _c, clientSecret: _s, ...rest } = body("")
         expect(await post({ ...rest, protocol: "saml", idpEntityId: "https://idp.example", ssoUrl: "http://127.0.0.1:1/sso", certificate: "not a certificate" })).toEqual([400, "invalid_sso_url"])
         expect(await post({ ...rest, protocol: "saml", metadataUrl: "https://127.0.0.1:1/x" })).toEqual([400, "invalid_metadata_url"])
@@ -13647,7 +13667,7 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
         await store({ ...inner(at), authorizationEndpoint: "http://idp.example/authorize" })
         const plain = await send("/v1/engine/sso/link", { providerId: old.providerId }, mgr.jar)
         expect([plain.status, plain.body?.code]).toEqual([409, "sso_provider_changed"])
-      } finally { reqBase = BASE; await stopServer(deployed) }
+      } finally { reqBase = BASE; await stopServer(deployed); listener.stop(true) }
     } finally { await mgr.su.cleanup(); hop.stop(true); raw.stop(true); inside.stop(true); idp.close() }
   }, 180_000)
 

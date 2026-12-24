@@ -2,11 +2,12 @@
 // /v1/engine/sso/connections routes. The route bodies live in engine.ts's dispatcher so capability, step-up,
 // the connection lock and the audit row stay in one visible order with every other engine action.
 import { AsyncLocalStorage } from "node:async_hooks"
-import { lookup, resolveTxt } from "node:dns/promises"
+import { Resolver, lookup, resolveTxt } from "node:dns/promises"
+import { isIP } from "node:net"
 import { X509Certificate, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
-import { setTimeout as sleep } from "node:timers/promises"
 import { domainToASCII } from "node:url"
 import { createRemoteJWKSet, customFetch, decodeJwt } from "jose"
+import { Agent, fetch as undiciFetch } from "undici"
 import { verifyProviderIdToken } from "@better-auth/core/oauth2"
 import { isLoopbackHost, isPublicRoutableHost } from "@better-auth/core/utils/host"
 import { DEFAULT_MAX_SAML_METADATA_SIZE, deriveSAMLServiceProviderPolicy, validateSAMLTimestamp, type SAMLConfig } from "@better-auth/sso"
@@ -66,15 +67,37 @@ const localServer = /^(localhost|.+\.localhost|127\.0\.0\.1|\[::1\])$/.test(new 
 const isLoopbackIp = (addr: string) => addr.startsWith("127.") || addr === "::1"
 /** What the address itself says, before any lookup: safe to tell the administrator who typed it. */
 const publicName = (url: string) => { const host = new URL(url).hostname; return isPublicRoutableHost(host) || localServer && isLoopbackHost(host) }
+/** The addresses of a host, or none when this server may not connect to one of them. A name is asked from DNS directly, for at most
+ *  five seconds: `lookup` runs on Node's few shared threads, where one organization's silent DNS would have another's name refused.
+ *  The plugin's own check when a sign-in starts still uses `lookup`, so there a silent DNS can delay others. */
+async function allowedAddresses(host: string): Promise<{ address: string; family: number }[]> {
+  let found: { address: string; family: number }[]
+  if (isIP(host) || isLoopbackHost(host)) found = await lookup(host, { all: true }).catch(() => [])
+  else {
+    // Short enough to ask again within the five seconds, or to ask a second name server, when an answer is lost.
+    const dns = new Resolver({ timeout: 1_000, tries: 2 }), stop = setTimeout(() => dns.cancel(), 5_000)
+    const [v4, v6] = await Promise.all([dns.resolve4(host).catch(() => []), dns.resolve6(host).catch(() => [])])
+    clearTimeout(stop)
+    found = [...v4.map((address) => ({ address, family: 4 })), ...v6.map((address) => ({ address, family: 6 }))]
+  }
+  return found.every(({ address }) => isLoopbackIp(address) ? localServer : isPublicRoutableHost(address)) ? found : []
+}
 /** Whether this server may call an address that an organization's administrator, or their identity provider, gave us. A name
- *  that does not resolve, one that takes over five seconds and one that resolves inside our network get the same answer.
- *  ponytail: resolve-then-refuse, not address-pinned, so a name can change before the connection. Pin it with an undici Agent whose
- *  `connect.lookup` is this check. */
+ *  that does not resolve, one that takes over five seconds and one that resolves inside our network get the same answer. */
 async function mayContact(url: unknown): Promise<boolean> {
   if (!entryPointUrl(url) || !publicName(url)) return false
-  const addresses = await Promise.race([lookup(new URL(url).hostname.replace(/^\[|\]$/g, ""), { all: true }).catch(() => []), sleep(5_000, [], { ref: false })])
-  return addresses.length > 0 && addresses.every(({ address }) => isLoopbackIp(address) ? localServer : isPublicRoutableHost(address))
+  return (await allowedAddresses(new URL(url).hostname.replace(/^\[|\]$/g, ""))).length > 0
 }
+/** Connections for `providerFetch`. The socket gets only addresses that passed the check in this same lookup, so a name that
+ *  changes after `mayContact` is refused before anything is sent. A literal IP address has no lookup: `mayContact` alone refuses it.
+ *  No TLS session is kept, so what one server handed out is never sent to another. */
+const checked = new Agent({
+  allowH2: false, maxCachedSessions: 0,
+  connect: {
+    lookup: (host, options, done) => void allowedAddresses(host).then((found) =>
+      !found[0] ? done(new Error("address refused"), "", 0) : options.all ? done(null, found) : done(null, found[0].address, found[0].family)),
+  },
+})
 const mayContactAll = async (urls: unknown[]) => (await Promise.all(urls.map(mayContact))).every(Boolean)
 const PROVIDER_JSON_MAX = 1024 * 1024
 /** Read a body stream up to `limit` bytes, cancelling it as soon as the next chunk would exceed the cap. */
@@ -107,9 +130,10 @@ export async function providerFetch(input: unknown, init: RequestInit = {}, max 
     const url = String(input)
     const signal = AbortSignal.any([AbortSignal.timeout(10_000), ...(init.signal ? [init.signal] : [])])
     if (!await mayContact(url)) return failed()
-    const res = await nodeFetch(url, { ...init, redirect: "manual", signal })
-    const read = await readCapped(res.body, max)
-    return read.ok ? new Response(read.text || null, { status: res.status, headers: res.headers }) : failed(read.reason === "too_large" ? 413 : 502)
+    // undici's own fetch: the one in Node is another version and does not take this Agent.
+    const res = await undiciFetch(url, { ...init as object, redirect: "manual", signal, dispatcher: checked })
+    const read = await readCapped(res.body as ReadableStream<Uint8Array> | null, max)
+    return read.ok ? new Response(read.text || null, { status: res.status, headers: [...res.headers] }) : failed(read.reason === "too_large" ? 413 : 502)
   } catch { return failed() }
 }
 
