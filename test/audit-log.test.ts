@@ -118,7 +118,7 @@ test("one response shares one masking budget: once spent, later values are redac
   expect(lines.at(-1)).toContain("[redacted]")
   // A fresh response starts with a fresh budget.
   expect(auditCsv([row(0)], false)).not.toContain("[redacted]")
-})
+}, 30_000) // spends the whole 5M-call budget on purpose; bun's 5 s default fails on a 2-vCPU runner
 
 test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds numerically, caps receipts, and never stores the address", async () => {
   for (const bad of ["", "not-an-email", "@", "a@", "@b", "a b@example.test", "a@b.test\n"]) {
