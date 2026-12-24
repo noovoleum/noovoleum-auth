@@ -29,6 +29,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 100 # the changelog below
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/.buildx-cache
@@ -44,6 +45,8 @@ jobs:
             --role-arn "arn:aws:iam::307946680298:role/GitHubActions-NonProd" \
             --role-session-name "noovoleum-auth-publish-$GITHUB_SHA" \
             --web-identity-token "$OIDC" --duration-seconds 900)
+          # GITHUB_ENV values are printed at the top of every later step. Mask them before they get there.
+          jq -er '.Credentials | .AccessKeyId, .SecretAccessKey, .SessionToken | "::add-mask::\(.)"' <<<"$CREDS"
           {
             echo "AWS_ACCESS_KEY_ID=$(jq -er '.Credentials.AccessKeyId' <<<"$CREDS")"
             echo "AWS_SECRET_ACCESS_KEY=$(jq -er '.Credentials.SecretAccessKey' <<<"$CREDS")"
@@ -56,6 +59,7 @@ jobs:
           mkdir -p /tmp/.buildx-cache
           docker buildx create --use --driver docker-container >/dev/null
           aws ecr get-login-password | docker login --username AWS --password-stdin 307946680298.dkr.ecr.ap-southeast-1.amazonaws.com
+          git log --first-parent -100 --format='%x1e%cI%x1f%s%x1f%b' > server/changelog.txt
           docker buildx build --platform linux/arm64 --provenance=false --sbom=false \
             --cache-from type=local,src=/tmp/.buildx-cache \
             --cache-to type=local,dest=/tmp/.buildx-cache-new,mode=max \
@@ -92,6 +96,8 @@ jobs:
             --role-arn "arn:aws:iam::307946680298:role/GitHubActions-NonProd" \
             --role-session-name "noovoleum-auth-sync-$GITHUB_SHA" \
             --web-identity-token "$OIDC" --duration-seconds 900)
+          # GITHUB_ENV values are printed at the top of every later step. Mask them before they get there.
+          jq -er '.Credentials | .AccessKeyId, .SecretAccessKey, .SessionToken | "::add-mask::\(.)"' <<<"$CREDS"
           {
             echo "AWS_ACCESS_KEY_ID=$(jq -er '.Credentials.AccessKeyId' <<<"$CREDS")"
             echo "AWS_SECRET_ACCESS_KEY=$(jq -er '.Credentials.SecretAccessKey' <<<"$CREDS")"

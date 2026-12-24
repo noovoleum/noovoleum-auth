@@ -133,7 +133,7 @@ jobs:
         run: |
           set -euo pipefail
           pids=()
-          for file in test/db-config.test.ts test/federation.test.ts test/registry.test.ts test/routes-method.test.ts test/wakeup.test.ts test/ui-app-icon.test.tsx test/audit-log.test.ts test/approvals-docs.test.ts; do
+          for file in test/db-config.test.ts test/federation.test.ts test/registry.test.ts test/routes-method.test.ts test/wakeup.test.ts test/ui-app-icon.test.tsx test/audit-log.test.ts test/approvals-docs.test.ts test/changelog.test.ts; do
             timeout 120 bun test "$file" &
             pids+=($!)
           done
@@ -260,6 +260,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 100 # the changelog below
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/.buildx-cache
@@ -273,6 +274,7 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/.buildx-cache
           docker buildx create --name auth-ci-builder --use --driver docker-container >/dev/null
+          git log --first-parent -100 --format='%x1e%cI%x1f%s%x1f%b' > server/changelog.txt
           docker buildx build --platform "linux/$ARCH" --provenance=false --sbom=false \
             --cache-from type=local,src=/tmp/.buildx-cache \
             --cache-to type=local,dest=/tmp/.buildx-cache-new,mode=max \
