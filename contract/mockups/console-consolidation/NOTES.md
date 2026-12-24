@@ -8,7 +8,7 @@
 
 ## Fixture voice
 
-Orgs: **Noovoleum** (platform), **Nusantara Energi**, **Bangchak Partners**. People: **Raisal Wardana** (`platform_owner`, Nusantara `owner`), **Devi Anggraini** (`platform_security`, Nusantara `admin`), **Budi Santoso** (Nusantara `owner` / `dispatcher`), **Sari Wulandari** (Nusantara `member`, suspended). Station reference: `SW-JK-00412`. All emails use `.example`. All tokens, keys, and timestamps are synthetic.
+Orgs: **Noovoleum** (platform), **Nusantara Energi**, **Brantika Partners**. People: **Raisal Wardana** (`platform_owner`, Nusantara `owner`), **Devi Anggraini** (`platform_security`, Nusantara `admin`), **Budi Santoso** (Nusantara `owner` / `dispatcher`), **Sari Wulandari** (Nusantara `member`, suspended). Station reference: `SW-JK-00412`. All emails use `.example`. All tokens, keys, and timestamps are synthetic.
 
 ## Screen map
 

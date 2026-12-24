@@ -563,7 +563,7 @@ const TOAST_TYPES = [
   },
   {
     type: "error", label: "Error", when: "Something failed and nothing changed",
-    fire: () => toast.error("Couldn't revoke token", { description: "nv_demo_token_ap9f\u2026 is still active — Bangchak's API returned 502. Try again in a minute." }),
+    fire: () => toast.error("Couldn't revoke token", { description: "nv_demo_token_ap9f\u2026 is still active — Brantika's API returned 502. Try again in a minute." }),
   },
   {
     type: "warning", label: "Warning", when: "It worked, with a caveat to act on",
@@ -601,7 +601,7 @@ export function ToastRecipesPage() {
       run: () => {
         const retry = () => toast.promise(wait(1000), {
           loading: "Retrying sync…", success: "Telemetry synced", error: "Still failing",
-        }, { description: "SW-BK-00207 · Bangchak" })
+        }, { description: "SW-BK-00207 · Brantika" })
         toast.error("Telemetry sync failed", { description: "SW-BK-00207 timed out after 30s.", action: { label: "Retry", onAction: retry } })
       },
     },
@@ -687,7 +687,7 @@ function pageWindow(page: number, total: number): (number | "…")[] {
 
 const AUDIT_ROWS = Array.from({ length: 137 }, (_, i) => {
   const who = ["Ari Pratama", "Dina Kurnia", "Budi Santoso", "Sari Wulandari"][i % 4]!
-  const org = ["Noovoleum", "Noovoleum", "Nusantara", "Bangchak"][i % 4]!
+  const org = ["Noovoleum", "Noovoleum", "Nusantara", "Brantika"][i % 4]!
   const what = ["member.invite", "station.assign", "token.revoke", "pickup.complete", "org.update"][i % 5]!
   return { id: `evt_${String(1370 - i * 10).padStart(5, "0")}`, who, org, what, at: `2026-11-${String(17 - Math.floor(i / 12)).padStart(2, "0")} ${String(9 + (i % 9)).padStart(2, "0")}:${String((i * 7) % 60).padStart(2, "0")}` }
 })

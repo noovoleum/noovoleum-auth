@@ -39,7 +39,7 @@ const fillText = (fill: number) => (fill >= 75 ? "text-tone-warning" : "text-mut
 const STATUS_ORDER = Object.keys(MAP_STATUS) as MapStatus[]
 
 type MapStation = {
-  id: string; name: string; org: "Noovoleum" | "Nusantara" | "Bangchak"; status: MapStatus
+  id: string; name: string; org: "Noovoleum" | "Nusantara" | "Brantika"; status: MapStatus
   x: number; y: number; fill: number; seen: string
 }
 
@@ -58,11 +58,11 @@ const MAP_STATIONS: MapStation[] = [
   S("SW-JK-00120", "Sunter Mall", "Nusantara", "Online", 602, 160, 71),
   S("SW-JK-00127", "Kelapa Gading", "Nusantara", "Near full", 640, 176, 91, "6 min ago"),
   S("SW-JK-00131", "Tanjung Priok", "Nusantara", "Offline", 586, 120, 44, "2 d ago"),
-  S("SW-BK-00207", "Summarecon Bekasi", "Bangchak", "Error", 812, 272, 12, "11 min ago"),
-  S("SW-BK-00211", "Grand Galaxy", "Bangchak", "Online", 838, 302, 58),
-  S("SW-BK-00215", "Harapan Indah", "Bangchak", "Online", 790, 236, 33),
-  S("SW-BK-00222", "Bekasi Timur", "Bangchak", "Near full", 870, 262, 88, "9 min ago"),
-  S("SW-TG-00064", "BSD Green Office", "Bangchak", "Offline", 150, 372, 67, "2 d ago"),
+  S("SW-BK-00207", "Summarecon Bekasi", "Brantika", "Error", 812, 272, 12, "11 min ago"),
+  S("SW-BK-00211", "Grand Galaxy", "Brantika", "Online", 838, 302, 58),
+  S("SW-BK-00215", "Harapan Indah", "Brantika", "Online", 790, 236, 33),
+  S("SW-BK-00222", "Bekasi Timur", "Brantika", "Near full", 870, 262, 88, "9 min ago"),
+  S("SW-TG-00064", "BSD Green Office", "Brantika", "Offline", 150, 372, 67, "2 d ago"),
   S("SW-TG-00071", "Alam Sutera", "Nusantara", "Online", 196, 330, 49),
   S("SW-TG-00078", "Gading Serpong", "Nusantara", "Online", 172, 404, 22),
   S("SW-TG-00083", "Bintaro Sektor 9", "Noovoleum", "Maintenance", 292, 410, 0, "5 h ago"),
@@ -74,7 +74,7 @@ const MAP_STATIONS: MapStation[] = [
 const ZONES: { id: string; label: string; points: string; at: [number, number]; tone: string; hatch: boolean }[] = [
   // Zone hues stay OUT of the status palette: route = violet, territory = ink dashed, restricted = ink hatch.
   { id: "r07", label: "R-07 · Devi's area", points: "388,298 522,282 540,360 502,446 418,452 376,392", at: [392, 290], tone: "var(--flame)", hatch: false },
-  { id: "bkx", label: "Bangchak territory", points: "758,206 904,218 910,324 822,338 762,302", at: [770, 344], tone: "var(--foreground)", hatch: false },
+  { id: "bkx", label: "Brantika territory", points: "758,206 904,218 910,324 822,338 762,302", at: [770, 344], tone: "var(--foreground)", hatch: false },
   { id: "hlm", label: "Restricted · Halim", points: "606,346 696,340 706,424 618,434", at: [604, 336], tone: "var(--foreground)", hatch: true },
 ]
 
@@ -484,7 +484,7 @@ function DashboardMapCard() {
     <Card className="gap-0 overflow-hidden py-0">
       <CardHeader className="border-b py-3">
         <CardTitle className="flex items-center gap-2 text-sm"><Navigation className="size-4 text-primary" /> Fleet map · Jabodetabek</CardTitle>
-        <CardDescription className="text-xs">{MAP_STATIONS.length} stations across Noovoleum, Nusantara, Bangchak · live 30s</CardDescription>
+        <CardDescription className="text-xs">{MAP_STATIONS.length} stations across Noovoleum, Nusantara, Brantika · live 30s</CardDescription>
         <CardAction><LayerChips m={m} /></CardAction>
       </CardHeader>
       <CardContent className="p-0">

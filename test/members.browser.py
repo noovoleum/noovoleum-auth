@@ -33,7 +33,7 @@ screenshots = os.environ.get("AUTH_SCREENSHOTS")
 if screenshots:
     Path(screenshots).mkdir(parents=True, exist_ok=True)
 
-NAMES = {"nusantara": "Nusantara Energi", "bangchak": "Bangchak Refinery", "noovoleum": "Noovoleum"}
+NAMES = {"nusantara": "Nusantara Energi", "brantika": "Brantika Refinery", "noovoleum": "Noovoleum"}
 CAPS = {"platformOwner": False, "appRead": False, "appManage": False, "settingsRead": False, "auditRead": False, "orgRead": False,
         "orgManage": False, "userRead": False, "sessionRead": False, "platformRead": False}
 PLATFORM_PERMISSIONS = {"orgRead": "auth:org:read", "orgManage": "auth:org:manage", "platformRead": "auth:platform:read"}
@@ -41,7 +41,7 @@ PEOPLE = {"raisal": ("Raisal Wardana", "raisal@noovoleum.example"), "dewi": ("De
           "devi": ("Devi Lestari", "devi@nusantara.example"), "budi": ("Budi Santoso", "budi@nusantara.example"),
           "sari": ("Sari Wulandari", "sari@nusantara.example"), "wulan": ("Wulan Pertiwi", "wulan@nusantara.example"),
           "tono": ("Tono Hartono", "tono@nusantara.example"), "putri": ("Putri Ayu", "putri@nusantara.example"),
-          "somchai": ("Somchai Prasert", "somchai@bangchak.example")}
+          "somchai": ("Somchai Prasert", "somchai@brantika.example")}
 
 
 def member(user, role):
@@ -96,7 +96,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
             # One small stand-in for the server: who is signed in, who is in which organization, and the rules of the routes
             # this page uses. /v1/me, the native reads and the engine all answer from the same rows.
-            rosters = {"nusantara": deepcopy(NUSANTARA), "bangchak": [member("somchai", "owner")],
+            rosters = {"nusantara": deepcopy(NUSANTARA), "brantika": [member("somchai", "owner")],
                        "noovoleum": [member("dewi", "platform_owner"), member("raisal", "platform_security")]}
             custom_roles = [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
             app_roles = [{"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
@@ -478,9 +478,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             closed.clear()
 
             # Browser Back to another organization drops the draft; both lists are cached, so nothing else would.
-            rosters["bangchak"].append(member("raisal", "owner"))
+            rosters["brantika"].append(member("raisal", "owner"))
             writes.clear()
-            page.goto(origin + "/orgs/bangchak/members")
+            page.goto(origin + "/orgs/brantika/members")
             expect(page.get_by_text("Somchai Prasert", exact=True)).to_be_visible()
             visit("/orgs/nusantara/members")
             expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
@@ -489,7 +489,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.go_back()
             expect(page.get_by_text("Somchai Prasert", exact=True)).to_be_visible()
             expect(page.get_by_role("dialog")).to_have_count(0)
-            visit("/orgs/bangchak/roles")
+            visit("/orgs/brantika/roles")
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             visit("/orgs/nusantara/roles")
             page.get_by_role("button", name="Edit", exact=True).click()
@@ -502,7 +502,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             expect(page.get_by_role("dialog")).to_have_count(0)
             assert writes == [], writes
-            rosters["bangchak"].pop()
+            rosters["brantika"].pop()
 
             # A role is edited from a fresh copy only: saving from an old one would bring back a permission just removed.
             page.goto(origin + "/orgs/nusantara/roles")
@@ -540,8 +540,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("dialog")).to_have_count(0)
             expect(edit).to_have_count(1)
             # Nor does leaving the page before the new copy is in, and coming back.
-            rosters["bangchak"].append(member("raisal", "owner"))
-            page.goto(origin + "/orgs/bangchak/roles")
+            rosters["brantika"].append(member("raisal", "owner"))
+            page.goto(origin + "/orgs/brantika/roles")
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             visit("/orgs/nusantara/roles")
             edit.click()
@@ -557,7 +557,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(edit).to_be_disabled()
             release()
             expect(edit).to_be_enabled()
-            rosters["bangchak"].pop()
+            rosters["brantika"].pop()
 
             # A platform operator who is not a member works through the engine: names only, and never on owners.
             operator = {"platformOwner": True, "platformRead": True, "orgRead": True, "orgManage": True}

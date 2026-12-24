@@ -35,7 +35,7 @@ if screenshots:
 CHECKED = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 ORGS = [
     {"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": ["nexus:box:read"]},
-    {"id": "bangchak", "slug": "bangchak", "name": "Bangchak Partners", "role": "member", "permissions": []},
+    {"id": "brantika", "slug": "brantika", "name": "Brantika Partners", "role": "member", "permissions": []},
 ]
 
 
