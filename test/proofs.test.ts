@@ -13312,7 +13312,7 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
     let claims: Claims = { sub: `sub-${hex()}`, email: `stub-${hex()}@idp.example`, emailVerified: true, name: "Stub User" }
     const clientId = "stub-client"
     const clientSecret = "stub-client-secret"
-    let doc: Record<string, unknown> = {}, padded = ""
+    let doc: Record<string, unknown> = {}, padded = "", slow = false
     const pad = (path: string) => padded === path ? { pad: "x".repeat(2 * 1024 * 1024) } : {}
     const codes = new Map<string, { challenge?: string; nonce?: string; clientId: string; claims: Claims }>()
     const accessTokens = new Map<string, Claims>()
@@ -13329,6 +13329,7 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
     const srv = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
+      idleTimeout: 30, // Bun's own ten seconds would end the slow answer for us
       fetch: async (r: Request) => {
         const u = new URL(r.url)
         if (u.pathname === "/.well-known/openid-configuration" || u.pathname === "/.well-known/openid-configuration-alt") return Response.json(doc)
@@ -13351,6 +13352,7 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
         }
         if (u.pathname === "/token" && r.method === "POST") {
           const form = new URLSearchParams(await r.text())
+          if (slow) await Bun.sleep(11_000)
           const rec = codes.get(form.get("code") ?? "")
           if (!rec) return Response.json({ error: "invalid_grant" }, { status: 400 })
           const verifier = form.get("code_verifier")
@@ -13395,6 +13397,7 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
       setDoc: (patch: Record<string, unknown>) => { doc = { ...doc, ...patch } },
       setClaims: (c: Partial<Claims>) => { claims = { ...claims, ...c } },
       oversize: (path: "" | "/jwks" | "/token" | "/userinfo") => { padded = path },
+      slowToken: (on: boolean) => { slow = on },
       close: () => { srv.stop(true) },
     }
   }
@@ -13595,12 +13598,18 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
         idp.oversize("/jwks")
         expect(await link()).toBe("id_token_invalid")
         idp.oversize("")
+        idp.slowToken(true) // eleven seconds; we wait ten
+        expect(await signIn()).toBe("/sign-in?error=invalid_provider")
+        idp.slowToken(false)
 
         // The provider's own refusal still reaches the page that began the sign-in; a code for an unverified connection stops here.
-        const jar: Jar = {}, start = await readResp(await authPost("/sign-in/sso", { providerId: old.providerId, callbackURL: "/account/security", errorCallbackURL: "/sign-in" }, jar))
-        await store({ tokenEndpoint: "https://10.0.0.8/token" })
-        const callback = async (id: string, query: string) => (await req(host, `/api/auth/sso/callback/${id}?${query}`, { jar })).headers.get("location")!.replace(ORIGIN, "")
-        expect(await callback(old.providerId, `error=access_denied&state=${new URL(start.body.url).searchParams.get("state")}`)).toBe("/sign-in?error=access_denied")
+        const callback = async (id: string, query: string, jar: Jar = {}) => (await req(host, `/api/auth/sso/callback/${id}?${query}`, { jar })).headers.get("location")!.replace(ORIGIN, "")
+        for (const [query, error] of [["error=access_denied", "access_denied"], ["code=x&error=access_denied", "access_denied"], ["", "invalid_request"]] as const) {
+          await store({})
+          const jar: Jar = {}, start = await readResp(await authPost("/sign-in/sso", { providerId: old.providerId, callbackURL: "/account/security", errorCallbackURL: "/sign-in" }, jar))
+          await store({ tokenEndpoint: "https://10.0.0.8/token" })
+          expect([query, await callback(old.providerId, `${query}&state=${new URL(start.body.url).searchParams.get("state")}`, jar)]).toEqual([query, `/sign-in?error=${error}`])
+        }
         const pending = await seedConnection((await mkOrg("egressu")).id, { config: idp.currentConfig(), domain: `new-${hex()}.example`, domainVerified: false })
         expect(await callback(pending.providerId, "code=x&state=x")).toBe("/sign-in?error=invalid_provider")
       } finally { reqBase = BASE; await stopServer(near) }
