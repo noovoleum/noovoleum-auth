@@ -148,7 +148,19 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           ...(canEdit && r.client_id && { launchUrl: r.launch_url }) }))
       }))
     }),
-    ceiling: ({ params }) => db(() => ceiling(params.orgId)).pipe(Effect.map((c) => ({ everything: c.everything, permissions: flat(c.rows) }))),
+    ceiling: ({ params }) =>
+      Effect.gen(function*() {
+        const me = yield* CurrentUser
+        const c = yield* db(() => readSnapshot(async (c) => {
+          // The organization's members, and platform staff who read organizations. Manage implies read: saving replaces the whole ceiling.
+          const readable = (await c.query(`select 1 from member where "organizationId"=$1 and "userId"=$2`, [params.orgId, me.id])).rowCount
+            || (await platformPermissions(me.id, c)).some((p) => p === "auth:org:read" || p === "auth:org.ceiling:manage")
+          return readable ? await ceiling(params.orgId, c) : null
+        }))
+        // The same answer for an organization that does not exist.
+        if (!c) return yield* new Forbidden({ message: "Organization members or platform organization readers only" })
+        return { everything: c.everything, permissions: flat(c.rows) }
+      }),
     setCeiling: ({ params, payload }) =>
       Effect.gen(function*() {
         const me = yield* requireCapability("auth:org.ceiling:manage")

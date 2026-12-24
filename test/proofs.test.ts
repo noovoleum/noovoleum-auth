@@ -2770,6 +2770,44 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     }
   })
 
+  test("org ceiling: members and platform organization readers read it; anyone else gets the same 403 whether or not the org exists", async () => {
+    const agr = await ORG("agrinas"), platform = await ORG("noovoleum")
+    const owner = await signIn(host(), "owner@agrinas.test"), plain = await signIn(host(), "staff@agrinas.test"), admin = await signIn(host(), "admin@noov.test")
+    const read = async (jar: Jar, org: string) => {
+      const r = await req(host(), `/v1/orgs/${org}/ceiling`, { jar, headers: { accept: "application/json" } })
+      return { status: r.status, body: await r.json() }
+    }
+    const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
+    const savedCeiling = await ceilingOf(platform)
+    try {
+      expect((await read({}, agr)).status).toBe(401)
+      const refused = await read(owner, platform)
+      expect(refused.status).toBe(403)
+      expect(await read(owner, "no-such-org")).toEqual(refused)
+      // Any member, with no management role: the console shows this page to all of them.
+      const [stored] = await q(`select count(*)::int n from acl_org_ceiling where org_id=$1`, [agr])
+      expect(stored.n).toBeGreaterThan(0)
+      for (const jar of [plain, owner]) {
+        const own = await read(jar, agr)
+        expect([own.status, own.body.permissions.length]).toEqual([200, stored.n])
+      }
+      // Platform staff who are not members of Agrinas: only with the capability to read organizations or change ceilings.
+      expect((await q(`select 1 from member where "organizationId"=$1 and "userId"=$2`, [agr, ids["admin@noov.test"]]))).toEqual([])
+      if (adminMember) await qa(`update member set role='platform_admin' where id=$1`, [adminMember.id])
+      else await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values('p19-ceiling',$1,$2,'platform_admin',now())`, [platform, ids["admin@noov.test"]])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["read"] }))
+      expect(await read(admin, agr)).toEqual(refused)
+      for (const capability of [{ "auth:org": ["read"] }, { "auth:org.ceiling": ["manage"] }]) {
+        await cli("ceiling", "noovoleum", JSON.stringify(capability))
+        expect((await read(admin, agr)).status).toBe(200)
+      }
+    } finally {
+      if (adminMember) await qa(`update member set role=$2 where id=$1`, [adminMember.id, adminMember.role])
+      else await qa(`delete from member where id='p19-ceiling'`)
+      await cli("ceiling", "noovoleum", savedCeiling)
+    }
+  })
+
   test("org audit: membership add/remove/role change and invitation create/cancel produce rows without invitation ids", async () => {
     const agr = await ORG("agrinas"), platform = await ORG("noovoleum")
     const owner = await signIn(host(), "owner@agrinas.test")
