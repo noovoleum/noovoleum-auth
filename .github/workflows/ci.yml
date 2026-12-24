@@ -164,7 +164,6 @@ jobs:
     env:
       PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}
       PROOFS_FILTER: ${{ matrix.shard == 'step-up' && '^v3 privileged user changes require fresh password' || matrix.shard == 'platform-staff' && '^F3B platform staff' || '^(?!v3 privileged user changes require fresh password)(?!F3B platform staff)' }}
-      PROOFS_WORKERS: '8'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

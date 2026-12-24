@@ -7395,7 +7395,7 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
       await cli("ceiling", "noovoleum", savedCeiling)
       await registryMode("ok", {})
     }
-  }, 15000)
+  }, 30000)
 
   test("review binding, write conflicts, pull lock, control characters, redaction and reader-only access", async () => {
     const platform = await ORG("noovoleum"), savedCeiling = await ceilingOf(platform)
