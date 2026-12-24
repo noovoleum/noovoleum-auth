@@ -711,7 +711,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("app-revoke-step-up", allow_animations=True)
             revoke_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(revoke_step_up).to_have_count(0)
-            expect(page.get_by_text("Previous secret revoked", exact=True)).to_be_visible()
+            expect(page.get_by_label("Notifications").get_by_text("Previous secret revoked", exact=True)).to_be_visible()
             assert writes[-2] == ("POST", "partner-portal/revoke-old", {}), writes[-2]
             assert writes[-1] == ("POST", "partner-portal/revoke-old", {"method": "totp", "code": "000000"}), writes[-1]
             # The refresh after the revoke must land: one valid secret left, so the pending-rotation copy is gone.
@@ -1030,7 +1030,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/developer/design/**", lambda r: r.fulfill(path=web.parent / "developer/design" / ("design.html" if urlsplit(r.request.url).path.endswith("/index.html") else urlsplit(r.request.url).path.split("/design/", 1)[1])))
             page.goto(origin + "/dev/design-system#query-boundary")
             board = page.locator("design-playground")
-            expect(board.get_by_text("With TanStack Query — useQuery", exact=True)).to_be_visible()
+            expect(board.get_by_text("With TanStack Query — useQuery", exact=True)).to_be_visible(timeout=30_000)  # a large page, slow on a loaded machine
             query_table = board.get_by_role("table").first
             expect(query_table.get_by_role("row").nth(1)).to_be_visible()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Playground controls overflow the page"

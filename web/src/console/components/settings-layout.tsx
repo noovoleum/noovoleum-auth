@@ -1,4 +1,4 @@
-import type { ReactNode } from "react"
+import { useLayoutEffect, useRef, type ReactNode } from "react"
 import type { LucideIcon } from "lucide-react"
 
 import { cn } from "@/lib/utils"
@@ -26,9 +26,15 @@ export function SettingsLayout({
   children: ReactNode
   className?: string
 }) {
+  const nav = useRef<HTMLElement>(null)
+  // On a phone the sections scroll sideways: bring the open one into view. scrollIntoView could move the page as well.
+  useLayoutEffect(() => {
+    const tab = nav.current?.querySelector<HTMLElement>('[aria-current="page"]')
+    if (nav.current && tab) nav.current.scrollLeft += tab.getBoundingClientRect().left - nav.current.getBoundingClientRect().left - (nav.current.clientWidth - tab.offsetWidth) / 2
+  }, [active])
   return (
     <div className={cn("grid gap-4 md:grid-cols-[11rem_minmax(0,1fr)] md:gap-6", className)}>
-      <nav aria-label="Settings sections" className="flex gap-1 overflow-x-auto border-b pb-2 md:flex-col md:border-b-0 md:pb-0">
+      <nav ref={nav} aria-label="Settings sections" className="flex gap-1 overflow-x-auto border-b pb-2 md:flex-col md:border-b-0 md:pb-0">
         {sections.map((section) => {
           const isActive = section.id === active
           const destructive = section.tone === "destructive"

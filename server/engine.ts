@@ -9,6 +9,7 @@ import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX } from "../shared/grants.ts"
 import { cleanRedirect, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { changelog } from "./changelog.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
 import { insertKeyRotationRequest, listKeyRotationRequests } from "./key-rotation-requests.ts"
 import type { ElevationRequestRow } from "./elevation-requests.ts"
@@ -978,6 +979,7 @@ export async function engine(r: Request) {
             checked_at,
             keys,
             rotation_requests,
+            changelog,
           })
         })
       }

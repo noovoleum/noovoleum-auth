@@ -84,7 +84,7 @@ const platformEntries = (me: Me): Entry[] => [
   { title: "Applications", icon: AppWindow, at: "/applications", link: { to: me.appRead ? "/applications" : "/applications/register", search: { q: "" } }, show: !!(me.appRead || me.appManage) },
   { title: "Instance admins", icon: UserCog, at: "/system/staff", link: { to: "/system/staff" }, show: !!me.platformRead, keywords: ["approvals", "requests"] },
   { title: "Audit log", icon: ScrollText, at: "/audit", link: { to: "/audit" }, show: !!me.auditRead, keywords: ["system"] },
-  { title: "General", icon: Settings, at: "/system/settings", link: { to: "/system/settings", search: { section: undefined } }, show: !!(me.settingsRead || me.systemRead || me.platformRead), keywords: ["system settings", "overview", "security", "signing keys"] },
+  { title: "General", icon: Settings, at: "/system/settings", link: { to: "/system/settings", search: { section: undefined } }, show: !!(me.settingsRead || me.systemRead || me.platformRead), keywords: ["system settings", "overview", "security", "signing keys", "changelog", "version"] },
 ]
 const PLATFORM = "Instance settings"
 export const APPS_AND_FEATURES = "Apps and features"
@@ -154,14 +154,15 @@ function backLink(me: Me | undefined, from: Place | undefined): LinkProps {
 }
 
 // When this build's commit was made, in UTC: each deploy reads differently. The commit itself is for instance admins only,
-// on the page this links them to; the bundle is public, so it never carries it.
+// and so is the changelog this links them to; the bundle is public, so it never carries either.
 const created = new Date(import.meta.env.VITE_CREATED ?? "")
-const built = Number.isNaN(created.getTime()) ? undefined : created
-const VERSION = built ? built.toISOString().replace(/^(\d+)-(\d+)-(\d+)T(\d+):(\d+).*/, "$1.$2$3.$4$5") : "Development build"
+export const built = Number.isNaN(created.getTime()) ? undefined : created
+export const versionOf = (date: Date) => date.toISOString().replace(/^(\d+)-(\d+)-(\d+)T(\d+):(\d+).*/, "v$1.$2$3.$4$5")
+const VERSION = built ? versionOf(built) : "Development build"
 export function Version({ me }: { me?: Me }) {
   const title = built && `Built from the code of ${built.toLocaleString()}`
   return me?.systemRead
-    ? <Link to="/system/settings" search={{ section: "keys" }} title={title} className="rounded-sm outline-none hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:inline-flex pointer-coarse:min-h-11 pointer-coarse:items-center">{VERSION}</Link>
+    ? <Link to="/system/settings" search={{ section: "changelog" }} title={title} className="rounded-sm outline-none hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:inline-flex pointer-coarse:min-h-11 pointer-coarse:items-center">{VERSION}</Link>
     : <span title={title}>{VERSION}</span>
 }
 
