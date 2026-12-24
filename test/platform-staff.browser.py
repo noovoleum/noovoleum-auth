@@ -1,6 +1,6 @@
-"""Platform staff page (CONSOLE §2 page 6) against the built SPA with synthetic HTTP fixtures (no live accounts or secrets).
+"""Instance admins page (CONSOLE §2 page 6) against the built SPA with synthetic HTTP fixtures (no live accounts or secrets).
 
-A staff manager changes platform roles: the page asks the server first (no code spent), a refusal about the change keeps
+An instance owner changes instance roles: the page asks the server first (no code spent), a refusal about the change keeps
 the form and the draft (also one found only after the code), and an allowed change is confirmed with a step-up code. While
 the staff list refreshes, an open form and its confirmation can't submit. A reader without staff management sees the list
 and no write controls. Set AUTH_SCREENSHOTS=<dir> for 1440, 1024 (sidebar open) and 390 captures."""
@@ -34,11 +34,11 @@ EMAIL = "raisal@noovoleum.example"
 CODE = "481207"
 ORG = {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "platform_owner", "permissions": []}
 ROLE_DESCRIPTIONS = [
-    ("Owner", "Everything within the pinned ceiling; the only role that can change owners."),
-    ("Admin", "Organizations, users, apps, the org ceiling, sessions and the audit log; not owners, security settings, signing keys or the audit export."),
-    ("Security", "Security settings, the System page, sessions and the audit log with PII; not creating orgs or users, and no granting roles."),
+    ("Instance owner", "Everything, and the only role that can change instance owners."),
+    ("Instance manager", "Organizations and what each one has, users, applications, sessions and the audit log; not instance owners, security settings, signing keys or the audit export."),
+    ("Security manager", "Security settings, the System page, sessions and the audit log with PII; not creating orgs or users, and no granting roles."),
     ("Auditor", "Every read except audit PII and secret or recovery material; no write, test or retry action."),
-    ("Support", "Reads users and orgs, resends invitations, ends sessions; no role, ceiling, client or settings changes."),
+    ("Support", "Reads users and orgs, resends invitations, ends sessions; no changes to roles, features, applications or settings."),
 ]
 
 
@@ -67,8 +67,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
-                state = {"manage": True, "staff": staff_fixture(), "refuse": None, "late": None, "hold": False, "more": False,
-                         # Elevation rows are inert here: the queue lives on /approvals, while this page only files requests.
+                state = {"manage": True, "staff": staff_fixture(), "refuse": None, "late": None, "hold": False, "more": False, "users_down": False,
+                         # No requests here: this suite only files them; the approvals suite has the queue.
                          "elevations": []}
                 patches, held, elevation_posts = [], [], []
                 page.clock.install()  # time flows; lets a test make the staff read stale and refetch it on reconnect
@@ -85,10 +85,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/setup", lambda r: r.fulfill(status=404, json={"code": "not_found"}))
                 page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
                 page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[]))
-                page.route("**/v1/engine/users?*", lambda r: r.fulfill(json={"items": [
+                page.route("**/v1/engine/users?*", lambda r: r.fulfill(**problem("unavailable", 503)) if state["users_down"] else r.fulfill(json={"items": [
+                    {"id": "tono", "name": "Tono Hartono", "email": "tono@cedar.example", "suspended": False}], "next": None} if "after=devi-a" in r.request.url else {"items": [
                     {"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "suspended": False},
+                    {"id": "rina", "name": "Rina Putri", "email": "rina@cedar.example", "suspended": True},
                     {"id": "devi", "name": "Devi Lestari", "email": "devi@noovoleum.example", "suspended": False},
-                    {"id": "devi-a", "name": "Devi Anggraini", "email": "devi@bangchak.example", "suspended": False}], "next": None}))
+                    {"id": "devi-a", "name": "Devi Anggraini", "email": "devi@cendana.example", "suspended": False}], "next": "devi-a"}))
 
                 def staff_read(r):
                     if state["hold"]:
@@ -132,38 +134,37 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         scope = page.get_by_role("dialog") if page.get_by_role("dialog").count() else page
                         for button in scope.get_by_role("button").all():
                             text = button.inner_text().strip() if button.is_visible() else ""
-                            if text in ("Change roles", "Remove my roles", "Save roles", "Cancel", "Verify and confirm") or text.startswith("Add "):
+                            if text in ("Change roles", "Remove my roles", "Save roles", "Cancel", "Verify and confirm", "Add", "Load more") or text.startswith("Add "):
                                 assert button.bounding_box()["height"] >= 44, (name, text, button.bounding_box())
                         if scope != page:
                             box = scope.get_by_role("button", name="Close", exact=True).bounding_box()
                             assert box["height"] >= 44 and box["width"] >= 44, (name, "dialog Close", box)
-                        search = page.get_by_label("Find a user to add as staff")
-                        if scope == page and search.count() and search.is_visible():
+                        search = page.get_by_label("Search users")
+                        if search.count():
                             assert search.bounding_box()["height"] >= 44, (name, "staff search", search.bounding_box())
                     # Viewport frames only: a full-page capture under mobile emulation drops the coarse pointer for later states.
                     if screenshots:
                         page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled")
 
                 def row(name):
-                    return page.get_by_role("list", name="Platform staff").get_by_role("listitem").filter(has_text=name)
+                    return page.get_by_role("list", name="Instance admins").get_by_role("listitem").filter(has_text=name)
 
                 # 1. The list: owner count, roles as labels; on one's own row only the roles one holds can be removed.
                 page.goto(origin + "/system/staff")
-                expect(page.get_by_role("heading", name="Platform staff", exact=True)).to_be_visible()
+                expect(page.get_by_role("heading", name="Instance admins", exact=True)).to_be_visible()
                 expect(page.get_by_text("2 of at most 3", exact=True)).to_be_visible()
                 expect(row("Budi Santoso").get_by_text("Developer", exact=True)).to_be_visible()
                 own = row("Raisal Wardana").get_by_role("button", name="Remove my roles")
-                expect(page.get_by_text("You can remove your own platform roles, not add one. Ask another staff manager to add one.")).to_be_visible()
+                expect(page.get_by_text("You can remove your own roles, not add one. Ask another instance owner to add one.")).to_be_visible()
                 assert own.get_attribute("aria-describedby"), "the control names its explanation"
                 if not phone:
-                    expect(page.get_by_role("link", name="Platform staff")).to_be_visible()
-                # The approval queue itself lives on the dedicated Approvals page; page 6 only links to it.
-                expect(page.get_by_role("link", name="View approvals", exact=True)).to_have_attribute("href", "/approvals")
-                expect(page.get_by_role("region", name="Pending approvals")).to_have_count(0)
+                    expect(page.get_by_role("link", name="Instance admins")).to_be_visible()
+                # No request is waiting, so nothing about requests is shown (approvals suite: when there are some).
+                expect(page.get_by_role("region")).to_have_count(0)
                 shot("staff-list")
                 own.click()
-                expect(row("Raisal Wardana").get_by_role("checkbox", name="Owner")).to_be_enabled()
-                expect(row("Raisal Wardana").get_by_role("checkbox", name="Security")).to_be_disabled()
+                expect(row("Raisal Wardana").get_by_role("checkbox", name="Instance owner")).to_be_enabled()
+                expect(row("Raisal Wardana").get_by_role("checkbox", name="Security manager")).to_be_disabled()
                 row("Raisal Wardana").get_by_role("button", name="Cancel").click()
 
                 # 2. A refusal about the change itself returns to the form with the draft, and asks for no code.
@@ -181,15 +182,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     for label in form.locator("label").all():
                         assert label.bounding_box()["height"] >= 44, ("staff-roles", label.inner_text(), label.bounding_box())
                 shot("staff-roles")
-                expect(form.get_by_text("Owner and Security can’t be held together while there are two or more owners.", exact=False)).to_be_visible()
-                form.get_by_role("checkbox", name="Security").click()
-                # Adding a role to Devi also offers the request path: this caller holds the request capability.
-                expect(form.get_by_role("button", name="Request approval", exact=True)).to_be_visible()
+                expect(form.get_by_text("Instance owner and Security manager can’t be held together while there are two or more owners.", exact=False)).to_be_visible()
+                form.get_by_role("checkbox", name="Security manager").click()
+                # Only another owner needs approval: any other role is given directly.
+                expect(form.get_by_role("button", name="Request approval", exact=True)).to_have_count(0)
                 state["refuse"] = problem("separation_of_duties", 409)
                 form.get_by_role("button", name="Save roles").click()
-                expect(form.get_by_role("alert").filter(has_text="Not saved: choose Owner or Security for this person, not both.")).to_be_visible()
-                expect(form.get_by_role("checkbox", name="Security")).to_be_checked()
-                expect(form.get_by_role("checkbox", name="Owner")).to_be_checked()
+                expect(form.get_by_role("alert").filter(has_text="Not saved: choose Instance owner or Security manager for this person, not both.")).to_be_visible()
+                expect(form.get_by_role("checkbox", name="Security manager")).to_be_checked()
+                expect(form.get_by_role("checkbox", name="Instance owner")).to_be_checked()
                 expect(page.get_by_role("dialog")).to_have_count(0)
                 assert patches[-1] == {"roles": ["platform_owner", "platform_security"]}, patches
                 shot("staff-refused")
@@ -199,11 +200,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 3. An allowed change: the server asks for a code, the step-up dialog confirms, the list refreshes.
                 row("Budi Santoso").get_by_role("button", name="Change roles").click()
                 form = row("Budi Santoso")
-                expect(form.get_by_role("checkbox", name="Admin")).to_be_checked()
+                expect(form.get_by_role("checkbox", name="Instance manager")).to_be_checked()
                 form.get_by_role("checkbox", name="Support").click()
                 form.get_by_role("button", name="Save roles").click()
-                confirm = page.get_by_role("dialog", name="Change platform roles for Budi Santoso")
-                expect(confirm.get_by_text("New roles: Admin, Support.")).to_be_visible()
+                confirm = page.get_by_role("dialog", name="Change instance roles for Budi Santoso")
+                expect(confirm.get_by_text("New roles: Instance manager, Support.")).to_be_visible()
                 expect(confirm.get_by_label("Authenticator code", exact=True)).to_be_focused()
                 shot("staff-confirm")
                 confirm.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
@@ -218,7 +219,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 form = row("Devi Lestari")
                 form.get_by_role("checkbox", name="Support").click()
                 form.get_by_role("button", name="Save roles").click()
-                confirm = page.get_by_role("dialog", name="Change platform roles for Devi Lestari")
+                confirm = page.get_by_role("dialog", name="Change instance roles for Devi Lestari")
                 state["late"] = problem("step_up_failed", 403)
                 confirm.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
                 expect(confirm.get_by_role("alert").filter(has_text="That code isn’t right.")).to_be_visible()
@@ -227,14 +228,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(confirm).to_have_count(0)
                 expect(form.get_by_role("alert").filter(has_text="Keep at least one active owner with two-step verification")).to_be_visible()
                 expect(form.get_by_role("checkbox", name="Support")).to_be_checked()
-                expect(form.get_by_role("checkbox", name="Owner")).to_be_checked()
+                expect(form.get_by_role("checkbox", name="Instance owner")).to_be_checked()
                 expect(form.get_by_role("button", name="Save roles")).to_be_enabled()
                 shot("staff-late-refusal")
                 state["late"] = None
 
                 # 3c. A refresh held open: the draft stays, but neither Save nor the open confirmation can submit.
                 form.get_by_role("button", name="Save roles").click()
-                confirm = page.get_by_role("dialog", name="Change platform roles for Devi Lestari")
+                confirm = page.get_by_role("dialog", name="Change instance roles for Devi Lestari")
                 expect(confirm.get_by_label("Authenticator code", exact=True)).to_be_focused()
                 state["hold"] = True
                 page.clock.fast_forward("00:31")  # past the read's 30 s staleTime; reconnecting refetches stale reads
@@ -247,7 +248,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(confirm.get_by_label("Authenticator code", exact=True)).not_to_be_editable()
                 expect(confirm.get_by_role("button", name="Cancel")).to_be_enabled()
                 expect(form.get_by_role("button", name="Save roles")).to_be_disabled()
-                expect(form.get_by_text("Checking the current staff list before you can save…")).to_be_visible()
+                expect(form.get_by_text("Checking the current list before you can save…")).to_be_visible()
                 expect(form.get_by_role("checkbox", name="Support")).to_be_checked()
                 shot("staff-refreshing")
                 assert len(patches) == count, patches
@@ -260,14 +261,30 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert patches[-1] == {"roles": ["platform_owner", "platform_support"], "method": "totp", "code": CODE}, patches
 
                 # 4. Adding staff: find a user who is not staff yet, pick roles, confirm. Picking someone else resets the draft.
-                page.get_by_label("Find a user to add as staff").fill("de")
-                page.get_by_role("button", name="Add Devi Anggraini").click()
+                # Every user is listed before anything is typed, and says why someone cannot be picked.
+                open_picker = page.get_by_role("button", name="Add instance admin", exact=True)
+                # Tono got a role elsewhere since this page read its list: opening the picker reads it again.
+                state["staff"].append({"id": "tono", "name": "Tono Hartono", "email": "tono@cedar.example", "roles": ["platform_support"], "suspended": False})
+                open_picker.click()
+                picker = page.get_by_role("dialog", name="Add instance admin")
+                users = picker.get_by_role("list", name="Users").get_by_role("listitem")
+                expect(users).to_have_count(4)
+                expect(users.filter(has_text="Devi Lestari")).to_contain_text("Already an instance admin")
+                expect(users.filter(has_text="Rina Putri")).to_contain_text("Suspended")
+                for taken in ("Devi Lestari", "Rina Putri"):
+                    expect(picker.get_by_role("button", name=f"Add {taken}")).to_have_count(0)
+                shot("staff-pick")
+                picker.get_by_role("button", name="Load more", exact=True).click()
+                expect(users).to_have_count(5)
+                expect(users.filter(has_text="Tono Hartono")).to_contain_text("Already an instance admin")
+                expect(picker.get_by_role("button", name="Load more", exact=True)).to_have_count(0)
+                with page.expect_request(lambda r: "/v1/engine/users?" in r.url and "q=devi" in r.url):
+                    picker.get_by_label("Search users").fill("devi")
+                picker.get_by_role("button", name="Add Devi Anggraini").click()
+                expect(picker).to_have_count(0)
                 page.get_by_role("checkbox", name="Auditor").click()
-                page.get_by_label("Find a user to add as staff").fill("sa")
-                add = page.get_by_role("button", name="Add Sari Wulandari")
-                expect(add).to_be_visible()
-                expect(page.get_by_role("button", name="Add Devi Lestari")).to_have_count(0)
-                add.click()
+                open_picker.click()
+                picker.get_by_role("button", name="Add Sari Wulandari").click()
                 expect(page.get_by_text("sari@nusantara.example", exact=True)).to_be_visible()
                 expect(page.get_by_role("checkbox", name="Auditor")).not_to_be_checked()
                 page.get_by_role("checkbox", name="Auditor").click()
@@ -277,81 +294,95 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(row("Sari Wulandari").get_by_text("Auditor", exact=True)).to_be_visible()
                 assert patches[-1] == {"roles": ["platform_auditor"], "method": "totp", "code": CODE}, patches
 
+                # The list outgrows its first 200 while the picker is open, and a reread of users fails: nobody can be
+                # picked, and Retry reads the users again although some are shown.
+                page.clock.fast_forward(31_000)
+                state.update(more=True, users_down=True)
+                open_picker.click()
+                expect(page.get_by_text("Showing the first 200.")).to_be_visible()
+                expect(picker.get_by_role("alert")).to_be_visible()
+                expect(picker.get_by_role("button", name="Add Devi Anggraini")).to_be_disabled()
+                state["users_down"] = False
+                with page.expect_response(lambda r: "/v1/engine/users?" in r.url and r.ok):
+                    picker.get_by_role("button", name="Retry", exact=True).click()
+                expect(picker.get_by_role("alert")).to_have_count(0)
+                expect(picker.get_by_role("button", name="Add Devi Anggraini")).to_be_disabled()
+
                 # 4b. A truncated list can't tell who already holds roles, so Add is off with a sentence saying why.
                 state["more"] = True
                 page.goto(origin + "/system/staff")
-                search = page.get_by_label("Find a user to add as staff")
+                add = page.get_by_role("button", name="Add instance admin", exact=True)
                 expect(page.get_by_text("Showing the first 200.")).to_be_visible()
-                expect(search).to_be_disabled()
-                hint = page.get_by_text("Adding staff is off while only the first 200 are shown: someone you pick may already hold platform roles.")
+                expect(add).to_be_disabled()
+                hint = page.get_by_text("Adding is off while only the first 200 are shown: someone you pick may already hold a role.")
                 expect(hint).to_be_visible()
-                assert search.get_attribute("aria-describedby") == hint.get_attribute("id")
+                assert add.get_attribute("aria-describedby") == hint.get_attribute("id")
                 shot("staff-truncated")
                 state["more"] = False
 
                 # 4c. Removing one's own Owner role drops staff management: the page follows without a reload.
                 row("Raisal Wardana").get_by_role("button", name="Remove my roles").click()
-                row("Raisal Wardana").get_by_role("checkbox", name="Owner").click()
+                row("Raisal Wardana").get_by_role("checkbox", name="Instance owner").click()
                 row("Raisal Wardana").get_by_role("button", name="Save roles").click()
                 page.get_by_role("dialog").get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
-                expect(page.get_by_text("You can view staff. Changing roles needs the staff management permission.")).to_be_visible()
+                expect(page.get_by_text("You can view this list. Only an instance owner can change it.")).to_be_visible()
                 expect(page.get_by_role("button", name="Change roles")).to_have_count(0)
                 assert patches[-1] == {"roles": [], "method": "totp", "code": CODE}, patches
 
-                # 4d. Empty staff list: explains what is missing and focuses the add-staff search input.
+                # 4d. Empty staff list: explains what is missing and opens the list of users.
                 saved_staff = state["staff"]
                 state["manage"] = True
                 state["staff"] = []
                 page.goto(origin + "/system/staff")
-                expect(page.get_by_role("heading", name="No platform staff yet", exact=True)).to_be_visible()
-                find_user = page.get_by_role("button", name="Find a user", exact=True)
+                expect(page.get_by_role("heading", name="No instance admins yet", exact=True)).to_be_visible()
+                find_user = page.get_by_role("button", name="Add instance admin", exact=True)
                 expect(find_user).to_be_visible()
                 if phone:
                     assert find_user.bounding_box()["height"] >= 44
                 find_user.click()
-                expect(page.get_by_label("Find a user to add as staff")).to_be_focused()
+                expect(page.get_by_role("dialog", name="Add instance admin")).to_be_visible()
                 state["staff"] = saved_staff
 
                 # 5. A reader without staff management: the list, no write controls, and a sentence saying why.
                 state["manage"] = False
                 count = len(patches)
                 page.goto(origin + "/system/staff")
-                expect(page.get_by_text("You can view staff. Changing roles needs the staff management permission.")).to_be_visible()
+                expect(page.get_by_text("You can view this list. Only an instance owner can change it.")).to_be_visible()
                 expect(row("Devi Lestari")).to_be_visible()
                 expect(page.get_by_role("button", name="Change roles")).to_have_count(0)
-                expect(page.get_by_label("Find a user to add as staff")).to_have_count(0)
+                expect(page.get_by_role("button", name="Add instance admin")).to_have_count(0)
                 assert len(patches) == count
                 shot("staff-reader")
 
-                # 6. Request mode (desktop only): a role grant's prompt names the decide permission and self-approval,
-                # never the owner-only wording; a draft mixing additions and removals is refused in plain words.
+                # 6. Request mode (desktop only): another owner, while two exist, is asked for instead of saved; a draft
+                # mixing additions and removals is refused in plain words.
                 if not phone:
-                    # Sari as a plain Security holder: adding Support is a role grant (not self), so the button appears.
+                    # Sari holds Security. Budi becoming an owner needs the other owner; there is no direct save for it.
                     state["staff"] = [{"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "roles": ["platform_owner"], "suspended": False},
                                       {"id": "devi", "name": "Devi Lestari", "email": "devi@noovoleum.example", "roles": ["platform_owner"], "suspended": False},
                                       {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example", "roles": ["platform_admin"], "suspended": False},
                                       {"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": ["platform_security"], "suspended": False}]
                     state["manage"] = True
                     page.goto(origin + "/system/staff")
-                    row("Sari Wulandari").get_by_role("button", name="Change roles").click()
-                    sari_form = row("Sari Wulandari")
-                    sari_form.get_by_role("checkbox", name="Support").click()
-                    sari_form.get_by_role("button", name="Request approval", exact=True).click()
-                    dialog = page.get_by_role("dialog", name="Request elevation for Sari Wulandari")
-                    expect(dialog).to_be_visible()
-                    expect(dialog.get_by_text("Anyone who can decide may approve it, yourself included; your own approval is shown as Self Approved.", exact=False)).to_be_visible()
-                    expect(dialog.get_by_text("Another owner must approve it.", exact=False)).to_have_count(0)
+                    row("Budi Santoso").get_by_role("button", name="Change roles").click()
+                    budi_form = row("Budi Santoso")
+                    budi_form.get_by_role("checkbox", name="Instance owner").click()
+                    expect(budi_form.get_by_text("Adding an instance owner needs another owner’s approval, so this sends a request.", exact=False)).to_be_visible()
+                    expect(budi_form.get_by_role("button", name="Save roles")).to_have_count(0)
+                    budi_form.get_by_role("button", name="Request approval", exact=True).click()
+                    dialog = page.get_by_role("dialog", name="Request access for Budi Santoso")
+                    expect(dialog.get_by_text("Asks for Instance owner. Another active owner must approve it.", exact=True)).to_be_visible()
                     expect(dialog.get_by_label("Authenticator code", exact=True)).to_be_focused()
                     dialog.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
                     expect(dialog).to_have_count(0)
-                    assert any(p["url"] == "/v1/engine/elevation-requests" and p["body"].get("roles") == ["platform_support"]
+                    assert any(p["url"] == "/v1/engine/elevation-requests" and p["body"].get("roles") == ["platform_owner"]
                                for p in elevation_posts), elevation_posts
                     # A mixed draft: add Owner while removing Security (two owners exist). The request path refuses it
                     # in plain words and posts nothing.
                     row("Sari Wulandari").get_by_role("button", name="Change roles").click()
                     sari_form = row("Sari Wulandari")
-                    sari_form.get_by_role("checkbox", name="Security").click()
-                    sari_form.get_by_role("checkbox", name="Owner").click()
+                    sari_form.get_by_role("checkbox", name="Security manager").click()
+                    sari_form.get_by_role("checkbox", name="Instance owner").click()
                     before = len(elevation_posts)
                     sari_form.get_by_role("button", name="Request approval", exact=True).click()
                     expect(sari_form.get_by_role("alert").filter(has_text="Requesting approval only adds roles. To remove a role too, save the removal on its own first.")).to_be_visible()

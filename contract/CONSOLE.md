@@ -14,8 +14,22 @@ Ground rules:
 
 ## 0. Who is a platform admin
 
+**On screen they are "instance admins"** (owner decision, 2026-12-23), so that nobody mixes them up with an organization's own
+owner and admin. Stored names, permissions and URLs keep `platform`:
+
+| Stored | On screen |
+|---|---|
+| the platform's pages | Instance settings |
+| `platform_owner` | Instance owner |
+| `platform_admin` | Instance manager |
+| `platform_security` | Security manager |
+| `platform_auditor`, `platform_support`, `platform_developer` | Auditor, Support, Developer |
+| an org's ceiling | Apps and features |
+
+These roles are shown only in Instance settings, never on an organization's own pages, Noovoleum's included.
+
 1. **The platform org.** It is the root org (`kind: platform`, slug `noovoleum`). It cannot be deleted or
-   re-classified. Platform staff are members of it, and so are people who only need app access.
+   re-classified. Instance admins are members of it, and so are people who only need app access.
 2. **Platform roles are fixed, not editable (C01, N1).**
    - Their `auth:*` permissions are defined in code and versioned with the contract.
    - They are **not** Better Auth predefined roles, which would be valid in every org. Their names are
@@ -30,20 +44,20 @@ Ground rules:
      `platform_*` role requires `auth:platform.staff:manage` plus step-up, and `platform_owner` changes
      also follow §1.
    - **App access there comes from templates only** (contract §3.5). Holders of `auth:org:manage` add and
-     remove plain members and manage the templates, shown as app roles (Members and Roles). That never reaches a
-     `platform_*` role: a member who holds one is managed on Platform staff only. Removing someone's
+     remove plain members and manage the templates, shown as roles (Members and Roles). That never reaches a
+     `platform_*` role: a member who holds one is managed on Instance admins only. Removing someone's
      last platform role ends the membership, and their app access with it, unless they also hold
      another role there (`member`, or an old `owner` or `admin`): then the app roles they hold
      still apply until they are taken away.
 
    | Role | `auth:` permissions (summary) | Can never |
    |---|---|---|
-   | `platform_owner` | everything within the pinned ceiling | — |
+   | `platform_owner` | everything the platform org's ceiling allows | — |
    | `platform_developer` | `auth:developer.docs:read`, `auth:developer.design:read` (independently gated) | System administration and API execution |
    | `platform_admin` | `auth:org:*`, `auth:user:*`, `auth:app:*`, `auth:org.ceiling:manage`, `auth:session:*`, `auth:audit:read` | change owners, security settings, signing keys, audit export |
    | `platform_security` | `auth:settings:*`, `auth:system:*`, `auth:session:*`, `auth:audit:read`, `auth:audit:export`, `auth:audit.pii:read` | create orgs/users, grant roles |
    | `platform_auditor` | every `…:read` except `auth:audit.pii:read` and secret/recovery material; PII needs a separate grant | any write, test or retry action |
-   | `platform_support` | `auth:user:read`, `auth:org:read`, `auth:invitation:resend`, `auth:session:revoke` | role, ceiling, client or settings changes |
+   | `platform_support` | `auth:user:read`, `auth:org:read`, `auth:invitation:resend`, `auth:session:revoke` | changes to roles, ceilings, applications or settings |
 
    All strings follow contract §2 (`app:resource:action`). Wildcards in this table are documentation
    shorthand, expanded into exact catalog strings in code, never stored. A release vector validates the
@@ -91,16 +105,16 @@ Ground rules:
 |---|---|---|---|---|
 | 1 | **Platform overview**: counts, logins 24 h ok/failed, refresh-reuse detections, webhook failures, audit-sink lag, key age | `auth:platform:read` | — | platform only |
 | 2 | **Organisations**: tree, kind, status, owners, member count, ceiling %, apps, origin | `auth:org:read` | create (incl. child), rename, re-parent, suspend, set / clear `pending_review`, soft-delete / restore (`auth:org:manage`) | platform: all; org admin: own subtree only if the role is `subtree` |
-| 3 | **Org detail**: profile, owners, members, roles, ceiling, children, apps, that org's audit | `auth:org:read` | org-owner actions + ceiling (`auth:org.ceiling:manage`) | as 2 |
+| 3 | **Org detail**: profile, owners, members, roles, ceiling ("Apps and features"), children, apps, that org's audit | `auth:org:read` | org-owner actions + ceiling (`auth:org.ceiling:manage`) | as 2 |
 | 4 | **Users**: search, memberships, last sign-in, MFA, status | `auth:user:read` | invite, send reset link (never set a password), ban/unban, soft-delete / restore (`auth:user:manage`) | platform only |
 | 5 | **User detail**: memberships, sessions, linked IdPs, that user's audit | `auth:user:read` | revoke sessions, remove from org, change role per org | platform only |
-| 6 | **Platform staff**: members, platform roles, owners, with elevation requests linked to the Approvals page | `auth:platform:read` | add/remove staff, change role (`auth:platform.staff:manage`); owner changes (`platform_owner` only) | platform only |
+| 6 | **Instance admins**: who holds which platform role, owners, and the elevation requests of page 12 | `auth:platform:read` | add/remove staff, picked from every user, and change role (`auth:platform.staff:manage`), directly; owner changes (`platform_owner` only), by request while two owners exist (§1) | platform only |
 | 7 | **Apps & clients**: catalog + which roles use each permission, tombstones, OAuth clients (redirect URIs, API audience, registration policy, first-party, contract majors, last used) | `auth:app:read` | create/disable client, rotate secret (shown once), edit redirect URIs, edit API audience (breaks tokens and agent clients issued for the old audience; already-minted access tokens stay valid until they expire (default 5 min); re-provision agent clients after), set registration policy (`auth:app:manage`) | platform only |
 | 8 | **Sessions**: browser sessions + the OAuth grants (apps) hanging off each, residual token lifetime, back-channel delivery state (C14) | `auth:session:read` | Platform only: end session (ends all its app grants; the affected apps are shown before confirming), revoke one shared app grant (`auth:session:revoke`) | platform: all. Org admin: "revoke this org's app access" for a member, which writes a per-user/org/app revocation record that issuance, refresh, overflow and decisions all honour. It never touches the shared refresh token or session, and shows the remaining token lifetime (≤ 300 s). No IP/UA without `auth:audit.pii:read` (N15, R3-M4) |
 | 9 | **Audit log**: filters on time, type, class, actor, subject, action prefix and search text. `type` and `subject` are exact matches on the row's semantic outbox type and subject (`org:…`, `user:…`, `app:…`, `detection:…`). The evidence log holds audit-class rows only, so the page offers the `contract` and `approval` classes as not in this log | `auth:audit:read` | export (`auth:audit:export`, step-up; exports are audited and freeze the current filter scope) | platform: all. Org admin: only events whose `org_path` **as stored at write time** is within their current subtree; never user-level events, never detection alerts (`security.alert` is platform-only, whatever org it is about); a re-parent never reveals events from before the move (N15). IP/email masked unless `auth:audit.pii:read` |
 | 10 | **Security settings**: password + MFA policy (platform / per org), lifetimes, email domains, rate limits, IdP connections, impersonation switch | `auth:settings:read` | edit (`auth:settings:manage`, step-up, before/after audited) | platform only |
 | 11 | **System**: signing keys (`not_before`, age, next rotation), version/migrations, webhook endpoints + delivery log, audit sink and archive status, last checkpoint verification | `auth:system:read` | request key rotation (`not_before = now + 24 h`, contract §4.2), retry webhook, test sink (`auth:system:manage`, step-up). A console rotation request writes only an audited pending row; it never writes a signing key. An operator runs `cli key rotate --requests` as the owner/migration role to publish the key and mark the row done or failed, because the runtime role must not write signing keys (JWKS publishes every stored row). The System page lists pending, done and failed requests. A scheduled owner job is not part of this flow. Its Changelog section lists the last 100 merges to `main` with the version each one became; the image build writes the list from git, and the version in the sidebar opens it | platform only |
-| 12 | **Approvals**: pending elevation requests ordered by decision deadline, recent history with self-approval / withdrawal / expiry markers. The request entry lives on Platform staff (page 6) | `auth:platform:read` | approve / deny (`elevationDecide` capability, step-up), withdraw own request (`elevationRequest` capability) | platform only |
+| 12 | **Access requests**, on page 6 (`/approvals` leads there): pending elevation requests ordered by decision deadline, recent history with self-approval / withdrawal / expiry markers. | `auth:platform:read` | approve / deny (`elevationDecide` capability, step-up), withdraw own request (`elevationRequest` capability) | platform only |
 
 Every page shows where each value comes from and when it was last checked (database, sink cursor,
 checkpoint job, key adapter). A page shows "unknown", never green, when its source is unreachable (C15).

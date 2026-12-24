@@ -1,8 +1,8 @@
-// Permission matrix (role editor + ceiling editor): one section per app, resources as rows, that app's actions as aligned columns.
+// Permission matrix (role editor + an organization's apps and features): one section per app, resources as rows, that app's actions as aligned columns.
 import { Boxes, Lock } from "lucide-react"
 import { Checkbox } from "@/components/ui/checkbox"
 import { cn } from "@/lib/utils"
-import { splitPermission } from "../data"
+import { appTitle, splitPermission } from "../data"
 import { APP_ICON } from "./overview"
 
 // read first, then writes, then the dangerous ones: same column order in every app
@@ -30,8 +30,8 @@ export function PermissionGrid({ apps, selected, onToggle, allowed, readOnly }: 
         return (
           <section key={a.app}>
             <div className="grid items-center bg-muted/40 px-4 py-2 text-xs text-muted-foreground" style={grid}>
-              <span className="flex flex-wrap items-center gap-x-2 text-sm font-medium text-foreground">
-                <Icon className="size-4 text-muted-foreground" /><span className="capitalize">{a.app}</span>
+              <span className="flex flex-wrap items-center gap-x-2 pr-3 text-sm font-medium text-foreground">
+                <Icon className="size-4 text-muted-foreground" /><span>{appTitle(a.app)}</span>
                 <span className="font-normal text-muted-foreground tabular-nums">{on} of {grantable.length} allowed</span>
               </span>
               {cols.map((c) => <span key={c} className="min-w-0 pr-2 font-medium [overflow-wrap:anywhere]">{c}</span>)}
@@ -44,8 +44,8 @@ export function PermissionGrid({ apps, selected, onToggle, allowed, readOnly }: 
                   const p = `${res}:${act}`
                   const ok = allowed?.(p) ?? true
                   if (!ok) return (
-                    <span key={act} title="Above this organisation's ceiling" className="flex items-center gap-1 text-xs text-warning">
-                      <Lock className="size-3" /> ceiling
+                    <span key={act} title="This organization does not have this feature" className="flex items-center gap-1 text-xs text-warning">
+                      <Lock className="size-3" /> Locked
                     </span>
                   )
                   return (
@@ -71,7 +71,7 @@ export function PermissionList({ perms, known }: { perms: readonly string[]; kno
     <dl className="grid gap-1.5 text-sm">
       {[...byApp].map(([app, ps]) => (
         <div key={app} className="flex gap-3">
-          <dt className="w-24 shrink-0 capitalize text-muted-foreground">{app}</dt>
+          <dt className="w-24 shrink-0 text-muted-foreground">{appTitle(app)}</dt>
           <dd className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-xs leading-5">
             {ps.map((p) => {
               const [res, act] = splitPermission(p)

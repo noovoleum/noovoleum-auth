@@ -10,7 +10,7 @@ let checks = 0; const ok = (cond, msg) => { assert.ok(cond, msg); checks++; };
 
 // 1. Fixture rules (APPROVALS.md §2, §6, glossary).
 const { ORGS, PEOPLE, ACTIONS, REQUESTS, EVENTS, SINKS, STORAGE, need, needOf, counted, canSee, waitingFor } = fx;
-ok(Object.keys(ORGS).join() === "noovoleum,nusantara,bangchak", "orgs are Noovoleum, Nusantara, Bangchak");
+ok(Object.keys(ORGS).join() === "noovoleum,nusantara,brantika", "orgs are Noovoleum, Nusantara, Brantika");
 ok(PEOPLE.raisal.role === "platform_owner" && PEOPLE.devi.role === "platform_approver" && PEOPLE.budi.role === "owner" && PEOPLE.budi.org === "nusantara" && PEOPLE.sari.role === "admin", "named personas");
 ok(!PEOPLE.raisal.approver, "platform_owner does not inherit platform_approver (§6)");
 ok(Object.values(PEOPLE).every(p => /@[a-z]+\.example$/.test(p.email)), "emails on .example");
@@ -76,7 +76,7 @@ for (const [page, states] of Object.entries(fx.STATES)) for (const s of states) 
 const auditor = render("approvals.html", "state=auditor");
 ok(!auditor.includes("Described by") && auditor.includes("Metadata only"), "auditor never sees a preview (§6)");
 const owner = render("approvals.html", "state=owner");
-ok(!owner.includes("Bangchak</td>"), "org owner never sees another org's rows");
+ok(!owner.includes("Brantika</td>"), "org owner never sees another org's rows");
 const vote = render("approval.html", "state=pending-can-vote");
 ok(vote.includes("Described by ucollect AppAdmin") && vote.includes("<blockquote>") && vote.includes(">Approve</a>"), "preview is quoted and labelled; approver can vote");
 ok(!render("approval.html", "state=requester-readonly").includes(">Approve</a>"), "requester cannot vote");

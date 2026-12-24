@@ -48,10 +48,10 @@ Org members/invites/roles afterwards: Better Auth organization + admin APIs.
 Effective permissions in a token = member's roles ∩ registered catalog ∩ org ceiling. No redeploy for any of it.
 - **Apps register** their permission list (desired state, replaces previous): `PUT /v1/apps/{app}` with a machine token (`client_credentials`, scope `apps:register`, resource `{origin}/v1/apps`) from the client `cli app create` issued,
   body `{"manifest_version":1,"display_name":"Nexus","permissions":{"box":{"actions":["read","command"]}}}` with `If-None-Match: *` for the initial manifest. Read `GET /v1/apps/nexus` for its ETag; updates use `If-Match` plus an advancing numeric version. The audience is fixed by app onboarding, never accepted in PUT. Removal/restoration requires explicit confirmation when applicable.
-- **Org ceiling** (platform admin only): what an org may ever grant. `PUT /v1/orgs/<id>/ceiling` (`{"permissions":{…}}`) or `node dist/server/server/cli.js ceiling <slug> '<json>'`; `{"*":["*"]}` for the Noovoleum org.
+- **Org ceiling** ("Apps and features" in Instance settings): what an org may ever grant. `PUT /v1/orgs/<id>/ceiling` (`{"permissions":{…}}`) or `node dist/server/server/cli.js ceiling <slug> '<json>'`; `{"*":["*"]}` for the Noovoleum org.
 - **Roles** are per-org data (Better Auth dynamic access control): `/api/auth/organization/{create,update,delete,list}-role`. Writes outside the catalog → 400, outside the ceiling → 403, above the editor's own permissions → 403 (Better Auth).
 - **Tokens**: `orgs: [{id, slug, name, kind, parent_id, path, scope, roles, permissions}]`; `permissions` only for the app whose audience the token is for. Edits apply at next refresh.
-- **Console** at `/` (org overview, members, roles, ceiling, registered apps, audit). Audit: `GET /v1/audit` (platform admin) returns a keyset page `{items,next}` rather than a bare array; use `next` as the opaque `before` cursor for following pages.
+- **Console** at `/` (org overview, members, roles, apps and features, registered apps, audit). Audit: `GET /v1/audit` (instance admin) returns a keyset page `{items,next}` rather than a bare array; use `next` as the opaque `before` cursor for following pages.
 - `sh acl-smoke.sh` runs a fresh Postgres + server + 13 checks (`KEEP=1` leaves it up).
 
 ## Stack and layout
@@ -88,4 +88,4 @@ unapproved concepts; dev API/design-board delivery is separate scope.
 ## License
 
 Copyright (C) 2026 Noovoleum. Licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`),
-except `packages/ui` (`@noovoleum/ui`), which is [MIT](packages/ui/LICENSE).
+except the client SDKs in `clients/` ([Apache-2.0](clients/go/LICENSE)) and `packages/ui` (`@noovoleum/ui`, [MIT](packages/ui/LICENSE)).

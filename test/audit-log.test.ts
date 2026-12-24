@@ -123,7 +123,7 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
       return { rows: [], rowCount: 0 }
     },
   }
-  expect(await eraseAuditPiiByEmail(db, "devi@bangchak.test")).toBe(4)
+  expect(await eraseAuditPiiByEmail(db, "devi@brantika.test")).toBe(4)
   expect(calls).toEqual([[
     "[]", "system:cli", "audit.pii_erased",
     JSON.stringify({ scope: "unlinked_email", auditIds: ["9", "42", "100"], rows: 4 }), null,
@@ -140,7 +140,7 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
       return { rows: [], rowCount: 0 }
     },
   }
-  expect(await eraseAuditPiiByEmail(bigDb, "devi@bangchak.test")).toBe(1005)
+  expect(await eraseAuditPiiByEmail(bigDb, "devi@brantika.test")).toBe(1005)
   const detail = JSON.parse(cappedCalls[0]![3] as string)
   expect(detail.scope).toBe("unlinked_email")
   expect(detail.rows).toBe(1005)
@@ -152,7 +152,7 @@ test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds 
   const stripCalls: unknown[][] = []
   const stripDb: Reader = { query: async (_sql, values = []) => { stripCalls.push(values); return { rows: [], rowCount: 0 } } }
   await writeAudit(stripDb, "system:cli", "audit.pii_erased", {
-    email: "devi@bangchak.test", scope: "unlinked_email", auditIds: ["12", "devi@bangchak.test"], rows: 1,
+    email: "devi@brantika.test", scope: "unlinked_email", auditIds: ["12", "devi@brantika.test"], rows: 1,
   })
   expect(stripCalls).toEqual([[
     "[]", "system:cli", "audit.pii_erased",

@@ -1,6 +1,6 @@
 // Rendered by Scalar as the API introduction (/docs). Keep it true to server/auth.ts.
 export const guide = `
-One sign-in for **Noovoleum staff and partner admins** (Nusantara, Bangchak, brand partners), and the
+One sign-in for **Noovoleum staff and partner admins** (Nusantara, Brantika, brand partners), and the
 single source of orgs, roles and permissions for every Noovoleum app. ucoapp consumers do **not** sign in here.
 
 Issuer: \`{origin}/api/auth\` · Discovery: \`{origin}/.well-known/openid-configuration\` · JWKS: \`{origin}/api/auth/jwks\`
@@ -9,10 +9,10 @@ Issuer: \`{origin}/api/auth\` · Discovery: \`{origin}/.well-known/openid-config
 
 | Term | Meaning |
 |---|---|
-| Org | Noovoleum, Nusantara, Bangchak, a brand partner |
+| Org | Noovoleum, Nusantara, Brantika, a brand partner |
 | Role | Per-org, created at runtime by the org owner (\`site_manager\`, \`logistics\` ...) |
 | Permission | \`app:resource:action\`, e.g. \`nexus:box:command\`. Only apps create them, by registering at deploy |
-| Ceiling | What an org may ever grant. Set by Noovoleum admins. The Noovoleum org has everything |
+| Ceiling | What an org may ever grant, called Apps and features in the console. Set by an instance admin |
 
 **Effective permission = role permissions ∩ permissions the app registered ∩ org ceiling.**
 Apps check the permission in the token and filter data by the org id. They never call back here per request.
@@ -86,7 +86,7 @@ Back-channel logout (\`backchannel_logout_uri\`) is supported for clients reacha
 
 ## App registration
 
-A platform admin creates the app once: \`cli app create nexus --audience https://nexus.noovoleum.com\` (one client, secret shown once).
+An instance admin creates the app once: \`cli app create nexus --audience https://nexus.noovoleum.com\` (one client, secret shown once).
 At every deploy, the app registers its full permission list (desired state, replaces the previous one) with its own
 machine token. An app can only register itself.
 

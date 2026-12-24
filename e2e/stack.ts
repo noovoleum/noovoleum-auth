@@ -120,7 +120,7 @@ try {
     await db.query("commit")
   }
   await cli("org", "nusantara", "Nusantara Energi", PEOPLE.devi.email)
-  await cli("org", "bangchak", "Bangchak Retail", PEOPLE.devi.email)
+  await cli("org", "brantika", "Brantika Retail", PEOPLE.devi.email)
   await cli("ceiling", "nusantara", JSON.stringify({ "nexus:box": ["read", "command"] }))
   const app = JSON.parse(await cli("app", "create", "nexus", "--audience", NEXUS, "--redirect", `${NEXUS}/callback`)) as { client_id: string; client_secret: string }
   for (const p of Object.values<Person>(PEOPLE)) if (p.platform) await cli("member", "noovoleum", p.email, p.platform)

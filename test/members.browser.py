@@ -33,7 +33,7 @@ screenshots = os.environ.get("AUTH_SCREENSHOTS")
 if screenshots:
     Path(screenshots).mkdir(parents=True, exist_ok=True)
 
-NAMES = {"nusantara": "Nusantara Energi", "bangchak": "Bangchak Refinery", "noovoleum": "Noovoleum"}
+NAMES = {"nusantara": "Nusantara Energi", "brantika": "Brantika Refinery", "noovoleum": "Noovoleum"}
 CAPS = {"platformOwner": False, "appRead": False, "appManage": False, "settingsRead": False, "auditRead": False, "orgRead": False,
         "orgManage": False, "userRead": False, "sessionRead": False, "platformRead": False}
 PLATFORM_PERMISSIONS = {"orgRead": "auth:org:read", "orgManage": "auth:org:manage", "platformRead": "auth:platform:read"}
@@ -41,7 +41,7 @@ PEOPLE = {"raisal": ("Raisal Wardana", "raisal@noovoleum.example"), "dewi": ("De
           "devi": ("Devi Lestari", "devi@nusantara.example"), "budi": ("Budi Santoso", "budi@nusantara.example"),
           "sari": ("Sari Wulandari", "sari@nusantara.example"), "wulan": ("Wulan Pertiwi", "wulan@nusantara.example"),
           "tono": ("Tono Hartono", "tono@nusantara.example"), "putri": ("Putri Ayu", "putri@nusantara.example"),
-          "somchai": ("Somchai Prasert", "somchai@bangchak.example")}
+          "somchai": ("Somchai Prasert", "somchai@brantika.example")}
 
 
 def member(user, role):
@@ -77,8 +77,8 @@ LARGE_MEMBERS = [
 ]
 
 BUILTIN_DESCRIPTIONS = {
-    "owner": "Full organization access up to the permission ceiling",
-    "admin": "Manages members, roles and invitations; all app permissions within the ceiling",
+    "owner": "Full control of this organization, with every app it has",
+    "admin": "Manages members, roles and invitations, and can use every app it has",
     "member": "Organization member; no app permissions on its own",
 }
 
@@ -96,7 +96,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
             # One small stand-in for the server: who is signed in, who is in which organization, and the rules of the routes
             # this page uses. /v1/me, the native reads and the engine all answer from the same rows.
-            rosters = {"nusantara": deepcopy(NUSANTARA), "bangchak": [member("somchai", "owner")],
+            rosters = {"nusantara": deepcopy(NUSANTARA), "brantika": [member("somchai", "owner")],
                        "noovoleum": [member("dewi", "platform_owner"), member("raisal", "platform_security")]}
             custom_roles = [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
             app_roles = [{"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
@@ -384,9 +384,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.locator("p[role=alert], [data-slot=alert]")).to_have_count(0)
             shot("platform-org")
             page.goto(origin + "/orgs/noovoleum/roles")
-            expect(page.get_by_text("Your access doesn’t include managing app roles.", exact=True)).to_be_visible()
-            expect(page.get_by_role("heading", name="Auth roles", exact=True)).to_be_visible()
-            expect(page.get_by_role("button", name="New app role", exact=True)).to_have_count(0)
+            expect(page.get_by_text("Your access doesn’t include managing roles here.", exact=True)).to_be_visible()
+            expect(page.get_by_role("main").get_by_text(re.compile("Auth roles|Instance owner|Auditor"))).to_have_count(0)  # who runs Auth is not this page's subject
+            expect(page.get_by_role("button", name="New role", exact=True)).to_have_count(0)
             expect(page.locator("p[role=alert], [data-slot=card-content][role=alert]")).to_have_count(0)
             shot("roles-not-readable")
             page.goto(origin + "/orgs/noovoleum/overview")
@@ -409,8 +409,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("combobox")).to_have_count(0)
             expect(page.get_by_role("button", name="Remove Dewi Anggraini", exact=True)).to_have_count(0)
             shot("platform-org-manage")
-            # App roles, for staff and for yourself too. Auth roles are named, and changed elsewhere.
-            expect(held_by("Dewi Anggraini")).to_have_text(["Auth Owner"])
+            # Roles, for instance admins and for yourself too. What someone administers in Auth is not shown here.
+            expect(held_by("Dewi Anggraini")).to_have_count(0)
+            expect(page.get_by_role("row").filter(has_text="Dewi Anggraini")).to_contain_text("No roles")
+            expect(page.get_by_role("main").get_by_text(re.compile("platform_|Instance owner"))).to_have_count(0)
             writes.clear()
             for who, name in (("m-sari", "Sari Wulandari"), ("m-raisal", "Raisal Wardana")):
                 edit_roles(name).click()
@@ -422,7 +424,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert writes.pop() == ("PATCH", f"noovoleum/members/{who}/roles", {"add": ["warden_user"], "remove": []})
                 page.get_by_role("link", name="All members", exact=True).click()
             expect(held_by("Sari Wulandari")).to_have_text(["Warden user"])
-            expect(held_by("Raisal Wardana")).to_have_text(["Auth Admin", "Warden user"])
+            expect(held_by("Raisal Wardana")).to_have_text(["Warden user"])
             visit("/orgs/noovoleum/roles")
             page.get_by_role("button", name="People with Warden user", exact=True).click()
             people = page.get_by_role("dialog", name="People with Warden user")
@@ -476,9 +478,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             closed.clear()
 
             # Browser Back to another organization drops the draft; both lists are cached, so nothing else would.
-            rosters["bangchak"].append(member("raisal", "owner"))
+            rosters["brantika"].append(member("raisal", "owner"))
             writes.clear()
-            page.goto(origin + "/orgs/bangchak/members")
+            page.goto(origin + "/orgs/brantika/members")
             expect(page.get_by_text("Somchai Prasert", exact=True)).to_be_visible()
             visit("/orgs/nusantara/members")
             expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
@@ -487,7 +489,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.go_back()
             expect(page.get_by_text("Somchai Prasert", exact=True)).to_be_visible()
             expect(page.get_by_role("dialog")).to_have_count(0)
-            visit("/orgs/bangchak/roles")
+            visit("/orgs/brantika/roles")
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             visit("/orgs/nusantara/roles")
             page.get_by_role("button", name="Edit", exact=True).click()
@@ -500,7 +502,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             expect(page.get_by_role("dialog")).to_have_count(0)
             assert writes == [], writes
-            rosters["bangchak"].pop()
+            rosters["brantika"].pop()
 
             # A role is edited from a fresh copy only: saving from an old one would bring back a permission just removed.
             page.goto(origin + "/orgs/nusantara/roles")
@@ -538,8 +540,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("dialog")).to_have_count(0)
             expect(edit).to_have_count(1)
             # Nor does leaving the page before the new copy is in, and coming back.
-            rosters["bangchak"].append(member("raisal", "owner"))
-            page.goto(origin + "/orgs/bangchak/roles")
+            rosters["brantika"].append(member("raisal", "owner"))
+            page.goto(origin + "/orgs/brantika/roles")
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             visit("/orgs/nusantara/roles")
             edit.click()
@@ -555,7 +557,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(edit).to_be_disabled()
             release()
             expect(edit).to_be_enabled()
-            rosters["bangchak"].pop()
+            rosters["brantika"].pop()
 
             # A platform operator who is not a member works through the engine: names only, and never on owners.
             operator = {"platformOwner": True, "platformRead": True, "orgRead": True, "orgManage": True}
@@ -597,7 +599,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # An organization that does not exist is an error, not a page of zeros.
             page.goto(origin + "/orgs/no-such-org/overview")
             expect(page.get_by_text("Could not load this organization", exact=True)).to_be_visible()
-            expect(page.get_by_text("Ceiling", exact=True)).to_have_count(0)
+            expect(page.get_by_text("Your permissions", exact=True)).to_have_count(0)
             page.goto(origin + "/orgs/nusantara/members")
             expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
             # Suspending it on its system page reaches the list this browser already holds.
@@ -749,14 +751,76 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("dialog", name="New role").get_by_role("button", name="Cancel", exact=True).click()
             expect(page.get_by_role("dialog", name="New role")).to_have_count(0)
 
-            page.goto(origin + "/orgs/nusantara/ceiling")
+            # Apps and features, in Instance settings. Nothing to choose until an app publishes something.
+            ceilings, saved = {"nusantara": {"everything": False, "permissions": ["auth:org:read", "warden:device:*"]}}, []
+            refusal = []
+
+            def ceiling(r):
+                if r.request.method == "PUT" and refusal:
+                    return r.fulfill(status=403, json={"_tag": "Forbidden", "message": refusal.pop()})
+                if r.request.method == "PUT":
+                    saved.append(r.request.post_data_json)
+                    ceilings["nusantara"] = {"everything": False, "permissions": sorted(f"{res}:{a}" for res, acts in saved[-1]["permissions"].items() for a in acts)}
+                r.fulfill(json=ceilings["nusantara"])
+            page.route("**/v1/orgs/*/ceiling", ceiling)
+            sign_in_as("dewi", **operator)
+            page.goto(origin + "/system/organizations/nusantara/apps")
             expect(page.get_by_role("heading", name="No app permissions registered yet", exact=True)).to_be_visible()
-            view_roles = page.get_by_role("link", name="View roles", exact=True)
-            expect(view_roles).to_be_visible()
+            fixture("**/v1/apps", [{"app": app, "audience": f"https://{app}.example", "updatedAt": "2026-11-20T00:00:00Z", "permissions": permissions} for app, permissions in
+                                   (("auth", ["auth:org:read"]), ("nexus", ["nexus:box:read"]), ("warden", ["warden:device:commissioning", "warden:device:decommission"]))])
+            # Seeing it is not changing it: no Save, and every box is off.
+            page.goto(origin + "/system/organizations/nusantara")
+            apps = page.get_by_role("list", name="Apps and features")
+            expect(apps.get_by_role("listitem")).to_have_text(["NexusNot included", "WardenAll features"])  # nothing that administers Auth
+            page.get_by_role("link", name="View", exact=True).click()
+            expect(page.get_by_role("checkbox", name="nexus:box:read", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Save", exact=True)).to_have_count(0)
+            shot("org-apps-read")
+            sign_in_as("dewi", **operator, ceilingManage=True)
+            page.goto(origin + "/system/organizations/nusantara")
+            shot("org-detail-apps")
+            change = page.get_by_role("link", name="Change", exact=True)
             if phone:
-                assert view_roles.bounding_box()["height"] >= 44
-            view_roles.click()
-            expect(page).to_have_url(origin + "/orgs/nusantara/roles")
+                assert change.bounding_box()["height"] >= 44
+            change.click()
+            save = page.get_by_role("button", name="Save", exact=True)
+            expect(page.get_by_role("checkbox", name="warden:device:decommission", exact=True)).to_be_checked()  # by the stored wildcard
+            expect(page.get_by_role("checkbox", name=re.compile("^auth:"))).to_have_count(0)
+            expect(save).to_be_disabled()  # nothing changed yet
+            page.get_by_role("checkbox", name="nexus:box:read", exact=True).click()
+            shot("org-apps")
+            save.click()
+            expect(save).to_be_disabled()
+            # A wildcard nobody touched stays one: it also covers what the app adds later.
+            assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["*"]}}], saved
+            saved.clear()
+            page.get_by_role("checkbox", name="warden:device:decommission", exact=True).click()
+            save.click()
+            expect(save).to_be_disabled()
+            # Saving replaces the whole ceiling, so what this page does not show has to go back with it.
+            assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["commissioning"]}}], saved
+            # A refusal says why, and keeps the choice.
+            refusal.append("This would remove access from the people who run Auth")
+            nexus_read = page.get_by_role("checkbox", name="nexus:box:read", exact=True)
+            nexus_read.click()
+            save.click()
+            expect(page.get_by_label("Notifications").get_by_text("This would remove access from the people who run Auth", exact=True)).to_be_visible()
+            expect(nexus_read).not_to_be_checked()
+            nexus_read.click()
+            expect(save).to_be_disabled()
+            if not phone:
+                page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Nusantara Energi", exact=True).click()
+                expect(apps.get_by_role("listitem").first).to_have_text("NexusAll features")
+            # The organization's own view names its apps and where more come from.
+            sign_in_as("raisal")
+            page.goto(origin + "/orgs/nusantara/roles")
+            expect(page.get_by_text("This organization has Nexus and Warden. To add more, contact Noovoleum.", exact=True)).to_be_visible()
+            # A ceiling that could not be read is never offered for saving: that would replace it with nothing.
+            page.route("**/v1/orgs/*/ceiling", lambda r: r.fulfill(status=500, json={"code": "unavailable"}))
+            sign_in_as("dewi", **operator, ceilingManage=True)
+            page.goto(origin + "/system/organizations/nusantara/apps")
+            expect(page.get_by_text("Could not load apps and features.", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Save", exact=True)).to_have_count(0)
 
             assert not refused, f"reads the server refuses: {refused}"
             assert not errors, errors

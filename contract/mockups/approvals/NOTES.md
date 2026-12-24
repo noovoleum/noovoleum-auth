@@ -4,13 +4,13 @@
 
 - Entry: `index.html` (76 listed views, each a plain relative URL, plus a dark-theme switch). Every state is `<page>.html?state=<name>[&theme=dark]`.
 - Self-check: `node check.cjs` → `PASS 9973 checks · 77 index links · 1281 distinct views rendered`. It checks fixture rules (quorum, bucket provenance, no self-vote, persona scope), renders every state against a stub document, follows every link, enforces the kit rules (Suite V5 hash, icon set, 12 px floor, radii, no network, no inline style, no hard-coded colour in JS, NS- station IDs, the banned org name never appears) and WCAG AA contrast in both themes (lowest 5.36:1 light, 5.88:1 dark; brand primary `#0a5914` / `#5cc26a` + `#06240f` asserted exactly).
-- Rendered: `png/` (40 PNGs: 36 at 1440×900 full page, 4 at 390×844), served from `python3 -m http.server` on 127.0.0.1 and captured with Playwright Chromium on the MacBook (captured at R7.1; re-render before A2 mockup sign-off if §8.4's Teams channel label is needed in the audit PNGs). `file://` also renders (all assets are relative and same-origin).
+- Rendered: `png/` (40 PNGs: 36 at 1440×900 full page, 4 at 390×844), served from `python3 -m http.server` on 127.0.0.1 and captured with Playwright Chromium (the 10 activation images, 7 audit images, `inbox-auditor` and `inbox-history` on 24 Dec 2026, the other 21 at R7.1; re-render before A2 mockup sign-off). `file://` also renders (all assets are relative and same-origin).
 - Files: `approvals.js` (fixture + rendering, same structure as `../engine/engine.js`), `approvals.css` (copy of `../engine/engine.css` + additions at the end), `suite.css` + `fonts/inter-latin-var.woff2` (byte-identical Suite V5, hash-pinned), four page shells, `index.html`, `check.cjs`.
 
 **[S]** = specified in APPROVALS.md (section cited) or CONSOLE.md. **[P]** = proposal: presentation, wording or a fact the spec does not define.
 
 ## Fixture
-Orgs Noovoleum (platform), Nusantara, Bangchak. People: Raisal Wardana (`platform_owner`), Devi Anggraini and Fajar Ramadhan (`platform_approver`; Fajar has no passkey), Citra Maharani (`platform_auditor`), Budi Santoso (Nusantara `owner`), Sari Wulandari (Nusantara `admin`), Agus Setiawan, Putri Handayani, Yoga Saputra (Nusantara members, requesters), Wahyu Hidayat, Dimas Prasetyo, Rina Kartika (Bangchak). Apps: ucollect AppAdmin, Warden, Nexus. Times WIB, 19 Nov 2026 10:42. Digests, ids and proofs are synthetic.
+Orgs Noovoleum (platform), Nusantara, Brantika. People: Raisal Wardana (`platform_owner`), Devi Anggraini and Fajar Ramadhan (`platform_approver`; Fajar has no passkey), Citra Maharani (`platform_auditor`), Budi Santoso (Nusantara `owner`), Sari Wulandari (Nusantara `admin`), Agus Setiawan, Putri Handayani, Yoga Saputra (Nusantara members, requesters), Wahyu Hidayat, Dimas Prasetyo, Rina Kartika (Brantika). Apps: ucollect AppAdmin, Warden, Nexus. Times WIB, 19 Nov 2026 10:42. Digests, ids and proofs are synthetic.
 
 | Gated action | Risk | Approver | State |
 |---|---|---|---|
@@ -89,7 +89,7 @@ Orgs Noovoleum (platform), Nusantara, Bangchak. People: Raisal Wardana (`platfor
 | Cursor `(epoch, seq)`, lag | [S] | §8.1, §8.3 |
 | Hold row (partial OTLP rejection), not resent, Reconcile → audited `sink.reconciled` | [S] | §8.3 |
 | Detections: failed sign-in burst, platform role grant, ceiling widened, approval abuse, sink lag; refresh-token reuse deferred | [S] | §8.4 table |
-| Channels email + Microsoft Teams (no Discord/Telegram; committed R7.1 PNGs predate this text update) | [S] | §8.4 |
+| Channels email + Microsoft Teams (no Discord/Telegram) | [S] | §8.4 |
 | Storage: outbox % of 2 GiB budget, 4 GiB high-water, free space vs soft floor max(10 GiB, 20 %) and hard minimum max(5 GiB, 10 %) on a 100 GiB volume | [S] | §8.3 |
 | Shedding stages 1-3 in the fixed order | [S] | §8.3 high-water list |
 | Floor: evidence-producing writes 503; logout/revocation from the 1 GiB allowance (% used, outstanding reservations, sample age) | [S] | §8.3 floors |

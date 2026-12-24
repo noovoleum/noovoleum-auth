@@ -24,7 +24,7 @@ import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
 import { startRegistryRefresh } from "./registry.ts"
 import { startOutboxWorker } from "./outbox.ts"
-import { trySamlLinkAcs } from "./sso.ts"
+import { CONNECTION_SIGN_IN, connectionSignIn, trySamlLinkAcs } from "./sso.ts"
 import { startDetectionWorker } from "./detections.ts"
 import { RedactedQuery, SpanNames, Telemetry } from "./telemetry.ts"
 import { startElevationWorker } from "./elevation-requests.ts"
@@ -91,7 +91,7 @@ const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
 
 const requireCapability = (permission: string) => Effect.gen(function*() {
   const me = yield* CurrentUser
-  if (! (yield* db(() => platformCapability(me.id,permission)))) return yield* new Forbidden({ message: "Platform admin only" })
+  if (! (yield* db(() => platformCapability(me.id,permission)))) return yield* new Forbidden({ message: "You don’t have access to this." })
   return me
 })
 const flat = (rows: ReadonlyArray<{ resource: string; action: string }>) => rows.map((r) => `${r.resource}:${r.action}`).sort()
@@ -128,6 +128,7 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
             auditExport: permissions.has("auth:audit:export"), auditPiiRead: permissions.has("auth:audit.pii:read"),
             systemRead: permissions.has("auth:system:read"), systemManage: permissions.has("auth:system:manage"),
             orgRead: permissions.has("auth:org:read"), orgManage: permissions.has("auth:org:manage"),
+            ceilingManage: permissions.has("auth:org.ceiling:manage"),
             userRead: permissions.has("auth:user:read"), userManage: permissions.has("auth:user:manage"),
             staffManage: permissions.has("auth:platform.staff:manage"),
             elevationRequest: permissions.has(ELEVATION_REQUEST), elevationDecide: permissions.has(ELEVATION_DECIDE),
@@ -148,13 +149,25 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           ...(canEdit && r.client_id && { launchUrl: r.launch_url }) }))
       }))
     }),
-    ceiling: ({ params }) => db(() => ceiling(params.orgId)).pipe(Effect.map((c) => ({ everything: c.everything, permissions: flat(c.rows) }))),
+    ceiling: ({ params }) =>
+      Effect.gen(function*() {
+        const me = yield* CurrentUser
+        const c = yield* db(() => readSnapshot(async (c) => {
+          // The organization's members, and platform staff who read organizations. Manage implies read: saving replaces the whole ceiling.
+          const readable = (await c.query(`select 1 from member where "organizationId"=$1 and "userId"=$2`, [params.orgId, me.id])).rowCount
+            || (await platformPermissions(me.id, c)).some((p) => p === "auth:org:read" || p === "auth:org.ceiling:manage")
+          return readable ? await ceiling(params.orgId, c) : null
+        }))
+        // The same answer for an organization that does not exist.
+        if (!c) return yield* new Forbidden({ message: "Organization members or platform organization readers only" })
+        return { everything: c.everything, permissions: flat(c.rows) }
+      }),
     setCeiling: ({ params, payload }) =>
       Effect.gen(function*() {
         const me = yield* requireCapability("auth:org.ceiling:manage")
-        const changed = yield* db(() => asActor({ actor: `user:${me.id}`, op: "orgs.ceiling.set", userId: me.id },
+        const refused = yield* db(() => asActor({ actor: `user:${me.id}`, op: "orgs.ceiling.set", userId: me.id },
           () => setCeiling(params.orgId, payload.permissions as Record<string, string[]>, `user:${me.id}`, { userId: me.id, email: me.email })))
-        if (!changed) return yield* new Forbidden({ message:"Current ceiling capability required" })
+        if (refused) return yield* new Forbidden({ message: refused })
         const c = yield* db(() => ceiling(params.orgId))
         return { everything: c.everything, permissions: flat(c.rows) }
       }),
@@ -362,7 +375,7 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
       const actor: Actor = { actor: uid ? `user:${uid}` : "", op, userId: uid, enrollmentSession }
       try {
         return await asActor(actor, async () => {
-          const response = await auth.handler(web)
+          const response = CONNECTION_SIGN_IN.test(url.pathname) ? await connectionSignIn(url, () => auth.handler(web)) : await auth.handler(web)
           // The organization plugin answers some last-owner writes before SQL, and reports the deferred invariant after SQL.
           // Both are the same domain conflict outwardly; keep the provider's raw database detail out of the response either way.
           if (web.method === "POST" && /^\/api\/auth\/organization\/(remove-member|update-member-role|leave)$/.test(url.pathname) && [400, 500].includes(response.status)) {

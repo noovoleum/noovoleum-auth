@@ -189,7 +189,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 2. Hold, then the code: the server refuses the domain in words, and the draft comes back untouched.
             hold(create)
             enter_code("Create connection")
-            expect(form.get_by_role("alert").filter(has_text="That domain belongs to the platform’s own staff sign-in, so an organization can’t claim it.")).to_be_visible()
+            expect(form.get_by_role("alert").filter(has_text="That domain belongs to Noovoleum’s own staff sign-in, so an organization can’t claim it.")).to_be_visible()
             expect(form.get_by_label("Provider ID", exact=True)).to_have_value("acme-sso")
             expect(form.get_by_label("Client secret", exact=True)).to_have_value("DEMO ONLY — NOT A CREDENTIAL")
             expect(form.get_by_role("switch", name="Use PKCE", exact=True)).to_be_checked()
@@ -306,7 +306,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # mapped one, never the generic 409 wording or a raw code.
             REFUSAL_TEXT = {
                 "conflict": "already has a connection", "discovery_failed": "couldn’t fetch the discovery URL",
-                "discovery_incomplete": "missing endpoints", "invalid_domain": "bare name",
+                "discovery_incomplete": "missing endpoints", "endpoint_not_allowed": "must be a public https:// address", "invalid_domain": "bare name",
                 "invalid_discovery_url": "starting with https://", "invalid_client_id": "client ID from your identity",
                 "invalid_client_secret": "never shown again", "provider_id_reserved": "reserved for another sign-in method",
                 "confirm_required": "press-and-hold button", "no_challenge": "Challenge the domain first",

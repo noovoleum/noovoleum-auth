@@ -155,8 +155,8 @@ export function SessionsPage() {
   const pii = query.data?.pii === true
   return <>
     <PageHeader title="Sessions" description={pii
-      ? "Every live browser session and the OAuth app grants hanging off it, newest first. IP address and user agent are visible because your platform role includes audit PII access."
-      : "Every live browser session and the OAuth app grants hanging off it, newest first. IP address and user agent are withheld unless your platform role includes audit PII access."} />
+      ? "Every live browser session and the OAuth app grants hanging off it, newest first. IP address and user agent are visible because your instance role includes audit PII access."
+      : "Every live browser session and the OAuth app grants hanging off it, newest first. IP address and user agent are withheld unless your instance role includes audit PII access."} />
     {ending && <EndSessionDialog initial={ending} close={() => setEnding(undefined)} />}
     <QueryState pending={query.isPending} pendingLabel="Loading sessions" error={query.error} errorTitle="Could not load sessions" onRetry={() => void query.refetch()} retrying={query.isFetching}>
       {!rows.length ? <EmptyState

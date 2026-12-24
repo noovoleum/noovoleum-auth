@@ -1,68 +1,123 @@
+// What an organization has: the apps and features its roles can be made of (its ceiling, CONTRACT §3.5). An instance admin sets
+// it from the organization's page (CONSOLE §2 page 3); the organization itself only sees which apps it has. A plan would fill it in.
 import { useEffect, useState } from "react"
 import { Link } from "@tanstack/react-router"
 import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react"
+import { Cause, Option } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { Plus, ShieldHalf } from "lucide-react"
 import { toast } from "@/components/ui/toast"
 import { Button } from "@/components/ui/button"
+import { Card } from "@/components/ui/card"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Skeleton } from "@/components/ui/skeleton"
-import { PageHeader, useMe } from "../shell"
-import { appsAtom, ceilingAtom, setCeiling, toMap } from "../data"
+import { platformOrgGrantable } from "../../../../shared/grants.ts"
+import { APPS_AND_FEATURES, PageHeader, SectionHeader, useMe } from "../shell"
+import { allows, appsAtom, appTitle, ceilingAtom, setCeiling, toMap } from "../data"
 import { PermissionGrid } from "./permission-grid"
 
-export function CeilingPage({ orgId }: { orgId: string }) {
-  const me = useMe()
-  const apps = useAtomValue(appsAtom)
-  const refreshApps = useAtomRefresh(appsAtom)
-  const ceiling = useAtomValue(ceilingAtom(orgId))
-  const refresh = useAtomRefresh(ceilingAtom(orgId))
-  const save = useAtomSet(setCeiling, { mode: "promiseExit" })
-  const [selected, setSelected] = useState<Set<string>>(new Set())
-  const appList = AsyncResult.isSuccess(apps) ? apps.value : []
-  const hasPermissions = appList.some((a) => a.permissions.length > 0)
-  const everything = AsyncResult.isSuccess(ceiling) && ceiling.value.everything
-  useEffect(() => {
-    if (AsyncResult.isSuccess(ceiling)) setSelected(new Set(ceiling.value.everything ? appList.flatMap((a) => a.permissions) : ceiling.value.permissions))
-  }, [ceiling, apps])
-  const admin = me.user.platformAdmin
+const list = (names: string[]) => new Intl.ListFormat("en", { type: "conjunction" }).format(names)
+/** What administers Auth is no feature: an ordinary organization can never use it (CONTRACT §3.5), and in Noovoleum's own,
+ *  where it is what instance admins act by, a save here could lock them all out. The CLI sets it. */
+const administersAuth = (p: string) => /^(auth|platform|system):/.test(p)
 
-  return (
-    <>
-      <PageHeader title="Allowed permissions" description="The most this organisation can ever grant, whatever its own roles say. Set by Noovoleum platform admins."
-        actions={admin && !everything && AsyncResult.isSuccess(apps) && hasPermissions && (
-          <Button onClick={() => save({ params: { orgId }, payload: { permissions: toMap(selected) } }).then((x) => {
-            if (x._tag === "Success") { toast.success("Ceiling saved. Applies at each member's next token refresh."); refresh() }
-            else toast.error("Could not save the ceiling")
-          })}>Save ceiling</Button>
-        )} />
-      {everything && <Alert><AlertDescription>This is the platform organisation: its ceiling is every registered permission.</AlertDescription></Alert>}
-      {!admin && <Alert><AlertDescription>Read only. Ask a Noovoleum platform admin to change this ceiling.</AlertDescription></Alert>}
-      {AsyncResult.isFailure(apps) ? (
-        <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">
-          <span>Could not load registered app permissions.</span>
-          <Button variant="outline" size="sm" onClick={refreshApps}>Retry</Button>
-        </div>
-      ) : !AsyncResult.isSuccess(apps) ? (
-        <Skeleton className="h-40 w-full" aria-label="Loading permissions" />
-      ) : !hasPermissions ? (
-        <EmptyState
-          icon={ShieldHalf}
-          title="No app permissions registered yet"
-          description="An organization ceiling caps permissions published by registered apps, so there is nothing to restrict until an app registers permissions."
+/** Every app `offered` here, with how much of it the organization has. Undefined until both answers are in. */
+function useOrgApps(orgId: string, offered: (p: string) => boolean) {
+  const apps = useAtomValue(appsAtom), ceiling = useAtomValue(ceilingAtom(orgId))
+  const retryApps = useAtomRefresh(appsAtom), retryCeiling = useAtomRefresh(ceilingAtom(orgId))
+  const failed = AsyncResult.isFailure(apps) || AsyncResult.isFailure(ceiling)
+  const has = (p: string) => AsyncResult.isSuccess(ceiling) && allows(ceiling.value, p)
+  const items = !failed && AsyncResult.isSuccess(apps) && AsyncResult.isSuccess(ceiling)
+    ? apps.value.map((a) => ({ app: a.app, permissions: a.permissions.filter(offered) })).filter((a) => a.permissions.length)
+        .map((a) => ({ ...a, had: a.permissions.filter(has).length }))
+    : undefined
+  return { items, failed, retry: () => { retryApps(); retryCeiling() } }
+}
+
+const Failed = ({ retry }: { retry: () => void }) => <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">
+  <span>Could not load apps and features.</span><Button variant="outline" size="sm" onClick={retry}>Retry</Button>
+</div>
+
+/** On an organization's page in Instance settings. */
+export function OrgAppsSection({ orgId }: { orgId: string }) {
+  const me = useMe()
+  const { items, failed, retry } = useOrgApps(orgId, (p) => !administersAuth(p))
+  return <section className="space-y-3" aria-labelledby="org-apps">
+    <SectionHeader id="org-apps" title={APPS_AND_FEATURES} description="What this organization can use. No role there can allow more than this."
+      actions={!!items?.length && <Button asChild variant="outline"><Link to="/system/organizations/$id/apps" params={{ id: orgId }}>{me.ceilingManage ? "Change" : "View"}</Link></Button>} />
+    {failed ? <Failed retry={retry} />
+      : !items ? <Skeleton className="h-24 w-full" aria-label="Loading apps and features" />
+      : !items.length ? <p className="text-sm text-muted-foreground">No app has registered permissions yet.</p>
+      : <Card className="gap-0 py-0"><ul aria-label={APPS_AND_FEATURES} className="divide-y text-sm">
+          {items.map((a) => <li key={a.app} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-4 py-2.5">
+            <span className="font-medium">{appTitle(a.app)}</span>
+            {a.had ? <span className="tabular-nums">{a.had === a.permissions.length ? "All features" : `${a.had} of ${a.permissions.length} features`}</span>
+              : <span className="text-muted-foreground">Not included</span>}
+          </li>)}
+        </ul></Card>}
+  </section>
+}
+
+/** On an organization's own pages: which apps it has, and who adds more. */
+export function OrgAppsNote({ orgId, pinned }: { orgId: string; pinned: boolean }) {
+  const me = useMe()
+  const { items } = useOrgApps(orgId, pinned ? platformOrgGrantable : (p) => !administersAuth(p))
+  if (!items?.length) return null
+  const had = items.filter((a) => a.had).map((a) => appTitle(a.app))
+  return <p className="text-sm text-muted-foreground">
+    {had.length ? `This organization has ${list(had)}.` : "This organization has no apps yet, so roles have nothing to open."}{" "}
+    {me.orgRead ? <Link className="underline underline-offset-4" to="/system/organizations/$id/apps" params={{ id: orgId }}>{APPS_AND_FEATURES}</Link>
+      : "To add more, contact Noovoleum."}
+  </p>
+}
+
+export function OrgAppsPage({ orgId }: { orgId: string }) {
+  const me = useMe()
+  const apps = useAtomValue(appsAtom), ceiling = useAtomValue(ceilingAtom(orgId))
+  const refreshApps = useAtomRefresh(appsAtom), refresh = useAtomRefresh(ceilingAtom(orgId))
+  const save = useAtomSet(setCeiling, { mode: "promiseExit" })
+  // As stored: with what is not shown here, and with each `*`, which also covers what an app adds later.
+  const [selected, setSelected] = useState<string[]>([])
+  const [busy, setBusy] = useState(false)
+  const loaded = AsyncResult.isSuccess(apps) && AsyncResult.isSuccess(ceiling)
+  const everything = AsyncResult.isSuccess(ceiling) && ceiling.value.everything
+  const all = AsyncResult.isSuccess(apps) ? apps.value : []
+  const appList = all.map((a) => ({ app: a.app, permissions: a.permissions.filter((p) => !administersAuth(p)) })).filter((a) => a.permissions.length)
+  const stored = AsyncResult.isSuccess(ceiling) ? ceiling.value.permissions : undefined
+  useEffect(() => { if (stored) setSelected([...stored]) }, [stored])
+  const covers = (rows: readonly string[], p: string) => everything || allows({ everything: false, permissions: rows }, p)
+  const known = all.flatMap((a) => a.permissions)
+  const toggle = (p: string, on: boolean) => setSelected((rows) => {
+    if (on) return [...rows, p]
+    // A `*` that covers it gives way to the other features it covers now.
+    const [gone, kept] = [rows.filter((r) => covers([r], p)), rows.filter((r) => !covers([r], p))]
+    return [...new Set([...kept, ...known.filter((k) => k !== p && covers(gone, k))])]
+  })
+  const changed = !!stored && known.some((p) => covers(stored, p) !== covers(selected, p))
+  if (!me.orgRead) return <p role="alert">You don’t have access to this directory.</p>
+  const canEdit = !!me.ceilingManage && !everything
+  const submit = async () => {
+    setBusy(true)
+    const done = await save({ params: { orgId }, payload: { permissions: toMap(selected) } })
+    setBusy(false)
+    if (done._tag === "Success") { toast.success("Apps and features saved. Members get the change within 5 minutes."); refresh(); return }
+    const error = Option.getOrUndefined(Cause.findErrorOption(done.cause))
+    toast.error(error?._tag === "Forbidden" ? error.message : "Could not save apps and features")
+  }
+  return <>
+    <PageHeader title={APPS_AND_FEATURES} description="What this organization can use. No role there can allow more than this."
+      // Only over a ceiling that has been read: saving replaces the whole of it.
+      actions={canEdit && loaded && appList.length > 0 && <Button disabled={busy || ceiling.waiting || !changed} onClick={() => void submit()}>{busy ? "Saving…" : "Save"}</Button>} />
+    {everything && <Alert><AlertDescription>This organization has everything, including apps added later.</AlertDescription></Alert>}
+    {!me.ceilingManage && <p className="text-sm text-muted-foreground">You can view this. Changing it needs the Instance manager or Instance owner role.</p>}
+    {AsyncResult.isFailure(apps) || AsyncResult.isFailure(ceiling) ? <Failed retry={() => { refreshApps(); refresh() }} />
+      : !loaded ? <Skeleton className="h-40 w-full" aria-label="Loading apps and features" />
+      : !appList.length ? <EmptyState icon={ShieldHalf} title="No app permissions registered yet"
+          description="Apps publish the features that can be included here. There is nothing to choose until one does."
           action={me.appManage
             ? <Button asChild><Link to="/applications/register" search={{ q: "" }}><Plus aria-hidden />Register application</Link></Button>
-            : me.appRead
-              ? <Button asChild variant="outline"><Link to="/applications" search={{ q: "" }}>View applications</Link></Button>
-              : <Button asChild variant="outline"><Link to="/orgs/$orgId/roles" params={{ orgId }}>View roles</Link></Button>}
-        />
-      ) : (
-        <div>
-          <PermissionGrid apps={appList} selected={selected} readOnly={!admin || everything}
-            onToggle={(p, on) => setSelected((s) => { const n = new Set(s); on ? n.add(p) : n.delete(p); return n })} />
-        </div>
-      )}
-    </>
-  )
+            : <Button asChild variant="outline"><Link to="/system/organizations/$id" params={{ id: orgId }}>View organization</Link></Button>} />
+      : <PermissionGrid apps={appList} selected={new Set(known.filter((p) => covers(selected, p)))} readOnly={!canEdit || busy} onToggle={toggle} />}
+  </>
 }

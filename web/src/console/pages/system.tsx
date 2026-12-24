@@ -172,7 +172,7 @@ function KeysSection() {
             headingLevel={3}
             icon={KeyRound}
             title="No signing keys stored"
-            description="Tokens cannot be signed until a platform operator provisions a signing key."
+            description="Tokens cannot be signed until an operator provisions a signing key."
             action={<Button variant="outline" disabled={refreshing} onClick={() => void query.refetch()}>{refreshing ? "Refreshing…" : "Refresh"}</Button>}
           />}
           <section aria-labelledby="rotation-requests" className="space-y-3">
