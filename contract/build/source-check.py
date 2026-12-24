@@ -110,6 +110,10 @@ def check_workflows(ci, dev, prod):
     assert 'branches: [main]' not in ci and '  workflow_dispatch:' in ci  # manual re-fire for stalled pull_request delivery (2026-12-17 incident)
     assert '  workflow_dispatch:' in prod and 'branches:' not in prod
     assert 'needs: [publish]' in dev
+    # The changelog is main's history. A shallower checkout or a missing line would ship a short or empty one, silently.
+    for text in (ci[ci.index('\n  container:\n'):ci.index('\n  hygiene:\n')], dev[dev.index('\n  publish:\n'):dev.index('\n  sync-nonprod:\n')]):
+        log = "          git log --first-parent -100 --format='%x1e%cI%x1f%s%x1f%b' > server/changelog.txt\n"
+        assert 'fetch-depth: 100 ' in text and text.count(log) == 1 and text.index(log) < text.index('docker buildx build')
     assert 'if: (github.event_name == \'push\' || github.event_name == \'workflow_dispatch\')' in dev
     assert 'refs/heads/main' in dev
     assert 'sync-nonprod' in dev and 'values-dev.yaml' in dev
@@ -196,6 +200,8 @@ def main():
         reject(check_workflows, ci.replace('      - name: Owner journeys\n', f'      - name: Owner journeys\n        {condition}\n', 1), dev, prod)
         reject(check_workflows, ci.replace('run: timeout 480 bun run e2e\n', f'run: timeout 480 bun run e2e\n        {condition}\n', 1), dev, prod)
         reject(check_workflows, ci.replace('      # Everything in a trace', f'      # A comment\n        {condition}\n      # Everything in a trace', 1), dev, prod)
+    reject(check_workflows, ci, dev.replace('fetch-depth: 100', 'fetch-depth: 1'), prod)
+    reject(check_workflows, ci, dev.replace(' > server/changelog.txt', ''), prod)
     head, tail = ci.split('\n  e2e:\n', 1)
     reject(check_workflows, head + '\n  e2e:\n' + tail.replace('    if: ', '    if: false && ', 1), dev, prod)
     gate = ci[ci.index('      - name: Route inventory is current\n'):ci.index('      - name: Build full server and web\n')]

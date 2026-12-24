@@ -37,6 +37,16 @@ ES_KID = "2b7f1516-1b2a-4c9d-9e8f-001122334455"
 RSA_KID = "6f9619ff-8b86-d011-b42d-00cf4fc964ff"
 
 
+REPO = "https://github.com/noovoleum/noovoleum-auth/pull/"
+BUILT = os.environ.get("VITE_CREATED")  # the build's, when the suite runs beside it
+CHANGELOG = [{"at": at, "kind": kind, "title": title, "pr": pr, "url": pr and f"{REPO}{pr}"} for at, kind, title, pr in [
+    (BUILT or "2026-12-23T23:16:04+07:00", "changed", "Platform settings as its own area, and a sidebar that stays still", 134),
+    ("2026-12-23T16:00:24+07:00", "new", "app roles for staff in the Noovoleum organization, several roles per person", 130),
+    ("2026-12-23T09:22:34+07:00", "fixed", "service name is the product name", 131),
+    ("2026-12-22T12:35:35+07:00", "internal", "balance the server tests and skip them on UI-only PRs", 127),
+    ("2026-11-02T17:15:00+07:00", "changed", "a commit without a pull request", None)]]
+
+
 def key(alg, kid, eligible, age_seconds):
     return {"alg": alg, "kid": kid, "not_before": "2026-12-01T12:00:00Z" if eligible else "2026-12-03T12:00:00Z",
             "created_at": "2026-11-30T12:00:00Z", "age_seconds": age_seconds, "eligible": eligible}
@@ -65,7 +75,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                            "state": "done", "done_at": "2026-12-01T10:05:00Z", "failed_at": None, "error": None, "kid": RSA_KID},
                           {"id": "req-failed", "requester": "user-failed", "alg": "ES256", "created_at": "2026-11-30T09:00:00Z",
                            "state": "failed", "done_at": None, "failed_at": "2026-11-30T09:05:00Z", "error": "Error", "kid": None},
-                      ]}
+                      ],
+                      "changelog": CHANGELOG}
             mode = {"next": "ok"}  # ok | fail | hold
             held = []
 
@@ -117,9 +128,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="General", exact=True)).to_be_visible()
             expect(page.get_by_text("IMAGE_SHA, GIT_SHA or SOURCE_SHA environment", exact=True)).to_be_visible()
             expect(page.get_by_text("noov_schema_version table", exact=True)).to_be_visible()
-            # The version at the foot of the sidebar leads people who may read it to this very page.
+            # The version at the foot of the sidebar opens the changelog for people who may read it.
             if not phone:
-                expect(page.locator("[data-slot=app-sidebar]").get_by_role("link", name=re.compile(r"^(\d{4}\.\d{4}\.\d{4}|Development build)$"))).to_have_attribute("href", "/system/settings?section=keys")
+                expect(page.locator("[data-slot=app-sidebar]").get_by_role("link", name=re.compile(r"^(v\d{4}\.\d{4}\.\d{4}|Development build)$"))).to_have_attribute("href", "/system/settings?section=changelog")
             expect(page.get_by_text(IMAGE, exact=True)).to_be_visible()
             expect(page.get_by_text("Private key material never leaves the server.", exact=False)).to_be_visible()
             key_inventory = page.get_by_role("list", name="Signing keys")
@@ -151,6 +162,29 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Signing keys & build").click()
             expect(page).to_have_url(origin + "/system/settings?section=keys")
             expect(page.get_by_role("heading", name="Signing keys & build", exact=True)).to_be_visible()
+
+            # 1d. The changelog: every release with its version (UTC), kind, title and pull request; a build without one says so.
+            if phone:
+                page.get_by_role("button", name="Changelog", exact=True).click()
+            else:
+                page.locator("[data-slot=app-sidebar]").get_by_role("link", name=re.compile(r"^(v\d|Development build)")).click()
+            expect(page).to_have_url(origin + "/system/settings?section=changelog")
+            expect(page.get_by_role("heading", name="Changelog", exact=True)).to_be_visible()
+            rows = page.get_by_role("list", name="Releases").get_by_role("listitem")
+            expect(rows).to_have_count(len(CHANGELOG))
+            for text in ("v2026.1223.0900", "New", "app roles for staff in the Noovoleum organization, several roles per person"):
+                expect(rows.nth(1).get_by_text(text, exact=True)).to_be_visible()
+            pull = rows.nth(1).get_by_role("link", name="Pull request 130", exact=True)
+            expect(pull).to_have_attribute("href", REPO + "130")
+            if phone:
+                assert pull.bounding_box()["height"] >= 44, pull.bounding_box()
+            expect(rows.nth(4).get_by_role("link")).to_have_count(0)
+            expect(page.get_by_text("This version", exact=True)).to_have_count(1 if BUILT else 0)
+            shot("system-changelog")
+            system["changelog"] = []
+            page.reload()
+            expect(page.get_by_role("heading", name="No changelog in this build", exact=True)).to_be_visible()
+            page.goto(origin + "/system/settings?section=keys")
 
             # 2. Missing fields read Unknown, never "NaN days", a blank or an eligibility claim.
             system["image_sha"] = None

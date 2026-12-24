@@ -203,7 +203,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(nav.get_by_role("link")).to_have_text(org_items)
             # The version, at the foot. The build behind it is for platform staff, so here it is not a link (system suite: it is).
             built = os.environ.get("VITE_CREATED")  # the build's, when the suite runs beside it
-            version = datetime.fromisoformat(built).astimezone(timezone.utc).strftime("%Y.%m%d.%H%M") if built else "Development build"
+            version = datetime.fromisoformat(built).astimezone(timezone.utc).strftime("v%Y.%m%d.%H%M") if built else "Development build"
             expect(nav.get_by_text(version, exact=True)).to_be_visible()
             if not phone:  # app, organization, breadcrumb
                 spots = [page.get_by_role("button", name=re.compile("^Switch app")), page.get_by_role("button", name=re.compile("^Switch organization")), crumbs]
