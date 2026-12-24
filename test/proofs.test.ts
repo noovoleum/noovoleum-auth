@@ -1441,6 +1441,11 @@ describe("P3 pooled-connection audit attribution (CONSOLE §4.2)", () => {
     const platform=await ORG("noovoleum")
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt")values('p3-platform',$1,$2,'platform_admin',now())`,[platform,ids["admin@noov.test"]])
     await cli("ceiling","noovoleum",JSON.stringify({"*":["*"]}))
+    // Replacing the platform org's own ceiling must not lock out everyone who runs Auth, the caller included.
+    const own = (permissions: Record<string, string[]>) => req(A_HOST, `/v1/orgs/${platform}/ceiling`, { method: "PUT", jar: admin, headers: json(0), body: JSON.stringify({ permissions }) })
+    for (const lost of [{}, { "nexus:box": ["read"] }] as Record<string, string[]>[]) expect((await own(lost)).status).toBe(403)
+    expect(await q(`select resource,action from acl_org_ceiling where org_id=$1`, [platform])).toEqual([{ resource: "*", action: "*" }])
+    expect((await own({ "*": ["*"] })).status).toBe(200)
     const N = 12
     const start = Number((await q(`select coalesce(max(id),0)::int m from audit_event`))[0].m)
     await Promise.all(Array.from({ length: N }, (_, i) => {
@@ -8426,6 +8431,8 @@ describe("F3A overview", () => {
       const jar = await signIn(A_HOST, auditor)
       const me = await (await req(H(), "/v1/me", { jar })).json()
       expect([me.platformRead, me.user.platformAdmin]).toEqual([true, true])
+      // Reading the platform is not changing what an organization has.
+      expect(me.ceilingManage).toBe(false)
       expect((await overview(jar)).status).toBe(200)
     } finally {
       await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [platform, await uid(auditor)])
@@ -9611,8 +9618,8 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
         for (let n = 0; mails.length < 2 && n < 100; n++) await Bun.sleep(50)
         expect(mails.map((m) => m.to[0]).sort()).toEqual([operatorEmail, second.email].sort())
         for (const m of mails) {
-          expect(m.subject).toBe("A Noovoleum platform owner was added")
-          expect(m.text).toContain(`F3B operator added F3B second-owner (${second.email}) as a platform owner.`)
+          expect(m.subject).toBe("A Noovoleum instance owner was added")
+          expect(m.text).toContain(`F3B operator added F3B second-owner (${second.email}) as an instance owner.`)
         }
         const rows = await q(`select actor,detail from acl_audit where what='staff.roles' and detail->>'userId'=any($1) order by at desc`, [[second.id, operatorId]])
         expect(rows.map((r) => [r.actor, r.detail.userId, r.detail.previousRoles, r.detail.roles])).toEqual([

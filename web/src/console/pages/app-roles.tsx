@@ -1,5 +1,4 @@
 import { useId, useState, type FormEvent } from "react"
-import { Link } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
@@ -16,9 +15,10 @@ import { platformOrgGrantable, TEMPLATE_MAX } from "../../../../shared/grants.ts
 import { AssignPicker } from "../components/assign-picker"
 import { QueryState } from "../components/query-state"
 import { ConfirmButton } from "../confirm"
-import { appsAtom, ceilingAtom } from "../data"
+import { allows, appsAtom, ceilingAtom } from "../data"
 import { ApiError, appRolePath, appRolesQuery, changeMemberRoles, json, orgMembersQuery, useRefreshAccess, type AppRole, type OrgMember } from "../directory-data"
-import { PageHeader, SectionHeader, useMe } from "../shell"
+import { PageHeader, useMe } from "../shell"
+import { OrgAppsNote } from "./ceiling"
 import { PermissionGrid, PermissionList, type AppPerms } from "./permission-grid"
 
 /** The id is permanent and appears in tokens as `template_<id>`. */
@@ -26,10 +26,8 @@ const idFor = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, "_").r
 const nameOf = (m: OrgMember) => m.user.name || m.user.email || "Unnamed user"
 const message = (e: unknown) => e instanceof Error ? e.message : "Could not save the change."
 
-const AUTH_ROLES = [["Owner", "Everything in Auth"], ["Admin", "Users, organizations and applications"], ["Security", "Security settings, sessions and the audit log"], ["Auditor", "Reads everything, changes nothing"], ["Support", "Looks people up and ends their sessions"], ["Developer", "Internal developer pages"]] as const
-
-/** Roles in the platform organization. Auth roles are fixed in code and given on Platform staff (CONSOLE §0.2); app roles are
- *  made here and can never carry anything that administers Auth. */
+/** Roles in the platform organization. Who administers Auth is set on Instance admins (CONSOLE §0.2) and never shown here; these roles
+ *  open apps and can never carry anything that administers Auth. */
 export function PlatformRoles({ orgId }: { orgId: string }) {
   const me = useMe()
   const allowed = me.orgManage === true
@@ -45,32 +43,26 @@ export function PlatformRoles({ orgId }: { orgId: string }) {
   const known = new Set(appList.flatMap((a) => a.permissions))
   // Only what the server accepts here: never a permission that administers Auth.
   const grantable = appList.map((a) => ({ app: a.app, permissions: a.permissions.filter(platformOrgGrantable) })).filter((a) => a.permissions.length)
-  const within = (p: string) => AsyncResult.isSuccess(ceiling) && (ceiling.value.everything || ceiling.value.permissions.includes(p))
+  const within = (p: string) => AsyncResult.isSuccess(ceiling) && allows(ceiling.value, p)
   const ready = AsyncResult.isSuccess(apps) && AsyncResult.isSuccess(ceiling)
   // A fresh installation allows this organization only what administers Auth.
   const noneAllowed = ready && !grantable.some((a) => a.permissions.some(within))
-  const newButton = <Button disabled={!ready || noneAllowed} onClick={() => setEditing("new")}><Plus aria-hidden />New app role</Button>
+  const newButton = <Button disabled={!ready || noneAllowed} onClick={() => setEditing("new")}><Plus aria-hidden />New role</Button>
   const given = roles.data?.find((r) => r.id === giving)
   return <>
-    <PageHeader title="Roles" description="A role is a named list of permissions. A person can hold several." />
-    <section className="grid gap-3" aria-labelledby="app-roles">
-      <SectionHeader id="app-roles" title="App roles" description="What people here can open and do in your apps." actions={allowed && !!roles.data?.length && newButton} />
-      {!allowed ? <p className="text-sm text-muted-foreground">Your access doesn’t include managing app roles.</p> : <>
+    <PageHeader title="Roles" description="What people here can open and do in your apps. A person can hold several." actions={allowed && !!roles.data?.length && newButton} />
+    <OrgAppsNote orgId={orgId} pinned />
+    <section className="grid gap-3" aria-label="Roles">
+      {!allowed ? <p className="text-sm text-muted-foreground">Your access doesn’t include managing roles here.</p> : <>
         {(AsyncResult.isFailure(apps) || AsyncResult.isFailure(ceiling)) && <p role="alert" className="text-sm text-destructive">Could not load the apps, so roles can’t be created or edited. Reload the page to try again.</p>}
-        {noneAllowed && <p role="status" className="text-sm text-muted-foreground">{grantable.length
-          ? <>This organization isn’t allowed any app permissions yet. Allow them under <Link className="underline underline-offset-4" to="/orgs/$orgId/ceiling" params={{ orgId }}>Allowed permissions</Link> first.</>
-          : "No app has registered permissions yet."}</p>}
-        <QueryState pending={roles.isPending} pendingLabel="Loading app roles" error={roles.error} errorTitle="Could not load app roles" onRetry={() => void roles.refetch()} retrying={roles.isFetching}>
+        {ready && !grantable.length && <p role="status" className="text-sm text-muted-foreground">No app has registered permissions yet.</p>}
+        <QueryState pending={roles.isPending} pendingLabel="Loading roles" error={roles.error} errorTitle="Could not load roles" onRetry={() => void roles.refetch()} retrying={roles.isFetching}>
           {roles.data?.length === 0
-            ? <EmptyState icon={KeyRound} title="No app roles yet" description="For example “Warden user”, which opens Warden. Create one, then give it to people." action={newButton} />
+            ? <EmptyState icon={KeyRound} title="No roles yet" description="For example “Warden user”, which opens Warden. Create one, then give it to people." action={newButton} />
             : <Card className="gap-0 divide-y py-0">{roles.data?.map((r) => <AppRoleRow key={r.id} orgId={orgId} role={r} known={known} stale={roles.fetchStatus !== "idle"} canEdit={ready}
                 edit={() => setEditing(r)} give={() => setGiving(r.id)} refresh={refresh} />)}</Card>}
         </QueryState>
       </>}
-    </section>
-    <section className="grid gap-3" aria-labelledby="auth-roles">
-      <SectionHeader id="auth-roles" title="Auth roles" description="Fixed roles for running Auth itself." actions={me.platformRead && <Button asChild variant="outline"><Link to="/system/staff">Platform staff</Link></Button>} />
-      <Card className="py-0"><dl className="divide-y text-sm">{AUTH_ROLES.map(([name, what]) => <div key={name} className="grid gap-x-4 px-4 py-2.5 sm:grid-cols-[12rem_1fr]"><dt className="font-medium">{name}</dt><dd className="text-muted-foreground">{what}</dd></div>)}</dl></Card>
     </section>
     {editing && <AppRoleDialog orgId={orgId} role={editing === "new" ? null : editing} apps={grantable} allowed={within}
       onClose={async (saved) => { if (saved) await refresh(); setEditing(null) }} />}
@@ -148,7 +140,7 @@ function AppRoleDialog({ orgId, role, apps, allowed, onClose }: {
     <Dialog open onOpenChange={(o) => !o && !busy && onClose(false)}>
       <DialogContent className="max-h-[90svh] sm:max-w-3xl" initialFocus="content">
         <DialogHeader>
-          <DialogTitle>{role ? `Edit ${role.name}` : "New app role"}</DialogTitle>
+          <DialogTitle>{role ? `Edit ${role.name}` : "New role"}</DialogTitle>
           <DialogDescription>{role ? "Changes reach everyone with this role within 5 minutes." : "Pick what it allows in each app. You choose the people afterwards."}</DialogDescription>
         </DialogHeader>
         <form className="grid min-h-0 gap-4" onSubmit={save}>

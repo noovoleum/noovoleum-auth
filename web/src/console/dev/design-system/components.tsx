@@ -161,7 +161,7 @@ export function FormsPage() {
           <Field>
             <FieldLabel htmlFor="ds-input">Text input</FieldLabel>
             <Input id="ds-input" placeholder="Enter org name…" />
-            <FieldDescription>Visible to all platform admins.</FieldDescription>
+            <FieldDescription>Visible to all instance admins.</FieldDescription>
           </Field>
           <Field>
             <FieldLabel htmlFor="ds-search">Search</FieldLabel>

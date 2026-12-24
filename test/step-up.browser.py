@@ -118,11 +118,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     path = urlsplit(r.request.url).path
                     if path.endswith("/list-accounts"):
                         return r.fulfill(json=state["accounts"])
-                    # Unanswered, either of these makes the sessions card show an alert of its own after one retry.
-                    if path.endswith("/list-sessions"):
-                        return r.fulfill(json=[])
-                    if path.endswith("/get-session"):
-                        return r.fulfill(json={"session": {"id": "session-1"}})
+                    if path.endswith(("/list-sessions", "/get-session")):
+                        # Unanswered, that card gives up after some seconds of retries and says so in an alert of its own.
+                        return r.fulfill(json=[] if path.endswith("/list-sessions") else {})
                     if path.endswith("/two-factor/enable"):
                         # The action's own body, and the mailed enrolment code the server asks for without a password.
                         enables.append((r.request.post_data_json, r.request.headers.get("x-auth-enroll-code")))

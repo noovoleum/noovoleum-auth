@@ -91,7 +91,7 @@ const MetaLive = HttpApiBuilder.group(Api, "meta", (h) =>
 
 const requireCapability = (permission: string) => Effect.gen(function*() {
   const me = yield* CurrentUser
-  if (! (yield* db(() => platformCapability(me.id,permission)))) return yield* new Forbidden({ message: "Platform admin only" })
+  if (! (yield* db(() => platformCapability(me.id,permission)))) return yield* new Forbidden({ message: "You don’t have access to this." })
   return me
 })
 const flat = (rows: ReadonlyArray<{ resource: string; action: string }>) => rows.map((r) => `${r.resource}:${r.action}`).sort()
@@ -129,6 +129,7 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
             auditExport: permissions.has("auth:audit:export"), auditPiiRead: permissions.has("auth:audit.pii:read"),
             systemRead: permissions.has("auth:system:read"), systemManage: permissions.has("auth:system:manage"),
             orgRead: permissions.has("auth:org:read"), orgManage: permissions.has("auth:org:manage"),
+            ceilingManage: permissions.has("auth:org.ceiling:manage"),
             userRead: permissions.has("auth:user:read"), userManage: permissions.has("auth:user:manage"),
             staffManage: permissions.has("auth:platform.staff:manage"),
             elevationRequest: permissions.has(ELEVATION_REQUEST), elevationDecide: permissions.has(ELEVATION_DECIDE),
@@ -153,9 +154,9 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
     setCeiling: ({ params, payload }) =>
       Effect.gen(function*() {
         const me = yield* requireCapability("auth:org.ceiling:manage")
-        const changed = yield* db(() => asActor({ actor: `user:${me.id}`, op: "orgs.ceiling.set", userId: me.id },
+        const refused = yield* db(() => asActor({ actor: `user:${me.id}`, op: "orgs.ceiling.set", userId: me.id },
           () => setCeiling(params.orgId, payload.permissions as Record<string, string[]>, `user:${me.id}`, { userId: me.id, email: me.email })))
-        if (!changed) return yield* new Forbidden({ message:"Current ceiling capability required" })
+        if (refused) return yield* new Forbidden({ message: refused })
         const c = yield* db(() => ceiling(params.orgId))
         return { everything: c.everything, permissions: flat(c.rows) }
       }),

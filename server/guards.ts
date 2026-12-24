@@ -517,7 +517,7 @@ async function rosterGuard(ctx: Ctx, session: OrgSession) {
   const { organizationId, organizationSlug } = (ctx.query ?? {}) as Record<string, unknown>
   if (!(await Promise.all((await targetOrgs({ organizationId, organizationSlug }, session.session.activeOrganizationId, true)).map(isPlatformOrg))).some(Boolean)) return
   const member = await one<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [await platformOrgId(), session.user.id])
-  if (!member || !roleTokens(member.role).some((r) => Object.hasOwn(PLATFORM_ROLES, r))) throw forbidden("platform_org: its members are visible to platform staff only")
+  if (!member || !roleTokens(member.role).some((r) => Object.hasOwn(PLATFORM_ROLES, r))) throw forbidden("platform_org: its members are visible to instance admins only")
 }
 
 /** Native writes that change an organization, its members or its roles. Better Auth lets a custom role that holds `member:update` or

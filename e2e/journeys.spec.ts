@@ -14,9 +14,9 @@ async function openOrg(page: Page, name: string) {
   await page.getByRole("button", { name: /^Switch organization/ }).click()
   await page.getByRole("option", { name: new RegExp(`^${name}`) }).click()
 }
-/** The platform's own pages are a separate area, opened from the foot of the sidebar. */
+/** Instance settings is a separate area, opened from the foot of the sidebar. */
 async function openPlatform(page: Page, name: string) {
-  await page.getByRole("link", { name: "Platform settings", exact: true }).click()
+  await page.getByRole("link", { name: "Instance settings", exact: true }).click()
   await page.getByRole("link", { name, exact: true }).click()
 }
 /** Answer the step-up dialog with the person's next unused authenticator code. */
@@ -150,14 +150,15 @@ test("give staff access to an app in the Noovoleum organization", async ({ page,
 
   // A fresh installation allows this organization only what administers Auth: Nexus is allowed first, and nothing is lost.
   await page.getByRole("link", { name: "Roles", exact: true }).first().click()
-  await expect(button(page, "New app role")).toBeDisabled()
-  await page.getByRole("status").getByRole("link", { name: "Allowed permissions", exact: true }).click()
+  await expect(button(page, "New role")).toBeDisabled()
+  await page.getByRole("link", { name: "Apps and features", exact: true }).click()
   for (const action of ["read", "command"]) await page.getByRole("checkbox", { name: `nexus:box:${action}`, exact: true }).click()
-  await button(page, "Save ceiling").click()
-  await expect(page.getByText("Ceiling saved.", { exact: false }).first()).toBeVisible() // the toast, and its announcement to screen readers
+  await button(page, "Save").click()
+  await expect(page.getByText("Apps and features saved.", { exact: false }).first()).toBeVisible() // the toast, and its announcement to screen readers
+  await page.getByRole("link", { name: "Back to app", exact: true }).click()
   await page.getByRole("link", { name: "Roles", exact: true }).first().click()
-  await button(page, "New app role").click()
-  const create = page.getByRole("dialog", { name: "New app role" })
+  await button(page, "New role").click()
+  const create = page.getByRole("dialog", { name: "New role" })
   await create.getByLabel("Name", { exact: true }).fill("Nexus reader")
   await expect(create.getByRole("checkbox", { name: /^(auth|sso):/ })).toHaveCount(0)
   await create.getByRole("checkbox", { name: "nexus:box:read", exact: true }).click()
@@ -195,10 +196,10 @@ test("give staff access to an app in the Noovoleum organization", async ({ page,
   await nexus("0 of 2 granted")
   await page.getByRole("link", { name: "Roles", exact: true }).first().click()
   await hold(page, button(role, "Delete Nexus reader"))
-  await expect(page.getByRole("heading", { name: "No app roles yet", exact: true })).toBeVisible()
+  await expect(page.getByRole("heading", { name: "No roles yet", exact: true })).toBeVisible()
 
   await page.getByRole("link", { name: "Members", exact: true }).click()
-  await expect(button(page, `Remove ${PEOPLE.dewi.name}`)).toHaveCount(0) // platform staff are managed on their own page
+  await expect(button(page, `Remove ${PEOPLE.dewi.name}`)).toHaveCount(0) // instance admins are managed on their own page
   await hold(page, button(page, `Remove ${PEOPLE.putri.name}`))
   await expect(page.getByText(PEOPLE.putri.email, { exact: true })).toBeHidden()
   await context.close()
@@ -228,38 +229,45 @@ test("register an application", async ({ page, context }) => {
   await expect(page.getByText("https://fieldops.example/callback", { exact: true })).toBeVisible()
 })
 
-test("request an elevation, and approve it as someone else", async ({ page, browser }) => {
+test("make a user an instance admin, and approve a role asked for through the API", async ({ page, browser }) => {
   await signIn(page, PEOPLE.raisal)
-  await openPlatform(page, "Platform staff")
-  await page.getByRole("searchbox", { name: "Find a user to add as staff" }).fill("sari")
+  await openPlatform(page, "Instance admins")
+  const staff = page.getByRole("list", { name: "Instance admins" }).getByRole("listitem")
+  const sari = staff.filter({ hasText: PEOPLE.sari.email })
+  // Any user, from the list, directly.
+  await button(page, "Add instance admin").click()
   await button(page, `Add ${PEOPLE.sari.name}`).click()
   await page.getByRole("checkbox", { name: "Support", exact: true }).click()
-  await button(page, "Request approval").click()
-  await stepUp(page, `Request elevation for ${PEOPLE.sari.name}`, PEOPLE.raisal)
+  await button(page, "Save roles").click()
+  await stepUp(page, `Change instance roles for ${PEOPLE.sari.name}`, PEOPLE.raisal)
+  await expect(sari).toHaveText(`${PEOPLE.sari.name}${PEOPLE.sari.email}SupportChange roles`)
 
   // A request grants nothing by itself.
-  const staff = page.getByRole("list", { name: "Platform staff" }).getByRole("listitem")
+  const users = await (await page.request.get(`/v1/engine/users?q=${encodeURIComponent(PEOPLE.sari.email)}`)).json()
+  const code = await (await fetch(`${IDP}/totp?email=${encodeURIComponent(PEOPLE.raisal.email)}`)).text()
+  const asked = await page.request.post("/v1/engine/elevation-requests", { headers: { origin: new URL(page.url()).origin },
+    data: { user_id: users.items[0].id, roles: ["platform_auditor"], method: "totp", code } })
+  expect(asked.ok(), await asked.text()).toBe(true)
   await page.reload()
-  await expect(staff.filter({ hasText: PEOPLE.dewi.email })).toBeVisible()
-  await expect(staff.filter({ hasText: PEOPLE.sari.email })).toHaveCount(0)
+  await expect(sari).toHaveText(`${PEOPLE.sari.name}${PEOPLE.sari.email}SupportChange roles`)
 
   const context = await browser.newContext()
   const approver = await context.newPage()
   await signIn(approver, PEOPLE.dewi)
-  await openPlatform(approver, "Approvals")
-  await button(approver, `Approve elevation for ${PEOPLE.sari.name}`).click()
-  await stepUp(approver, `Approve elevation for ${PEOPLE.sari.name}`, PEOPLE.dewi)
+  await openPlatform(approver, "Instance admins")
+  await button(approver, `Approve access for ${PEOPLE.sari.name}`).click()
+  await stepUp(approver, `Approve access for ${PEOPLE.sari.name}`, PEOPLE.dewi)
   // Status, subject, roles, requester, decider: who asked and who decided are both on record.
-  const cells = approver.getByRole("region", { name: "Recent elevation history" }).getByRole("row", { name: new RegExp(PEOPLE.sari.name) }).getByRole("cell")
+  const cells = approver.getByRole("region", { name: "Recent access requests" }).getByRole("row", { name: new RegExp(PEOPLE.sari.name) }).getByRole("cell")
   await expect(cells.nth(0)).toHaveText("Approved")
-  await expect(cells.nth(2)).toHaveText("Support")
+  await expect(cells.nth(2)).toHaveText("Auditor")
   await expect(cells.nth(3)).toHaveText(PEOPLE.raisal.name)
   await expect(cells.nth(4)).toHaveText(PEOPLE.dewi.name)
   await context.close()
 
   await page.reload()
   // Exactly the role that was asked for.
-  await expect(staff.filter({ hasText: PEOPLE.sari.email })).toHaveText(`${PEOPLE.sari.name}${PEOPLE.sari.email}SupportChange roles`)
+  await expect(sari).toHaveText(`${PEOPLE.sari.name}${PEOPLE.sari.email}AuditorSupportChange roles`)
 })
 
 test("filter the audit log", async ({ page }) => {
@@ -297,14 +305,14 @@ test("add a passkey, then add a third owner with it: no approval, no code", asyn
   await expect(page.getByText("Passkeys · 1 added")).toBeVisible()
 
   await page.goto("/system/staff")
-  await page.getByRole("searchbox", { name: "Find a user to add as staff" }).fill("budi")
+  await button(page, "Add instance admin").click()
   await button(page, `Add ${PEOPLE.budi.name}`).click()
-  await page.getByRole("checkbox", { name: "Owner", exact: true }).click()
+  await page.getByRole("checkbox", { name: "Instance owner", exact: true }).click()
   await button(page, "Save roles").click()
-  const confirm = page.getByRole("dialog", { name: `Change platform roles for ${PEOPLE.budi.name}` })
+  const confirm = page.getByRole("dialog", { name: `Change instance roles for ${PEOPLE.budi.name}` })
   await button(confirm, "Use passkey").click()
   await expect(confirm).toBeHidden()
   await page.reload()
-  await expect(page.getByRole("list", { name: "Platform staff" }).getByRole("listitem").filter({ hasText: PEOPLE.budi.email })).toContainText("Owner")
+  await expect(page.getByRole("list", { name: "Instance admins" }).getByRole("listitem").filter({ hasText: PEOPLE.budi.email })).toContainText("Instance owner")
   await expect(page.getByText("3 of at most 3", { exact: true })).toBeVisible()
 })

@@ -47,7 +47,7 @@ export function Setup({ status }: { status: Awaited<ReturnType<typeof getSetup>>
       <Card className="w-full max-w-md bg-card">
         <CardHeader>
           <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">First-time setup</p>
-          <CardTitle className="text-xl">{complete ? "Platform owner created" : status ? "Create the first platform owner" : "Setup is unavailable"}</CardTitle>
+          <CardTitle className="text-xl">{complete ? "Instance owner created" : status ? "Create the first instance owner" : "Setup is unavailable"}</CardTitle>
           <CardDescription>{complete ? "Sign in with the local account you just created." : status?.invalidInvite
             ? "This setup link is invalid or expired. Ask your Auth administrator for a new one."
             : status?.inviteCheckFailed
@@ -56,7 +56,7 @@ export function Setup({ status }: { status: Awaited<ReturnType<typeof getSetup>>
             ? "Open the setup link sent to the configured email address. If you need a new link, contact your Auth administrator."
             : status?.installer
             ? `Finish setting up ${status.platform} on the private installer. Open it on the Auth host or through your Kubernetes port-forward.`
-            : status ? `Set up the first super admin for ${status.platform}. This account signs in without SSO.`
+            : status ? `Set up the first instance owner for ${status.platform}. This account signs in without SSO.`
             : "First-time setup is not available on this connection."}</CardDescription>
         </CardHeader>
         <CardContent>
@@ -102,7 +102,7 @@ export function Setup({ status }: { status: Awaited<ReturnType<typeof getSetup>>
                   <Input id="setup-confirmation" name="confirmation" type="password" autoComplete="new-password" minLength={12} maxLength={128} required />
                 </Field>
                 {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
-                <Button type="submit" disabled={busy}>{busy ? "Creating owner…" : "Create platform owner"}</Button>
+                <Button type="submit" disabled={busy}>{busy ? "Creating owner…" : "Create instance owner"}</Button>
               </FieldGroup>
             </form>
           )}

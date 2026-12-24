@@ -241,6 +241,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 return r.fulfill(json=items)
 
             page.route("**/v1/apps", permission_catalog)
+            page.route("**/v1/orgs/*/ceiling", lambda r: r.fulfill(json={"everything": False, "permissions": []}))
             page.route("**/v1/engine/apps**", engine)
 
             def dismiss_toasts():
@@ -290,7 +291,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("link", name="Nusantara Retired").get_by_text("Deleted", exact=True)).to_be_visible()
             page.get_by_role("button", name="Show deleted", exact=True).click()
             expect(page.get_by_role("link", name="Nusantara Retired")).to_have_count(0)
-            system_scope = page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Platform settings", exact=True)
+            system_scope = page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Instance settings", exact=True)
             tenant_scope = page.get_by_role("navigation", name="Breadcrumb").get_by_text("Willow Services", exact=True)
             expect(system_scope).to_be_visible()
             mode["v"] = "fail"  # the detail page's first parent-options load fails, the retry meets a stalled cursor
@@ -313,7 +314,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Retry", exact=True).click()
             expect(page.get_by_text("Could not load organizations", exact=False)).to_have_count(0)
             expect(continue_button).to_be_enabled()
-            expect(page.get_by_text("Operator view · not a member of this organization", exact=True)).to_be_visible()
+            expect(page.get_by_text("Viewing as an instance admin · not a member of this organization", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Delete organization", exact=True)).to_be_visible()
             expect(page.get_by_role("heading", name="Re-parent organization", exact=True)).to_be_visible()
             parent_select = page.get_by_label("New parent organization", exact=True)
@@ -530,14 +531,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             authority["mfaEnabled"] = True  # the operator just completed authenticator enrolment above
             page.goto(origin + "/applications")
             expect(page.get_by_role("heading", name="Applications", exact=True)).to_be_visible()
-            expect(page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Platform settings", exact=True)).to_be_visible()
+            expect(page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Instance settings", exact=True)).to_be_visible()
             partner = page.get_by_role("link", name="Partner Portal", exact=True)
             expect(partner).to_be_visible()
             expect(page.get_by_text("Disabled", exact=True)).to_have_count(1)
             expect(page.get_by_text("Registry error", exact=True)).to_have_count(1)
             expect(page.get_by_text("Registry stale", exact=True)).to_have_count(1)
             page.get_by_role("button", name="Account menu", exact=True).click()
-            expect(page.get_by_role("menu").get_by_text("Platform owner", exact=True)).to_be_visible()
+            expect(page.get_by_role("menu").get_by_text("Instance owner", exact=True)).to_be_visible()
             page.keyboard.press("Escape")
             expect(page.get_by_role("menu")).to_have_count(0)
             shot("applications")
@@ -657,7 +658,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route(detail_url, hold_detail)
             with page.expect_request(detail_url):
                 page.evaluate(reconnect)
-            assert len(held_reads) == 1, "Reconnect must start an independent detail read before rotation"
+            # The request event can come before the route handler has recorded it.
+            for _ in range(50):
+                if held_reads:
+                    break
+                page.wait_for_timeout(100)
+            assert len(held_reads) == 1, f"Reconnect must start one independent detail read before rotation, not {len(held_reads)}"
             hold(credentials.get_by_role("button", name="Confirm", exact=True))
             rotate_step_up = page.get_by_role("dialog", name="Rotate the secret for Partner Portal")
             expect(rotate_step_up).to_be_visible()
@@ -901,7 +907,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             registration_url = page.url
             page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Applications", exact=True).click()
             expect(page).to_have_url(registration_url)
-            expect(page.get_by_text("Wait for registration to finish so you can copy the client secret.")).to_be_visible()
+            expect(page.locator("[data-slot=toast-title]").get_by_text("Wait for registration to finish so you can copy the client secret.")).to_be_visible()
             assert page.evaluate("!window.dispatchEvent(new Event('beforeunload', { cancelable: true }))")
             register_probes.pop().fulfill(status=403, json={"code": "step_up_required"})
             register_step_up = page.get_by_role("dialog", name="Register sample-oauth")
@@ -929,9 +935,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Your organization role: Admin", exact=True)).to_be_visible()
             shot("members")
             page.keyboard.press("Control+k")
-            page.get_by_placeholder("Jump to an organisation or page…").fill("Allowed permissions")
-            page.get_by_role("option", name="Allowed permissions", exact=True).click()
-            expect(page).to_have_url(origin + "/orgs/cedar/ceiling")
+            page.get_by_placeholder("Jump to an organisation or page…").fill("Roles")
+            page.get_by_role("group", name="Cedar Logistics").get_by_role("option", name="Roles", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/cedar/roles")
             page.goto(origin + "/system/settings")
             expect(page.get_by_role("heading", name="Security policy", exact=True)).to_be_visible()
             # The issuer row is visible in this viewport's layout only: configured + effective, not the hidden layout's copies.
@@ -995,7 +1001,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/applications")
             expect(partner).to_be_visible()
             expect(page.get_by_role("link", name="Register application", exact=True)).to_have_count(0)
-            expect(page.get_by_text("Platform owner", exact=True)).to_have_count(0)
+            expect(page.get_by_text("Instance owner", exact=True)).to_have_count(0)
             shot("applications-viewer")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("https://api.partner-portal.noovoleum.example", exact=True)).to_be_visible()

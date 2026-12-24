@@ -40,7 +40,7 @@ function Facts() {
     .onInitial(() => <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} className="h-32" aria-label="Loading overview" />)}</div>)
     .onError((e) => (
       <div role="alert" className="flex items-center gap-3 text-sm">
-        Could not load the platform overview. <Button variant="outline" onClick={refresh}>Retry</Button>
+        Could not load the overview. <Button variant="outline" onClick={refresh}>Retry</Button>
         <span className="text-muted-foreground">{e.message}</span>
       </div>
     ))
@@ -65,7 +65,7 @@ function Facts() {
 export function OverviewSection() {
   const refresh = useAtomRefresh(overviewAtom)
   return <section className="space-y-3">
-    <SectionHeader title="Platform overview" description="Counts, sessions and signing keys across the system, with each value's source and last check."
+    <SectionHeader title="Overview" description="Counts, sessions and signing keys across the system, with each value's source and last check."
       actions={<Button variant="outline" onClick={refresh}>Refresh</Button>} />
     <Facts />
   </section>

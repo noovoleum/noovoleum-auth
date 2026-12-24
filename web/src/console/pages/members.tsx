@@ -16,7 +16,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { toast } from "@/components/ui/toast"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { BUILTIN, fromMap, meAtom } from "../data"
-import { ApiError, appRolesQuery, changeMemberRoles, json, membersSource, orgMembersQuery, orgRolesQuery, path, rolesSource, useRefreshAccess, type AppRole, type OrgMember, type OrgRole } from "../directory-data"
+import { ApiError, appRolesQuery, changeMemberRoles, json, membersSource, orgMembersQuery, orgRole, orgRolesQuery, path, rolesSource, useRefreshAccess, type AppRole, type OrgMember, type OrgRole } from "../directory-data"
 import { AssignPicker, type PickItem } from "../components/assign-picker"
 import { QueryState } from "../components/query-state"
 import { ConfirmButton } from "../confirm"
@@ -30,8 +30,8 @@ const memberName = (m: OrgMember) => m.user.name || m.user.email || "Unnamed use
 
 // Tenant roles only. Platform roles are never offered here (CONTRACT §3.6).
 const BUILTIN_ROLE_DESCRIPTIONS: Record<string, string> = {
-  owner: "Full organization access up to the permission ceiling",
-  admin: "Manages members, roles and invitations; all app permissions within the ceiling",
+  owner: "Full control of this organization, with every app it has",
+  admin: "Manages members, roles and invitations, and can use every app it has",
   member: "Organization member; no app permissions on its own",
 }
 
@@ -100,7 +100,7 @@ function AddMemberDialog({ orgId, roles, roleCounts, checking, close, added }: {
   return <DialogContent className="sm:max-w-md">
     <DialogHeader>
       <DialogTitle>Add member</DialogTitle>
-      <DialogDescription>Add someone who already has a user account. {roles ? "Their organization role applies at their next token refresh." : "They can’t open any app until you give them an app role."}</DialogDescription>
+      <DialogDescription>Add someone who already has a user account. {roles ? "Their organization role applies at their next token refresh." : "They can’t open any app until you give them a role."}</DialogDescription>
     </DialogHeader>
     <form className="grid gap-4" onSubmit={submit}>
       <Field>
@@ -127,15 +127,13 @@ function AddMemberDialog({ orgId, roles, roleCounts, checking, close, added }: {
   </DialogContent>
 }
 
-const STAFF_LABEL: Record<string, string> = { platform_owner: "Owner", platform_admin: "Admin", platform_security: "Security", platform_auditor: "Auditor", platform_support: "Support", platform_developer: "Developer" }
-
-/** What someone holds. In the platform organization that is Auth roles, given on Platform staff, and app roles. `member` is
+/** What someone holds in this organization: never what they administer in Auth, which Instance admins shows. `member` is
  *  membership itself, so it is named only when there is nothing else. */
 function RoleBadges({ member, appRoles, pinned }: { member: OrgMember; appRoles: readonly AppRole[]; pinned: boolean }) {
-  const held = tokens(member.role).filter((r) => r !== "member"), apps = appRoles.filter((r) => r.members.includes(member.id))
+  const held = tokens(orgRole(member.role)).filter((r) => r && r !== "member"), apps = appRoles.filter((r) => r.members.includes(member.id))
   if (!held.length && !apps.length) return <span className="text-sm text-muted-foreground">{pinned ? "No roles" : "member"}</span>
   return <ul aria-label={`Roles of ${memberName(member)}`} className="flex flex-wrap gap-1">
-    {held.map((r) => <li key={r} className="min-w-0"><Badge variant="outline" className="max-w-full" title={r}><span className="truncate">{pinned && Object.hasOwn(STAFF_LABEL, r) ? `Auth ${STAFF_LABEL[r]}` : r}</span></Badge></li>)}
+    {held.map((r) => <li key={r} className="min-w-0"><Badge variant="outline" className="max-w-full" title={r}><span className="truncate">{r}</span></Badge></li>)}
     {apps.map((r) => <li key={r.id} className="min-w-0"><Badge variant="secondary" className="max-w-full" title={r.name}><span className="truncate">{r.name}</span></Badge></li>)}
   </ul>
 }
@@ -256,15 +254,14 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
       {!member ? <EmptyState icon={Users} title="This person isn’t in the list" description={query.data?.more ? "Only the first 100 members can be opened here." : "They may have been removed from this organization."} />
         : !rights(member).canSetRole ? <EmptyState icon={Users} title="You can’t change this person’s roles" description={member.user.id === me.user.id ? "Another administrator has to change your own roles." : "Your access doesn’t include it."} />
         : <section className="grid max-w-3xl grid-cols-1 gap-3" aria-label="Roles">
-            <SectionHeader title={pinned ? "App roles" : "Roles"} description={pinned
+            <SectionHeader title="Roles" description={pinned
               ? "Each one opens an app or a part of it. They never give access to run Auth."
               : "As many as they need. Changes apply at their next token refresh, within 5 minutes."} />
-            {pinned && isStaff(member.role) && <p className="text-sm text-muted-foreground">Auth roles: {tokens(member.role).filter((r) => Object.hasOwn(STAFF_LABEL, r)).map((r) => STAFF_LABEL[r]).join(", ")}. These are changed on <Link className="underline underline-offset-4" to="/system/staff">Platform staff</Link>.</p>}
             {!pinned && custom.isError && <p role="alert" className="text-sm text-destructive">Could not load this organization’s custom roles, so only built-in roles are offered. {custom.error.message}</p>}
             {!pinned && rolesSource(me, orgId) === undefined && <p className="text-sm text-muted-foreground">Your access doesn’t include this organization’s custom roles, so only built-in roles are offered.</p>}
-            <QueryState pending={list.isLoading} pendingLabel="Loading roles" error={pinned ? appRoles.error : null} errorTitle="Could not load the app roles" onRetry={() => void list.refetch()} retrying={list.isFetching}>
+            <QueryState pending={list.isLoading} pendingLabel="Loading roles" error={pinned ? appRoles.error : null} errorTitle="Could not load the roles" onRetry={() => void list.refetch()} retrying={list.isFetching}>
               {items.length === 0
-                ? <EmptyState icon={KeyRound} title="No app roles yet" description="Create one first, for example “Warden user”." action={<Button asChild><Link to="/orgs/$orgId/roles" params={{ orgId }}>Go to Roles</Link></Button>} />
+                ? <EmptyState icon={KeyRound} title="No roles yet" description="Create one first, for example “Warden user”." action={<Button asChild><Link to="/orgs/$orgId/roles" params={{ orgId }}>Go to Roles</Link></Button>} />
                 : <AssignPicker noun={{ one: "role", many: "roles" }} items={items} held={held} disabled={checking}
                     save={async (add, remove) => {
                       await changeMemberRoles(orgId, memberId, add, remove)
@@ -292,7 +289,7 @@ export function Members({ orgId }: { orgId: string }) {
   const roleCounts = customRoleCounts(roles.data ?? [])
   const roleNames = [...new Set([...(isOwner(myRole) ? ["owner"] : []), "admin", "member", ...(roles.data ?? []).map((r) => r.role)])]
   const showSince = members.some((m) => m.createdAt)
-  const held = (m: OrgMember) => `${memberName(m)} ${m.user.email ?? ""} ${m.role} ${(appRoles.data ?? []).filter((r) => r.members.includes(m.id)).map((r) => r.name).join(" ")}`.toLowerCase()
+  const held = (m: OrgMember) => `${memberName(m)} ${m.user.email ?? ""} ${orgRole(m.role)} ${(appRoles.data ?? []).filter((r) => r.members.includes(m.id)).map((r) => r.name).join(" ")}`.toLowerCase()
   const words = search.toLowerCase().split(/\s+/).filter(Boolean)
   const found = members.filter((m) => words.every((w) => held(m).includes(w)))
   const addButton = <Button disabled={checking} onClick={() => setAddOpen(true)}><Plus aria-hidden />Add member</Button>
@@ -305,12 +302,12 @@ export function Members({ orgId }: { orgId: string }) {
         </Dialog>
       )}
       {myRole && !pinned && <p className="text-sm text-muted-foreground">Your organization role: <span className="capitalize">{myRole.split(",").map((role) => role.replaceAll("_", " ")).map((role) => role.charAt(0).toUpperCase() + role.slice(1)).join(", ")}</span></p>}
-      {pinned && canEdit && <p className="text-sm text-muted-foreground">Add staff here, then give them app roles with Edit roles. Auth administrators are managed under <Link className="underline underline-offset-4" to="/system/staff">Platform staff</Link>.</p>}
+      {pinned && canEdit && <p className="text-sm text-muted-foreground">Add people here, then give them roles with Edit roles. Who runs Auth is set under <Link className="underline underline-offset-4" to="/system/staff">Instance admins</Link>.</p>}
       {mayEdit && active === false && <p role="status" className="text-sm text-muted-foreground">This organization is not active, so its members can’t be changed.</p>}
       {canAdd && !pinned && !rolesReadable && <p className="text-sm text-muted-foreground">Your access doesn’t include this organization’s custom roles, so only built-in roles are offered.</p>}
       {!readable ? <EmptyState icon={Users} title="You can’t see this organization’s members" description={canAdd
         ? "Your access lets you add someone while the organization is active, but not read its member list or status."
-        : pinned ? "In this organization the member list is for platform staff." : "The member list is for the organization’s members and for platform staff who can read organizations."} />
+        : pinned ? "In this organization the member list is for instance admins." : "The member list is for the organization’s members and for instance admins who can read organizations."} />
       : <QueryState pending={query.isPending} pendingLabel="Loading members" error={query.error} errorTitle="Could not load members"
         onRetry={() => void query.refetch()} retrying={query.isFetching}>
         {roles.isError && <p role="alert" className="text-sm text-destructive">Could not load this organization’s custom roles, so only built-in roles are offered. {roles.error.message}</p>}
@@ -322,13 +319,13 @@ export function Members({ orgId }: { orgId: string }) {
             action={canEdit
               ? addButton
               : pinned && me.platformRead
-                ? <Button asChild variant="outline"><Link to="/system/staff">{me.staffManage === true ? "Manage platform staff" : "View platform staff"}</Link></Button>
+                ? <Button asChild variant="outline"><Link to="/system/staff">{me.staffManage === true ? "Manage instance admins" : "View instance admins"}</Link></Button>
                 : undefined}
           />
         ) : (
           <>
           {members.length > 8 && <Input type="search" aria-label="Search members" placeholder="Search name, email or role" value={search} onChange={(e) => setSearch(e.target.value)} className="sm:max-w-xs" />}
-          {appRoles.isError && <p role="alert" className="text-sm text-destructive">Could not load the app roles people hold. {appRoles.error.message}</p>}
+          {appRoles.isError && <p role="alert" className="text-sm text-destructive">Could not load the roles people hold. {appRoles.error.message}</p>}
           {found.length === 0 ? <p role="status" className="text-sm text-muted-foreground">No members match.</p> : <Card className="overflow-hidden py-0">
             <Table className="table-fixed">
               <TableHeader>

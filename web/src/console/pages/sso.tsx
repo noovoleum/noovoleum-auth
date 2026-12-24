@@ -41,7 +41,7 @@ type Refused = Error & { code?: string }
 const REFUSALS: Record<string, string> = {
   invalid_domain: "Enter the email domain as a bare name such as example.com, with no @, path or spaces.",
   provider_id_reserved: "That provider ID is reserved for another sign-in method. Choose a different one.",
-  domain_unclaimable: "That domain belongs to the platform’s own staff sign-in, so an organization can’t claim it.",
+  domain_unclaimable: "That domain belongs to Noovoleum’s own staff sign-in, so an organization can’t claim it.",
   conflict: "This organization already has a connection, or that provider ID or domain is already in use.",
   discovery_failed: "We couldn’t fetch the discovery URL. Check the address and that the identity provider is reachable.",
   discovery_incomplete: "The discovery document is missing endpoints we need (authorization, token or signing keys). Use the identity provider’s OpenID Connect discovery URL.",
