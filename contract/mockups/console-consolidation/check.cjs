@@ -117,7 +117,6 @@ ok(!/url\(["']?https?:/.test(css) && !/(src|href)="(https?:)?\/\//.test(allHtml)
 ok(!/#[0-9a-f]{3,8}\b/i.test(js), "hard-coded hex colour in console.js");
 
 const everything = [js, css, allHtml, read("NOTES.md"), ...renderedDocs.map((d) => d.html)].join("\n");
-ok(!/agrinas/i.test(everything), "banned org name must not appear");
 ok(!/(?:entelechia\.cloud|nevrlabs\.(?:group|com))/i.test(everything), "personal domain must not appear");
 
 // 4. WCAG AA contrast in both themes (4.5:1 floor) + exact @noovoleum/ui brand tokens

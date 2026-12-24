@@ -26,13 +26,13 @@ import { cn } from "@/lib/utils"
 import { Initials, Kbd, Page, Panel, Spec } from "./shared"
 
 // Atom pages for the primitives vendored in this batch + the command menu.
-// Fixtures are local so the org voice (Noovoleum / Nusantara / Bangchak) is explicit.
+// Fixtures are local so the org voice (Noovoleum / Nusantara / Brantika) is explicit.
 
 const PEOPLE = [
   { id: "usr_01", name: "Ari Pratama", email: "ari@staff.example", role: "owner", org: "Noovoleum", mfa: true, seen: "2 min ago" },
   { id: "usr_02", name: "Dina Kurnia", email: "dina@staff.example", role: "admin", org: "Noovoleum", mfa: true, seen: "1 h ago" },
   { id: "usr_03", name: "Budi Santoso", email: "budi@nusantara.test", role: "operator", org: "Nusantara", mfa: false, seen: "yesterday" },
-  { id: "usr_04", name: "Sari Wulandari", email: "sari@bangchak.test", role: "viewer", org: "Bangchak", mfa: true, seen: "3 d ago" },
+  { id: "usr_04", name: "Sari Wulandari", email: "sari@brantika.test", role: "viewer", org: "Brantika", mfa: true, seen: "3 d ago" },
 ]
 
 const FLEET = [
@@ -40,8 +40,8 @@ const FLEET = [
   { id: "SW-JK-00419", name: "Cilandak Town Square", org: "Noovoleum", status: "Near full", fill: 96 },
   { id: "SW-BD-00118", name: "Dago Atas", org: "Nusantara", status: "Online", fill: 41 },
   { id: "SW-SB-00731", name: "Rungkut Industri", org: "Nusantara", status: "Maintenance", fill: 0 },
-  { id: "SW-BK-00207", name: "Summarecon Bekasi", org: "Bangchak", status: "Error", fill: 12 },
-  { id: "SW-TG-00064", name: "BSD Green Office", org: "Bangchak", status: "Offline", fill: 67 },
+  { id: "SW-BK-00207", name: "Summarecon Bekasi", org: "Brantika", status: "Error", fill: 12 },
+  { id: "SW-TG-00064", name: "BSD Green Office", org: "Brantika", status: "Offline", fill: 67 },
 ]
 
 const STATUS_DOT: Record<string, string> = {
@@ -124,7 +124,7 @@ export function TextareaPage() {
           <div className="space-y-3">
             <Specimen label="min-h-12 · inline edit"><Textarea className="min-h-12 text-xs md:text-xs" placeholder="Short reason…" aria-label="Small" /></Specimen>
             <Specimen label="min-h-16 · default"><Textarea placeholder="Describe the pickup issue for Devi…" aria-label="Default" /></Specimen>
-            <Specimen label="min-h-28 · long-form"><Textarea className="min-h-28" placeholder="Incident write-up for SW-BK-00207 (Bangchak)…" aria-label="Large" /></Specimen>
+            <Specimen label="min-h-28 · long-form"><Textarea className="min-h-28" placeholder="Incident write-up for SW-BK-00207 (Brantika)…" aria-label="Large" /></Specimen>
           </div>
         </Spec>
 
@@ -144,7 +144,7 @@ export function TextareaPage() {
           <Field data-invalid={reasonErr || undefined}>
             <FieldLabel htmlFor="ta-reason">Suspension reason</FieldLabel>
             <Textarea id="ta-reason" value={reason} onChange={(e) => setReason(e.target.value)} aria-invalid={reasonErr}
-              placeholder="Why is Sari's Bangchak access suspended?" className="max-h-32" />
+              placeholder="Why is Sari's Brantika access suspended?" className="max-h-32" />
             <div className="flex items-start justify-between gap-3">
               {reasonErr
                 ? <FieldError>{20 - reason.trim().length} more characters needed.</FieldError>
@@ -183,7 +183,7 @@ export function TextareaPage() {
 
 const ROTATIONS = [
   { v: "30", t: "30 days", d: "Strict — Raisal's default for Noovoleum", tag: "recommended" },
-  { v: "90", t: "90 days", d: "Partner orgs (Nusantara, Bangchak)" },
+  { v: "90", t: "90 days", d: "Partner orgs (Nusantara, Brantika)" },
   { v: "180", t: "180 days", d: "Legacy tablets only" },
   { v: "never", t: "Never", d: "Blocked by policy", disabled: true },
 ] as const
@@ -438,7 +438,7 @@ export function HoverCardPage() {
       <div className="grid gap-6 lg:grid-cols-2">
         <Spec level="atom" title="Inline mentions in prose">
           <Panel className="text-sm leading-7">
-            <Mention p={PEOPLE[1]!} /> scheduled the pickup, <Mention p={PEOPLE[2]!} /> runs the Nusantara crew, and <Mention p={PEOPLE[3]!} side="top" /> (Bangchak) only has viewer access. Escalations go to <Mention p={PEOPLE[0]!} side="right" />.
+            <Mention p={PEOPLE[1]!} /> scheduled the pickup, <Mention p={PEOPLE[2]!} /> runs the Nusantara crew, and <Mention p={PEOPLE[3]!} side="top" /> (Brantika) only has viewer access. Escalations go to <Mention p={PEOPLE[0]!} side="right" />.
           </Panel>
         </Spec>
 
@@ -515,7 +515,7 @@ function useTicker(running: boolean, step: number, ms: number, onDone?: () => vo
 const UPLOADS = [
   { name: "noovoleum-members.csv", size: "84 KB", step: 9 },
   { name: "SW-JK-00419-gauge.jpg", size: "2.1 MB", step: 4 },
-  { name: "bangchak-stations.xlsx", size: "640 KB", step: 6 },
+  { name: "brantika-stations.xlsx", size: "640 KB", step: 6 },
 ]
 
 function UploadRow({ f, running }: { f: (typeof UPLOADS)[number]; running: boolean }) {
@@ -575,7 +575,7 @@ export function ProgressPage() {
         <Spec level="atom" title="Controlled — start / pause / reset">
           <div className="space-y-2">
             <div className="flex justify-between text-xs">
-              <span className="flex items-center gap-1.5"><Fuel className="size-3.5" /> Syncing SW-BK-00207 telemetry (Bangchak)</span>
+              <span className="flex items-center gap-1.5"><Fuel className="size-3.5" /> Syncing SW-BK-00207 telemetry (Brantika)</span>
               <span className="tabular-nums text-muted-foreground">{v}%{v >= 100 && " · done"}</span>
             </div>
             <Progress value={v} aria-label="Telemetry sync" />
@@ -610,7 +610,7 @@ export function ProgressPage() {
           </div>
         </Spec>
 
-        <Spec level="atom" title="Stepped — onboarding Bangchak">
+        <Spec level="atom" title="Stepped — onboarding Brantika">
           <div className="space-y-3">
             <div className="flex justify-between text-xs"><span className="font-medium">Step {step} of {steps.length} · {steps[step - 1]}</span><span className="tabular-nums text-muted-foreground">{Math.round((step / steps.length) * 100)}%</span></div>
             <Progress value={(step / steps.length) * 100} />
