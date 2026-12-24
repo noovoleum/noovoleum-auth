@@ -106,6 +106,11 @@ def check_workflows(ci, dev, prod):
     assert 'id-token: write' in dev
     assert 'ACTIONS_ID_TOKEN_REQUEST_TOKEN' in prod and 'ACTIONS_ID_TOKEN_REQUEST_URL' in prod
     assert 'aws sts assume-role-with-web-identity' in prod
+    # AWS keys handed to later steps are masked first, or every release prints them. Production keeps them in one step.
+    mask = """          jq -er '.Credentials | .AccessKeyId, .SecretAccessKey, .SessionToken | "::add-mask::\\(.)"' <<<"$CREDS"\n"""
+    assumed = dev.split('aws sts assume-role-with-web-identity')[1:]
+    assert len(assumed) == 2 and all(mask in s and s.index(mask) < s.index('>> "$GITHUB_ENV"') for s in assumed)
+    assert 'GITHUB_ENV' not in prod and 'GITHUB_OUTPUT' not in prod
     assert 'branches: [main]' in dev
     assert 'branches: [main]' not in ci and '  workflow_dispatch:' in ci  # manual re-fire for stalled pull_request delivery (2026-12-17 incident)
     assert '  workflow_dispatch:' in prod and 'branches:' not in prod
@@ -172,6 +177,9 @@ def main():
     reject(check_workflows, ci.replace('            runner: blacksmith-4vcpu-ubuntu-2404-arm\n', '            runner: blacksmith-4vcpu-ubuntu-2404-arm\n          - arch: amd64\n            runner: ubuntu-24.04\n', 1), dev, prod)
     reject(check_workflows, ci, dev.replace("github.ref == 'refs/heads/main'", 'true'), prod)
     reject(check_workflows, ci, dev, prod.replace("vars.AUTH_PROD_ENABLED == 'true'", 'true'))
+    for job in ('publish', 'sync-nonprod'):  # either job alone would leak
+        head, tail = dev.split(f'\n  {job}:\n', 1)
+        reject(check_workflows, ci, f'{head}\n  {job}:\n' + re.sub(r'(?m)^.*::add-mask::.*\n', '', tail, count=1), prod)
     reject(check_workflows, ci.replace('  pull_request:\n', '  pull_request:\n  "push":\n', 1), dev, prod)
     reject(check_workflows, ci.replace('  pull_request:\n', '  pull_request:\n  push: {}\n', 1), dev, prod)
     reject(check_workflows, ci.replace('  hygiene:\n', '  "Deploy": # x\n    runs-on: ubuntu-latest\n  hygiene:\n', 1), dev, prod)
