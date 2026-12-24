@@ -1,11 +1,15 @@
 // SSO self-serve connections (contract/designs/sso-self-serve.md §2–§5): pure helpers for the engine's
 // /v1/engine/sso/connections routes. The route bodies live in engine.ts's dispatcher so capability, step-up,
 // the connection lock and the audit row stay in one visible order with every other engine action.
-import { lookup, resolveTxt } from "node:dns/promises"
+import { AsyncLocalStorage } from "node:async_hooks"
+import { Resolver, lookup, resolveTxt } from "node:dns/promises"
+import { isIP } from "node:net"
 import { X509Certificate, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { domainToASCII } from "node:url"
-import { createRemoteJWKSet, decodeJwt } from "jose"
+import { createRemoteJWKSet, customFetch, decodeJwt } from "jose"
+import { Agent, fetch as undiciFetch } from "undici"
 import { verifyProviderIdToken } from "@better-auth/core/oauth2"
+import { isLoopbackHost, isPublicRoutableHost } from "@better-auth/core/utils/host"
 import { DEFAULT_MAX_SAML_METADATA_SIZE, deriveSAMLServiceProviderPolicy, validateSAMLTimestamp, type SAMLConfig } from "@better-auth/sso"
 import * as samlifyNs from "samlify"
 import { DOMParser } from "@xmldom/xmldom"
@@ -57,42 +61,45 @@ export const RESERVED_PROVIDER_IDS = (configured: string[]) => [
   "credential", "passkey", "google", "microsoft", "authentik", "zitadel", ...configured,
 ]
 
-/** Runtime egress guard: resolved metadata/discovery targets must be globally routable. Loopback stays usable outside
- *  production for the local stub IdP (same rule as entryPointUrl's http allowance). */
-export function isPrivateIp(addr: string): boolean {
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(addr)
-  if (v4) {
-    const a = Number(v4[1]), b = Number(v4[2])
-    return a === 10 || a === 127 || a === 0 || (a === 100 && b >= 64 && b <= 127)
-      || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)
-  }
-  const low = addr.toLowerCase()
-  if (low === "::" || low === "::1") return true
-  const mapped = /^(?:::ffff:|::)(?:(\d+\.\d+\.\d+\.\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(low)
-  if (mapped) {
-    if (mapped[1]) return isPrivateIp(mapped[1])
-    const hi = parseInt(mapped[2]!, 16), lo = parseInt(mapped[3]!, 16)
-    return isPrivateIp(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`)
-  }
-  const first = /^([0-9a-f]{1,4}):/.exec(low)
-  if (!first) return false
-  const n = parseInt(first[1]!, 16)
-  return (n & 0xfe00) === 0xfc00 || (n & 0xffc0) === 0xfe80
-}
+/** Loopback targets are for a local stub IdP, so only a server that is itself on a loopback name may use them. Told from
+ *  our own address, not NODE_ENV: `bun build` replaces that with a constant, which left loopback open in every image. */
+const localServer = /^(localhost|.+\.localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(origin).hostname)
 const isLoopbackIp = (addr: string) => addr.startsWith("127.") || addr === "::1"
-/** Resolve once and refuse non-global addresses before a server-side fetch. ponytail: resolve-then-refuse, not
- *  address-pinned; a DNS rebind between lookup and connect is out of scope. */
-async function fetchTargetAllowed(raw: string): Promise<"ok" | "blocked" | "unresolved"> {
-  let host: string
-  try { host = new URL(raw).hostname.replace(/^\[|\]$/g, "").split("%")[0]! } catch { return "blocked" }
-  let addresses: { address: string }[]
-  try { addresses = await lookup(host, { all: true }) } catch { return "unresolved" }
-  if (!addresses.length) return "unresolved"
-  const loopback = process.env.NODE_ENV !== "production"
-  for (const { address } of addresses)
-    if (!(isLoopbackIp(address) ? loopback : !isPrivateIp(address))) return "blocked"
-  return "ok"
+/** What the address itself says, before any lookup: safe to tell the administrator who typed it. */
+const publicName = (url: string) => { const host = new URL(url).hostname; return isPublicRoutableHost(host) || localServer && isLoopbackHost(host) }
+/** The addresses of a host, or none when this server may not connect to one of them. A name is asked from DNS directly, for at most
+ *  five seconds: `lookup` runs on Node's few shared threads, where one organization's silent DNS would have another's name refused.
+ *  The plugin's own check when a sign-in starts still uses `lookup`, so there a silent DNS can delay others. */
+async function allowedAddresses(host: string): Promise<{ address: string; family: number }[]> {
+  let found: { address: string; family: number }[]
+  if (isIP(host) || isLoopbackHost(host)) found = await lookup(host, { all: true }).catch(() => [])
+  else {
+    // Short enough to ask again within the five seconds, or to ask a second name server, when an answer is lost.
+    const dns = new Resolver({ timeout: 1_000, tries: 2 }), stop = setTimeout(() => dns.cancel(), 5_000)
+    const [v4, v6] = await Promise.all([dns.resolve4(host).catch(() => []), dns.resolve6(host).catch(() => [])])
+    clearTimeout(stop)
+    found = [...v4.map((address) => ({ address, family: 4 })), ...v6.map((address) => ({ address, family: 6 }))]
+  }
+  return found.every(({ address }) => isLoopbackIp(address) ? localServer : isPublicRoutableHost(address)) ? found : []
 }
+/** Whether this server may call an address that an organization's administrator, or their identity provider, gave us. A name
+ *  that does not resolve, one that takes over five seconds and one that resolves inside our network get the same answer. */
+async function mayContact(url: unknown): Promise<boolean> {
+  if (!entryPointUrl(url) || !publicName(url)) return false
+  return (await allowedAddresses(new URL(url).hostname.replace(/^\[|\]$/g, ""))).length > 0
+}
+/** Connections for `providerFetch`. The socket gets only addresses that passed the check in this same lookup, so a name that
+ *  changes after `mayContact` is refused before anything is sent. A literal IP address has no lookup: `mayContact` alone refuses it.
+ *  No TLS session is kept, so what one server handed out is never sent to another. */
+const checked = new Agent({
+  allowH2: false, maxCachedSessions: 0,
+  connect: {
+    lookup: (host, options, done) => void allowedAddresses(host).then((found) =>
+      !found[0] ? done(new Error("address refused"), "", 0) : options.all ? done(null, found) : done(null, found[0].address, found[0].family)),
+  },
+})
+const mayContactAll = async (urls: unknown[]) => (await Promise.all(urls.map(mayContact))).every(Boolean)
+const PROVIDER_JSON_MAX = 1024 * 1024
 /** Read a body stream up to `limit` bytes, cancelling it as soon as the next chunk would exceed the cap. */
 async function readCapped(stream: ReadableStream<Uint8Array> | null, limit: number):
   Promise<{ ok: true; text: string } | { ok: false; reason: "too_large" | "read_error" }> {
@@ -114,6 +121,59 @@ async function readCapped(stream: ReadableStream<Uint8Array> | null, limit: numb
   }
   return { ok: true, text: Buffer.concat(chunks).toString("utf8") }
 }
+const nodeFetch = globalThis.fetch
+/** Every request this server makes for a connection: a checked address, no redirect followed, ten seconds, `max` bytes. It never
+ *  throws: refused, unreachable and too slow are all a 502, so the caller cannot tell them apart; too large is a 413. */
+export async function providerFetch(input: unknown, init: RequestInit = {}, max = PROVIDER_JSON_MAX): Promise<Response> {
+  const failed = (status = 502) => new Response(null, { status })
+  try {
+    const url = String(input)
+    const signal = AbortSignal.any([AbortSignal.timeout(10_000), ...(init.signal ? [init.signal] : [])])
+    if (!await mayContact(url)) return failed()
+    // undici's own fetch: the one in Node is another version and does not take this Agent.
+    const res = await undiciFetch(url, { ...init as object, redirect: "manual", signal, dispatcher: checked })
+    const read = await readCapped(res.body as ReadableStream<Uint8Array> | null, max)
+    return read.ok ? new Response(read.text || null, { status: res.status, headers: [...res.headers] }) : failed(read.reason === "too_large" ? 413 : 502)
+  } catch { return failed() }
+}
+
+// The SSO plugin makes its own requests at sign-in and has no option for how. It uses the global fetch, so inside its two
+// routes that is the guarded one; everywhere else it is Node's.
+const connectionScope = new AsyncLocalStorage<true>()
+globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) =>
+  connectionScope.getStore() ? providerFetch(input, init) : nodeFetch(input, init)) as typeof fetch
+export const CONNECTION_SIGN_IN = /^\/api\/auth\/(sign-in\/sso\/?|sso\/callback(\/.*)?)$/
+/** Run the plugin's sign-in or callback. A callback with a code for a connection that is not `usable` stops here; without a code,
+ *  or with the provider's own refusal, the plugin contacts nobody and returns it to where the sign-in began. The plugin's refusals
+ *  name the host and the address it resolved to, so a redirect keeps only the code. */
+export async function connectionSignIn(url: URL, run: () => Promise<Response>): Promise<Response> {
+  const { code, error } = Object.fromEntries(url.searchParams) // a repeated parameter is a 400 in the plugin
+  if (!url.pathname.includes("/sign-in/") && code && !error && !await usable(url.pathname.split("/sso/callback/")[1]))
+    return new Response(null, { status: 302, headers: { location: `${origin}/sign-in?error=invalid_provider`, "cache-control": "no-store" } })
+  const res = await connectionScope.run(true, run)
+  const to = res.headers.get("location")
+  if (to) {
+    const headers = new Headers(res.headers)
+    headers.set("location", to.replace(/&error_description=[^&#]*/g, "").replace(/([?&]error=)discovery_failed\b/, "$1invalid_provider"))
+    return new Response(null, { status: res.status, headers })
+  }
+  const body = await res.clone().json().catch(() => null) as { url?: unknown; code?: unknown } | null
+  // The plugin always sets an OIDC redirect_uri to our callback. A SAML address can carry one of its own, and we contact nobody for it.
+  const back = res.ok && typeof body?.url === "string" ? new URL(body.url).searchParams.get("redirect_uri")?.split("/sso/callback/")[1] : undefined
+  const refused = res.ok ? back !== undefined && !await usable(back)
+    : /^(discovery_|oidc_endpoint_|issuer_mismatch|unsupported_token_)/.test(String(body?.code))
+  return refused ? Response.json({ code: "sso_unavailable", message: "Your organization’s sign-in can’t be used right now. Sign in another way, or tell your administrator." },
+    { status: 400, headers: { "cache-control": "no-store" } }) : res
+}
+/** Whether an OIDC connection is verified and every address this server calls for it may be called now. Past this the plugin
+ *  tells a name inside our network from one that does not exist, by its code and by whether it asks for a token. How long a
+ *  refused start of sign-in takes still differs a little between the two. */
+async function usable(providerId: string | undefined): Promise<boolean> {
+  const row = (await pool.query<{ oidcConfig: string | null }>(`select "oidcConfig" from "ssoProvider" where "providerId"=$1 and "domainVerified" is true`, [providerId])).rows[0]
+  const cfg = JSON.parse(row?.oidcConfig ?? "{}") as Partial<CompleteOidcConfig>
+  return mayContactAll([cfg.tokenEndpoint, cfg.jwksEndpoint, ...(cfg.userInfoEndpoint ? [cfg.userInfoEndpoint] : [])])
+}
+
 /** §5: a connection stores a complete, validated OIDC configuration — nothing is discovered at sign-in while links
  *  stand. Registration fetches discovery once, checks the issuer and stores what it found (camelCase keys, the exact
  *  shape the plugin reads back at sign-in). */
@@ -127,15 +187,15 @@ export async function completeOidcConfig(input: {
   discoveryUrl: unknown; clientId: unknown; clientSecret: unknown; pkce?: unknown
 }): Promise<{ ok: true; config: CompleteOidcConfig } | { ok: false; code: string }> {
   const { discoveryUrl, clientId, clientSecret } = input
-  if (typeof discoveryUrl !== "string" || !/^https?:\/\/[^\s]+$/.test(discoveryUrl)) return { ok: false, code: "invalid_discovery_url" }
+  if (!entryPointUrl(discoveryUrl) || !publicName(discoveryUrl)) return { ok: false, code: "invalid_discovery_url" }
   if (typeof clientId !== "string" || !clientId) return { ok: false, code: "invalid_client_id" }
   if (typeof clientSecret !== "string" || !clientSecret) return { ok: false, code: "invalid_client_secret" }
-  if (await fetchTargetAllowed(discoveryUrl) === "blocked") return { ok: false, code: "invalid_discovery_url" }
   let doc: Record<string, unknown>
   try {
-    const res = await fetch(discoveryUrl, { signal: AbortSignal.timeout(10_000) })
-    if (!res.ok) return { ok: false, code: "discovery_failed" }
-    doc = await res.json() as Record<string, unknown>
+    const res = await providerFetch(discoveryUrl)
+    const value: unknown = res.ok ? await res.json() : undefined
+    if (!value || typeof value !== "object" || Array.isArray(value)) return { ok: false, code: "discovery_failed" }
+    doc = value as Record<string, unknown>
   } catch { return { ok: false, code: "discovery_failed" } }
   const pick = (...keys: string[]) => keys.map((k) => doc[k]).find((v) => typeof v === "string" && v) as string | undefined
   const issuer = pick("issuer")
@@ -144,6 +204,9 @@ export async function completeOidcConfig(input: {
   const jwksEndpoint = pick("jwks_uri")
   const userInfoEndpoint = pick("userinfo_endpoint")
   if (!issuer || !authorizationEndpoint || !tokenEndpoint || !jwksEndpoint) return { ok: false, code: "discovery_incomplete" }
+  // The document names what this server calls later, with the client secret. Other hosts are fine (Google uses several).
+  if (!entryPointUrl(authorizationEndpoint)) return { ok: false, code: "endpoint_not_allowed" }
+  if (!await mayContactAll([tokenEndpoint, jwksEndpoint, userInfoEndpoint].filter(Boolean))) return { ok: false, code: "endpoint_not_allowed" }
   // §5: what discovery found is what gets stored — the endpoints, the discovery URL and the issuer as published.
   const config: CompleteOidcConfig = {
     issuer, discoveryEndpoint: discoveryUrl, authorizationEndpoint, tokenEndpoint, jwksEndpoint,
@@ -305,14 +368,14 @@ const spTuple = (cfg: SAMLConfig) => {
     }
   } catch { return fallback }
 }
-/** Loopback http metadata/sign-in URLs stay a non-production convenience; anything else must be https. */
-const entryPointUrl = (v: unknown): v is string => {
+/** Loopback http metadata/sign-in URLs are for a server on a loopback name; anything else must be https. */
+export const entryPointUrl = (v: unknown): v is string => {
   if (typeof v !== "string") return false
   let u: URL
   try { u = new URL(v) } catch { return false }
   if (u.username || u.password) return false
   if (u.protocol === "https:") return true
-  return process.env.NODE_ENV !== "production" && u.protocol === "http:"
+  return localServer && u.protocol === "http:"
     && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)
 }
 const spAcsUrl = (cfg: SAMLConfig) => spTuple(cfg).acsUrls[0] ?? null
@@ -393,15 +456,10 @@ export async function completeSamlConfig(input: Record<string, unknown>, provide
   } else {
     let xml = metadataXml
     if (metadataUrl !== undefined) {
-      if (!entryPointUrl(metadataUrl)) return fail("invalid_metadata_url")
-      if (await fetchTargetAllowed(metadataUrl) === "blocked") return fail("invalid_metadata_url")
-      try {
-        const res = await fetch(metadataUrl, { redirect: "error", signal: AbortSignal.timeout(10_000) })
-        if (!res.ok) return fail("metadata_fetch_failed")
-        const read = await readCapped(res.body, DEFAULT_MAX_SAML_METADATA_SIZE)
-        if (!read.ok) return fail(read.reason === "too_large" ? "invalid_saml_metadata" : "metadata_fetch_failed")
-        xml = read.text
-      } catch { return fail("metadata_fetch_failed") }
+      if (!entryPointUrl(metadataUrl) || !publicName(metadataUrl)) return fail("invalid_metadata_url")
+      const res = await providerFetch(metadataUrl, {}, DEFAULT_MAX_SAML_METADATA_SIZE)
+      if (!res.ok) return fail(res.status === 413 ? "invalid_saml_metadata" : "metadata_fetch_failed")
+      xml = await res.text()
     }
     if (typeof xml !== "string" || !xml.trim() || Buffer.byteLength(xml) > DEFAULT_MAX_SAML_METADATA_SIZE) return fail("invalid_saml_metadata")
     let parsed: ReturnType<typeof parseIdpMetadata>
@@ -483,7 +541,7 @@ export const idpLinkRefusal = (error: string | null): string => error === "acces
  *  audience, expiry and the link's nonce — before any claim is read (mirrors microsoft.ts's provider verifier). */
 export async function verifyLinkIdToken(input: { jwksEndpoint: string; issuer: string; clientId: string; idToken: string; nonce: string }): Promise<Record<string, unknown> | null> {
   let jwks: ReturnType<typeof createRemoteJWKSet>
-  try { jwks = createRemoteJWKSet(new URL(input.jwksEndpoint)) } catch { return null }
+  try { jwks = createRemoteJWKSet(new URL(input.jwksEndpoint), { [customFetch]: providerFetch }) } catch { return null }
   const ok = await verifyProviderIdToken({
     id: "sso-link",
     idToken: {

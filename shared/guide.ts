@@ -1,6 +1,6 @@
 // Rendered by Scalar as the API introduction (/docs). Keep it true to server/auth.ts.
 export const guide = `
-One sign-in for **Noovoleum staff and partner admins** (Nusantara, Bangchak, brand partners), and the
+One sign-in for **Noovoleum staff and partner admins** (Nusantara, Brantika, brand partners), and the
 single source of orgs, roles and permissions for every Noovoleum app. ucoapp consumers do **not** sign in here.
 
 Issuer: \`{origin}/api/auth\` · Discovery: \`{origin}/.well-known/openid-configuration\` · JWKS: \`{origin}/api/auth/jwks\`
@@ -9,7 +9,7 @@ Issuer: \`{origin}/api/auth\` · Discovery: \`{origin}/.well-known/openid-config
 
 | Term | Meaning |
 |---|---|
-| Org | Noovoleum, Nusantara, Bangchak, a brand partner |
+| Org | Noovoleum, Nusantara, Brantika, a brand partner |
 | Role | Per-org, created at runtime by the org owner (\`site_manager\`, \`logistics\` ...) |
 | Permission | \`app:resource:action\`, e.g. \`nexus:box:command\`. Only apps create them, by registering at deploy |
 | Ceiling | What an org may ever grant, called Apps and features in the console. Set by an instance admin |

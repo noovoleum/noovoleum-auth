@@ -18,7 +18,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
   npm:
     needs: verify
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     environment: npm-publish
     timeout-minutes: 10
     permissions:

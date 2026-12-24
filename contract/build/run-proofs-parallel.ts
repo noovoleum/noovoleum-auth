@@ -4,7 +4,7 @@
 // describe block, e.g. F3B platform staff) via LPT bin-packing across PROOFS_WORKERS concurrent
 // bun test processes, each with its own TMPDIR, ports, and ephemeral tmpfs Postgres container.
 import { mkdirSync, readFileSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { availableParallelism, tmpdir } from "node:os"
 import { resolve } from "node:path"
 
 interface Unit {
@@ -201,7 +201,9 @@ if (targets.length === 0) {
   }
 }
 
-const maxWorkers = Math.max(1, Number(process.env.PROOFS_WORKERS ?? "8") || 8)
+// Two per CPU: a worker mostly waits, but each runs its own server and PostgreSQL. Eight on a 2-vCPU runner starved
+// each other until a proof timed out, and bun then killed that worker's server under the proofs after it.
+const maxWorkers = Math.max(1, Number(process.env.PROOFS_WORKERS) || 2 * availableParallelism())
 const workerCount = Math.min(maxWorkers, targets.length)
 
 // Longest Processing Time (LPT) bin-packing by expected seconds for balanced workers.
@@ -222,6 +224,38 @@ console.log(
 const baseTmp = resolve(process.env.TMPDIR ?? tmpdir(), `proofs-parallel-${process.pid}`)
 mkdirSync(baseTmp, { recursive: true })
 
+// The slowest worker needs about 8 minutes on a 2-vCPU runner. One still running after 15 hangs, so it is stopped with
+// the evidence that tells a lock wait, a leftover child process and a stuck proof apart.
+const WORKER_LIMIT_MS = 15 * 60_000
+
+// Each worker leads its own session, so this also finds children that outlived the process that started them.
+const run = (cmd: string[]) => {
+  const p = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe", timeout: 20_000 })
+  return `${p.stdout}${p.stderr}`.trim()
+}
+const stopWorker = (pid: number, exitCode: number | null, say: (line: string) => void) => {
+  say(`STOPPED after ${WORKER_LIMIT_MS / 60_000} minutes; bun test ${exitCode === null ? "is still running" : `exited ${exitCode}, but its output is still held open`}`)
+  const show = (title: string, text: string) => [`--- ${title}`, ...text.split("\n")].forEach((l) => say(l.slice(0, 400)))
+  show("processes", run(["ps", "--forest", "-ww", "-o", "pid,ppid,stat,etimes,wchan:24,args", "-s", String(pid)]))
+  // test/proofs.test.ts names its container after its own pid.
+  const pg = run(["docker", "ps", "--filter", `name=noov-proofs-pg-${pid}-`, "--format", "{{.Names}}"])
+  show(`pg_stat_activity, not idle (${pg || "no container"})`, pg && run(["docker", "exec", pg, "psql", "-U", "postgres", "-AXc",
+    `select pid, datname, state, wait_event_type, wait_event, pg_blocking_pids(pid) as blocked_by, now() - state_change as since,
+       left(regexp_replace(query, '\\s+', ' ', 'g'), 200) as query
+     from pg_stat_activity where backend_type = 'client backend' and state <> 'idle' and pid <> pg_backend_pid() order by state_change`]))
+  try { process.kill(-pid, "SIGKILL") } catch { /* the whole session is already gone */ }
+  if (pg) run(["docker", "rm", "-f", pg])
+}
+
+// A detached worker no longer gets Ctrl-C or the CI time limit by itself.
+const workers: number[] = []
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => {
+    for (const pid of workers) try { process.kill(-pid, "SIGKILL") } catch { /* already finished */ }
+    process.exit(1)
+  })
+}
+
 const t0 = performance.now()
 const results = await Promise.all(
   buckets.map(async (bucket, idx) => {
@@ -235,13 +269,34 @@ const results = await Promise.all(
         env: { ...process.env, TMPDIR: wTmp, PROOFS_PORT_BASE: String(20000 + idx * 1000) },
         stdout: "pipe",
         stderr: "pipe",
+        detached: true,
       },
     )
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
+    workers.push(proc.pid)
+    const say = (line: string) => console.log(`[w${idx}] ${line}`)
+    // Printed as it arrives: a worker that hangs has already said how far it got.
+    const live = async (stream: ReadableStream<Uint8Array>) => {
+      const decoder = new TextDecoder()
+      let all = "", rest = ""
+      for await (const chunk of stream) {
+        const text = decoder.decode(chunk, { stream: true })
+        all += text
+        const parts = (rest + text).split("\n")
+        rest = parts.pop()!
+        parts.forEach(say)
+      }
+      if (rest) say(rest)
+      return all
+    }
+    let timer: Timer | undefined
+    const outcome = await Promise.race([
+      Promise.all([live(proc.stdout), live(proc.stderr), proc.exited]),
+      new Promise<null>((done) => {
+        timer = setTimeout(() => { stopWorker(proc.pid, proc.exitCode, say); done(null) }, WORKER_LIMIT_MS)
+      }),
     ])
+    clearTimeout(timer)
+    const [stdout, stderr, exitCode] = outcome ?? ["", "", "stopped"]
     const dur = (performance.now() - wt0) / 1000
     rmSync(wTmp, { recursive: true, force: true })
     const summaryLine =
@@ -260,7 +315,7 @@ const results = await Promise.all(
       const secs = passes.reduce((sum, m) => (re.test(m[1]!.replaceAll(" > ", " ")) ? sum + Number(m[2]) / 1000 : sum), 0)
       if (secs >= 25) console.log(`[worker ${idx}]   ${secs.toFixed(0)}s (weighed ${t.weight.toFixed(0)}) ${t.label}`)
     }
-    return { idx, exitCode, dur, stdout, stderr, targets: bucket.targets }
+    return { idx, exitCode, targets: bucket.targets }
   }),
 )
 
@@ -270,8 +325,7 @@ const failed = results.filter((r) => r.exitCode !== 0)
 for (const f of failed) {
   console.error(`\n===== WORKER ${f.idx} FAILED (exit ${f.exitCode}) =====`)
   console.error("Units:", f.targets.map((t) => t.label).join(", "))
-  if (f.stdout) console.error(f.stdout)
-  if (f.stderr) console.error(f.stderr)
+  console.error(`Its output is above, on the lines that start with [w${f.idx}]`)
 }
 console.log(
   `[proofs-parallel] completed ${workerCount} workers in ${totalDur.toFixed(1)}s wall-clock (${failed.length} failed)`,

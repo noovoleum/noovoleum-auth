@@ -261,14 +261,14 @@ beforeAll(async () => {
     console.log("OWNED_PG_FIXTURE",f.namespace,f.namespace_uid,identity.id)
   }
   await db.query(`create role ${APP_ROLE} login password '${APP_ROLE}-pw'`)
-  for (const [e, n, r] of [["admin@noov.test", "Platform Admin", "admin"], ["owner@agrinas.test", "Agrinas Owner"], ["staff@agrinas.test", "Agrinas Staff"],
-    ["nobody@agrinas.test", "No Access"], ["owner@noov.test", "Platform-org tenant owner"], ["staff2@agrinas.test", "Second Staff"]]) await cli("user", e!, n!, ...(r ? [r] : []))
+  for (const [e, n, r] of [["admin@noov.test", "Platform Admin", "admin"], ["owner@cendana.test", "Cendana Owner"], ["staff@cendana.test", "Cendana Staff"],
+    ["nobody@cendana.test", "No Access"], ["owner@noov.test", "Platform-org tenant owner"], ["staff2@cendana.test", "Second Staff"]]) await cli("user", e!, n!, ...(r ? [r] : []))
   await cli("org", "noovoleum", "Noovoleum", "owner@noov.test", "--platform")
-  await cli("org", "agrinas", "Agrinas", "owner@agrinas.test")
-  await cli("member", "agrinas", "staff@agrinas.test", "member")
-  await cli("member", "agrinas", "nobody@agrinas.test", "member")
-  await cli("member", "agrinas", "staff2@agrinas.test", "member")
-  await cli("ceiling", "agrinas", JSON.stringify({ "nexus:box": ["read", "command"], "warden:run": ["read"] }))
+  await cli("org", "cendana", "Cendana", "owner@cendana.test")
+  await cli("member", "cendana", "staff@cendana.test", "member")
+  await cli("member", "cendana", "nobody@cendana.test", "member")
+  await cli("member", "cendana", "staff2@cendana.test", "member")
+  await cli("ceiling", "cendana", JSON.stringify({ "nexus:box": ["read", "command"], "warden:run": ["read"] }))
   // Apps (P7 path): app + one client each; nexus also does user login (redirect URI).
   const mk = async (app: string, aud: string) => {
     const o = JSON.parse(await cli("app", "create", app, "--audience", aud, "--redirect", `https://${app}.test/cb`))
@@ -329,11 +329,11 @@ beforeAll(async () => {
     expect(r.status).toBe(200)
   }
   // Role with nexus access for staff; nobody@ keeps the builtin member role (no app permission).
-  const owner = await signIn(A_HOST, "owner@agrinas.test")
-  const agr = await ORG("agrinas")
+  const owner = await signIn(A_HOST, "owner@cendana.test")
+  const agr = await ORG("cendana")
   let r = await req(A_HOST, "/api/auth/organization/create-role", { method: "POST", jar: owner, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ organizationId: agr, role: "site_manager", permission: { "nexus:box": ["read"] } }) })
   expect(r.status).toBe(200)
-  for (const email of ["staff@agrinas.test", "staff2@agrinas.test"]) {
+  for (const email of ["staff@cendana.test", "staff2@cendana.test"]) {
     const m = (await q(`select m.id from member m join "user" u on u.id = m."userId" where u.email = $1`, [email]))[0].id
     r = await req(A_HOST, "/api/auth/organization/update-member-role", { method: "POST", jar: owner, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ organizationId: agr, memberId: m, role: "site_manager" }) })
     expect(r.status).toBe(200)
@@ -696,16 +696,16 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
 
 test("v3 personal app access is independent of launcher publication", async () => {
   const host = new URL(ORIGIN).host
-  const jar = await signIn(host, "staff@agrinas.test")
+  const jar = await signIn(host, "staff@cendana.test")
   const url = "/v1/me/apps/overview"
   const r = await req(host, url, { jar })
   expect(r.status).toBe(200)
   expect(r.headers.get("cache-control")).toBe("no-store")
-  expect(await r.json()).toEqual([{ id: "nexus", title: "nexus", href: null, icon: null, organizations: [{ id: await ORG("agrinas"), name: "Agrinas" }] }])
+  expect(await r.json()).toEqual([{ id: "nexus", title: "nexus", href: null, icon: null, organizations: [{ id: await ORG("cendana"), name: "Cendana" }] }])
   expect(await (await req(host, "/v1/me/apps", { jar })).json()).toEqual([])
   expect((await req(host, url)).status).toBe(401)
   const read = async (session = jar) => (await req(host,url,{jar:session})).json()
-  expect(await read(await signIn(host,"nobody@agrinas.test"))).toEqual([])
+  expect(await read(await signIn(host,"nobody@cendana.test"))).toEqual([])
   const [original] = await q(`select disabled,"grantTypes" grants from "oauthClient" where "clientId"=$1`,[nexus.id])
   try {
     await qa(`update "oauthClient" set disabled=true where "clientId"=$1`,[nexus.id])
@@ -815,8 +815,8 @@ async function enrollStepUp(host: string, jar: Jar, userId: string) {
 test("v3 application branding and scope changes are capability-gated and preserve machine grants", async () => {
   const host = new URL(ORIGIN).host
   const operator = await signIn(host, "owner@noov.test")
-  const staff = await signIn(host, "staff@agrinas.test")
-  const outsider = await signIn(host, "nobody@agrinas.test")
+  const staff = await signIn(host, "staff@cendana.test")
+  const outsider = await signIn(host, "nobody@cendana.test")
   const pin = await ORG("noovoleum")
   const [member] = await q(`select id,role from member where "organizationId"=$1`, [pin])
   const ceiling = await q<{resource:string; action:string}>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
@@ -855,7 +855,7 @@ test("v3 application branding and scope changes are capability-gated and preserv
       expect(r.status).toBe(200)
       return r.json()
     }
-    expect(await userInfo(issued.access_token)).toMatchObject({email:"staff@agrinas.test"})
+    expect(await userInfo(issued.access_token)).toMatchObject({email:"staff@cendana.test"})
     expect((await authorize(host,staff,nexus,pkce().challenge)).searchParams.get("error")).toBe("invalid_scope")
     const fresh = pkce()
     const query = authorizeQs(nexus,fresh.challenge)
@@ -906,8 +906,8 @@ test("v3 application branding and scope changes are capability-gated and preserv
 // The CI shard filter (contract.yml PROOFS_FILTER) keys on the start of this title: keep it.
 test("v3 privileged user changes require fresh passwordless authenticator codes and cannot replay", async () => {
   const host = new URL(ORIGIN).host, pin = await ORG("noovoleum")
-  const actor = await signIn(host,"owner@noov.test"), target = await signIn(host,"staff@agrinas.test")
-  const actorId = ids["owner@noov.test"]!, id = ids["staff@agrinas.test"]!
+  const actor = await signIn(host,"owner@noov.test"), target = await signIn(host,"staff@cendana.test")
+  const actorId = ids["owner@noov.test"]!, id = ids["staff@cendana.test"]!
   const [member] = await q(`select id,role from member where "organizationId"=$1 and "userId"=$2`,[pin,actorId])
   const ceiling = await q<{resource:string;action:string}>(`select resource,action from acl_org_ceiling where org_id=$1`,[pin])
   const write = (path: string, body: unknown, jar = actor, method = "PATCH", origin = ORIGIN, signal?: AbortSignal) => req(host,path,{jar,method,signal,headers:{...json(0),origin},body:JSON.stringify(body)})
@@ -997,8 +997,8 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
     expect((await q(`select coalesce(banned,false) banned from "user" where id=$1`,[id]))).toEqual([{banned:false}])
     expect((await req(host,"/v1/me",{jar:target})).status).toBe(200)
     // Use a separate session so sign-out does not consume the session tested by the operator actions below.
-    const retained = await signIn(host,"staff@agrinas.test")
-    const tenant = await ORG("agrinas")
+    const retained = await signIn(host,"staff@cendana.test")
+    const tenant = await ORG("cendana")
     const setActive = (organizationId: string | null) =>
       write("/api/auth/organization/set-active",{organizationId},retained,"POST",`http://${host}`)
     expect((await setActive(tenant)).status).toBe(200)
@@ -1082,8 +1082,8 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
     expect(await replayRows()).toEqual(before)
 
     // Fail the real provider DELETE for one fresh session in the disposable database.
-    const blocked = await signIn(host,"staff@agrinas.test")
-    const control = await signIn(host,"staff@agrinas.test")
+    const blocked = await signIn(host,"staff@cendana.test")
+    const control = await signIn(host,"staff@cendana.test")
     const blockedSession = await req(host,"/api/auth/get-session",{jar:blocked})
     expect(blockedSession.status).toBe(200)
     const blockedId = (await blockedSession.json()).session.id as string
@@ -1129,7 +1129,7 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
     expect((await write(user,{suspended:false,...(await fresh()).proof})).status).toBe(200)
     expect(await q(`select banned from "user" where id=$1`,[id])).toEqual([{banned:false}])
     expect((await req(host,"/v1/me",{jar:blocked})).status).toBe(401)
-    expect((await req(host,"/v1/me",{jar:await signIn(host,"staff@agrinas.test")})).status).toBe(200)
+    expect((await req(host,"/v1/me",{jar:await signIn(host,"staff@cendana.test")})).status).toBe(200)
   } finally {
     await q(`delete from verification where identifier=$1 or starts_with(identifier,$2)`,[`noov:step-up-attempt:${actorId}`,`noov:step-up-used:${actorId}:`])
     await qa(`delete from member where "organizationId"=$1 and "userId"=$2`,[pin,id])
@@ -1144,8 +1144,8 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
 test("v3 system directory uses scoped authority and live organization eligibility", async () => {
   const host = new URL(ORIGIN).host
   const actor = await signIn(host,"owner@noov.test")
-  const staff = await signIn(host,"staff@agrinas.test")
-  const pin = await ORG("noovoleum"), tenant = await ORG("agrinas")
+  const staff = await signIn(host,"staff@cendana.test")
+  const pin = await ORG("noovoleum"), tenant = await ORG("cendana")
   const [member] = await q(`select id,role from member where "organizationId"=$1`,[pin])
   const ceiling = await q<{resource:string;action:string}>(`select resource,action from acl_org_ceiling where org_id=$1`,[pin])
   const path = `/v1/engine/orgs/${tenant}`
@@ -1155,13 +1155,13 @@ test("v3 system directory uses scoped authority and live organization eligibilit
     await cli("ceiling","noovoleum",JSON.stringify({"auth:user":["read"],"auth:org":["read","manage"]}))
     expect((await req(host,"/v1/engine/users",{jar:staff})).status).toBe(403)
     expect((await req(host,path,{jar:staff})).status).toBe(403)
-    const users = await req(host,"/v1/engine/users?q=staff%40agrinas.test",{jar:actor})
-    expect((await users.json()).items.map((u:{id:string})=>u.id)).toEqual([ids["staff@agrinas.test"]])
-    const user = await (await req(host,`/v1/engine/users/${ids["staff@agrinas.test"]}`,{jar:actor})).json()
+    const users = await req(host,"/v1/engine/users?q=staff%40cendana.test",{jar:actor})
+    expect((await users.json()).items.map((u:{id:string})=>u.id)).toEqual([ids["staff@cendana.test"]])
+    const user = await (await req(host,`/v1/engine/users/${ids["staff@cendana.test"]}`,{jar:actor})).json()
     expect(user.sessions).toBeNull()
     expect(user.apps.map((a:{id:string})=>a.id)).toEqual(["nexus"])
     const org = await (await req(host,path,{jar:actor})).json()
-    const target = org.members.find((m: {id: string}) => m.id === ids["staff@agrinas.test"])
+    const target = org.members.find((m: {id: string}) => m.id === ids["staff@cendana.test"])
     expect(target?.member_id).toEqual(expect.any(String))
     const changeRole = (jar: Jar, orgId: string, memberId: string, role: string) => req(host,`/v1/engine/orgs/${orgId}/members/${memberId}`, {
       jar, method:"PATCH", headers:{...json(0),origin:ORIGIN}, body:JSON.stringify({role}),
@@ -1228,8 +1228,8 @@ test("v3 system directory uses scoped authority and live organization eligibilit
 test("launcher reads editable registry URLs and only returns apps the session can access", async () => {
   const host = new URL(ORIGIN).host
   const path = "/v1/me/apps"
-  const staff = await signIn(host, "staff@agrinas.test")
-  const owner = await signIn(host, "owner@agrinas.test")
+  const staff = await signIn(host, "staff@cendana.test")
+  const owner = await signIn(host, "owner@cendana.test")
   const read = async (jar: Jar) => {
     const r = await req(host, path, { jar })
     expect(r.status).toBe(200)
@@ -1292,7 +1292,7 @@ test("launcher reads editable registry URLs and only returns apps the session ca
 })
 
 test("federation verified-email-only collision leaves actual user/account rows unchanged", async () => {
-  const uid = ids["owner@agrinas.test"]!
+  const uid = ids["owner@cendana.test"]!
   const original = (await q(`select "emailVerified" from "user" where id=$1`, [uid]))[0].emailVerified
   try {
     await qa(`update "user" set "emailVerified"=true where id=$1`, [uid])
@@ -1306,7 +1306,7 @@ test("federation verified-email-only collision leaves actual user/account rows u
       try {
         const context=await auth.$context;
         const outcome=await runWithRequestState(new WeakMap(),()=>handleOAuthUserInfo({context}, {
-          userInfo:{id:"unlinked-upstream-sub",email:"owner@agrinas.test",emailVerified:true,name:"Unlinked provider"},
+          userInfo:{id:"unlinked-upstream-sub",email:"owner@cendana.test",emailVerified:true,name:"Unlinked provider"},
           account:{providerId:"authentik",accountId:"unlinked-upstream-sub"}
         })).then(()=>null,e=>e.body?.code);
         if(outcome!=="account_not_linked")throw new Error("expected staff SSO link refusal; got "+outcome);
@@ -1330,13 +1330,13 @@ describe("P1 own JWKS + custom signer + not_before (§4.2)", () => {
     const disc = await (await req(new URL(ORIGIN).host, "/api/auth/.well-known/openid-configuration")).json()
     expect(disc.jwks_uri).toBe(`${ISSUER}/jwks`)
     expect(disc.issuer).toBe(ISSUER)
-    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+    const t = await login(await signIn(A_HOST, "staff@cendana.test"), nexus)
     const h = decodeProtectedHeader(t.access_token)
     expect(h.alg).toBe("ES256")
     expect(h.kid).toBe(kidNow)
     expect(h.typ).toBe("at+jwt")
     const { payload } = await jwtVerify(t.access_token, createLocalJWKSet(set), { issuer: ISSUER, audience: AUD, algorithms: ["ES256"] })
-    expect(payload.sub).toBe(ids["staff@agrinas.test"])
+    expect(payload.sub).toBe(ids["staff@cendana.test"])
     expect(decodeProtectedHeader(t.id_token).kid).toBe(kidNow)
     // Make the future key eligible: the next token uses it.
     await qa(`update signing_key set not_before = now() - interval '1 second' where kid = $1`, [future])
@@ -1344,7 +1344,7 @@ describe("P1 own JWKS + custom signer + not_before (§4.2)", () => {
     expect(decodeProtectedHeader(t2.body.access_token).kid).toBe(future)
   })
   test("no eligible key -> no token (fail closed)", async () => {
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     const { verifier, challenge } = pkce()
     const code = (await authorize(A_HOST, jar, nexus, challenge)).searchParams.get("code")!
     await qa(`update signing_key set not_before = now() + interval '1 day'`)
@@ -1361,7 +1361,7 @@ describe("P1 own JWKS + custom signer + not_before (§4.2)", () => {
 // ---- P2 ------------------------------------------------------------------------------------------------------------
 describe("P2 pre-code app-access guard (§11.2)", () => {
   test("already signed in, no app permission: access_denied/no_app_access, state+iss kept, no code row", async () => {
-    const jar = await signIn(A_HOST, "nobody@agrinas.test")
+    const jar = await signIn(A_HOST, "nobody@cendana.test")
     const before = await codeRows()
     const url = await authorize(A_HOST, jar, nexus, pkce().challenge)
     expect(`${url.origin}${url.pathname}`).toBe(nexus.redirect)
@@ -1376,7 +1376,7 @@ describe("P2 pre-code app-access guard (§11.2)", () => {
     const before = await codeRows()
     const first = await req(A_HOST, `/api/auth/oauth2/authorize?${authorizeQs(nexus, pkce().challenge)}`, { headers: { accept: "application/json" } })
     const signed = new URL(first.headers.get("location") ?? (await first.json()).url, BASE).search.slice(1)
-    const r = await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", jar: {}, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email: "nobody@agrinas.test", password: PW, oauth_query: signed }) })
+    const r = await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", jar: {}, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email: "nobody@cendana.test", password: PW, oauth_query: signed }) })
     const url = new URL((await r.json()).url)
     expect(url.searchParams.get("error_description")).toBe("no_app_access")
     expect(await codeRows()).toBe(before)
@@ -1384,15 +1384,15 @@ describe("P2 pre-code app-access guard (§11.2)", () => {
   test("consent path: access lost between consent page and consent POST; the re-entry is gated, no code row", async () => {
     const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", "consenting", "https://consenting.test/cb"], { RESOURCE: AUD, SKIP_CONSENT: "0" }))
     const client: Client = { id: c.client_id, secret: c.client_secret, redirect: "https://consenting.test/cb", aud: AUD }
-    const jar = await signIn(A_HOST, "staff@agrinas.test") // has nexus access now
+    const jar = await signIn(A_HOST, "staff@cendana.test") // has nexus access now
     const consentUrl = await authorize(A_HOST, jar, client, pkce().challenge)
     expect(consentUrl.pathname).toBe("/consent") // the provider asks for consent; no code yet
     const before = await codeRows()
-    const uid = ids["staff@agrinas.test"]
+    const uid = ids["staff@cendana.test"]
     const role = (await q(`select role from member where "userId" = $1`, [uid]))[0].role
     await qa(`update member set role = 'member' where "userId" = $1`, [uid]) // access lost
     try {
-      const r = await req(A_HOST, "/api/auth/oauth2/consent", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}`, "x-noov-consent-user": ids["staff@agrinas.test"]! },
+      const r = await req(A_HOST, "/api/auth/oauth2/consent", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}`, "x-noov-consent-user": ids["staff@cendana.test"]! },
         body: JSON.stringify({ accept: true, oauth_query: consentUrl.search.slice(1) }) })
       const url = new URL((await r.json()).url)
       expect(url.searchParams.get("error_description")).toBe("no_app_access")
@@ -1409,22 +1409,22 @@ describe("P2 pre-code app-access guard (§11.2)", () => {
     expect(ok.searchParams.get("code")).toBeTruthy()
   })
   test("membership removed before code exchange -> invalid_grant", async () => {
-    const jar = await signIn(A_HOST, "staff2@agrinas.test")
+    const jar = await signIn(A_HOST, "staff2@cendana.test")
     const { verifier, challenge } = pkce()
     const code = (await authorize(A_HOST, jar, nexus, challenge)).searchParams.get("code")!
     expect(code).toBeTruthy()
     // Hash parity (m1): the guard finds a fresh code by sha256-base64url, as the provider stores it.
     expect((await q(`select count(*)::int n from verification where identifier = $1`, [createHash("sha256").update(code).digest("base64url")]))[0].n).toBe(1)
-    const role = (await q(`select role from member where "userId" = $1`, [ids["staff2@agrinas.test"]]))[0].role
-    await qa(`update member set role = 'member' where "userId" = $1`, [ids["staff2@agrinas.test"]]) // loses nexus permission
+    const role = (await q(`select role from member where "userId" = $1`, [ids["staff2@cendana.test"]]))[0].role
+    await qa(`update member set role = 'member' where "userId" = $1`, [ids["staff2@cendana.test"]]) // loses nexus permission
     const t = await token(nexus, { grant_type: "authorization_code", code, redirect_uri: nexus.redirect, code_verifier: verifier, resource: AUD })
     expect(t.status).toBe(400)
     expect(t.body.error).toBe("invalid_grant")
-    await qa(`update member set role = $2 where "userId" = $1`, [ids["staff2@agrinas.test"], role])
+    await qa(`update member set role = $2 where "userId" = $1`, [ids["staff2@cendana.test"], role])
   })
   test("membership removed before refresh -> invalid_grant", async () => {
-    const t = await login(await signIn(A_HOST, "staff2@agrinas.test"), nexus)
-    await qa(`delete from member where "userId" = $1`, [ids["staff2@agrinas.test"]])
+    const t = await login(await signIn(A_HOST, "staff2@cendana.test"), nexus)
+    await qa(`delete from member where "userId" = $1`, [ids["staff2@cendana.test"]])
     const r = await token(nexus, { grant_type: "refresh_token", refresh_token: t.refresh_token, resource: AUD })
     expect(r.status).toBe(400)
     expect(r.body.error).toBe("invalid_grant")
@@ -1434,9 +1434,9 @@ describe("P2 pre-code app-access guard (§11.2)", () => {
 // ---- P3 ------------------------------------------------------------------------------------------------------------
 describe("P3 pooled-connection audit attribution (CONSOLE §4.2)", () => {
   test("concurrent, differently attributed writes on a 2-connection pool: every audit row names its own actor", async () => {
-    const owner = await signIn(A_HOST, "owner@agrinas.test")
+    const owner = await signIn(A_HOST, "owner@cendana.test")
     const admin = await signIn(A_HOST, "admin@noov.test")
-    const agr = await ORG("agrinas")
+    const agr = await ORG("cendana")
     // The attribution check needs actual current capability, not the legacy global admin flag.
     const platform=await ORG("noovoleum")
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt")values('p3-platform',$1,$2,'platform_admin',now())`,[platform,ids["admin@noov.test"]])
@@ -1452,7 +1452,7 @@ describe("P3 pooled-connection audit attribution (CONSOLE §4.2)", () => {
       const asOwner = i % 2 === 0
       return req(A_HOST, "/api/auth/organization/create-role", {
         method: "POST", jar: asOwner ? owner : admin, headers: { ...json(0), origin: `http://${A_HOST}` },
-        // admin is not a member of agrinas: Better Auth rejects -> nothing written; only owner rows may appear.
+        // admin is not a member of cendana: Better Auth rejects -> nothing written; only owner rows may appear.
         body: JSON.stringify({ organizationId: agr, role: `p3_${asOwner ? "o" : "a"}_${i}`, permission: { "nexus:box": ["read"] } }),
       })
     }).concat(Array.from({ length: N }, (_, i) =>
@@ -1462,7 +1462,7 @@ describe("P3 pooled-connection audit attribution (CONSOLE §4.2)", () => {
     const roleRows = rows.filter((r) => r.tbl === "organizationRole")
     const ceilRows = rows.filter((r) => r.tbl === "acl_org_ceiling")
     expect(roleRows.length).toBe(N / 2)
-    expect(roleRows.every((r) => r.actor === `user:${ids["owner@agrinas.test"]}` && r.operation === "POST /api/auth/organization/create-role")).toBe(true)
+    expect(roleRows.every((r) => r.actor === `user:${ids["owner@cendana.test"]}` && r.operation === "POST /api/auth/organization/create-role")).toBe(true)
     expect(ceilRows.length).toBeGreaterThan(0)
     expect(ceilRows.every((r) => r.actor === `user:${ids["admin@noov.test"]}` && r.operation === "orgs.ceiling.set")).toBe(true)
     await qa(`delete from member where id='p3-platform'`)
@@ -1497,7 +1497,7 @@ describe("P3 pooled-connection audit attribution (CONSOLE §4.2)", () => {
     expect(rows.every((r) => r.row_id === `p3-${r.actor.split(":")[1]}`)).toBe(true) // the actor of THIS row's writer
     // §3.3/§4.4: a repeatable read sees one revision despite a committed concurrent tree mutation.
     const { readSnapshot } = await import("../server/db.ts")
-    const agr = await ORG("agrinas")
+    const agr = await ORG("cendana")
     try {
       await readSnapshot(async (c) => {
         expect((await c.query(`show transaction_isolation`)).rows[0].transaction_isolation).toBe("repeatable read")
@@ -1521,8 +1521,8 @@ describe("P3 pooled-connection audit attribution (CONSOLE §4.2)", () => {
 // ---- P4 ------------------------------------------------------------------------------------------------------------
 describe("P4 two hosts, one issuer (§6.1a)", () => {
   test("sign in on host A's /auth alias, authorize + refresh as host B's client on host B; issuer identical", async () => {
-    const jar = await signIn(A_HOST, "staff@agrinas.test", "/auth")
-    const set = (await req(A_HOST, "/auth/sign-in/email", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email: "staff@agrinas.test", password: PW }) })).headers.getSetCookie()
+    const jar = await signIn(A_HOST, "staff@cendana.test", "/auth")
+    const set = (await req(A_HOST, "/auth/sign-in/email", { method: "POST", headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email: "staff@cendana.test", password: PW }) })).headers.getSetCookie()
     expect(set.some((c) => /domain=localhost/i.test(c))).toBe(true) // shared cookie domain
     // Give staff warden access so B's client is allowed.
     await qa(`update "organizationRole" set permission = $1 where role = 'site_manager'`, [JSON.stringify({ "nexus:box": ["read"], "warden:run": ["read"] })])
@@ -1543,7 +1543,7 @@ describe("P4 two hosts, one issuer (§6.1a)", () => {
     expect(disc.issuer).toBe(ISSUER)
   })
   test("a host outside the allow-list is not served as an alias (404, no cookie)", async () => {
-    const r = await req(`evil.localhost:${PORT}`, "/auth/sign-in/email", { method: "POST", headers: { ...json(0), origin: `http://evil.localhost:${PORT}` }, body: JSON.stringify({ email: "staff@agrinas.test", password: PW }) })
+    const r = await req(`evil.localhost:${PORT}`, "/auth/sign-in/email", { method: "POST", headers: { ...json(0), origin: `http://evil.localhost:${PORT}` }, body: JSON.stringify({ email: "staff@cendana.test", password: PW }) })
     expect(r.status).toBe(404)
     expect(r.headers.getSetCookie().length).toBe(0)
   })
@@ -1552,11 +1552,11 @@ describe("P4 two hosts, one issuer (§6.1a)", () => {
 // ---- P5 ------------------------------------------------------------------------------------------------------------
 describe("P5 refresh refusal (§7.1, §7.3)", () => {
   test("a ban blocks refresh, pending codes, and console use", async () => {
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     const t = await login(jar, nexus)
     const {verifier,challenge} = pkce()
     const code = (await authorize(A_HOST,jar,nexus,challenge)).searchParams.get("code")!
-    const id = ids["staff@agrinas.test"]!
+    const id = ids["staff@cendana.test"]!
     const admin = await signIn(A_HOST, "admin@noov.test")
     const native = await req(A_HOST, "/api/auth/admin/ban-user", { method: "POST", jar: admin, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ userId: id }) })
     expect(native.status).toBe(404)
@@ -1568,7 +1568,7 @@ describe("P5 refresh refusal (§7.1, §7.3)", () => {
     } finally { await qa(`update "user" set banned=false where id=$1`,[id]) }
   })
   test("after POST /v1/sessions/{sid}/end (client-authenticated, grant-bound)", async () => {
-    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+    const t = await login(await signIn(A_HOST, "staff@cendana.test"), nexus)
     const sid = decodeJwt(t.id_token).sid as string
     expect(sid).toBeTruthy()
     let r = await req(new URL(ORIGIN).host, `/v1/sessions/${sid}/end`, { method: "POST", headers: { authorization: basic(warden) } })
@@ -1582,7 +1582,7 @@ describe("P5 refresh refusal (§7.1, §7.3)", () => {
     expect(x.body.error).toBe("invalid_grant")
   })
   test("after sign-out", async () => {
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     const t = await login(jar, nexus)
     const r = await req(A_HOST, "/api/auth/sign-out", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: "{}" })
     expect(r.status).toBe(200)
@@ -1590,15 +1590,15 @@ describe("P5 refresh refusal (§7.1, §7.3)", () => {
     expect(x.body.error).toBe("invalid_grant")
   })
   test("authTime older than 90 days (and missing)", async () => {
-    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
-    await q(`update "oauthRefreshToken" set "authTime" = now() - interval '91 days' where "userId" = $1 and revoked is null`, [ids["staff@agrinas.test"]])
+    const t = await login(await signIn(A_HOST, "staff@cendana.test"), nexus)
+    await q(`update "oauthRefreshToken" set "authTime" = now() - interval '91 days' where "userId" = $1 and revoked is null`, [ids["staff@cendana.test"]])
     let x = await token(nexus, { grant_type: "refresh_token", refresh_token: t.refresh_token, resource: AUD })
     expect(x.body.error).toBe("invalid_grant")
-    const t2 = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
-    await q(`update "oauthRefreshToken" set "authTime" = now() - interval '89 days' where "userId" = $1 and revoked is null`, [ids["staff@agrinas.test"]])
+    const t2 = await login(await signIn(A_HOST, "staff@cendana.test"), nexus)
+    await q(`update "oauthRefreshToken" set "authTime" = now() - interval '89 days' where "userId" = $1 and revoked is null`, [ids["staff@cendana.test"]])
     x = await token(nexus, { grant_type: "refresh_token", refresh_token: t2.refresh_token, resource: AUD })
     expect(x.status).toBe(200) // 89 days: still inside the absolute lifetime
-    await q(`update "oauthRefreshToken" set "authTime" = null where "userId" = $1 and revoked is null`, [ids["staff@agrinas.test"]])
+    await q(`update "oauthRefreshToken" set "authTime" = null where "userId" = $1 and revoked is null`, [ids["staff@cendana.test"]])
     x = await token(nexus, { grant_type: "refresh_token", refresh_token: x.body.refresh_token, resource: AUD })
     expect(x.body.error).toBe("invalid_grant")
   })
@@ -1609,40 +1609,40 @@ describe("P6 reserved platform_* roles (§3.6, CONSOLE §0)", () => {
   const post = (jar: Jar, path: string, body: unknown) =>
     req(A_HOST, `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body) })
   test("outside the platform org: create-role, rename, update-member-role, invitation, add-member all rejected", async () => {
-    const owner = await signIn(A_HOST, "owner@agrinas.test")
-    const agr = await ORG("agrinas")
+    const owner = await signIn(A_HOST, "owner@cendana.test")
+    const agr = await ORG("cendana")
     let r = await post(owner, "create-role", { organizationId: agr, role: "platform_admin", permission: { "nexus:box": ["read"] } })
     expect(r.status).toBe(403)
     r = await post(owner, "create-role", { organizationId: agr, role: "Platform_Admin", permission: { "nexus:box": ["read"] } })
     expect(r.status).toBe(400) // outside the grammar, before Better Auth case-folds it
     r = await post(owner, "update-role", { organizationId: agr, roleName: "site_manager", data: { roleName: "platform_support" } })
     expect(r.status).toBe(403)
-    const m = (await q(`select m.id from member m where m."userId" = $1`, [ids["nobody@agrinas.test"]]))[0].id
+    const m = (await q(`select m.id from member m where m."userId" = $1`, [ids["nobody@cendana.test"]]))[0].id
     r = await post(owner, "update-member-role", { organizationId: agr, memberId: m, role: "platform_admin" })
     expect(r.status).toBe(403)
     r = await post(owner, "update-member-role", { organizationId: agr, memberId: m, role: ["member", "platform_owner"] })
     expect(r.status).toBe(403)
-    r = await post(owner, "invite-member", { organizationId: agr, email: "x@agrinas.test", role: "platform_auditor" })
+    r = await post(owner, "invite-member", { organizationId: agr, email: "x@cendana.test", role: "platform_auditor" })
     expect(r.status).toBe(403)
     r = await post(owner, "update-member-role", { organizationId: agr, memberId: m, role: " site_manager" })
     expect(r.status).toBe(400)
-    r = await post(owner, "invite-member", { organizationId: agr, email: "x@agrinas.test", role: "member, owner" })
+    r = await post(owner, "invite-member", { organizationId: agr, email: "x@cendana.test", role: "member, owner" })
     expect(r.status).toBe(400)
     for (const role of ["member,", ",member", "member,,owner", ["member", ""], []] as unknown[]) {
       expect((await post(owner, "update-member-role", { organizationId: agr, memberId: m, role })).status).toBe(400)
-      expect((await post(owner, "invite-member", { organizationId: agr, email: "empty-token@agrinas.test", role })).status).toBe(400)
+      expect((await post(owner, "invite-member", { organizationId: agr, email: "empty-token@cendana.test", role })).status).toBe(400)
     }
-    expect(await q(`select 1 from invitation where email = 'empty-token@agrinas.test'`)).toEqual([])
+    expect(await q(`select 1 from invitation where email = 'empty-token@cendana.test'`)).toEqual([])
     // addMember has no HTTP route (server-only); the organizationHooks gate covers it (here via the CLI path).
-    await expect(cli("member", "agrinas", "owner@noov.test", "platform_admin")).rejects.toThrow(/reserved_role/)
+    await expect(cli("member", "cendana", "owner@noov.test", "platform_admin")).rejects.toThrow(/reserved_role/)
     expect((await q(`select count(*)::int n from "organizationRole" where role like 'platform%'`))[0].n).toBe(0)
     expect((await q(`select count(*)::int n from member where role like '%platform_%' and "organizationId"=$1`,[agr]))[0].n).toBe(0)
   })
   test("tenant owner of the platform org cannot assign platform_* roles", async () => {
     const owner = await signIn(A_HOST, "owner@noov.test") // Better Auth made them `owner` of the platform org
     const noov = await ORG("noovoleum")
-    await cli("member", "noovoleum", "staff@agrinas.test", "member")
-    const m = (await q(`select id from member where "userId" = $1 and "organizationId" = $2`, [ids["staff@agrinas.test"], noov]))[0].id
+    await cli("member", "noovoleum", "staff@cendana.test", "member")
+    const m = (await q(`select id from member where "userId" = $1 and "organizationId" = $2`, [ids["staff@cendana.test"], noov]))[0].id
     const platformRolesBefore = (await q(`select count(*)::int n from member where role like '%platform_%'`))[0].n
     // B1: platform roles are code constants (never rows), and the platform org takes no native mutation from a session.
     for (const [path, body] of [
@@ -1700,7 +1700,7 @@ describe("P7 app onboarding + machine registration (§8.0, §8.1)", () => {
     const r = await register("nexus", process.env.ACL_REGISTER_TOKEN ?? "anything", {})
     expect(r.status).toBe(401)
     // A user access token (has orgs + sid) is rejected too.
-    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+    const t = await login(await signIn(A_HOST, "staff@cendana.test"), nexus)
     const r2 = await register("nexus", t.access_token, {})
     expect(r2.status).toBe(401)
   })
@@ -1723,7 +1723,7 @@ describe("P8 review closures (R-proofs)", () => {
     req(host, `/api/auth/${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify(body) })
 
   test("M1: authorize without resource -> invalid_target; machine audience refused in user flows", async () => {
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     const { challenge } = pkce()
     const qs = authorizeQs(nexus, challenge); qs.delete("resource")
     let r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
@@ -1735,7 +1735,7 @@ describe("P8 review closures (R-proofs)", () => {
     expect((await r.json()).error).toBe("invalid_target")
   })
   test("M1: code for app A cannot be exchanged for a sibling or machine audience", async () => {
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     for (const other of [AUD_B, `${ORIGIN}/v1/apps`, `${ORIGIN}/v1/decisions`]) {
       const { verifier, challenge } = pkce()
       const code = (await authorize(A_HOST, jar, nexus, challenge)).searchParams.get("code")!
@@ -1745,7 +1745,7 @@ describe("P8 review closures (R-proofs)", () => {
     }
   })
   test("§4.3.1: more than one application resource -> invalid_target on authorize, code exchange and client_credentials", async () => {
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     const before = await codeRows()
     const qs = authorizeQs(nexus, pkce().challenge); qs.append("resource", AUD_B)
     let r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
@@ -1768,7 +1768,7 @@ describe("P8 review closures (R-proofs)", () => {
     expect(t.status).toBe(200)
   })
   test("M8: POST /oauth2/authorize (form body) is gated like GET", async () => {
-    const jar = await signIn(A_HOST, "nobody@agrinas.test")
+    const jar = await signIn(A_HOST, "nobody@cendana.test")
     const before = await codeRows()
     const r = await req(A_HOST, "/api/auth/oauth2/authorize", { method: "POST", jar, headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json", origin: `http://${A_HOST}` }, body: authorizeQs(nexus, pkce().challenge) })
     const loc = r.headers.get("location") ?? (await r.json()).url
@@ -1776,7 +1776,7 @@ describe("P8 review closures (R-proofs)", () => {
     expect(await codeRows()).toBe(before)
   })
   test("M8: unregistered redirect_uri and unlinked resource fail closed with 400, no redirect", async () => {
-    const jar = await signIn(A_HOST, "nobody@agrinas.test")
+    const jar = await signIn(A_HOST, "nobody@cendana.test")
     const qs = authorizeQs(nexus, pkce().challenge)
     qs.set("redirect_uri", "https://evil.test/cb")
     let r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
@@ -1787,7 +1787,7 @@ describe("P8 review closures (R-proofs)", () => {
     expect(r.status).toBe(400)
   })
   test("M8: prompt=none without app access fails closed (no code)", async () => {
-    const jar = await signIn(A_HOST, "nobody@agrinas.test")
+    const jar = await signIn(A_HOST, "nobody@cendana.test")
     const before = await codeRows()
     const qs = authorizeQs(nexus, pkce().challenge); qs.set("prompt", "none")
     const r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
@@ -1796,7 +1796,7 @@ describe("P8 review closures (R-proofs)", () => {
     expect(await codeRows()).toBe(before)
   })
   test("M2: get-session issues no session JWT", async () => {
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     const r = await req(A_HOST, "/api/auth/get-session", { jar })
     expect(r.status).toBe(200)
     expect(r.headers.get("set-auth-jwt")).toBeNull()
@@ -1804,7 +1804,7 @@ describe("P8 review closures (R-proofs)", () => {
   test("M4/CONSOLE §5: native client-mutation, rotate-secret, impersonation and org-delete routes are off", async () => {
     const admin = await signIn(A_HOST, "admin@noov.test")
     for (const path of ["oauth2/client/rotate-secret", "oauth2/update-client", "oauth2/create-client", "admin/oauth2/create-client", "admin/impersonate-user", "admin/set-user-password", "organization/delete"]) {
-      const r = await post(admin, path, { client_id: nexus.id, userId: ids["staff@agrinas.test"], organizationId: await ORG("agrinas") })
+      const r = await post(admin, path, { client_id: nexus.id, userId: ids["staff@cendana.test"], organizationId: await ORG("cendana") })
       expect([path, r.status]).toEqual([path, 404])
     }
     // nexus's secret still works (rotate-secret did not run).
@@ -1829,7 +1829,7 @@ describe("P8 review closures (R-proofs)", () => {
     } finally { await qa(`update "oauthClient" set disabled = false where "clientId" = $1`, [nexus.id]) }
   })
   test("m9: machine scopes are not requestable in a user flow", async () => {
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     const qs = authorizeQs(nexus, pkce().challenge); qs.set("scope", "openid apps:register")
     const r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
     const loc = r.headers.get("location") ?? (await r.json().catch(() => ({}))).url
@@ -1859,11 +1859,11 @@ describe("P8 review closures (R-proofs)", () => {
     } finally { await app.end() }
   })
   test("M8: session past expiresAt and an expired ban are handled both ways", async () => {
-    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
-    await qa(`update "user" set banned = true, "banExpires" = now() - interval '1 minute' where id = $1`, [ids["staff@agrinas.test"]])
+    const t = await login(await signIn(A_HOST, "staff@cendana.test"), nexus)
+    await qa(`update "user" set banned = true, "banExpires" = now() - interval '1 minute' where id = $1`, [ids["staff@cendana.test"]])
     let x = await token(nexus, { grant_type: "refresh_token", refresh_token: t.refresh_token, resource: AUD })
     expect(x.status).toBe(200) // ban expired: allowed
-    await qa(`update "user" set banned = false, "banExpires" = null where id = $1`, [ids["staff@agrinas.test"]])
+    await qa(`update "user" set banned = false, "banExpires" = null where id = $1`, [ids["staff@cendana.test"]])
     const sid = (await q(`select "sessionId" s from "oauthRefreshToken" where token = $1`, [createHash("sha256").update(x.body.refresh_token).digest("base64url")]))[0].s
     await q(`update session set "expiresAt" = now() - interval '1 second' where id = $1`, [sid])
     x = await token(nexus, { grant_type: "refresh_token", refresh_token: x.body.refresh_token, resource: AUD })
@@ -1875,7 +1875,7 @@ describe("P8 review closures (R-proofs)", () => {
     try {
       // SafeUrlSchema forbids private hosts at registration; the test points the existing client at a local stub directly.
       await qa(`update "oauthClient" set "backchannelLogoutUri" = $1 where "clientId" = $2`, [`http://127.0.0.1:${stub.port}/bcl`, nexus.id])
-      const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+      const t = await login(await signIn(A_HOST, "staff@cendana.test"), nexus)
       const sid = decodeJwt(t.id_token).sid as string
       const r = await req(H(), `/v1/sessions/${sid}/end`, { method: "POST", headers: { authorization: basic(nexus) } })
       expect(r.status).toBe(204)
@@ -1906,10 +1906,10 @@ describe("P9 delta closures (R-proofs-delta)", () => {
     req(A_HOST, `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body) })
 
   test("B1: conflicting selectors cannot reach the platform org (active-platform rename, foreign invitation)", async () => {
-    const noov = await ORG("noovoleum"), agr = await ORG("agrinas")
+    const noov = await ORG("noovoleum"), agr = await ORG("cendana")
     const owner = await signIn(A_HOST, "owner@noov.test")
-    // owner@noov is also invited into agrinas: a tenant invitation id to smuggle.
-    const agrOwner = await signIn(A_HOST, "owner@agrinas.test")
+    // owner@noov is also invited into cendana: a tenant invitation id to smuggle.
+    const agrOwner = await signIn(A_HOST, "owner@cendana.test")
     let r = await post(agrOwner, "invite-member", { organizationId: agr, email: "owner@noov.test", role: "member" })
     expect(r.status).toBe(200)
     const tenantInv = (await r.json()).id as string
@@ -1918,9 +1918,9 @@ describe("P9 delta closures (R-proofs-delta)", () => {
     expect(r.status).toBe(403)
     // platform invitation (fixture) + tenant org selector on accept/reject/cancel
     const [pinv] = await qa<{ id: string }>(`insert into invitation (id, "organizationId", email, role, status, "inviterId", "expiresAt", "createdAt")
-      values ('pinv-' || md5(random()::text), $1, 'staff@agrinas.test', 'member', 'pending', $2, now() + interval '1 day', now()) returning id`, [noov, ids["owner@noov.test"]])
-    const staff = await signIn(A_HOST, "nobody@agrinas.test")
-    await qa(`update invitation set email = 'nobody@agrinas.test' where id = $1`, [pinv!.id])
+      values ('pinv-' || md5(random()::text), $1, 'staff@cendana.test', 'member', 'pending', $2, now() + interval '1 day', now()) returning id`, [noov, ids["owner@noov.test"]])
+    const staff = await signIn(A_HOST, "nobody@cendana.test")
+    await qa(`update invitation set email = 'nobody@cendana.test' where id = $1`, [pinv!.id])
     for (const path of ["accept-invitation", "reject-invitation"]) {
       r = await post(staff, path, { invitationId: pinv!.id, organizationId: agr })
       expect([path, r.status]).toEqual([path, 403])
@@ -1929,7 +1929,7 @@ describe("P9 delta closures (R-proofs-delta)", () => {
     expect(r.status).toBe(403)
     expect((await q(`select slug from organization where id = $1`, [noov]))[0].slug).toBe("noovoleum")
     expect((await q(`select status from invitation where id = $1`, [pinv!.id]))[0].status).toBe("pending")
-    expect((await q(`select count(*)::int n from member where "organizationId" = $1 and "userId" = $2`, [noov, ids["nobody@agrinas.test"]]))[0].n).toBe(0)
+    expect((await q(`select count(*)::int n from member where "organizationId" = $1 and "userId" = $2`, [noov, ids["nobody@cendana.test"]]))[0].n).toBe(0)
   })
   test("N2: platform roles pass catalog + ceiling (empty platform ceiling -> no auth:* permissions)", async () => {
     // System capabilities are migration-owned, never registered by an application client.
@@ -1946,19 +1946,19 @@ describe("P9 delta closures (R-proofs-delta)", () => {
     expect(await me()).toEqual(["auth:org:read"]) // in ceiling AND catalog; auth:user:* not in catalog
   })
   test("N3: sign-in after an expired temporary ban works (Better Auth's anonymous auto-unban is allowed)", async () => {
-    await qa(`update "user" set banned = true, "banExpires" = now() - interval '1 minute' where id = $1`, [ids["staff2@agrinas.test"]])
-    await signIn(A_HOST, "staff2@agrinas.test")
-    expect((await q(`select banned from "user" where id = $1`, [ids["staff2@agrinas.test"]]))[0].banned).toBe(false)
+    await qa(`update "user" set banned = true, "banExpires" = now() - interval '1 minute' where id = $1`, [ids["staff2@cendana.test"]])
+    await signIn(A_HOST, "staff2@cendana.test")
+    expect((await q(`select banned from "user" where id = $1`, [ids["staff2@cendana.test"]]))[0].banned).toBe(false)
     // ...but an anonymous privilege change is still refused
-    await expect(db.query(`update "user" set role = 'admin' where id = $1`, [ids["staff2@agrinas.test"]])).rejects.toThrow(/unattributed/)
+    await expect(db.query(`update "user" set role = 'admin' where id = $1`, [ids["staff2@cendana.test"]])).rejects.toThrow(/unattributed/)
   })
   test("M8: future ban with the session kept -> refresh refused", async () => {
-    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
-    await qa(`update "user" set banned = true, "banExpires" = now() + interval '1 day' where id = $1`, [ids["staff@agrinas.test"]])
+    const t = await login(await signIn(A_HOST, "staff@cendana.test"), nexus)
+    await qa(`update "user" set banned = true, "banExpires" = now() + interval '1 day' where id = $1`, [ids["staff@cendana.test"]])
     try {
       const x = await token(nexus, { grant_type: "refresh_token", refresh_token: t.refresh_token, resource: AUD })
       expect(x.body.error).toBe("invalid_grant")
-    } finally { await qa(`update "user" set banned = false, "banExpires" = null where id = $1`, [ids["staff@agrinas.test"]]) }
+    } finally { await qa(`update "user" set banned = false, "banExpires" = null where id = $1`, [ids["staff@cendana.test"]]) }
   })
   test("M8: machine token shape — validly signed, right aud/scope; orgs, sid or sub!=azp each -> 401; control -> 200", async () => {
     const pk = await q<{ kid: string; private_jwk: string }>(`select kid, private_jwk from signing_key where not_before <= now() order by not_before desc limit 1`)
@@ -1976,7 +1976,7 @@ describe("P9 delta closures (R-proofs-delta)", () => {
     const pk = await q<{ kid: string; private_jwk: string }>(`select kid, private_jwk from signing_key where not_before <= now() order by not_before desc limit 1`)
     const { symmetricDecrypt } = await import("better-auth/crypto")
     const key = await importJWK(JSON.parse(await symmetricDecrypt({ key: env.BETTER_AUTH_SECRET!, data: pk[0]!.private_jwk })), "ES256")
-    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+    const t = await login(await signIn(A_HOST, "staff@cendana.test"), nexus)
     const user = decodeJwt(t.access_token)
     const machine = { scope: "apps:register", azp: nexus.id, sub: nexus.id, aud: `${ORIGIN}/v1/apps` }
     const mint = (claims: Record<string, unknown>, extra: Record<string, unknown>) => new SignJWT({ ...claims, ...extra })
@@ -2031,12 +2031,12 @@ describe("P10 contract claims", () => {
   const P = (jwt: string) => decodeJwt(jwt) as any
   const KEYS = "id,kind,name,parent_id,path,permissions,roles,scope,slug"
   test("§4.3/§4.3a: user token nv + org entries; ID token without orgs; machine token nv, no orgs", async () => {
-    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+    const t = await login(await signIn(A_HOST, "staff@cendana.test"), nexus)
     const p = P(t.access_token)
     expect(p.nv).toBe("1")
     expect("role" in p).toBe(false)
-    const agr = await ORG("agrinas")
-    expect(p.orgs.filter((o: any) => o.id === agr)).toEqual([{ id: agr, slug: "agrinas", name: "Agrinas", kind: "partner", parent_id: null, path: [agr], scope: "org", roles: ["site_manager"], permissions: ["nexus:box:read"] }])
+    const agr = await ORG("cendana")
+    expect(p.orgs.filter((o: any) => o.id === agr)).toEqual([{ id: agr, slug: "cendana", name: "Cendana", kind: "partner", parent_id: null, path: [agr], scope: "org", roles: ["site_manager"], permissions: ["nexus:box:read"] }])
     // staff is also a plain member of the platform org (P6): zero effective permissions -> no entry.
     expect(p.orgs.every((o: any) => o.permissions.length > 0 && Object.keys(o).sort().join() === KEYS)).toBe(true)
     const id = P(t.id_token)
@@ -2047,23 +2047,23 @@ describe("P10 contract claims", () => {
     for (const k of ["orgs", "orgs_overflow", "sid", "email", "name"]) expect([k, k in m]).toEqual([k, false])
   })
   test("§3/§4.4: path root-first, subtree scope as a second entry, ancestor status and path ceilings", async () => {
-    const agr = await ORG("agrinas")
-    await cli("user", "regional@agrinas.test", "Regional")
-    const north = await cli("org", "agr-north", "Agrinas North", "owner@agrinas.test", "--parent", "agrinas", "--kind", "unit")
-    const na = await cli("org", "agr-north-a", "Agrinas North A", "owner@agrinas.test", "--parent", "agr-north", "--kind", "unit")
-    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read"] }))
-    await cli("ceiling", "agr-north-a", JSON.stringify({ "nexus:box": ["read", "command"] }))
-    const owner = await signIn(A_HOST, "owner@agrinas.test")
+    const agr = await ORG("cendana")
+    await cli("user", "regional@cendana.test", "Regional")
+    const north = await cli("org", "cen-north", "Cendana North", "owner@cendana.test", "--parent", "cendana", "--kind", "unit")
+    const na = await cli("org", "cen-north-a", "Cendana North A", "owner@cendana.test", "--parent", "cen-north", "--kind", "unit")
+    await cli("ceiling", "cen-north", JSON.stringify({ "nexus:box": ["read"] }))
+    await cli("ceiling", "cen-north-a", JSON.stringify({ "nexus:box": ["read", "command"] }))
+    const owner = await signIn(A_HOST, "owner@cendana.test")
     const r = await req(A_HOST, "/api/auth/organization/create-role", { method: "POST", jar: owner, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ organizationId: agr, role: "regional", permission: { "nexus:box": ["command"] } }) })
     expect(r.status).toBe(200)
-    await expect(cli("role-scope", "agr-north", "regional", "subtree")).rejects.toThrow(/platform or partner/) // unit org
-    await cli("role-scope", "agrinas", "regional", "subtree")
-    await cli("member", "agrinas", "regional@agrinas.test", "member")
-    await qa(`update member set role = 'site_manager,regional' where "organizationId" = $1 and "userId" = (select id from "user" where email = 'regional@agrinas.test')`, [agr])
-    await cli("member", "agr-north-a", "regional@agrinas.test", "owner")
-    const me = async () => P((await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)).access_token)
+    await expect(cli("role-scope", "cen-north", "regional", "subtree")).rejects.toThrow(/platform or partner/) // unit org
+    await cli("role-scope", "cendana", "regional", "subtree")
+    await cli("member", "cendana", "regional@cendana.test", "member")
+    await qa(`update member set role = 'site_manager,regional' where "organizationId" = $1 and "userId" = (select id from "user" where email = 'regional@cendana.test')`, [agr])
+    await cli("member", "cen-north-a", "regional@cendana.test", "owner")
+    const me = async () => P((await login(await signIn(A_HOST, "regional@cendana.test"), nexus)).access_token)
     const host = new URL(ORIGIN).host
-    const jar = await signIn(host, "regional@agrinas.test")
+    const jar = await signIn(host, "regional@cendana.test")
     const dashboard = async () => {
       const r = await req(host, "/v1/me/apps/overview", {jar})
       expect(r.status).toBe(200)
@@ -2077,7 +2077,7 @@ describe("P10 contract claims", () => {
     expect(p.orgs.filter((o: any) => o.id === agr).map((o: any) => [o.scope, o.roles, o.permissions]))
       .toEqual([["org", ["site_manager"], ["nexus:box:read"]], ["subtree", ["regional"], ["nexus:box:command"]]])
     // owner holds the whole catalog; the grandchild gets it ∩ every ceiling on its path (read only).
-    expect(p.orgs.find((o: any) => o.id === na)).toEqual({ id: na, slug: "agr-north-a", name: "Agrinas North A", kind: "unit", parent_id: north, path: [agr, north, na], scope: "org", roles: ["owner"], permissions: ["nexus:box:read"] })
+    expect(p.orgs.find((o: any) => o.id === na)).toEqual({ id: na, slug: "cen-north-a", name: "Cendana North A", kind: "unit", parent_id: north, path: [agr, north, na], scope: "org", roles: ["owner"], permissions: ["nexus:box:read"] })
     const keys = p.orgs.map((o: any) => `${o.id}\u0000${o.scope}`)
     expect([...keys].sort()).toEqual(keys)
     await qa(`update organization set status = 'suspended' where id = $1`, [north]) // ancestor suspended
@@ -2086,21 +2086,21 @@ describe("P10 contract claims", () => {
     expect(await dashboard()).toEqual([agr])
     await qa(`update organization set status = 'active' where id = $1`, [north])
     expect(await dashboard()).toEqual([agr, na])
-    await cli("ceiling", "agr-north", JSON.stringify({ "warden:run": ["read"] })) // parent ceiling no longer allows nexus
+    await cli("ceiling", "cen-north", JSON.stringify({ "warden:run": ["read"] })) // parent ceiling no longer allows nexus
     p = await me()
     expect(p.orgs.some((o: any) => o.id === na)).toBe(false)
-    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read"] }))
+    await cli("ceiling", "cen-north", JSON.stringify({ "nexus:box": ["read"] }))
   })
   test("§4.5: a token over 6144 bytes carries orgs: [] + orgs_overflow: true", async () => {
-    await cli("user", "many@agrinas.test", "Many Orgs")
-    const uid = (await q(`select id from "user" where email = 'many@agrinas.test'`))[0].id
+    await cli("user", "many@cendana.test", "Many Orgs")
+    const uid = (await q(`select id from "user" where email = 'many@cendana.test'`))[0].id
     for (let i = 0; i < 40; i++) {
       const id = `ovf-${String(i).padStart(2, "0")}-${"x".repeat(40)}`
       await qa(`insert into organization (id, name, slug, "createdAt") values ($1, $2, $3, now())`, [id, `Overflow org ${i} ${"y".repeat(30)}`, `ovf-${String(i).padStart(2, "0")}`])
       await qa(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'owner', now())`, [`m-${id}`, id, uid])
       await qa(`insert into acl_org_ceiling values ($1, 'nexus:box', 'read'), ($1, 'nexus:box', 'command')`, [id])
     }
-    const t = await login(await signIn(A_HOST, "many@agrinas.test"), nexus)
+    const t = await login(await signIn(A_HOST, "many@cendana.test"), nexus)
     expect(t.access_token.length).toBeLessThanOrEqual(6144)
     const p = P(t.access_token)
     expect([p.orgs, p.orgs_overflow]).toEqual([[], true])
@@ -2122,7 +2122,7 @@ describe("P11 /v1 problem+json (§10)", () => {
       expect([b.status, b.code, typeof b.type, typeof b.title, typeof b.detail]).toEqual([status, code, "string", "string", "string"])
       if (status === 401) expect(r.headers.get("www-authenticate")).toMatch(/^Bearer/)
     }
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     const r = await req(H(), "/v1/audit", { jar })
     expect([r.status, r.headers.get("content-type")?.split(";")[0], (await r.json()).code]).toEqual([403, "application/problem+json", "forbidden"])
   })
@@ -2137,7 +2137,7 @@ describe("P12 consumer endpoints", () => {
   }
   const machine = async (c: Client, scope: string, aud: string) => (await token(c, { grant_type: "client_credentials", scope, resource: aud })).body.access_token as string
   test("/v1/me/orgs: token's org entries, paged under one revision; change mid-walk -> 409 snapshot_expired; overflow resolves", async () => {
-    const t = await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)
+    const t = await login(await signIn(A_HOST, "regional@cendana.test"), nexus)
     const all = await get("/v1/me/orgs", t.access_token)
     expect(all.status).toBe(200)
     expect(all.body.items).toEqual(decodeJwt(t.access_token).orgs)
@@ -2146,20 +2146,20 @@ describe("P12 consumer endpoints", () => {
     expect([p1.body.items.length, typeof p1.body.next_cursor, p1.body.revision]).toEqual([1, "string", all.body.revision])
     const p2 = await get(`/v1/me/orgs?limit=1&cursor=${encodeURIComponent(p1.body.next_cursor)}`, t.access_token)
     expect([p2.status, p2.body.items[0], p2.body.revision]).toEqual([200, all.body.items[1], all.body.revision])
-    await cli("ceiling", "agr-north-a", JSON.stringify({ "nexus:box": ["command"] })) // snapshot changes
+    await cli("ceiling", "cen-north-a", JSON.stringify({ "nexus:box": ["command"] })) // snapshot changes
     const p3 = await get(`/v1/me/orgs?limit=1&cursor=${encodeURIComponent(p2.body.next_cursor)}`, t.access_token)
     expect([p3.status, p3.body.code]).toEqual([409, "snapshot_expired"])
-    await cli("ceiling", "agr-north-a", JSON.stringify({ "nexus:box": ["read", "command"] }))
-    const many = await login(await signIn(A_HOST, "many@agrinas.test"), nexus)
+    await cli("ceiling", "cen-north-a", JSON.stringify({ "nexus:box": ["read", "command"] }))
+    const many = await login(await signIn(A_HOST, "many@cendana.test"), nexus)
     const m = await get("/v1/me/orgs", many.access_token)
     expect([m.status, m.body.items.length, m.body.next_cursor]).toEqual([200, 40, null])
     expect((await get("/v1/me/orgs", await machine(nexus, "decisions", `${ORIGIN}/v1/decisions`))).status).toBe(401)
     expect((await req(H(), "/v1/me/orgs")).status).toBe(401)
   })
   test("/v1/orgs/{id}: facts for the token audience; ceiling = path intersection; suspended ancestor -> not eligible; foreign org 404", async () => {
-    const north = await ORG("agr-north"), agr = await ORG("agrinas")
-    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read", "command"] }))
-    const t = (await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)).access_token
+    const north = await ORG("cen-north"), agr = await ORG("cendana")
+    await cli("ceiling", "cen-north", JSON.stringify({ "nexus:box": ["read", "command"] }))
+    const t = (await login(await signIn(A_HOST, "regional@cendana.test"), nexus)).access_token
     let f = await get(`/v1/orgs/${north}`, t)
     expect(f.status).toBe(200)
     expect({ ...f.body, revision: 0, expires_at: 0 }).toEqual({ id: north, audience: AUD, path: [agr, north], status: "active", eligible: true, ceiling: ["box:command", "box:read"].map((p) => `nexus:${p}`), revision: 0, expires_at: 0 })
@@ -2173,8 +2173,8 @@ describe("P12 consumer endpoints", () => {
     expect((await get(`/v1/orgs/${north}`, "nope")).status).toBe(401)
   })
   test("org-facts visibility uses current membership, not effective grants or stale token entries", async () => {
-    const agr = await ORG("agrinas"), north = await ORG("agr-north")
-    const t = (await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)).access_token
+    const agr = await ORG("cendana"), north = await ORG("cen-north")
+    const t = (await login(await signIn(A_HOST, "regional@cendana.test"), nexus)).access_token
     const uid = decodeJwt(t).sub!
     const membership = (await q(`select id, role from member where "userId" = $1 and "organizationId" = $2`, [uid, agr]))[0]
     await qa(`update member set role = 'member' where id = $1`, [membership.id])
@@ -2188,11 +2188,11 @@ describe("P12 consumer endpoints", () => {
     }
   })
   test("overflow token facts use current membership; unrelated and deleted targets stay hidden", async () => {
-    const t = (await login(await signIn(A_HOST, "many@agrinas.test"), nexus)).access_token
+    const t = (await login(await signIn(A_HOST, "many@cendana.test"), nexus)).access_token
     expect([decodeJwt(t).orgs, decodeJwt(t).orgs_overflow]).toEqual([[], true])
     const target = await ORG("ovf-00")
     expect((await get(`/v1/orgs/${target}`, t)).status).toBe(200)
-    expect((await get(`/v1/orgs/${await ORG("agrinas")}`, t)).status).toBe(404)
+    expect((await get(`/v1/orgs/${await ORG("cendana")}`, t)).status).toBe(404)
     const org = (await q(`select * from organization where id = $1`, [target]))[0]
     const members = await q(`select * from member where "organizationId" = $1`, [target])
     await qa(`delete from organization where id = $1`, [target])
@@ -2203,8 +2203,8 @@ describe("P12 consumer endpoints", () => {
     }
   })
   test("POST /v1/decisions: machine token + user token of the same client; subtree evaluated on current data; deny paths", async () => {
-    const north = await ORG("agr-north")
-    const jar = await signIn(A_HOST, "regional@agrinas.test")
+    const north = await ORG("cen-north")
+    const jar = await signIn(A_HOST, "regional@cendana.test")
     const u = (await login(jar, nexus)).access_token
     const d = await machine(nexus, "decisions", `${ORIGIN}/v1/decisions`)
     const decide = async (m: string, body: unknown) => {
@@ -2214,9 +2214,9 @@ describe("P12 consumer endpoints", () => {
     let r = await decide(d, { token: u, org: north, permission: "nexus:box:command" })
     expect([r.status, r.body.allow, typeof r.body.revision]).toEqual([200, true, "string"])
     expect((await decide(d, { token: u, org: north, permission: "nexus:box:read" })).body.allow).toBe(false) // org-scoped grant only
-    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read"] })) // current data, same token
+    await cli("ceiling", "cen-north", JSON.stringify({ "nexus:box": ["read"] })) // current data, same token
     expect((await decide(d, { token: u, org: north, permission: "nexus:box:command" })).body.allow).toBe(false)
-    await cli("ceiling", "agr-north", JSON.stringify({ "nexus:box": ["read", "command"] }))
+    await cli("ceiling", "cen-north", JSON.stringify({ "nexus:box": ["read", "command"] }))
     // another app's machine token cannot ask about nexus's user token
     expect((await decide(await machine(warden, "decisions", `${ORIGIN}/v1/decisions`), { token: u, org: north, permission: "nexus:box:command" })).body.allow).toBe(false)
     expect((await decide(await machine(nexus, "apps:register", `${ORIGIN}/v1/apps`), { token: u, org: north, permission: "nexus:box:command" })).status).toBe(401)
@@ -2260,7 +2260,7 @@ describe("P13 manifest protocol", () => {
     expect(race.map((x) => x.status).sort()).toEqual([200, 412])
     r = await get(); let current = await r.json(); let e = r.headers.get("etag")!
     expect(e).not.toBe(etag)
-    const agr = await ORG("agrinas")
+    const agr = await ORG("cendana")
     await qa(`insert into "organizationRole" (id, "organizationId", role, permission, "createdAt") values ('manifest-role',$1,'manifest_role',$2,now())`, [agr, JSON.stringify({ "manifest:box.firmware": ["deploy"] })])
     const removed = { ...current, manifest_version: current.manifest_version + 1, permissions: { "box.firmware": { actions: ["read"] } } }
     r = await put(removed, { "if-match": e })
@@ -2296,11 +2296,11 @@ describe("P14 SDK/server interop", () => {
     await auth.registerPermissions({ manifest_version: 1, display_name: "Nexus", permissions: { box: { actions: ["command", "read"] } } })
     await auth.registerPermissions({ manifest_version: 1, display_name: "Nexus", permissions: { box: { actions: ["read", "command"] } } })
     const jwks = await (await req(new URL(ORIGIN).host, "/api/auth/jwks")).json()
-    const t = (await login(await signIn(A_HOST, "regional@agrinas.test"), nexus)).access_token
+    const t = (await login(await signIn(A_HOST, "regional@cendana.test"), nexus)).access_token
     const claims = await verifyAccessToken(t, { issuer: ISSUER, audience: AUD, jwks })
     const transport = { baseURL: ORIGIN, token: t, fetch: wire }
     const orgs = await resolveOrgs(claims, transport)
-    const north = await ORG("agr-north"), agr = await ORG("agrinas")
+    const north = await ORG("cen-north"), agr = await ORG("cendana")
     const facts = await orgFactsClient(transport, claims)(north)
     expect(can(orgs, north, "nexus:box:command", facts)).toBe(true)
     expect(can(orgs, north, "nexus:box:read", facts)).toBe(false)
@@ -2312,7 +2312,7 @@ describe("P14 SDK/server interop", () => {
       expect(can(orgs, north, "nexus:box:command", suspended)).toBe(false)
       expect((await auth.decide(t, north, "nexus:box:command")).allow).toBe(false)
     } finally { await qa(`update organization set status = 'active' where id = $1`, [agr]) }
-    const many = (await login(await signIn(A_HOST, "many@agrinas.test"), nexus)).access_token
+    const many = (await login(await signIn(A_HOST, "many@cendana.test"), nexus)).access_token
     const overflow = await verifyAccessToken(many, { issuer: ISSUER, audience: AUD, jwks })
     expect(overflow.orgs_overflow).toBe(true)
     const resolved = await resolveOrgs(overflow, { baseURL: ORIGIN, token: many, fetch: wire })
@@ -2344,7 +2344,7 @@ describe("P17 wakeup, replicas and bounded contention", () => {
     const second=spawnServer([NODE,"dist/server/server/main.js"], {...env,DATABASE_URL:appUrl(),RUN_MIGRATIONS:"0",PORT:String(secondPort)})
     try {
       await waitHealthy(secondBase,"second replica",second)
-      const agr=await ORG("agrinas"),userToken=(await login(await signIn(A_HOST,"owner@agrinas.test"),nexus)).access_token
+      const agr=await ORG("cendana"),userToken=(await login(await signIn(A_HOST,"owner@cendana.test"),nexus)).access_token
       const jwks=await(await req(host,"/api/auth/jwks")).json()
       const machine=(await token(nexus,{grant_type:"client_credentials",scope:"decisions",resource:`${ORIGIN}/v1/decisions`})).body.access_token
       const current=async(base=BASE)=>(await(await fetch(base+"/v1/engine/changes",{headers:{host,authorization:`Bearer ${machine}`}})).json()).revision as string
@@ -2439,10 +2439,10 @@ describe("P17 wakeup, replicas and bounded contention", () => {
         // This direct evaluator runs in the test process, not either bootstrapped HTTP server.
         // Initialize its builtin role statements from this snapshot, exactly as server boot does.
         await loadCatalog(snapshot)
-        const old=await orgAccess(ids["owner@agrinas.test"]!,[AUD],snapshot)
+        const old=await orgAccess(ids["owner@cendana.test"]!,[AUD],snapshot)
         expect(old.some(e=>e.id===agr&&e.permissions.includes("nexus:box:read"))).toBe(true)
         await qa(`update organization set status='suspended' where id=$1`,[agr])
-        expect((await orgAccess(ids["owner@agrinas.test"]!,[AUD],snapshot)).some(e=>e.id===agr)).toBe(true)
+        expect((await orgAccess(ids["owner@cendana.test"]!,[AUD],snapshot)).some(e=>e.id===agr)).toBe(true)
         await snapshot.query("commit")
         await x.syncAuthorizationChanges();expect(await x.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(false)
       }finally{await snapshot.query("rollback");snapshot.release();await qa(`update organization set status='active' where id=$1`,[agr])}
@@ -2451,13 +2451,13 @@ describe("P17 wakeup, replicas and bounded contention", () => {
       await Promise.all(Array.from({length:6},(_,worker)=>(async()=>{while(performance.now()<end){const start=performance.now();if(worker<2){await qa(`update organization set name=name where id=$1`,[agr]);writes.push(performance.now()-start)}else{const r=await req(host,"/v1/decisions",{method:"POST",headers:{...json(0),authorization:`Bearer ${machine}`},body:JSON.stringify({token:userToken,org:agr,permission:"nexus:box:read"})});expect(r.status).toBe(200);reads.push(performance.now()-start)}}})()))
       const stats=(xs:number[])=>{xs.sort((a,b)=>a-b);return {count:xs.length,per_second:xs.length/5,p50_ms:xs[Math.floor(xs.length*.5)],p95_ms:xs[Math.floor(xs.length*.95)],max_ms:xs.at(-1)}}
       console.log("ENGINE_CONTENTION",JSON.stringify({duration_seconds:5,workers:6,reads:stats(reads),writes:stats(writes)}));expect(reads.length).toBeGreaterThan(0);expect(writes.length).toBeGreaterThan(0)
-    } finally {await qa(`update organization set status='active' where slug='agrinas'`);await stopServer(second)}
+    } finally {await qa(`update organization set status='active' where slug='cendana'`);await stopServer(second)}
   },120000)
 })
 
 describe("P18 architecture review capability convergence",()=>{
  test("V-A: global admin is not authority; actual owner/auditor capabilities converge across console and provider hooks",async()=>{
-  const host=new URL(ORIGIN).host,platform=await ORG("noovoleum"),agr=await ORG("agrinas"),uid=ids["admin@noov.test"]
+  const host=new URL(ORIGIN).host,platform=await ORG("noovoleum"),agr=await ORG("cendana"),uid=ids["admin@noov.test"]
   const original=(await q(`select * from member where "organizationId"=$1 and "userId"=$2`,[platform,uid]))[0]
   const oldCeiling=await q(`select resource,action from acl_org_ceiling where org_id=$1`,[platform])
   const oldRole=(await q(`select role from "user" where id=$1`,[uid]))[0].role
@@ -2519,8 +2519,8 @@ describe("P16 engine vertical slices", () => {
   test("operator lifecycle/rotation, scoped linked policy, native-write invalidation and stale-JWT cache refusal", async () => {
     const { NoovAuth } = await import("../clients/ts/src/index.ts")
     const host = new URL(ORIGIN).host
-    const admin = await signIn(host,"admin@noov.test"), owner = await signIn(host,"owner@agrinas.test")
-    const platform = await ORG("noovoleum"), agr = await ORG("agrinas")
+    const admin = await signIn(host,"admin@noov.test"), owner = await signIn(host,"owner@cendana.test")
+    const platform = await ORG("noovoleum"), agr = await ORG("cendana")
     // Explicit current platform capability, not the legacy global admin flag.
     await cli("ceiling","noovoleum",JSON.stringify({"*": ["*"]}))
     await qa(`insert into acl_app(app,audience) values('auth','https://auth-engine.test') on conflict do nothing`)
@@ -2638,14 +2638,14 @@ describe("P16 engine vertical slices", () => {
     expect((await m2m()).status).toBe(401)
     { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/engineapp","PATCH",{disabled:false,...op.proof}) }
     // A template is a linked org-scoped additive role, still catalog ∩ all ceilings.
-    const member=(await q(`select id from member where "organizationId"=$1 and "userId"=$2`,[agr,ids["nobody@agrinas.test"]]))[0].id
+    const member=(await q(`select id from member where "organizationId"=$1 and "userId"=$2`,[agr,ids["nobody@cendana.test"]]))[0].id
     const path=`/orgs/${agr}/templates/engine_reader`
     expect((await call(owner,path,"PUT",{name:"Reader",permissions:["auth:app:manage"],version:1})).status).toBe(400)
     expect((await call(owner,path,"PUT",{name:"Reader",permissions:["nexus:unknown:write"],version:1})).status).toBe(403)
     await sdk.administer(headers(owner),path,"PUT",{name:"Reader",permissions:["nexus:box:read"],version:1})
     await sdk.administer(headers(owner),path+`/members/${member}`,"PUT",{})
     expect((await call(owner,`/orgs/${platform}/templates`)).status).toBe(403)
-    const userToken=(await login(await signIn(A_HOST,"nobody@agrinas.test"),nexus)).access_token
+    const userToken=(await login(await signIn(A_HOST,"nobody@cendana.test"),nexus)).access_token
     await sdk.syncAuthorizationChanges()
     expect(await sdk.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(true)
     // Delete through explicit attachment route. Signed feed invalidates both cached additions and removals.
@@ -2675,10 +2675,10 @@ describe("P16 engine vertical slices", () => {
     try { await sdk.syncAuthorizationChanges(); expect(await sdk.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(false) }
     finally { await qa(`update organization set status='active' where id=$1`,[agr]) }
     // User/client/session changes cannot be resurrected by replaying a still-signed JWT.
-    await qa(`update "user" set banned=true where id=$1`,[ids["nobody@agrinas.test"]])
+    await qa(`update "user" set banned=true where id=$1`,[ids["nobody@cendana.test"]])
     await sdk.syncAuthorizationChanges()
     await expect(sdk.authorize(userToken,AUD,agr,"nexus:box:read")).rejects.toThrow()
-    await qa(`update "user" set banned=false where id=$1`,[ids["nobody@agrinas.test"]])
+    await qa(`update "user" set banned=false where id=$1`,[ids["nobody@cendana.test"]])
     await sdk.syncAuthorizationChanges()
     expect(await sdk.authorize(userToken,AUD,agr,"nexus:box:read")).toBe(true)
     { const op = await nextPatchActor(); await sdk.administer(headers(op.jar),"/apps/nexus","PATCH",{disabled:true,...op.proof}) }
@@ -2702,10 +2702,10 @@ describe("P16 engine vertical slices", () => {
     await sdk.syncAuthorizationChanges()
     await expect(sdk.authorize(userToken,AUD,agr,"nexus:box:read")).rejects.toThrow()
     const machine=(await token(nexus,{grant_type:"client_credentials",scope:"decisions",resource:`${ORIGIN}/v1/decisions`})).body.access_token
-    const cross=(await login(await signIn(A_HOST,"owner@agrinas.test"),warden)).access_token
+    const cross=(await login(await signIn(A_HOST,"owner@cendana.test"),warden)).access_token
     const crossResponse=await req(host,"/v1/engine/authorization",{method:"POST",headers:{...json(0),authorization:`Bearer ${machine}`},body:JSON.stringify({token:cross,org:agr})})
     expect(crossResponse.status).toBe(401)
-    expect((await q(`select count(*)::int n from audit_event where tbl in ('acl_template','acl_attachment') and actor=$1`,[`user:${ids["owner@agrinas.test"]}`]))[0].n).toBeGreaterThan(0)
+    expect((await q(`select count(*)::int n from audit_event where tbl in ('acl_template','acl_attachment') and actor=$1`,[`user:${ids["owner@cendana.test"]}`]))[0].n).toBeGreaterThan(0)
     } finally {
       for (const h of p16Helpers) {
         await h.su.cleanup()
@@ -2735,8 +2735,8 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
   }
 
   test("org audit: tenant admins read only their org subtree; members without management get 403; platform audit readers read any org", async () => {
-    const agr = await ORG("agrinas"), platform = await ORG("noovoleum")
-    const owner = await signIn(host(), "owner@agrinas.test"), staff = await signIn(host(), "staff@agrinas.test"), admin = await signIn(host(), "admin@noov.test")
+    const agr = await ORG("cendana"), platform = await ORG("noovoleum")
+    const owner = await signIn(host(), "owner@cendana.test"), staff = await signIn(host(), "staff@cendana.test"), admin = await signIn(host(), "admin@noov.test")
     const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
     const savedCeiling = await ceilingOf(platform)
     // Another org's rows exist, so the filter is what keeps them out.
@@ -2754,7 +2754,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       // Member with an app role but no org management capability.
       expect((await orgAudit(staff, agr)).status).toBe(403)
       expect((await orgAudit({}, agr)).status).toBe(401)
-      // Platform audit reader, not an Agrinas member: any org, still only that org's rows.
+      // Platform audit reader, not an Cendana member: any org, still only that org's rows.
       if (adminMember) await qa(`update member set role='platform_owner' where id=$1`, [adminMember.id])
       else await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values('p19-platform',$1,$2,'platform_owner',now())`, [platform, ids["admin@noov.test"]])
       await cli("ceiling", "noovoleum", "{}")
@@ -2776,8 +2776,8 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
   })
 
   test("org ceiling: members and platform organization readers read it; anyone else gets the same 403 whether or not the org exists", async () => {
-    const agr = await ORG("agrinas"), platform = await ORG("noovoleum")
-    const owner = await signIn(host(), "owner@agrinas.test"), plain = await signIn(host(), "staff@agrinas.test"), admin = await signIn(host(), "admin@noov.test")
+    const agr = await ORG("cendana"), platform = await ORG("noovoleum")
+    const owner = await signIn(host(), "owner@cendana.test"), plain = await signIn(host(), "staff@cendana.test"), admin = await signIn(host(), "admin@noov.test")
     const read = async (jar: Jar, org: string) => {
       const r = await req(host(), `/v1/orgs/${org}/ceiling`, { jar, headers: { accept: "application/json" } })
       return { status: r.status, body: await r.json() }
@@ -2796,7 +2796,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
         const own = await read(jar, agr)
         expect([own.status, own.body.permissions.length]).toEqual([200, stored.n])
       }
-      // Platform staff who are not members of Agrinas: only with the capability to read organizations or change ceilings.
+      // Platform staff who are not members of Cendana: only with the capability to read organizations or change ceilings.
       expect((await q(`select 1 from member where "organizationId"=$1 and "userId"=$2`, [agr, ids["admin@noov.test"]]))).toEqual([])
       if (adminMember) await qa(`update member set role='platform_admin' where id=$1`, [adminMember.id])
       else await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values('p19-ceiling',$1,$2,'platform_admin',now())`, [platform, ids["admin@noov.test"]])
@@ -2814,16 +2814,16 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
   })
 
   test("org audit: membership add/remove/role change and invitation create/cancel produce rows without invitation ids", async () => {
-    const agr = await ORG("agrinas"), platform = await ORG("noovoleum")
-    const owner = await signIn(host(), "owner@agrinas.test")
+    const agr = await ORG("cendana"), platform = await ORG("noovoleum")
+    const owner = await signIn(host(), "owner@cendana.test")
     const since = (await q(`select now() t`))[0].t
-    const email = `r5-member-${randomBytes(4).toString("hex")}@agrinas.test`
+    const email = `r5-member-${randomBytes(4).toString("hex")}@cendana.test`
     await cli("user", email, "R5 Member")
-    await cli("member", "agrinas", email, "member") // native addMember (afterAddMember hook)
+    await cli("member", "cendana", email, "member") // native addMember (afterAddMember hook)
     const [target] = await q(`select m.id from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email=$2`, [agr, email])
     expect((await post(owner, "update-member-role", { organizationId: agr, memberId: target.id, role: "site_manager" })).status).toBe(200)
     expect((await post(owner, "update-member-role", { organizationId: agr, memberId: target.id, role: "member" })).status).toBe(200)
-    const invited = await post(owner, "invite-member", { organizationId: agr, email: "r5-invitee@agrinas.test", role: "member" })
+    const invited = await post(owner, "invite-member", { organizationId: agr, email: "r5-invitee@cendana.test", role: "member" })
     expect(invited.status).toBe(200)
     const invitationId = (await invited.json()).id as string
     expect((await post(owner, "cancel-invitation", { invitationId })).status).toBe(200)
@@ -2843,24 +2843,24 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     }
     expect((await post(owner, "remove-member", { organizationId: agr, memberIdOrEmail: email })).status).toBe(200)
     // Voluntary departure: Better Auth's /organization/leave skips afterRemoveMember; the after hook records it.
-    const leaver = `r5-leaver-${randomBytes(4).toString("hex")}@agrinas.test`
+    const leaver = `r5-leaver-${randomBytes(4).toString("hex")}@cendana.test`
     await cli("user", leaver, "R5 Leaver")
-    await cli("member", "agrinas", leaver, "member")
+    await cli("member", "cendana", leaver, "member")
     expect((await post(await signIn(host(), leaver), "leave", { organizationId: agr })).status).toBe(200)
     const response = await orgAudit(owner, agr)
     expect(response.status).toBe(200)
     const rows = (await response.json() as { items: { at: string; actor: string; what: string; detail: Record<string, unknown> }[] }).items.filter((r) => r.at >= new Date(since).toISOString())
     const kinds = rows.map((r) => r.what)
     for (const what of ["member.add", "member.remove", "member.role", "invitation.create", "invitation.cancel"]) expect(kinds).toContain(what)
-    const ownerActor = `user:${ids["owner@agrinas.test"]}`
-    expect(rows.find((r) => r.what === "member.add" && r.detail.email === `r***@agrinas.test`)?.detail).toMatchObject({ orgId: agr, email: `r***@agrinas.test`, role: "member" })
-    expect(rows.find((r) => r.what === "member.remove" && r.detail.via !== "leave")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: `r***@agrinas.test` } })
-    expect(rows.find((r) => r.what === "member.remove" && r.detail.via === "leave")).toMatchObject({ detail: { orgId: agr, email: `r***@agrinas.test`, role: "member" } })
+    const ownerActor = `user:${ids["owner@cendana.test"]}`
+    expect(rows.find((r) => r.what === "member.add" && r.detail.email === `r***@cendana.test`)?.detail).toMatchObject({ orgId: agr, email: `r***@cendana.test`, role: "member" })
+    expect(rows.find((r) => r.what === "member.remove" && r.detail.via !== "leave")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: `r***@cendana.test` } })
+    expect(rows.find((r) => r.what === "member.remove" && r.detail.via === "leave")).toMatchObject({ detail: { orgId: agr, email: `r***@cendana.test`, role: "member" } })
     expect(rows.filter((r) => r.what === "member.role" && r.actor === ownerActor).map((r) => [r.detail.previousRole, r.detail.role]))
       .toEqual([["site_manager", "member"], ["member", "site_manager"]])
     expect(rows.filter((r) => r.what === "member.role" && r.actor === `user:${ids["admin@noov.test"]}`).map((r) => [r.detail.previousRole, r.detail.role]))
       .toEqual([["admin", "member"], ["member", "admin"]])
-    expect(rows.find((r) => r.what === "invitation.create")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: "r***@agrinas.test", role: "member" } })
+    expect(rows.find((r) => r.what === "invitation.create")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: "r***@cendana.test", role: "member" } })
     expect(JSON.stringify(rows)).not.toContain(invitationId)
   })
 
@@ -2913,8 +2913,8 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
   })
 
   test("custom permissions: admin-owned, union with the app manifest, survive registration and refetch, confirm removals", async () => {
-    const admin = await signIn(host(), "admin@noov.test"), owner = await signIn(host(), "owner@agrinas.test")
-    const platform = await ORG("noovoleum"), agr = await ORG("agrinas")
+    const admin = await signIn(host(), "admin@noov.test"), owner = await signIn(host(), "owner@cendana.test")
+    const platform = await ORG("noovoleum"), agr = await ORG("cendana")
     const [adminMember] = await q(`select id, role from member where "organizationId"=$1 and "userId"=$2`, [platform, ids["admin@noov.test"]])
     const savedCeiling = await ceilingOf(platform)
     const a = JSON.parse(await cli("app", "create", "customperm", "--audience", "https://customperm.test"))
@@ -3070,7 +3070,7 @@ describe("P20 OIDC parity: bridge-owned metadata, DPoP refusal, consent mutators
   })
 
   test("authorize: dpop_jkt refused signed-in (user actor) and anonymous; GET and form POST; no code row", async () => {
-    const email = `p20-${randomBytes(4).toString("hex")}@agrinas.test`
+    const email = `p20-${randomBytes(4).toString("hex")}@cendana.test`
     await cli("user", email, "P20 DPoP")
     const uid = (await q(`select id from "user" where email=$1`, [email]))[0].id as string
     const jar = await signIn(A_HOST, email)
@@ -3095,11 +3095,11 @@ describe("P20 OIDC parity: bridge-owned metadata, DPoP refusal, consent mutators
   })
 
   test("native consent mutators are disabled; no client or resource carries a DPoP flag", async () => {
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     // A real consent row the caller owns: a live mutator would change or delete it (an unknown id 404s either way).
     const id = `p20-consent-${randomBytes(4).toString("hex")}`
     await qa(`insert into "oauthConsent" (id, "clientId", "userId", scopes, "createdAt", "updatedAt") values ($1, $2, $3, $4, now(), now())`,
-      [id, nexus.id, ids["staff@agrinas.test"], JSON.stringify(["openid", "profile"])])
+      [id, nexus.id, ids["staff@cendana.test"], JSON.stringify(["openid", "profile"])])
     const row = async () => q(`select scopes, "updatedAt" from "oauthConsent" where id=$1`, [id])
     const before = await row()
     expect(before).toHaveLength(1)
@@ -3151,7 +3151,7 @@ describe("P20 OIDC parity: bridge-owned metadata, DPoP refusal, consent mutators
   }
 
   test("review R1 / r2 N2: a verified continuation carrying dpop_jkt is refused before consent; consent and session rows unchanged", async () => {
-    const email = `p20c-${randomBytes(4).toString("hex")}@agrinas.test`
+    const email = `p20c-${randomBytes(4).toString("hex")}@cendana.test`
     await cli("user", email, "P20 consent")
     const uid = (await q(`select id from "user" where email=$1`, [email]))[0].id as string
     const jar = await signIn(A_HOST, email)
@@ -3173,12 +3173,12 @@ describe("P20 OIDC parity: bridge-owned metadata, DPoP refusal, consent mutators
   })
 
   test("r2 N1: an unverified oauth_query carrying dpop_jkt gets the provider's own refusal and no audit row", async () => {
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     const forged = new URLSearchParams({ client_id: nexus.id, redirect_uri: nexus.redirect, scope: "openid", dpop_jkt: "x", exp: "9999999999", sig: "x" }).toString()
     const since = await lastAudit()
     for (const path of ["/api/auth/oauth2/consent", "/api/auth/oauth2/continue", "/api/auth/sign-in/email"]) {
       const r = await req(A_HOST, path, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` },
-        body: JSON.stringify({ accept: true, postLogin: true, email: "staff@agrinas.test", password: PW, oauth_query: forged }) })
+        body: JSON.stringify({ accept: true, postLogin: true, email: "staff@cendana.test", password: PW, oauth_query: forged }) })
       const text = await r.text()
       expect([path, text.includes("dpop_not_supported")]).toEqual([path, false])
       if (path.endsWith("/consent")) expect(text).toContain("invalid_signature") // reaches the provider's own verifier
@@ -3230,7 +3230,7 @@ describe("P21 OIDC P1-A: per-profile signing, RSA key table, JWKS union (OIDC-PA
   beforeAll(async () => {
     user = `p20-${randomBytes(4).toString("hex")}@noov.test`
     await cli("user", user, "P20 Signer")
-    await cli("member", "agrinas", user, "member")
+    await cli("member", "cendana", user, "member")
     await qa(`update member set role='site_manager' where "userId"=(select id from "user" where email=$1)`, [user])
   })
 
@@ -3808,7 +3808,7 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
     const offer = new URL(first.headers.get("location") ?? (await first.json()).url, base).search.slice(1)
     expect(new URLSearchParams(offer).get("noov_local")).toBe("1")
     const n = mail.length, sessions = await q(`select id from session order by id`)
-    const start = await post("send-magic-link", browser, { email: "nobody@agrinas.test", oauth_query: offer })
+    const start = await post("send-magic-link", browser, { email: "nobody@cendana.test", oauth_query: offer })
     expect([start.status, await start.json()]).toEqual([200, { success: true }])
     const binding = start.headers.getSetCookie().find((c) => c.startsWith("__Host-noov.magic="))
     expect(binding?.toLowerCase()).toMatch(/(?=.*httponly)(?=.*secure)(?=.*samesite=lax)(?=.*path=\/)(?=.*max-age=300)/)
@@ -3832,7 +3832,7 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
   })
 
   test("magic link: a successful opt-in returns the profile alongside the app continuation, without a profile cookie", async () => {
-    const jar: Jar = {}, email = "nobody@agrinas.test", n = mail.length
+    const jar: Jar = {}, email = "nobody@cendana.test", n = mail.length
     const first = await req(A_HOST, `/api/auth/oauth2/authorize?${authorizeQs(nexus, pkce().challenge)}`, { headers: { accept: "application/json" } })
     const oauth_query = new URL(first.headers.get("location") ?? (await first.json()).url, base).search.slice(1)
     const post = (path: string, body: object) => req(A_HOST, `/api/auth/sign-in/${path}`, {
@@ -3981,7 +3981,7 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
     const r = await req(A_HOST, "/api/auth/passkey/generate-authenticate-options")
     expect([r.status, (await r.json()).rpId]).toEqual([200, new URL(ISSUER).hostname])
     expect((await req(A_HOST, "/api/auth/passkey/generate-register-options")).status).toBe(401)
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     // A session alone is not enough: a passkey confirms critical actions, so adding one takes a confirmation of its own.
     const bare = await req(A_HOST, "/api/auth/passkey/generate-register-options", { jar })
     expect([bare.status, (await bare.json()).code]).toEqual([403, "step_up_required"])
@@ -4001,9 +4001,9 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
     const first = await req(A_HOST, `/api/auth/oauth2/authorize?${authorizeQs(nexus, pkce().challenge)}`, { headers: { accept: "application/json" } })
     const signed = new URL(first.headers.get("location") ?? (await first.json()).url, base).search.slice(1)
     const n = mail.length
-    expect((await send("nobody@agrinas.test", "sign-in", A_HOST, "/auth")).status).toBe(200) // public alias
-    const code = await codeIn("nobody@agrinas.test", n)
-    const r = await signInCode("nobody@agrinas.test", code, {}, { oauth_query: signed })
+    expect((await send("nobody@cendana.test", "sign-in", A_HOST, "/auth")).status).toBe(200) // public alias
+    const code = await codeIn("nobody@cendana.test", n)
+    const r = await signInCode("nobody@cendana.test", code, {}, { oauth_query: signed })
     expect(new URL((await r.json()).url).searchParams.get("error_description")).toBe("no_app_access")
     expect(await codeRows()).toBe(before)
   })
@@ -5214,7 +5214,7 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
          *  Ending that session (the enrolment rotates it) makes the provider revoke it once the commit is in. */
         const holder = async (n: number) => {
           const p = await passwordless(n)
-          await cli("member", "agrinas", p.email, "member")
+          await cli("member", "cendana", p.email, "member")
           await qa(`update member set role='site_manager' where "userId"=(select id from "user" where email=$1)`, [p.email]) // nexus access
           const issued = await login(p.who, nexus)
           expect((await token(nexus, { grant_type: "refresh_token", refresh_token: issued.refresh_token, resource: AUD, scope: "openid profile" })).status).toBe(200)
@@ -5461,9 +5461,9 @@ describe("P23 OIDC P1-A consent: consent-context facts, deny audit, stored conse
   const appName = async () => (await q<{ name: string }>(`select manifest->>'display_name' name from acl_app where audience=$1`, [AUD]))[0]?.name ?? ""
   /** A disposable signed-in user, with (site_manager) or without (member) nexus access. */
   const person = async (label: string, access = true) => {
-    const e = `p23${label}-${randomBytes(4).toString("hex")}@agrinas.test`
+    const e = `p23${label}-${randomBytes(4).toString("hex")}@cendana.test`
     await cli("user", e, `P23 ${label}`)
-    await cli("member", "agrinas", e, "member")
+    await cli("member", "cendana", e, "member")
     if (access) await qa(`update member set role='site_manager' where "userId"=(select id from "user" where email=$1)`, [e])
     return { email: e, uid: (await q(`select id from "user" where email=$1`, [e]))[0].id as string, jar: await signIn(A_HOST, e) }
   }
@@ -5741,9 +5741,9 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
   const sessions = (uid: string) => q<{ id: string; authMethod: string | null; createdAt: Date }>(
     `select id, "authMethod", "createdAt" from session where "userId"=$1 order by "createdAt" desc, id`, [uid])
   const mkUser = async (tag: string) => {
-    const email = `p24-${tag}-${randomBytes(4).toString("hex")}@agrinas.test`
+    const email = `p24-${tag}-${randomBytes(4).toString("hex")}@cendana.test`
     await cli("user", email, `P24 ${tag}`)
-    await cli("member", "agrinas", email, "member")
+    await cli("member", "cendana", email, "member")
     await qa(`update member set role='site_manager' where "userId"=(select id from "user" where email=$1)`, [email])
     return { email, id: (await q(`select id from "user" where email=$1`, [email]))[0].id as string }
   }
@@ -6542,7 +6542,7 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
 
       // 3. The first sign-in through the IdP, a new browser, which now says another address and name: a session for the same
       //    account on the first attempt, nothing rewritten.
-      Object.assign(profile, { email: `renamed-${randomBytes(3).toString("hex")}@agrinas.test`, name: "Renamed upstream" })
+      Object.assign(profile, { email: `renamed-${randomBytes(3).toString("hex")}@cendana.test`, name: "Renamed upstream" })
       const fresh: Jar = {}
       const signInStart = await post("/sign-in/social", { provider: "authentik", callbackURL: "/" }, fresh)
       expect(signInStart.status).toBe(200)
@@ -6568,7 +6568,7 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
       // 5. A first login whose address the IdP does not assert as verified: refused with the code the page already knows, and
       //    nothing is written. Better Auth alone writes the user and the link row first, and the rule above would then verify
       //    the address.
-      const freshAddress = `sso-first-${randomBytes(3).toString("hex")}@agrinas.test`
+      const freshAddress = `sso-first-${randomBytes(3).toString("hex")}@cendana.test`
       Object.assign(profile, { sub: "sso-first-login", email: freshAddress, verified: false, name: "First login name" })
       const before = await rows()
       const refusedJar: Jar = {}
@@ -6826,8 +6826,10 @@ describe("F2A owner invariant", () => {
         await c.query("select set_config('noov.actor','test:race',true)")
       }
       const firstDelete = one.query(`delete from passkey where id=$1`, [b.factorId])
-      const secondDelete = two.query(`delete from passkey where id=$1`, [a.factorId])
+      // The first delete takes the fence and keeps it until its commit. Sent together, the second could take it instead,
+      // and then this wait never ends: the second only commits further down.
       await firstDelete
+      const secondDelete = two.query(`delete from passkey where id=$1`, [a.factorId])
       const commit = async (client: pg.PoolClient, targetFactor: string, write: Promise<unknown>) => {
         const writeError = await write.then(() => null).catch((e) => e as pg.DatabaseError)
         if (writeError) return { targetFactor, status: "refused", code: writeError.code ?? null }
@@ -7272,7 +7274,7 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
   const refresh = (c: Client, refresh_token: string) => tokenPublic(c, { grant_type: "refresh_token", refresh_token, resource: c.aud })
 
   beforeAll(async () => {
-    const pin = await ORG("noovoleum"), agr = await ORG("agrinas")
+    const pin = await ORG("noovoleum"), agr = await ORG("cendana")
     await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ids["owner@noov.test"]])
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
     admin = await signIn(host, "owner@noov.test")
@@ -7280,7 +7282,7 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     mcp = { id: created.client_id, secret: created.client_secret, redirect: "https://mcp.o2.test/cb", aud: MCP_AUD }
     const machine = await token(mcp, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
     expect((await register("mcpagent", machine.body.access_token, { box: ["read"] })).status).toBe(200)
-    await cli("ceiling", "agrinas", JSON.stringify({ "nexus:box": ["read", "command"], "warden:run": ["read"], "mcpagent:box": ["read"] }))
+    await cli("ceiling", "cendana", JSON.stringify({ "nexus:box": ["read", "command"], "warden:run": ["read"], "mcpagent:box": ["read"] }))
     const siteManager = (await q<{ permission: string }>(`select permission from "organizationRole" where "organizationId"=$1 and role='site_manager'`, [agr]))[0]!
     await qa(`update "organizationRole" set permission=$2 where "organizationId"=$1 and role='site_manager'`, [agr, JSON.stringify({ ...JSON.parse(siteManager.permission), "mcpagent:box": ["read"] })])
   })
@@ -7295,7 +7297,7 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     for (const redirects of [[], ["http://localhost:3000/cb"], ["http://user@127.0.0.1/cb"], ["http://127.0.0.1/cb#frag"], ["http://127.1/cb"], ["http://192.168.1.20/cb"], ["custom://cb"], ["https://localhost/cb"], ["https://user@agent.example/cb"], ["https://agent.example/cb#frag"],
       ["http://127.0.0.2/cb"], ["http://0x7f.1/cb"], ["http://0177.0.0.1/cb"], ["http://2130706433/cb"], ["http://[::ffff:127.0.0.1]/cb"], ["http://127.0.0.1./cb"], ["http://127.0.0.1:/cb"], ["http://127.0.0.1:0/cb"], ["http://127.0.0.1:65536/cb"], ["HTTP://127.0.0.1/cb"], ["http://127.0.0.1/cb "]])
       expect((await call("nexus", "/agent-clients", "POST", { name: "Bad redirect", redirects })).status).toBe(400)
-    const staff = await signIn(host, "staff@agrinas.test")
+    const staff = await signIn(host, "staff@cendana.test")
     expect((await call("nexus", "/agent-clients", "POST", { name: "Forbidden", redirects: ["http://127.0.0.1/cb"] }, staff)).status).toBe(403)
 
     const made = (await createAgent("nexus", "Noovoleum CLI", ["http://127.0.0.1/callback?x=1", "http://[::1]:4321/oauth/callback", "https://agent.example/cb"]))!
@@ -7343,7 +7345,7 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
 
   test("C5: loopback ports vary only byte-for-byte otherwise; localhost, userinfo, fragments and HTTPS normalization stay refused", async () => {
     const made = (await createAgent("nexus", "Loopback Agent", ["http://127.0.0.1/callback?x=1", "https://agent.example/cb"]))!
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     const c = agentClient(made.client_id, "http://127.0.0.1:51234/callback?x=1")
     const offer = await authorization(jar, c)
     expect(`${offer.url!.origin}${offer.url!.pathname}${offer.url!.search.startsWith("?x=1") ? "?x=1" : ""}`).toBe("http://127.0.0.1:51234/callback?x=1")
@@ -7385,12 +7387,12 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     const c = agentClient(made.client_id, "http://127.0.0.1:50123/cb")
 
     // One user, one agent: ending the browser session ends the refresh token even though stored consent exists.
-    const consentJar = await signIn(A_HOST, "staff@agrinas.test")
+    const consentJar = await signIn(A_HOST, "staff@cendana.test")
     const prompted = await authorization(consentJar, c, { prompt: "consent" })
     expect(prompted.url!.pathname).toBe("/consent")
-    const accepted = await req(A_HOST, "/api/auth/oauth2/consent", { method: "POST", jar: consentJar, headers: { ...json(0), origin: `http://${A_HOST}`, "x-noov-consent-user": ids["staff@agrinas.test"]! }, body: JSON.stringify({ accept: true, oauth_query: prompted.url!.search.slice(1) }) })
+    const accepted = await req(A_HOST, "/api/auth/oauth2/consent", { method: "POST", jar: consentJar, headers: { ...json(0), origin: `http://${A_HOST}`, "x-noov-consent-user": ids["staff@cendana.test"]! }, body: JSON.stringify({ accept: true, oauth_query: prompted.url!.search.slice(1) }) })
     expect(accepted.status).toBe(200)
-    expect((await q(`select count(*)::int n from "oauthConsent" where "userId"=$1 and "clientId"=$2`, [ids["staff@agrinas.test"], made.client_id]))[0].n).toBeGreaterThan(0)
+    expect((await q(`select count(*)::int n from "oauthConsent" where "userId"=$1 and "clientId"=$2`, [ids["staff@cendana.test"], made.client_id]))[0].n).toBeGreaterThan(0)
     const issued = await agentLogin(consentJar, c)
     await req(A_HOST, "/api/auth/sign-out", { method: "POST", jar: consentJar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: "{}" })
     const ended = await refresh(c, issued.refresh_token)
@@ -7398,7 +7400,7 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
 
     // Refresh replay keeps the provider's duplicate-response grace: an immediate retry succeeds, while replay after
     // the provider's reuse window is refused there (agent clients use the same semantics as every other client).
-    const replayJar = await signIn(A_HOST, "staff@agrinas.test")
+    const replayJar = await signIn(A_HOST, "staff@cendana.test")
     const first = await agentLogin(replayJar, c)
     const rotated = await refresh(c, first.refresh_token)
     expect([rotated.status, typeof rotated.body.refresh_token]).toEqual([200, "string"])
@@ -7411,7 +7413,7 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     expect((await refresh(c, rotated.body.refresh_token)).status).toBe(400)
 
     // Disable is terminal. A code issued before disable cannot be redeemed afterwards; refresh is dead; PATCH cannot re-enable.
-    const disabledJar = await signIn(A_HOST, "staff@agrinas.test")
+    const disabledJar = await signIn(A_HOST, "staff@cendana.test")
     const live = await agentLogin(disabledJar, c)
     const unredeemed = await authorization(disabledJar, c)
     expect(unredeemed.url!.searchParams.get("code")).toBeTruthy()
@@ -7427,7 +7429,7 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
   test("P2 tokens are ordinary v1 user tokens for both SDKs; /v1/decisions refuses agents; pathful MCP metadata is exact", async () => {
     const made = (await createAgent("mcpagent", "Pre-registered MCP Agent", ["http://[::1]/mcp/callback"]))!
     const c = agentClient(made.client_id, "http://[::1]:48765/mcp/callback", MCP_AUD)
-    const jar = await signIn(A_HOST, "staff@agrinas.test")
+    const jar = await signIn(A_HOST, "staff@cendana.test")
     const issued = await agentLogin(jar, c)
     const jwks = await (await req(host, "/api/auth/jwks")).json()
     const payload = decodeJwt(issued.access_token)
@@ -7455,10 +7457,10 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     } finally { await (await import("node:fs/promises")).unlink(fixture) }
 
     const machine = (await token(mcp, { grant_type: "client_credentials", scope: "decisions", resource: `${ORIGIN}/v1/decisions` })).body.access_token
-    const decision = await req(host, "/v1/decisions", { method: "POST", headers: { ...json(0), authorization: `Bearer ${machine}` }, body: JSON.stringify({ token: issued.access_token, org: await ORG("agrinas"), permission: "mcpagent:box:read" }) })
+    const decision = await req(host, "/v1/decisions", { method: "POST", headers: { ...json(0), authorization: `Bearer ${machine}` }, body: JSON.stringify({ token: issued.access_token, org: await ORG("cendana"), permission: "mcpagent:box:read" }) })
     expect([decision.status, (await decision.json()).allow]).toEqual([200, false])
     // The first-party app-client flow is unchanged by the public-client loopback rules.
-    expect((await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)).access_token).toBeTruthy()
+    expect((await login(await signIn(A_HOST, "staff@cendana.test"), nexus)).access_token).toBeTruthy()
   })
 })
 
@@ -7607,7 +7609,7 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
       await cli("ceiling", "noovoleum", savedCeiling)
       await registryMode("ok", {})
     }
-  }, 15000)
+  }, 30000)
 
   test("review binding, write conflicts, pull lock, control characters, redaction and reader-only access", async () => {
     const platform = await ORG("noovoleum"), savedCeiling = await ceilingOf(platform)
@@ -8080,13 +8082,13 @@ describe("F1B org members", () => {
     const suffix = randomBytes(5).toString("hex")
     const host = new URL(ORIGIN).host
     const raisal = `raisal-${suffix}@noovoleum.test`, devi = `devi-${suffix}@nusantara.test`
-    const budi = `budi-${suffix}@bangchak.test`, sari = `sari-${suffix}@nusantara.test`
+    const budi = `budi-${suffix}@brantika.test`, sari = `sari-${suffix}@nusantara.test`
     const putri = `putri-${suffix}@nusantara.test`, wulan = `wulan-${suffix}@nusantara.test`
     for (const [email, name] of [[raisal, "Raisal Wardana"], [devi, "Devi Lestari"], [budi, "Budi Santoso"], [sari, "Sari Wulandari"], [putri, "Putri Ayu"], [wulan, "Wulan Pertiwi"]] as const) await cli("user", email, name)
-    const nusantaraSlug = `nusantara-${suffix}`, bangchakSlug = `bangchak-${suffix}`
+    const nusantaraSlug = `nusantara-${suffix}`, brantikaSlug = `brantika-${suffix}`
     await cli("org", nusantaraSlug, "Nusantara", raisal)
-    await cli("org", bangchakSlug, "Bangchak", budi)
-    const own = await ORG(nusantaraSlug), other = await ORG(bangchakSlug)
+    await cli("org", brantikaSlug, "Brantika", budi)
+    const own = await ORG(nusantaraSlug), other = await ORG(brantikaSlug)
     const owner = await signIn(host, raisal), outsider = await signIn(host, budi)
     const userId = async (email: string) => (await q<{ id: string }>(`select id from "user" where email=$1`, [email]))[0]!.id
     const memberId = async (org: string, user: string) => (await q<{ id: string }>(`select id from member where "organizationId"=$1 and "userId"=$2`, [org, user]))[0]?.id
@@ -8747,12 +8749,12 @@ describe("F4 audit", () => {
     security: `f4-sari-security-${hex}@noovoleum.test`,
     reader: `f4-devi-reader-${hex}@noovoleum.test`,
     nusantara: `f4-raisal-${hex}@nusantara.test`,
-    bangchak: `f4-budi-${hex}@bangchak.test`,
+    brantika: `f4-budi-${hex}@brantika.test`,
     exporter: `f4-exporter-${hex}@noovoleum.test`,
     exporterTwo: `f4-exporter-two-${hex}@noovoleum.test`,
     precheck: `f4-precheck-${hex}@noovoleum.test`,
   }
-  let pin = "", nusantara = "", bangchak = "", securityId = "", exporterId = "", precheckId = ""
+  let pin = "", nusantara = "", brantika = "", securityId = "", exporterId = "", precheckId = ""
   let securityJar: Jar, readerJar: Jar, nusantaraJar: Jar, exporterJar: Jar, exporterTwoJar: Jar, precheckJar: Jar
   let exporterSecret = "", exporterTwoSecret = "", precheckSecret = ""
   let savedCeiling: { resource: string; action: string }[] = []
@@ -8808,7 +8810,7 @@ describe("F4 audit", () => {
     securityId = await cli("user", emails.security, "Sari Security")
     await cli("user", emails.reader, "Devi Reader")
     await cli("user", emails.nusantara, "Raisal Wardana")
-    await cli("user", emails.bangchak, "Budi Santoso")
+    await cli("user", emails.brantika, "Budi Santoso")
     exporterId = await cli("user", emails.exporter, "Export Auditor")
     await cli("member", "noovoleum", emails.security, "platform_security")
     await cli("member", "noovoleum", emails.reader, "platform_admin")
@@ -8822,7 +8824,7 @@ describe("F4 audit", () => {
     await cli("member", "noovoleum", emails.precheck, "platform_security")
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"], "auth:audit.pii": ["read"] }))
     nusantara = await cli("org", `f4nus${hex}`, "Nusantara Energi", emails.nusantara)
-    bangchak = await cli("org", `f4bang${hex}`, "Bangchak Partners", emails.bangchak)
+    brantika = await cli("org", `f4bran${hex}`, "Brantika Partners", emails.brantika)
     securityJar = await signIn(host(), emails.security)
     readerJar = await signIn(host(), emails.reader)
     nusantaraJar = await signIn(host(), emails.nusantara)
@@ -8952,20 +8954,20 @@ describe("F4 audit", () => {
   test("email addresses and IPs are masked unless the reader has auth:audit.pii:read", async () => {
     const marker = `f4-pii-${hex}`
     await addRows([{ at: "2026-10-13T10:00:00.000Z", actor: "raisal.f4@noovoleum.example", what: marker,
-      detail: { orgId: nusantara, email: "devi.f4@nusantara.example", ip: "203.0.113.45", note: "contact sari.f4@bangchak.example from 198.51.100.23 and ::1", nested: ["budi.f4@bangchak.example"], keyed: { "devi.key@nusantara.example": "198.51.100.24" } } }])
+      detail: { orgId: nusantara, email: "devi.f4@nusantara.example", ip: "203.0.113.45", note: "contact sari.f4@brantika.example from 198.51.100.23 and ::1", nested: ["budi.f4@brantika.example"], keyed: { "devi.key@nusantara.example": "198.51.100.24" } } }])
     const unmasked = (await page(await list(securityJar, "/v1/audit", { action: marker }))).items[0]!
     expect(unmasked.actor).toBe("raisal.f4@noovoleum.example")
-    expect(unmasked.detail).toMatchObject({ email: "devi.f4@nusantara.example", ip: "203.0.113.45", note: "contact sari.f4@bangchak.example from 198.51.100.23 and ::1", nested: ["budi.f4@bangchak.example"], keyed: { "devi.key@nusantara.example": "198.51.100.24" } })
+    expect(unmasked.detail).toMatchObject({ email: "devi.f4@nusantara.example", ip: "203.0.113.45", note: "contact sari.f4@brantika.example from 198.51.100.23 and ::1", nested: ["budi.f4@brantika.example"], keyed: { "devi.key@nusantara.example": "198.51.100.24" } })
     const masked = (await page(await list(readerJar, "/v1/audit", { action: marker }))).items[0]!
     expect(masked.actor).toBe("r***@noovoleum.example")
-    expect(masked.detail).toMatchObject({ email: "d***@nusantara.example", ip: "203.0.113.x", note: "contact s***@bangchak.example from 198.51.100.x and :x", nested: ["b***@bangchak.example"], keyed: { "d***@nusantara.example": "198.51.100.x" } })
+    expect(masked.detail).toMatchObject({ email: "d***@nusantara.example", ip: "203.0.113.x", note: "contact s***@brantika.example from 198.51.100.x and :x", nested: ["b***@brantika.example"], keyed: { "d***@nusantara.example": "198.51.100.x" } })
   })
 
   test("org audit keeps tenant authority, filters rows and never shows another org or user-level events", async () => {
     const marker = `f4-org-${hex}`
     await addRows([
       { at: "2026-10-14T10:00:00.000Z", actor: "user:org-a", what: `${marker}.alpha`, detail: { orgId: nusantara, token: `shared-needle-${hex}` } },
-      { at: "2026-10-14T11:00:00.000Z", actor: "user:org-b", what: `${marker}.beta`, detail: { orgId: bangchak, token: `shared-needle-${hex}` } },
+      { at: "2026-10-14T11:00:00.000Z", actor: "user:org-b", what: `${marker}.beta`, detail: { orgId: brantika, token: `shared-needle-${hex}` } },
       { at: "2026-10-14T12:00:00.000Z", actor: "user:org-none", what: `${marker}.user`, detail: { token: `shared-needle-${hex}` } },
     ])
     const own = await page(await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { action: marker }))
@@ -8973,7 +8975,7 @@ describe("F4 audit", () => {
     const search = await page(await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { q: `shared-needle-${hex}` }))
     expect(search.items).toEqual([])
     expect((await page(await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { q: `${marker}.al` }))).items.map((r) => r.what)).toEqual([`${marker}.alpha`])
-    for (const org of [bangchak, pin, "no-such-org"]) expect((await list(nusantaraJar, `/v1/orgs/${org}/audit`)).status).toBe(403)
+    for (const org of [brantika, pin, "no-such-org"]) expect((await list(nusantaraJar, `/v1/orgs/${org}/audit`)).status).toBe(403)
     expect((await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { before: "bad" })).status).toBe(400)
     for (const actor of [`org.actor.${hex}@nusantara.example`, "", `user:${"x".repeat(300)}`, "user:bad\u0000x"]) {
       const r = await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { actor })
@@ -8986,7 +8988,7 @@ describe("F4 audit", () => {
     await addRows([
       { at: "2026-10-15T10:00:00.000Z", actor: "=HYPERLINK(\"https://evil.test\")", what: `${marker}.alpha`, detail: { orgId: nusantara, note: "formula cell fixture" } },
       { at: "2026-10-15T11:00:00.000Z", actor: "user:export-b", what: `${marker}.beta`, detail: { orgId: nusantara, note: "plain" } },
-      { at: "2026-10-15T12:00:00.000Z", actor: "user:export-other", what: `${marker}.other`, detail: { orgId: bangchak, note: "other org" } },
+      { at: "2026-10-15T12:00:00.000Z", actor: "user:export-other", what: `${marker}.other`, detail: { orgId: brantika, note: "other org" } },
     ])
     const systemPath = `/v1/audit/export?${new URLSearchParams({ action: marker })}`
     const getExport = await req(host(), systemPath, { jar: securityJar })
@@ -9986,7 +9988,7 @@ describe("F4B audit pseudonymous", () => {
   }, 60_000)
 
   test("engine session end stores IDs and separates the session IP", async () => {
-    const tag = fixture(), email = `f4b-session-sari-${tag}@noovoleum.test`, targetEmail = `f4b-session-budi-${tag}@bangchak.test`
+    const tag = fixture(), email = `f4b-session-sari-${tag}@noovoleum.test`, targetEmail = `f4b-session-budi-${tag}@brantika.test`
     const actorId = await cli("user", email, "Sari"), userId = await cli("user", targetEmail, "Budi")
     await cli("member", "noovoleum", email, "platform_security")
     const pin = await ORG("noovoleum")
@@ -10085,13 +10087,13 @@ describe("F4B audit pseudonymous", () => {
   }, 60_000)
 
   test("migrate scrubs historical records once, list and CSV enforce PII permissions, and legal hold blocks erasure", async () => {
-    const tag = fixture(), email = `f4b-sari-${tag}@noovoleum.test`, subjectEmail = `f4b-budi-${tag}@bangchak.test`
+    const tag = fixture(), email = `f4b-sari-${tag}@noovoleum.test`, subjectEmail = `f4b-budi-${tag}@brantika.test`
     const actorId = await cli("user", email, "Sari"), userId = await cli("user", subjectEmail, "Budi Santoso")
     await cli("member", "noovoleum", email, "platform_security")
     const readerEmail = `f4b-devi-${tag}@noovoleum.test`
     await cli("user", readerEmail, "Devi")
     await cli("member", "noovoleum", readerEmail, "platform_auditor")
-    const orgId = await cli("org", `f4bbang${tag}`, "Bangchak Partners", subjectEmail)
+    const orgId = await cli("org", `f4bbran${tag}`, "Brantika Partners", subjectEmail)
     const pin = await ORG("noovoleum")
     const saved = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
     const ip = "203.0.113.49", name = "Budi Santoso", note = `not-allowlisted-${tag}`
@@ -10117,7 +10119,7 @@ describe("F4B audit pseudonymous", () => {
       expect((await visible.json()).items).toEqual([expect.objectContaining({ actor: email, detail: { orgId, userId, role: "member", email: subjectEmail, ip, name } })])
       const masked = await list(reader)
       expect(masked.status).toBe(200)
-      expect((await masked.json()).items).toEqual([expect.objectContaining({ actor: "f***@noovoleum.test", detail: { orgId, userId, role: "member", email: "f***@bangchak.test", ip: "203.0.113.x", name: "[redacted]" } })])
+      expect((await masked.json()).items).toEqual([expect.objectContaining({ actor: "f***@noovoleum.test", detail: { orgId, userId, role: "member", email: "f***@brantika.test", ip: "203.0.113.x", name: "[redacted]" } })])
       for (const actor of [email, ip]) {
         const forbidden = await list(reader, { actor })
         expect([forbidden.status, (await forbidden.json()).code]).toEqual([400, "invalid_filter"])
@@ -10134,7 +10136,7 @@ describe("F4B audit pseudonymous", () => {
       const exported = await exportRows(security)
       expect(exported.status).toBe(200)
       const csv = await exported.text()
-      for (const redacted of ["f***@bangchak.test", "203.0.113.x", "[redacted]"]) expect(csv).toContain(redacted)
+      for (const redacted of ["f***@brantika.test", "203.0.113.x", "[redacted]"]) expect(csv).toContain(redacted)
       for (const hidden of [email, subjectEmail, ip, name]) expect(csv.includes(hidden)).toBe(false)
       const [exportReceipt] = await q(`select id::text,detail from acl_audit where actor=$1 and what='audit.exported' order by acl_audit.id desc limit 1`, [`user:${actorId}`])
       expect(exportReceipt.detail).toEqual({ scope: "system", rows: 1, actionSet: true, actorSet: true, qSet: false, typeSet: false, classSet: false, subjectSet: false })
@@ -10159,7 +10161,7 @@ describe("F4B audit pseudonymous", () => {
 
   test("erasure reaches an invitation address captured before the invitee was a user, and a hold on it still refuses", async () => {
     // R-pr85 M1: invitations to non-users are stored unlinked; erase by id must still find them by the user's address.
-    const tag = fixture(), invitee = `f4b-Wulan-${tag}@Bangchak.test`, orgId = await ORG("noovoleum")
+    const tag = fixture(), invitee = `f4b-Wulan-${tag}@Brantika.test`, orgId = await ORG("noovoleum")
     const invite = async () => (await qa<{ id: string }>(`insert into acl_audit(actor,what,detail) values('system:cli','invitation.create',$1) returning id::text`,
       [JSON.stringify({ orgId, role: "member", email: invitee })]))[0]!.id
     const held = await invite(), free = await invite()
@@ -10389,7 +10391,7 @@ describe("f4b-2 audit PII erasure follow-ups", () => {
 
   test("cli audit erase --email clears unlinked slots with legal-hold check, ids-only receipt, and runtime-role refusal", async () => {
     const tag = fixture(), orgId = await ORG("noovoleum")
-    const invitee = `f4b2-Sari-${tag}@Bangchak.test`
+    const invitee = `f4b2-Sari-${tag}@Brantika.test`
     const oldEmail = `f4b2-budi-old-${tag}@noovoleum.test`, newEmail = `f4b2-budi-new-${tag}@noovoleum.test`
     const invite = async (email: string) => (await qa<{ id: string }>(
       `insert into acl_audit(actor,what,detail) values('system:cli','invitation.create',$1) returning id::text`,
@@ -10731,7 +10733,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
     expect(await q(`select 1 from event_outbox where type='settings.updated' and data->'before' ? $1`, [marker])).toEqual([])
 
     const slug = `f7-${tag}`
-    const orgId = await cli("org", slug, `F7 ${tag}`, "owner@agrinas.test")
+    const orgId = await cli("org", slug, `F7 ${tag}`, "owner@cendana.test")
     await cli("ceiling", slug, JSON.stringify({ "nexus:box": ["read"] }))
     const rows = await q<{ class: string; type: string; subject: string; data: Record<string, unknown>; org_path: string[] }>(
       `select class,type,subject,data,org_path from event_outbox where type='org.ceiling.updated' and subject=$1 order by at,event_id`, [`org:${orgId}`])
@@ -10749,7 +10751,7 @@ describe("f7 outbox and sequencer: commit-ordered outbox, guards, cursor and std
 
   test("contract subject_version is per-subject under concurrent writers", async () => {
     const tag = randomBytes(5).toString("hex")
-    const orgId = await cli("org", `f7-sv-${tag}`, `F7 SV ${tag}`, "owner@agrinas.test")
+    const orgId = await cli("org", `f7-sv-${tag}`, `F7 SV ${tag}`, "owner@cendana.test")
     const ca = await db.connect(), cb = await db.connect()
     try {
       for (const c of [ca, cb]) {
@@ -11600,8 +11602,8 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
 describe("f7 role audit revision: roleId updates keep the required audit shape", () => {
   test("update-role by roleId resolves and audits the role name while an unknown roleId is not a 500", async () => {
     const tag = randomBytes(5).toString("hex")
-    const owner = await signIn(A_HOST, "owner@agrinas.test")
-    const agr = await ORG("agrinas")
+    const owner = await signIn(A_HOST, "owner@cendana.test")
+    const agr = await ORG("cendana")
     const roleName = `revision_${tag}`
     const permission = { "nexus:box": ["read"] }
     let response = await req(A_HOST, "/api/auth/organization/create-role", {
@@ -11653,8 +11655,8 @@ describe("app audience edit", () => {
     const disabledAud = `https://disabled-${tag}.noovoleum.test/api`
     const redirect = `https://${app}.noovoleum.test/cb`
     const viewerEmail = `sari-${tag}@noovoleum.test`
-    const memberEmail = `budi-${tag}@bangchak.test`
-    const orgSlug = `bangchak-${tag}`
+    const memberEmail = `budi-${tag}@brantika.test`
+    const orgSlug = `brantika-${tag}`
 
     const pin = await ORG("noovoleum")
     const [ownerMember] = await q<{ id: string; role: string }>(
@@ -11689,7 +11691,7 @@ describe("app audience edit", () => {
         [viewerEmail, pin],
       )
       await cli("user", memberEmail, "Budi Operator")
-      await cli("org", orgSlug, "Bangchak", memberEmail)
+      await cli("org", orgSlug, "Brantika", memberEmail)
       const orgId = await ORG(orgSlug)
 
       const admin = await signIn(host, "owner@noov.test")
@@ -11713,7 +11715,7 @@ describe("app audience edit", () => {
       // Provision an agent client bound to the old audience, and mint an access + refresh token before the edit.
       const agentRes = await req(host, `/v1/engine/apps/${app}/agent-clients`, {
         jar: admin, method: "POST", headers: { ...json(0), origin: ORIGIN },
-        body: JSON.stringify({ name: "Bangchak CLI", redirects: ["http://127.0.0.1/callback"] }),
+        body: JSON.stringify({ name: "Brantika CLI", redirects: ["http://127.0.0.1/callback"] }),
       })
       expect(agentRes.status).toBe(201)
       const agent = (await agentRes.json()) as { client_id: string }
@@ -11865,7 +11867,7 @@ describe("app audience edit", () => {
       // another app's audience, disabled target, and same-value no-op.
       const agent2Res = await req(host, `/v1/engine/apps/${app}/agent-clients`, {
         jar: admin, method: "POST", headers: { ...json(0), origin: ORIGIN },
-        body: JSON.stringify({ name: "Bangchak CLI v2", redirects: ["http://127.0.0.1/callback"] }),
+        body: JSON.stringify({ name: "Brantika CLI v2", redirects: ["http://127.0.0.1/callback"] }),
       })
       expect(agent2Res.status).toBe(201)
       const agent2 = (await agent2Res.json()) as { client_id: string }
@@ -11943,7 +11945,7 @@ describe("f6 soft delete and re-parent", () => {
     target: `f6-devi-${hex}@nusantara.test`,
     spare: `f6-budi-${hex}@nusantara.test`,
     oldAdmin: `f6-old-${hex}@nusantara.test`,
-    newAdmin: `f6-new-${hex}@bangchak.test`,
+    newAdmin: `f6-new-${hex}@brantika.test`,
   }
   const key = (encoded: string) => Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
   const totp = (encoded: string, period = Math.floor(Date.now() / 30_000)) => {
@@ -11993,7 +11995,7 @@ describe("f6 soft delete and re-parent", () => {
     savedCeiling = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
     operatorId = await cli("user", emails.operator, "Raisal Wardana")
     await cli("user", emails.oldAdmin, "Raisal Nusantara")
-    await cli("user", emails.newAdmin, "Budi Bangchak")
+    await cli("user", emails.newAdmin, "Budi Brantika")
     keeperId = await cli("user", emails.keeper, "Sari Keeper")
     await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), keeperId, randomUUID()])
     await cli("member", "noovoleum", emails.keeper, "platform_owner")
@@ -12013,7 +12015,7 @@ describe("f6 soft delete and re-parent", () => {
 
   test("f6 soft delete and re-parent: unauthenticated, incapable, missing step-up and cheap refusals happen before the debit", async () => {
     const targetId = await cli("user", emails.target, "Devi Lestari")
-    const incapable = await signIn(A_HOST, "staff@agrinas.test")
+    const incapable = await signIn(A_HOST, "staff@cendana.test")
     const del = `/v1/engine/users/${targetId}/delete`
     expect((await req(host(), del, { method: "POST", headers: { ...json(0), origin: ORIGIN }, body: "{}" })).status).toBe(401)
     expect(await outcome(await act(del, await step(), incapable))).toEqual([403, "forbidden"])
@@ -12059,12 +12061,12 @@ describe("f6 soft delete and re-parent", () => {
   test("f6 soft delete and re-parent: org deletion eligibility, restore under a deleted parent, re-parent validation, concurrency, audit and N15 visibility", async () => {
     const oldRoot = await cli("org", `f6-oldroot-${hex}`, "Nusantara Energy", emails.oldAdmin)
     const moving = await cli("org", `f6-moving-${hex}`, "Nusantara Retail", emails.oldAdmin, "--parent", `f6-oldroot-${hex}`)
-    const newRoot = await cli("org", `f6-newroot-${hex}`, "Bangchak Energy", emails.newAdmin)
+    const newRoot = await cli("org", `f6-newroot-${hex}`, "Brantika Energy", emails.newAdmin)
     const deepSlugs: string[] = []
     let parentArg: string[] = []
     for (let depth = 0; depth <= 8; depth++) {
       const slug = `f6-d${depth}-${hex}`
-      await cli("org", slug, `Bangchak depth ${depth}`, emails.newAdmin, ...parentArg)
+      await cli("org", slug, `Brantika depth ${depth}`, emails.newAdmin, ...parentArg)
       deepSlugs.push(slug)
       parentArg = ["--parent", slug]
     }
@@ -12143,7 +12145,7 @@ describe("f6 soft delete and re-parent", () => {
     expect(await outcome(await act(`/v1/engine/users/${second}/delete`, { method: "totp", code }, operatorTwoJar))).toEqual([409, "step_up_replayed"])
     expect(await outcome(await act(`/v1/engine/users/${targetId}/restore`, {}))).toEqual([403, "step_up_required"])
     const orgId = await cli("org", `f6-replay-org-${hex}`, "Nusantara Replay", emails.oldAdmin)
-    const replayParent = await cli("org", `f6-replay-parent-${hex}`, "Bangchak Replay", emails.newAdmin)
+    const replayParent = await cli("org", `f6-replay-parent-${hex}`, "Brantika Replay", emails.newAdmin)
     expect(await outcome(await act(`/v1/engine/orgs/${orgId}/reparent`, { parent_id: replayParent }))).toEqual([403, "step_up_required"])
   }, 120_000)
 
@@ -12199,16 +12201,16 @@ describe("f6 soft delete and re-parent", () => {
         [row.id, pin, row.userId, row.role, row.createdAt]).catch(() => {})
     }
     // D4: an incapable operator is refused on capability before the (nonexistent) target is judged.
-    const incapable = await signIn(A_HOST, "staff@agrinas.test")
+    const incapable = await signIn(A_HOST, "staff@cendana.test")
     expect(await outcome(await act(`/v1/engine/users/${randomUUID()}/delete`, await step(), incapable))).toEqual([403, "forbidden"])
     // D4: facts read the org only while it exists — the page answers 200 (and non-empty) before the delete, 404 after.
-    // The bearer is minted through the proven §3 agrinas/nexus pair; a fresh app carries no effective grants.
-    const factsEmail = `f6-facts-${hex}@agrinas.test`
+    // The bearer is minted through the proven §3 cendana/nexus pair; a fresh app carries no effective grants.
+    const factsEmail = `f6-facts-${hex}@cendana.test`
     await cli("user", factsEmail, "Fakta Admin")
-    await cli("member", "agrinas", factsEmail, "member")
+    await cli("member", "cendana", factsEmail, "member")
     // The builtin member role carries no app permission (nobody@ proves it); §3's custom site_manager role carries nexus:box:read.
-    await qa(`update member set role = 'site_manager' where "organizationId" = (select id from organization where slug = 'agrinas') and "userId" = (select id from "user" where email = $1)`, [factsEmail])
-    const factsOrg = await cli("org", `f6-facts-${hex}`, "Nusantara Fakta", factsEmail, "--parent", "agrinas")
+    await qa(`update member set role = 'site_manager' where "organizationId" = (select id from organization where slug = 'cendana') and "userId" = (select id from "user" where email = $1)`, [factsEmail])
+    const factsOrg = await cli("org", `f6-facts-${hex}`, "Nusantara Fakta", factsEmail, "--parent", "cendana")
     const bearer = (await login(await signIn(host(), factsEmail), nexus)).access_token as string
     const facts = () => req(new URL(ORIGIN).host, `/v1/orgs/${factsOrg}`, { headers: { authorization: `Bearer ${bearer}` } })
     const before = await facts()
@@ -12222,12 +12224,12 @@ describe("f6 soft delete and re-parent", () => {
   test("f6 legacy audit rows: a pre-migration row without org_path stays visible to the moving org's own admin, and to nobody outside it", async () => {
     // D5: rows written before the org_path column carry no path; the audit read resolves them from detail.orgId, so
     // the org's own admin still sees its history while the new admin and an ancestor's admin do not.
-    const ga = `f6-gp-${hex}@nusantara.test`, oa = `f6-legacy-old-${hex}@nusantara.test`, na = `f6-legacy-new-${hex}@bangchak.test`
+    const ga = `f6-gp-${hex}@nusantara.test`, oa = `f6-legacy-old-${hex}@nusantara.test`, na = `f6-legacy-new-${hex}@brantika.test`
     await cli("user", ga, "Nenek Admin"), await cli("user", oa, "Lama Admin"), await cli("user", na, "Baru Admin")
     const grand = await cli("org", `f6-gp-${hex}`, "Nusantara Grand", ga)
     const root = await cli("org", `f6-root-${hex}`, "Nusantara Legacy", oa, "--parent", `f6-gp-${hex}`)
     const moving = await cli("org", `f6-move-${hex}`, "Nusantara Moved", oa, "--parent", `f6-root-${hex}`)
-    await cli("org", `f6-new-${hex}`, "Bangchak Legacy", na)
+    await cli("org", `f6-new-${hex}`, "Brantika Legacy", na)
     const [oaId] = await q<{ id: string }>(`select id from "user" where email=$1`, [oa])
     await qa(`insert into acl_audit(actor,what,detail) values($1,'org.deleted',jsonb_build_object('orgId',$2::text))`, [`user:${oaId!.id}`, moving])
     const audit = async (jar: Jar, org: string) => {
@@ -12267,7 +12269,7 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
     expect(rows[0]!.data).toMatchObject(data)
     expect(typeof rows[0]!.data.audit_event_id).toBe("number") // the raw row's identifier rides on the merged row
   }
-  const owner = "owner@agrinas.test"
+  const owner = "owner@cendana.test"
   const newOrg = async (label: string) => { const slug = `f7r-${label}-${tag}`; return { slug, id: await cli("org", slug, `F7 ${label}`, owner) } }
   const nativePost = (jar: Jar, path: string, body: unknown) =>
     req(A_HOST, `/api/auth/organization/${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body) })
@@ -12304,7 +12306,7 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
 
   test("native membership and invitation writes (Better Auth's own transaction, writeAudit on pool): one row each", async () => {
     const org = await newOrg("native")
-    const email = `f7r-member-${tag}@agrinas.test`
+    const email = `f7r-member-${tag}@cendana.test`
     const userId = await cli("user", email, "F7 Member")
     const ownerJar = await signIn(A_HOST, owner)
     let memberId = ""
@@ -12315,7 +12317,7 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
       "org.member.role_changed", { org_id: org.id, user_id: userId, role: "admin", previous_role: "member" })
     let invitationId = ""
     expectOne(await added("invitation.create", () => forOrg(org.id), async () => {
-      const r = await nativePost(ownerJar, "invite-member", { organizationId: org.id, email: `f7r-invitee-${tag}@agrinas.test`, role: "member" })
+      const r = await nativePost(ownerJar, "invite-member", { organizationId: org.id, email: `f7r-invitee-${tag}@cendana.test`, role: "member" })
       expect(r.status).toBe(200)
       invitationId = (await r.json()).id
     }), "org.invitation.created", { org_id: org.id, role: "member" })
@@ -12323,7 +12325,7 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
       "org.invitation.cancelled", { org_id: org.id, role: "member" })
     expectOne(await added("member.remove", () => forOrg(org.id), async () => expect((await nativePost(ownerJar, "remove-member", { organizationId: org.id, memberIdOrEmail: email })).status).toBe(200)),
       "org.member.removed", { org_id: org.id, user_id: userId })
-    const leaver = `f7r-leaver-${tag}@agrinas.test`
+    const leaver = `f7r-leaver-${tag}@cendana.test`
     const leaverId = await cli("user", leaver, "F7 Leaver")
     await cli("member", org.slug, leaver, "member")
     const leaverJar = await signIn(A_HOST, leaver)
@@ -12334,7 +12336,7 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
   test("accept-invitation is two provider transactions: the invitation row, then the member row", async () => {
     const org = await newOrg("accept")
     const ownerJar = await signIn(A_HOST, owner)
-    const email = `f7r-accept-${tag}@agrinas.test`
+    const email = `f7r-accept-${tag}@cendana.test`
     const userId = await cli("user", email, "F7 Accept")
     const inviteeJar = await signIn(A_HOST, email)
     const invited = await nativePost(ownerJar, "invite-member", { organizationId: org.id, email, role: "member" })
@@ -12349,7 +12351,7 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
 
   test("a typed member row does not suppress another table's raw row in the same transaction", async () => {
     const org = await newOrg("mixed")
-    const email = `f7r-mixed-${tag}@agrinas.test`
+    const email = `f7r-mixed-${tag}@cendana.test`
     const userId = await cli("user", email, "F7 Mixed")
     const rows = await added("sql.mixed-typed-member-organization", () => forOrg(org.id), async () => {
       const c = await db.connect()
@@ -12367,8 +12369,8 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
 
   test("a typed member row suppresses only its own row: another member's raw row in the same transaction stands", async () => {
     const org = await newOrg("sametable")
-    const ua = await cli("user", `f7r-st-a-${tag}@agrinas.test`, "F7 Same Table A")
-    const ub = await cli("user", `f7r-st-b-${tag}@agrinas.test`, "F7 Same Table B")
+    const ua = await cli("user", `f7r-st-a-${tag}@cendana.test`, "F7 Same Table A")
+    const ub = await cli("user", `f7r-st-b-${tag}@cendana.test`, "F7 Same Table B")
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now())`, [randomUUID(), org.id, ua])
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now())`, [randomUUID(), org.id, ub])
     const rows = await added("sql.same-table-typed-raw", () => forOrg(org.id), async () => {
@@ -12391,10 +12393,10 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
       const c = await db.connect()
       try {
         await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
-        for (const e of [`f7r-twi-a-${tag}@agrinas.test`, `f7r-twi-b-${tag}@agrinas.test`])
+        for (const e of [`f7r-twi-a-${tag}@cendana.test`, `f7r-twi-b-${tag}@cendana.test`])
           await c.query(`insert into invitation (id, "organizationId", email, role, status, "inviterId", "expiresAt", "createdAt")
             values ($1, $2, $3, 'member', 'pending', $4, now() + interval '1 day', now())`,
-            [randomUUID(), org.id, e, (await q<{ id: string }>(`select id from "user" where email='owner@agrinas.test'`))[0]!.id])
+            [randomUUID(), org.id, e, (await q<{ id: string }>(`select id from "user" where email='owner@cendana.test'`))[0]!.id])
         await c.query("commit")
       } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
     })
@@ -12471,7 +12473,7 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
 
   test("engine member writes (writeAudit in the writing transaction): one row each", async () => {
     const org = await newOrg("engine")
-    const email = `f7r-eng-${tag}@agrinas.test`
+    const email = `f7r-eng-${tag}@cendana.test`
     const userId = await cli("user", email, "F7 Engine Member")
     let memberId = ""
     expectOne(await added("engine.member.add", () => forOrg(org.id), async () => {
@@ -12499,14 +12501,14 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
 
   test("session end: the provider delete's own transaction yields one session.ended row, the engine intent one more", async () => {
     // Client-authenticated end (POST /v1/sessions/{sid}/end): no engine transaction, so the delete trigger alone writes the row.
-    const t = await login(await signIn(A_HOST, "staff@agrinas.test"), nexus)
+    const t = await login(await signIn(A_HOST, "staff@cendana.test"), nexus)
     const sid = decodeJwt(t.id_token).sid as string
     const rows = await added("session.end(client)", () => forSession(sid), async () =>
       expect((await req(host(), `/v1/sessions/${sid}/end`, { method: "POST", headers: { authorization: basic(nexus) } })).status).toBe(204))
     expectOne(rows, "session.ended", { session_id: sid })
     // Console end: end_requested commits with the step-up spend (writeAudit in its transaction), then the delete, then the
     // outcome row that writeAudit(pool) used to add on top of the trigger's. The provider delete is ONE write: one row.
-    const email = `f7r-sess-${tag}@agrinas.test`
+    const email = `f7r-sess-${tag}@cendana.test`
     const target = await cli("user", email, "F7 Session")
     await signIn(A_HOST, email)
     const engineSid = (await q(`select id from session where "userId"=$1 order by "createdAt" desc limit 1`, [target]))[0].id
@@ -12516,14 +12518,14 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
   }, 120_000)
 
   test("user delete is one row for the whole transaction; a ban with no semantic event is still exactly one", async () => {
-    const email = `f7r-del-${tag}@agrinas.test`
+    const email = `f7r-del-${tag}@cendana.test`
     const target = await cli("user", email, "F7 Deleted")
     await signIn(A_HOST, email)
     const rows = await added("user.delete", allAudit, async () =>
       expect((await engine("POST", `/users/${target}/delete`, await su.next())).status).toBe(200))
     expectOne(rows, "user.deleted", { user_id: target })
 
-    const email2 = `f7r-ban-${tag}@agrinas.test`
+    const email2 = `f7r-ban-${tag}@cendana.test`
     const banned = await cli("user", email2, "F7 Banned")
     const bannedRows = await added("user.ban", () => q<Row>(`select event_id,type,subject,data from event_outbox where class='audit' and subject=$1 order by at,event_id`, [`user:${banned}`]), async () =>
       expect((await engine("PATCH", `/users/${banned}`, { suspended: true, ...(await su.next()) })).status).toBe(200))
@@ -12579,7 +12581,7 @@ describe("f7 one row per write: the merged row reaches the stdout and otlp sinks
   test("a ceiling write is one audit line on stdout and one OTLP log record, carrying the semantic fields and audit_event_id", async () => {
     const stdout = await import("../server/" + "outbox.ts") as any, otlp = await import("../server/" + "outbox-otlp.ts") as any
     const slug = `f7r-sink-${tag}`
-    const orgId = await cli("org", slug, "F7 Sink", "owner@agrinas.test")
+    const orgId = await cli("org", slug, "F7 Sink", "owner@cendana.test")
     const stdoutLease = await atHead("stdout", `f7r-${tag}`), otlpLease = await atHead(`f7r-otlp-${tag}`)
     await cli("ceiling", slug, JSON.stringify({ "nexus:box": ["read"], "warden:run": ["read"] }))
     await flush()
@@ -12779,7 +12781,7 @@ describe("f7 detections: sign-in bursts, privilege widening and sink lag", () =>
   }, 30_000)
 
   test("bursts are counted per account and per client IP: six per identity alert, three plus three do not, and an unknown address gets its own keyed identity", async () => {
-    const mine = `f7-ip-${tag}@nusantara.test`, other = `f7-ip-other-${tag}@nusantara.test`, nobody = `f7-nobody-${tag}@bangchak.test`
+    const mine = `f7-ip-${tag}@nusantara.test`, other = `f7-ip-other-${tag}@nusantara.test`, nobody = `f7-nobody-${tag}@brantika.test`
     const userId = await cli("user", mine, "Budi Net"), otherId = await cli("user", other, "Sari Net")
     for (const ip of ["203.0.113.11", "203.0.113.12"]) {
       for (let i = 0; i < 6; i++) await write(`user:${userId}`, "auth.login.failed", { userId, email: mine, ip })
@@ -12803,11 +12805,11 @@ describe("f7 detections: sign-in bursts, privilege widening and sink lag", () =>
   test("a platform role grant and a widened ceiling each raise one deduplicated alert; a removal, a tenant role, a narrowing and a first ceiling raise none", async () => {
     const platform = await ORG("noovoleum")
     const userId = await cli("user", `f7-role-${tag}@noovoleum.test`, "Devi Detection")
-    const ownerEmail = `f7-owner-${tag}@nusantara.test`, wideOwnerEmail = `f7-wide-owner-${tag}@bangchak.test`
+    const ownerEmail = `f7-owner-${tag}@nusantara.test`, wideOwnerEmail = `f7-wide-owner-${tag}@brantika.test`
     await cli("user", ownerEmail, "Raisal Detection")
     await cli("user", wideOwnerEmail, "Budi Detection")
     const orgId = await cli("org", `f7det${tag}`, "Nusantara Detection", ownerEmail)
-    const wide = await cli("org", `f7wide${tag}`, "Bangchak Detection", wideOwnerEmail)
+    const wide = await cli("org", `f7wide${tag}`, "Brantika Detection", wideOwnerEmail)
     const grants = async () => (await alerts("platform_role_granted", userId)).outbox
     const ceilings = async (org: string) => (await alerts("ceiling_widened", org)).outbox
     // Saturation regression (the 2026-12-15..17 hosted rest shard, four red runs, green locally): the detections
@@ -13528,7 +13530,8 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
     let claims: Claims = { sub: `sub-${hex()}`, email: `stub-${hex()}@idp.example`, emailVerified: true, name: "Stub User" }
     const clientId = "stub-client"
     const clientSecret = "stub-client-secret"
-    let doc: Record<string, unknown> = {}
+    let doc: Record<string, unknown> = {}, padded = "", slow = false
+    const pad = (path: string) => padded === path ? { pad: "x".repeat(2 * 1024 * 1024) } : {}
     const codes = new Map<string, { challenge?: string; nonce?: string; clientId: string; claims: Claims }>()
     const accessTokens = new Map<string, Claims>()
     let baseUrl = ""
@@ -13544,10 +13547,11 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
     const srv = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
+      idleTimeout: 30, // Bun's own ten seconds would end the slow answer for us
       fetch: async (r: Request) => {
         const u = new URL(r.url)
         if (u.pathname === "/.well-known/openid-configuration" || u.pathname === "/.well-known/openid-configuration-alt") return Response.json(doc)
-        if (u.pathname === "/jwks") return Response.json({ keys: [{ ...publicJwk, kid: KID, alg: "ES256", use: "sig" }] })
+        if (u.pathname === "/jwks") return Response.json({ keys: [{ ...publicJwk, kid: KID, alg: "ES256", use: "sig" }], ...pad("/jwks") })
         if (u.pathname === "/authorize") {
           const code = `code-${randomBytes(8).toString("hex")}`
           const challenge = u.searchParams.get("code_challenge")
@@ -13566,6 +13570,7 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
         }
         if (u.pathname === "/token" && r.method === "POST") {
           const form = new URLSearchParams(await r.text())
+          if (slow) await Bun.sleep(11_000)
           const rec = codes.get(form.get("code") ?? "")
           if (!rec) return Response.json({ error: "invalid_grant" }, { status: 400 })
           const verifier = form.get("code_verifier")
@@ -13580,13 +13585,13 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
             .setIssuedAt().setExpirationTime("10m").sign(signingKey)
           const at = `at-${randomBytes(8).toString("hex")}`
           accessTokens.set(at, rec.claims)
-          return Response.json({ token_type: "Bearer", access_token: at, expires_in: 300, id_token: idToken })
+          return Response.json({ token_type: "Bearer", access_token: at, expires_in: 300, id_token: idToken, ...pad("/token") })
         }
         if (u.pathname === "/userinfo") {
           const tok = (r.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "")
           const c = accessTokens.get(tok)
           if (!c) return Response.json({ error: "invalid_token" }, { status: 401 })
-          return Response.json({ sub: c.sub, email: c.email, email_verified: c.emailVerified, name: c.name })
+          return Response.json({ sub: c.sub, email: c.email, email_verified: c.emailVerified, name: c.name, ...pad("/userinfo") })
         }
         return new Response("not found", { status: 404 })
       },
@@ -13609,6 +13614,8 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
       base: baseUrl, docUrl: `${baseUrl}/.well-known/openid-configuration`, clientId, clientSecret, currentConfig, resetDoc,
       setDoc: (patch: Record<string, unknown>) => { doc = { ...doc, ...patch } },
       setClaims: (c: Partial<Claims>) => { claims = { ...claims, ...c } },
+      oversize: (path: "" | "/jwks" | "/token" | "/userinfo") => { padded = path },
+      slowToken: (on: boolean) => { slow = on },
       close: () => { srv.stop(true) },
     }
   }
@@ -13757,6 +13764,130 @@ describe("f sso self-serve OIDC connections and the signed-in link", () => {
       idp.close()
     }
   }, 120_000)
+
+  test("f sso addresses: this server contacts only public https hosts for a connection, at save, link and sign-in, and loopback only when it is on loopback itself", async () => {
+    const idp = await stubIdp(), org = await mkOrg("egress"), mgr = await mkManager(org, "egress")
+    const hop = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.redirect(idp.docUrl, 302) })
+    let answer = "", hits = 0
+    const inside = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { hits++; return Response.json({}) } }), at = `http://127.0.0.1:${inside.port}`
+    const raw = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(answer, { headers: { "content-type": "application/json" } }) })
+    const body = (discoveryUrl: string) => ({ organizationId: org.id, providerId: `sso-${hex()}`, domain: `c-${hex()}.example`, discoveryUrl,
+      clientId: idp.clientId, clientSecret: idp.clientSecret, confirm: true, method: "totp", code: "000000" })
+    const save = async (discoveryUrl: string) => { const r = await engineCall(mgr.jar, "POST", "sso/connections", body(discoveryUrl)); return [r.status, r.body?.code] }
+    try {
+      for (const at of ["192.0.0.8", "198.18.0.1", "224.0.0.1", "240.0.0.1", "10.0.0.1", "169.254.169.254", "[64:ff9b::a00:1]", "[64:ff9b:1::1]", "[::ffff:0:a00:1]", "[fec0::1]", "[ff02::1]", "[2002:a00:1::]", "[::ffff:10.0.0.1]", "[::a00:1]", "[fd00::1]"])
+        expect([at, ...await save(`https://${at}/.well-known/openid-configuration`)]).toEqual([at, 400, "invalid_discovery_url"])
+      expect(await save("http://example.com/.well-known/openid-configuration")).toEqual([400, "invalid_discovery_url"])
+      expect(await save(`http://127.0.0.1:${hop.port}/x`)).toEqual([400, "discovery_failed"]) // a redirect is not followed
+      for (const [what, text] of [["null", "null"], ["array", "[]"], ["text", '"x"'], ["not JSON", "<html>"], ["2 MiB", JSON.stringify({ issuer: idp.base, pad: "x".repeat(2 * 1024 * 1024) })]] as const) {
+        answer = text
+        expect([what, ...await save(`http://127.0.0.1:${raw.port}/x`)]).toEqual([what, 400, "discovery_failed"])
+      }
+      for (const endpoint of ["authorization_endpoint", "token_endpoint", "jwks_uri", "userinfo_endpoint"]) for (const at of ["http://example.com/x", ...(endpoint === "authorization_endpoint" ? [] : ["https://10.0.0.8/x"])]) {
+        idp.resetDoc(); idp.setDoc({ [endpoint]: at })
+        expect([endpoint, at, ...await save(idp.docUrl)]).toEqual([endpoint, at, 400, "endpoint_not_allowed"])
+      }
+      // The same through a name, which goes through the connection's own lookup: the document arrives, and its endpoint is refused.
+      expect(await save(idp.docUrl.replace("127.0.0.1", "localhost"))).toEqual([400, "endpoint_not_allowed"])
+      idp.resetDoc()
+
+      // A connection stored before the check: linking does not call the address in it.
+      const old = await seedConnection(org.id, { config: { ...idp.currentConfig(), tokenEndpoint: "https://10.0.0.8/token" }, domain: `old-${hex()}.example`, domainVerified: true })
+      const authorize = await startLink(mgr.jar, old.providerId), back = new URL((await fetch(authorize, { redirect: "manual" })).headers.get("location")!)
+      const linked = await engineCall(mgr.jar, "GET", `sso/link/callback${back.search}`)
+      expect([linked.status, linked.location]).toEqual([302, `${ORIGIN}/account/security?sso=token_exchange_failed`])
+      const store = (config: Record<string, unknown>) => qa(`update "ssoProvider" set "oidcConfig"=$2 where "providerId"=$1`, [old.providerId, JSON.stringify({ ...idp.currentConfig(), ...config })])
+
+      // Sign-in makes its requests inside the plugin, through the global fetch. An answer over 1 MiB stops it only while each of
+      // the three still passes our guard: if a plugin upgrade goes around it, this fails. Only the code comes back.
+      const nearPort = await freePort(), near = await spawnAlt(nearPort, { TRUSTED_ORIGINS: `${env.TRUSTED_ORIGINS},${idp.base}` })
+      try {
+        await store({})
+        reqBase = `http://127.0.0.1:${nearPort}`
+        const signIn = async () => {
+          const jar: Jar = {}, start = await readResp(await authPost("/sign-in/sso", { providerId: old.providerId, callbackURL: "/account/security", errorCallbackURL: "/sign-in" }, jar))
+          const back = new URL((await fetch(start.body.url, { redirect: "manual" })).headers.get("location")!)
+          return (await req(host, `${back.pathname}${back.search}`, { jar })).headers.get("location")!.replace(ORIGIN, "")
+        }
+        const link = async () => {
+          const back = new URL((await fetch(await startLink(mgr.jar, old.providerId), { redirect: "manual" })).headers.get("location")!)
+          return new URL((await engineCall(mgr.jar, "GET", `sso/link/callback${back.search}`)).location!).searchParams.get("sso")
+        }
+        expect(await signIn()).toBe("/sign-in?error=account_not_linked")
+        for (const path of ["/token", "/jwks", "/userinfo"] as const) { idp.oversize(path); expect([path, await signIn()]).toEqual([path, "/sign-in?error=invalid_provider"]) }
+        idp.oversize("/jwks")
+        expect(await link()).toBe("id_token_invalid")
+        idp.oversize("")
+        idp.slowToken(true) // eleven seconds; we wait ten
+        expect(await signIn()).toBe("/sign-in?error=invalid_provider")
+        idp.slowToken(false)
+
+        // The provider's own refusal still reaches the page that began the sign-in; a code for an unverified connection stops here.
+        const callback = async (id: string, query: string, jar: Jar = {}) => (await req(host, `/api/auth/sso/callback/${id}?${query}`, { jar })).headers.get("location")!.replace(ORIGIN, "")
+        for (const [query, error] of [["error=access_denied", "access_denied"], ["code=x&error=access_denied", "access_denied"], ["", "invalid_request"]] as const) {
+          await store({})
+          const jar: Jar = {}, start = await readResp(await authPost("/sign-in/sso", { providerId: old.providerId, callbackURL: "/account/security", errorCallbackURL: "/sign-in" }, jar))
+          await store({ tokenEndpoint: "https://10.0.0.8/token" })
+          expect([query, await callback(old.providerId, `${query}&state=${new URL(start.body.url).searchParams.get("state")}`, jar)]).toEqual([query, `/sign-in?error=${error}`])
+        }
+        const pending = await seedConnection((await mkOrg("egressu")).id, { config: idp.currentConfig(), domain: `new-${hex()}.example`, domainVerified: false })
+        expect(await callback(pending.providerId, "code=x&state=x")).toBe("/sign-in?error=invalid_provider")
+      } finally { reqBase = BASE; await stopServer(near) }
+
+      // The stub answers only because this server is on a loopback name. The same build under a public name refuses it.
+      // There, `moved.example` is a public address the first time it is asked and 127.0.0.1 after that.
+      await Bun.write(`${REG_DIR}/moved-dns.mjs`, `import { writeFileSync } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+const require = createRequire(import.meta.url), dns = require("node:dns"), later = require("node:dns/promises"), { prototype } = later.Resolver;
+const { lookup } = dns, { lookup: lookupLater } = later, { resolve4, resolve6 } = prototype, moved = (host) => host === "moved.example";
+let asked = 0;
+const next = () => { writeFileSync(${JSON.stringify(`${REG_DIR}/moved-dns.asked`)}, String(++asked)); return asked > 1 ? "127.0.0.1" : "93.184.216.34" };
+dns.lookup = (host, options, done) => moved(host) ? queueMicrotask(() => options.all ? done(null, [{ address: next(), family: 4 }]) : done(null, next(), 4)) : lookup(host, options, done);
+later.lookup = async (host, options) => moved(host) ? [{ address: next(), family: 4 }] : lookupLater(host, options);
+prototype.resolve4 = async function (host, ...rest) { return moved(host) ? [next()] : resolve4.call(this, host, ...rest) };
+prototype.resolve6 = async function (host, ...rest) { return moved(host) ? [] : resolve6.call(this, host, ...rest) };
+syncBuiltinESMExports();`)
+      let touched = 0
+      const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open(socket) { touched++; socket.end() }, data() {} } })
+      const port = await freePort(), publicOrigin = "https://auth.noov.test", deployed = await spawnAlt(port, { ISSUER: `${publicOrigin}/api/auth`, TRUSTED_ORIGINS: `${publicOrigin},${at}`,
+        NODE_OPTIONS: `--import ${pathToFileURL(`${REG_DIR}/moved-dns.mjs`).href}` })
+      try {
+        reqBase = `http://127.0.0.1:${port}`
+        const post = async (fields: Record<string, unknown>) => {
+          const r = await req(host, "/v1/engine/sso/connections", { method: "POST", jar: mgr.jar, headers: { ...json(0), origin: publicOrigin }, body: JSON.stringify(fields) })
+          return [r.status, (await r.json() as { code?: string }).code]
+        }
+        for (const url of [idp.docUrl, "https://127.0.0.1:1/x", "https://localhost:1/x"]) expect([url, ...await post(body(url))]).toEqual([url, 400, "invalid_discovery_url"])
+        // The name passes the check, then moves inside before the connection: nothing reaches the listener, not even a TLS hello.
+        // Asked exactly twice, once for each: otherwise the refusal would have another cause.
+        expect([...await post(body(`https://moved.example:${listener.port}/x`)), touched, await Bun.file(`${REG_DIR}/moved-dns.asked`).text()]).toEqual([400, "discovery_failed", 0, "2"])
+        const { discoveryUrl: _d, clientId: _c, clientSecret: _s, ...rest } = body("")
+        expect(await post({ ...rest, protocol: "saml", idpEntityId: "https://idp.example", ssoUrl: "http://127.0.0.1:1/sso", certificate: "not a certificate" })).toEqual([400, "invalid_sso_url"])
+        expect(await post({ ...rest, protocol: "saml", metadataUrl: "https://127.0.0.1:1/x" })).toEqual([400, "invalid_metadata_url"])
+
+        // Stored before the check, and with an address the plugin itself lets through because its origin is trusted: neither
+        // sign-in nor a link calls it, and the answer names no address.
+        const send = async (path: string, fields: Record<string, unknown>, jar: Jar) => readResp(await req(host, path, { method: "POST", jar, headers: { ...json(0), origin: publicOrigin }, body: JSON.stringify(fields) }))
+        const authorizationEndpoint = "https://idp.example/authorize", inner = (base: string) => ({ authorizationEndpoint, tokenEndpoint: `${base}/token`, jwksEndpoint: `${base}/jwks`, userInfoEndpoint: undefined })
+        for (const base of [at, "https://localhost:1", "https://no-such-host.invalid"]) {
+          await store(inner(base))
+          const r = await send("/api/auth/sign-in/sso", { providerId: old.providerId, callbackURL: "/account/security" }, {})
+          expect([base, r.status, r.body?.code, r.text.includes(new URL(base).hostname)]).toEqual([base, 400, "sso_unavailable", false])
+          for (const path of [`/${old.providerId}`, ""]) {
+            const cb = await req(host, `/api/auth/sso/callback${path}?code=x&state=x`, {})
+            expect([base, path, cb.status, cb.headers.get("location")]).toEqual([base, path, 302, `${publicOrigin}/sign-in?error=invalid_provider`])
+          }
+        }
+        await store(inner(at))
+        const begun = await send("/v1/engine/sso/link", { providerId: old.providerId }, mgr.jar)
+        const done = await engineCall(mgr.jar, "GET", `sso/link/callback?code=x&state=${encodeURIComponent(new URL(begun.body.authorizeUrl).searchParams.get("state")!)}`)
+        expect([done.location, hits]).toEqual([`${publicOrigin}/account/security?sso=token_exchange_failed`, 0])
+        await store({ ...inner(at), authorizationEndpoint: "http://idp.example/authorize" })
+        const plain = await send("/v1/engine/sso/link", { providerId: old.providerId }, mgr.jar)
+        expect([plain.status, plain.body?.code]).toEqual([409, "sso_provider_changed"])
+      } finally { reqBase = BASE; await stopServer(deployed); listener.stop(true) }
+    } finally { await mgr.su.cleanup(); hop.stop(true); raw.stop(true); inside.stop(true); idp.close() }
+  }, 180_000)
 
   test("f sso create conflicts: duplicate org, domain and providerId and an unclaimable staff domain leave the rows untouched and do not consume the proof", async () => {
     const idp = await stubIdp()
@@ -14661,7 +14792,8 @@ syncBuiltinESMExports();`)
     test("f saml sign-in by domain: unknown and unverified refuse without a redirect; a verified connection redirects to the IdP with an AuthnRequest bound to it", async () => {
       const idp = mkIdp()
       const orgV = await mkOrg("samlsv"), orgU = await mkOrg("samlsu")
-      const v = await seedSaml(orgV.id, idp, { domainVerified: true })
+      // The IdP's address may carry a redirect_uri of its own; it is not our OIDC callback and does not stop the sign-in.
+      const v = await seedSaml(orgV.id, { ...idp, ssoUrl: `${idp.ssoUrl}?redirect_uri=https%3A%2F%2Fapp.example%2Fdone` }, { domainVerified: true })
       const u = await seedSaml(orgU.id, idp, { domainVerified: false })
       const before = await snapshot()
       const unknown = await startSaml(`nobody-${hex()}@unclaimed-${hex()}.example`)
@@ -14671,6 +14803,7 @@ syncBuiltinESMExports();`)
       const open = await startSaml(`v-${hex()}@${v.domain}`)
       expect([open.r.status, open.r.body?.redirect]).toEqual([200, true])
       expect(`${open.url!.origin}${open.url!.pathname}`).toBe(idp.ssoUrl)
+      expect(open.url!.searchParams.get("redirect_uri")).toBe("https://app.example/done")
       expect(open.relayState).toBeTruthy()
       expect(open.request).toContain(`AssertionConsumerServiceURL="${v.sp.acsUrl}"`)
       expect(open.request).toContain(`>${v.sp.entityId}</`)

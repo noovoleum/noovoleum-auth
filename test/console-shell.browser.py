@@ -34,7 +34,7 @@ if screenshots:
 ISSUER = "https://auth.noovoleum.example/api/auth"
 ORGS = [
     {"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": ["nexus:box:read"]},
-    {"id": "bangchak", "slug": "bcp-th", "name": "Bangchak Partners", "role": "member", "permissions": []},
+    {"id": "brantika", "slug": "bpp-th", "name": "Brantika Partners", "role": "member", "permissions": []},
 ]
 ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": True}, "orgs": ORGS,
       "platformOwner": True, "appRead": True, "appManage": True, "settingsRead": True, "auditRead": True, "orgRead": True,
@@ -55,7 +55,7 @@ def audit_rows(org):
 
 SYSTEM_AUDIT = audit_rows("nusantara")[:2] + [
     {"at": "2026-11-24T07:00:00Z", "actor": "client:partner-portal", "what": "register", "detail": {"app": "partner-portal", "removed": [], "restored": []}},
-    {"at": "2026-11-20T00:00:00Z", "actor": "user:raisal", "what": "organization.status", "detail": {"orgId": "bangchak", "previousStatus": "active", "status": "active"}},
+    {"at": "2026-11-20T00:00:00Z", "actor": "user:raisal", "what": "organization.status", "detail": {"orgId": "brantika", "previousStatus": "active", "status": "active"}},
     {"at": "2026-11-19T00:00:00Z", "actor": "system", "what": "boot", "detail": {"version": "0.2.0"}},
 ]
 
@@ -340,22 +340,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             finder = page.get_by_role("combobox", name="Find organization")
             expect(finder).to_be_focused()
             expect(page.get_by_role("option")).to_have_count(2)  # organizations only, nothing of the platform
-            finder.fill("bcp")  # by slug
+            finder.fill("bpp")  # by slug
             expect(page.get_by_role("option", name="Nusantara Energi owner", exact=True)).to_have_count(0)
-            page.get_by_role("option", name="Bangchak Partners member", exact=True).click()
-            expect(page).to_have_url(origin + "/orgs/bangchak/overview")
+            page.get_by_role("option", name="Brantika Partners member", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/brantika/overview")
             if not phone:  # a phone's bar has no room for a single step, which the page heading repeats
                 expect(crumbs.locator("[aria-current=page]")).to_have_text("Overview")
-            expect_org("Bangchak Partners")
-            assert page.evaluate("localStorage.getItem('noov.auth.lastOrg.raisal')") == "bangchak"
+            expect_org("Brantika Partners")
+            assert page.evaluate("localStorage.getItem('noov.auth.lastOrg.raisal')") == "brantika"
 
             # 3. Last org survives reload and drives My apps' Organization nav.
             page.goto(origin + "/")
             page.reload()
             expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
-            expect_org("Bangchak Partners")
+            expect_org("Brantika Partners")
             nav = open_sidebar()
-            expect(nav.get_by_role("link", name="Overview", exact=True)).to_have_attribute("href", "/orgs/bangchak/overview")
+            expect(nav.get_by_role("link", name="Overview", exact=True)).to_have_attribute("href", "/orgs/brantika/overview")
             close_sidebar()
             shot("my-apps")
             # A stale or foreign remembered id falls back to the first membership.
@@ -364,7 +364,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect_org("Nusantara Energi")
 
             # 4. Switching keeps the current page; org overview with the switcher open.
-            page.goto(origin + "/orgs/bangchak/audit")
+            page.goto(origin + "/orgs/brantika/audit")
             expect(page.get_by_role("heading", name="Audit log", exact=True)).to_be_visible()
             open_switcher()
             page.get_by_role("option", name="Nusantara Energi owner", exact=True).click()
@@ -604,10 +604,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             palette = page.get_by_role("dialog")
             expect(palette.get_by_role("group", name="Instance settings").get_by_role("option", name="Audit log", exact=True)).to_be_visible()
             expect(palette.get_by_role("option", name="App permissions", exact=True)).to_have_count(0)
-            page.get_by_placeholder("Jump to an organisation or page…").fill("Bangchak Partners audit")
+            page.get_by_placeholder("Jump to an organisation or page…").fill("Brantika Partners audit")
             palette.get_by_role("option", name="Audit log", exact=True).click()
-            expect(page).to_have_url(origin + "/orgs/bangchak/audit")
-            assert page.evaluate("localStorage.getItem('noov.auth.lastOrg.raisal')") == "bangchak"
+            expect(page).to_have_url(origin + "/orgs/brantika/audit")
+            assert page.evaluate("localStorage.getItem('noov.auth.lastOrg.raisal')") == "brantika"
             page.goto(origin + "/registered-apps")
             expect(page.get_by_role("heading", name="Applications", exact=True)).to_be_visible()
             assert urlsplit(page.url).path == "/applications", page.url

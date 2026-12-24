@@ -60,7 +60,7 @@ test("switch organization", async ({ page }) => {
   await page.getByRole("link", { name: "Members", exact: true }).click()
   await expect(page.getByText(PEOPLE.sari.email, { exact: true })).toBeVisible()
   // The page stays; the organization, and so its people, change.
-  await openOrg(page, "Bangchak Retail")
+  await openOrg(page, "Brantika Retail")
   await expect(page).toHaveURL(/\/members$/)
   await expect(page.getByText(PEOPLE.devi.email, { exact: true })).toBeVisible()
   await expect(page.getByText(PEOPLE.sari.email, { exact: true })).toBeHidden()
