@@ -358,6 +358,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     assert len(elevation_posts) == before, elevation_posts
                     sari_form.get_by_role("button", name="Cancel", exact=True).click()
 
+                    # 7. With two owners, a third is added directly: Save asks for a confirmation, never for an approval.
+                    row("Budi Santoso").get_by_role("button", name="Change roles").click()
+                    budi = row("Budi Santoso")
+                    budi.get_by_role("checkbox", name="Owner").click()
+                    expect(budi.get_by_text("Every owner is told by email when an owner is added.", exact=False)).to_be_visible()
+                    shot("staff-add-owner")
+                    budi.get_by_role("button", name="Save roles", exact=True).click()
+                    dialog = page.get_by_role("dialog", name="Change platform roles for Budi Santoso")
+                    expect(dialog.get_by_text("Every owner is told by email.", exact=False)).to_be_visible()
+                    shot("staff-add-owner-confirm")
+                    dialog.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
+                    expect(dialog).to_have_count(0)
+                    assert patches[-1] == {"roles": ["platform_owner", "platform_admin"], "method": "totp", "code": CODE}, patches
+                    assert len(elevation_posts) == before, elevation_posts
+                    expect(page.get_by_text("3 of at most 3", exact=True)).to_be_visible()
+
                 assert not errors, errors
                 context.close()
                 print(f"PASS platform-staff {width}px {theme}: list, self row removes only, refusals keep the draft (preflight and late), "

@@ -15,17 +15,20 @@ export class ApiError extends Error {
 }
 export const path = (kind: string, id?: string) => `/v1/engine/${kind}${id ? `/${encodeURIComponent(id)}` : ""}`
 export async function json<A>(url: string, options?: RequestInit): Promise<A> {
-  const res = await fetch(url, { ...options, cache: "no-store", redirect: "error", headers: { accept: "application/json", ...(options?.body ? {"content-type":"application/json"} : {}) } })
+  const res = await fetch(url, { ...options, cache: "no-store", redirect: "error", headers: { accept: "application/json", ...(options?.body ? {"content-type":"application/json"} : {}), ...(options?.headers as Record<string, string> | undefined) } })
   if (!res.ok) {
     // The body can be valid JSON `null` (only parse failures are caught above) — guard before reading .code (review F7).
     const body = await res.json().catch(() => ({})) as Record<string, unknown> | null
     const code = body !== null && typeof body === "object" && typeof body.code === "string" ? body.code : undefined
     const fail = (message: string) => new ApiError(message, res.status, code, body ?? undefined)
-    if (code === "step_up_required") throw fail("This needs a fresh code. Enter one from your authenticator app, or ask for an email code.")
+    if (code === "step_up_required") throw fail("That confirmation is no longer valid. Confirm it’s you again.")
     if (code === "step_up_failed") throw fail("That code isn’t right. Check it and try again.")
     // A locked mailed code cannot be retried: only a new one works.
     if (code === "step_up_locked") throw fail("Too many wrong tries. Send a new code.")
     if (code === "step_up_replayed") throw fail("That authenticator code was already used. Wait for the next one.")
+    if (code === "step_up_passkey_failed") throw fail("That passkey didn’t confirm this. Try again, or use another way.")
+    if (code === "step_up_passkey_unavailable") throw fail("This account has no passkey to use. Use another way.")
+    if (code === "SESSION_NOT_FRESH") throw fail("Sign in again first. This needs a sign-in from the last 24 hours.")
     if (code === "step_up_email_unavailable") throw fail("Email codes aren’t available here. Use your authenticator app.")
     // The 30 s wait may belong to an earlier dialog or page, which showed no countdown.
     if (code === "step_up_send_limit") throw fail("Too many codes sent. Wait a few seconds, then send a new code.")

@@ -1,20 +1,17 @@
 import {useState, type ReactNode, useId} from "react"
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
+import { useAtomRefresh } from "@effect/atom-react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { AsyncResult } from "effect/reactivity"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Field, FieldLabel } from "@/components/ui/field"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { toast } from "@/components/ui/toast"
 import { QueryState } from "../components/query-state"
-import { MailedCodePrompt, useMailedCode } from "./access"
+import { ConfirmIdentity, type Proof } from "./access"
 import { metaAtom } from "../data"
 import { SectionHeader, useMe } from "../shell"
-import { Code } from "../sign-in"
 
 type SettingValue = string | number | boolean | string[]
 type SecuritySetting = {
@@ -30,7 +27,6 @@ type SecuritySetting = {
   note?: string
 }
 type SettingsResponse = { items: SecuritySetting[]; readAt: string }
-type Method = "totp" | "email"
 
 class HttpError extends Error {
   constructor(readonly status: number, readonly code: string | undefined, message: string, readonly body: Record<string, unknown> = {}) { super(message) }
@@ -39,10 +35,11 @@ class HttpError extends Error {
 const problemMessage = (status: number, code?: string) => {
   if (code === "invalid_setting_value") return "Enter up to 100 valid domain names, separated by commas — ASCII only; use the punycode (xn--) form for internationalized names. Leave the list empty to show SSO for every address."
   if (code === "invalid_setting") return "That setting cannot be edited here."
-  if (code === "step_up_required") return "This needs a fresh code. Enter one from your authenticator app, or ask for an email code."
+  if (code === "step_up_required") return "That confirmation is no longer valid. Confirm it’s you again."
   if (code === "step_up_failed") return "That code isn’t right. Check it and try again."
   if (code === "step_up_locked") return "Too many wrong tries. Send a new code."
   if (code === "step_up_replayed") return "That authenticator code was already used. Wait for the next one."
+  if (code === "step_up_passkey_failed") return "That passkey didn’t confirm this. Try again, or use another way."
   if (code === "step_up_email_unavailable") return "Email codes aren’t available here. Use your authenticator app."
   if (code === "step_up_send_limit") return "Too many codes sent. Wait a few seconds, then send a new code."
   if (code === "step_up_send_budget") return "Too many codes were sent to this address in 15 minutes. Try again later."
@@ -201,8 +198,6 @@ function SettingRow({ setting, onEdit }: { setting: SecuritySetting; onEdit?: ()
 }
 
 function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: () => void }) {
-  const me = useMe()
-  const meta = useAtomValue(metaAtom)
   const refreshMeta = useAtomRefresh(metaAtom)
   const cache = useQueryClient()
   const [draft, setDraft] = useState(Array.isArray(setting.configured) ? setting.configured.join(", ") : "")
@@ -211,12 +206,6 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [attempt, setAttempt] = useState(0)
-  const email = AsyncResult.isSuccess(meta) && meta.value.emailCode === true
-  const totp = me.mfaEnabled === true && me.authenticator === true
-  const methods = ([["totp", totp], ["email", email]] as const).filter(([, on]) => on).map(([m]) => m)
-  const [chosen, setChosen] = useState<Method>()
-  const method = chosen && methods.includes(chosen) ? chosen : methods[0]
-  const mail = useMailedCode("confirm")
   const domains = () => draft.split(/[\n,]+/).map((domain) => domain.trim().toLowerCase()).filter(Boolean)
   // ASCII is checked on the raw token before any folding: a non-ASCII letter must not lowercase into an ASCII one.
   const invalid = () => /[^\x00-\x7f]/.test(draft)
@@ -246,7 +235,6 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
       setAttempt((n) => n + 1)
     } finally { setBusy(false) }
   }
-  const send = () => run("Could not send the code.", mail.send)
   // Continue asks the server first, with no proof: it runs every value, conflict and no-op check, then answers
   // step_up_required without charging an attempt. So nothing the server would refuse ever reaches the code prompt.
   const preflight = () => run("Could not check the setting.", async () => {
@@ -264,8 +252,8 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
       throw e
     }
   })
-  const confirm = (code: string) => run("Could not save the setting.", async () => {
-    const result = await request<{ unchanged?: boolean }>("/v1/engine/settings", { method: "PATCH", body: JSON.stringify({ key: setting.key, value: domains(), expected, method, code }) })
+  const confirm = (proof: Proof) => run("Could not save the setting.", async () => {
+    const result = await request<{ unchanged?: boolean }>("/v1/engine/settings", { method: "PATCH", body: JSON.stringify({ key: setting.key, value: domains(), expected, ...proof }) })
     await cache.invalidateQueries({ queryKey: ["security-settings"] })
     refreshMeta()
     toast.success(result.unchanged ? "Already up to date — nothing changed." : "SSO email domains updated. Applies live.")
@@ -291,26 +279,7 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
         <Button type="button" variant="outline" onClick={close}>Cancel</Button>
         <Button>Continue</Button>
       </DialogFooter>
-    </fieldset></form> : <form onSubmit={(event) => {
-      event.preventDefault()
-      confirm(String(new FormData(event.currentTarget).get("code") ?? ""))
-    }}><fieldset disabled={busy} className="space-y-4">
-      <h3 className="text-sm font-semibold">Confirm it’s you</h3>
-      {!method ? <p className="text-sm">This change needs an authenticator code or an emailed code, and neither is available for your account.</p> : <>
-        {methods.length > 1 && <ToggleGroup type="single" variant="outline" size="sm" value={method} aria-label="Confirm with"
-          onValueChange={(next) => { if (next) setChosen(next as Method); setError(""); setAttempt((n) => n + 1) }}>
-          <ToggleGroupItem value="totp">Authenticator app</ToggleGroupItem>
-          <ToggleGroupItem value="email">Email me a code</ToggleGroupItem>
-        </ToggleGroup>}
-        {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p> : <MailedCodePrompt email={me.user.email} mail={mail} onSend={send} />}
-        <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy} onCommit={confirm} />
-      </>}
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <DialogFooter>
-        <Button type="button" variant="outline" onClick={() => setPhase("edit")}>Back</Button>
-        <Button type="button" variant="outline" onClick={close}>Cancel</Button>
-        {method && <Button>{busy ? "Verifying…" : "Verify and save"}</Button>}
-      </DialogFooter>
-    </fieldset></form>}
+    </fieldset></form> : <ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Verify and save" onProof={(proof) => void confirm(proof)} onCancel={close}
+      back={<Button type="button" variant="outline" onClick={() => { setError(""); setPhase("edit") }}>Back</Button>} />}
   </DialogContent></Dialog>
 }

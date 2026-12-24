@@ -18,7 +18,7 @@ import { restoreMagicOffer } from "./magic-link.ts"
 // must agree with the one getSignedCookie/getSession make (review r1 B3).
 import { parseCookies } from "better-call"
 import { activeUser, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
-import { chains, orgAccess, pathCeiling, PLATFORM_ROLES, roleGuard, platformOrgId, roleTokens, tenantAdmin } from "./acl.ts"
+import { chains, ManifestError, orgAccess, pathCeiling, PLATFORM_ROLES, roleGuard, platformOrgId, roleTokens, tenantAdmin } from "./acl.ts"
 import { writeAudit, type AuditEvent } from "./audit-write.ts"
 import { issuer, jwks, origin } from "./keys.ts"
 
@@ -744,6 +744,15 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
     }
   }
   if (ctx.path === "/sign-in/magic-link") await restoreMagicOffer(ctx)
+  // A passkey confirms critical actions, so adding one takes a confirmation, never a session alone (engine.ts). Checked on
+  // the provider's own route match, and closed for any caller the bridge did not give a session.
+  if (ctx.path === "/passkey/generate-register-options") {
+    const confirm = actorCtx.getStore()?.confirmPasskey
+    if (!confirm) throw new APIError("UNAUTHORIZED", { message: "Unauthorized", code: "UNAUTHORIZED" })
+    await confirm(ctx.headers?.get("x-auth-confirm") ?? null).catch((e: unknown) => {
+      throw e instanceof ManifestError ? new APIError(e.status as 403, { message: e.code, code: e.code }) : e
+    })
+  }
   const c = ctx as unknown as Ctx
   // R1: a signed oauth_query minted before this release can still carry dpop_jkt; consent would store it before the
   // authorize re-entry refuses. Refuse it on every resume path (consent, continue, sign-in) before any provider write.

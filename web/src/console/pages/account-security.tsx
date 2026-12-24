@@ -10,7 +10,9 @@ import { ConfirmButton } from "../confirm"
 import { PageHeader, SectionHeader, useMe } from "../shell"
 import { meAtom, metaAtom } from "../data"
 import { Code, SOCIAL, passkeyCredential, passkeySupported, ssoDomain } from "../sign-in"
-import { MailedCodePrompt, useMailedCode } from "./access"
+import { ConfirmIdentity, MailedCodePrompt, useMailedCode, type Proof } from "./access"
+import { ApiError, json } from "../directory-data"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 
 const call = async <A,>(path: string, body?: unknown): Promise<A> => {
   const r = await fetch(`/api/auth${path}`, { method: body === undefined ? "GET" : "POST", cache: "no-store", headers: { "content-type": "application/json" }, ...(body !== undefined && { body: JSON.stringify(body) }) })
@@ -67,12 +69,43 @@ function Profile() {
   </form>
 }
 
+const REGISTER = "/api/auth/passkey/generate-register-options"
+/** Adding a passkey, which signs in and confirms critical actions: confirm it's you, then the browser creates it, on a
+ *  click of its own because Safari may refuse the prompt without one. */
+function AddPasskey({ close, added }: { close: () => void; added: () => void }) {
+  const [options, setOptions] = useState<unknown>(), [attempt, setAttempt] = useState(0)
+  const [busy, setBusy] = useState(false), [error, setError] = useState("")
+  const run = async (f: () => Promise<void>) => {
+    if (busy) return
+    setBusy(true); setError("")
+    try { await f() } catch (e) { setError(e instanceof Error ? e.message : "Could not add the passkey."); setAttempt((n) => n + 1) } finally { setBusy(false) }
+  }
+  const confirm = (proof: Proof) => run(async () => setOptions(await json(REGISTER, { headers: { "x-auth-confirm": JSON.stringify(proof) } })))
+  const create = () => run(async () => {
+    const response = await passkeyCredential("create", options).catch(() => { throw new Error("No passkey was created. Try again. If this device already has one for your account, use another device.") })
+    // The server takes each registration once: whatever refused it, the next try starts from the confirmation.
+    await call("/passkey/verify-registration", { response }).catch((e) => { setOptions(undefined); throw e })
+    added()
+  })
+  return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
+    <DialogHeader><DialogTitle>Add a passkey</DialogTitle><DialogDescription>A passkey signs you in and confirms sensitive changes with your fingerprint, face, screen lock or security key.</DialogDescription></DialogHeader>
+    {!options ? <ConfirmIdentity purpose="passkey" busy={busy} error={error} setError={setError} attempt={attempt} submit="Verify" onProof={(proof) => void confirm(proof)} onCancel={close} /> : <>
+      <p role="status" className="text-sm">Confirmed. Your browser will ask where to save the passkey.</p>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <DialogFooter><Button type="button" variant="outline" disabled={busy} onClick={close}>Cancel</Button><Button type="button" autoFocus disabled={busy} onClick={() => void create()}><Fingerprint aria-hidden />Create passkey</Button></DialogFooter>
+    </>}
+  </DialogContent></Dialog>
+}
+
 /** Sign-in methods: link or unlink SSO, Google or Microsoft (same email, signed in), add or remove passkeys. Linked methods
  *  are the only way Google and Microsoft can sign in; they never create an account. SSO also creates one on a first login, and
  *  an account that already exists links it here. A new SSO link is offered where the sign-in page offers the button, on this
  *  installation's SSO domains; a link that already exists stays listed, so it can be removed. The last way to sign in cannot
  *  be removed (the server refuses it too: signin-lock.ts keepSignIn). */
-function SignInMethods({ email }: { email: string }) {  const meta = useAtomValue(metaAtom)
+function SignInMethods({ email }: { email: string }) {
+  const meta = useAtomValue(metaAtom)
+  const refreshMe = useAtomRefresh(meAtom) // it says whether a passkey can confirm an action
+  const [adding, setAdding] = useState(false)
   const social = AsyncResult.isSuccess(meta) ? meta.value.social ?? [] : []
   const accounts = useQuery(linkedAccounts)
   const passkeys = useQuery({ queryKey: ["passkeys"], queryFn: () => call<{ id: string; name?: string | null; createdAt?: string }[]>("/passkey/list-user-passkeys").then((a) => (Array.isArray(a) ? a : [])) })
@@ -127,20 +160,22 @@ function SignInMethods({ email }: { email: string }) {  const meta = useAtomValu
       <li className="flex items-center gap-3 p-3 text-sm">
         <Fingerprint className="size-4" /><span className="flex-1">Passkeys{passkeys.data?.length ? ` · ${passkeys.data.length} added` : ""}</span>
         {passkeySupported() && <Button size="sm" variant="outline" disabled={busy} onClick={() => run(async () => {
-          const options = await call("/passkey/generate-register-options")
-          await call("/passkey/verify-registration", { response: await passkeyCredential("create", options) })
-          await passkeys.refetch()
-          return "Passkey added."
+          // Asked without a proof first: a sign-in the server calls too old is refused here, before a code is asked for.
+          try { await json(REGISTER) } catch (e) {
+            if (!(e instanceof ApiError && e.code === "step_up_required")) throw e
+            setAdding(true)
+          }
         })}>Add passkey</Button>}
       </li>
       {passkeys.data?.map((p) => <li key={p.id} className="flex flex-wrap items-center gap-3 p-3 pl-10 text-sm">
         <span className="min-w-0 flex-1">{p.name || "Passkey"}{p.createdAt && <span className="block text-xs text-muted-foreground">Added {new Date(p.createdAt).toLocaleDateString()}</span>}</span>
         <ConfirmButton size="sm" variant="outline" mode="double" label="Remove" aria-label={`Remove ${p.name || "Passkey"}`} disabled={busy || last}
           description="This passkey will no longer sign in to this account."
-          onConfirm={() => run(async () => { await call("/passkey/delete-passkey", { id: p.id }); await passkeys.refetch(); return "Passkey removed." })} />
+          onConfirm={() => run(async () => { await call("/passkey/delete-passkey", { id: p.id }); await passkeys.refetch(); refreshMe(); return "Passkey removed." })} />
       </li>)}
     </ul>
     {!loading && ways <= 1 && only && <p role="status" className="text-sm text-muted-foreground">{only} is your only way to sign in, so it can't be removed. Add another method first.</p>}
+    {adding && <AddPasskey close={() => setAdding(false)} added={() => { setAdding(false); void run(async () => { await passkeys.refetch(); refreshMe(); return "Passkey added." }) }} />}
     <Notes done={done} error={error} />
   </section>
 }
@@ -297,7 +332,7 @@ export function AccountSecurity() {
     } catch (e) { setError(e instanceof Error ? e.message : "Could not set up an authenticator.") }
     finally { setBusy(false) }
   }
-  return <><PageHeader title="Account security" description="How you sign in, and the authenticator app for sensitive changes." />
+  return <><PageHeader title="Account security" description="How you sign in, and how you confirm sensitive changes." />
     <Profile />
     <SignInMethods email={me.user.email} />
     <Sessions />

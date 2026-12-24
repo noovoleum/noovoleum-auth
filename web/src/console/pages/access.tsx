@@ -1,11 +1,11 @@
-import { useEffect, useState, type FormEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { AppIcon } from "@noovoleum/ui"
 import { cn } from "@/lib/utils"
-import { ArrowUpRight, Building2, LayoutGrid, Mail, Plus, SearchX, Users } from "lucide-react"
+import { ArrowUpRight, Building2, Fingerprint, LayoutGrid, Mail, Plus, SearchX, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { EmptyRow, EmptyState } from "@/components/ui/empty-state"
 import { Field, FieldLabel } from "@/components/ui/field"
@@ -13,12 +13,11 @@ import { NativeSelect } from "@/components/ui/native-select"
 import { toast } from "@/components/ui/toast"
 import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { QueryState } from "../components/query-state"
 import { PageHeader, SectionHeader, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { metaAtom } from "../data"
-import { Code } from "../sign-in"
+import { Code, passkeyCredential, passkeySupported } from "../sign-in"
 import { ApiError, directoryDetailQuery, json, path, useRefreshAccess, type Detail, type Row } from "../directory-data"
 import type { PersonalApp } from "../../../../shared/api.ts"
 
@@ -222,10 +221,9 @@ export type UserAction = { title: string; url: string; method: "PATCH" | "POST";
   /** Takes over a refusal (returns true): the confirmation closes without showing it. */
   back?: (error: Error & { code?: string }) => boolean }
 const FIELD_ERRORS = ["invalid_email", "invalid_name", "email_taken"]
-type Method = "totp" | "email"
-/** The code that POST /v1/step-up/email-code mails to the signed-in user: to confirm one critical action, or (`enroll`)
- *  to add an authenticator on an account with no password. Send, then a 30 s countdown before Resend. */
-export function useMailedCode(purpose: "confirm" | "enroll") {
+/** The code that POST /v1/step-up/email-code mails to the signed-in user: to confirm one critical action, (`enroll`) to
+ *  add an authenticator on an account with no password, or (`passkey`) to add a passkey. Send, then a 30 s countdown before Resend. */
+export function useMailedCode(purpose: "confirm" | "enroll" | "passkey") {
   const [sent, setSent] = useState(false), [wait, setWait] = useState(0)
   useEffect(() => {
     if (wait <= 0) return
@@ -233,7 +231,7 @@ export function useMailedCode(purpose: "confirm" | "enroll") {
     return () => clearTimeout(t)
   }, [wait])
   const send = async () => {
-    await json("/v1/step-up/email-code", { method: "POST", ...(purpose === "enroll" && { body: JSON.stringify({ purpose }) }) })
+    await json("/v1/step-up/email-code", { method: "POST", ...(purpose !== "confirm" && { body: JSON.stringify({ purpose }) }) })
     setSent(true); setWait(30)
   }
   return { sent, wait, send }
@@ -247,18 +245,72 @@ export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail:
       : <Button type="button" variant="outline" size="sm" onClick={onSend}>{mail.sent ? "Resend code" : <><Mail aria-hidden /> Send code</>}</Button>}
   </div>
 }
-/** Critical actions (CONSOLE §3): the operator proves it is them with an authenticator code or a code mailed to their
- *  own address, carried in the action request itself. There is no password. */
-/** `blocked`: the caller's data is refreshing, so its authority is unknown; the code can't be confirmed until it settles. */
-export function ConfirmUserAction({ action, close, refresh, refreshConflict, blocked = false }: { action: UserAction; close: () => void; refresh: () => Promise<unknown>; refreshConflict?: () => Promise<unknown>; blocked?: boolean }) {
+/** What the server takes as proof (`stepUp` in server/engine.ts): six digits, or the passkey's own answer. */
+export type Proof = { method: "passkey" | "totp" | "email"; code: unknown }
+const INSTEAD = { passkey: "Use passkey instead", totp: "Use authenticator OTP instead", email: "Use email OTP instead" } as const
+/** "Confirm it’s you" (CONSOLE §3), the one form behind every critical action: a passkey first where the account has one,
+ *  then an authenticator code, then a code mailed to the account's own address. There is no password. The proof goes to
+ *  `onProof`, which sends it inside the action's own request. `attempt` empties the code boxes when it changes. */
+export function ConfirmIdentity({ busy, blocked = false, error, setError, attempt, onProof, onCancel, submit = "Verify and confirm", purpose = "confirm", back }: {
+  busy: boolean; blocked?: boolean; error: string; setError: (error: string) => void; attempt: number; onProof: (proof: Proof) => void; onCancel: () => void
+  submit?: string; purpose?: "confirm" | "passkey"; back?: ReactNode
+}) {
   const me = useMe()
   const meta = useAtomValue(metaAtom)
-  const email = AsyncResult.isSuccess(meta) && !!meta.value.emailCode
-  const methods = ([["totp", !!me.mfaEnabled], ["email", email]] as const).filter(([, on]) => on).map(([m]) => m)
-  const [chosen, setChosen] = useState<Method>(methods[0]!)
-  // The list can grow once /v1/meta answers; never keep a method that isn't available.
-  const method = methods.includes(chosen) ? chosen : methods[0]
-  const mail = useMailedCode("confirm")
+  const on = { passkey: me.passkey === true && passkeySupported(), totp: me.mfaEnabled === true && me.authenticator !== false,
+    email: AsyncResult.isSuccess(meta) && !!meta.value.emailCode }
+  const ways = (["passkey", "totp", "email"] as const).filter((w) => on[w])
+  const [chosen, setChosen] = useState<Proof["method"]>()
+  // The list can grow once /v1/meta answers; never keep a way that isn't available.
+  const way = chosen && on[chosen] ? chosen : ways[0]
+  const mail = useMailedCode(purpose)
+  const [working, setWorking] = useState(false)
+  // The browser's prompt outlives a render: a closed dialog or another choice cancels it, so its answer confirms nothing,
+  // and what it confirms is judged by the page as it is when the answer arrives.
+  const prompt = useRef<AbortController | undefined>(undefined), now = useRef({ onProof, blocked })
+  now.current = { onProof, blocked }
+  useEffect(() => () => prompt.current?.abort(), [])
+  const askPasskey = async () => {
+    const mine = prompt.current = new AbortController()
+    setWorking(true); setError("")
+    try {
+      const options = await json<unknown>("/v1/step-up/passkey", { method: "POST", signal: mine.signal })
+      const code = await passkeyCredential("get", options, mine.signal).catch(() => {
+        throw new Error(`No passkey was used. Try again${ways.length > 1 ? ", or use another way" : ""}.`)
+      })
+      if (mine.signal.aborted) return
+      if (now.current.blocked) throw new Error("This page is still refreshing. Try again in a moment.")
+      now.current.onProof({ method: "passkey", code })
+    } catch (e) { if (!mine.signal.aborted) setError(e instanceof Error ? e.message : "Could not use your passkey.") }
+    finally { if (prompt.current === mine) setWorking(false) }
+  }
+  const send = async () => {
+    setWorking(true); setError("")
+    try { await mail.send() } catch (e) { setError(e instanceof Error ? e.message : "Could not send the code.") } finally { setWorking(false) }
+  }
+  if (!way) return <p className="text-sm">This needs a passkey, an authenticator code or an emailed code, and none is available for your account.</p>
+  return <form onSubmit={(event) => {
+    event.preventDefault()
+    if (way !== "passkey") onProof({ method: way, code: String(new FormData(event.currentTarget).get("code") ?? "") })
+  }}><fieldset disabled={busy} className="space-y-4">
+    <h3 className="text-sm font-semibold">Confirm it’s you</h3>
+    {blocked && <p role="status" className="text-sm text-muted-foreground">Checking the current state before you can confirm…</p>}
+    {way === "passkey" ? <>
+      <p className="text-sm text-muted-foreground">Use your fingerprint, face, screen lock or security key.</p>
+      <Button type="button" autoFocus className="w-full" disabled={blocked || working} onClick={() => void askPasskey()}><Fingerprint aria-hidden />Use passkey</Button>
+      {(working || busy) && <p role="status" className="text-sm text-muted-foreground">{busy ? "Verifying…" : "Follow the prompt from your browser or device."}</p>}
+    </> : <>
+      {way === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p> : <MailedCodePrompt email={me.user.email} mail={mail} onSend={() => void send()} />}
+      <Code key={`${way}-${attempt}`} label={way === "email" ? "Email code" : "Authenticator code"} busy={busy || blocked || working} onCommit={(code) => onProof({ method: way, code })} />
+    </>}
+    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+    <DialogFooter>{back}<Button variant="outline" type="button" onClick={onCancel}>Cancel</Button>{way !== "passkey" && <Button disabled={blocked}>{busy ? "Verifying…" : submit}</Button>}</DialogFooter>
+    {ways.length > 1 && <div className="flex flex-col items-center border-t pt-2">{ways.filter((w) => w !== way).map((w) =>
+      <Button key={w} type="button" variant="link" size="sm" onClick={() => { prompt.current?.abort(); setWorking(false); setError(""); setChosen(w) }}>{INSTEAD[w]}</Button>)}</div>}
+  </fieldset></form>
+}
+/** `blocked`: the caller's data is refreshing, so its authority is unknown; nothing can be confirmed until it settles. */
+export function ConfirmUserAction({ action, close, refresh, refreshConflict, blocked = false }: { action: UserAction; close: () => void; refresh: () => Promise<unknown>; refreshConflict?: () => Promise<unknown>; blocked?: boolean }) {
   const [attempt, setAttempt] = useState(0)
   const [busy, setBusy] = useState(false), [error, setError] = useState("")
   const run = async (fallback: string, f: () => Promise<void>) => {
@@ -287,9 +339,8 @@ export function ConfirmUserAction({ action, close, refresh, refreshConflict, blo
     }
     finally { setBusy(false) }
   }
-  const send = () => run("Could not send the code.", mail.send)
-  const confirm = (code: string) => blocked ? undefined : run("Could not complete the action.", async () => {
-    const result = await json<{ok: boolean; failed?: number; id?: string}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, method, code })})
+  const confirm = (proof: Proof) => blocked ? undefined : run("Could not complete the action.", async () => {
+    const result = await json<{ok: boolean; failed?: number; id?: string}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, ...proof })})
       .catch((e: Error & { code?: string }) => { if (action.back?.(e)) { close(); return null } throw e })
     if (!result) return
     await refresh()
@@ -299,22 +350,7 @@ export function ConfirmUserAction({ action, close, refresh, refreshConflict, blo
   })
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
     <DialogHeader><DialogTitle>{action.title}</DialogTitle><DialogDescription>{action.description}</DialogDescription></DialogHeader>
-    {!method ? <p className="text-sm">This action needs an authenticator code or an emailed code, and neither is available for your account.</p> : <form onSubmit={(event) => {
-      event.preventDefault()
-      confirm(String(new FormData(event.currentTarget).get("code") ?? ""))
-    }}><fieldset disabled={busy} className="space-y-4">
-      <h3 className="text-sm font-semibold">Confirm it’s you</h3>
-      {blocked && <p role="status" className="text-sm text-muted-foreground">Checking the current state before you can confirm…</p>}
-      {methods.length > 1 && <ToggleGroup type="single" variant="outline" size="sm" value={method} aria-label="Confirm with"
-        onValueChange={(next) => { if (next) setChosen(next as Method); setError(""); setAttempt((n) => n + 1) }}>
-        <ToggleGroupItem value="totp">Authenticator app</ToggleGroupItem>
-        <ToggleGroupItem value="email">Email me a code</ToggleGroupItem>
-      </ToggleGroup>}
-      {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p> : <MailedCodePrompt email={me.user.email} mail={mail} onSend={send} />}
-      <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy || blocked} onCommit={confirm} />
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <DialogFooter><Button variant="outline" type="button" onClick={close}>Cancel</Button><Button disabled={blocked}>{busy ? "Verifying…" : "Verify and confirm"}</Button></DialogFooter>
-    </fieldset></form>}
+    <ConfirmIdentity busy={busy} blocked={blocked} error={error} setError={setError} attempt={attempt} onProof={(proof) => void confirm(proof)} onCancel={close} />
     <Link to="/account/security" className="text-sm underline">Account security</Link>
   </DialogContent></Dialog>
 }

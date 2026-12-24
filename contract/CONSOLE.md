@@ -68,11 +68,12 @@ Ground rules:
   path that could drop below 1 is rejected in the same database transaction as the change (row lock
   on the platform-org owner set). This covers role change, leave, removal, ban, deletion and IdP
   unlink.
-- **Adding an owner or transferring ownership** needs the approval of a second owner, when one exists.
-  With exactly 1 owner, the owner can add a second owner alone (step-up + external alert). It can
-  never deadlock. The alert is an email to every owner, the new one included, sent after commit; the
-  `staff.roles` audit row is the durable record (a failed send is not retried). With no mail sender
-  configured (`AUTH_EMAIL_FROM` unset) the add still succeeds and the server logs that the alert was skipped.
+- **Adding an owner or transferring ownership** is a direct change by any owner: step-up plus an external
+  alert, up to three owners (owner decision 2026-12-24; it needed a second owner's approval before, while any
+  owner could already remove the others alone). An owner may still ask for approval instead (page 12). The alert
+  is an email to every owner, the new one included, sent after commit on both paths; the audit row is the durable
+  record (a failed send is not retried). With no mail sender configured (`AUTH_EMAIL_FROM` unset) the add still
+  succeeds and the server logs that the alert was skipped.
 - **Break-glass recovery,** for when every owner is lost (N14). It needs **two people**:
   - a sealed recovery credential held by security in the vault, under split custody;
   - plus host-CLI enablement (`cli recovery enable --ticket …`) by a second person, which records the
@@ -112,8 +113,9 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
   ceilings on partner orgs, setting or clearing `pending_review`, registration-policy changes,
   security settings, signing-key rotation requests, sink changes, audit export, client creation and secret rotation, redirect-URI
   and API-audience edits, impersonation start, recovery.
-- **What step-up means:** an authenticator code or an emailed code, entered in the action itself and bound to the
-  session. No password, and no step-up token that outlives the request.
+- **What step-up means:** a passkey, an authenticator code or an emailed code, given in the action itself and bound to
+  the session. No password, and no step-up token that outlives the request. The console offers a passkey first where the
+  account has one, then the authenticator, then the emailed code.
   - Refreshing the session does not reset the clock, and neither does impersonation or a "remember this
     device" cookie.
   - Permission and target revision are rechecked when the action executes.
@@ -126,6 +128,16 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     minutes, accepts three wrong tries and is spent by the one action that commits with it. Codes are stored hashed and
     are never sign-in codes. These checks never renew or end the session they look at. SSO freshness and backup codes do
     not authorize these writes. Staff/owner suspension and session termination remain protected.
+  - A passkey confirms with `method: "passkey"` and the browser's assertion as `code`. `POST /v1/step-up/passkey` gives the
+    session its WebAuthn request options: one live challenge per session, two minutes, replaced by the next request and
+    spent by the one action that commits with it. The server checks the challenge, the Auth origin and RP ID, user
+    verification, that the key is the account's own, and that a key which counts its uses has moved forward. A passkey
+    sign-in, or its challenge, is never a step-up. Tries share the same per-user limit as codes.
+  - Adding a passkey (Account security) takes a step-up of its own, because a passkey can then confirm critical actions: a
+    session alone cannot add one. `/api/auth/passkey/generate-register-options` takes the confirmation in an
+    `x-auth-confirm` header (`{method, code}` as JSON). Any account can ask for its code with `purpose: "passkey"`. An
+    account with no passkey, no authenticator and no emailed codes sets up an authenticator first.
+    `GET /v1/me` carries an optional `passkey` boolean: true when the account has one.
   - Adding an authenticator (Account security): accounts with a password send `{password}` to `/api/auth/two-factor/enable`.
     Accounts without one send `{}` and an `x-auth-enroll-code` header with a code mailed to that session (`purpose: "enroll"`).
     Both confirm with `{code}` (the authenticator code) at `/api/auth/two-factor/verify-totp`; the console sends an

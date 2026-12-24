@@ -1,6 +1,6 @@
 """Step-up v2 against the built SPA with synthetic HTTP fixtures (no live accounts or secrets).
 
-"Confirm it's you" on a critical action takes an authenticator code or a code mailed to the operator, never a
+"Confirm it's you" on a critical action takes a passkey, an authenticator code or a code mailed to the operator, never a
 password. Account security enrols an authenticator with the password, or, for an account that has none, with a code
 mailed to that same session.
 Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark, of both methods and of the enrolment."""
@@ -54,12 +54,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page = context.new_page()
                 page.set_default_timeout(5000)
                 page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
+                # The browser's passkey prompt, answered by the test (WebAuthn needs a domain name, which this loopback address is
+                # not; e2e/journeys.spec.ts runs the real ceremony). "ok" answers, "no" is a dismissed prompt, "wait" stays open.
+                page.add_init_script("""window.passkeyPrompt = 'ok'
+                    PublicKeyCredential.parseRequestOptionsFromJSON = (o) => o
+                    navigator.credentials.get = ({ publicKey, signal }) => new Promise((yes, no) => {
+                        signal?.addEventListener('abort', () => { window.passkeyAborted = true; no(new DOMException('', 'AbortError')) })
+                        if (window.passkeyPrompt === 'ok') yes({ toJSON: () => ({ id: 'key-1', challenge: publicKey.challenge }) })
+                        if (window.passkeyPrompt === 'no') no(new DOMException('', 'NotAllowedError'))
+                    })""")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
                 # What the server would answer about this operator and this installation. `enable` / `verify` are one reply, or a
                 # list of them consumed one per request (the default success once the list is empty). `usable` is False for an
                 # account whose authenticator flag is on with no authenticator that can confirm anything.
-                state = {"mfa": True, "email": True, "accounts": [], "usable": True, "fail": None, "send": None, "enable": None, "verify": None}
+                state = {"passkey": False, "mfa": True, "email": True, "accounts": [], "usable": True, "fail": None, "send": None, "enable": None, "verify": None}
                 user = {"id": "user-1", "name": "Nara Putri", "email": "nara@nusantara.example", "suspended": False, "memberships": [], "apps": [], "sessions": []}
                 patches, sends, enables, verifies = [], [], [], []
 
@@ -68,7 +77,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "platformAdmin": False}, "orgs": [ORG],
                                                                      "userRead": True, "userManage": True, "sessionRead": True, "sessionRevoke": True,
-                                                                     "mfaEnabled": state["mfa"], "authenticator": state["mfa"] and state["usable"]}))
+                                                                     "mfaEnabled": state["mfa"], "authenticator": state["mfa"] and state["usable"], "passkey": state["passkey"]}))
                 def meta(r):
                     return r.fulfill(json={"issuer": ISSUER, "sso": False, "ssoProvider": "authentik", "emailCode": state["email"],
                                            "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
@@ -96,6 +105,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(**state["send"]) if state["send"] else r.fulfill(json={"ok": True})
 
                 page.route("**/v1/step-up/email-code", send_code)
+                page.route("**/v1/step-up/passkey", lambda r: r.fulfill(json={"challenge": "challenge-1", "allowCredentials": []}))
 
                 def reply(key):
                     """The fixture's next answer for a route: itself, or the first of a list that is consumed one per request."""
@@ -108,6 +118,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     path = urlsplit(r.request.url).path
                     if path.endswith("/list-accounts"):
                         return r.fulfill(json=state["accounts"])
+                    if path.endswith("/list-sessions"):  # unanswered, its card shows an alert of its own after one retry
+                        return r.fulfill(json=[])
                     if path.endswith("/two-factor/enable"):
                         # The action's own body, and the mailed enrolment code the server asks for without a password.
                         enables.append((r.request.post_data_json, r.request.headers.get("x-auth-enroll-code")))
@@ -131,7 +143,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         box = dialog.bounding_box()
                         assert box["x"] >= 0 and box["x"] + box["width"] <= width and box["height"] <= 900, (name, box)
                         if phone:
-                            for label in ("Cancel", "Verify and confirm", "Send code", "Resend code", "Authenticator app", "Email me a code"):
+                            for label in ("Cancel", "Verify and confirm", "Send code", "Resend code", "Use passkey", "Use passkey instead", "Use authenticator OTP instead", "Use email OTP instead"):
                                 control = dialog.get_by_role("button", name=label, exact=True)
                                 if control.count():
                                     assert control.bounding_box()["height"] >= 44, (name, label, control.bounding_box())
@@ -148,14 +160,55 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if phone:
                     assert page.evaluate("matchMedia('(pointer: coarse)').matches"), "phone run must emulate a coarse pointer"
 
-                # 1. Both methods: the dialog asks for a code, never a password, and starts on the authenticator.
+                # 0. With a passkey: it comes first, with one button; the other ways are listed under it.
+                state["passkey"] = True
+                answer = {"method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}}
+                confirm = open_action("Suspend user")
+                use = confirm.get_by_role("button", name="Use passkey", exact=True)
+                expect(use).to_be_focused()
+                expect(confirm.get_by_role("button", name="Use authenticator OTP instead", exact=True)).to_be_visible()
+                expect(confirm.get_by_role("button", name="Use email OTP instead", exact=True)).to_be_visible()
+                expect(confirm.get_by_role("button", name="Verify and confirm", exact=True)).to_have_count(0)
+                shot("step-up-passkey")
+                # A dismissed prompt sends nothing and leaves every way open.
+                page.evaluate("window.passkeyPrompt = 'no'")
+                use.click()
+                expect(confirm.get_by_role("alert").filter(has_text="No passkey was used. Try again, or use another way.")).to_be_visible()
+                shot("step-up-passkey-dismissed")
+                # Choosing another way withdraws a prompt that is still open, and there is a way back.
+                page.evaluate("window.passkeyPrompt = 'wait'")
+                use.click()
+                expect(confirm.get_by_text("Follow the prompt from your browser or device.")).to_be_visible()
+                confirm.get_by_role("button", name="Use authenticator OTP instead", exact=True).click()
+                expect(confirm.get_by_label("Authenticator code", exact=True)).to_be_focused()
+                assert page.evaluate("window.passkeyAborted") is True
+                confirm.get_by_role("button", name="Use passkey instead", exact=True).click()
+                assert patches == [], patches
+                page.evaluate("window.passkeyPrompt = 'ok'")
+                state["fail"] = problem("step_up_passkey_failed", 403)
+                use.click()
+                expect(confirm.get_by_role("alert").filter(has_text="That passkey didn’t confirm this. Try again, or use another way.")).to_be_visible()
+                assert patches == [{"suspended": True, **answer}], patches
+                state["fail"] = None
+                use.click()
+                expect(confirm).to_have_count(0)
+                assert patches[-1] == {"suspended": True, **answer}, patches
+                # A passkey and nothing else: no other way is offered.
+                state.update(mfa=False, email=False)
+                confirm = open_action("Reactivate user")
+                expect(confirm.get_by_role("button", name="Use passkey", exact=True)).to_be_visible()
+                expect(confirm.get_by_role("button", name=re.compile("instead$"))).to_have_count(0)
+                confirm.get_by_role("button", name="Use passkey", exact=True).click()
+                expect(confirm).to_have_count(0)
+                state.update(passkey=False, mfa=True, email=True)
+
+                # 1. No passkey, both codes: the dialog asks for a code, never a password, and starts on the authenticator.
                 confirm = open_action("Suspend user")
                 expect(confirm.get_by_text("Blocks sign-in", exact=False)).to_be_visible()
                 expect(confirm.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
                 expect(confirm.get_by_label("Your password")).to_have_count(0)
-                authenticator = confirm.get_by_role("button", name="Authenticator app", exact=True)
-                expect(authenticator).to_have_attribute("aria-pressed", "true")
-                expect(confirm.get_by_role("button", name="Email me a code", exact=True)).to_have_attribute("aria-pressed", "false")
+                expect(confirm.get_by_role("button", name="Use passkey", exact=True)).to_have_count(0)
+                expect(confirm.get_by_role("button", name="Use authenticator OTP instead", exact=True)).to_have_count(0)
                 expect(confirm.get_by_text("Enter the 6-digit code from your authenticator app.")).to_be_visible()
                 code = confirm.get_by_label("Authenticator code", exact=True)
                 expect(code).to_be_focused()
@@ -176,8 +229,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 2. Email: one POST sends the code, a countdown replaces the button, the mailed code confirms.
                 confirm = open_action("Reactivate user")
-                confirm.get_by_role("button", name="Email me a code", exact=True).click()
-                expect(confirm.get_by_role("button", name="Email me a code", exact=True)).to_have_attribute("aria-pressed", "true")
+                confirm.get_by_role("button", name="Use email OTP instead", exact=True).click()
+                expect(confirm.get_by_role("button", name="Use authenticator OTP instead", exact=True)).to_be_visible()
                 expect(confirm.get_by_label("Authenticator code")).to_have_count(0)
                 expect(confirm.get_by_text(f"We’ll email a 6-digit code to {EMAIL}. It expires in 5 minutes; three wrong tries", exact=False)).to_be_visible()
                 shot("step-up-email-before-send")
@@ -207,7 +260,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 #    emailed code and a mailbox that was sent too many codes.
                 for name, status, message in [
                     ("step_up_replayed", 409, "That authenticator code was already used. Wait for the next one."),
-                    ("step_up_required", 403, "This needs a fresh code. Enter one from your authenticator app, or ask for an email code."),
+                    ("step_up_required", 403, "That confirmation is no longer valid. Confirm it’s you again."),
                     ("step_up_rate_limit", 429, "Too many attempts. Try again in five minutes."),
                     ("step_up_locked", 403, "Too many wrong tries. Send a new code."),
                     ("step_up_send_budget", 429, "Too many codes were sent to this address in 15 minutes. Try again later."),
@@ -221,17 +274,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     assert user["suspended"] is False
                 state["fail"] = None
 
-                # 4. One method available: no toggle, straight to that method.
+                # 4. One way available: straight to it, no list of others.
                 state.update(mfa=False, email=True)
                 confirm = open_action("Suspend user")
-                expect(confirm.get_by_role("button", name="Authenticator app", exact=True)).to_have_count(0)
-                expect(confirm.get_by_role("button", name="Email me a code", exact=True)).to_have_count(0)
+                expect(confirm.get_by_role("button", name=re.compile("instead$"))).to_have_count(0)
                 expect(confirm.get_by_role("button", name="Send code", exact=True)).to_be_visible()
                 expect(confirm.get_by_label("Email code", exact=True)).to_be_visible()
                 shot("step-up-email-only")
                 state.update(mfa=True, email=False)
                 confirm = open_action("Suspend user")
-                expect(confirm.get_by_role("button", name="Email me a code", exact=True)).to_have_count(0)
+                expect(confirm.get_by_role("button", name=re.compile("instead$"))).to_have_count(0)
                 expect(confirm.get_by_role("button", name="Send code", exact=True)).to_have_count(0)
                 expect(confirm.get_by_label("Authenticator code", exact=True)).to_be_visible()
                 confirm.get_by_role("button", name="Cancel", exact=True).click()
@@ -239,7 +291,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 5. Neither: the dialog says so and points at Account security; there is nothing to submit.
                 state.update(mfa=False, email=False)
                 confirm = open_action("Suspend user")
-                expect(confirm.get_by_text("This action needs an authenticator code or an emailed code, and neither is available for your account.")).to_be_visible()
+                expect(confirm.get_by_text("This needs a passkey, an authenticator code or an emailed code, and none is available for your account.")).to_be_visible()
                 for gone in ("Verify and confirm", "Send code"):
                     expect(confirm.get_by_role("button", name=gone, exact=True)).to_have_count(0)
                 expect(confirm.get_by_role("link", name="Account security")).to_have_attribute("href", "/account/security")
@@ -465,6 +517,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(retry).to_have_count(0)
                 assert not errors, errors
                 context.close()
-                print(f"PASS step-up {width}px {theme}: authenticator and email methods, refusals, single-method, unavailable, enrolment by mailed code, its wrong-code budget, a busy account, a setup the page restarts by itself, a password asked for again, and an account to refer to support", flush=True)
+                print(f"PASS step-up {width}px {theme}: passkey, authenticator and email methods, refusals, single-method, unavailable, enrolment by mailed code, its wrong-code budget, a busy account, a setup the page restarts by itself, a password asked for again, and an account to refer to support", flush=True)
     finally:
         server.shutdown()

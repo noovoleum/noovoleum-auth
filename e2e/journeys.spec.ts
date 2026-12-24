@@ -279,3 +279,32 @@ test("filter the audit log", async ({ page }) => {
   await button(page, "Clear filters").click()
   await expect(rows).toHaveCount(all)
 })
+
+test("add a passkey, then add a third owner with it: no approval, no code", async ({ page }) => {
+  // A real WebAuthn ceremony on both sides: Chromium's virtual authenticator answers the prompts.
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send("WebAuthn.enable")
+  await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } })
+  await signIn(page, PEOPLE.raisal)
+  await page.goto("/account/security")
+  await button(page, "Add passkey").click()
+  const adding = page.getByRole("dialog", { name: "Add a passkey" })
+  const code = await (await fetch(`${IDP}/totp?email=${encodeURIComponent(PEOPLE.raisal.email)}`)).text()
+  await adding.getByLabel("Authenticator code", { exact: true }).pressSequentially(code)
+  await button(adding, "Create passkey").click()
+  await expect(adding).toBeHidden()
+  await expect(page.getByText("Passkeys · 1 added")).toBeVisible()
+
+  await page.goto("/system/staff")
+  await page.getByRole("searchbox", { name: "Find a user to add as staff" }).fill("budi")
+  await button(page, `Add ${PEOPLE.budi.name}`).click()
+  await page.getByRole("checkbox", { name: "Owner", exact: true }).click()
+  await button(page, "Save roles").click()
+  const confirm = page.getByRole("dialog", { name: `Change platform roles for ${PEOPLE.budi.name}` })
+  await button(confirm, "Use passkey").click()
+  await expect(confirm).toBeHidden()
+  await page.reload()
+  await expect(page.getByRole("list", { name: "Platform staff" }).getByRole("listitem").filter({ hasText: PEOPLE.budi.email })).toContainText("Owner")
+  await expect(page.getByText("3 of at most 3", { exact: true })).toBeVisible()
+})

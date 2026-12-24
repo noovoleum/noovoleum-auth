@@ -19,6 +19,10 @@ own request". The vocabulary is reused, not invented: the capability grammar and
 New names in *Decision* (the table, the two capabilities, the events, routes and refusal codes) are proposals. Nothing by
 those names exists today.
 
+**Superseded in part (owner decision 2026-12-24):** adding an owner no longer needs a second owner's approval. The direct
+path takes step-up and alerts every owner ([CONSOLE.md §1](../CONSOLE.md)), and `owner_approval_required` is gone. An owner
+addition can still be sent as a request, with the rules below.
+
 ## Glossary
 
 | Term | Meaning |

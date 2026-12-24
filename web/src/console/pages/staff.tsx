@@ -1,6 +1,6 @@
 // CONSOLE §2 page 6: platform staff and their platform roles (CONSOLE §0.3, §1). Role changes take a step-up code
 // (§3) and are checked against separation of duties and the owner invariant by the server; this page only explains
-// them. A change the direct path refuses (adding one's own role, a second owner addition) becomes an elevation request
+// them. The one change the direct path refuses (adding one's own role) becomes an elevation request
 // (AUTH-47) decided on the dedicated Approvals page.
 import { useId, useRef, useState, type FormEvent, type RefObject } from "react"
 import { Link } from "@tanstack/react-router"
@@ -35,7 +35,6 @@ const LABEL: Record<string, string> = { ...Object.fromEntries(ROLES), platform_d
 const REFUSED: Record<string, string> = {
   self_grant: "You can remove your own platform roles, not add one. Ask another staff manager.",
   separation_of_duties: "Not saved: choose Owner or Security for this person, not both.",
-  owner_approval_required: "A third owner needs a second owner’s approval, which isn’t available here yet.",
   owner_invariant: "Keep at least one active owner with two-step verification and no more than three owners in total.",
   inactive_user: "This user is suspended. Reactivate them before granting a role.",
   invalid_roles: "Choose only the roles listed here.",
@@ -49,7 +48,7 @@ const REFUSED: Record<string, string> = {
   requester_ineligible: "The requester no longer holds the permission or owner status this request needs.",
 }
 /** Refusals about the chosen roles, which the server can also find only in the write transaction: they go back to the form. */
-const DRAFT_REFUSALS = ["self_grant", "separation_of_duties", "owner_approval_required", "owner_invariant", "inactive_user"]
+const DRAFT_REFUSALS = ["self_grant", "separation_of_duties", "owner_invariant", "inactive_user"]
 const REQUEST_REFUSALS = ["invalid_request", "invalid_roles", "request_pending", "no_change", "inactive_user", "no_approval_needed",
   "requester_ineligible", "separation_of_duties", "forbidden", "request_closed", "request_expired", "second_owner_required", "owner_invariant"]
 
@@ -129,8 +128,8 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
   const ordered = ROLES.map(([r]) => r).filter((r) => roles.includes(r))
   const added = ordered.filter((r) => !member.roles.includes(r))
   const removed = member.roles.filter((r) => r in LABEL && r !== "platform_developer" && !roles.includes(r))
-  const needsApproval = added.length > 0 && (self || (owners >= 2 && added.includes("platform_owner")))
-  const requestMode = needsApproval && me.elevationRequest === true
+  const addsOwner = added.includes("platform_owner")
+  const requestMode = self && added.length > 0 && me.elevationRequest === true
   const requestApproval = (requestRoles = added) => {
     if (!requestRoles.length) return
     if (requestRoles.includes("platform_owner") && requestRoles.length > 1) { setError("Request an owner addition on its own; other roles need their own change."); return }
@@ -163,7 +162,7 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
       if (res.ok) { await settled(); return }
       if (code === "step_up_required") {
         setAction({ title: `Change platform roles for ${member.name}`, url, method: "PATCH", fields: { roles: ordered },
-          description: ordered.length ? `New roles: ${ordered.map((r) => LABEL[r]).join(", ")}.` : "Removes every platform role this page manages.",
+          description: ordered.length ? `New roles: ${ordered.map((r) => LABEL[r]).join(", ")}.${addsOwner ? " Every owner is told by email." : ""}` : "Removes every platform role this page manages.",
           back: (e) => {
             if (!DRAFT_REFUSALS.includes(e.code ?? "")) return false
             setError(REFUSED[e.code!]!)
@@ -193,11 +192,9 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
         })}
       </div>
       <p id={hint} className="text-xs text-muted-foreground">
-        {owners >= 2 ? "Owner and Security can’t be held together while there are two or more owners. " : ""}{requestMode
-          ? added.includes("platform_owner")
-            ? "Adding Owner needs another owner’s approval, so saving sends an elevation request. "
-            : "Adding this role needs approval from someone who can decide, so saving sends an elevation request. "
-          : "Changes ask for a code from your authenticator app or email."}
+        {owners >= 2 ? "Owner and Security can’t be held together while there are two or more owners. " : ""}{addsOwner ? "Every owner is told by email when an owner is added. " : ""}{requestMode
+          ? "Adding this role needs approval from someone who can decide, so saving sends an elevation request. "
+          : "Changes ask you to confirm it’s you."}
       </p>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       {!canWrite && <p id={`${hint}-wait`} role="status" className="text-sm text-muted-foreground">Checking the current staff list before you can save…</p>}
