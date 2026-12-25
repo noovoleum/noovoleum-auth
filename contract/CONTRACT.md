@@ -522,7 +522,9 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
 `{error, error_description}`, and authorize adds `no_app_access` (§11).
 
 A 503 says nothing about the token, client or request that was sent: keep them and try again. The token,
-revocation and introspection endpoints answer it with `temporarily_unavailable` and `Retry-After`.
+revocation, introspection and userinfo endpoints answer it with `temporarily_unavailable` and `Retry-After`. A
+refresh or code exchange that failed halfway may have used its token or code, so the next try can still answer
+`invalid_grant`.
 
 ## 11. Accounts, registration, app access
 

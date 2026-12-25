@@ -395,9 +395,10 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
             if (actor.databaseConflict === "last_owner" || /only owner|without an owner|last_owner|NO002/i.test(text))
               return Response.json({ message: "last_owner", code: "last_owner" }, { status: 409, headers: { "cache-control": "no-store" } })
           }
-          // An error of ours, such as a failed read, says nothing about the token: the client keeps it and tries again.
-          if (/^\/api\/auth\/oauth2\/(token|revoke|introspect)$/.test(url.pathname) && response.status === 500)
-            return Response.json({ error: "temporarily_unavailable", error_description: "try again" }, { status: 503, headers: { "cache-control": "no-store", "retry-after": "10" } })
+          // An error of ours, such as a failed read, says nothing about the token: the client keeps it and tries again. Soon: a renewal
+          // that failed halfway has spent its token, and after refreshTokenReuseInterval (auth.ts) showing it again counts as misuse.
+          if (/^\/api\/auth\/oauth2\/(token|revoke|introspect|userinfo)$/.test(url.pathname) && response.status === 500)
+            return Response.json({ error: "temporarily_unavailable", error_description: "try again" }, { status: 503, headers: { "cache-control": "no-store", "retry-after": "2" } })
           return response
         })
       } catch (e) {
@@ -848,15 +849,15 @@ export const problem = (status: number, code = CODES[status] ?? (status >= 500 ?
 const Problems = HttpRouter.middleware(
   (app) => Effect.gen(function*() {
     const req = yield* HttpServerRequest.HttpServerRequest
-    const v1 = new URL(req.url, origin).pathname.startsWith("/v1/")
+    const path = new URL(req.url, origin).pathname, v1 = path.startsWith("/v1/")
     // What a handler did not expect, such as a failed read, is a 503 as in engine.ts. Its message can carry data, so it is not logged.
-    const res = yield* Effect.catchDefect(app, (e) => {
-      if (!v1 || HttpServerResponse.isHttpServerResponse(e) || HttpServerRespondable.isRespondable(e)) return Effect.die(e)
-      console.error("request failed", e instanceof Error ? e.name : "unknown", (e as { code?: unknown } | null)?.code ?? "", e instanceof Error ? e.stack?.split("\n").filter((l) => /^\s+at /.test(l)).slice(0, 6).join("\n") : "")
+    const res = yield* !v1 ? app : Effect.catchDefect(app, (e) => {
+      if (HttpServerResponse.isHttpServerResponse(e) || HttpServerRespondable.isRespondable(e)) return Effect.die(e)
+      console.error("request failed", req.method, path, e instanceof Error ? e.name : "unknown", (e as { code?: unknown } | null)?.code ?? "", e instanceof Error ? e.stack?.split("\n").filter((l) => /^\s+at /.test(l)).slice(0, 6).join("\n") : "")
       return Effect.succeed(problem(503))
     })
     if (res.status < 400 || !v1) return res
-    if (res.headers["content-type"]?.startsWith("application/problem+json")) return res
+    if (res.headers["content-type"]?.startsWith("application/problem+json")) return res.status === 503 && !res.headers["retry-after"] ? HttpServerResponse.setHeader(res, "retry-after", "10") : res
     const text = yield* Effect.promise(() => HttpServerResponse.toWeb(res).text().catch(() => ""))
     let body: Record<string, unknown> = {}
     try { body = JSON.parse(text) ?? {} } catch { /* not JSON */ }

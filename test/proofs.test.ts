@@ -7702,7 +7702,7 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     const down = [503, "unavailable", "10"]
     expect(await unreadable("acl_app_uri", async () => [await answer(await orgs()), await answer(await decide())])).toEqual([down, down])
     expect(await unreadable("signing_key", async () => answer(await orgs()))).toEqual(down)
-    expect(await unreadable(`"oauthClient"`, async () => [await answer(await decide()), (await changes()).status])).toEqual([down, 503])
+    expect(await unreadable(`"oauthClient"`, async () => [await answer(await decide()), await answer(await changes())])).toEqual([down, down])
     expect([(await orgs()).status, (await decide()).status, (await changes()).status]).toEqual([200, 200, 200])
     const introspect = () => req(host, "/api/auth/oauth2/introspect", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", authorization: `Basic ${Buffer.from(`${nexus.id}:${nexus.secret}`).toString("base64")}` }, body: new URLSearchParams({ token: "unknown", token_type_hint: "refresh_token" }) })
     expect(await unreadable(`"oauthRefreshToken"`, async () => (await introspect()).status)).toBe(503)
@@ -7726,21 +7726,35 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     await qa(`update "oauthRefreshToken" set "rotatedAt"=now()-interval '11 seconds', "rotationReplayExpiresAt"=now()-interval '1 second' where token=$1`, [createHash("sha256").update(spent).digest("base64url")])
     const tokens = () => q(`select token,revoked from "oauthRefreshToken" where "clientId"=$1 order by token`, [c.id]), before = await tokens()
     const form = (path: string, body: Record<string, string>) => req(host, `/api/auth/oauth2/${path}`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: c.id, ...body }) })
-    // Only this one read fails: the client itself has to be found.
-    await q(`create function noov_read_fails() returns boolean language plpgsql as $$ begin
-      if position($m$"tokenEndpointAuthMethod"='none'$m$ in current_query()) > 0 then raise exception 'fixture: the read failed'; end if; return true; end $$`)
-    await q(`create policy noov_read_fails on "oauthClient" using (noov_read_fails()) with check (true)`)
-    await q(`alter table "oauthClient" enable row level security`)
+    // Only this one read fails: the client itself has to be found. `after`: how many times it works first.
+    const failing = (after: number) => q(`create or replace function noov_read_fails() returns boolean language plpgsql security definer as $$ begin
+      if position($m$"tokenEndpointAuthMethod"='none'$m$ in current_query()) > 0 then
+        insert into noov_reads values (txid_current()) on conflict do nothing;
+        if (select count(*) from noov_reads) > ${after} then raise exception 'fixture: the read failed'; end if;
+      end if; return true; end $$`)
+    let next = now, other = beside
     try {
+      await q(`create table noov_reads (tx bigint primary key)`)
+      await failing(0)
+      await q(`create policy noov_read_fails on "oauthClient" using (noov_read_fails()) with check (true)`)
+      await q(`alter table "oauthClient" enable row level security`)
       for (const r of [await form("token", { grant_type: "refresh_token", refresh_token: spent, resource: c.aud! }), await form("revoke", { token: spent })])
-        expect([r.status, r.headers.get("retry-after"), (await r.json()).error]).toEqual([503, "10", "temporarily_unavailable"])
+        expect([r.status, r.headers.get("retry-after"), (await r.json()).error]).toEqual([503, "2", "temporarily_unavailable"])
       expect(await tokens()).toEqual(before)
+      const [a, b] = [await refresh(c, next), await refresh(c, other)]
+      expect([a.status, b.status]).toEqual([200, 200])
+      next = a.body.refresh_token; other = b.body.refresh_token
+      // Read once for all the deletes of a request, so it cannot fail between two of them.
+      await failing(1)
+      const r = await form("token", { grant_type: "refresh_token", refresh_token: spent, resource: c.aud! })
+      expect([r.status, (await r.json()).error]).toEqual([400, "invalid_grant"])
     } finally {
       await q(`alter table "oauthClient" disable row level security`)
-      await q(`drop policy noov_read_fails on "oauthClient"`)
-      await q(`drop function noov_read_fails()`)
+      await q(`drop policy if exists noov_read_fails on "oauthClient"`)
+      await q(`drop function if exists noov_read_fails()`)
+      await q(`drop table if exists noov_reads`)
     }
-    expect([(await refresh(c, now)).status, (await refresh(c, beside)).status]).toEqual([200, 200])
+    expect([(await refresh(c, next)).status, (await refresh(c, other)).status]).toEqual([400, 200])
   }, 90_000)
 
   test("P2 tokens are ordinary v1 user tokens for both SDKs; /v1/decisions refuses agents; pathful MCP metadata is exact", async () => {

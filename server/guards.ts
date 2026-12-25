@@ -632,11 +632,14 @@ async function authorizeGuard(ctx: Ctx) {
 /** CONTRACT §7.2: the provider answers a spent refresh token by deleting everything this person has with the client. A client
  *  without a secret is one program on many computers, so there only the sign-in the token came from ends: all its tokens
  *  carry the code it began with. `row` is the token the provider looked up in this request; whatever does not fit keeps the wide delete.
- *  A failed read is an error and never the wide delete: it would end sign-ins that did nothing wrong. */
+ *  A failed read is an error and never the wide delete: it would end sign-ins that did nothing wrong. Read once for the
+ *  provider's three deletes, so it can only fail before the first. */
+const publicClient = new WeakMap<object, boolean>()
 export async function oneSignIn(where: { field: string; value: unknown; operator?: string }[], row: Record<string, unknown> | undefined) {
   const is = (field: string) => where.some((w) => w.field === field && (w.operator ?? "eq") === "eq" && w.value === row?.[field])
   if (!row?.authorizationCodeId || !is("clientId") || !is("userId")) return where
-  if (!await one(`select 1 from "oauthClient" where "clientId"=$1 and "tokenEndpointAuthMethod"='none' and "clientSecret" is null`, [row.clientId])) return where
+  if (!publicClient.has(row)) publicClient.set(row, !!await one(`select 1 from "oauthClient" where "clientId"=$1 and "tokenEndpointAuthMethod"='none' and "clientSecret" is null`, [row.clientId]))
+  if (!publicClient.get(row)) return where
   return [...where, { field: "authorizationCodeId", value: row.authorizationCodeId }]
 }
 
