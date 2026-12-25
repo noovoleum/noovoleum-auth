@@ -924,6 +924,9 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
   const ceiling = await q<{resource:string;action:string}>(`select resource,action from acl_org_ceiling where org_id=$1`,[pin])
   const write = (path: string, body: unknown, jar = actor, method = "PATCH", origin = ORIGIN, signal?: AbortSignal) => req(host,path,{jar,method,signal,headers:{...json(0),origin},body:JSON.stringify(body)})
   const user = `/v1/engine/users/${id}`
+  // Developer access is an instance role, so it needs an address on a listed domain (CONSOLE §0.4); the rest signs in with the usual one.
+  const [address] = await q<{email:string;verified:boolean}>(`select email,"emailVerified" verified from "user" where id=$1`,[id])
+  const addressIs = (email: string, verified: boolean) => qa(`update "user" set email=$2,"emailVerified"=$3 where id=$1`,[id,email,verified])
   await ensureUsableOwner(pin)
   try {
     await qa(`update member set role='platform_owner' where id=$1`,[member.id])
@@ -1054,6 +1057,7 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
     // A wrong code is refused and is not the fresh one: it is none of the codes the verifier accepts for the periods around it.
     const wrongCode = await write(`${user}/developer`,{enabled:true,method:"totp",code:["000000","111111","222222"].find((c) => ![period-1,period,period+1].some((p) => otp(p) === c))!})
     expect([wrongCode.status, (await wrongCode.json()).code]).toEqual([403,"step_up_failed"])
+    await addressIs("v3-developer@noov.test",true)
     expect((await write(`${user}/developer`,{enabled:true,...credentials})).status).toBe(200)
     expect((await req(host,"/v1/developer/docs",{jar:target})).status).toBe(200)
     expect((await write(`${user}/developer`,{enabled:false,...credentials})).status).toBe(409)
@@ -1062,6 +1066,7 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
     expect((await write(user,{suspended:true,...removal})).status).toBe(403)
     expect((await write(`${user}/developer`,{enabled:false,...removal})).status).toBe(200)
     expect((await req(host,"/v1/developer/docs",{jar:target})).status).toBe(403)
+    await addressIs(address!.email,address!.verified)
     expect((await write(`${user}/sessions/${sid}`,(await fresh()).proof,actor,"POST")).status).toBe(200)
     expect((await req(host,"/v1/me",{jar:target})).status).toBe(401)
 
@@ -1145,6 +1150,7 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
   } finally {
     await q(`delete from verification where identifier=$1 or starts_with(identifier,$2)`,[`noov:step-up-attempt:${actorId}`,`noov:step-up-used:${actorId}:`])
     await qa(`delete from member where "organizationId"=$1 and "userId"=$2`,[pin,id])
+    await addressIs(address!.email,address!.verified)
     await qa(`update member set role=$1 where id=$2`,[member.role,member.id])
     await qa(`update "user" set "twoFactorEnabled"=false where id=$1`,[actorId])
     await qa(`update "user" set banned=false,"banExpires"=null where id=$1`,[id])
@@ -9798,31 +9804,42 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
     try { await expect(app.query(`insert into instance_admin_domain values('elsewhere.test')`)).rejects.toThrow("permission denied") } finally { await app.end() }
     const migrate = (INSTANCE_ADMIN_DOMAINS: string | undefined) => sh([NODE, "dist/server/server/cli.js", "migrate"], { INSTANCE_ADMIN_DOMAINS })
-    for (const bad of [undefined, "", "Noov.test", "noov.test,", "@noov.test", "*.noov.test", "noov"]) await expect(migrate(bad)).rejects.toThrow("INSTANCE_ADMIN_DOMAINS must list")
-    await expect(migrate("elsewhere.test")).rejects.toThrow("No instance owner would keep access")
+    // A refused migration changes nothing: every function it replaces, the list, the version and the roles are the same rows as before.
+    const stored = () => q(`select 'function' kind, proname::text id, xmin::text v from pg_proc where pronamespace='public'::regnamespace
+      union all select 'domain', domain, xmin::text from instance_admin_domain union all select 'version', to_jsonb(v)::text, xmin::text from noov_schema_version v
+      union all select 'member', id, xmin::text from member where "organizationId"=$1 order by 1,2,3`, [pin])
+    const refused = async (domains: string | undefined, message: string) => {
+      const before = await stored()
+      await expect(migrate(domains)).rejects.toThrow(message)
+      expect(await stored()).toEqual(before)
+    }
+    for (const bad of [undefined, "", "Noov.test", "noov.test,", "@noov.test", "*.noov.test", "noov"]) await refused(bad, "INSTANCE_ADMIN_DOMAINS must list")
+    await refused("elsewhere.test", "No instance owner would keep access")
     // The same list, but no owner is verified: a first owner from an older version, enrolled or not, or a time on that version.
     const [{ owner_enrolled }] = await q(`select owner_enrolled from noov_platform`)
     const state = (verified: boolean, enrolled: boolean) => Promise.all([qaRepair(`update "user" set "emailVerified"=$2 where id=any($1)`, [both, verified]), qaRepair(`update noov_platform set owner_enrolled=$1`, [enrolled])])
     try {
       for (const enrolled of [true, false]) {
         await state(false, enrolled)
-        await expect(migrate(env.INSTANCE_ADMIN_DOMAINS)).rejects.toThrow("No instance owner would keep access")
+        await refused(env.INSTANCE_ADMIN_DOMAINS, "No instance owner would keep access")
       }
       // One owner off the list stops nothing while the other passes, unless that one is suspended (here without an end date).
       await state(true, true)
       await qaRepair(`update "user" set email=$2 where id=$1`, [keeperId, `f3b-${hex}-keeper@elsewhere.test`])
+      const unmigrated = await stored()
       await migrate(env.INSTANCE_ADMIN_DOMAINS)
+      expect(await stored()).not.toEqual(unmigrated) // the comparison sees a migration that does finish
       await qaRepair(`update "user" set banned=true,"banExpires"=null where id=$1`, [operatorId])
-      await expect(migrate(env.INSTANCE_ADMIN_DOMAINS)).rejects.toThrow("No instance owner would keep access")
+      await refused(env.INSTANCE_ADMIN_DOMAINS, "No instance owner would keep access")
       await qaRepair(`update "user" set banned=false where id=$1`, [operatorId])
       // Without a second factor only a changed list is refused.
       await qaRepair(`update "user" set "twoFactorEnabled"=false where id=$1`, [operatorId])
       expect(await q(`select owners,usable from noov_count_platform_owners($1)`, [pin])).toEqual([{ owners: 2, usable: 0 }])
       await migrate(env.INSTANCE_ADMIN_DOMAINS)
-      await expect(migrate(`${env.INSTANCE_ADMIN_DOMAINS},added.test`)).rejects.toThrow("has a second factor")
+      await refused(`${env.INSTANCE_ADMIN_DOMAINS},added.test`, "has a second factor")
       // A listed domain that a connection already has.
       await qaRepair(`insert into "ssoProvider" (id,issuer,"providerId",domain) values($1,'https://idp.example',$1,'noovoleum.test')`, [`f3b-${hex}-sso`])
-      await expect(migrate(env.INSTANCE_ADMIN_DOMAINS)).rejects.toThrow(`noovoleum.test (f3b-${hex}-sso)`)
+      await refused(env.INSTANCE_ADMIN_DOMAINS, `noovoleum.test (f3b-${hex}-sso)`)
     } finally {
       await qaRepair(`delete from "ssoProvider" where id=$1`, [`f3b-${hex}-sso`])
       await qaRepair(`update "user" set banned=false,"twoFactorEnabled"=true where id=$1`, [operatorId])
