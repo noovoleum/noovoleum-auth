@@ -1,178 +1,18 @@
 name: CI
-# workflow_dispatch: manual re-fire (stalled pull_request delivery). Its runs are NOT PR-rollup-eligible:
-# read them via the workflow-runs API for the head SHA (gh run list --commit <sha>).
+# Throwaway branch, never merged: shows what the sink watchdog reads with the old and the new ordering.
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore: ['**.md', 'docs/**']
-  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: ${{ github.workflow }}-gate-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 defaults:
   run:
     shell: bash
 jobs:
-  consumers:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+  focused:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    name: consumers
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/auth-tools
-          key: auth-tools-bun-go-${{ hashFiles('contract/build/ci-tools.sh') }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.bun/install/cache
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: consumers-deps-${{ hashFiles('clients/ts/bun.lock', 'clients/go/go.sum') }}
-          restore-keys: |
-            consumers-deps-
-      - run: bash contract/build/ci-tools.sh bun go
-      # Baseline precedes installs and every generator, including mutation-gate setup.
-      - run: python3 contract/build/generated.py snapshot "$RUNNER_TEMP/generated.json"
-      - name: Release script failure propagation
-        run: python3 contract/build/gate-check.py
-      - name: Install TS package
-        run: cd clients/ts && bun install --frozen-lockfile
-      - name: TS checks and Go race + static suites (parallel)
-        run: |
-          set -euo pipefail
-          (
-            cd clients/ts
-            timeout 120 bun run typecheck
-            timeout 180 bun test 2>&1 | tee ../../ts-results.log
-            timeout 120 bun run build
-          ) &
-          pid_ts=$!
-          (
-            cd clients/go
-            test -z "$(gofmt -l .)"
-            timeout 120 go vet ./...
-            timeout 180 go test -race -count=1 -v ./... 2>&1 | tee ../../go-results.log
-          ) &
-          pid_go=$!
-          wait "$pid_ts"
-          wait "$pid_go"
-      - name: Behavioral mutation gate
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          mkdir -p contract/review/clients-logs
-          timeout 240 python3 contract/build/mutations.py
-      - name: Shared manifest and suite coverage
-        run: python3 contract/vectors/check.py ts-results.log go-results.log
-      - name: Deterministic generated artifacts
-        timeout-minutes: 3
-        run: |
-          set -euo pipefail
-          bun contract/vectors/gen.ts
-          python3 contract/schema/gen.py
-          python3 contract/build/generated.py verify "$RUNNER_TEMP/generated.json"
-          git diff --exit-code -- contract/schema contract/vectors
-  server-web:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    name: server-web
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/auth-tools
-          key: auth-tools-bun-node-${{ hashFiles('contract/build/ci-tools.sh') }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: root-bun-${{ hashFiles('bun.lock') }}
-          restore-keys: |
-            root-bun-
-      - run: bash contract/build/ci-tools.sh bun node
-      - name: Install full repository
-        run: timeout 180 bun install --frozen-lockfile
-      # CONSOLE §5: contract/routes.json is generated from the pinned provider's route table and our own; a new,
-      # removed or reclassified route fails here until the file is regenerated and reviewed.
-      - name: Route inventory is current
-        run: |
-          set -euo pipefail
-          bun contract/build/routes.ts
-          git ls-files --error-unmatch contract/routes.json
-          git diff --exit-code contract/routes.json
-      - name: Typecheck full server and web
-        run: timeout 180 bun run typecheck
-      - name: Build full server and web
-        run: timeout 180 bun run build
-      # The browser jobs test this bundle; none of them builds its own.
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: web-bundle
-          path: |
-            dist/web
-            dist/developer
-          retention-days: 7 # a failed browser job can be re-run this long
-          if-no-files-found: error
-      - name: Build publishable @noovoleum/ui package
-        run: |
-          set -euo pipefail
-          cd packages/ui
-          rm -rf dist
-          timeout 120 ../../node_modules/.bin/tsc -p tsconfig.json
-          cp src/styles.css dist/styles.css
-          # Check the tarball consumers install: every manifest entry point (types + exports) must be packed.
-          rm -rf "$RUNNER_TEMP/ui-pack" && mkdir -p "$RUNNER_TEMP/ui-pack"
-          timeout 60 bun pm pack --destination "$RUNNER_TEMP/ui-pack"
-          tar -tzf "$RUNNER_TEMP"/ui-pack/*.tgz > "$RUNNER_TEMP/ui-pack/files.txt"
-          node -e 'const p=require("./package.json");const t=new Set([p.types]);for(const v of Object.values(p.exports))typeof v==="string"?t.add(v):Object.values(v).forEach((x)=>t.add(x));for(const f of t)console.log(f.replace(/^\.\//,""))' \
-            | while read -r f; do grep -qx "package/$f" "$RUNNER_TEMP/ui-pack/files.txt" || { echo "::error::$f missing from packed tarball"; exit 1; }; done
-      - name: Isolated server unit suites (parallel)
-        run: |
-          set -euo pipefail
-          pids=()
-          for file in test/db-config.test.ts test/federation.test.ts test/registry.test.ts test/routes-method.test.ts test/wakeup.test.ts test/ui-app-icon.test.tsx test/audit-log.test.ts test/approvals-docs.test.ts test/changelog.test.ts test/outbound.test.ts test/gateway.test.ts; do
-            timeout 120 bun test "$file" &
-            pids+=($!)
-          done
-          for pid in "${pids[@]}"; do
-            wait "$pid"
-          done
-  server-proofs:
-    # draft PRs skip CI, and a pull request that cannot affect the server skips this job (the hygiene job decides);
-    # the sleeping step-up shard runs outside pull requests only (main deploys and tag publishes)
-    needs: [hygiene]
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.hygiene.outputs.proofs != 'false')
-    name: server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})
-    runs-on: ubuntu-24.04
-    # 45 min: the rest shard's proofs budget is 1800 s and setup (deps, Go precompile, image pull) adds ~5 min on top.
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        postgres: ['18']
-        # The step-up proof waits out real TOTP windows and the real step-up deadline (~220 s of
-        # sleeps); it runs in its own job so the rest of the suite is not serialized behind it.
-        # The platform staff group is the same kind: eight proofs, four of which wait for a fresh
-        # 30-second authenticator window (run concurrently across workers inside this job).
-        # `rest` is the catch-all: its filter excludes exactly what the named shards include, so no
-        # proof runs twice and none is left out wherever the list holds every named shard. Pull
-        # requests leave out `step-up` on purpose. A filter that matches no test fails its job.
-        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["platform-staff","rest"]' || '["step-up","platform-staff","rest"]') }}
+    timeout-minutes: 30
     env:
-      PROOFS_PG_IMAGE: postgres:${{ matrix.postgres }}
-      PROOFS_FILTER: ${{ matrix.shard == 'step-up' && '^v3 privileged user changes require fresh password' || matrix.shard == 'platform-staff' && '^F3B platform staff' || '^(?!v3 privileged user changes require fresh password)(?!F3B platform staff)' }}
+      PROOFS_PG_IMAGE: postgres:18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -202,19 +42,31 @@ jobs:
           timeout 180 bun install --frozen-lockfile
           wait "$pid_go"
           wait "$pid_pg"
-      - name: Full server and shipping SDK proofs (parallel in-VM workers)
+      - name: Fixed and old ordering
         env:
           TMPDIR: ${{ runner.temp }}
-        # Measured on 2026-12-20: the rest shard (437 tests after the saml + elevation describes) ran all worker
-        # chunks green but outgrew 900 s — killed at the limit with exit 124. Budget is 1800 s; when the finished
-        # run passes 1200 s, rebalance worker weights (SLOW_SECONDS in the runner) instead of raising this.
-        run: timeout 1800 bun contract/build/run-proofs-parallel.ts
-  e2e:
-    # Owner journeys in a real browser against the built server, PostgreSQL and a stub staff IdP (e2e/stack.ts).
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    name: e2e
+        run: |
+          bun run build:server
+          cp server/detections.ts "$TMPDIR/fixed.ts"
+          sed 's/order by event_outbox\.seq limit 1/order by seq limit 1/' "$TMPDIR/fixed.ts" > "$TMPDIR/old.ts"
+          ! cmp -s "$TMPDIR/fixed.ts" "$TMPDIR/old.ts"
+          run() { rc=0; timeout 600 bun test test/proofs.test.ts --timeout 60000 -t "$2" > "$TMPDIR/out.log" 2>&1 || rc=$?; echo "== $1 rc=$rc"; grep -E '\((pass|fail)\) f7 detections|\(unnamed\)|PROBE|outbox detections:|^ *[0-9]+ (pass|fail)$|Expected:|Received:|sinkLag|proofs.test.ts:[0-9]+:' "$TMPDIR/out.log" || true; }
+          two='^f7 (outbox follow-ups|detections)'
+          run fixed "$two"
+          cp "$TMPDIR/old.ts" server/detections.ts; run old "$two"
+          python3 probe.py
+          PROBE_PAD=1 run old-padded "$two"
+          cp "$TMPDIR/fixed.ts" server/detections.ts; PROBE_PAD=1 run fixed-padded "$two"
+  natural:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    env:
+      PROOFS_PG_IMAGE: postgres:18
+      PROOFS_FILTER: '^(?!v3 privileged user changes require fresh password)(?!F3B platform staff)'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -223,159 +75,32 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/auth-tools
-          key: auth-tools-bun-node-${{ hashFiles('contract/build/ci-tools.sh') }}
+          key: auth-tools-bun-node-go-${{ hashFiles('contract/build/ci-tools.sh') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.bun/install/cache
-            ~/.cache/ms-playwright
-          key: e2e-deps-${{ hashFiles('bun.lock') }}
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: proofs-deps-${{ hashFiles('bun.lock', 'clients/go/go.sum') }}
           restore-keys: |
-            e2e-deps-
-      - run: bash contract/build/ci-tools.sh bun node
-      - name: Install deps and browser, pull Postgres
+            proofs-deps-
+      - run: bash contract/build/ci-tools.sh bun node go
+      - name: Install deps, precompile Go SDK, and pull Postgres (parallel)
         run: |
           set -euo pipefail
-          docker pull -q postgres:18 &
+          docker pull -q "$PROOFS_PG_IMAGE" &
           pid_pg=$!
+          (cd clients/go && timeout 180 go test -run '^$' ./...) &
+          pid_go=$!
           timeout 180 bun install --frozen-lockfile
-          timeout 240 node_modules/.bin/playwright install --with-deps chromium
+          wait "$pid_go"
           wait "$pid_pg"
-      - name: Build full server and web
-        run: timeout 180 bun run build
-      - name: Owner journeys
-        run: timeout 480 bun run e2e
-      # Everything in a trace is synthetic and random per run (e2e/people.ts).
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: failure()
-        with:
-          name: e2e-results
-          path: e2e/results
-          retention-days: 7
-  browser:
-    # The console page by page against made-up HTTP answers, one job per test/*.browser.py (the hygiene job lists them).
-    # A pull request that cannot change the web bundle or a suite skips them all.
-    needs: [hygiene, server-web]
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.hygiene.outputs.suites != '[]')
-    name: browser (${{ matrix.suite }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: ${{ fromJSON(needs.hygiene.outputs.suites) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/pip
-            ~/.cache/ms-playwright
-          key: browser-deps-${{ hashFiles('test/browser-requirements.txt') }}
-      - name: Install Playwright and its browser
-        run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/venv"
-          timeout 120 "$RUNNER_TEMP/venv/bin/pip" install -q --require-hashes --only-binary :all: -r test/browser-requirements.txt
-          timeout 240 "$RUNNER_TEMP/venv/bin/playwright" install --only-shell chromium
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: web-bundle
-          path: dist
-      - name: Browser suite
+      - name: The whole rest shard with the old ordering
         env:
-          SUITE: ${{ matrix.suite }}
-          AUTH_SCREENSHOTS: ${{ runner.temp }}/screenshots
+          TMPDIR: ${{ runner.temp }}
         run: |
-          mkdir -p "$AUTH_SCREENSHOTS"
-          timeout -k 5 420 "$RUNNER_TEMP/venv/bin/python" -u "test/$SUITE.browser.py"
-      # Anyone can download these. Every person, organization and address in the suites is made up; keep it that way.
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: ${{ !cancelled() }}
-        with:
-          name: screenshots-${{ matrix.suite }}
-          path: ${{ runner.temp }}/screenshots
-          retention-days: 14
-  container:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    name: container (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          fetch-depth: 100 # the changelog below
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/.buildx-cache
-          key: buildx-auth-${{ matrix.arch }}-${{ hashFiles('Dockerfile', 'bun.lock', 'package.json') }}
-          restore-keys: |
-            buildx-auth-${{ matrix.arch }}-
-      - name: Native build and image-only migration/runtime check
-        env:
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          mkdir -p /tmp/.buildx-cache
-          docker buildx create --name auth-ci-builder --use --driver docker-container >/dev/null
-          git log --first-parent -100 --format='%x1e%cI%x1f%s%x1f%b' > server/changelog.txt
-          docker buildx build --platform "linux/$ARCH" --provenance=false --sbom=false \
-            --cache-from type=local,src=/tmp/.buildx-cache \
-            --cache-to type=local,dest=/tmp/.buildx-cache-new,mode=max \
-            --build-arg "SOURCE_SHA=$GITHUB_SHA" --build-arg "CREATED=$(git show -s --format=%cI HEAD)" \
-            --load -t auth-ci .
-          rm -rf /tmp/.buildx-cache && mv /tmp/.buildx-cache-new /tmp/.buildx-cache
-          timeout 180 python3 contract/build/container-check.py auth-ci "linux/$ARCH"
-  hygiene:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    name: hygiene
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      proofs: ${{ steps.scope.outputs.proofs }}
-      suites: ${{ steps.scope.outputs.suites }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          fetch-depth: 2 # a pull request's sha is its merge commit: the first parent is the base
-      # The proofs run the server with a stub web folder, so a pull request whose every file is on this list cannot
-      # change their result. Any other file runs them, and so does every run outside a pull request: main always runs
-      # the full set before it deploys. The browser suites work the same way with their own list: files that are neither
-      # in the web bundle nor a suite.
-      - name: Decide whether the server proofs and the browser suites run
-        id: scope
-        run: |
-          set -euo pipefail
-          proofs=true
-          suites=$(cd test && printf '%s\n' *.browser.py | jq -Rnc '[inputs | rtrimstr(".browser.py")]')
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            changed=$(git diff --name-only --no-renames HEAD^1 HEAD)
-            if [ -n "$changed" ] && [ "$(grep -cvE '^(web|packages/ui|contract/designs|contract/mockups|screens|docs)/|^test/[a-z0-9-]+\.browser\.py$' <<< "$changed")" = 0 ]; then proofs=false; fi
-            if [ -n "$changed" ] && [ "$(grep -cvE '^(server|clients/(ts|go)|e2e|contract/(designs|mockups|schema|vectors)|screens|docs)/|^test/[a-z0-9.-]+\.tsx?$|^(Dockerfile|contract/routes\.json)$' <<< "$changed")" = 0 ]; then suites='[]'; fi
-          fi
-          echo "server proofs: $proofs; browser suites: $suites"
-          printf '%s\n' "proofs=$proofs" "suites=$suites" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/auth-tools
-          key: auth-tools-hygiene-${{ hashFiles('contract/build/ci-tools.sh') }}
-      - run: bash contract/build/ci-tools.sh actionlint gitleaks
-      - name: Workflow and current-tree secret checks
-        run: |
-          set -euo pipefail
-          actionlint .github/workflows/*.yml
-          gitleaks dir --redact --no-banner .
-          python3 contract/build/source-check.py
+          sed -i 's/order by event_outbox\.seq limit 1/order by seq limit 1/' server/detections.ts
+          python3 probe.py
+          rc=0; timeout 1800 bun contract/build/run-proofs-parallel.ts > "$TMPDIR/out.log" 2>&1 || rc=$?
+          echo "== natural rc=$rc"; grep -E '\((pass|fail)\) f7 detections|\(fail\)|PROBE|outbox detections:' "$TMPDIR/out.log" || true
