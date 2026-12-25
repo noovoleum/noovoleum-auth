@@ -12,9 +12,9 @@ import { parseUserOutput } from "better-auth/db"
 import { getAdapter } from "better-auth/db/adapter"
 import { twoFactor } from "better-auth/plugins"
 import { hasRequestState, runWithRequestState, runWithTransaction } from "@better-auth/core/context"
-import { CompiledQuery, Kysely, PostgresDialect } from "kysely"
+import { Kysely, PostgresDialect } from "kysely"
 import type { PoolClient } from "pg"
-import { actorCtx, pool, txReader, type Reader } from "./db.ts"
+import { actorCtx, pool, readerOf, txReader, type Reader } from "./db.ts"
 import { hasPassword, mailedCode, tick, totpVerified } from "./guards.ts"
 
 const plugin = twoFactor({ issuer: "Noovoleum Auth", allowPasswordless: true })
@@ -85,10 +85,7 @@ async function transact<A>(context: AuthContext, f: (tx: Reader, adapter: DBTran
     await markSessionOutsideStore(active.session.token)
     let reader: Reader | undefined, adapter: DBTransactionAdapter | undefined
     return runWithTransaction({ ...context.adapter, transaction: (fn) => locked(key, async (trx) => {
-      reader = { query: async <R>(text: string, values: unknown[] = []) => {
-        const result = await trx.executeQuery<R>(CompiledQuery.raw(text, values))
-        return { rows: result.rows, rowCount: Number(result.numAffectedRows ?? result.rows.length) }
-      } }
+      reader = readerOf(trx)
       adapter = await getAdapter({ ...context.options, database: { db: trx, type: "postgres" } })
       const txAdapter = adapter
       // Better Auth's body — and with it the session-create choke-point check — rides the transaction's own

@@ -17,7 +17,7 @@ import { ApiError, json } from "./directory-data"
 import { MeContext } from "./shell"
 import { ConfirmIdentity, type Proof } from "./pages/access"
 import { plain } from "./pages/proposals"
-import { GrantPicker, type Grant } from "./components/grant-picker"
+import { GrantPicker, REQUESTED, type Grant } from "./components/grant-picker"
 
 type Context = {
   client: string
@@ -30,8 +30,13 @@ type Context = {
    *  without it). "admin" reaches Auth's own tools, "app" the person's apps; never both. */
   kind?: "admin" | "app"
   grants?: Grant[]
+  /** What the person does not hold, for showing only, and the permissions the agent asked for, held or not. */
+  lacking?: Grant[]
+  asked?: string[]
   /** Apps with an action that would ask, but this person chose that it runs. */
   unasked?: string[]
+  /** App agents: the last day it can stay connected. */
+  until?: string
 }
 const ICONS: Record<string, LucideIcon> = { profile: User, email: Mail, resource: LayoutGrid, offline_access: RefreshCw }
 const initials = (s: string) => s.split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((x) => x[0]!.toUpperCase()).join("")
@@ -102,7 +107,9 @@ export function Consent() {
     fetch(`/v1/consent-context?${signedQuery()}`, { signal, headers: { accept: "application/json" } }).then(async (r) => {
       if (r.status === 401) return location.replace(`/sign-in?${signedQuery()}`)
       const next = r.ok ? await r.json() as Context : "expired"
-      setGranted(new Set())
+      // Ticked from the start: what the agent asked for and this person holds.
+      const held = next === "expired" ? [] : next.grants?.flatMap((g) => g.resources.flatMap((x) => x.actions.map((a) => a.permission))) ?? []
+      setGranted(new Set(next === "expired" ? [] : next.asked?.filter((p) => held.includes(p))))
       setCtx(next)
     }).catch(() => { if (!signal?.aborted) setCtx("expired") })
   }, [])
@@ -195,7 +202,7 @@ export function Consent() {
             {error && <CardContent><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert></CardContent>}
           </> : ctx.grants ? (
             // Read in this order on a phone; on a wide screen the list gets the right side, and the buttons stay with who is asking.
-            <div className="md:grid md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[1fr_auto]">
+            <div className="md:grid md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[auto_1fr]">
               <div className="flex min-w-0 flex-col gap-4 p-4 md:p-6">
                 <div>
                   <h1 ref={title} tabIndex={-1} className="text-xl leading-tight font-semibold text-balance outline-none">{ctx.kind === "admin" ? `Allow ${ctx.client} to manage Noovoleum Auth?` : `Allow ${ctx.client} to use your apps?`}</h1>
@@ -208,9 +215,12 @@ export function Consent() {
               </div>
               <div className="flex min-w-0 flex-col gap-3 border-y bg-muted/40 p-4 md:col-start-2 md:row-span-2 md:row-start-1 md:rounded-r-lg md:border-y-0 md:border-l md:p-6">
                 <h2 className="text-sm font-semibold">Choose what it can use</h2>
-                <GrantPicker grants={ctx.grants} selected={granted} onChange={setGranted} />
+                {/* A phone has no hover, so there a key says what the blue box means. */}
+                {!!ctx.asked?.length && <p className="hidden items-center gap-2 text-xs text-muted-foreground touch:flex"><span aria-hidden className="size-3.5 rounded-[4px] border border-tone-info" />{REQUESTED}</p>}
+                <GrantPicker grants={ctx.grants} lacking={ctx.lacking ?? []} asked={new Set(ctx.asked)} selected={granted} onChange={setGranted} />
                 <p className="text-[13px] text-pretty text-muted-foreground">{ctx.kind === "admin" ? "It can’t delete apps or remove people." : `Changes that can’t be undone always ask you first.${unasked.length ? ` Some others in ${unasked.join(", ")} run without asking, because you chose so.` : ""}`}<br />
-                  Stays connected until you sign out here or disconnect it in Account › Devices.</p>
+                  {ctx.until ? `Stays connected after you sign out, until ${new Date(ctx.until).toLocaleDateString(undefined, { day: "numeric", month: "long" })} at the latest. Disconnect it any time in Account › Devices.`
+                    : "Stays connected until you sign out here or disconnect it in Account › Devices."}</p>
               </div>
               <div className="flex flex-col gap-3 p-4 md:p-6 md:pt-0">{decision}</div>
             </div>

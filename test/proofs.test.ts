@@ -2253,6 +2253,56 @@ describe("P11 /v1 problem+json (§10)", () => {
     const r = await req(H(), "/v1/audit", { jar })
     expect([r.status, r.headers.get("content-type")?.split(";")[0], (await r.json()).code]).toEqual([403, "application/problem+json", "forbidden"])
   })
+
+  describe("requests have a size limit", () => {
+    const LIMIT = 256 * 1024, path = "/api/auth/sign-in/email"
+    /** A right sign-in, filled up with spaces to `size` bytes. */
+    const filled = (size: number) => JSON.stringify({ email: "staff@cendana.test", password: PW }).padEnd(size)
+    const post = (to: string, body: string, headers: Record<string, string> = {}, host = A_HOST, method = "POST") =>
+      req(host, to, { method, headers: { ...json(0), origin: `http://${host}`, ...headers }, body })
+    /** Over a socket, because fetch writes a right Content-Length itself. Resolves with the first answer; the request may be unfinished. */
+    const wire = (headers: string, body: string) => new Promise<string>((done, fail) => {
+      const s = connect(PORT, "127.0.0.1", () => s.write(`POST ${path} HTTP/1.1\r\nHost: ${A_HOST}\r\nOrigin: http://${A_HOST}\r\nContent-Type: application/json\r\n${headers}\r\n\r\n${body}`))
+      s.setTimeout(15_000, () => { s.destroy(); fail(new Error("no answer")) })
+      s.once("data", (d) => { s.destroy(); done(/^HTTP\/1\.1 (\d+)/.exec(String(d))?.[1] ?? String(d)) }).on("error", fail)
+    })
+    const chunk = (text: string) => `${text.length.toString(16)}\r\n${text}\r\n`
+
+    test("a request of exactly the limit is served, one byte more is refused", async () => {
+      expect((await post(path, filled(LIMIT))).status).toBe(200)
+      const r = await post(path, filled(LIMIT + 1))
+      expect([r.status, r.headers.get("content-type")?.split(";")[0], r.headers.get("set-cookie"), (await r.json()).code]).toEqual([413, "application/problem+json", null, "too_large"])
+    })
+    test("the bytes count, not Content-Length", async () => {
+      // None: served up to the limit, and refused over it before the request has ended.
+      expect(await wire("Transfer-Encoding: chunked", `${chunk(filled(LIMIT))}0\r\n\r\n`)).toBe("200")
+      expect(await wire("Transfer-Encoding: chunked", chunk(filled(LIMIT + 1)))).toBe("413")
+      // Too large: refused at the limit, without waiting for the rest.
+      expect(await wire(`Content-Length: ${LIMIT * 20}`, filled(LIMIT + 1))).toBe("413")
+      // Too small: only what it names is read, and that is not a sign-in.
+      expect(await wire("Content-Length: 10", filled(LIMIT + 1))).toBe("400")
+      expect((await req(A_HOST, "/healthz")).status).toBe(200)
+    })
+    test("a request that is cut off halfway leaves nothing behind: the server stops at once", async () => {
+      const port = await freePort(), srv = spawnServer([NODE, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port) })
+      try {
+        await waitHealthy(`http://127.0.0.1:${port}`, "server", srv)
+        // Reset, not closed: a closed connection ends the read by itself. A connection that asks for an upgrade is the one Node does not end.
+        await sh([NODE, "-e", `const s = require("node:net").connect(${port}, "127.0.0.1", () => s.write("POST /nowhere HTTP/1.1\\r\\nHost: x\\r\\nConnection: Upgrade\\r\\nUpgrade: x\\r\\nContent-Length: 1000\\r\\n\\r\\nhalf", () => setTimeout(() => s.resetAndDestroy(), 300)))`])
+        await Bun.sleep(300)
+        srv.kill()
+        expect(await Promise.race([srv.exited.then(() => "stopped"), Bun.sleep(4000).then(() => "still running")])).toBe("stopped")
+      } finally { await stopServer(srv) }
+    }, 60_000)
+    test("every route has it, also one that does not exist", async () => {
+      const own = new URL(ORIGIN).host, form = { "content-type": "application/x-www-form-urlencoded" }, big = "a".repeat(LIMIT + 1)
+      for (const [to, method, host, headers] of [
+        ["/api/auth/oauth2/token", "POST", own, form], ["/api/auth/oauth2/authorize", "POST", own, form], ["/api/auth/sign-in/magic-link", "POST", own, {}],
+        ["/auth/sign-in/email", "POST", A_HOST, {}], ["/v1/decisions", "POST", own, {}], ["/v1/apps/nexus", "PUT", own, {}], ["/v1/engine/orgs", "PATCH", own, {}],
+        ["/v1/step-up/passkey", "POST", own, {}], ["/v1/setup", "POST", own, {}], ["/v1/mcp/connections/x", "DELETE", own, {}], ["/nowhere", "POST", own, {}],
+      ] as const) expect([to, (await post(to, big, headers, host, method)).status]).toEqual([to, 413])
+    })
+  })
 })
 
 // ---- P12: consumer endpoints (§4.4 facts, §4.5 /v1/me/orgs, §7.4 decisions) -----------------------------------------
@@ -15236,7 +15286,7 @@ syncBuiltinESMExports();`)
       }
     }, 120_000)
 
-    test("f saml ACS body cap: an oversized assertion POST is refused 400 invalid_request before parsing and writes nothing", async () => {
+    test("f saml ACS size limit: an oversized assertion POST is refused 413 too_large before parsing and writes nothing", async () => {
       const idp = mkIdp()
       const org = await mkOrg("samlacsbig")
       const c = await seedSaml(org.id, idp, { domainVerified: true })
@@ -15245,8 +15295,13 @@ syncBuiltinESMExports();`)
       const r = await readResp(await req(host, `/api/auth/sso/saml2/sp/acs/${c.providerId}`, {
         method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body,
       }))
-      expect([r.status, r.body.code]).toEqual([400, "invalid_request"])
+      expect([r.status, r.body.code]).toEqual([413, "too_large"])
       expect(await snapshot()).toEqual(before)
+      // More than other routes take, and still an answer to look at.
+      const large = new URLSearchParams({ SAMLResponse: "A".repeat(900 * 1024) }).toString()
+      expect((await req(host, `/api/auth/sso/saml2/sp/acs/${c.providerId}`, {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: large,
+      })).status).not.toBe(413)
     }, 120_000)
 
     test("f saml sign-in: a linked member signs in through a verified connection, non-local and audited; replays, an unlinked address and an unknown one are refused", async () => {
@@ -16691,6 +16746,48 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
 })
 
 // ---- MCP: Auth's admin actions for a client that acts as the person (contract/designs/auth-mcp.md) ---------------------
+describe("requests and the database connections they use", () => {
+  /** A person of its own and a server with one connection; every request of `f` goes there. */
+  const onOne = async (f: (who: { email: string; id: string; post: (jar: Jar, path: string, body?: object, ms?: number) => Promise<number | string>; sessions: () => Promise<number> }) => Promise<void>) => {
+    const email = `pool-${randomBytes(4).toString("hex")}@noov.test`, id = await cli("user", email, "Pool Person")
+    const port = await freePort(), was = reqBase, own = spawnServer([NODE, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), DB_POOL_MAX: "1" })
+    try {
+      await waitHealthy(`http://127.0.0.1:${port}`, "a server with one connection", own); reqBase = `http://127.0.0.1:${port}`
+      await f({ email, id, sessions: async () => (await q(`select 1 from session where "userId"=$1`, [id])).length,
+        post: (jar, path, body = {}, ms = 10_000) => req(A_HOST, `/api/auth${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body), signal: AbortSignal.timeout(ms) }).then((r) => r.status, () => "failed") })
+    } finally { reqBase = was; await stopServer(own) }
+  }
+  const change = (revokeOtherSessions: boolean) => ({ currentPassword: PW, newPassword: PW, revokeOtherSessions })
+
+  test("a person's sessions are changed and ended on a single connection", () => onOne(async ({ email, id, post, sessions }) => {
+    const jar = await signIn(A_HOST, email)
+    await signIn(A_HOST, email)
+    expect([await post(jar, "/change-password", change(false)), await sessions()]).toEqual([200, 2])
+    expect([await post(jar, "/change-password", change(true)), await sessions()]).toEqual([200, 1])
+    await signIn(A_HOST, email)
+    expect([await post(jar, "/revoke-other-sessions"), await sessions()]).toEqual([200, 1])
+    const other = await signIn(A_HOST, email), { token } = (await q<{ token: string }>(`select token from session where "userId"=$1 order by "createdAt" desc limit 1`, [id]))[0]!
+    expect([await post(jar, "/revoke-session", { token }), await sessions(), await (await req(A_HOST, "/api/auth/get-session", { jar: other })).json()]).toEqual([200, 1, null])
+    const steps = await enrollStepUp(A_HOST, jar, id)
+    try { expect([await post(jar, "/revoke-sessions"), await sessions()]).toEqual([200, 0]) } finally { await steps.cleanup() }
+  }), 90_000)
+
+  test("a request that gets no connection fails, and the next one works", () => onOne(async ({ email, post, sessions }) => {
+    const jar = await signIn(A_HOST, email), lock = await db.connect()
+    try {
+      await lock.query("begin"); await lock.query(`select revision from acl_revision where one for update`)
+      const first = post({ ...jar }, "/change-password", change(true), 60_000)
+      for (let n = 0; !(await q(`select 1 from pg_stat_activity where usename=$1 and wait_event_type='Lock'`, [APP_ROLE])).length; n++) { expect(n).toBeLessThan(100); await Bun.sleep(50) }
+      const started = performance.now(), refused = await req(A_HOST, "/api/auth/get-session", { jar, signal: AbortSignal.timeout(45_000) })
+      expect([refused.status, /connection|timeout|postgres/i.test(await refused.text())]).toEqual([500, false])
+      expect(performance.now() - started).toBeGreaterThan(25_000)
+      await lock.query("rollback")
+      expect([await first, await sessions()]).toEqual([200, 1])
+    } finally { await lock.query("rollback").catch(() => {}); lock.release() }
+    expect([await post(await signIn(A_HOST, email), "/revoke-other-sessions"), await sessions()]).toEqual([200, 1])
+  }), 90_000)
+})
+
 test("MCP app addresses never overlap with an audience, a resource or each other, also when written at once", async () => {
   const hex = randomBytes(4).toString("hex"), [a, b] = [`mcpa${hex}`, `mcpb${hex}`], url = (s: string) => `https://${s}-${hex}.example/mcp`
   const add = (app: string, audience: string) => qa(`insert into acl_app(app,audience) values($1,$2)`, [app, audience])
@@ -16969,6 +17066,9 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     const o = await offer(), context = await (await req(host, `/v1/consent-context?${o.query}`, { jar })).json() as any
     const offered = context.grants.flatMap((g: any) => g.resources.flatMap((r: any) => r.actions.map((a: any) => a.permission)))
     expect([context.kind, offered.sort()]).toEqual(["admin", [...ALL].sort()])
+    // Asked for by name, an app's permission is no more shown here than one of Auth's that its tools do not use (mcp-gateway.md rule 17).
+    const asking = await offer({ scope: "mcp offline_access auth:org:manage auth:user:read nexus:box:read" }), named = await (await req(host, `/v1/consent-context?${asking.query}`, { jar })).json() as any
+    expect([named.asked, named.lacking, JSON.stringify(named).includes("nexus")]).toEqual([["auth:org:manage"], [], false])
     for (const permissions of [undefined, [], ["auth:app:read", "auth:app:read"], ["auth:user:read"], ["auth:app:read", "nexus:box:read"], ["*"], "auth:app:read"]) {
       const r = await confirm(o, { permissions, ...await steps.peek() })
       expect([permissions, r.status, (await r.json() as any).code]).toEqual([permissions, 400, "invalid_permissions"])
@@ -17263,7 +17363,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   const hex = randomBytes(4).toString("hex"), A = `gwa${hex}`, B = `gwb${hex}`, SECRET = `never-stored-${hex}`, email = `gw-${hex}@noov.test`
   const other = `gw-other-${hex}@noov.test` // a person of its own: a sign-in by email in another proof takes the shared ones' password away
   const [aView, aEdit, bView] = [`${A}:ticket:view`, `${A}:ticket:edit`, `${B}:report:view`], TEMPLATE = `gw_${hex}`
-  let srv: Child, base = "", pin = "", me = "", jar: Jar, steps: Awaited<ReturnType<typeof enrollStepUp>>, client = "", keys: ReturnType<typeof createLocalJWKSet>
+  let srv: Child, base = "", pin = "", me = "", jar: Jar, spare: Jar[] = [], steps: Awaited<ReturnType<typeof enrollStepUp>>, client = "", keys: ReturnType<typeof createLocalJWKSet>
   let extra: Record<string, string> = {}, savedCeiling: Record<string, string[]> = {}
   const at = <T,>(f: () => Promise<T>) => { reqBase = base; return f().finally(() => { reqBase = BASE }) }
 
@@ -17292,13 +17392,21 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       : { resultType: "complete", content: [{ type: "text", text: `${m.params.name} ran, ${SECRET}-result` }] } })
   }
 
-  const offer = async () => {
+  const authorize = async (over: Record<string, string> = {}, who: Jar = jar, more = "") => {
     const { verifier, challenge } = pkce()
-    const qs = new URLSearchParams({ response_type: "code", client_id: client, redirect_uri: REDIRECT, scope: "mcp offline_access", state: "s", code_challenge: challenge, code_challenge_method: "S256", resource: RES })
-    const r = await req(host, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
+    const qs = new URLSearchParams({ response_type: "code", client_id: client, redirect_uri: REDIRECT, scope: "mcp offline_access", state: "s", code_challenge: challenge, code_challenge_method: "S256", resource: RES, ...over })
+    const r = await req(host, `/api/auth/oauth2/authorize?${qs}${more}`, { jar: who, headers: { accept: "application/json" } })
+    return { verifier, r }
+  }
+  const offer = async (...a: Parameters<typeof authorize>) => {
+    const { verifier, r } = await authorize(...a)
     const url = new URL(r.headers.get("location") ?? (await r.json()).url, ORIGIN)
     expect(url.pathname).toBe("/consent")
     return { verifier, query: url.search.slice(1) }
+  }
+  const allow = async (query: string) => {
+    const r = await req(host, "/api/auth/oauth2/consent", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN, accept: "application/json" }, body: JSON.stringify({ accept: true, oauth_query: query }) })
+    return new URL((await r.json()).url, ORIGIN).searchParams
   }
   const confirm = (query: string, permissions: string[], proof: object) => req(host, "/v1/mcp/connections", { method: "POST", jar,
     headers: { ...json(0), origin: ORIGIN, "x-noov-consent-user": me }, body: JSON.stringify({ oauth_query: query, permissions, ...proof }) })
@@ -17306,13 +17414,12 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const r = await req(host, "/api/auth/oauth2/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: client, resource: RES, ...body }) })
     return { status: r.status, body: await r.json() as Record<string, any> }
   }
-  const connect = async (permissions: string[], proof: () => Promise<object> = () => steps.next()) => {
-    const o = await offer(), c = await confirm(o.query, permissions, await proof())
+  const connect = async (permissions: string[], proof: () => Promise<object> = () => steps.next(), over: Record<string, string> = {}) => {
+    const o = await offer(over), c = await confirm(o.query, permissions, await proof())
     expect([c.status, await c.text()]).toEqual([200, JSON.stringify({ ok: true })])
-    const allowed = await req(host, "/api/auth/oauth2/consent", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN, accept: "application/json" }, body: JSON.stringify({ accept: true, oauth_query: o.query }) })
-    const t = await post({ grant_type: "authorization_code", code: new URL((await allowed.json()).url).searchParams.get("code")!, redirect_uri: REDIRECT, code_verifier: o.verifier })
+    const t = await post({ grant_type: "authorization_code", code: (await allow(o.query)).get("code")!, redirect_uri: REDIRECT, code_verifier: o.verifier })
     expect(t.status).toBe(200)
-    return t.body as { access_token: string; refresh_token: string }
+    return t.body as { access_token: string; refresh_token: string; scope: string }
   }
   const META = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "proof", version: "1" } }
   const rpc = async (token: string, method: string, params: { name?: string; arguments?: unknown } = {}) => {
@@ -17362,6 +17469,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await waitHealthy(base, "gateway server", srv)
     await at(async () => {
       keys = createLocalJWKSet(await (await req(host, "/api/auth/jwks")).json())
+      for (let n = 0; n < 6; n++) spare.push(await signIn(host, email)) // before the authenticator, which a sign-in would ask for
       jar = await signIn(host, email); steps = await enrollStepUp(host, jar, me)
     })
   }, 120_000)
@@ -17380,6 +17488,121 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const refused = async (permissions: string[]) => { const r = await confirm(o.query, permissions, await steps.peek()); return [r.status, (await r.json()).code] }
     for (const permissions of [[], [aView, aView], [`${A}:ticket:delete`], ["nexus:box:read"], ["auth:app:manage"]]) expect([permissions, await refused(permissions)]).toEqual([permissions, [400, "invalid_permissions"]])
   }))
+
+  // Rule 17: the agent says what it needs.
+  const pageOf = async (query: string, who: Jar = jar) => {
+    const r = await req(host, `/v1/consent-context?${query}`, { jar: who }), page = await r.json() as Record<string, any>
+    const names = (grants: any[] = []) => grants.flatMap((g) => g.resources.flatMap((x: any) => x.actions.map((a: any) => a.permission))).sort()
+    return { status: r.status, held: names(page.grants), lacking: names(page.lacking), asked: page.asked, page }
+  }
+  const connected = async () => (await q<{ detail: any }>(`select detail from acl_audit where what='mcp.connected' and actor=$1 order by id desc limit 1`, [`user:${me}`]))[0]!.detail
+  const FULL = "mcp offline_access"
+
+  test("what an agent asks for is shown and recorded, and gives it nothing", () => at(async () => {
+    await fresh(); await holds([aView])
+    try {
+      const scope = `${FULL} ${aView} ${aEdit} ${aView} ${A}:ticket:nosuch jane:doe:born1980 auth:org:manage`
+      const o = await offer({ scope }, jar, `&noov_asked=${bView}&noov_asked=x`), signed = new URLSearchParams(o.query)
+      expect([signed.get("scope"), signed.getAll("noov_asked")]).toEqual([FULL, [`${aView} ${aEdit} ${A}:ticket:nosuch jane:doe:born1980 auth:org:manage`]])
+      const seenBy = await pageOf(o.query)
+      expect([seenBy.held, seenBy.asked, seenBy.lacking.filter((p) => p.includes(hex))]).toEqual([[aView], [aView, aEdit], [aEdit, bView].sort()])
+      expect(seenBy.page.lacking.some((g: any) => "icon" in g)).toBe(false)
+      for (const hidden of ["nosuch", "jane", "auth:org", "others"]) expect([hidden, JSON.stringify(seenBy.page).includes(hidden)]).toEqual([hidden, false])
+      // The list is signed, and a greyed permission sent by hand is refused before the proof is spent.
+      signed.set("noov_asked", bView)
+      expect((await pageOf(signed.toString())).status).toBe(400)
+      for (const permissions of [[aEdit], [aView, aEdit], [bView]]) expect((await confirm(o.query, permissions, await steps.peek())).status).toBe(400)
+
+      const rows = async () => (await q(`select 1 from acl_audit where what='mcp.connected' and actor=$1`, [`user:${me}`])).length, before = await rows()
+      expect((await pageOf((await offer({ scope })).query)).status).toBe(200)
+      expect(await rows()).toBe(before) // opened and left: nothing is written
+
+      const t = await connect([aView], () => steps.next(), { scope })
+      expect([t.scope, JSON.stringify(decodeJwt(t.access_token)).includes(hex)]).toEqual([FULL, false])
+      expect(await connected()).toMatchObject({ permissions: { [`${A}:ticket`]: ["view"] }, asked: { [`${A}:ticket`]: ["view", "edit"] }, askedOthers: 3 })
+      expect((await q(`select 1 from acl_audit where detail::text like '%born1980%' union all select 1 from event_outbox where data::text like '%born1980%'`)).length).toBe(0)
+      expect((await q(`select data->>'asked_others' n from event_outbox where type='mcp.connected' and data->>'user_id'=$1 order by seq::bigint desc limit 1`, [me]))[0]!.n).toBe("3")
+
+      // A client that repeats its request when it renews stays connected; the answer still names no permission.
+      let refresh = t.refresh_token
+      for (const again of [`${FULL} ${aView}`, aView, FULL]) {
+        const n = await post({ grant_type: "refresh_token", refresh_token: refresh, scope: again })
+        expect([again, n.status, n.body.scope]).toEqual([again, 200, FULL])
+        refresh = n.body.refresh_token
+      }
+      expect((await post({ grant_type: "refresh_token", refresh_token: refresh, scope: `mcp ${aView}` })).status).toBe(400)
+    } finally { await holds([aView, aEdit, bView]) }
+  }), 120_000)
+
+  test("a request that names too much or too little is refused before the page, and only to a registered address", () => at(async () => {
+    await fresh()
+    const outcome = async (over: Record<string, string>) => {
+      const { r } = await authorize(over), to = r.headers.get("location") ?? (await r.json().catch(() => ({}))).url
+      return to ? [new URL(to, ORIGIN).pathname, new URL(to, ORIGIN).searchParams.get("error")] : [r.status, null]
+    }
+    const names = (chars: number) => { const one = `${A}:ticket:`; return one + "x".repeat(chars - encodeURIComponent(one).length) }
+    for (const scope of [`mcp ${aView}`, `offline_access ${aView}`, `${FULL} openid ${aView}`, `${FULL} ${names(4097)}`]) expect([scope.slice(0, 60), await outcome({ scope })]).toEqual([scope.slice(0, 60), ["/callback", "invalid_scope"]])
+    expect(await outcome({ scope: `${FULL} ${names(4097)}`, redirect_uri: "https://elsewhere.test/cb" })).toEqual([400, null])
+    expect(await outcome({ scope: `${FULL} ${A}:ticket:${"!".repeat(2000)}` })).toEqual(["/callback", "invalid_scope"]) // three characters each in an address
+    expect((await offer({ scope: `${FULL} ${names(4096)}` })).query.length).toBeLessThan(8193) // what sign-in by email takes
+    // Sent by form it can be as long as a request may be: a huge list is refused at once, not compared name by name.
+    const huge = Array.from({ length: 10_000 }, (_, i) => `a:b:${i} w${i}`).join(" "), started = performance.now()
+    const form = await req(host, "/api/auth/oauth2/authorize", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", origin: ORIGIN, accept: "application/json" },
+      body: new URLSearchParams({ response_type: "code", client_id: client, redirect_uri: REDIRECT, scope: huge, state: "s", code_challenge: pkce().challenge, code_challenge_method: "S256", resource: RES }) })
+    expect(form.headers.get("location") ?? (await form.json()).url).toContain("error=invalid_scope")
+    expect(performance.now() - started).toBeLessThan(3000)
+    const many = Array.from({ length: 100 }, (_, i) => `${A}:ticket:${"y".repeat(8)}${i}`).join(" ") // a long list of ordinary names gets through
+    expect(encodeURIComponent(many).length).toBeLessThan(4097)
+    await connect([aView], () => steps.next(), { scope: `${FULL} ${many}` })
+    expect((await connected()).askedOthers).toBe(100)
+
+    // Only names: the client's own scopes count, as when it sends none.
+    const t = await connect([aView], () => steps.next(), { scope: aView })
+    expect([t.scope.split(" ").sort().join(" "), (await call(t.access_token, A, "ticket_show")).text]).toEqual([FULL, `ticket_show ran, ${SECRET}-result`])
+    // Nothing asked: nothing marked, nothing recorded.
+    expect((await pageOf((await offer()).query)).asked).toEqual([])
+    await connect([aView])
+    expect(Object.keys(await connected()).filter((k) => k.startsWith("asked"))).toEqual([])
+  }), 180_000)
+
+  test("two requests with one challenge cannot swap what they asked for", () => at(async () => {
+    await fresh()
+    const { challenge } = pkce(), [a, b] = [await offer({ scope: `${FULL} ${aView}`, code_challenge: challenge }), await offer({ scope: `${FULL} ${bView}`, code_challenge: challenge })]
+    expect((await confirm(a.query, [aView], await steps.next())).status).toBe(200)
+    const swapped = await allow(b.query)
+    expect([swapped.get("code"), swapped.get("error")]).toEqual([null, "access_denied"])
+    expect((await allow(a.query)).get("code")).toBeString()
+  }), 120_000)
+
+  test("the page names only what somebody in the person's organizations could hold", () => at(async () => {
+    await fresh()
+    const [partner, closed, below] = [randomUUID(), randomUUID(), randomUUID()], station = `${A}:stations:update`, who = await signIn(host, other)
+    const id = (await q<{ id: string }>(`select id from "user" where email=$1`, [other]))[0]!.id, member = randomUUID()
+    const org = (o: string, slug: string, status: string, parent: string | null) => qa(`insert into organization (id,name,slug,"createdAt",kind,status,"parentId") values ($1,$2,$2,now(),'partner',$3,$4)`, [o, `gw-${slug}-${hex}`, status, parent])
+    await qa(`insert into acl_permission(app,resource,action) values($1,$2,'update')`, [A, `${A}:stations`])
+    await org(partner, "partner", "active", null); await org(closed, "closed", "suspended", null); await org(below, "below", "active", closed)
+    try {
+      await cli("ceiling", `gw-partner-${hex}`, JSON.stringify({ [`${A}:ticket`]: ["view", "edit"], [`${A}:stations`]: ["update"] }))
+      for (const o of ["closed", "below"]) await cli("ceiling", `gw-${o}-${hex}`, JSON.stringify({ "*": ["*"] }))
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$5,'member',now()),($3,$4,$5,'member',now())`, [member, partner, randomUUID(), below, id])
+      await qa(`insert into acl_template(org_id,id,name,permissions,version) values($1,$2,'Partner',$3,1)`, [partner, TEMPLATE, JSON.stringify([aView])])
+      await qa(`insert into acl_attachment(org_id,template_id,member_id) values($1,$2,$3)`, [partner, TEMPLATE, member])
+      const seenBy = await pageOf((await offer({ scope: `${FULL} ${aEdit} ${bView} ${station}` }, who)).query, who)
+      expect([seenBy.held, seenBy.lacking, seenBy.asked]).toEqual([[aView], [aEdit], [aEdit]]) // no B, no station write, nothing through the suspended one
+      // The platform organization: no station write either, and no app whose client is off.
+      await holds([aView])
+      const off = (v: boolean) => qa(`update "oauthClient" set disabled=$2 where "clientId"=(select client_id from acl_app where app=$1)`, [B, v])
+      const mine = async () => (await pageOf((await offer({ scope: `${FULL} ${station} ${bView}` })).query)).lacking.filter((p) => p.includes(hex))
+      expect(await mine()).toEqual([aEdit, bView].sort())
+      await off(true)
+      try { expect(await mine()).toEqual([aEdit]) } finally { await off(false) }
+    } finally {
+      await holds([aView, aEdit, bView])
+      await qa(`delete from acl_template where org_id=$1`, [partner])
+      for (const o of [below, closed, partner]) await qa(`delete from organization where id=$1`, [o])
+      await qa(`delete from acl_permission where app=$1 and resource=$2`, [A, `${A}:stations`])
+    }
+  }), 120_000)
 
   test("each app gets a token for itself alone, with what was granted there and nothing about the person", () => at(async () => {
     await fresh(); seen = []
@@ -18037,4 +18260,210 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect([await readActions(), await reads()]).toEqual([429, before + 1])
     expect((await change({ tool: "10.0.0.1", from: null, to: true }))[0]).toBe(400)
   }), 180_000)
+
+  // Rule 18: app agents outlive the sign-in. The last tests here, because they end this person's sessions and then the person.
+  type Tokens = { access_token: string; refresh_token: string }
+  const inBrowser = async <T,>(who: Jar, f: () => Promise<T>) => { const was = jar; jar = who; try { return await f() } finally { jar = was } }
+  const agentIn = async (who: Jar, permissions = [aView]) => { await fresh(); await steps.reset(); return inBrowser(who, () => connect(permissions)) as Promise<Tokens> }
+  /** A call and a renewal; the renewed tokens take the place of the old ones. */
+  const goesOn = async (t: Tokens) => {
+    const called = (await rpc(t.access_token, "tools/list")).status, r = await post({ grant_type: "refresh_token", refresh_token: t.refresh_token })
+    if (r.status === 200) Object.assign(t, r.body)
+    return [called, r.status]
+  }
+  const GOES_ON = [200, 200], ENDED = [401, 400]
+  const sidOf = async (who: Jar) => (await (await req(host, "/api/auth/get-session", { jar: who })).json()).session.id as string
+  const own = (path: string, body: object, more: { jar?: Jar; headers?: Record<string, string> } = { jar }) =>
+    req(host, `/api/auth${path}`, { method: "POST", ...more, headers: { ...json(0), origin: ORIGIN, ...more.headers }, body: JSON.stringify(body) })
+  const agents = async () => (await (await req(host, "/v1/mcp/connections", { jar })).json()) as { id: string; created_at: string; used: string | null; browser: string | null }[]
+  const leftover = async () => (await q(`select 1 from "oauthRefreshToken" where "userId"=$1 and "clientId"=$2`, [me, client])).length
+  /** Signs in with the emailed link, from a request that is waiting for it when there is one. */
+  const byLink = async (who: Jar, oauth_query?: string) => {
+    mail = []
+    expect((await own("/sign-in/send-magic-link", { email, oauth_query }, { jar: who })).status).toBe(200)
+    for (let i = 0; i < 40 && !mail.length; i++) await Bun.sleep(50)
+    const link = await own("/sign-in/magic-link", { token: /#magic=([A-Za-z0-9_-]{43})/.exec(mail[0]!)![1] }, { jar: who })
+    expect(link.status).toBe(200)
+    return (await link.json()).url as string
+  }
+  const clean = async () => { for (const t of [`mcp_connection where user_id`, `"oauthRefreshToken" where "userId"`]) await qa(`delete from ${t}=$1`, [me]); await holds([aView, aEdit, bView]) }
+  const endedAudits = async () => (await q(`select 1 from acl_audit where what='mcp.disconnected' and detail->>'mcpClient'=$1`, [client])).length
+
+  test("an app agent goes on when its browser session ends, and stops when it is disconnected", () => at(async () => {
+    await clean()
+    const ends: [string, (who: Jar, sid: string) => Promise<unknown>][] = [
+      ["signed out", async (who) => expect((await own("/sign-out", {}, { jar: who })).status).toBe(200)],
+      ["session gone", (_, sid) => qa(`delete from session where id=$1`, [sid])],
+      ["session ran out, row still there", (_, sid) => qa(`update session set "expiresAt"=now()-interval '1 second' where id=$1`, [sid])],
+    ]
+    for (const [what, end] of ends) {
+      const who = spare.shift()!, sid = await sidOf(who)
+      await qa(`update session set "userAgent"='the browser that signed in' where id=$1`, [sid])
+      const t = await agentIn(who)
+      expect(await q(`select session_id,approved_in from mcp_connection where user_id=$1`, [me])).toEqual([{ session_id: null, approved_in: sid }])
+      expect(await q(`select distinct "sessionId" from "oauthRefreshToken" where "userId"=$1 and "clientId"=$2`, [me, client])).toEqual([{ sessionId: null }])
+      await end(who, sid)
+      expect([what, await goesOn(t), await goesOn(t)]).toEqual([what, GOES_ON, GOES_ON])
+      const [mine, ...more] = await agents()
+      expect([more.length, Date.now() - Date.parse(mine!.used!) < 60_000]).toEqual([0, true])
+      expect(mine!.browser).toContain("Bun") // the one that approved, which can be another one with the same cookie
+      expect((await req(host, `/v1/mcp/connections/${mine!.id}`, { method: "DELETE", jar, headers: { origin: ORIGIN } })).status).toBe(200)
+      expect([what, await goesOn(t), await leftover()]).toEqual([what, ENDED, 0])
+    }
+  }), 180_000)
+
+  test("without a session everything else still counts: what was granted, the sign-in's age, and one connection per sign-in", () => at(async () => {
+    // Nothing granted is held any more, though the person can still use another app: no renewal. The token is not spent and the
+    // connection stays, so a permission that was gone for a moment costs nothing.
+    await clean()
+    const lost = await agentIn(jar)
+    await holds([bView])
+    try { expect([(await call(lost.access_token, A, "ticket_show")).error, (await goesOn(lost))[1], (await agents()).length]).toEqual(["unknown_app", 400, 1]) } finally { await holds([aView, aEdit, bView]) }
+    expect(await goesOn(lost)).toEqual(GOES_ON)
+    // Approved again in the same sign-in, also over a connection from before the release, which had a session.
+    const before = await agentIn(jar, [aView, aEdit])
+    await qa(`update mcp_connection set session_id=approved_in,approved_in=null where user_id=$1`, [me])
+    const after = await agentIn(jar)
+    expect([await goesOn(before), await goesOn(after), (await agents()).length]).toEqual([ENDED, GOES_ON, 1])
+    // Approved once more in that sign-in, from another browser: Devices shows that one and its time, not the earlier ones.
+    await qa(`update mcp_connection set approved_on='the earlier browser',created_at=now()-interval '1 day' where user_id=$1`, [me])
+    expect((await agents()).map((a) => a.browser)).toEqual(["the earlier browser"])
+    Object.assign(after, await agentIn(jar))
+    const [shown, ...others] = await agents()
+    expect([shown!.browser?.includes("Bun"), Date.now() - Date.parse(shown!.created_at) < 60_000, others.length]).toEqual([true, true, 0])
+    // A spent refresh token ends its own connection only.
+    const beside = await agentIn(spare[0]!), spent = beside.refresh_token
+    expect(await goesOn(beside)).toEqual(GOES_ON)
+    await qa(`update "oauthRefreshToken" set "rotationReplayExpiresAt"=now()-interval '1 second' where "userId"=$1 and "clientId"=$2 and "rotatedAt" is not null`, [me, client])
+    expect((await post({ grant_type: "refresh_token", refresh_token: spent })).status).toBe(400)
+    expect([await goesOn(beside), await goesOn(after), (await agents()).length]).toEqual([ENDED, GOES_ON, 1])
+    // The sweep takes one whose tokens ran out, and neither a new one nor one that is just being renewed.
+    const sweep = () => sh([process.execPath, "-e", `const { sweepProposals } = await import("./server/proposals.ts"); await sweepProposals(); process.exit(0)`], { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" })
+    const rows = async () => { await sweep(); return (await q(`select 1 from mcp_connection where user_id=$1`, [me])).length }
+    const token = (set: string) => qa(`update "oauthRefreshToken" set ${set} where "userId"=$1 and "clientId"=$2`, [me, client])
+    // 90 days after the sign-in it is over, and not listed any more.
+    await token(`"authTime"="authTime"-interval '91 days'`)
+    expect([await goesOn(after), (await agents()).length]).toEqual([ENDED, 0])
+    await token(`"authTime"="authTime"+interval '91 days'`)
+    expect((await agents()).length).toBe(1)
+    await token(`"expiresAt"=now()-interval '1 second',"createdAt"=now()-interval '31 days',"rotatedAt"=null`)
+    expect(await rows()).toBe(1) // made less than an hour ago
+    await qa(`update mcp_connection set created_at=now()-interval '31 days' where user_id=$1`, [me])
+    await token(`"rotatedAt"=now()`)
+    expect(await rows()).toBe(1)
+    await token(`"rotatedAt"=null`)
+    expect([await goesOn(after), await rows()]).toEqual([ENDED, 0])
+    // Approving needs a sign-in of the last 30 days, made in any way: only a client's own max_age wants one at Auth itself.
+    const lands = async (who: Jar) => {
+      const { r } = await authorize({}, who), url = new URL(r.headers.get("location") ?? (await r.json()).url, ORIGIN)
+      return [url.pathname, url.searchParams.get("noov_local")]
+    }
+    const old = spare[0]!, age = async (days: number) => qa(`update session set "createdAt"=now()-make_interval(days=>$2) where id=$1`, [await sidOf(old), days])
+    await age(29); expect(await lands(old)).toEqual(["/consent", null])
+    const waiting = await offer({}, old)
+    await age(31); expect(await lands(old)).toEqual(["/sign-in", null])
+    await fresh(); await steps.reset()
+    const late = await inBrowser(old, async () => { await confirm(waiting.query, [aView], await steps.next()); return (await allow(waiting.query).catch(() => new URLSearchParams())).get("code") })
+    expect([late, (await agents()).length]).toEqual([null, 0]) // it became too old while the page was open
+    expect(await lands({})).toEqual(["/sign-in", null])
+    // Back through SSO: a sign-in that was not made at Auth itself counts as well.
+    await age(0); await qa(`update session set "authMethod"='federated' where id=$1`, [await sidOf(old)])
+    expect(await goesOn(await agentIn(old))).toEqual(GOES_ON)
+  }), 240_000)
+
+  test("what an agent asked for survives the new sign-in, also through the emailed link", () => at(async () => {
+    await steps.cleanup() // a sign-in would ask for the authenticator
+    try {
+      const who = spare[0]!, scope = `${FULL} ${aView} ${aEdit}`
+      await qa(`update "user" set "emailVerified"=true where id=$1`, [me]) // or the emailed sign-in takes the password away
+      await qa(`update session set "createdAt"=now()-interval '31 days' where id=$1`, [await sidOf(who)])
+      const { r } = await authorize({ scope }, who), to = new URL(r.headers.get("location") ?? (await r.json()).url, ORIGIN)
+      expect([to.pathname, to.searchParams.get("noov_asked"), to.searchParams.get("noov_local")]).toEqual(["/sign-in", `${aView} ${aEdit}`, null])
+      const page = async (url: string) => {
+        const at = new URL(url, ORIGIN), p = await pageOf(at.search.slice(1), who)
+        // The last day counts from the sign-in just made, and is the server's own limit.
+        expect(Math.abs(Date.parse(p.page.until) - Date.now() - 90 * 86_400_000)).toBeLessThan(60_000)
+        return [at.pathname, p.asked]
+      }
+      expect(await page(await byLink(who, to.search.slice(1)))).toEqual(["/consent", [aView, aEdit]])
+    } finally { jar = await signIn(host, email); steps = await enrollStepUp(host, jar, me) }
+  }), 120_000)
+
+  test("whatever ends a person's sessions for safety ends their app agents", () => at(async () => {
+    await clean()
+    const boss = `gw-boss-${hex}@noov.test`, bossId = await cli("user", boss, "Gateway Boss")
+    await qa(`update member set role='platform_admin' where id=$1`, [await cli("member", "noovoleum", boss, "member")])
+    const bossJar = await signIn(host, boss), proof = await enrollStepUp(host, bossJar, bossId)
+    const asBoss = async (path: string, body: object, method = "POST") =>
+      (await req(host, `/v1/engine/${path}`, { method, jar: bossJar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ ...body, ...await proof.next() }) })).status
+    const again = async () => { await steps.cleanup(); jar = await signIn(host, email); steps = await enrollStepUp(host, jar, me) }
+    try {
+      // One device: the agents approved there, by the person or by an admin; the others go on.
+      const lost = spare.shift()!, here = await agentIn(jar)
+      const there = await agentIn(lost), token = (await q<{ token: string }>(`select token from session where id=$1`, [await sidOf(lost)]))[0]!.token
+      expect((await own("/revoke-session", { token })).status).toBe(200)
+      expect([await goesOn(there), await goesOn(here)]).toEqual([ENDED, GOES_ON])
+      const seized = spare.shift()!, taken = await agentIn(seized)
+      expect(await asBoss(`sessions/${await sidOf(seized)}/end`, {})).toBe(200)
+      expect([await goesOn(taken), await goesOn(here)]).toEqual([ENDED, GOES_ON])
+
+      // Everywhere else: every app agent, also this browser's. A request that is refused ends nothing.
+      expect((await own("/revoke-other-sessions", {}, {})).status).toBe(401)
+      expect(await goesOn(here)).toEqual(GOES_ON)
+      const last = spare.shift()!, lastSid = await sidOf(last), audits = await endedAudits()
+      // One approved in the moment in which that session goes.
+      await qa(`create function gw_late() returns trigger language plpgsql as $$ begin if old.id='${lastSid}' then insert into mcp_connection(id,user_id,approved_in,client_id,code_identifier,permissions)
+        values(gen_random_uuid()::text,old."userId",old.id,'${client}','late-${hex}','{${aView}}'); end if; return old; end $$`)
+      await qa(`create trigger gw_late after delete on session for each row execute function gw_late()`)
+      try { expect((await own("/revoke-other-sessions", {})).status).toBe(200) } finally { await qa(`drop trigger gw_late on session`); await qa(`drop function gw_late()`) }
+      expect([await goesOn(here), (await agents()).length, await leftover(), await endedAudits() - audits]).toEqual([ENDED, 0, 0, 2])
+
+      // A password change that ends the other sessions; not one that is refused. Several at once all get an answer.
+      const change = (currentPassword: string) => own("/change-password", { currentPassword, newPassword: PW, revokeOtherSessions: true })
+      const kept = await agentIn(jar)
+      expect((await change("wrong-password")).status).toBe(400)
+      expect(await goesOn(kept)).toEqual(GOES_ON)
+      const all = await Promise.all(Array.from({ length: 6 }, () => change(PW)))
+      expect(all.some((r) => r.status === 200)).toBe(true)
+      expect(await goesOn(kept)).toEqual(ENDED)
+
+      // Setting up an authenticator replaces the session. The agents stay with that sign-in, and end with its new session.
+      await again()
+      const moved = await agentIn(jar), old = await sidOf(jar)
+      await steps.cleanup()
+      const elsewhere = await signIn(host, email)
+      steps = await enrollStepUp(host, jar, me)
+      const now = await sidOf(jar)
+      expect([now === old, (await q(`select approved_in from mcp_connection where user_id=$1`, [me]))[0]!.approved_in, await goesOn(moved)]).toEqual([false, now, GOES_ON])
+      expect((await own("/revoke-session", { token: (await q<{ token: string }>(`select token from session where id=$1`, [now]))[0]!.token }, { jar: elsewhere })).status).toBe(200)
+      expect(await goesOn(moved)).toEqual(ENDED)
+
+      // Every session at once.
+      await again()
+      const everywhere = await agentIn(jar)
+      expect((await own("/revoke-sessions", {})).status).toBe(200)
+      expect(await goesOn(everywhere)).toEqual(ENDED)
+
+      // Suspended, and deleted: in the transaction that does it, so nothing comes back with the person.
+      await again()
+      for (const [down, up] of [[() => asBoss(`users/${me}`, { suspended: true }, "PATCH"), () => asBoss(`users/${me}`, { suspended: false }, "PATCH")],
+        [() => asBoss(`users/${me}/delete`, {}), () => asBoss(`users/${me}/restore`, {})]] as const) {
+        const t = await agentIn(jar)
+        expect([await goesOn(t), await down(), await goesOn(t), (await q(`select 1 from mcp_connection where user_id=$1`, [me])).length]).toEqual([GOES_ON, 200, ENDED, 0])
+        await proof.reset()
+        expect([await up(), await goesOn(t)]).toEqual([200, ENDED])
+        await proof.reset(); await again()
+      }
+
+      // The owner of the address takes over an account that somebody else made with it. The last one: it takes the password away.
+      const squatter = await agentIn(jar)
+      await steps.cleanup()
+      await qa(`update "user" set "emailVerified"=false where id=$1`, [me])
+      await byLink({})
+      expect(await goesOn(squatter)).toEqual(ENDED)
+    } finally {
+      await proof.cleanup()
+      await qa(`delete from member where "userId"=$1`, [bossId])
+    }
+  }), 300_000)
 })

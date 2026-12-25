@@ -16,7 +16,7 @@ import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 10
+export const MIGRATION_VERSION = 12
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -135,6 +135,12 @@ export async function migrate(backfillAudit = false) {
       code_identifier text not null, permissions text[] not null, created_at timestamptz not null default clock_timestamp(), unique (session_id, client_id));
     -- Where an app client's permissions were held when they were granted: [{id, scope, permissions}] (mcp-gateway.md rule 5).
     alter table mcp_connection add column if not exists orgs jsonb not null default '[]';
+    -- An app client's connection has no session and outlives the sign-in (mcp-gateway.md rule 18); an admin client's ends with it.
+    -- approved_in is where the person approved it: no foreign key, because that session can be gone.
+    alter table mcp_connection alter column session_id drop not null;
+    alter table mcp_connection add column if not exists approved_in text;
+    alter table mcp_connection add column if not exists approved_on text; -- the User-Agent of the browser that approved it, for Devices
+    create unique index if not exists mcp_connection_code on mcp_connection (code_identifier);
     -- Destructive calls waiting for their person's yes (contract/designs/mcp-gateway.md, Proposals). No foreign key to the
     -- connection: a proposal outlives it, to say that it was cancelled.
     create table if not exists mcp_proposal (id text primary key, user_id text not null references "user"(id) on delete cascade,
@@ -146,6 +152,7 @@ export async function migrate(backfillAudit = false) {
     create unique index if not exists mcp_proposal_open_call on mcp_proposal (connection_id, call_hash) where status='open';
     create index if not exists mcp_proposal_person on mcp_proposal (user_id, created_at desc);
     alter table mcp_proposal add column if not exists locked boolean not null default true; -- its tool always asks
+    alter table mcp_proposal alter column session_id drop not null; -- not written any more
     -- What a person chose to be asked about, for all their agents (mcp-gateway.md P12). An empty tool is "every change".
     create table if not exists mcp_ask (user_id text not null references "user"(id) on delete cascade, app text not null references acl_app(app) on delete cascade,
       tool text not null, ask boolean not null, at timestamptz not null default clock_timestamp(), primary key (user_id, app, tool), check (tool<>'' or ask));
@@ -1089,6 +1096,23 @@ export async function pathCeiling(path: string[], app: string, c: Reader) {
   return rows.map((r) => `${r.resource}:${r.action}`).filter((p) => cs.every((c) => c.allowed(...split(p)))).sort()
 }
 
+/** What an organization other than the platform one can grant at all: nothing of Auth's own, no deferred write. */
+const tenantGrantable = (p: string) => !/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p)
+
+/** Every permission of these apps that somebody could hold in one of the user's organizations: orgAccess without the roles. */
+export async function orgReach(userId: string, audiences: string[], c: Reader): Promise<string[]> {
+  const pid = await platformOrgId(c), out = new Set<string>()
+  const { rows: mem } = await c.query<{ id: string }>(`select "organizationId" id from member where "userId" = $1`, [userId])
+  const { rows: cat } = await c.query<{ p: string }>(`select p.resource || ':' || p.action p from acl_permission p join acl_app a on a.app = p.app where a.audience = any($1)`, [audiences])
+  const ceilings = new Map<string, Awaited<ReturnType<typeof ceiling>>>()
+  for (const [id, { path, eligible }] of await chains(mem.map((m) => m.id), c)) {
+    if (!eligible) continue
+    for (const x of path) if (!ceilings.has(x)) ceilings.set(x, await ceiling(x, c))
+    for (const { p } of cat) if ((id === pid ? platformOrgGrantable : tenantGrantable)(p) && path.every((x) => ceilings.get(x)!.allowed(...split(p)))) out.add(p)
+  }
+  return [...out].sort()
+}
+
 /** §4.3.2 / §4.4 org entries for one user: one per (org, scope) with >= 1 effective permission for `audiences`' apps
  *  (null = every app), only when the org and every org on its path are `active`; permissions = role grants ∩ catalog ∩
  *  every ceiling on the path. Sorted by (id, scope). One query resolves every membership's ancestor chain (depth cap 8);
@@ -1149,7 +1173,7 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
       for (const t of linked) add("org", `template_${t.id}`, t.permissions.filter((p) => !/^(auth|platform|system):/.test(p)))
     }
     for (const scope of ["org", "subtree"] as const) {
-      const permissions = [...groups[scope].perms].filter((p) => known.has(p) && (m.id === pid || (!/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p))) && prefixes.some((x) => p.startsWith(x)) && allowed(p)).sort()
+      const permissions = [...groups[scope].perms].filter((p) => known.has(p) && (m.id === pid || tenantGrantable(p)) && prefixes.some((x) => p.startsWith(x)) && allowed(p)).sort()
       if (!permissions.length) continue
       out.push({ id: m.id, slug: m.slug, name: m.name, kind: m.kind ?? "partner", parent_id: m.parent_id, path: ancestry.path, scope, roles: [...new Set(groups[scope].roles)].sort(), permissions })
     }

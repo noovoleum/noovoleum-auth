@@ -13,7 +13,7 @@ import { auth } from "./auth.ts"
 import { activeUser, asActor, pool, poolMax, readSnapshot, type Actor, type Reader } from "./db.ts"
 import { addMember, boundedBody, changeMemberRoles, listApps, listAppRoles, PERM, provisionApp, provisionCheck, readApp, readOrg, saveAppRole, stepUp, transaction } from "./engine.ts"
 import { callGateway, gatewayTools, runApproved, type GatewayApp } from "./gateway.ts"
-import { assertOffer, byResource, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpKind, mcpSignedIn, mcpTick, verifyMcpToken, type McpKind, type McpToken } from "./guards.ts"
+import { assertOffer, byResource, endTokens, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpInSession, mcpKind, mcpReach, mcpSignedIn, mcpTick, verifyMcpToken, type McpConfirmed, type McpKind, type McpToken } from "./guards.ts"
 import { origin } from "./keys.ts"
 import { appGrants, appsOf, openApp } from "./mcp-apps.ts"
 import { asks, askTools, changeAsk, listAsks, settled } from "./mcp-ask.ts"
@@ -40,6 +40,14 @@ export const adminGrants = (held: readonly string[]): Grant[] => {
 /** What a client of this kind can be granted of `held`, as the page shows it. */
 export const grantsFor = (kind: McpKind | null, held: readonly string[], c: Reader): Promise<Grant[]> => kind === "app" ? appGrants(c, held) : Promise.resolve(kind ? adminGrants(held) : [])
 const permissionsIn = (grants: Grant[]) => grants.flatMap((g) => g.resources.flatMap((x) => x.actions.map((a) => a.permission)))
+/** Rule 17: what the page shows beside the grants, never what it may grant. `lacking`: what the person does not hold, without
+ *  pictures, which only someone in the app may load. `asked`: what the agent named, as far as it is on the page. `others`: how
+ *  many names are not; for the log alone, because the page would tell the person that they exist. */
+export async function besideGrants(userId: string, kind: McpKind | null, held: readonly string[], asked: string | null, c: Reader) {
+  const shown = await grantsFor(kind, await mcpReach(userId, kind, c), c), known = new Set(permissionsIn(shown)), names = (asked ?? "").split(" ").filter(Boolean)
+  const lacking = (await grantsFor(kind, [...known].filter((p) => !held.includes(p)), c)).map(({ icon: _, ...g }) => g)
+  return { lacking, asked: names.filter((p) => known.has(p)), others: names.filter((p) => !known.has(p)).length }
+}
 
 /** The console's own requests: same origin, live session, one error shape. */
 async function consoleRequest(r: Request, f: (s: { user: { id: string }; session: { id: string } }) => Promise<Response>): Promise<Response> {
@@ -58,24 +66,26 @@ async function consoleRequest(r: Request, f: (s: { user: { id: string }; session
 }
 
 /** GET /v1/mcp/connections: the agents connected as this person, from any of their sessions. One whose tokens were revoked,
- *  spent twice or expired is not connected any more, though its row stays until its session ends. One that was approved a moment
- *  ago and has not exchanged its code yet is listed, so that the person can end it. */
+ *  spent twice or expired is not connected any more, though its row stays until its session ends or the sweep takes it. One that was
+ *  approved a moment ago and has not exchanged its code yet is listed, so that the person can end it. `used`: its last renewal. A call
+ *  needs a token at most 5 minutes old, so nothing more has to be written for it. */
 export const listMcpConnections = (r: Request) => consoleRequest(r, async (s) => {
-  const { rows } = await pool.query<{ id: string; name: string | null; created_at: Date; permissions: string[]; kind: McpKind }>(`select m.id,cl.name,m.created_at,m.permissions,cl.metadata->>'noovMcpClient' kind
+  const { rows } = await pool.query<{ id: string; name: string | null; created_at: Date; used: Date | null; browser: string | null; permissions: string[]; kind: McpKind }>(`select m.id,cl.name,m.created_at,m.approved_on browser,m.permissions,cl.metadata->>'noovMcpClient' kind,
+      (select max(t."createdAt") from "oauthRefreshToken" t where t."authorizationCodeId"=m.code_identifier) used
     from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id
-    join session s on s.id=m.session_id and s."expiresAt">clock_timestamp() where m.user_id=$1
+    where m.user_id=$1 and ${mcpInSession}
       and (${mcpSignedIn} or exists (select 1 from verification v where v.identifier=m.code_identifier and v."expiresAt">clock_timestamp())) order by m.created_at desc,m.id`, [s.user.id])
-  return Response.json(await Promise.all(rows.map(async ({ permissions, kind, ...m }) => ({ ...m, grants: await grantsFor(kind, permissions, pool) }))), { headers: noStore })
+  return Response.json(await Promise.all(rows.map(async ({ permissions, kind, ...m }) => ({ ...m, kind, grants: await grantsFor(kind, permissions, pool) }))), { headers: noStore })
 })
 /** DELETE /v1/mcp/connections/:id: ends one of them. Only takes access away, so it asks for no confirmation. */
 export const endMcpConnection = (r: Request, connection: string) => consoleRequest(r, async (s) => {
   if (!id.safeParse(connection).success) return refuse(404, "not_found")
   const userId = s.user.id
   await asActor({ actor: `user:${userId}`, userId, op: "mcp.disconnect" }, () => transaction(async (c) => { // the lock orders it against running calls
-    const { rows: [m] } = await c.query<{ session_id: string; client_id: string; name: string | null }>(`delete from mcp_connection where id=$1 and user_id=$2
-      returning session_id,client_id,(select name from "oauthClient" where "clientId"=client_id) name`, [connection, userId])
+    const { rows: [m] } = await c.query<{ code: string; client_id: string; name: string | null }>(`delete from mcp_connection where id=$1 and user_id=$2
+      returning code_identifier code,client_id,(select name from "oauthClient" where "clientId"=client_id) name`, [connection, userId])
     if (!m) return refuse(404, "not_found")
-    await c.query(`delete from "oauthRefreshToken" where "userId"=$1 and "sessionId"=$2 and "clientId"=$3`, [userId, m.session_id, m.client_id])
+    await endTokens(c, userId, [m.code])
     await asActor({ actor: `user:${userId}`, userId, op: "mcp.disconnect", mcp: { client: m.client_id, name: m.name, tool: "disconnect" } },
       () => writeAudit(c, `user:${userId}`, "mcp.disconnected", { userId }))
   }))
@@ -99,18 +109,18 @@ export const changeMcpAsk = (r: Request, app: string) => consoleRequest(r, (s) =
 export const confirmMcpConnection = (r: Request) => consoleRequest(r, async (s) => {
   if (r.headers.get("x-noov-consent-user") !== s.user.id) return refuse(409, "account_changed")
   let b: Record<string, unknown> | null = null
-  try { b = JSON.parse((await boundedBody(r, 16 * 1024)).toString("utf8")) } catch (e) { if (e instanceof ManifestError) throw e }
+  try { b = JSON.parse((await boundedBody(r, 32 * 1024)).toString("utf8")) } catch (e) { if (e instanceof ManifestError) throw e }
   if (!b || typeof b !== "object" || Object.keys(b).some((k) => !["oauth_query", "permissions", "method", "code"].includes(k)) || typeof b.oauth_query !== "string") return refuse(400, "invalid_request")
   if (!await verifyOAuthQueryParams(b.oauth_query, (await auth.$context).secret)) return refuse(400, "invalid_signature")
   const p = new URLSearchParams(b.oauth_query), once = (k: string) => p.getAll(k).length === 1 ? p.get(k)! : refuse(400, "invalid_request")
-  const q = { client_id: once("client_id"), redirect_uri: once("redirect_uri"), code_challenge: once("code_challenge"), resource: once("resource") }
+  const q = { client_id: once("client_id"), redirect_uri: once("redirect_uri"), code_challenge: once("code_challenge"), resource: once("resource"), noov_asked: p.get("noov_asked") ?? undefined }
   if (q.resource !== MCP_RESOURCE) return refuse(400, "invalid_request")
   await assertOffer(q)
   const userId = s.user.id, sid = s.session.id
   // Checked before the proof is spent. Losing one of these later is covered by mcpConnection, on every call.
-  const { kind, offered } = await readSnapshot(async (c) => {
-    const kind = await mcpKind(q.client_id, c)
-    return { kind, offered: permissionsIn(await grantsFor(kind, await mcpHeld(userId, kind, c), c)) }
+  const { kind, offered, asked, others } = await readSnapshot(async (c) => {
+    const kind = await mcpKind(q.client_id, c), held = await mcpHeld(userId, kind, c)
+    return { kind, offered: permissionsIn(await grantsFor(kind, held, c)), ...await besideGrants(userId, kind, held, p.get("noov_asked"), c) }
   }), granted = b.permissions
   if (!Array.isArray(granted) || !granted.length || new Set(granted).size !== granted.length || !granted.every((p) => offered.includes(p))) return refuse(400, "invalid_permissions")
   return await asActor({ actor: `user:${userId}`, userId, op: "mcp.confirm" }, async () => {
@@ -119,7 +129,7 @@ export const confirmMcpConnection = (r: Request) => consoleRequest(r, async (s) 
     await transaction(async (c) => {
       await verify(c)
       await c.query(`delete from verification where identifier=$1`, [identifier])
-      await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '2 minutes',now(),now())`, [randomUUID(), identifier, JSON.stringify(granted)])
+      await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '2 minutes',now(),now())`, [randomUUID(), identifier, JSON.stringify({ granted, asked, others } satisfies McpConfirmed)])
     })
     return Response.json({ ok: true }, { headers: noStore })
   })
@@ -235,7 +245,7 @@ async function callApps(caller: Caller["Service"], name: string, input: unknown)
   try {
     if (!known) { await auditRefused(as, "unknown_tool"); return undefined }
     return await callGateway({
-      person: token.userId, apps: caller.apps, cacheKey: JSON.stringify([token.userId, token.sessionId, token.clientId, caller.permissions]),
+      person: token.userId, apps: caller.apps, cacheKey: JSON.stringify([token.userId, token.code, token.clientId, caller.permissions]),
       // The request itself was counted at the gate, so the first app is; every further app counts again (rule 6).
       open: (app, _kind, tool, change) => { const counted = !asked.size || asked.has(app); asked.add(app); return inPlace(() => openApp(token, app, counted, tool, change)) },
       // If this fails, the same call only asks once more.

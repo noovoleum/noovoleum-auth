@@ -8,7 +8,7 @@ import { writeAudit } from "./audit-write.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { boundedBody, stepUp, transaction } from "./engine.ts"
 import { joined, toolsOf, type Asks } from "./gateway.ts"
-import { mcpHeld, mcpSignedIn, type McpToken } from "./guards.ts"
+import { mcpHeld, mcpInSession, mcpSignedIn, type McpToken } from "./guards.ts"
 import { derivedKey } from "./keys.ts"
 import { appsOf, openApp } from "./mcp-apps.ts"
 
@@ -36,7 +36,7 @@ export const sentMark = (hash: string) => `noov:mcp-sent:${hash}`
 export async function mayStart(c: Reader, t: McpToken, app: string, tool: string, change: { asks: boolean; args: string }): Promise<{ no: "needs_approval" | "already_ran"; proposal?: string } | { mark?: string }> {
   const ask = { no: "needs_approval" } as const
   if (await asks(c, t.userId, app, tool, change.asks)) return ask
-  const { rows: [m] } = await c.query<{ id: string; code_identifier: string }>(`select id,code_identifier from mcp_connection where user_id=$1 and session_id=$2 and client_id=$3`, [t.userId, t.sessionId, t.clientId])
+  const { rows: [m] } = await c.query<{ id: string; code_identifier: string }>(`select id,code_identifier from mcp_connection where user_id=$1 and code_identifier=$2 and client_id=$3`, [t.userId, t.code, t.clientId])
   if (!m) return ask
   const hash = callHash(m.code_identifier, app, tool, change.args)
   const { rows: [last] } = await c.query<{ id: string; status: string; recent: boolean }>(`select id,status,finished_at>clock_timestamp()-interval '15 minutes' recent from mcp_proposal where user_id=$1 and connection_id=$2 and call_hash=$3
@@ -117,15 +117,14 @@ export async function askTools(s: Session, app: string) {
   if (!App.safeParse(app).success) return refuse(404, "not_found")
   if (!(await readSnapshot((c) => appsFor(c, s.user.id))).some((p) => p.startsWith(`${app}:`))) return refuse(404, "not_found")
   const userId = s.user.id, tools = new Map<string, { tool: string; title: string; kind: Asks }>()
-  const { rows } = await pool.query<{ session_id: string; client_id: string }>(`select m.session_id,m.client_id from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id
-    join session s on s.id=m.session_id and s."expiresAt">clock_timestamp()
-    where m.user_id=$1 and cl.metadata->>'noovMcpClient'='app' and not coalesce(cl.disabled,false) and ${mcpSignedIn}
+  const { rows } = await pool.query<{ code: string; client_id: string }>(`select m.code_identifier code,m.client_id from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id
+    where m.user_id=$1 and cl.metadata->>'noovMcpClient'='app' and not coalesce(cl.disabled,false) and ${mcpInSession} and ${mcpSignedIn}
       and exists (select 1 from unnest(m.permissions) p where starts_with(p,$2)) order by m.created_at desc,m.id limit 50`, [userId, `${app}:`])
   let reached = 0, error: string | null = null
   await asActor({ actor: `user:${userId}`, userId, op: "mcp.ask.tools" }, async () => {
     for (const m of rows) {
       if (reached === 5) break
-      const token = { userId, sessionId: m.session_id, clientId: m.client_id, exp: Math.floor(Date.now() / 1000) + 60 }
+      const token = { userId, code: m.code, clientId: m.client_id, exp: Math.floor(Date.now() / 1000) + 60 }
       let opens = 0 // one before each page of the list, so from the second on the app has answered
       try {
         for (const t of await toolsOf(userId, app, () => { opens++; return openApp(token, app, false, null) })) {

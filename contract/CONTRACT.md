@@ -374,6 +374,8 @@ the issuer is identical everywhere.
    `offline_access` says, when:
    - the user is banned or deactivated, or
    - the session the grant came from has ended (logout, sign-out-everywhere, expiry, admin revoke).
+     One exception: an agent that a person connected to use their apps outlives a logout and the expiry. It ends with
+     sign-out-everywhere, with an end of that one session, and by Disconnect (`designs/mcp-gateway.md` rule 18).
 
    Ending a session revokes its refresh tokens. Introspection returns `active:false` in those cases.
 4. **Permission changes and sensitive actions.** Authorization changes reach tokens at the next refresh
@@ -511,6 +513,7 @@ Clients act on the HTTP status plus `code`, never on the text.
 | 404 | `not_found` | |
 | 409 | `conflict` | |
 | 412 | `precondition_failed` | |
+| 413 | `too_large` | requests have a size limit: 256 KiB, and 1 MiB for a SAML answer; some routes take less |
 | 428 | `precondition_required` | |
 | 429 | `rate_limited` | with `Retry-After` |
 | 503 | `unavailable` | with `Retry-After` |

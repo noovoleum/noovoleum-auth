@@ -1,7 +1,7 @@
 // noovoleum-auth server: Better Auth (OIDC provider, orgs, dynamic roles) + Effect HttpApi (/v1) + console SPA + docs.
 import { NodeHttpServerRequest } from "@effect/platform-node"
 import { NodeHttpServer, NodeRuntime } from "@effect/platform-node"
-import { ByteSize, Effect, Layer, Redacted } from "effect"
+import { ByteSize, Effect, Layer, Redacted, Stream } from "effect"
 import { HttpIncomingMessage, HttpRouter, HttpServerRequest, HttpServerResponse, HttpStaticServer } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { createServer } from "node:http"
@@ -16,8 +16,8 @@ import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, r
 import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
-import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, mcpHeld, mcpKind, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
-import { changeMcpAsk, confirmMcpConnection, decideMcpProposal, endMcpConnection, grantsFor, listMcpAsks, listMcpConnections, listMcpProposals, mcp, mcpAskTools, mcpMetadata } from "./mcp.ts"
+import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, MAX_AUTH_AGE_MS, mcpHeld, mcpKind, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { besideGrants, changeMcpAsk, confirmMcpConnection, decideMcpProposal, endMcpConnection, grantsFor, listMcpAsks, listMcpConnections, listMcpProposals, mcp, mcpAskTools, mcpMetadata } from "./mcp.ts"
 import { appsUnasked } from "./mcp-ask.ts"
 import { MCP_RESOURCE, mcpHostRefusal, onMcpHost, requireMcpConfig } from "./mcp-resource.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
@@ -526,8 +526,8 @@ const setupRequest = (req: HttpServerRequest.HttpServerRequest, mode: "private" 
   if (req.headers.host !== expected.host || (mode === "private" ? !!bootstrapEmail : !bootstrapEmail)) return setupUnavailable()
   if (req.method === "GET") return yield* setupInfo()
   if (req.headers.origin !== expected.origin) return problem(403, "invalid_origin")
-  const body = req.headers["content-type"]?.split(";", 1)[0] === "application/json"
-    ? yield* req.json.pipe(Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.kibibytes(4)), Effect.orElseSucceed(() => null))
+  const body = req.headers["content-type"]?.split(";", 1)[0] === "application/json" && (yield* Effect.orElseSucceed(req.text, () => "")).length <= 4096
+    ? yield* Effect.orElseSucceed(req.json, () => null)
     : null
   return yield* db(async () => {
     try {
@@ -583,7 +583,10 @@ const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async ()
   // The MCP endpoint: the page offers what the person may grant to this kind of client, and asks for one confirmation after Allow.
   if (eligible[0] === MCP_RESOURCE) return HttpServerResponse.jsonUnsafe({ client: client.name || offer.get("client_id"), redirectHost: new URL(redirect).host,
     user: { name: s.user.name, email: s.user.email }, binding: s.user.id, permissions: [],
-    ...await readSnapshot(async (c) => { const kind = await mcpKind(offer.get("client_id"), c); return { kind, grants: await grantsFor(kind, await mcpHeld(s.user.id, kind, c), c), unasked: kind === "app" ? await appsUnasked(c, s.user.id) : [] } }) }, { headers: { "cache-control": "no-store" } })
+    ...await readSnapshot(async (c) => {
+      const kind = await mcpKind(offer.get("client_id"), c), held = await mcpHeld(s.user.id, kind, c), { lacking, asked } = await besideGrants(s.user.id, kind, held, offer.get("noov_asked"), c)
+      return { kind, grants: await grantsFor(kind, held, c), lacking, asked, ...(kind === "app" && { until: new Date(new Date(s.session.createdAt).getTime() + MAX_AUTH_AGE_MS) }), unasked: kind === "app" ? await appsUnasked(c, s.user.id) : [] }
+    }) }, { headers: { "cache-control": "no-store" } })
   // r1 M4: signed claims.userinfo names (bounded by claims_supported, as the provider does) disclose the same rows.
   let claimed: string[] = []
   try {
@@ -769,6 +772,19 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
  *  proxy inside the cluster adds one: a health check or an internal call has none and is never redirected. */
 const visitorScheme = (cfVisitor: string | undefined) => origin.startsWith("https:") ? /"scheme"\s*:\s*"(https?)"/.exec(cfVisitor ?? "")?.[1] : undefined
 
+/** One size limit in front of every route. It counts the bytes that arrive, whatever Content-Length says. A route that needs more is named
+ *  here; one that takes less checks that itself. */
+const BODY_LIMIT = ByteSize.kibibytes(256), SAML_ANSWER_LIMIT = ByteSize.mebibytes(1)
+const readBody = (req: HttpServerRequest.HttpServerRequest, path: string) => req.arrayBuffer.pipe(
+  Effect.interruptible, // outside a route nothing else ends the read when the client is gone or the server stops
+  Effect.provideService(HttpIncomingMessage.MaxBodySize, path.startsWith("/api/auth/sso/saml2/sp/acs/") ? SAML_ANSWER_LIMIT : BODY_LIMIT),
+  Effect.match({
+    // The body can be read from the wire only once. `text` and `json` keep what was read; `stream`, which toWeb uses, would start again,
+    // and so would a request changed with `modify`: only GET routes do that.
+    onSuccess: (body) => void Object.defineProperty(req, "stream", { value: body.byteLength ? Stream.succeed(new Uint8Array(body)) : Stream.empty }),
+    onFailure: (e) => e.reason._tag === "RequestParseError" && e.reason.reason === "BodyTooLarge" ? problem(413) : problem(400),
+  }))
+
 const Security = HttpRouter.middleware(
   (app) => Effect.gen(function*() {
     const req = yield* HttpServerRequest.HttpServerRequest
@@ -784,6 +800,8 @@ const Security = HttpRouter.middleware(
     const hsts = scheme === "https" && (onMcp || req.headers.host?.toLowerCase() === new URL(origin).host) && { "strict-transport-security": "max-age=86400" }
     const refused = mcpHostRefusal(req.headers.host, req.method, req.url.split("?")[0]!)
     if (refused) return HttpServerResponse.empty({ status: refused, headers: { "cache-control": "no-store", ...hsts, ...(refused === 405 && { allow: path === "/mcp" ? "POST" : "GET" }) } })
+    const unread = req.method === "GET" || req.method === "HEAD" ? undefined : yield* readBody(req, path)
+    if (unread) return HttpServerResponse.setHeaders(unread, { ...hsts, "x-content-type-options": "nosniff" })
     const setupLanding = !!(bootstrapEmail || setupPort) && req.method === "GET" && path === "/" && req.headers.host === setupHost
     const openSetup = setupLanding && (yield* db(async () => {
       try {
@@ -816,9 +834,9 @@ const Security = HttpRouter.middleware(
 // (typed-API errors, schema failures, raw routes) is rewritten here. `_tag`/`message` stay as unknown extension members so
 // the console's typed client keeps decoding them.
 const CODES: Record<number, string> = { 400: "invalid_request", 401: "unauthorized", 403: "forbidden", 404: "not_found", 409: "conflict",
-  412: "precondition_failed", 428: "precondition_required", 429: "rate_limited", 503: "unavailable" }
+  412: "precondition_failed", 413: "too_large", 428: "precondition_required", 429: "rate_limited", 503: "unavailable" }
 const TITLES: Record<number, string> = { 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 409: "Conflict",
-  412: "Precondition Failed", 428: "Precondition Required", 429: "Too Many Requests", 503: "Service Unavailable" }
+  412: "Precondition Failed", 413: "Content Too Large", 428: "Precondition Required", 429: "Too Many Requests", 503: "Service Unavailable" }
 export const problem = (status: number, code = CODES[status] ?? (status >= 500 ? "unavailable" : "invalid_request"), detail = code, extra: Record<string, unknown> = {}) =>
   HttpServerResponse.text(JSON.stringify({ type: "about:blank", title: TITLES[status] ?? "Error", status, code, detail, ...extra }), {
     status, contentType: "application/problem+json",

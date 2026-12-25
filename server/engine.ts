@@ -5,10 +5,11 @@ import { verifyAuthenticationResponse, type AuthenticationResponseJSON } from "@
 import { auth, emailFrom, passkeyRp, sendCode, sendMail, ssoEnabled } from "./auth.ts"
 import { addressInUrl, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { ownerAddedEmail } from "./code-email.ts"
-import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
+import { activeUser, asActor, pool, readSnapshot, type Reader, transaction } from "./db.ts"
+export { transaction }
 import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX } from "../shared/grants.ts"
-import { assertOffer, cleanRedirect, forMcp, mayUseMcp, mcpKind, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { assertOffer, cleanRedirect, endAgents, forMcp, mayUseMcp, mcpKind, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { changelog } from "./changelog.ts"
 import { instanceAdmin, storedInstanceAdminDomains } from "./instance-admin.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
@@ -109,11 +110,6 @@ const appJoin = `acl_app a join "oauthClient" c on c."clientId"=a.client_id left
 const withRegistryDiff = async (c: Reader, row: Record<string, any>) => {
   const { registry_candidate: staged, ...out } = row
   return { ...out, registry_diff: staged ? await registryDiff(c, row.app) : null }
-}
-export const transaction = async <T>(f: (c: Reader) => Promise<T>) => {
-  const c = await pool.connect()
-  try { await c.query("begin"); await c.query(`select revision from acl_revision where one for update`); const r = await f(c); await c.query("commit"); return r }
-  catch (e) { await c.query("rollback"); throw e } finally { c.release() }
 }
 const platform = (user: string,c: Reader,read=false) => platformCapability(user,read?"auth:app:read":"auth:app:manage",c)
 const hasStaffRole = (role: string) => roleTokens(role).some((r) => r.toLowerCase().startsWith("platform_"))
@@ -361,20 +357,24 @@ async function endSessions(tokens: string[]) {
 }
 
 type SessionApp = { id: string; title: string; client_id: string; expires_at: Date | null; grant_ids: string[] }
-/** Live OAuth grants hanging off browser sessions, keyed by session id. Generic clients keep their client id as the label. */
+/** Live OAuth grants hanging off browser sessions, keyed by session id. Generic clients keep their client id as the label. App agents
+ *  approved in the session count too: ending it from the console ends them (mcp-gateway.md rule 18). */
 async function sessionApps(c: Reader, sids: string[]) {
   const map = new Map<string, SessionApp[]>()
   if (!sids.length) return map
   const { rows } = await c.query<SessionApp & { session_id: string }>(`
     select x.session_id, coalesce(a.app,x.client_id) id,
-      coalesce(a.display_name_override,a.manifest->>'display_name',a.app,x.client_id) title,
+      coalesce(a.display_name_override,a.manifest->>'display_name',a.app,max(x.agent),x.client_id) title,
       x.client_id, max(x.expires_at) expires_at, array_agg(x.grant_id order by x.grant_id) grant_ids
     from (
-      select id grant_id, "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at from "oauthRefreshToken"
+      select id grant_id, "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at, null agent from "oauthRefreshToken"
       where "sessionId" = any($1::text[]) and revoked is null and ("expiresAt" is null or "expiresAt" > now())
       union all
-      select id grant_id, "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at from "oauthAccessToken"
+      select id grant_id, "sessionId" session_id, "clientId" client_id, "expiresAt" expires_at, null agent from "oauthAccessToken"
       where "sessionId" = any($1::text[]) and revoked is null and ("expiresAt" is null or "expiresAt" > now())
+      union all
+      select m.id, m.approved_in, m.client_id, (select max(t."expiresAt") from "oauthRefreshToken" t where t."authorizationCodeId"=m.code_identifier), cl.name from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id
+      where m.approved_in = any($1::text[]) and m.session_id is null
     ) x
     left join acl_app a on a.client_id = x.client_id
     group by x.session_id, x.client_id, a.app, a.display_name_override, a.manifest
@@ -416,6 +416,7 @@ async function revokeSession(actor: string, operatorSid: string, userId: string 
     // CONSOLE §2 row 8 is stricter than the provider default: offline_access belongs to the browser session here.
     // Mark the refresh rows before deletion nulls their sessionId; the provider delete hook handles access rows.
     await c.query(`update "oauthRefreshToken" set revoked=clock_timestamp() where "sessionId"=$1 and revoked is null`, [sid])
+    await endAgents(c, `user:${actor}`, current.row.user_id, sid)
     // The intent commits with the proof spend, so a provider delete whose outcome row is lost still leaves a durable
     // trace: an end_requested with no ended/end_failed after it reads as "outcome unknown".
     await writeAudit(c, `user:${actor}`, "session.end_requested",
@@ -424,6 +425,7 @@ async function revokeSession(actor: string, operatorSid: string, userId: string 
   })
   const detail = { sessionId: sid, userId: target.row.user_id, apps: target.apps.map((app) => app.id), ip: target.row.ip }
   const ended = await endSessions([target.row.token])
+  await transaction((c) => endAgents(c, `user:${actor}`, target.row.user_id, sid)) // one approved in between
   if (!ended.ok) {
     await writeAudit(pool, `user:${actor}`, "session.end_failed", detail)
     return err(502, "end_failed")
@@ -1900,6 +1902,7 @@ export async function engine(r: Request) {
           if (deleting) {
             await c.query(`update "oauthRefreshToken" set revoked=clock_timestamp() where "userId"=$1 and revoked is null`, [id])
             await c.query(`update "oauthAccessToken" set revoked=clock_timestamp() where "userId"=$1 and revoked is null`, [id])
+            await endAgents(c, `user:${actor}`, id)
             await c.query(`delete from session where "userId"=$1`, [id])
             await c.query(`update "user" set deleted_at=clock_timestamp(),"updatedAt"=now() where id=$1`, [id])
           } else {
@@ -2007,6 +2010,7 @@ export async function engine(r: Request) {
             if (!b.suspended && target.banned && tokens.length) return err(409,"sessions_remain")
             await c.query(`update "user" set banned=$2,"banExpires"=null,"banReason"=null,"updatedAt"=now()
               where id=$1 and (banned is distinct from $2 or "banExpires" is not null)`,[id,b.suspended])
+            if (b.suspended) await endAgents(c, `user:${actor}`, id)
             return b.suspended ? tokens : []
           })
           return reply(await endSessions(tokens))

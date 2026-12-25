@@ -1,4 +1,5 @@
 import pg from "pg"
+import { CompiledQuery, Kysely, PostgresDialect } from "kysely"
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks"
 import type { AuthContext } from "better-auth"
 import { APIError } from "better-auth/api"
@@ -8,22 +9,44 @@ import { APIError } from "better-auth/api"
  *  `confirmPasskey`: spends the confirmation that adding a passkey needs (guards.ts calls it); absent = no session. */
 export type Actor = { actor: string; op: string; userId?: string; system?: boolean; enrollmentSession?: AuthContext["session"] | null; databaseConflict?: string; confirmPasskey?: (proof: string | null) => Promise<void>
   /** Set only by server/mcp.ts: the client and tool acting for this person. writeAudit adds them to every event. */
-  mcp?: { client: string; name: string | null; tool: string } }
+  mcp?: { client: string; name: string | null; tool: string }
+  /** Set while this request ends sessions for safety: whose app agents end with them, or only those approved in one session. */
+  endAgents?: { userId: string; session: string | null } }
 export const actorCtx = new AsyncLocalStorage<Actor>()
 export const asActor = <A>(a: Actor, f: () => Promise<A>) => actorCtx.run(a, f)
 
 export const poolMax = process.env.DB_POOL_MAX === undefined ? 10 : Number(process.env.DB_POOL_MAX)
 if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 100) throw new Error("DB_POOL_MAX must be an integer in [1, 100]")
-export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: poolMax })
+/** A request waits at most 30 seconds for a connection, then fails. */
+export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: poolMax, connectionTimeoutMillis: 30_000 })
 /** Unauthenticated discovery reads (/v1/meta) get their own two-connection pool with a server-side statement timeout
  *  and a bounded checkout wait: a stalled read is cancelled by PostgreSQL and can never hold or queue ahead of the
  *  sign-in connections in `pool`. */
 export const discoveryPool = new pg.Pool({ connectionString: process.env.DATABASE_URL, application_name: "noov-discovery", max: 2, statement_timeout: 750, connectionTimeoutMillis: 750 })
 export type Reader = { query<R extends pg.QueryResultRow = any>(text: string, values?: unknown[]): Promise<Pick<pg.QueryResult<R>, "rows" | "rowCount">> }
-/** The reader of the engine transaction this async chain runs in (enrolment). A read taken inside it rides that
- *  transaction's own connection: a fresh pool checkout there can starve against a full pool (DB_POOL_MAX=2) while
- *  the transaction holds its connection — the session-create choke-point check deadlocked an enrolment that way. */
+/** One transaction under the access lock, which every change of access takes first. */
+export const transaction = async <T>(f: (c: Reader) => Promise<T>) => {
+  const c = await pool.connect()
+  try { await c.query("begin"); await c.query(`select revision from acl_revision where one for update`); const r = await f(c); await c.query("commit"); return r }
+  catch (e) { await c.query("rollback"); throw e } finally { c.release() }
+}
+/** The reader of the Better Auth transaction this async chain runs in. Our reads and writes
+ *  inside it use that transaction's own connection, never a second one from the pool. */
 export const txReader = new AsyncLocalStorage<Reader>()
+/** Our SQL on the connection of a Kysely transaction. */
+export const readerOf = (trx: Kysely<any>): Reader => ({ query: async <R>(text: string, values: unknown[] = []) => {
+  const result = await trx.executeQuery<R>(CompiledQuery.raw(text, values))
+  return { rows: result.rows, rowCount: Number(result.numAffectedRows ?? result.rows.length) }
+} })
+/** Better Auth's database: `pool`, and every transaction it opens, always with `transaction().execute`, is the `txReader` of the hooks that run in it. */
+const kysely = new Kysely<any>({ dialect: new PostgresDialect({ pool }) })
+const begin = kysely.transaction.bind(kysely)
+kysely.transaction = () => {
+  const t = begin(), execute = t.execute.bind(t)
+  t.execute = (f) => execute((trx) => txReader.run(readerOf(trx), () => f(trx)))
+  return t
+}
+export const database = { db: kysely, type: "postgres" as const, transaction: true }
 export async function activeUser(id: string, c: Reader = txReader.getStore() ?? pool) {
   return !!(await c.query(`select 1 from "user" where id=$1 and deleted_at is null and (not coalesce(banned,false) or "banExpires"<=now())`, [id])).rowCount
 }
