@@ -17663,12 +17663,15 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await qa(`delete from mcp_connection where id=(select connection_id from mcp_proposal where id=$1)`, [waits])
     // One whose permission is there stays open, and is read only while the connection is alive.
     const [open] = await q(`select user_id "userId",client_id "clientId",session_id "sessionId",code_identifier code from mcp_proposal where id=$1`, [mine[5]])
-    const inServer = (code: string) => sh([NODE, "--input-type=module", "-e", `await import("./dist/server/server/mcp.js"); const { sweepProposals, proposalOutcome } = await import("./dist/server/server/proposals.js"); ${code}; process.exit(0)`],
-      { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" })
+    const inServer = (code: string, more = {}) => sh([NODE, "--input-type=module", "-e", `await import("./dist/server/server/mcp.js"); const { sweepProposals, proposalOutcome } = await import("./dist/server/server/proposals.js"); ${code}; process.exit(0)`],
+      { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", ...more })
     const read = (exp: string) => `await proposalOutcome({ ...${JSON.stringify(open)}, exp: ${exp} }, "${mine[5]}").then((o) => o.status, (e) => e.code)`
     expect(await inServer(`await sweepProposals(); console.log(${read("Date.now() / 1000 + 60")}, ${read("1")})`)).toBe("open not_connected")
     expect([(await newest(stuck))!.status, (await newest(finished))!.result, await newest(ancient), (await newest(waits))!.status]).toEqual(["unknown", null, undefined, "cancelled"])
     expect(await status(stuck)).toBe("unknown")
+    // Nor does a server that has MCP switched off end it, as during a rollout.
+    expect(await inServer(`await sweepProposals(); console.log("swept")`, { MCP_RESOURCE: "" })).toBe("swept")
+    expect((await newest(mine[5]!))!.status).toBe("open")
     await holds([bView])
     try { expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept") } finally { await holds([aView, aEdit, bView]) }
     expect((await newest(mine[5]!))!.status).toBe("cancelled") // its connection is still there

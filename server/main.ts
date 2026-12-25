@@ -877,7 +877,7 @@ const boot = Effect.promise(async () => {
   startOutboxWorker()
   startDetectionWorker()
   startElevationWorker()
-  // Always on, also with MCP switched off: what is still open then has to end too.
+  // Always on, also with MCP switched off: what is still open then has to run out too.
   const sweep = () => sweepProposals().catch((e) => console.warn(`mcp proposals: ${(e as Error).name}`)).finally(() => setTimeout(sweep, 60_000).unref())
   setTimeout(sweep, 1000).unref()
 })

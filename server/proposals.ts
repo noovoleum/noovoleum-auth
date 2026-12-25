@@ -7,6 +7,7 @@ import { writeAudit } from "./audit-write.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { boundedBody, stepUp, transaction } from "./engine.ts"
 import { mcpConnection, type McpToken } from "./guards.ts"
+import { MCP_RESOURCE } from "./mcp-resource.ts"
 import { derivedKey, origin } from "./keys.ts"
 import { appsOf } from "./mcp-apps.ts"
 
@@ -169,7 +170,8 @@ export async function sweepProposals() {
     if (p?.status === "running" && p.late) await end(c, p, "running", "unknown")
     else if (p?.status === "open") {
       if (p.expires_at.getTime() <= Date.now()) await end(c, p, "open", "expired")
-      else if (!(await stillAllowed(c, p)).length) await end(c, p, "open", "cancelled")
+      // A server with MCP switched off knows no connection, so it cannot tell: next to one that has it on, it would end them all.
+      else if (MCP_RESOURCE && !(await stillAllowed(c, p)).length) await end(c, p, "open", "cancelled")
     }
   }))
   await pool.query(`update mcp_proposal set result=null where result is not null and finished_at<clock_timestamp()-interval '15 minutes'`)
