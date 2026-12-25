@@ -108,7 +108,7 @@ Hermes supports Events by webhook only. No Tasks or Apps support was found in it
 
 1. **Accept Auth's token for its MCP address, and nothing else new.** ES256, header `typ` `at+jwt`, keys from `<issuer>/jwks`. `iss` is Auth's issuer. `aud` is one value, exactly the app's MCP address. `nv` is `"1"`. Refuse a token with `act`, `cnf` or `orgs_overflow`, or one that has expired. It lives 60 seconds, so do not cache a decision longer.
 2. **Know the person by `sub`.** The token has no name or email. An account the app already has is linked to that ID once, by an administrator, never by a matching address.
-3. **Allow only what `orgs` says.** Each entry has `id`, `scope` and `permissions`, with full names such as `warden-erp:ticket:view`. The list is already reduced to what the person granted. An app for one organization counts only that organization's entry. Rules the app has itself still apply on top.
+3. **Allow only what `orgs` says.** Each entry has `id`, `scope` and `permissions`, with full names such as `warden:tickets:view`. The list is already reduced to what the person granted. An app for one organization counts only that organization's entry. Rules the app has itself still apply on top.
 4. **Refuse that token everywhere but the MCP address**, or apply the same limits there.
 5. **Answer revision `2026-07-28`** over HTTPS on a public host name, without sessions, redirects or compression, within 30 seconds and 4 MB.
 6. **Mark every tool** with `readOnlyHint` and `destructiveHint`. A tool that is not read-only and does not say `destructiveHint: false` needs the person's approval each time.
