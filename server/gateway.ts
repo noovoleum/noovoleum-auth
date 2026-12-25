@@ -149,7 +149,11 @@ async function search(caller: GatewayCaller, query: string, only: string | undef
         const score = words.reduce((sum, w) => sum + parts.reduce((s, [part, weight]) => s + (part.toLowerCase().includes(w) ? weight : 0), 0), 0)
         if (score) found.push({ score, app: a.app, tool: t.name, description: t.description, read_only: t.hints.readOnlyHint === true })
       }
-    } catch (e) { did_not_answer.push({ app: a.app, error: refusal(e).code }) }
+    } catch (e) {
+      const known = refusal(e)
+      if (!recorded.has(known)) await caller.done(a.app, "list", null, known.code) // it waited for somebody else's request
+      did_not_answer.push({ app: a.app, error: known.code })
+    }
   }
   await Promise.all([ask(), ask()]) // two apps at a time
   const tools = found.sort((a, b) => b.score - a.score).slice(0, 20).map(({ score: _, ...t }) => t)
@@ -178,23 +182,29 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
 }
 
 async function outcome(caller: GatewayCaller, proposal: string) {
-  const { app: from, status, result } = await caller.outcome(proposal), r = result === null ? undefined : cleaned(from, JSON.parse(result))
+  const { app: from, status, result } = await caller.outcome(proposal), held = caller.apps.some((a) => a.app === from.app)
+  await caller.done(from.app, "list", null, held ? "ok" : "app_not_granted")
+  // Without access to the app any more, only how it ended.
+  const r = result === null || !held ? undefined : cleaned(from, JSON.parse(result))
   // Our own words first; the app's come below its label.
   return new McpSchema.CallToolResult({ ...r, isError: false, content: [text(JSON.stringify({ proposal, status })), ...r?.content ?? []] })
 }
 
-/** Rules P4 and P5: one approved call, checked before the list and again before it is sent. Throws when nobody can say whether it happened; until it is sent, it has not. */
+/** Rules P4 and P5: one approved call, checked before the list and again before it is sent. It has
+ *  places of its own, so the agent's calls cannot use them up. Throws when nobody can say whether it happened; until it is sent, it has not. */
 export async function runApproved(person: string, open: () => Promise<{ url: string; token: string }>, p: Parameters<Runner>[1]): ReturnType<Runner> {
   let sent = false
   try {
-    const list = await open(), now = usable(await limited(person, p.app, () => listTools(list, open))).find((t) => t.name === p.tool)
+    const list = await open(), now = usable(await limited(`${person} approved`, p.app, () => listTools(list, open))).find((t) => t.name === p.tool)
     if (!now || definitionOf(now) !== p.definition) return { status: "tool_changed", result: null }
     const to = await open()
     if (to.url !== list.url) return { status: "tool_changed", result: null }
-    const r = await limited(person, p.app, () => { sent = true; return callTool(to, p.tool, JSON.parse(p.args)) })
+    const r = await limited(`${person} approved`, p.app, () => { sent = true; return callTool(to, p.tool, JSON.parse(p.args)) })
     return { status: r.isError ? "failed" : "done", result: JSON.stringify(r) }
   } catch (e) {
-    if (!sent || ["app_refused", "app_error"].includes(refusal(e).code)) return { status: "failed", result: null }
+    const { code } = refusal(e)
+    if (!sent) return { status: "not_sent", result: null }
+    if (code === "app_refused" || code === "app_error") return { status: "failed", result: null }
     throw e
   }
 }

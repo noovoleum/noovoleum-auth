@@ -1,6 +1,6 @@
 // Destructive calls an agent asks for and its own person approves in the browser (contract/designs/mcp-gateway.md, Proposals).
 // `running` is committed before anything is sent and only one request can make that change, so a call runs at most once.
-import { createHash, createHmac, randomUUID } from "node:crypto"
+import { createHmac, randomUUID } from "node:crypto"
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto"
 import { ManifestError } from "./acl.ts"
 import { writeAudit } from "./audit-write.ts"
@@ -16,15 +16,16 @@ const key = () => derivedKey("mcp-proposals")
 const seal = (data: string) => symmetricEncrypt({ key: key(), data }), unseal = (data: string) => symmetricDecrypt({ key: key(), data })
 const PER_CONNECTION = 5, PER_PERSON = 10
 
-type Status = "open" | "running" | "done" | "failed" | "unknown" | "tool_changed" | "denied" | "expired" | "cancelled"
+type Status = "open" | "running" | "done" | "failed" | "unknown" | "not_sent" | "tool_changed" | "denied" | "expired" | "cancelled"
 type Row = {
   id: string; user_id: string; connection_id: string; code_identifier: string; session_id: string; client_id: string; client_name: string | null
   app: string; app_name: string; tool: string; title: string; definition: string; digest: string; arguments: string | null; result: string | null
   status: Status; created_at: Date; expires_at: Date; finished_at: Date | null
 }
-/** What a person says yes to. The end time is in it, so nothing about a stored proposal can move after it was shown. */
+/** What a person says yes to. The end time is in it, so nothing about a stored proposal can move after it was shown. Keyed, like the
+ *  call's own hash: it outlives the arguments, which can be short enough to guess from a plain one. */
 const digestOf = (p: Pick<Row, "id" | "user_id" | "connection_id" | "code_identifier" | "client_id" | "app" | "tool" | "definition">, args: string, expires: Date) =>
-  createHash("sha256").update(JSON.stringify([p.id, p.user_id, p.connection_id, p.code_identifier, p.client_id, p.app, p.tool, p.definition, args, expires.toISOString()])).digest("hex")
+  createHmac("sha256", key()).update(JSON.stringify([p.id, p.user_id, p.connection_id, p.code_identifier, p.client_id, p.app, p.tool, p.definition, args, expires.toISOString()])).digest("hex")
 
 const as = (p: Pick<Row, "client_id" | "client_name" | "tool">) => ({ mcp: { client: p.client_id, name: p.client_name, tool: p.tool } })
 const record = (c: Reader, p: Pick<Row, "user_id" | "app" | "tool" | "client_id" | "client_name">, event: "proposed" | "approved" | "denied" | "expired" | "cancelled" | "outcome", status?: Status) =>
@@ -46,7 +47,7 @@ async function stillAllowed(c: Reader, p: Row): Promise<string[]> {
   return live?.kind === "app" && (await appsOf(c, live.permissions)).some((a) => a.app === p.app) ? live.permissions.filter((x) => x.startsWith(`${p.app}:`)) : []
 }
 /** Good for a minute, and only inside Auth: it stands for the connection, and is never signed or sent. */
-const tokenOf = (p: Row): McpToken => ({ userId: p.user_id, clientId: p.client_id, sessionId: p.session_id, exp: Math.floor(Date.now() / 1000) + 60 })
+const tokenOf = (p: Row): McpToken => ({ userId: p.user_id, clientId: p.client_id, sessionId: p.session_id, exp: Math.floor(Date.now() / 1000) + 60, code: p.code_identifier })
 
 /** Rule P1, for the agent: the open proposal for exactly this call, or a new one. */
 export async function propose(token: McpToken, call: { app: string; tool: string; title: string; definition: string; args: string }) {
@@ -61,6 +62,8 @@ export async function propose(token: McpToken, call: { app: string; tool: string
     const { rows: [open] } = await c.query<Row>(`select * from mcp_proposal where connection_id=$1 and call_hash=$2 and status='open'`, [m!.id, hash])
     if (open && open.expires_at.getTime() > Date.now()) return open
     if (open) await end(c, open, "open", "expired")
+    // A no counts for a while, so that asking again and again does not wear the person down.
+    if ((await c.query(`select 1 from mcp_proposal where connection_id=$1 and call_hash=$2 and status='denied' and finished_at>clock_timestamp()-interval '15 minutes'`, [m!.id, hash])).rowCount) return refuse(409, "denied_recently")
     const { rows: [n] } = await c.query<{ mine: number; all: number }>(`select count(*) filter (where connection_id=$2)::int mine,count(*)::int "all" from mcp_proposal
       where user_id=$1 and status='open' and expires_at>clock_timestamp()`, [token.userId, m!.id])
     if (n!.mine >= PER_CONNECTION || n!.all >= PER_PERSON) return refuse(429, "too_many_proposals")
@@ -97,9 +100,10 @@ export async function proposalBinding(s: Session, id: unknown, digest: unknown) 
   return `${id}:${digest}`
 }
 
-/** GET /v1/mcp/proposals: this person's own, 30 days. Arguments while it can still be decided, and when its outcome is unknown. */
+/** GET /v1/mcp/proposals: this person's own, 30 days. At most 200, but never without one that waits or whose outcome is unknown. Arguments while it can still be decided, and when its outcome is unknown. */
 export const listProposals = async (s: Session) => {
-  const { rows } = await pool.query<Row>(`select * from mcp_proposal where user_id=$1 and created_at>now()-interval '30 days' order by created_at desc,id limit 200`, [s.user.id])
+  const { rows } = await pool.query<Row>(`select * from (select * from mcp_proposal where user_id=$1 and created_at>now()-interval '30 days'
+    order by status in ('open','running','unknown') desc,created_at desc,id limit 200) p order by created_at desc,id`, [s.user.id])
   return Response.json(await Promise.all(rows.map(async (p) => {
     const status = p.status === "open" && p.expires_at.getTime() <= Date.now() ? "expired" : p.status
     return { id: p.id, app: p.app, app_name: p.app_name, tool: p.tool, title: p.title, agent: p.client_name, status, created_at: p.created_at, expires_at: p.expires_at, finished_at: p.finished_at,
@@ -108,7 +112,7 @@ export const listProposals = async (s: Session) => {
 }
 
 /** Sends one approved call. Answers "tool_changed" without sending anything when the app's tool is no longer the one shown. */
-export type Runner = (token: McpToken, p: { app: string; tool: string; definition: string; args: string }) => Promise<{ status: "done" | "failed" | "tool_changed"; result: string | null }>
+export type Runner = (token: McpToken, p: { app: string; tool: string; definition: string; args: string }) => Promise<{ status: "done" | "failed" | "not_sent" | "tool_changed"; result: string | null }>
 
 /** POST /v1/mcp/proposals/:id, {decision, digest} and for a yes {method, code}. */
 export async function decideProposal(s: Session, r: Request, id: string, run: Runner) {

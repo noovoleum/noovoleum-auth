@@ -19,6 +19,7 @@ const ENDED: Record<Exclude<Status, "open">, { label: string; tone: string; note
   done: { label: "Done", tone: "text-tone-success" },
   failed: { label: "Failed", tone: "text-tone-error", note: (app) => `${app} refused it or reported an error.` },
   unknown: { label: "Outcome unknown", tone: "text-tone-warning", note: (app) => `${app} didn’t answer. It may have happened: check in ${app} before you ask again.` },
+  not_sent: { label: "Not sent", tone: "text-tone-warning", note: (app) => `Nothing was sent: ${app} could not be reached, or the agent lost its access.` },
   tool_changed: { label: "Not sent", tone: "text-tone-warning", note: (app) => `${app} changed this action after it was proposed, so nothing was sent.` },
   denied: { label: "Denied", tone: "text-muted-foreground" },
   expired: { label: "Expired", tone: "text-muted-foreground" },
@@ -26,10 +27,11 @@ const ENDED: Record<Exclude<Status, "open">, { label: string; tone: string; note
 }
 const left = (p: Proposal) => `${Math.max(1, Math.ceil((Date.parse(p.expires_at) - Date.now()) / 60_000))} min left`
 const stateOf = (p: Proposal) => p.status !== "open" ? ENDED[p.status] : Date.parse(p.expires_at) > Date.now() ? { label: left(p), tone: "text-tone-warning" } : ENDED.expired
+const appOf = (p: Proposal) => plain(p.app_name)
 const agentOf = (p: Proposal) => plain(p.agent ?? "An agent")
 const time = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
-/** Characters that hide, or that turn the reading direction around, by their number. */
-export const plain = (s: string) => s.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (c) => c === "\n" || c === "\t" ? c : `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟩`)
+/** Characters that hide, that look like a plain space, or that turn the reading direction around, by their number. */
+export const plain = (s: string) => s.replace(/(?! )[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]/gu, (c) => c === "\n" || c === "\t" ? c : `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟩`)
 
 function Items({ title, items, selected }: { title: string; items: Proposal[]; selected?: string }) {
   return <section aria-label={title}>
@@ -40,7 +42,7 @@ function Items({ title, items, selected }: { title: string; items: Proposal[]; s
         <Link to="/approvals" search={{ id: p.id }}
           className={cn("block border-l-[3px] border-transparent px-3.5 py-2.5 text-sm outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset", p.id === selected && "md:border-primary md:bg-muted")}>
           <span className="flex justify-between gap-3"><span className="min-w-0 font-medium [overflow-wrap:anywhere]">{plain(p.title)}</span><span className={cn("shrink-0 text-xs leading-5 font-semibold", tone)}>{label}</span></span>
-          <span className="flex justify-between gap-3 text-[13px] text-muted-foreground"><span className="min-w-0 [overflow-wrap:anywhere]">{p.app_name} · {agentOf(p)}</span>
+          <span className="flex justify-between gap-3 text-[13px] text-muted-foreground"><span className="min-w-0 [overflow-wrap:anywhere]">{appOf(p)} · {agentOf(p)}</span>
             {/* The waiting ones have their minutes left; the others would often read the same without it. */}
             {!waiting([p]).length && <time dateTime={p.created_at} className="shrink-0 tabular-nums">{time.format(new Date(p.created_at))}</time>}</span>
         </Link>
@@ -49,13 +51,19 @@ function Items({ title, items, selected }: { title: string; items: Proposal[]; s
   </section>
 }
 
+/** A text as it is, in quotes when it could be taken for another kind of value: "false" is not false. */
+const written = (v: unknown) => {
+  if (typeof v !== "string") return JSON.stringify(v, null, 2)
+  try { JSON.parse(v) } catch { if (v && v === v.trim()) return v }
+  return JSON.stringify(v)
+}
 function Arguments({ value }: { value: string }) {
   const rows = Object.entries(JSON.parse(value) as Record<string, unknown>)
   if (!rows.length) return <p className="text-sm text-muted-foreground">Sent without any details.</p>
   return <dl className="overflow-hidden rounded-lg border text-[13px]">
     {rows.map(([k, v]) => <div key={k} className="grid border-t first:border-t-0 sm:grid-cols-[10rem_minmax(0,1fr)]">
       <dt className="bg-muted/60 px-3 py-2 text-muted-foreground [overflow-wrap:anywhere]">{plain(k)}</dt>
-      <dd className="px-3 py-2 font-mono whitespace-pre-wrap [overflow-wrap:anywhere]">{plain(typeof v === "string" ? v : JSON.stringify(v, null, 2))}</dd>
+      <dd className="px-3 py-2 font-mono whitespace-pre-wrap [overflow-wrap:anywhere]">{plain(written(v))}</dd>
     </div>)}
   </dl>
 }
@@ -65,7 +73,7 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
   const [confirming, setConfirming] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0)
   const open = p.status === "open" && Date.parse(p.expires_at) > Date.now(), state = stateOf(p)
   const names = [idUnlessSame(p.app, p.app_name), p.title !== p.tool && plain(p.tool)].filter(Boolean).join(" · ")
-  const note = p.status === "open" ? undefined : ENDED[p.status].note?.(p.app_name)
+  const note = p.status === "open" ? undefined : ENDED[p.status].note?.(appOf(p))
   const decide = async (body: { decision: "deny" } | ({ decision: "approve" } & Proof)) => {
     if (busy) return
     setBusy(true); setError("")
@@ -79,7 +87,7 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
     <header>
       <div className="flex items-start justify-between gap-3"><h2 id="proposal" className="min-w-0 text-lg leading-tight font-semibold [overflow-wrap:anywhere]">{plain(p.title)}</h2>
         <span role="status" className={cn("shrink-0 text-xs leading-6 font-semibold", state.tone)}>{state.label}</span></div>
-      <p className="mt-1 text-[13px] text-muted-foreground">{open ? `${agentOf(p)} asks to do this in ${p.app_name}, as you.` : `${agentOf(p)} asked to do this in ${p.app_name}, as you.`}
+      <p className="mt-1 text-[13px] text-muted-foreground">{open ? `${agentOf(p)} asks to do this in ${appOf(p)}, as you.` : `${agentOf(p)} asked to do this in ${appOf(p)}, as you.`}
         {names && <span className="block font-mono text-xs">{names}</span>}</p>
     </header>
     {note && <p className={cn("rounded-lg border px-3 py-2.5 text-sm", state.tone === "text-tone-warning" && "border-tone-warning/45 bg-tone-warning/10")}>{note}</p>}

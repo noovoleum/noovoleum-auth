@@ -262,14 +262,27 @@ check("an approved call: sent once if the tool is still the one shown, and unkno
   for (const [want, app] of cases) { const before = sent(); reply = app; assert.deepEqual([await run(), sent() - before], [want, 1]) }
   assert.deepEqual(seen.approved!.at(-1)!.message.params.arguments, { id: 7 })
   const before = sent()
-  assert.equal(await run(async () => { throw new ManifestError(403, "app_not_granted") }), "failed")
+  assert.equal(await run(async () => { throw new ManifestError(403, "app_not_granted") }), "not_sent")
   let checks = 0 // the second check, between the list and the call
-  assert.equal(await run(async () => { if (++checks === 2) throw new ManifestError(403, "app_not_granted"); return to("approved") }), "failed")
+  assert.equal(await run(async () => { if (++checks === 2) throw new ManifestError(403, "app_not_granted"); return to("approved") }), "not_sent")
   checks = 0 // the app moved after its tool was compared
   assert.equal(await run(async () => to(++checks === 2 ? "wire" : "approved")), "tool_changed")
   description = "Deletes every ticket"
   assert.equal(await run(), "tool_changed")
   assert.equal(sent(), before)
+})
+
+check("an approved call has places of its own: the agent's calls cannot use them up", async () => {
+  const h = held()
+  apps.crowded = (m, res, s) => m.method === "tools/call" && m.params.name === "remove" ? send(res, answer(m, ok)) : m.method === "tools/list" ? plain([...one, { name: "remove", inputSchema: schema }])(m, res, s) : h.app(m, res, s)
+  let kept: Parameters<GatewayCaller["propose"]>[0] | undefined
+  const p = person(["crowded"], { person: "same", propose: async (c) => { kept = c; return { status: "waiting_for_approval" } } })
+  await p.call("crowded", "remove")
+  const two = [p.call("crowded"), p.call("crowded")]
+  await until(() => h.waiting.length === 2)
+  assert.deepEqual([await p.call("crowded"), (await runApproved("same", async () => to("crowded"), kept!)).status], ["busy", "done"])
+  h.release()
+  assert.deepEqual(await Promise.all(two), ["ok", "ok"])
 })
 
 check("tools for pages, with parameter headers, a bad name or a name used twice are left out everywhere", async () => {
@@ -384,6 +397,9 @@ check("two requests that wait for the same list each leave a record of its failu
   const p = person(["both"])
   assert.deepEqual(await Promise.all([p.describe("both", "show"), p.describe("both", "show")]), [{ error: "app_response_invalid" }, { error: "app_response_invalid" }])
   assert.deepEqual([asked("both", "tools/list"), p.log], [1, ["open both list null", "done both list null app_response_invalid", "done both list show app_response_invalid"]])
+  p.log.length = 0
+  await Promise.all([p.search("show"), p.search("show")])
+  assert.deepEqual(p.log, ["open both list null", "done both list null app_response_invalid", "done both list null app_response_invalid"])
 })
 
 check("at most 500 lists and 32 MB are kept, the oldest goes first", async () => {

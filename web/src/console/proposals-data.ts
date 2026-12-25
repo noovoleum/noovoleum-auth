@@ -2,7 +2,7 @@
 import { queryOptions } from "@tanstack/react-query"
 import { ApiError, json } from "./directory-data"
 
-export type ProposalStatus = "open" | "running" | "done" | "failed" | "unknown" | "tool_changed" | "denied" | "expired" | "cancelled"
+export type ProposalStatus = "open" | "running" | "done" | "failed" | "unknown" | "not_sent" | "tool_changed" | "denied" | "expired" | "cancelled"
 export type Proposal = { id: string; app: string; app_name: string; tool: string; title: string; agent: string | null; status: ProposalStatus
   created_at: string; expires_at: string; finished_at: string | null; digest?: string; arguments?: string }
 

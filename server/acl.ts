@@ -141,7 +141,7 @@ export async function migrate(backfillAudit = false) {
       connection_id text not null, code_identifier text not null, session_id text not null, client_id text not null, client_name text,
       app text not null, app_name text not null, tool text not null, title text not null, definition text not null, call_hash text not null, digest text not null,
       arguments text, result text, created_at timestamptz not null default clock_timestamp(), expires_at timestamptz not null, decided_at timestamptz, finished_at timestamptz,
-      status text not null default 'open' check (status in ('open','running','done','failed','unknown','tool_changed','denied','expired','cancelled')),
+      status text not null default 'open' check (status in ('open','running','done','failed','unknown','not_sent','tool_changed','denied','expired','cancelled')),
       check (status in ('open','running','unknown') or arguments is null));
     create unique index if not exists mcp_proposal_open_call on mcp_proposal (connection_id, call_hash) where status='open';
     create index if not exists mcp_proposal_person on mcp_proposal (user_id, created_at desc);

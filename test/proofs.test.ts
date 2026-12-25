@@ -17255,8 +17255,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const r = await req(host, "/api/auth/oauth2/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: client, resource: RES, ...body }) })
     return { status: r.status, body: await r.json() as Record<string, any> }
   }
-  const connect = async (permissions: string[]) => {
-    const o = await offer(), c = await confirm(o.query, permissions, await steps.next())
+  const connect = async (permissions: string[], proof: () => Promise<object> = () => steps.next()) => {
+    const o = await offer(), c = await confirm(o.query, permissions, await proof())
     expect([c.status, await c.text()]).toEqual([200, JSON.stringify({ ok: true })])
     const allowed = await req(host, "/api/auth/oauth2/consent", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN, accept: "application/json" }, body: JSON.stringify({ accept: true, oauth_query: o.query }) })
     const t = await post({ grant_type: "authorization_code", code: new URL((await allowed.json()).url).searchParams.get("code")!, redirect_uri: REDIRECT, code_verifier: o.verifier })
@@ -17277,7 +17277,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     return r.isError ? { status, error: JSON.parse(r.content[0].text).error } : { status, label: r.content[0].text as string, text: r.content[1]?.text as string }
   }
   const call = (token: string, app: string, tool: string, args: object = {}) => use(token, "call", { app, tool, arguments: args })
-  const fresh = () => q(`delete from verification where identifier like 'noov:mcp:%' or identifier like 'noov:step-up-attempt:%'`)
+  const fresh = () => q(`delete from verification where identifier like 'noov:mcp:%' or identifier like 'noov:step-up-attempt:%' or identifier like 'noov:step-up-challenge:%'`)
   const holds = (permissions: string[]) => qa(`update acl_template set permissions=$3 where org_id=$1 and id=$2`, [pin, TEMPLATE, JSON.stringify(permissions)])
 
   beforeAll(async () => {
@@ -17578,7 +17578,76 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(deleted().length).toBe(1)
     // A permission lost after the yes, while the app's list is on its way, still stops the call.
     await fresh(); onList = () => holds([aView, bView])
-    try { expect(await approve(two, await withPasskey(key, two, await digestOf(two)))).toEqual([200, "failed"]) } finally { onList = async () => {}; await holds([aView, aEdit, bView]) }
+    try { expect(await approve(two, await withPasskey(key, two, await digestOf(two)))).toEqual([200, "not_sent"]) } finally { onList = async () => {}; await holds([aView, aEdit, bView]) }
     expect(deleted().length).toBe(1)
   }), 120_000)
+
+  const newest = async (id: string) => (await q<{ status: string; arguments: string | null; result: string | null }>(`select status,arguments,result from mcp_proposal where id=$1`, [id]))[0]
+  test("a yes counts once, for this proposal and this connection, and not after its time", () => at(async () => {
+    await fresh(); seen = []
+    const key = await softPasskey(me), t = (await connect([aEdit, bView])).access_token
+    const make = async (n: number) => (await ask(t, { n })).proposal
+    const [once, late, no, cut, moved] = [await make(1), await make(2), await make(3), await make(4), await make(5)]
+    // Two different good confirmations at the same moment.
+    const both = await Promise.all([approve(once, await withPasskey(key, once, await digestOf(once))), approve(once, await steps.next())])
+    expect([both.filter((b) => b[0] === 200), deleted().map((s) => s.args)]).toEqual([[[200, "done"]], [{ n: 1 }]])
+    // The digest is not a plain hash of what is in the row: short arguments could be guessed from one.
+    const [row] = await q<Record<string, any>>(`select * from mcp_proposal where id=$1`, [once])
+    expect(row!.digest).not.toBe(createHash("sha256").update(JSON.stringify([row!.id, row!.user_id, row!.connection_id, row!.code_identifier, row!.client_id, row!.app, row!.tool, row!.definition, '{"n":1}', row!.expires_at.toISOString()])).digest("hex"))
+    // Without access to the app, the agent still learns how it ended, but not what the app said.
+    await holds([bView])
+    try { expect(await outcomeOf(t, once)).toEqual([JSON.stringify({ proposal: once, status: "done" })]) } finally { await holds([aView, aEdit, bView]) }
+
+    const old = await digestOf(late)
+    await qa(`update mcp_proposal set expires_at=clock_timestamp()-interval '1 second' where id=$1`, [late])
+    expect(await decide(late, { decision: "approve", digest: old, ...await steps.peek() })).toEqual([409, "proposal_closed"])
+    expect(await decide(no, { decision: "deny", digest: await digestOf(no) })).toEqual([200, "denied"])
+    expect((await call(t, A, "ticket_delete", { n: 3 })).error).toBe("denied_recently")
+    // The answer for a proposal is no yes to anything else.
+    await fresh()
+    expect((await confirm((await offer()).query, [aView], await withPasskey(key, cut, await digestOf(cut)))).status).toBe(403)
+
+    // The agent is connected anew while the app is still answering: that is another connection.
+    let anew = ""
+    const passkey = async () => ({ method: "passkey", code: key.answer((await (await req(host, "/v1/step-up/passkey", { method: "POST", jar, headers: { origin: ORIGIN } })).json() as { challenge: string }).challenge) })
+    onList = async () => { onList = async () => {}; anew = (await connect([aEdit, bView], passkey)).access_token }
+    try { expect(await approve(moved, await withPasskey(key, moved, await digestOf(moved)))).toEqual([200, "not_sent"]) } finally { onList = async () => {} }
+    expect((await call(anew, A, "ticket_close")).text).toContain("ticket_close ran") // it works, so only being another one stopped the call
+    expect(await approve(cut, await steps.peek())).toEqual([409, "proposal_cancelled"]) // and so for one that was still open
+    expect([await status(cut), deleted().length]).toEqual(["cancelled", 1])
+  }), 180_000)
+
+  test("one person has at most ten waiting, a second connection learns nothing, and the sweep ends what is over", () => at(async () => {
+    await fresh(); seen = []
+    const t = (await connect([aEdit, bView])).access_token, first = jar
+    const mine: string[] = []
+    for (const n of [1, 2, 3, 4, 5]) mine.push((await ask(t, { n })).proposal)
+    let other = ""
+    try {
+      jar = await signIn(host, email)
+      other = (await connect([aEdit, bView])).access_token
+      expect(JSON.parse((await outcomeOf(other, mine[0]!))[0]!)).toEqual({ error: "not_found" })
+      await fresh()
+      for (const n of [1, 2, 3, 4]) mine.push((await ask(other, { n })).proposal)
+      const tenth = (await ask(other, { n: 5 })).proposal
+      await decide(mine[8]!, { decision: "deny", digest: await digestOf(mine[8]!) }) // four of its own, nine in all
+      mine.push(tenth, (await ask(other, { n: 6 })).proposal)
+      await qa(`update mcp_proposal set connection_id=m.id,code_identifier=m.code_identifier,session_id=m.session_id from mcp_connection m,mcp_proposal o where o.id=$1 and m.id=o.connection_id and mcp_proposal.id=$2`, [mine[0], tenth])
+      expect((await call(other, A, "ticket_delete", { n: 7 })).error).toBe("too_many_proposals") // four of its own, ten in all
+    } finally { jar = first }
+
+    const [stuck, finished, ancient, waits] = mine as [string, string, string, string]
+    await qa(`update mcp_proposal set status='running',decided_at=clock_timestamp()-interval '3 minutes' where id=$1`, [stuck])
+    await qa(`update mcp_proposal set status='done',arguments=null,result='sealed',finished_at=clock_timestamp()-interval '16 minutes' where id=$1`, [finished])
+    await qa(`update mcp_proposal set status='denied',arguments=null,finished_at=now(),created_at=now()-interval '31 days' where id=$1`, [ancient])
+    // An unknown outcome stays on the page, however many proposals came after it.
+    await qa(`insert into mcp_proposal select (jsonb_populate_record(p,jsonb_build_object('id',p.id||n,'created_at',clock_timestamp()+interval '1 minute'))).* from mcp_proposal p,generate_series(1,200) n where p.id=$1`, [mine[8]])
+    await qa(`delete from mcp_connection where id=(select connection_id from mcp_proposal where id=$1)`, [waits])
+    const sweep = `await import("./dist/server/server/mcp.js"); const { sweepProposals } = await import("./dist/server/server/proposals.js"); await sweepProposals(); console.log("swept"); process.exit(0)`
+    expect(await sh([NODE, "--input-type=module", "-e", sweep], { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" })).toBe("swept")
+    expect([(await newest(stuck))!.status, (await newest(finished))!.result, await newest(ancient), (await newest(waits))!.status]).toEqual(["unknown", null, undefined, "cancelled"])
+    expect(await status(stuck)).toBe("unknown")
+    expect(deleted()).toEqual([])
+    await qa(`delete from mcp_proposal where user_id=$1`, [me])
+  }), 180_000)
 })
