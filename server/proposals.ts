@@ -42,7 +42,7 @@ async function end(c: Reader, p: Row, from: "open" | "running", status: Status, 
  *  what the call would carry in that app, granted and still held; nothing when it may not be sent. */
 async function stillAllowed(c: Reader, p: Row): Promise<string[]> {
   const { rows: [m] } = await c.query(`select 1 from mcp_connection where id=$1 and code_identifier=$2 and user_id=$3`, [p.connection_id, p.code_identifier, p.user_id])
-  const live = m && await mcpConnection(c, tokenOf(p))
+  const live = m ? await mcpConnection(c, tokenOf(p)) : null
   return live?.kind === "app" && (await appsOf(c, live.permissions)).some((a) => a.app === p.app) ? live.permissions.filter((x) => x.startsWith(`${p.app}:`)) : []
 }
 /** Good for a minute, and only inside Auth: it stands for the connection, and is never signed or sent. */

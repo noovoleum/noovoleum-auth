@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto"
 import { McpSchema } from "effect/ai"
 import { z } from "zod"
-import { callTool, listTools, type AppResult } from "./app-client.ts"
+import { callTool, listTools, moved, type AppResult } from "./app-client.ts"
 import { ManifestError } from "./manifest-error.ts"
 import type { Runner } from "./proposals.ts"
 
@@ -16,8 +16,8 @@ export type GatewayCaller = {
   /** Rule 6. Called immediately before every request to an app, also a list. Checks the live connection, the grant and the rate,
    *  and returns the address with a fresh token. Throws ManifestError(status, code). */
   open(app: string, kind: Kind, tool: string | null): Promise<{ url: string; token: string }>
-  /** Rule 11. Called once for every open() that succeeded or threw, and once for a request refused before any open(): "ok" or a
-   *  fixed code. `app` is null when the input did not even name one. */
+  /** Rule 11. Called once for every list and call, however it ended and also when a list took several open(), one for each page;
+   *  and once for a request refused before any open(): "ok" or a fixed code. `app` is null when the input did not even name one. */
   done(app: string | null, kind: Kind, tool: string | null, outcome: string): Promise<void>
   /** Rule 9. Keeps a destructive call for the person to decide, and answers what the agent is told. */
   propose(call: { app: string; tool: string; title: string; definition: string; args: string }): Promise<Record<string, string>>
@@ -81,22 +81,27 @@ const harmless = ({ hints }: Listed) => hints.destructiveHint !== true && (hints
 const definitionOf = (t: Listed) => createHash("sha256").update(JSON.stringify([t.name, t.title, t.description, t.schema, t.hints.readOnlyHint, t.hints.destructiveHint])).digest("hex")
 
 const LIST_MS = 30_000, LISTS = 500, LIST_BYTES = 32 * 1024 * 1024
-const lists = new Map<string, { at: number; bytes: number; tools: Listed[] }>(), loading = new Map<string, Promise<Listed[]>>()
+/** With the address it came from: what one says about its tools does not count for another. */
+type List = { url: string; tools: Listed[] }
+const lists = new Map<string, List & { at: number; bytes: number }>(), loading = new Map<string, Promise<List>>()
 let listBytes = 0
+const keyOf = (caller: GatewayCaller, app: string) => `${app} ${caller.cacheKey}`
 const drop = (key: string) => { listBytes -= lists.get(key)?.bytes ?? 0; lists.delete(key) }
 
 /** One app's tools as this caller sees them, at most 30 seconds old. The app is asked only when there is no such list and nobody is
  *  fetching it; that is not stopped when its caller goes away, because others may be waiting for it. */
-async function listed(caller: GatewayCaller, app: string): Promise<Listed[]> {
-  const key = `${app} ${caller.cacheKey}`, at = Date.now(), kept = lists.get(key)
-  if (kept && at - kept.at < LIST_MS) return kept.tools
-  const fetching = loading.get(key) ?? opened(caller, app, "list", null, (to) => limited(caller.person, app, () => listTools(to))).then((raw) => {
+async function listed(caller: GatewayCaller, app: string): Promise<List> {
+  const key = keyOf(caller, app), at = Date.now(), kept = lists.get(key), shared = loading.get(key)
+  if (kept && at - kept.at < LIST_MS) return kept
+  // A refusal of its own for everyone who waited: each request leaves its own record.
+  if (shared) return shared.catch((e) => { const { status, code } = refusal(e); throw new ManifestError(status, code) })
+  const fetching = opened(caller, app, "list", null, async (to) => ({ url: to.url, raw: await limited(caller.person, app, () => listTools(to, () => caller.open(app, "list", null))) })).then(({ url, raw }) => {
     const tools = usable(raw), bytes = Buffer.byteLength(JSON.stringify(tools))
     drop(key)
-    lists.set(key, { at, bytes, tools })
+    lists.set(key, { at, bytes, url, tools })
     listBytes += bytes
     for (const oldest of lists.keys()) if (lists.size > LISTS || listBytes > LIST_BYTES) drop(oldest); else break
-    return tools
+    return { url, tools }
   }).finally(() => loading.delete(key))
   loading.set(key, fetching)
   return fetching
@@ -138,7 +143,7 @@ async function search(caller: GatewayCaller, query: string, only: string | undef
   const found: { score: number; app: string; tool: string; description: string; read_only: boolean }[] = [], did_not_answer: { app: string; error: string }[] = []
   const ask = async () => {
     for (let a; !signal?.aborted && (a = waiting.shift());) try {
-      for (const t of await listed(caller, a.app)) {
+      for (const t of (await listed(caller, a.app)).tools) {
         const parts: [string, number][] = [[`${a.app} ${a.name} ${t.name}`, 4], [t.title, 2], [t.description, 1]]
         const score = words.reduce((sum, w) => sum + parts.reduce((s, [part, weight]) => s + (part.toLowerCase().includes(w) ? weight : 0), 0), 0)
         if (score) found.push({ score, app: a.app, tool: t.name, description: t.description, read_only: t.hints.readOnlyHint === true })
@@ -151,7 +156,7 @@ async function search(caller: GatewayCaller, query: string, only: string | undef
 }
 
 async function describe(caller: GatewayCaller, name: string, toolName: string) {
-  const from = appOf(caller, name), t = toolIn(await listed(caller, name), toolName)
+  const from = appOf(caller, name), t = toolIn((await listed(caller, name)).tools, toolName)
   return labelled([from], { app: name, tool: t.name, title: t.title, description: t.description, input_schema: JSON.parse(t.schema), hints: t.hints, needs_approval: !harmless(t) })
 }
 
@@ -159,13 +164,16 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
   const from = appOf(caller, name)
   if (Buffer.byteLength(JSON.stringify(args)) > 64 * 1024) return refuse(413, "arguments_too_large")
   // The list first, with its own gate: fetching it can take 30 seconds, and the call's check must be the last thing before it.
-  const t = toolIn(await listed(caller, name), toolName)
+  const list = await listed(caller, name), t = toolIn(list.tools, toolName)
   if (!harmless(t)) {
     const answer = await caller.propose({ app: name, tool: toolName, title: t.title, definition: definitionOf(t), args: JSON.stringify(args) })
     await caller.done(name, "call", toolName, "needs_approval")
     return new McpSchema.CallToolResult({ content: [text(JSON.stringify(answer))] })
   }
-  return opened(caller, name, "call", toolName, async (to) => cleaned(from, await limited(caller.person, name, () => callTool(to, toolName, args, signal))))
+  return opened(caller, name, "call", toolName, async (to) => {
+    if (to.url !== list.url) { drop(keyOf(caller, name)); throw moved() }
+    return cleaned(from, await limited(caller.person, name, () => callTool(to, toolName, args, signal)))
+  })
 }
 
 async function outcome(caller: GatewayCaller, proposal: string) {
@@ -178,9 +186,11 @@ async function outcome(caller: GatewayCaller, proposal: string) {
 export async function runApproved(person: string, open: () => Promise<{ url: string; token: string }>, p: Parameters<Runner>[1]): ReturnType<Runner> {
   let sent = false
   try {
-    const list = await open(), now = usable(await limited(person, p.app, () => listTools(list))).find((t) => t.name === p.tool)
+    const list = await open(), now = usable(await limited(person, p.app, () => listTools(list, open))).find((t) => t.name === p.tool)
     if (!now || definitionOf(now) !== p.definition) return { status: "tool_changed", result: null }
-    const to = await open(), r = await limited(person, p.app, () => { sent = true; return callTool(to, p.tool, JSON.parse(p.args)) })
+    const to = await open()
+    if (to.url !== list.url) return { status: "tool_changed", result: null }
+    const r = await limited(person, p.app, () => { sent = true; return callTool(to, p.tool, JSON.parse(p.args)) })
     return { status: r.isError ? "failed" : "done", result: JSON.stringify(r) }
   } catch (e) {
     if (!sent || ["app_refused", "app_error"].includes(refusal(e).code)) return { status: "failed", result: null }

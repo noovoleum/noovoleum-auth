@@ -200,7 +200,7 @@ export async function verifyMcpToken(token: string) {
   } catch { return null }
 }
 export type McpToken = NonNullable<Awaited<ReturnType<typeof verifyMcpToken>>>
-/** Whether connection `m` still has a refresh token that works. Without one it is over for good: its code is spent. */
+/** Whether connection `m` still has a refresh token that works. Without one it is over for good, unless its code is still to be exchanged. */
 export const mcpSignedIn = `exists (select 1 from "oauthRefreshToken" t where t."authorizationCodeId"=m.code_identifier and t."userId"=m.user_id and t."sessionId"=m.session_id
         and t."clientId"=m.client_id and t.revoked is null and (t."expiresAt" is null or t."expiresAt">clock_timestamp()))`
 /** Rule 7, live state, read in the caller's transaction after the ACL lock: null when anything ended the connection.

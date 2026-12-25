@@ -16781,6 +16781,17 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect([bare.status, bare.headers.get("www-authenticate")]).toEqual([401, expect.stringContaining(`resource_metadata="https://${MCP_HOST}/.well-known/oauth-protected-resource/mcp"`)])
   }))
 
+  test("an admin client that already exists is refused while the admin tools are off", () => at(async () => {
+    expect((await offer()).url.pathname).toBe("/consent") // this person may connect it while they are on
+    const off = await bootServer({ MCP_ADMIN_TOOLS: "" })
+    try {
+      await waitHealthy(off.url, "server without the admin tools", off.child)
+      reqBase = off.url
+      const { url } = await offer()
+      expect([url.searchParams.get("error"), url.searchParams.get("error_description")]).toEqual(["access_denied", "no_app_access"])
+    } finally { reqBase = base; await stopServer(off.child) }
+  }), 60_000)
+
   test("no code without a confirmation for this exact request", () => at(async () => {
     const refusedBy = async (o: Offer, body = {}, who = jar) => { const u = await allow(o, who, body); return [u.searchParams.get("error"), u.searchParams.get("code"), await noCode()] }
     expect(await refusedBy(await offer())).toEqual(["access_denied", null, 0]) // Allow alone
@@ -17049,6 +17060,15 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     // Devices lists what is still connected, not every row.
     const listed = async () => (await (await req(host, "/v1/mcp/connections", { jar })).json() as unknown[]).length
     expect([await listed(), (await q(`select 1 from mcp_connection where user_id=$1`, [me])).length]).toEqual([1, 2])
+    await fresh()
+    // One that is approved but has not exchanged its code can be seen and ended.
+    const early = await offer({}, second)
+    expect((await confirm(early, await steps.next(), second)).status).toBe(200)
+    const code = (await allow(early, second)).searchParams.get("code")!
+    const [newest, ...others] = await (await req(host, "/v1/mcp/connections", { jar })).json() as { id: string }[]
+    expect(others.length).toBe(1)
+    expect((await req(host, `/v1/mcp/connections/${newest!.id}`, { method: "DELETE", jar, headers: { origin: ORIGIN } })).status).toBe(200)
+    expect([(await exchange(early, code)).status, await listed()]).toEqual([400, 1])
     await fresh()
     beside = await connect(ALL, second)
     expect([await both(beside.access_token), await listed()]).toEqual([[200, 200], 2])
@@ -17365,16 +17385,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   }), 120_000)
 
   test("an app cannot have an address on Auth's own hosts, where it would get tokens meant for Auth", async () => {
-    for (const url of [RES, `https://${MCP_HOST}/other`]) await expect(sh([NODE, "dist/server/server/cli.js", "app", "mcp-url", A, url], { ...extra, RUN_MIGRATIONS: "0" })).rejects.toThrow("invalid_mcp_url")
+    for (const url of [RES, `https://${MCP_HOST}/other`, `${ORIGIN}/other`]) await expect(sh([NODE, "dist/server/server/cli.js", "app", "mcp-url", A, url], { ...extra, RUN_MIGRATIONS: "0" })).rejects.toThrow("invalid_mcp_url")
   }, 60_000)
-
-  test("an admin client that already exists is refused while the admin tools are off", () => at(async () => {
-    await fresh()
-    const admin = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "mcp-client", "create", "Old Admin", "--redirect", REDIRECT, "--admin"], { ...extra, MCP_ADMIN_TOOLS: "1", RUN_MIGRATIONS: "0" })).client_id as string
-    const qs = new URLSearchParams({ response_type: "code", client_id: admin, redirect_uri: REDIRECT, scope: "mcp offline_access", state: "s", code_challenge: pkce().challenge, code_challenge_method: "S256", resource: RES })
-    const r = await req(host, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
-    expect(`${r.headers.get("location")} ${await r.text()}`).not.toContain("/consent")
-  }), 60_000)
 
   test("a server does not start on an older schema, and a migration lists the audiences that were there before", async () => {
     const [saved] = await q<{ version: number }>(`select version from noov_schema_version where one`)
@@ -17457,6 +17469,10 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(found.did_not_answer.map((x: any) => x.error)).toEqual(["rate_limited"])
     await fresh()
     expect((await call(t.access_token, A, "ticket_close", { note: SECRET })).text).toContain("ticket_close ran")
+    const unknown = async () => (await q(`select 1 from acl_audit where what='mcp.refused' and actor=$1 and detail->>'error'='unknown_tool'`, [`user:${me}`])).length
+    const refusedBefore = await unknown()
+    for (const name of ["nothing_like_it", "unknown_tool"]) expect((await use(t.access_token, name, {})).error).toBeDefined() // the second is also our own word for it
+    expect(await unknown()).toBe(refusedBefore + 2)
     const [last, before] = await q<{ detail: Record<string, any> }>(`select detail from acl_audit where what='mcp.call' and detail->>'app'=$1 order by id desc limit 2`, [A])
     expect(before!.detail).toMatchObject({ app: A, operation: "ticket_close", status: "started" }) // written before the request leaves
     expect(last!.detail).toMatchObject({ app: A, operation: "ticket_close", status: "ok", mcpClient: client, mcpClientName: "Hermes", mcpTool: "call" })

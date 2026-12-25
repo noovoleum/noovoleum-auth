@@ -57,11 +57,13 @@ async function consoleRequest(r: Request, f: (s: { user: { id: string }; session
 }
 
 /** GET /v1/mcp/connections: the agents connected as this person, from any of their sessions. One whose tokens were revoked,
- *  spent twice or expired is not connected any more, though its row stays until its session ends. */
+ *  spent twice or expired is not connected any more, though its row stays until its session ends. One that was approved a moment
+ *  ago and has not exchanged its code yet is listed, so that the person can end it. */
 export const listMcpConnections = (r: Request) => consoleRequest(r, async (s) => {
   const { rows } = await pool.query<{ id: string; name: string | null; created_at: Date; permissions: string[]; kind: McpKind }>(`select m.id,cl.name,m.created_at,m.permissions,cl.metadata->>'noovMcpClient' kind
     from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id
-    join session s on s.id=m.session_id and s."expiresAt">clock_timestamp() where m.user_id=$1 and ${mcpSignedIn} order by m.created_at desc,m.id`, [s.user.id])
+    join session s on s.id=m.session_id and s."expiresAt">clock_timestamp() where m.user_id=$1
+      and (${mcpSignedIn} or exists (select 1 from verification v where v.identifier=m.code_identifier and v."expiresAt">clock_timestamp())) order by m.created_at desc,m.id`, [s.user.id])
   return Response.json(await Promise.all(rows.map(async ({ permissions, kind, ...m }) => ({ ...m, grants: await grantsFor(kind, permissions, pool) }))), { headers: noStore })
 })
 /** DELETE /v1/mcp/connections/:id: ends one of them. Only takes access away, so it asks for no confirmation. */
@@ -219,13 +221,13 @@ async function callTool(caller: Caller["Service"], name: string, input: unknown)
 
 /** One call by an app client. gateway.ts does the work; each request to an app passes openApp first and leaves one record. */
 async function callApps(caller: Caller["Service"], name: string, input: unknown): Promise<McpSchema.CallToolResult | undefined> {
-  const { token } = caller, label = gatewayTools.some((t) => t.name === name) ? name : "unknown_tool"
+  const { token } = caller, known = gatewayTools.some((t) => t.name === name), label = known ? name : "unknown_tool"
   const as: Actor = { ...caller.as, op: `mcp:${label}`, mcp: { ...caller.as.mcp, tool: label } }
   const asked = new Set<string>()
   const inPlace = <T>(f: () => Promise<T>) => asActor(as, () => caller.turn(f, (): never => { throw new ManifestError(503, "busy") }))
     .catch((e) => { if (e instanceof ManifestError && e.status === 401) caller.end = 401; throw e })
   try {
-    if (label !== name) { await auditRefused(as, "unknown_tool"); return undefined }
+    if (!known) { await auditRefused(as, "unknown_tool"); return undefined }
     return await callGateway({
       person: token.userId, apps: caller.apps, cacheKey: JSON.stringify([token.userId, token.sessionId, token.clientId, caller.permissions]),
       // The request itself was counted at the gate, so the first app is; every further app counts again (rule 6).

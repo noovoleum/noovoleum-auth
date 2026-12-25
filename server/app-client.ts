@@ -27,6 +27,8 @@ export type AppResult = z.infer<typeof Result>
 
 const failed = (code: string) => new ManifestError(502, code)
 const invalid = () => failed("app_response_invalid")
+/** What was read at an app's previous address says nothing about the new one. */
+export const moved = () => new ManifestError(409, "app_address_changed")
 
 /** The messages in an answer: one as JSON, or one for each event of a stream. */
 function messagesOf(r: Outbound): unknown[] {
@@ -59,11 +61,13 @@ async function request(to: AppAddress, method: string, params: Record<string, un
   return result
 }
 
-/** Every page of `tools/list`, as the app sent it. The size and time limits are for the whole list: a token lives 60 seconds. */
-export async function listTools(to: AppAddress): Promise<unknown[]> {
+/** Every page of `tools/list`, as the app sent it. `again` is asked before each further page: access can end while one is on its
+ *  way. The size and time limits are for the whole list. */
+export async function listTools(to: AppAddress, again: () => Promise<AppAddress>): Promise<unknown[]> {
   const limit: Limit = { bytes: BYTES, until: Date.now() + MS }, tools: unknown[] = []
   let cursor: string | undefined
   for (let n = 0; n < PAGES; n++) {
+    if (n) { const next = await again(); if (next.url !== to.url) throw moved(); to = next }
     const page = Page.safeParse(await request(to, "tools/list", cursor === undefined ? {} : { cursor }, limit))
     if (!page.success) throw invalid()
     if (tools.length + page.data.tools.length > TOOLS) break
