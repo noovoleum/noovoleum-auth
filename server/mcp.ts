@@ -106,7 +106,7 @@ export const confirmMcpConnection = (r: Request) => consoleRequest(r, async (s) 
   }), granted = b.permissions
   if (!Array.isArray(granted) || !granted.length || new Set(granted).size !== granted.length || !granted.every((p) => offered.includes(p))) return refuse(400, "invalid_permissions")
   return await asActor({ actor: `user:${userId}`, userId, op: "mcp.confirm" }, async () => {
-    const verify = await stepUp(userId, sid, [], b.method, b.code, (c) => mayUseMcp(userId, kind, c), kind === "app" ? "connect" : "email")
+    const verify = await stepUp(userId, sid, granted, b.method, b.code, (c) => mayUseMcp(userId, kind, c), kind === "app" ? "connect" : "email")
     const identifier = mcpConfirmation(userId, sid, q)
     await transaction(async (c) => {
       await verify(c)

@@ -38,11 +38,12 @@ async function end(c: Reader, p: Row, from: "open" | "running", status: Status, 
   await record(c, p, from === "running" ? "outcome" : status as "denied" | "expired" | "cancelled", from === "running" ? status : undefined)
   return true
 }
-/** Rule 6 for a request that has no token of its own: the same live connection, person and app as when it was proposed. */
-async function stillAllowed(c: Reader, p: Row) {
+/** Rule 6 for a request that has no token of its own: the same live connection, person and app as when it was proposed. Gives
+ *  what the call would carry in that app, granted and still held; nothing when it may not be sent. */
+async function stillAllowed(c: Reader, p: Row): Promise<string[]> {
   const { rows: [m] } = await c.query(`select 1 from mcp_connection where id=$1 and code_identifier=$2 and user_id=$3`, [p.connection_id, p.code_identifier, p.user_id])
   const live = m && await mcpConnection(c, tokenOf(p))
-  return !!live && live.kind === "app" && (await appsOf(c, live.permissions)).some((a) => a.app === p.app)
+  return live?.kind === "app" && (await appsOf(c, live.permissions)).some((a) => a.app === p.app) ? live.permissions.filter((x) => x.startsWith(`${p.app}:`)) : []
 }
 /** Good for a minute, and only inside Auth: it stands for the connection, and is never signed or sent. */
 const tokenOf = (p: Row): McpToken => ({ userId: p.user_id, clientId: p.client_id, sessionId: p.session_id, exp: Math.floor(Date.now() / 1000) + 60 })
@@ -120,13 +121,15 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
     return Response.json({ status: "denied" }, { headers: noStore })
   }
   const bound = await proposalBinding(s, id, digest)
-  const verify = await asActor(actor, () => stepUp(userId, s.session.id, [], b!.method, b!.code, async () => true, { proposal: bound }))
+  // An app does not say which permission a tool needs, so the confirmation is told all that the call would carry.
+  const carried = await readSnapshot(async (c) => stillAllowed(c, await mine(c, s, id)))
+  const verify = await asActor(actor, () => stepUp(userId, s.session.id, carried, b!.method, b!.code, async () => true, { proposal: bound }))
   const approved = await asActor(actor, () => transaction(async (c) => {
     const p = await mine(c, s, id, true)
     isOpen(p, digest)
     const args = await unseal(p.arguments!)
     if (digestOf(p, args, p.expires_at) !== p.digest) return refuse(409, "proposal_changed")
-    if (!await stillAllowed(c, p)) { await end(c, p, "open", "cancelled"); return null } // returned, so the end is kept
+    if (!(await stillAllowed(c, p)).length) { await end(c, p, "open", "cancelled"); return null } // returned, so the end is kept
     await verify(c)
     await c.query(`update mcp_proposal set status='running',decided_at=clock_timestamp() where id=$1`, [id])
     await record(c, p, "approved")
@@ -154,7 +157,7 @@ export async function sweepProposals() {
     if (p?.status === "running" && p.late) await end(c, p, "running", "unknown")
     else if (p?.status === "open") {
       if (p.expires_at.getTime() <= Date.now()) await end(c, p, "open", "expired")
-      else if (!await stillAllowed(c, p)) await end(c, p, "open", "cancelled")
+      else if (!(await stillAllowed(c, p)).length) await end(c, p, "open", "cancelled")
     }
   }))
   await pool.query(`update mcp_proposal set result=null where result is not null and finished_at<clock_timestamp()-interval '15 minutes'`)
