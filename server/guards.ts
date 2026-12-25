@@ -48,7 +48,7 @@ const singleResource = (rs: string[]) => {
 }
 /** User flows may never target the two machine audiences (M1, §5). */
 const MACHINE_AUDIENCES = [`${origin}/v1/apps`, `${origin}/v1/decisions`]
-const MAX_AUTH_AGE_MS = 90 * 24 * 3600 * 1000
+export const MAX_AUTH_AGE_MS = 90 * 24 * 3600 * 1000
 /** Rule 18: an app agent ends 90 days after the sign-in it was approved in, so that sign-in may be 30 days old at most (seconds). */
 const AGENT_SIGN_IN_AGE = 30 * 24 * 3600
 
@@ -182,15 +182,16 @@ async function useMcpConfirmation(c: Reader, v: any, codeIdentifier: string) {
   if (!confirmed) return false
   const { granted, asked, others } = JSON.parse(confirmed.value) as McpConfirmed
   // Under the lock, which ending a session takes too: a connection without a session must not come out of one that just ended.
-  if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [v.sessionId, v.userId])).rowCount) return false
+  const { rows: [session] } = await c.query<{ browser: string | null }>(`select left("userAgent",512) browser from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [v.sessionId, v.userId])
+  if (!session) return false
   // Read here, seconds after the person confirmed and under the lock: what they lost meanwhile does not come back later.
   const orgs: OrgGrant[] = kind === "app" ? (await appEntries(v.userId, c)).map((e) => ({ id: e.id, scope: e.scope, permissions: e.permissions.filter((p) => granted.includes(p)) })).filter((e) => e.permissions.length) : []
   if (kind === "app" && !orgs.length) return false // also for a person suspended meanwhile
   // Approved again in the same sign-in: this one takes the place of the earlier one.
   const { rows: earlier } = await c.query<{ code: string }>(`delete from mcp_connection where user_id=$1 and client_id=$3 and (session_id=$2 or approved_in=$2) returning code_identifier code`, [v.userId, v.sessionId, v.query.client_id])
   await endTokens(c, v.userId, earlier.map((m) => m.code))
-  const { rows: [client] } = await c.query<{ name: string | null }>(`insert into mcp_connection(id,user_id,session_id,approved_in,client_id,code_identifier,permissions,orgs) values($1,$2,$3,$4,$5,$6,$7,$8)
-    returning (select name from "oauthClient" where "clientId"=client_id) name`, [randomUUID(), v.userId, kind === "app" ? null : v.sessionId, v.sessionId, v.query.client_id, codeIdentifier, granted, JSON.stringify(orgs)])
+  const { rows: [client] } = await c.query<{ name: string | null }>(`insert into mcp_connection(id,user_id,session_id,approved_in,client_id,code_identifier,permissions,orgs,approved_on) values($1,$2,$3,$4,$5,$6,$7,$8,$9)
+    returning (select name from "oauthClient" where "clientId"=client_id) name`, [randomUUID(), v.userId, kind === "app" ? null : v.sessionId, v.sessionId, v.query.client_id, codeIdentifier, granted, JSON.stringify(orgs), session.browser])
   await asActor({ actor: `user:${v.userId}`, userId: v.userId, op: "mcp.connect", mcp: { client: String(v.query.client_id), name: client?.name ?? null, tool: "connect" } },
     () => writeAudit(c, `user:${v.userId}`, "mcp.connected", { userId: v.userId, permissions: byResource(granted), ...(asked.length && { asked: byResource(asked) }), ...(others && { askedOthers: others }) }))
   return true
@@ -687,7 +688,7 @@ async function tokenGuard(ctx: Ctx) {
     if (!(await hasAppAccess(rt.userId, aud, rt.clientId))) throw invalidGrant("no_app_access")
     if (forMcp(aud)) {
       if (!grant) throw invalidGrant("not_confirmed")
-      // hasAppAccess asks for any app; an agent that lost all it was given must not wait here until its person gets it back.
+      // hasAppAccess asks for any app. Refused before the token is spent, so an agent whose person has it back a moment later goes on.
       if (grant.outlives && !(await readSnapshot((c) => stillHeld(rt.userId, "app", grant, c))).permissions.length) throw invalidGrant("no_app_access")
       // A client may repeat what it asked for (rule 17); the provider refuses a scope that is not stored with the token.
       const { asked, rest } = askedIn(b.scope)
@@ -985,7 +986,7 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
     }
   }
   if (ctx.path === "/sign-in/magic-link") await restoreMagicOffer(ctx)
-  // Rule 18: "Sign out other devices" ends every app agent, signing out one device those approved there. Only for a live session.
+  // Rule 18: "Sign out everywhere else" ends every app agent, signing out one device those approved there. Only for a live session.
   const signedIn = actorCtx.getStore()?.userId
   if (signedIn && ctx.path === "/revoke-other-sessions") await endAgentsWithSessions(signedIn)
   if (signedIn && ctx.path === "/revoke-session") {

@@ -70,12 +70,12 @@ async function consoleRequest(r: Request, f: (s: { user: { id: string }; session
  *  approved a moment ago and has not exchanged its code yet is listed, so that the person can end it. `used`: its last renewal. A call
  *  needs a token at most 5 minutes old, so nothing more has to be written for it. */
 export const listMcpConnections = (r: Request) => consoleRequest(r, async (s) => {
-  const { rows } = await pool.query<{ id: string; name: string | null; created_at: Date; used: Date | null; permissions: string[]; kind: McpKind }>(`select m.id,cl.name,m.created_at,m.permissions,cl.metadata->>'noovMcpClient' kind,
+  const { rows } = await pool.query<{ id: string; name: string | null; created_at: Date; used: Date | null; browser: string | null; permissions: string[]; kind: McpKind }>(`select m.id,cl.name,m.created_at,m.approved_on browser,m.permissions,cl.metadata->>'noovMcpClient' kind,
       (select max(t."createdAt") from "oauthRefreshToken" t where t."authorizationCodeId"=m.code_identifier) used
     from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id
     where m.user_id=$1 and ${mcpInSession}
       and (${mcpSignedIn} or exists (select 1 from verification v where v.identifier=m.code_identifier and v."expiresAt">clock_timestamp())) order by m.created_at desc,m.id`, [s.user.id])
-  return Response.json(await Promise.all(rows.map(async ({ permissions, kind, ...m }) => ({ ...m, grants: await grantsFor(kind, permissions, pool) }))), { headers: noStore })
+  return Response.json(await Promise.all(rows.map(async ({ permissions, kind, ...m }) => ({ ...m, kind, grants: await grantsFor(kind, permissions, pool) }))), { headers: noStore })
 })
 /** DELETE /v1/mcp/connections/:id: ends one of them. Only takes access away, so it asks for no confirmation. */
 export const endMcpConnection = (r: Request, connection: string) => consoleRequest(r, async (s) => {

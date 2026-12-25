@@ -18203,10 +18203,12 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   }), 180_000)
 
   test("without a session everything else still counts: what was granted, the sign-in's age, and one connection per sign-in", () => at(async () => {
-    // Nothing granted is held any more, though the person can still use another app: no renewal, so it does not come back later.
+    // Nothing granted is held any more, though the person can still use another app: no renewal. The token is not spent and the
+    // connection stays, so a permission that was gone for a moment costs nothing.
     const lost = await agentIn(jar)
     await holds([bView])
-    try { expect(await goesOn(lost)).toEqual(ENDED) } finally { await holds([aView, aEdit, bView]) }
+    try { expect([(await call(lost.access_token, A, "ticket_show")).error, (await goesOn(lost))[1], (await agents()).length]).toEqual(["unknown_app", 400, 1]) } finally { await holds([aView, aEdit, bView]) }
+    expect(await goesOn(lost)).toEqual(GOES_ON)
     // Approved again in the same sign-in, also over a connection from before the release, which had a session.
     const before = await agentIn(jar, [aView, aEdit])
     await qa(`update mcp_connection set session_id=approved_in,approved_in=null where user_id=$1`, [me])
@@ -18243,6 +18245,30 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect([late, (await agents()).length]).toEqual([null, 0]) // it became too old while the page was open
     expect(await lands({})).toEqual(["/sign-in", null])
   }), 240_000)
+
+  test("what an agent asked for survives the new sign-in, also through the emailed link", () => at(async () => {
+    await steps.cleanup() // a sign-in would ask for the authenticator
+    try {
+      const who = spare[0]!, scope = `${FULL} ${aView} ${aEdit}`
+      await qa(`update "user" set "emailVerified"=true where id=$1`, [me]) // or the emailed sign-in takes the password away
+      await qa(`update session set "createdAt"=now()-interval '31 days' where id=$1`, [await sidOf(who)])
+      const { r } = await authorize({ scope }, who), to = new URL(r.headers.get("location") ?? (await r.json()).url, ORIGIN)
+      expect([to.pathname, to.searchParams.get("noov_asked"), to.searchParams.get("noov_local")]).toEqual(["/sign-in", `${aView} ${aEdit}`, null])
+      const page = async (url: string) => {
+        const at = new URL(url, ORIGIN), p = await pageOf(at.search.slice(1), who)
+        // The last day counts from the sign-in just made, and is the server's own limit.
+        expect(Math.abs(Date.parse(p.page.until) - Date.now() - 90 * 86_400_000)).toBeLessThan(60_000)
+        return [at.pathname, p.asked]
+      }
+      const oauth_query = to.search.slice(1)
+      mail = []
+      expect((await own("/sign-in/send-magic-link", { email, oauth_query }, { jar: who })).status).toBe(200)
+      for (let i = 0; i < 40 && !mail.length; i++) await Bun.sleep(50)
+      const link = await own("/sign-in/magic-link", { token: /#magic=([A-Za-z0-9_-]{43})/.exec(mail[0]!)![1] }, { jar: who })
+      expect(link.status).toBe(200)
+      expect(await page((await link.json()).url)).toEqual(["/consent", [aView, aEdit]])
+    } finally { jar = await signIn(host, email); steps = await enrollStepUp(host, jar, me) }
+  }), 120_000)
 
   test("whatever ends a person's sessions for safety ends their app agents", () => at(async () => {
     const boss = `gw-boss-${hex}@noov.test`, bossId = await cli("user", boss, "Gateway Boss")
@@ -18281,6 +18307,12 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       const all = await Promise.all(Array.from({ length: 6 }, () => change(PW)))
       expect(all.some((r) => r.status === 200)).toBe(true)
       expect(await goesOn(kept)).toEqual(ENDED)
+
+      // Every session at once, as also when the owner of an address takes over an account that somebody else made with it.
+      await again()
+      const everywhere = await agentIn(jar)
+      expect((await own("/revoke-sessions", {})).status).toBe(200)
+      expect(await goesOn(everywhere)).toEqual(ENDED)
 
       // Suspended, and deleted: in the transaction that does it, so nothing comes back with the person.
       await again()
