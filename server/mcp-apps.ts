@@ -8,7 +8,7 @@ import { transaction } from "./engine.ts"
 import type { GatewayApp } from "./gateway.ts"
 import { mcpConnection, mcpTick, type McpToken } from "./guards.ts"
 import { issuer, signForApp } from "./keys.ts"
-import { mustAsk } from "./mcp-ask.ts"
+import { settled, whyNot } from "./mcp-ask.ts"
 import type { Grant } from "./mcp.ts"
 
 const appOf = (permission: string) => permission.slice(0, permission.indexOf(":"))
@@ -45,13 +45,17 @@ export async function openApp(token: McpToken, app: string, counted: boolean, to
     const orgs = live.entries.map((e) => ({ ...e, roles: [], permissions: e.permissions.filter((p) => appOf(p) === app) })).filter((e) => e.permissions.length)
     const { rows: [at] } = await c.query<{ mcp_url: string | null }>(`select mcp_url from acl_app where app=$1`, [app])
     if (!orgs.length || !at?.mcp_url) return "app_not_granted" as const
-    if (tool !== null && change && await mustAsk(c, token, app, tool, change)) return "needs_approval" as const
+    const why = tool !== null && change ? await whyNot(c, token, app, tool, change) : null
+    if (why) return why
     if (tool !== null) await writeAudit(c, `user:${token.userId}`, "mcp.call", { userId: token.userId, app, operation: tool, status: "started" })
     return { url: at.mcp_url, orgs }
   })
-  if (typeof found === "string") throw new ManifestError(found === "rate_limited" ? 429 : found === "not_connected" ? 401 : found === "needs_approval" ? 409 : 403, found)
+  if (typeof found === "string") throw new ManifestError(found === "rate_limited" ? 429 : found === "not_connected" ? 401 : found === "needs_approval" || found === "already_ran" ? 409 : 403, found)
   const iat = Math.floor(Date.now() / 1000)
   const signed = await signForApp({ iss: issuer, sub: token.userId, aud: found.url, azp: token.clientId, nv: "1", orgs: found.orgs, jti: randomUUID(), iat, exp: iat + 60 })
-  if (!signed) throw new ManifestError(403, "too_much_access")
+  if (!signed) {
+    if (tool !== null && change?.asks) await settled(token, app, tool, change.args)
+    throw new ManifestError(403, "too_much_access")
+  }
   return { url: found.url, token: signed }
 }

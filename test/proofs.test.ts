@@ -17250,13 +17250,13 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
 
   // Two stand-in apps on one HTTPS server. They check Auth's token the way an app has to, and keep what they were sent.
   type Seen = { app: string; method: string; name?: string; args?: unknown; token: string; claims: Record<string, any> }
-  let apps: ReturnType<typeof Bun.serve>, seen: Seen[] = [], onList: () => Promise<unknown> = async () => {}, deletes = "Deletes a ticket", renames = "Renames a ticket", garbled = false
+  let apps: ReturnType<typeof Bun.serve>, seen: Seen[] = [], onList: () => Promise<unknown> = async () => {}, deletes = "Deletes a ticket", renames = "Renames a ticket", undoable = true, garbled = false
   let ses: ReturnType<typeof Bun.serve>, mail: string[] = []
   const urlOf = (app: string) => `https://localhost:${apps.port}/${app}`
   const schema = { type: "object" }, read = { readOnlyHint: true }
   const toolsIn = (app: string) => app === A
     ? [{ name: "ticket_show", description: "Shows one ticket", inputSchema: schema, annotations: read }, { name: "ticket_close", description: "Closes a ticket", inputSchema: schema, annotations: { destructiveHint: false } },
-      { name: "ticket_rename", description: renames, inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": true } },
+      { name: "ticket_rename", description: renames, inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": undoable } },
       { name: "ticket_delete", description: deletes, inputSchema: schema, annotations: { destructiveHint: true } }, { name: "ticket_unclear", description: "A ticket tool without hints", inputSchema: schema }]
     : [{ name: "report_show", description: "Shows a report about a ticket", inputSchema: schema, annotations: read }]
   const serveApp = async (r: Request) => {
@@ -17818,7 +17818,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect((await chosen()).settings).toEqual([])
     await fresh()
     expect(await approve(one, { remember, ...await answerTo(key, { proposal: one, digest, remember }) })).toEqual([200, "done"])
-    expect([(await chosen()).settings, await tried(t, "ticket_rename", { n: 42 })]).toEqual([[{ tool: "ticket_rename", ask: false }], "ran"])
+    // The agent that asks once more instead of reading the outcome gets no second run, until the person's yes is a while ago.
+    const sentFor = (n: number) => seen.filter((x) => x.name === "ticket_rename" && (x.args as { n: number }).n === n).length
+    expect([(await chosen()).settings, await tried(t, "ticket_rename", { n: 41 }), sentFor(41), await tried(t, "ticket_rename", { n: 42 })]).toEqual([[{ tool: "ticket_rename", ask: false }], "already_ran", 1, "ran"])
+    await qa(`update mcp_proposal set finished_at=finished_at-interval '16 minutes' where id=$1`, [one])
+    expect([await tried(t, "ticket_rename", { n: 41 }), sentFor(41)]).toEqual(["ran", 2])
 
     // The app changed the action after it was shown: nothing is sent, and nothing is remembered.
     await fresh()
@@ -17827,5 +17831,67 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     renames = "Renames every ticket"
     try { expect(await approve(two, { remember, ...await answerTo(key, { proposal: two, digest: await digestOf(two), remember }) })).toEqual([200, "tool_changed"]) } finally { renames = "Renames a ticket" }
     expect([seen.slice(before).filter((x) => x.method === "tools/call").length, (await chosen()).settings]).toEqual([0, [{ tool: "ticket_rename", ask: true }]])
+
+    // Two requests answered with it leave one record, and while every change asks it is not there.
+    await fresh()
+    const changes = async () => Number((await q(`select count(*)::int n from acl_audit where what='mcp.ask_changed' and detail->>'app'=$1`, [A]))[0].n), had = await changes()
+    for (const id of [await tried(t, "ticket_rename", { n: 44 }), await tried(t, "ticket_rename", { n: 45 })])
+      expect(await approve(id, { remember, ...await answerTo(key, { proposal: id, digest: await digestOf(id), remember }) })).toEqual([200, "done"])
+    expect(await changes()).toBe(had + 1)
+    expect(await change({ tool: "", from: false, to: true })).toEqual([200, "ok"])
+    const every = await tried(t, "ticket_rename", { n: 46 })
+    expect(await approve(every, { remember, ...await steps.peek() })).toEqual([409, "always_asks"])
+  }), 180_000)
+
+  test("a choice to run never repeats a call that may have happened, nor trusts what the app said a moment ago", () => at(async () => {
+    await fresh(); await qa(`delete from mcp_ask where user_id=$1`, [me])
+    await qa(`insert into mcp_ask(user_id,app,tool,ask) values($1,$2,'ticket_rename',false)`, [me, A])
+    const t = (await connect([aEdit])).access_token, key = await softPasskey(me), rename = (n: number) => tried(t, "ticket_rename", { n })
+    // A clear answer lets the same call run again. A lost one asks, until the person's yes to it ran.
+    expect([await rename(1), await rename(1)]).toEqual(["ran", "ran"])
+    garbled = true
+    try { expect(await rename(2)).toBe("app_response_invalid") } finally { garbled = false }
+    const lost = await rename(2)
+    expect([lost, await rename(3)]).toEqual([expect.stringMatching(WAITS), "ran"])
+    // One that is on its way is given back, not sent beside it.
+    await qa(`update mcp_proposal set status='running',decided_at=clock_timestamp() where id=$1`, [lost])
+    expect(await rename(2)).toBe(lost)
+    await qa(`update mcp_proposal set status='open',decided_at=null where id=$1`, [lost])
+    expect(await approve(lost, await withPasskey(key, lost, await digestOf(lost)))).toEqual([200, "done"])
+    await qa(`update mcp_proposal set finished_at=finished_at-interval '16 minutes' where id=$1`, [lost])
+    expect(await rename(2)).toBe("ran")
+
+    // The app says now that it cannot be undone. The list from a moment ago does not count, and a yes to the old version sends nothing.
+    await fresh()
+    expect(await change({ tool: "ticket_rename", from: false, to: true })).toEqual([200, "ok"])
+    const old = await rename(4), less: Setting = { tool: "ticket_rename", from: true, to: false }, answer = async () => answerTo(key, { ask: { app: A, changes: [less] } })
+    expect(await change({ ...less, ...await answer() })).toEqual([200, "ok"])
+    expect(await rename(5)).toBe("ran")
+    undoable = false
+    try {
+      expect(await rename(6)).toMatch(WAITS)
+      expect(await approve(old, await withPasskey(key, old, await digestOf(old)))).toEqual([200, "tool_changed"])
+    } finally { undoable = true }
+
+    // Two tabs with a good yes each, both let in before either is saved: the second one no longer fits what it showed.
+    await fresh()
+    expect(await change({ tool: "ticket_rename", from: false, to: true })).toEqual([200, "ok"])
+    const yes = [await answer(), await steps.next()], gate = await db.connect()
+    let both: [number, string][]
+    try {
+      await gate.query("begin"); await gate.query("select revision from acl_revision where one for update")
+      const sent = yes.map((proof) => change({ ...less, ...proof }))
+      for (let n = 0; (await q(`select 1 from pg_stat_activity where datname=current_database() and wait_event_type='Lock' and query like 'select revision from acl_revision%'`)).length < 2; n++) { expect(n).toBeLessThan(2000); await Bun.sleep(5) }
+      await gate.query("commit")
+      both = await Promise.all(sent)
+    } finally { await gate.query("rollback").catch(() => {}); gate.release() }
+    expect(both.sort((a, b) => a[0] - b[0])).toEqual([[200, "ok"], [409, "setting_changed"]])
+
+    // Above the rate no app is asked, so nothing is recorded. A name the audit log would take for an address is refused.
+    await q(`delete from verification where identifier=$1`, [`noov:mcp:${me}:${client}`])
+    await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'60',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
+    const reads = async () => Number((await q(`select count(*)::int n from acl_audit where what='mcp.actions_read' and detail->>'app'=$1`, [A]))[0].n), before = await reads()
+    expect([(await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, headers: { origin: ORIGIN } })).status, await reads()]).toEqual([429, before])
+    expect((await change({ tool: "10.0.0.1", from: null, to: true }))[0]).toBe(400)
   }), 180_000)
 })

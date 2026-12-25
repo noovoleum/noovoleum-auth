@@ -16,7 +16,7 @@ import { callGateway, gatewayTools, runApproved, type GatewayApp } from "./gatew
 import { assertOffer, byResource, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpKind, mcpSignedIn, mcpTick, verifyMcpToken, type McpKind, type McpToken } from "./guards.ts"
 import { origin } from "./keys.ts"
 import { appGrants, appsOf, openApp } from "./mcp-apps.ts"
-import { asks, askTools, changeAsk, listAsks } from "./mcp-ask.ts"
+import { asks, askTools, changeAsk, listAsks, settled } from "./mcp-ask.ts"
 import { MCP_RESOURCE, mcpMetadataUrl, MCP_SCOPES, onMcpHost } from "./mcp-resource.ts"
 import { decideProposal, listProposals, proposalOutcome, propose } from "./proposals.ts"
 
@@ -238,6 +238,8 @@ async function callApps(caller: Caller["Service"], name: string, input: unknown)
       person: token.userId, apps: caller.apps, cacheKey: JSON.stringify([token.userId, token.sessionId, token.clientId, caller.permissions]),
       // The request itself was counted at the gate, so the first app is; every further app counts again (rule 6).
       open: (app, _kind, tool, change) => { const counted = !asked.size || asked.has(app); asked.add(app); return inPlace(() => openApp(token, app, counted, tool, change)) },
+      // If this fails, the same call only asks once more.
+      settled: (app, tool, args) => inPlace(() => settled(token, app, tool, args)).catch((e) => console.error("mcp call not settled", e instanceof Error ? e.name : "unknown")),
       asks: (app, tool, byDefault) => inPlace(() => readSnapshot((c) => asks(c, token.userId, app, tool, byDefault))),
       propose: (call) => inPlace(() => propose(token, call)),
       outcome: (id) => inPlace(() => proposalOutcome(token, id)),

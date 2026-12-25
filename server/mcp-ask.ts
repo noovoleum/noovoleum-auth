@@ -1,6 +1,7 @@
 // What a person chose to be asked about (contract/designs/mcp-gateway.md, "What needs approval"). Read and changed only in their own
 // browser session; an agent only ever meets the effect. No row here can unlock a tool that always asks: gateway.ts never looks then.
-import { createHash, createHmac } from "node:crypto"
+import { createHash, createHmac, randomUUID } from "node:crypto"
+import { isIP } from "node:net"
 import { z } from "zod"
 import { ManifestError } from "./acl.ts"
 import { writeAudit } from "./audit-write.ts"
@@ -26,42 +27,61 @@ export async function asks(c: Reader, userId: string, app: string, tool: string,
   const { rows } = await c.query<{ tool: string; ask: boolean }>(`select tool,ask from mcp_ask where user_id=$1 and app=$2 and tool in ('',$3)`, [userId, app, tool])
   return rows.some((r) => r.tool === "") || (rows.find((r) => r.tool === tool)?.ask ?? byDefault)
 }
-/** Rule P13, in the transaction that records the call as started. A choice to run never repeats a call: not one that waits for its
- *  person or is on its way, not one they just denied, and not one that may have happened and was not repeated with a yes since. */
-export async function mustAsk(c: Reader, t: McpToken, app: string, tool: string, change: { asks: boolean; args: string }): Promise<boolean> {
-  if (await asks(c, t.userId, app, tool, change.asks)) return true
+/** A destructive call that runs by choice leaves this before it is sent, and takes it away when the app gave a clear answer. What
+ *  stays may have happened: a lost answer, or a server that stopped on the way. */
+export const sentMark = (hash: string) => `noov:mcp-sent:${hash}`
+/** Rule P13, in the transaction that records the call as started: null = it may start. A choice to run never repeats a call: not one
+ *  that waits for its person or is on its way, not one they just denied, not one that may have happened and was not repeated with a yes
+ *  since. One they approved and that just ran is not repeated either: the agent asks for its outcome this way, not for a second run. */
+export async function whyNot(c: Reader, t: McpToken, app: string, tool: string, change: { asks: boolean; args: string }): Promise<"needs_approval" | "already_ran" | null> {
+  if (await asks(c, t.userId, app, tool, change.asks)) return "needs_approval"
   const { rows: [m] } = await c.query<{ id: string; code_identifier: string }>(`select id,code_identifier from mcp_connection where user_id=$1 and session_id=$2 and client_id=$3`, [t.userId, t.sessionId, t.clientId])
-  if (!m) return true
-  const { rows: [last] } = await c.query<{ status: string }>(`select status from mcp_proposal where user_id=$1 and connection_id=$2 and call_hash=$3
+  if (!m) return "needs_approval"
+  const hash = callHash(m.code_identifier, app, tool, change.args)
+  const { rows: [last] } = await c.query<{ status: string; recent: boolean }>(`select status,finished_at>clock_timestamp()-interval '15 minutes' recent from mcp_proposal where user_id=$1 and connection_id=$2 and call_hash=$3
     and (status in ('running','unknown','done','failed') or (status='open' and expires_at>clock_timestamp())
-      or (status='denied' and finished_at>clock_timestamp()-interval '15 minutes')) order by created_at desc limit 1`, [t.userId, m.id, callHash(m.code_identifier, app, tool, change.args)])
-  return last !== undefined && last.status !== "done" && last.status !== "failed"
+      or (status='denied' and finished_at>clock_timestamp()-interval '15 minutes')) order by created_at desc limit 1`, [t.userId, m.id, hash])
+  if (last?.status === "done" && last.recent) return "already_ran"
+  if (last && last.status !== "done" && (last.status !== "failed" || last.recent)) return "needs_approval"
+  if (!change.asks) return null
+  if ((await c.query(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [sentMark(hash)])).rowCount) return "needs_approval"
+  await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'',clock_timestamp()+interval '30 days',now(),now())`, [randomUUID(), sentMark(hash)])
+  return null
 }
+/** The app answered, or nothing was sent: the same call may run again. */
+export const settled = (t: McpToken, app: string, tool: string, args: string) => transaction(async (c) => {
+  const { rows: [m] } = await c.query<{ code_identifier: string }>(`select code_identifier from mcp_connection where user_id=$1 and session_id=$2 and client_id=$3`, [t.userId, t.sessionId, t.clientId])
+  if (m) await c.query(`delete from verification where identifier=$1`, [sentMark(callHash(m.code_identifier, app, tool, args))])
+})
 
 /** The setting as the page shows it. For a tool null = never chosen; an empty tool is "every change", on or off. */
 export const setting = async (c: Reader, userId: string, app: string, tool: string): Promise<boolean | null> =>
   (await c.query<{ ask: boolean }>(`select ask from mcp_ask where user_id=$1 and app=$2 and tool=$3`, [userId, app, tool])).rows[0]?.ask ?? (tool === "" ? false : null)
-export async function saveSetting(c: Reader, userId: string, app: string, tool: string, ask: boolean) {
-  if (tool === "" && !ask) await c.query(`delete from mcp_ask where user_id=$1 and app=$2 and tool=''`, [userId, app])
-  else {
-    const { rows: [n] } = await c.query<{ n: number }>(`select count(*)::int n from mcp_ask where user_id=$1 and not (app=$2 and tool=$3)`, [userId, app, tool])
-    if (n!.n >= 1000) return refuse(409, "too_many_settings")
-    await c.query(`insert into mcp_ask(user_id,app,tool,ask) values($1,$2,$3,$4) on conflict (user_id,app,tool) do update set ask=excluded.ask,at=clock_timestamp()`, [userId, app, tool, ask])
+/** At most 1,000 single settings; "every change" does not count, so a full list never keeps a person from being asked more. */
+export async function saveSettings(c: Reader, userId: string, app: string, changes: { tool: string; to: boolean }[]) {
+  const kept = changes.filter((n) => n.tool || n.to), tools = kept.map((n) => n.tool)
+  if (tools.some(Boolean)) {
+    const { rows: [n] } = await c.query<{ n: number }>(`select count(*)::int n from mcp_ask where user_id=$1 and tool<>'' and not (app=$2 and tool=any($3))`, [userId, app, tools])
+    if (n!.n + tools.filter(Boolean).length > 1000) return refuse(409, "too_many_settings")
   }
-  await writeAudit(c, `user:${userId}`, "mcp.ask_changed", { userId, app, ...(tool && { operation: tool }), ask })
+  if (kept.length < changes.length) await c.query(`delete from mcp_ask where user_id=$1 and app=$2 and tool=''`, [userId, app])
+  await c.query(`insert into mcp_ask(user_id,app,tool,ask) select $1,$2,x.tool,x.ask from unnest($3::text[],$4::boolean[]) x(tool,ask)
+    on conflict (user_id,app,tool) do update set ask=excluded.ask,at=clock_timestamp()`, [userId, app, tools, kept.map((n) => n.to)])
+  for (const { tool, to } of changes) await writeAudit(c, `user:${userId}`, "mcp.ask_changed", { userId, app, ...(tool && { operation: tool }), ask: to })
 }
 
 type Session = { user: { id: string }; session: { id: string } }
 const App = z.string().regex(/^[a-z][a-z0-9_-]{1,31}$/)
 /** One Save: settings of one app, each as it was shown and as it should be. */
 const Save = z.strictObject({ app: App, changes: z.array(z.strictObject({ tool: z.string().regex(/^[A-Za-z0-9_.-]{0,128}$/), from: z.boolean().nullable(), to: z.boolean() })
-  .refine((x) => x.from !== x.to && (x.tool !== "" || x.from !== null))).min(1).max(200) }).refine((x) => new Set(x.changes.map((n) => n.tool)).size === x.changes.length)
+  .refine((x) => x.from !== x.to && (x.tool !== "" || x.from !== null) && !isIP(x.tool))).min(1).max(200) }).refine((x) => new Set(x.changes.map((n) => n.tool)).size === x.changes.length)
 /** The apps this person can be asked about: what they hold, and where they already chose something. */
 const appsFor = async (c: Reader, userId: string) =>
   [...new Set([...await mcpHeld(userId, "app", c), ...(await c.query<{ app: string }>(`select distinct app||':' app from mcp_ask where user_id=$1`, [userId])).rows.map((r) => r.app)])]
 async function current(c: Reader, s: Session, x: z.infer<typeof Save>) {
   if (!(await appsFor(c, s.user.id)).some((p) => p.startsWith(`${x.app}:`))) return refuse(404, "not_found")
-  for (const { tool, from } of x.changes) if (await setting(c, s.user.id, x.app, tool) !== from) return refuse(409, "setting_changed")
+  const { rows } = await c.query<{ tool: string; ask: boolean }>(`select tool,ask from mcp_ask where user_id=$1 and app=$2`, [s.user.id, x.app]), now = new Map(rows.map((r) => [r.tool, r.ask]))
+  if (x.changes.some(({ tool, from }) => (now.get(tool) ?? (tool === "" ? false : null)) !== from)) return refuse(409, "setting_changed")
 }
 /** For the step-up routes: the name a passkey challenge gets, so that it confirms these changes and nothing else. */
 export async function askBinding(s: Session, ask: unknown) {
@@ -81,13 +101,13 @@ export const listAsks = (s: Session) => readSnapshot(async (c) => {
  *  A mailed code never fits: none is made for this. */
 export async function changeAsk(s: Session, r: Request, app: string) {
   let b: Record<string, unknown> | null = null
-  try { b = JSON.parse((await boundedBody(r, 16 * 1024)).toString("utf8")) } catch (e) { if (e instanceof ManifestError) throw e }
+  try { b = JSON.parse((await boundedBody(r, 64 * 1024)).toString("utf8")) } catch (e) { if (e instanceof ManifestError) throw e }
   const { method, code, ...rest } = b && typeof b === "object" ? b : {}
   const x = Save.safeParse({ ...rest, app }).data ?? refuse(400, "invalid_request")
   const userId = s.user.id, bound = await askBinding(s, x)
   return asActor({ actor: `user:${userId}`, userId, op: "mcp.ask.change" }, async () => {
     const verify = x.changes.every((n) => n.to) ? null : await stepUp(userId, s.session.id, [], method, code, async () => true, { only: bound })
-    await transaction(async (c) => { await current(c, s, x); await verify?.(c); for (const { tool, to } of x.changes) await saveSetting(c, userId, x.app, tool, to) })
+    await transaction(async (c) => { await current(c, s, x); await verify?.(c); await saveSettings(c, userId, x.app, x.changes) })
     return Response.json({ ok: true }, { headers: noStore })
   })
 }
@@ -114,11 +134,13 @@ export async function askTools(s: Session, app: string) {
         const code = e instanceof ManifestError ? e.code : "unavailable"
         if (code === "not_connected" || code === "app_not_granted") continue
         error = code
+        if (code === "rate_limited") continue // no app was asked
       }
       reached++
     }
     if (reached) await writeAudit(pool, `user:${userId}`, "mcp.actions_read", { userId, app, status: error ?? "ok" })
   })
+  if (!reached && error) return refuse(429, error)
   return Response.json({ connected: reached > 0, error, tools: [...tools.values()].sort((a, b) => a.tool < b.tool ? -1 : 1) }, { headers: noStore })
 }
 

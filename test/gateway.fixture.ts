@@ -52,7 +52,7 @@ function person(names: string[], change: Partial<GatewayCaller> = {}) {
   const id = `person-${++people}`, log: string[] = []
   const caller: GatewayCaller = { person: id, cacheKey: id, apps: names.map((app) => ({ app, name: app.toUpperCase() })),
     open: async (app, kind, tool, change) => { log.push(`open ${app} ${kind} ${tool}`); if (change?.asks) throw new ManifestError(409, "needs_approval"); return to(app) },
-    asks: async (_app, _tool, byDefault) => byDefault,
+    asks: async (_app, _tool, byDefault) => byDefault, settled: async (app, tool, args) => { log.push(`settled ${app} ${tool} ${args}`) },
     done: async (app, kind, tool, outcome) => { log.push(`done ${app} ${kind} ${tool} ${outcome}`) },
     propose: async () => ({ status: "waiting_for_approval" }), outcome: async () => { throw new ManifestError(404, "not_found") }, ...change }
   const use = async (name: string, input: unknown, signal?: AbortSignal) => {
@@ -183,7 +183,7 @@ check("an app that never finishes stops at the time limit, and a caller who left
 // ---- the gateway's tools ------------------------------------------------------------------------------------------------
 check("there are four tools, and no other name is one", async () => {
   assert.deepEqual(gatewayTools.map((t) => [t.name, t.annotations?.readOnlyHint, t.annotations?.destructiveHint]), [["search", true, false], ["describe", true, false], ["call", false, false], ["proposal_get", true, false]])
-  const caller = { person: "x", cacheKey: "x", apps: [], open: async () => to("x"), asks: async () => true, done: async () => {}, propose: async () => ({}), outcome: async () => ({ app: { app: "x", name: "X" }, status: "open", result: null }) }
+  const caller = { person: "x", cacheKey: "x", apps: [], open: async () => to("x"), asks: async () => true, settled: async () => {}, done: async () => {}, propose: async () => ({}), outcome: async () => ({ app: { app: "x", name: "X" }, status: "open", result: null }) }
   for (const name of ["execute", "toString", "__proto__"]) assert.equal(await callGateway(caller, name, {}), undefined)
 })
 
@@ -253,6 +253,20 @@ check("rule 9: what cannot be undone always asks, whatever the person chose; the
     for (const n of names) if (n !== "bad") assert.deepEqual([choice, n, told[n]], [choice, n, got[n] === waits])
     assert.deepEqual(Object.entries(locked).filter(([, l]) => l).map(([n]) => n), ["remove", "purge", "mail", "odd", "both"])
   }
+})
+
+check("rule P13: a destructive call by choice uses a fresh list, and is settled only by a clear answer or when nothing was sent", async () => {
+  let undoable = true, reply: App = (m, res) => send(res, answer(m, ok))
+  apps.settle = plain(() => [{ name: "rename", inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": undoable } }], (m, res, s) => reply(m, res, s))
+  const p = person(["settle"], { open: async () => to("settle") }), settled = () => p.log.filter((l) => l.startsWith("settled")).length
+  for (const [want, clear, app] of [["ok", 1, reply], ["ok", 1, (m, res) => send(res, answer(m, { ...ok, isError: true }))], ["app_refused", 1, (_, res) => send(res, "", 403)],
+    ["app_response_invalid", 0, (_, res) => send(res, "no")]] as [string, number, App][]) {
+    const before = settled(); reply = app
+    assert.deepEqual([want, await p.call("settle", "rename"), settled() - before], [want, want, clear])
+  }
+  const lists = asked("settle", "tools/list"), calls = asked("settle", "tools/call")
+  undoable = false
+  assert.deepEqual([await p.call("settle", "rename"), asked("settle", "tools/list") - lists, asked("settle", "tools/call") - calls], ["waiting_for_approval", 1, 0])
 })
 
 check("rule 9: a hint that turns destructive counts within 30 seconds", async () => {

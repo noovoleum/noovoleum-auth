@@ -10,7 +10,7 @@ import { mcpConnection, type McpToken } from "./guards.ts"
 import { MCP_RESOURCE } from "./mcp-resource.ts"
 import { derivedKey, origin } from "./keys.ts"
 import { appsOf } from "./mcp-apps.ts"
-import { callHash, saveSetting, setting } from "./mcp-ask.ts"
+import { callHash, saveSettings, sentMark, setting } from "./mcp-ask.ts"
 
 const refuse = (status: number, code: string): never => { throw new ManifestError(status, code) }
 const noStore = { "cache-control": "no-store" }
@@ -21,7 +21,7 @@ const PER_CONNECTION = 5, PER_PERSON = 10
 type Status = "open" | "running" | "done" | "failed" | "unknown" | "not_sent" | "tool_changed" | "denied" | "expired" | "cancelled"
 type Row = {
   id: string; user_id: string; connection_id: string; code_identifier: string; session_id: string; client_id: string; client_name: string | null
-  app: string; app_name: string; tool: string; title: string; definition: string; digest: string; arguments: string | null; result: string | null
+  app: string; app_name: string; tool: string; title: string; definition: string; call_hash: string; digest: string; arguments: string | null; result: string | null
   locked: boolean; status: Status; created_at: Date; expires_at: Date; finished_at: Date | null
 }
 /** What a person says yes to. The end time is in it, so nothing about a stored proposal can move after it was shown. Keyed, like the
@@ -38,6 +38,8 @@ const record = (c: Reader, p: Pick<Row, "user_id" | "app" | "tool" | "client_id"
 async function end(c: Reader, p: Row, from: "open" | "running", status: Status, result: string | null = null) {
   const { rowCount } = await c.query(`update mcp_proposal set status=$3,arguments=case when $3='unknown' then arguments end,result=$4,finished_at=clock_timestamp() where id=$1 and status=$2`, [p.id, from, status, result])
   if (!rowCount) return false
+  // A clear answer to the same call, asked again with a yes, settles one that got lost before (rule P13).
+  if (status === "done" || status === "failed") await c.query(`delete from verification where identifier=$1`, [sentMark(p.call_hash)])
   await record(c, p, from === "running" ? "outcome" : status as "denied" | "expired" | "cancelled", from === "running" ? status : undefined)
   return true
 }
@@ -177,8 +179,10 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
   // On its own, so that it can never undo the record above. Only when it was sent, so for the version of the tool the person saw, and not over what they
   // chose on another page meanwhile.
   const remembered = status !== "tool_changed" && status !== "not_sent" && await asActor(actor, () => transaction(async (c) => {
-    if (await setting(c, userId, p.app, p.tool) !== before) return false
-    await saveSetting(c, userId, p.app, p.tool, false)
+    const now = await setting(c, userId, p.app, p.tool)
+    if (now === false) return true // already so, nothing to record
+    if (now !== before) return false
+    await saveSettings(c, userId, p.app, [{ tool: p.tool, to: false }])
     return true
   })).catch((e) => { console.error("mcp choice not saved", e instanceof Error ? e.name : "unknown"); return false })
   return Response.json({ status: shown, remembered }, { headers: noStore })
@@ -200,4 +204,5 @@ export async function sweepProposals() {
   }))
   await pool.query(`update mcp_proposal set result=null where result is not null and finished_at<clock_timestamp()-interval '15 minutes'`)
   await pool.query(`delete from mcp_proposal where created_at<now()-interval '30 days' and status not in ('open','running')`)
+  await pool.query(`delete from verification where starts_with(identifier,$1) and "expiresAt"<=clock_timestamp()`, [sentMark("")])
 }

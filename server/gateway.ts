@@ -1,6 +1,7 @@
 // The tools of an app client (contract/designs/mcp-gateway.md rules 7 to 9 and 16): find, read and call the tools of the apps a
 // person granted. Who that person is, what they may use and the token for an app all come from `GatewayCaller`.
 import { createHash } from "node:crypto"
+import { isIP } from "node:net"
 import { McpSchema } from "effect/ai"
 import { z } from "zod"
 import { callTool, listTools, moved, type AppResult } from "./app-client.ts"
@@ -15,8 +16,11 @@ export type GatewayCaller = {
   apps: readonly GatewayApp[] // apps with at least one usable permission right now
   /** Rule 6. Called immediately before every request to an app, also a list. Checks the live connection, the grant and the rate,
    *  and returns the address with a fresh token. Throws ManifestError(status, code). */
-  /** With `change`, for a tool the person decides about: `needs_approval` when their choice is to be asked, and nothing starts. */
+  /** With `change`, for a tool the person decides about: `needs_approval` when it has to ask them, `already_ran` when they approved
+   *  this same call and it just ran. Then nothing starts. */
   open(app: string, kind: Kind, tool: string | null, change?: { asks: boolean; args: string }): Promise<{ url: string; token: string }>
+  /** Rule P13: a destructive call that ran by choice got a clear answer, or was not sent after all. */
+  settled(app: string, tool: string, args: string): Promise<void>
   /** Rule P12: whether such a tool asks this person right now. */
   asks(app: string, tool: string, byDefault: boolean): Promise<boolean>
   /** Rule 11. Called once for every list and call, however it ended and also when a list took several open(), one for each page;
@@ -50,17 +54,20 @@ async function limited<T>(person: string, app: string, f: () => Promise<T>): Pro
 
 /** Refusals that already have their record. */
 const recorded = new WeakSet<ManifestError>()
-/** One open() with its one done(). A done() that fails leaves the request without a record, so its answer is not given. */
+/** One open() with its one done(). A done() that fails leaves the request without a record, so its answer is not given. One that has
+ *  to ask the person first gets its record from call(), when the proposal is there. */
 async function opened<T>(caller: GatewayCaller, app: string, kind: Kind, tool: string | null, f: (to: { url: string; token: string }) => Promise<T>, change?: { asks: boolean; args: string }): Promise<T> {
   let outcome = "ok"
   try { return await f(await caller.open(app, kind, tool, change)) }
   catch (e) { const known = refusal(e); recorded.add(known); outcome = known.code; throw known }
-  finally { await caller.done(app, kind, tool, outcome) }
+  finally { if (outcome !== "needs_approval") await caller.done(app, kind, tool, outcome) }
 }
+/** The app itself says that it did not do it. */
+const answeredNo = (e: unknown) => e instanceof ManifestError && (e.code === "app_refused" || e.code === "app_error")
 
 // ---- the tools of one app (rule 8) --------------------------------------------------------------------------------------
 const AppTool = z.object({
-  name: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/), title: z.string().optional(), description: z.string().optional(),
+  name: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/).refine((n) => !isIP(n)), title: z.string().optional(), description: z.string().optional(),
   inputSchema: z.looseObject({ type: z.literal("object") }),
   annotations: z.object({ readOnlyHint: z.boolean().optional(), destructiveHint: z.boolean().optional() }).optional(),
   _meta: z.object({ ui: z.object({ visibility: z.array(z.string()).optional() }).optional(), "com.noovoleum/undoable": z.boolean().optional() }).optional(),
@@ -179,15 +186,25 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
   const from = appOf(caller, name)
   if (Buffer.byteLength(JSON.stringify(args)) > 64 * 1024) return refuse(413, "arguments_too_large")
   // The list first, with its own gate: fetching it can take 30 seconds, and the call's check must be the last thing before it.
-  const list = await listed(caller, name), t = toolIn(list.tools, toolName), kind = kindOf(t), sent = JSON.stringify(args)
+  const kept = lists.get(keyOf(caller, name))
+  let list: List = await listed(caller, name), t = toolIn(list.tools, toolName), kind = kindOf(t)
+  // What may destroy something never runs by choice on what the app said half a minute ago, as an approved call does not.
+  if (kind === "asks" && list === kept) { drop(keyOf(caller, name)); list = await listed(caller, name); t = toolIn(list.tools, toolName); kind = kindOf(t) }
+  const sent = JSON.stringify(args)
   if (kind !== "always") try {
     return await opened(caller, name, "call", toolName, async (to) => {
-      if (to.url !== list.url) { drop(keyOf(caller, name)); throw moved() }
-      return cleaned(from, await limited(caller.person, name, () => callTool(to, toolName, args, signal)))
+      let unclear = false
+      try {
+        if (to.url !== list.url) { drop(keyOf(caller, name)); throw moved() }
+        const r = await limited(caller.person, name, () => { unclear = true; return callTool(to, toolName, args, signal) })
+        unclear = false
+        return cleaned(from, r)
+      } catch (e) { if (answeredNo(e)) unclear = false; throw e }
+      finally { if (kind === "asks" && !unclear) await caller.settled(name, toolName, sent) }
     }, kind === "reads" ? undefined : { asks: kind === "asks", args: sent })
-  } catch (e) { if (!(e instanceof ManifestError && e.code === "needs_approval")) throw e } // recorded, and nothing was sent
+  } catch (e) { if (!(e instanceof ManifestError && e.code === "needs_approval")) throw e } // nothing was sent
   const answer = await caller.propose({ app: name, tool: toolName, title: t.title, definition: definitionOf(list.url, t), args: sent, locked: kind === "always" })
-  if (kind === "always") await caller.done(name, "call", toolName, "needs_approval")
+  await caller.done(name, "call", toolName, "needs_approval")
   return new McpSchema.CallToolResult({ content: [text(JSON.stringify(answer))] })
 }
 
@@ -223,7 +240,7 @@ export async function runApproved(person: string, open: () => Promise<{ url: str
   } catch (e) {
     const { code } = refusal(e)
     if (!sent) return { status: code === "app_address_changed" ? "tool_changed" : "not_sent", result: null }
-    if (code === "app_refused" || code === "app_error") return { status: "failed", result: null }
+    if (answeredNo(e)) return { status: "failed", result: null }
     throw e
   }
 }
@@ -235,7 +252,7 @@ const TOOLS: Record<string, Tool> = {
     input: z.strictObject({ query: z.string().min(1).max(500), app: app.optional() }), run: (caller, a, signal) => search(caller, a.query, a.app, signal) },
   describe: { description: "Show one tool of an app: its description, input schema and hints. Read it before the first call.", readOnly: true,
     input: z.strictObject({ app, tool }), run: (caller, a) => describe(caller, a.app, a.tool) },
-  call: { description: "Call one tool of an app as the signed-in person. A tool that needs approval does not run: you get a proposal and a link. Give the person the link, then read the outcome with proposal_get. After denied_recently, stop: the person said no, and the same call is refused for 15 minutes.", readOnly: false,
+  call: { description: "Call one tool of an app as the signed-in person. A tool that needs approval does not run: you get a proposal and a link. Give the person the link, then read the outcome with proposal_get. After denied_recently, stop: the person said no, and the same call is refused for 15 minutes. After already_ran, read the outcome with proposal_get: the person approved this same call, it ran less than 15 minutes ago and is not repeated.", readOnly: false,
     input: z.strictObject({ app, tool, arguments: z.record(z.string(), z.unknown()).optional().describe("Fits the tool's input schema") }),
     run: (caller, a, signal) => call(caller, a.app, a.tool, a.arguments ?? {}, signal) },
   proposal_get: { description: "Show whether the person approved a proposal, and what the app answered. The answer is kept for 15 minutes. Never repeat a call whose status is unknown: it may have happened.", readOnly: true,
