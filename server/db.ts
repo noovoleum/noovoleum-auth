@@ -8,7 +8,9 @@ import { APIError } from "better-auth/api"
  *  `confirmPasskey`: spends the confirmation that adding a passkey needs (guards.ts calls it); absent = no session. */
 export type Actor = { actor: string; op: string; userId?: string; system?: boolean; enrollmentSession?: AuthContext["session"] | null; databaseConflict?: string; confirmPasskey?: (proof: string | null) => Promise<void>
   /** Set only by server/mcp.ts: the client and tool acting for this person. writeAudit adds them to every event. */
-  mcp?: { client: string; name: string | null; tool: string } }
+  mcp?: { client: string; name: string | null; tool: string }
+  /** Set while this request ends sessions for safety: whose app agents end with them, or only those approved in one session. */
+  endAgents?: { userId: string; session: string | null } }
 export const actorCtx = new AsyncLocalStorage<Actor>()
 export const asActor = <A>(a: Actor, f: () => Promise<A>) => actorCtx.run(a, f)
 
@@ -20,6 +22,12 @@ export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, ma
  *  sign-in connections in `pool`. */
 export const discoveryPool = new pg.Pool({ connectionString: process.env.DATABASE_URL, application_name: "noov-discovery", max: 2, statement_timeout: 750, connectionTimeoutMillis: 750 })
 export type Reader = { query<R extends pg.QueryResultRow = any>(text: string, values?: unknown[]): Promise<Pick<pg.QueryResult<R>, "rows" | "rowCount">> }
+/** One transaction under the access lock, which every change of access takes first. */
+export const transaction = async <T>(f: (c: Reader) => Promise<T>) => {
+  const c = await pool.connect()
+  try { await c.query("begin"); await c.query(`select revision from acl_revision where one for update`); const r = await f(c); await c.query("commit"); return r }
+  catch (e) { await c.query("rollback"); throw e } finally { c.release() }
+}
 /** The reader of the engine transaction this async chain runs in (enrolment). A read taken inside it rides that
  *  transaction's own connection: a fresh pool checkout there can starve against a full pool (DB_POOL_MAX=2) while
  *  the transaction holds its connection — the session-create choke-point check deadlocked an enrolment that way. */

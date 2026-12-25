@@ -13,7 +13,7 @@ import { auth } from "./auth.ts"
 import { activeUser, asActor, pool, poolMax, readSnapshot, type Actor, type Reader } from "./db.ts"
 import { addMember, boundedBody, changeMemberRoles, listApps, listAppRoles, PERM, provisionApp, provisionCheck, readApp, readOrg, saveAppRole, stepUp, transaction } from "./engine.ts"
 import { callGateway, gatewayTools, runApproved, type GatewayApp } from "./gateway.ts"
-import { assertOffer, byResource, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpKind, mcpReach, mcpSignedIn, mcpTick, verifyMcpToken, type McpConfirmed, type McpKind, type McpToken } from "./guards.ts"
+import { assertOffer, byResource, endTokens, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpInSession, mcpKind, mcpReach, mcpSignedIn, mcpTick, verifyMcpToken, type McpConfirmed, type McpKind, type McpToken } from "./guards.ts"
 import { origin } from "./keys.ts"
 import { appGrants, appsOf, openApp } from "./mcp-apps.ts"
 import { asks, askTools, changeAsk, listAsks, settled } from "./mcp-ask.ts"
@@ -66,12 +66,14 @@ async function consoleRequest(r: Request, f: (s: { user: { id: string }; session
 }
 
 /** GET /v1/mcp/connections: the agents connected as this person, from any of their sessions. One whose tokens were revoked,
- *  spent twice or expired is not connected any more, though its row stays until its session ends. One that was approved a moment
- *  ago and has not exchanged its code yet is listed, so that the person can end it. */
+ *  spent twice or expired is not connected any more, though its row stays until its session ends or the sweep takes it. One that was
+ *  approved a moment ago and has not exchanged its code yet is listed, so that the person can end it. `used`: its last renewal. A call
+ *  needs a token at most 5 minutes old, so nothing more has to be written for it. */
 export const listMcpConnections = (r: Request) => consoleRequest(r, async (s) => {
-  const { rows } = await pool.query<{ id: string; name: string | null; created_at: Date; permissions: string[]; kind: McpKind }>(`select m.id,cl.name,m.created_at,m.permissions,cl.metadata->>'noovMcpClient' kind
+  const { rows } = await pool.query<{ id: string; name: string | null; created_at: Date; used: Date | null; permissions: string[]; kind: McpKind }>(`select m.id,cl.name,m.created_at,m.permissions,cl.metadata->>'noovMcpClient' kind,
+      (select max(t."createdAt") from "oauthRefreshToken" t where t."authorizationCodeId"=m.code_identifier) used
     from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id
-    join session s on s.id=m.session_id and s."expiresAt">clock_timestamp() where m.user_id=$1
+    where m.user_id=$1 and ${mcpInSession}
       and (${mcpSignedIn} or exists (select 1 from verification v where v.identifier=m.code_identifier and v."expiresAt">clock_timestamp())) order by m.created_at desc,m.id`, [s.user.id])
   return Response.json(await Promise.all(rows.map(async ({ permissions, kind, ...m }) => ({ ...m, grants: await grantsFor(kind, permissions, pool) }))), { headers: noStore })
 })
@@ -80,10 +82,10 @@ export const endMcpConnection = (r: Request, connection: string) => consoleReque
   if (!id.safeParse(connection).success) return refuse(404, "not_found")
   const userId = s.user.id
   await asActor({ actor: `user:${userId}`, userId, op: "mcp.disconnect" }, () => transaction(async (c) => { // the lock orders it against running calls
-    const { rows: [m] } = await c.query<{ session_id: string; client_id: string; name: string | null }>(`delete from mcp_connection where id=$1 and user_id=$2
-      returning session_id,client_id,(select name from "oauthClient" where "clientId"=client_id) name`, [connection, userId])
+    const { rows: [m] } = await c.query<{ code: string; client_id: string; name: string | null }>(`delete from mcp_connection where id=$1 and user_id=$2
+      returning code_identifier code,client_id,(select name from "oauthClient" where "clientId"=client_id) name`, [connection, userId])
     if (!m) return refuse(404, "not_found")
-    await c.query(`delete from "oauthRefreshToken" where "userId"=$1 and "sessionId"=$2 and "clientId"=$3`, [userId, m.session_id, m.client_id])
+    await endTokens(c, userId, [m.code])
     await asActor({ actor: `user:${userId}`, userId, op: "mcp.disconnect", mcp: { client: m.client_id, name: m.name, tool: "disconnect" } },
       () => writeAudit(c, `user:${userId}`, "mcp.disconnected", { userId }))
   }))
@@ -243,7 +245,7 @@ async function callApps(caller: Caller["Service"], name: string, input: unknown)
   try {
     if (!known) { await auditRefused(as, "unknown_tool"); return undefined }
     return await callGateway({
-      person: token.userId, apps: caller.apps, cacheKey: JSON.stringify([token.userId, token.sessionId, token.clientId, caller.permissions]),
+      person: token.userId, apps: caller.apps, cacheKey: JSON.stringify([token.userId, token.code, token.clientId, caller.permissions]),
       // The request itself was counted at the gate, so the first app is; every further app counts again (rule 6).
       open: (app, _kind, tool, change) => { const counted = !asked.size || asked.has(app); asked.add(app); return inPlace(() => openApp(token, app, counted, tool, change)) },
       // If this fails, the same call only asks once more.
