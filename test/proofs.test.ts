@@ -17505,6 +17505,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const p = await ask(t.access_token, args)
     expect([p.status, p.approve_at]).toEqual(["waiting_for_approval", `${ORIGIN}/approvals?id=${p.proposal}`])
     expect((await ask(t.access_token, args)).proposal).toBe(p.proposal) // asking again makes no second one
+    expect((await ask(t.access_token, { note: SECRET, id: "T-9" })).proposal).toBe(p.proposal) // nor in another order
     const shown = (await proposals()).find((x) => x.id === p.proposal)!
     expect([shown.status, shown.agent, shown.app, JSON.parse(shown.arguments!)]).toEqual(["open", "Hermes", A, args])
     expect(JSON.parse((await outcomeOf(t.access_token, p.proposal))[0]!).status).toBe("open")
@@ -17588,12 +17589,21 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const key = await softPasskey(me), t = (await connect([aEdit, bView])).access_token
     const make = async (n: number) => (await ask(t, { n })).proposal
     const [once, late, no, cut, moved] = [await make(1), await make(2), await make(3), await make(4), await make(5)]
-    // Two different good confirmations at the same moment.
-    const both = await Promise.all([approve(once, await withPasskey(key, once, await digestOf(once))), approve(once, await steps.next())])
+    // Two different good confirmations, both let in while the proposal is open: the lock is held until both wait for it.
+    const code = await steps.next(), shown = await digestOf(once), touch = await withPasskey(key, once, shown), gate = await db.connect()
+    let both: [number, string][]
+    try {
+      await gate.query("begin"); await gate.query("select revision from acl_revision where one for update")
+      const sent = [touch, code].map((proof) => decide(once, { decision: "approve", digest: shown, ...proof }))
+      for (let n = 0; (await q(`select 1 from pg_stat_activity where datname=current_database() and wait_event_type='Lock' and query like 'select revision from acl_revision%'`)).length < 2; n++) { expect(n).toBeLessThan(2000); await Bun.sleep(5) }
+      await gate.query("commit")
+      both = await Promise.all(sent)
+    } finally { await gate.query("rollback").catch(() => {}); gate.release() }
     expect([both.filter((b) => b[0] === 200), deleted().map((s) => s.args)]).toEqual([[[200, "done"]], [{ n: 1 }]])
-    // The digest is not a plain hash of what is in the row: short arguments could be guessed from one.
+    // The digest is keyed, because short arguments could be guessed from a plain hash of what is in the row.
     const [row] = await q<Record<string, any>>(`select * from mcp_proposal where id=$1`, [once])
-    expect(row!.digest).not.toBe(createHash("sha256").update(JSON.stringify([row!.id, row!.user_id, row!.connection_id, row!.code_identifier, row!.client_id, row!.app, row!.tool, row!.definition, '{"n":1}', row!.expires_at.toISOString()])).digest("hex"))
+    const secret = createHmac("sha256", env.KEY_ENCRYPTION_SECRET ?? env.BETTER_AUTH_SECRET!).update("noov:mcp-proposals").digest("hex")
+    expect(row!.digest).toBe(createHmac("sha256", secret).update(JSON.stringify([row!.id, row!.user_id, row!.connection_id, row!.code_identifier, row!.client_id, row!.app, row!.tool, row!.definition, '{"n":1}', row!.expires_at.toISOString()])).digest("hex"))
     // Without access to the app, the agent still learns how it ended, but not what the app said.
     await holds([bView])
     try { expect(await outcomeOf(t, once)).toEqual([JSON.stringify({ proposal: once, status: "done" })]) } finally { await holds([aView, aEdit, bView]) }
@@ -17613,7 +17623,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     onList = async () => { onList = async () => {}; anew = (await connect([aEdit, bView], passkey)).access_token }
     try { expect(await approve(moved, await withPasskey(key, moved, await digestOf(moved)))).toEqual([200, "not_sent"]) } finally { onList = async () => {} }
     expect((await call(anew, A, "ticket_close")).text).toContain("ticket_close ran") // it works, so only being another one stopped the call
-    expect(await approve(cut, await steps.peek())).toEqual([409, "proposal_cancelled"]) // and so for one that was still open
+    expect((await approve(cut, await steps.peek()))[0]).toBe(409) // and so for one that was still open, whether or not the sweep was first
     expect([await status(cut), deleted().length]).toEqual(["cancelled", 1])
   }), 180_000)
 

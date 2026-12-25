@@ -22,6 +22,8 @@ type Row = {
   app: string; app_name: string; tool: string; title: string; definition: string; digest: string; arguments: string | null; result: string | null
   status: Status; created_at: Date; expires_at: Date; finished_at: Date | null
 }
+/** The same arguments with their names in one order, to tell whether two calls are the same. Never what is stored or sent. */
+const inOrder = (args: string) => JSON.stringify(JSON.parse(args), (_, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : 1)) : v)
 /** What a person says yes to. The end time is in it, so nothing about a stored proposal can move after it was shown. Keyed, like the
  *  call's own hash: it outlives the arguments, which can be short enough to guess from a plain one. */
 const digestOf = (p: Pick<Row, "id" | "user_id" | "connection_id" | "code_identifier" | "client_id" | "app" | "tool" | "definition">, args: string, expires: Date) =>
@@ -58,12 +60,12 @@ export async function propose(token: McpToken, call: { app: string; tool: string
     const app = (await appsOf(c, live.permissions)).find((a) => a.app === call.app) ?? refuse(403, "app_not_granted")
     const { rows: [m] } = await c.query<{ id: string; code_identifier: string }>(`select id,code_identifier from mcp_connection where user_id=$1 and session_id=$2 and client_id=$3`, [token.userId, token.sessionId, token.clientId])
     // Keyed: arguments can be short enough to guess from a plain hash.
-    const hash = createHmac("sha256", key()).update(JSON.stringify([m!.code_identifier, call.app, call.tool, call.definition, call.args])).digest("hex")
+    const hash = createHmac("sha256", key()).update(JSON.stringify([m!.code_identifier, call.app, call.tool, call.definition, inOrder(call.args)])).digest("hex")
     const { rows: [open] } = await c.query<Row>(`select * from mcp_proposal where connection_id=$1 and call_hash=$2 and status='open'`, [m!.id, hash])
     if (open && open.expires_at.getTime() > Date.now()) return open
     if (open) await end(c, open, "open", "expired")
     // A no counts for a while, so that asking again and again does not wear the person down.
-    if ((await c.query(`select 1 from mcp_proposal where connection_id=$1 and call_hash=$2 and status='denied' and finished_at>clock_timestamp()-interval '15 minutes'`, [m!.id, hash])).rowCount) return refuse(409, "denied_recently")
+    if ((await c.query(`select 1 from mcp_proposal where user_id=$3 and connection_id=$1 and call_hash=$2 and status='denied' and finished_at>clock_timestamp()-interval '15 minutes'`, [m!.id, hash, token.userId])).rowCount) return refuse(409, "denied_recently")
     const { rows: [n] } = await c.query<{ mine: number; all: number }>(`select count(*) filter (where connection_id=$2)::int mine,count(*)::int "all" from mcp_proposal
       where user_id=$1 and status='open' and expires_at>clock_timestamp()`, [token.userId, m!.id])
     if (n!.mine >= PER_CONNECTION || n!.all >= PER_PERSON) return refuse(429, "too_many_proposals")

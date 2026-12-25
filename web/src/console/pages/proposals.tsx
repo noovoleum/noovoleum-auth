@@ -51,18 +51,15 @@ function Items({ title, items, selected }: { title: string; items: Proposal[]; s
   </section>
 }
 
-/** A text as it is, in quotes when it could be taken for another kind of value: "false" is not false. */
-const written = (v: unknown) => {
-  if (typeof v !== "string") return JSON.stringify(v, null, 2)
-  try { JSON.parse(v) } catch { if (v && v === v.trim()) return v }
-  return JSON.stringify(v)
-}
+/** Every text in quotes, as it is: "false" is not false, whatever letters it is written with. */
+const written = (v: unknown) => typeof v === "string" ? `"${v}"` : JSON.stringify(v, null, 2)
+const nameOf = (k: string) => /^[\w.-]+$/.test(k) ? k : JSON.stringify(k)
 function Arguments({ value }: { value: string }) {
   const rows = Object.entries(JSON.parse(value) as Record<string, unknown>)
   if (!rows.length) return <p className="text-sm text-muted-foreground">Sent without any details.</p>
   return <dl className="overflow-hidden rounded-lg border text-[13px]">
     {rows.map(([k, v]) => <div key={k} className="grid border-t first:border-t-0 sm:grid-cols-[10rem_minmax(0,1fr)]">
-      <dt className="bg-muted/60 px-3 py-2 text-muted-foreground [overflow-wrap:anywhere]">{plain(k)}</dt>
+      <dt className="bg-muted/60 px-3 py-2 text-muted-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">{plain(nameOf(k))}</dt>
       <dd className="px-3 py-2 font-mono whitespace-pre-wrap [overflow-wrap:anywhere]">{plain(written(v))}</dd>
     </div>)}
   </dl>

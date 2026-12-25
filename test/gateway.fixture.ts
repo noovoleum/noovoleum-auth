@@ -272,17 +272,32 @@ check("an approved call: sent once if the tool is still the one shown, and unkno
   assert.equal(sent(), before)
 })
 
-check("an approved call has places of its own: the agent's calls cannot use them up", async () => {
+check("an approved call has places of its own, which no agent's calls can use up, and keeps one from the list to the answer", async () => {
   const h = held()
   apps.crowded = (m, res, s) => m.method === "tools/call" && m.params.name === "remove" ? send(res, answer(m, ok)) : m.method === "tools/list" ? plain([...one, { name: "remove", inputSchema: schema }])(m, res, s) : h.app(m, res, s)
   let kept: Parameters<GatewayCaller["propose"]>[0] | undefined
   const p = person(["crowded"], { person: "same", propose: async (c) => { kept = c; return { status: "waiting_for_approval" } } })
   await p.call("crowded", "remove")
-  const two = [p.call("crowded"), p.call("crowded")]
-  await until(() => h.waiting.length === 2)
-  assert.deepEqual([await p.call("crowded"), (await runApproved("same", async () => to("crowded"), kept!)).status], ["busy", "done"])
+  const others = Array.from({ length: 4 }, () => person(["crowded"])), run = async (open = async () => to("crowded")) => (await runApproved("same", open, kept!)).status
+  for (const o of others) await o.describe("crowded", "show")
+  const eight = [p, ...others.slice(1)].flatMap((o) => [o.call("crowded"), o.call("crowded")]) // all the app has, and both of this person's
+  await until(() => h.waiting.length === 8)
+  assert.deepEqual([await p.call("crowded"), await others[0]!.call("crowded"), await run()], ["busy", "busy", "done"])
   h.release()
-  assert.deepEqual(await Promise.all(two), ["ok", "ok"])
+  assert.deepEqual(new Set(await Promise.all(eight)), new Set(["ok"]))
+  // While one waits, another keeps its place between its list and its call: a third cannot take it.
+  let go = () => {}, opens = 0, third = ""
+  const gate = new Promise<void>((r) => { go = r }), waits = run(async () => { await gate; return to("crowded") })
+  const first = await run(async () => { if (++opens === 2) third = await run(); return to("crowded") })
+  go()
+  assert.deepEqual([first, third, await waits], ["done", "not_sent", "done"])
+})
+
+check("each read of an outcome leaves a record, also without access to the app any more", async () => {
+  const outcome = async () => ({ app: { app: "gone", name: "Gone" }, status: "done", result: JSON.stringify(ok) }), proposal = "00000000-0000-4000-8000-000000000000"
+  const p = person(["gone"], { outcome }), lost = person([], { outcome })
+  assert.deepEqual([(await p.use("proposal_get", { proposal })).content.length, p.log], [3, ["done gone list null ok"]])
+  assert.deepEqual([(await lost.use("proposal_get", { proposal })).content.length, lost.log], [1, ["done gone list null app_not_granted"]])
 })
 
 check("tools for pages, with parameter headers, a bad name or a name used twice are left out everywhere", async () => {

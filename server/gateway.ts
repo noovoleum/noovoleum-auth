@@ -191,16 +191,19 @@ async function outcome(caller: GatewayCaller, proposal: string) {
 }
 
 /** Rules P4 and P5: one approved call, checked before the list and again before it is sent. It has
- *  places of its own, so the agent's calls cannot use them up. Throws when nobody can say whether it happened; until it is sent, it has not. */
+ *  places of its own, so agents' calls cannot use them up, and keeps one from the list to the answer. Throws when nobody can say whether it happened; until it is sent, it has not. */
 export async function runApproved(person: string, open: () => Promise<{ url: string; token: string }>, p: Parameters<Runner>[1]): ReturnType<Runner> {
   let sent = false
   try {
-    const list = await open(), now = usable(await limited(`${person} approved`, p.app, () => listTools(list, open))).find((t) => t.name === p.tool)
-    if (!now || definitionOf(now) !== p.definition) return { status: "tool_changed", result: null }
-    const to = await open()
-    if (to.url !== list.url) return { status: "tool_changed", result: null }
-    const r = await limited(`${person} approved`, p.app, () => { sent = true; return callTool(to, p.tool, JSON.parse(p.args)) })
-    return { status: r.isError ? "failed" : "done", result: JSON.stringify(r) }
+    return await limited(`${person} approved`, `${p.app} approved`, async (): ReturnType<Runner> => {
+      const list = await open(), now = usable(await listTools(list, open)).find((t) => t.name === p.tool)
+      if (!now || definitionOf(now) !== p.definition) return { status: "tool_changed", result: null }
+      const to = await open(), args = JSON.parse(p.args)
+      if (to.url !== list.url) return { status: "tool_changed", result: null }
+      sent = true
+      const r = await callTool(to, p.tool, args)
+      return { status: r.isError ? "failed" : "done", result: JSON.stringify(r) }
+    })
   } catch (e) {
     const { code } = refusal(e)
     if (!sent) return { status: "not_sent", result: null }
@@ -216,7 +219,7 @@ const TOOLS: Record<string, Tool> = {
     input: z.strictObject({ query: z.string().min(1).max(500), app: app.optional() }), run: (caller, a, signal) => search(caller, a.query, a.app, signal) },
   describe: { description: "Show one tool of an app: its description, input schema and hints. Read it before the first call.", readOnly: true,
     input: z.strictObject({ app, tool }), run: (caller, a) => describe(caller, a.app, a.tool) },
-  call: { description: "Call one tool of an app as the signed-in person. A tool that may delete or overwrite something does not run: you get a proposal and a link. Give the person the link, then read the outcome with proposal_get.", readOnly: false,
+  call: { description: "Call one tool of an app as the signed-in person. A tool that may delete or overwrite something does not run: you get a proposal and a link. Give the person the link, then read the outcome with proposal_get. After denied_recently, stop: the person said no, and the same call is refused for 15 minutes.", readOnly: false,
     input: z.strictObject({ app, tool, arguments: z.record(z.string(), z.unknown()).optional().describe("Fits the tool's input schema") }),
     run: (caller, a, signal) => call(caller, a.app, a.tool, a.arguments ?? {}, signal) },
   proposal_get: { description: "Show whether the person approved a proposal, and what the app answered. The answer is kept for 15 minutes. Never repeat a call whose status is unknown: it may have happened.", readOnly: true,
