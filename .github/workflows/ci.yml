@@ -47,16 +47,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: |
           bun run build:server
-          cp server/detections.ts "$TMPDIR/fixed.ts"
-          sed 's/order by event_outbox\.seq limit 1/order by seq limit 1/' "$TMPDIR/fixed.ts" > "$TMPDIR/old.ts"
-          ! cmp -s "$TMPDIR/fixed.ts" "$TMPDIR/old.ts"
-          run() { rc=0; timeout 600 bun test test/proofs.test.ts --timeout 60000 -t "$2" > "$TMPDIR/out.log" 2>&1 || rc=$?; echo "== $1 rc=$rc"; grep -E '\((pass|fail)\) f7 detections|\(unnamed\)|PROBE|outbox detections:|^ *[0-9]+ (pass|fail)$|Expected:|Received:|sinkLag|proofs.test.ts:[0-9]+:' "$TMPDIR/out.log" || true; }
-          two='^f7 (outbox follow-ups|detections)'
-          python3 probe.py
-          run fixed "$two"
-          cp "$TMPDIR/old.ts" server/detections.ts; run old "$two"; run old-again "$two"; run old-alone '^f7 detections'
-          PROBE_PAD=1 run old-padded "$two"
-          cp "$TMPDIR/fixed.ts" server/detections.ts; PROBE_PAD=1 run fixed-padded "$two"
+          timeout 600 bun test test/proofs.test.ts --timeout 60000 -t '^f7 detections' 2>&1 | grep -E '\((pass|fail)\)|^ *[0-9]+ (pass|fail)$'
   natural:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -100,7 +91,8 @@ jobs:
         env:
           TMPDIR: ${{ runner.temp }}
         run: |
-          sed -i 's/order by event_outbox\.seq limit 1/order by seq limit 1/' server/detections.ts
-          python3 probe.py
+          git fetch -q --depth 1 origin main
+          git checkout -q FETCH_HEAD -- server test contract
+          git log -1 --format='main is %h' FETCH_HEAD
           rc=0; timeout 1800 bun contract/build/run-proofs-parallel.ts > "$TMPDIR/out.log" 2>&1 || rc=$?
-          echo "== natural rc=$rc"; grep -E '\((pass|fail)\) f7 detections|\(fail\)|PROBE|outbox detections:' "$TMPDIR/out.log" || true
+          echo "== natural rc=$rc"; grep -B45 -E '^\[w[0-9]+\] \(fail\)' "$TMPDIR/out.log" || true
