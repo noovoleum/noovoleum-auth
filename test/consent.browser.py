@@ -511,6 +511,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-7-apps-asked-{tag}.png", full_page=True)
+                if width <= 768:  # a narrower phone: the longest name still fits on one line
+                    page.set_viewport_size({"width": 375, "height": 667})
+                    assert box("Tickets: Approve transfers").bounding_box()["height"] == 32
+                    if shots:
+                        page.screenshot(path=f"{shots}/mcp-11-apps-asked-375-{theme}.png", full_page=True)
+                    page.set_viewport_size({"width": width, "height": height})
                 # The hint: on hover, on focus and on a press of what cannot be chosen, which stays unchosen.
                 tip = page.get_by_role("tooltip")
                 square = lambda x: x.locator("[aria-hidden] > span")
@@ -525,7 +531,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(tip).to_have_count(0)
                 # A box looks the same whoever asked for it; what was asked has an outline around it, also unticked and greyed.
                 look = lambda x: square(x).evaluate("e => [getComputedStyle(e.firstElementChild).backgroundColor, getComputedStyle(e.firstElementChild).borderColor, e.querySelectorAll('svg').length]")
-                outlined = lambda x: square(x).evaluate("e => getComputedStyle(e).outlineStyle !== 'none'")
+                outlined = lambda x: square(x).evaluate("e => { const s = getComputedStyle(e); return s.outlineStyle === 'solid' && s.outlineOffset === '2px' && s.outlineColor !== getComputedStyle(e.firstElementChild).borderColor }")
                 ticked = look(box("Tickets: View"))
                 box("Tickets: Assign").click()
                 box("Tickets: Create").click()
@@ -546,6 +552,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.keyboard.press("Tab")
                 expect(box("Tickets: Restore archived")).to_be_focused()
                 expect(tip).to_contain_text(LACKS)
+                page.wait_for_timeout(300)
+                assert abs(middle(tip.locator("> :last-child")) - middle(square(box("Tickets: Restore archived")))) < 2  # on focus too
                 page.keyboard.press("Space")
                 expect(box("Tickets: Restore archived")).not_to_be_checked()
                 page.keyboard.press("Escape")

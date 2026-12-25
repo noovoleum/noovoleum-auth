@@ -45,8 +45,8 @@ const joined = (grants: readonly Grant[], lacking: readonly Grant[]): Grant[] =>
 function Hinted({ name, hint, off, box, className, children, ...props }: { name: string; hint: string; off: boolean; box?: ReactNode; className: string; children: ReactNode; role: "radio" | "checkbox"; "aria-checked": boolean; onClick?: () => void }) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null)
   return <Tooltip toggleable={off} disabled={!hint}>
-    <TooltipTrigger {...props} aria-label={name} aria-disabled={off || undefined} className={cn("outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50", off && "cursor-not-allowed", className)}>{box && <span ref={setAnchor} aria-hidden className="shrink-0">{box}</span>}{children}</TooltipTrigger>
-    <TooltipContent anchor={anchor} sideOffset={box ? 8 : undefined} className="max-w-64">{hint}</TooltipContent>
+    <TooltipTrigger {...props} aria-label={name} aria-disabled={off || undefined} className={cn("outline-hidden focus-visible:ring-[3px] focus-visible:ring-ring/50", off && "cursor-not-allowed", className)}>{box && <span ref={setAnchor} aria-hidden className="shrink-0">{box}</span>}{children}</TooltipTrigger>
+    <TooltipContent anchor={anchor} sideOffset={box ? 11 : undefined} className="max-w-64">{hint}</TooltipContent>
   </Tooltip>
 }
 
@@ -108,7 +108,7 @@ function AppGrant({ grant, asked, selected, onChange }: { grant: Grant; asked: R
                 {r.actions.map((a) => {
                   const on = selected.has(a.permission), wanted = asked.has(a.permission)
                   return <Hinted key={a.permission} role="checkbox" aria-checked={on} name={`${r.name}: ${a.label}`} hint={[wanted && REQUESTED, a.lacking && missing].filter(Boolean).join(". ")} off={!!a.lacking}
-                    box={<Box on={on} wanted={wanted} off={a.lacking} />} onClick={a.lacking ? undefined : () => set([a], () => !on)} className="-ml-1 flex min-h-6 items-center gap-2 rounded px-1 text-left touch:min-h-8">
+                    box={<Box on={on} wanted={wanted} off={a.lacking} />} onClick={a.lacking ? undefined : () => set([a], () => !on)} className="-ml-1 flex min-h-6 items-center gap-1.5 rounded pr-0.5 pl-1 text-left touch:min-h-8">
                     <span className={cn("min-w-0 [overflow-wrap:anywhere]", a.lacking && "text-muted-foreground opacity-50")}>{a.label}</span>
                   </Hinted>
                 })}
