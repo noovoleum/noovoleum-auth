@@ -129,8 +129,9 @@ export const mcpReach = async (userId: string, kind: McpKind | null, c: Reader):
 }
 /** Rule 17: a scope with two colons or more names a permission. */
 const askedIn = (scope: unknown) => {
-  const all = typeof scope === "string" ? [...new Set(scope.split(" ").filter(Boolean))] : [], asked = all.filter((s) => s.split(":").length > 2)
-  return { asked: asked.join(" "), rest: all.filter((s) => !asked.includes(s)) }
+  const asked: string[] = [], rest: string[] = []
+  for (const s of new Set(typeof scope === "string" ? scope.split(" ").filter(Boolean) : [])) (s.split(":").length > 2 ? asked : rest).push(s) // one pass: anyone can send a long list
+  return { asked: asked.join(" "), rest }
 }
 /** As they stand in an address. The signed request has to fit through sign-in, the emailed link and the page. */
 const ASKED_MAX = 4096
@@ -560,7 +561,7 @@ async function authorizeGuard(ctx: Ctx) {
     // parameter of ours. requireFreshness has just dropped every one a client sent, and the provider signs this one.
     const { asked, rest } = askedIn(q.scope)
     if (asked) {
-      if (encodeURIComponent(asked).length > ASKED_MAX) return redirectError(ctx, await offerRedirect(q), q, "invalid_scope", "too many permissions")
+      if (new URLSearchParams([["", asked]]).toString().length - 1 > ASKED_MAX) return redirectError(ctx, await offerRedirect(q), q, "invalid_scope", "too many permissions")
       if (rest.length && !MCP_SCOPES.every((s) => rest.includes(s))) return redirectError(ctx, await offerRedirect(q), q, "invalid_scope", `${MCP_SCOPES.join(" and ")} are required`)
       if (rest.length) q.scope = rest.join(" "); else delete q.scope // the client's own
       q.noov_asked = asked

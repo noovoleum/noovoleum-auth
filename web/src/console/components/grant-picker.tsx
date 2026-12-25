@@ -40,10 +40,10 @@ const joined = (grants: readonly Grant[], lacking: readonly Grant[]): Grant[] =>
 })
 
 /** A button that says more on hover, on focus and, when it cannot be used, on a press or tap. It is never `disabled`, which would
- *  keep all three from it. The hint is part of its name, so it does not depend on seeing the tooltip. */
+ *  keep all three from it. The tooltip describes it to a screen reader, open or not, so the hint is not in its name too. */
 function Hinted({ name, hint, off, className, children, ...props }: { name: string; hint: string; off: boolean; className: string; children: ReactNode; role: "radio" | "checkbox"; "aria-checked": boolean; onClick?: () => void }) {
   return <Tooltip toggleable={off} disabled={!hint}>
-    <TooltipTrigger {...props} aria-label={hint ? `${name}. ${hint}` : name} aria-disabled={off || undefined} className={cn("outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50", off && "cursor-not-allowed", className)}>{children}</TooltipTrigger>
+    <TooltipTrigger {...props} aria-label={name} aria-disabled={off || undefined} className={cn("outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50", off && "cursor-not-allowed", className)}>{children}</TooltipTrigger>
     <TooltipContent className="max-w-64">{hint}</TooltipContent>
   </Tooltip>
 }

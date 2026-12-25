@@ -17415,6 +17415,10 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       expect((await pageOf(signed.toString())).status).toBe(400)
       for (const permissions of [[aEdit], [aView, aEdit], [bView]]) expect((await confirm(o.query, permissions, await steps.peek())).status).toBe(400)
 
+      const rows = async () => (await q(`select 1 from acl_audit where what='mcp.connected' and actor=$1`, [`user:${me}`])).length, before = await rows()
+      expect((await pageOf((await offer({ scope })).query)).status).toBe(200)
+      expect(await rows()).toBe(before) // opened and left: nothing is written
+
       const t = await connect([aView], () => steps.next(), { scope })
       expect([t.scope, JSON.stringify(decodeJwt(t.access_token)).includes(hex)]).toEqual([FULL, false])
       expect(await connected()).toMatchObject({ permissions: { [`${A}:ticket`]: ["view"] }, asked: { [`${A}:ticket`]: ["view", "edit"] }, askedOthers: 3 })
@@ -17441,8 +17445,15 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const names = (chars: number) => { const one = `${A}:ticket:`; return one + "x".repeat(chars - encodeURIComponent(one).length) }
     for (const scope of [`mcp ${aView}`, `offline_access ${aView}`, `${FULL} ${names(4097)}`]) expect([scope.slice(0, 60), await outcome({ scope })]).toEqual([scope.slice(0, 60), ["/callback", "invalid_scope"]])
     expect(await outcome({ scope: `${FULL} ${names(4097)}`, redirect_uri: "https://elsewhere.test/cb" })).toEqual([400, null])
-    expect(await outcome({ scope: `${FULL} ${names(4096)}` })).toEqual(["/consent", null])
-    const many = Array.from({ length: 100 }, (_, i) => `${A}:ticket:${"y".repeat(8)}${i}`).join(" ") // a long list of ordinary names gets through the whole way
+    expect(await outcome({ scope: `${FULL} ${A}:ticket:${"!".repeat(2000)}` })).toEqual(["/callback", "invalid_scope"]) // three characters each in an address
+    expect((await offer({ scope: `${FULL} ${names(4096)}` })).query.length).toBeLessThan(8193) // what sign-in by email takes
+    // Sent by form there is no limit from the address: a huge list is refused at once, not compared name by name.
+    const huge = Array.from({ length: 100_000 }, (_, i) => `a:b:${i} w${i}`).join(" "), started = performance.now()
+    const form = await req(host, "/api/auth/oauth2/authorize", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", origin: ORIGIN, accept: "application/json" },
+      body: new URLSearchParams({ response_type: "code", client_id: client, redirect_uri: REDIRECT, scope: huge, state: "s", code_challenge: pkce().challenge, code_challenge_method: "S256", resource: RES }) })
+    expect(form.headers.get("location") ?? (await form.json()).url).toContain("error=invalid_scope")
+    expect(performance.now() - started).toBeLessThan(3000)
+    const many = Array.from({ length: 100 }, (_, i) => `${A}:ticket:${"y".repeat(8)}${i}`).join(" ") // a long list of ordinary names gets through
     expect(encodeURIComponent(many).length).toBeLessThan(4097)
     await connect([aView], () => steps.next(), { scope: `${FULL} ${many}` })
     expect((await connected()).askedOthers).toBe(100)

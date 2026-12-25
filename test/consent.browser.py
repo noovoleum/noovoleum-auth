@@ -335,6 +335,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 access = page.get_by_role("group", name="Access to Noovoleum Auth")
                 level = lambda name: access.get_by_role("radio", name=name, exact=True)
                 box = lambda name: page.get_by_role("checkbox", name=name, exact=True)
+                def hinted(x, hint):  # said once: in the description, not in the name too
+                    expect(x).to_have_accessible_description(hint)
+                    return x
                 allow = page.get_by_role("button", name="Allow", exact=True)
                 expect(level("No access")).to_be_checked()
                 expect(allow).to_be_disabled()
@@ -487,10 +490,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert tickets.evaluate_all("l => l.map((x) => x.textContent)") == ["View", "Assign", "Create", "Approve transfers", "Delete", "Restore archived"]
                 asked = "Requested by agents"
                 for name in ("Tickets: View", "Tickets: Create", "Boxes: View"):
-                    expect(box(f"{name}. {asked}")).to_be_checked()
+                    expect(hinted(box(name), asked)).to_be_checked()
                 for name in ("Tickets: Assign", "Boxes: Edit", "Alerts: View"):
                     expect(box(name)).not_to_be_checked()
-                missing, both = box(f"Tickets: Delete. {LACKS}"), box(f"Alerts: Manage. {asked}. {LACKS}")
+                missing, both = hinted(box("Tickets: Delete"), LACKS), hinted(box("Alerts: Manage"), f"{asked}. {LACKS}")
                 for x in (missing, both):
                     expect(x).not_to_be_checked()
                     expect(x).to_have_attribute("aria-disabled", "true")
@@ -519,14 +522,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(tip).to_have_count(0)
                 missing.focus()
                 page.keyboard.press("Tab")
-                expect(box(f"Tickets: Restore archived. {LACKS}")).to_be_focused()
+                expect(box("Tickets: Restore archived")).to_be_focused()
                 expect(tip).to_contain_text(LACKS)
                 page.keyboard.press("Space")
-                expect(box(f"Tickets: Restore archived. {LACKS}")).not_to_be_checked()
+                expect(box("Tickets: Restore archived")).not_to_be_checked()
                 page.keyboard.press("Escape")
                 # An app of which nothing is held: every level but "No access" is greyed, with the same reason.
                 for name in ("View", "Full", "Custom"):
-                    greyed = field.get_by_role("radio", name=f"{name}. You don’t have this permission in Field work", exact=True)
+                    greyed = hinted(field.get_by_role("radio", name=name, exact=True), "You don’t have this permission in Field work")
                     expect(greyed).to_have_attribute("aria-disabled", "true")
                     greyed.click(force=True)
                     expect(field.get_by_role("radio", name="No access")).to_be_checked()
@@ -542,7 +545,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(example.get_by_role("radio", name="View")).to_be_checked()
                 example.get_by_role("radio", name="No access").click()
                 # What was asked can be unticked, keeps its mark, and is then not granted.
-                box(f"Tickets: Create. {asked}").click()
+                box("Tickets: Create").click()
                 box("Boxes: Edit").click()
                 expect(warden.get_by_role("radio", name="Custom")).to_be_checked()
                 sent = []
@@ -559,14 +562,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         tp.set_default_timeout(3500)
                         tp.route("**/v1/consent-context?*", lambda route: route.fulfill(json=ASKED_FACTS))
                         tp.goto(url)
-                        greyed = tp.get_by_role("checkbox", name=f"Tickets: Delete. {LACKS}", exact=True)
+                        greyed = tp.get_by_role("checkbox", name="Tickets: Delete", exact=True)
                         greyed.tap(force=True)
                         expect(tp.get_by_role("tooltip")).to_contain_text(LACKS)
                         expect(greyed).not_to_be_checked()
                         if shots:
                             tp.wait_for_timeout(300)
                             tp.screenshot(path=f"{shots}/mcp-9-apps-tap-{tag}.png", full_page=True)
-                        held = tp.get_by_role("checkbox", name=f"Tickets: View. {asked}", exact=True)
+                        held = tp.get_by_role("checkbox", name="Tickets: View", exact=True)
                         held.tap()  # what is held is only ticked and unticked
                         expect(held).not_to_be_checked()
                 # Nothing held of what was asked: nothing is ticked, and Allow waits for a choice.

@@ -1097,11 +1097,11 @@ export async function orgReach(userId: string, audiences: string[], c: Reader): 
   const pid = await platformOrgId(c), out = new Set<string>()
   const { rows: mem } = await c.query<{ id: string }>(`select "organizationId" id from member where "userId" = $1`, [userId])
   const { rows: cat } = await c.query<{ p: string }>(`select p.resource || ':' || p.action p from acl_permission p join acl_app a on a.app = p.app where a.audience = any($1)`, [audiences])
+  const ceilings = new Map<string, Awaited<ReturnType<typeof ceiling>>>()
   for (const [id, { path, eligible }] of await chains(mem.map((m) => m.id), c)) {
     if (!eligible) continue
-    const ceilings: Awaited<ReturnType<typeof ceiling>>[] = []
-    for (const x of path) ceilings.push(await ceiling(x, c))
-    for (const { p } of cat) if ((id === pid ? platformOrgGrantable : tenantGrantable)(p) && ceilings.every((l) => l.allowed(...split(p)))) out.add(p)
+    for (const x of path) if (!ceilings.has(x)) ceilings.set(x, await ceiling(x, c))
+    for (const { p } of cat) if ((id === pid ? platformOrgGrantable : tenantGrantable)(p) && path.every((x) => ceilings.get(x)!.allowed(...split(p)))) out.add(p)
   }
   return [...out].sort()
 }
