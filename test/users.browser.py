@@ -29,7 +29,7 @@ screenshots = os.environ.get("AUTH_SCREENSHOTS")
 if screenshots:
     Path(screenshots).mkdir(parents=True, exist_ok=True)
 
-OPERATOR = "raisal@noovoleum.example"
+OPERATOR = "ratna@noovoleum.example"
 CODE = "481207"
 NEW_EMAIL = "devi@nusantara.example"
 NEW_NAME = "Devi Lestari"
@@ -55,7 +55,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 def fixture(pattern, body, status=200):
                     page.route(pattern, lambda r: r.fulfill(status=status, json=body))
 
-                page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "raisal", "name": "Raisal Wardana", "email": OPERATOR, "platformAdmin": False},
+                page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "ratna", "name": "Ratna Wibowo", "email": OPERATOR, "platformAdmin": False},
                                                                  "orgs": [], "userRead": True, "userManage": state["manage"],
                                                                  "mfaEnabled": False, "authenticator": False}))
                 fixture("**/v1/meta", {"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "ssoProvider": "authentik", "emailCode": True,

@@ -31,16 +31,16 @@ if screenshots:
 
 ISSUER = "https://auth.noovoleum.example/api/auth"
 ORG = {"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": []}
-ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": True},
+ME = {"user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example", "platformAdmin": True},
       "orgs": [ORG], "platformOwner": True, "auditRead": True, "auditExport": True, "auditPiiRead": False,
       "appRead": True, "orgRead": True, "userRead": True, "sessionRead": True, "mfaEnabled": False, "authenticator": False}
 # Synthetic rows in the server's shape: `type` and `subject` are the semantic outbox type and subject of the same write.
 ROWS = [
     {"at": "2026-11-24T09:12:00Z", "actor": "user:devi", "what": "member.role", "type": "org.member.role_changed", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "email": "b***@nusantara.example", "role": "dispatcher", "note": "changed from 198.51.100.x"}},
-    {"at": "2026-11-24T08:40:00Z", "actor": "user:raisal", "what": "invitation.create", "type": "org.invitation.created", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "email": "s***@nusantara.example", "role": "member"}},
+    {"at": "2026-11-24T08:40:00Z", "actor": "user:ratna", "what": "invitation.create", "type": "org.invitation.created", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "email": "s***@nusantara.example", "role": "member"}},
     {"at": "2026-11-23T16:05:00Z", "actor": "user:devi", "what": "app.registered", "type": "app.registered", "class": "audit", "subject": "app:nexus", "detail": {"orgId": "nusantara", "app": "nexus", "client": "nexus-web"}},
     {"at": "2026-11-23T09:30:00Z", "actor": "system:detections", "what": "security.alert", "type": "security.alert", "class": "audit", "subject": "detection:sink_lag:stdout", "detail": {"detection": "sink_lag", "detectionKey": "stdout", "sink": "stdout", "epoch": "1", "lagSeconds": 937, "firstSeq": 41812, "lastSeq": 42510}},
-    {"at": "2026-11-22T10:15:00Z", "actor": "user:raisal", "what": "platform.elevation.self_approved", "type": "platform.elevation.self_approved", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "userId": "budi", "roles": ["platform_admin"], "previousRoles": []}},
+    {"at": "2026-11-22T10:15:00Z", "actor": "user:ratna", "what": "platform.elevation.self_approved", "type": "platform.elevation.self_approved", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "userId": "budi", "roles": ["platform_admin"], "previousRoles": []}},
 ]
 BOUNDARY_ROW = {"at": "2026-11-24T16:59:59.9995Z", "actor": "user:devi", "what": "member.boundary", "type": "member.boundary", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "note": "last-microsecond fixture"}}
 CODE = "481207"

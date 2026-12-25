@@ -5,7 +5,7 @@ export const IDP = process.env.E2E_IDP ?? "http://localhost:4999"
 export type Person = { name: string; email: string; /** Role in the Noovoleum platform organization. */ platform?: string }
 export const PEOPLE = {
   /** Platform owners, each with an authenticator; neither belongs to a customer organization. */
-  raisal: { name: "Raisal Wardana", email: "raisal@noovoleum.example", platform: "platform_owner" },
+  ratna: { name: "Ratna Wibowo", email: "ratna@noovoleum.example", platform: "platform_owner" },
   dewi: { name: "Dewi Anggraini", email: "dewi@noovoleum.example", platform: "platform_owner" },
   /** Owns Nusantara Energi and Brantika Retail. */
   devi: { name: "Devi Lestari", email: "devi@nusantara.example" },

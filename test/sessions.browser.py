@@ -33,7 +33,7 @@ if screenshots:
 
 ISSUER = "https://auth.noovoleum.example/api/auth"
 ORGS = [{"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "platform_admin", "permissions": []}]
-ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": True}, "orgs": ORGS,
+ME = {"user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example", "platformAdmin": True}, "orgs": ORGS,
       "platformOwner": False, "appRead": True, "settingsRead": True, "auditRead": True, "orgRead": True,
       "userRead": True, "sessionRead": True, "sessionRevoke": True, "mfaEnabled": True, "authenticator": True}
 
@@ -50,7 +50,7 @@ def rows(include_pii, ended=False):
                 {"id": "partner-portal", "title": "Partner Portal", "client_id": "partner-client", "expires_at": iso(timedelta(minutes=4)), "grant_ids": ["grant-partner"]},
             ],
             "protected_user": False, "current": False}
-    raisal = {"id": "session-raisal", "user": {"id": "raisal", "name": "Raisal Wardana"},
+    ratna = {"id": "session-ratna", "user": {"id": "ratna", "name": "Ratna Wibowo"},
               "created_at": iso(timedelta(hours=-2)), "expires_at": iso(timedelta(days=6)),
               "apps": [], "protected_user": True, "current": True}
     devi = {"id": "session-devi", "user": {"id": "devi", "name": "Devi Lestari"},
@@ -59,9 +59,9 @@ def rows(include_pii, ended=False):
             "protected_user": True, "current": False}
     if include_pii:
         budi.update(ip_address="203.0.113.8", user_agent="Mozilla/5.0 fixture browser")
-        raisal.update(ip_address="198.51.100.4", user_agent="Mozilla/5.0 console")
+        ratna.update(ip_address="198.51.100.4", user_agent="Mozilla/5.0 console")
         devi.update(ip_address=None, user_agent=None)
-    first = [budi, raisal] if not ended else [raisal]
+    first = [budi, ratna] if not ended else [ratna]
     return first, [devi]
 
 
@@ -184,7 +184,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             code.press_sequentially("123456")
             expect(dialog).to_have_count(0)
             expect(page.get_by_text("Budi Santoso", exact=True)).to_have_count(0)
-            expect(page.get_by_text("Raisal Wardana", exact=True)).to_be_visible()
+            expect(page.get_by_text("Ratna Wibowo", exact=True)).to_be_visible()
             assert posts == [{"expected": ["grant-nexus", "grant-partner"], "method": "totp", "code": "123456"}], posts
             shot("sessions-ended")
 
@@ -197,7 +197,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert refresh_empty.bounding_box()["height"] >= 44
             state["empty"] = False
             refresh_empty.click()
-            expect(page.get_by_text("Raisal Wardana", exact=True)).to_be_visible()
+            expect(page.get_by_text("Ratna Wibowo", exact=True)).to_be_visible()
 
             ME.pop("sessionRead")
             ME.pop("sessionRevoke")

@@ -37,7 +37,7 @@ NAMES = {"nusantara": "Nusantara Energi", "brantika": "Brantika Refinery", "noov
 CAPS = {"platformOwner": False, "appRead": False, "appManage": False, "settingsRead": False, "auditRead": False, "orgRead": False,
         "orgManage": False, "userRead": False, "sessionRead": False, "platformRead": False}
 PLATFORM_PERMISSIONS = {"orgRead": "auth:org:read", "orgManage": "auth:org:manage", "platformRead": "auth:platform:read"}
-PEOPLE = {"raisal": ("Raisal Wardana", "raisal@noovoleum.example"), "dewi": ("Dewi Anggraini", "dewi@noovoleum.example"),
+PEOPLE = {"ratna": ("Ratna Wibowo", "ratna@noovoleum.example"), "dewi": ("Dewi Anggraini", "dewi@noovoleum.example"),
           "devi": ("Devi Lestari", "devi@nusantara.example"), "budi": ("Budi Santoso", "budi@nusantara.example"),
           "sari": ("Sari Wulandari", "sari@nusantara.example"), "wulan": ("Wulan Pertiwi", "wulan@nusantara.example"),
           "tono": ("Tono Hartono", "tono@nusantara.example"), "putri": ("Putri Ayu", "putri@nusantara.example"),
@@ -48,8 +48,8 @@ def member(user, role):
     return {"id": f"m-{user}", "role": role, "createdAt": "2026-10-01T03:00:00Z", "user": {"id": user, "name": PEOPLE[user][0], "email": PEOPLE[user][1]}}
 
 
-NUSANTARA = [member("raisal", "owner"), member("devi", "admin"), member("budi", "dispatcher"), member("sari", "member")]
-ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": False}, **CAPS,
+NUSANTARA = [member("ratna", "owner"), member("devi", "admin"), member("budi", "dispatcher"), member("sari", "member")]
+ME = {"user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example", "platformAdmin": False}, **CAPS,
       "orgs": [{"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": ["nexus:box:read"], "pinned": False, "eligible": True}]}
 
 LARGE_ROLES = [
@@ -62,7 +62,7 @@ _FIRST = ["Agung", "Hendra", "Kartika", "Nugroho", "Putri", "Rachmawati", "Setia
 _LAST = ["Darmawan", "Kusuma", "Lestari", "Pratama", "Prawiranegara", "Santoso", "Suryaningtyas", "Wardana", "Wulandari", "Yulianto"]
 _CYCLE = ["member", "dispatcher", "regional_station_operations_lead", "admin", "station_observer_readonly_audit"]
 LARGE_MEMBERS = [
-    {"id": "lm0", "role": "owner", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example"}},
+    {"id": "lm0", "role": "owner", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example"}},
     {"id": "lm1", "role": "regional_station_operations_lead", "createdAt": "2026-10-02T03:00:00Z", "user": {"id": "raditya", "name": "Muhammad Raditya Kusumawijaya Prawiranegara", "email": "muhammad.raditya.kusumawijaya.prawiranegara@operations.nusantara.example"}},
     {"id": "lm2", "role": "dispatcher", "createdAt": "2026-10-03T03:00:00Z", "user": {"id": "hub0412", "name": "", "email": "jakarta.selatan.collection.hub.supervisor.0412@nusantara.example"}},
     {"id": "lm3", "role": "admin", "createdAt": "2026-10-04T03:00:00Z", "user": {"id": "devi", "name": "Devi Lestari-Suryaningtyas", "email": "devi.lestari-suryaningtyas@nusantara.example"}},
@@ -97,11 +97,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # One small stand-in for the server: who is signed in, who is in which organization, and the rules of the routes
             # this page uses. /v1/me, the native reads and the engine all answer from the same rows.
             rosters = {"nusantara": deepcopy(NUSANTARA), "brantika": [member("somchai", "owner")],
-                       "noovoleum": [member("dewi", "platform_owner"), member("raisal", "platform_security")]}
+                       "noovoleum": [member("dewi", "platform_owner"), member("ratna", "platform_security")]}
             custom_roles = [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
             app_roles = [{"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
                          {"id": "warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []}]
-            closed, viewer = set(), {"id": "raisal"}
+            closed, viewer = set(), {"id": "ratna"}
             writes, reads, refused = [], [], []
             # `hold` names what to keep waiting ("me", or the nth directory read); `parked` keeps the answer as it was when asked.
             hold_next, parked, down = [None], [], [False]
@@ -309,7 +309,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("added")
 
             expect(held_by("Devi Lestari")).to_have_text(["admin"])
-            expect(edit_roles("Raisal Wardana")).to_have_count(0)  # nobody changes their own
+            expect(edit_roles("Ratna Wibowo")).to_have_count(0)  # nobody changes their own
             edit_roles("Devi Lestari").click()
             expect(page.get_by_role("heading", name="Devi Lestari", exact=True)).to_be_visible()
             search, option = page.get_by_role("combobox", name="Search roles", exact=True), lambda name: page.get_by_role("option", name=re.compile(f"^{name}"))
@@ -353,7 +353,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             closed.clear()
             page.get_by_role("link", name="All members", exact=True).click()
             expect(held_by("Devi Lestari")).to_have_text(["dispatcher"])
-            visit("/orgs/nusantara/members/m-raisal")
+            visit("/orgs/nusantara/members/m-ratna")
             expect(page.get_by_text("Another administrator has to change your own roles.", exact=True)).to_be_visible()
             visit("/orgs/nusantara/members/m-nobody")
             expect(page.get_by_role("heading", name="This person isn’t in the list", exact=True)).to_be_visible()
@@ -364,7 +364,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Sari Wulandari", exact=True)).to_have_count(0)
             assert writes == [("DELETE", "nusantara/members/m-sari", None)], writes
 
-            expect(page.get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Remove Ratna Wibowo", exact=True)).to_have_count(0)
             remove = page.get_by_role("button", name="Remove Budi Santoso", exact=True)
             hold(remove, ms=300)
             page.wait_for_timeout(1300)
@@ -378,7 +378,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # The platform organization is read-only for platform_security, who may not read its roles either: the page says so.
             page.goto(origin + "/orgs/noovoleum/members")
-            expect(page.get_by_text("Raisal Wardana (you)", exact=True)).to_be_visible()
+            expect(page.get_by_text("Ratna Wibowo (you)", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
             expect(page.get_by_role("button", name="Remove Dewi Anggraini", exact=True)).to_have_count(0)
             expect(page.locator("p[role=alert], [data-slot=alert]")).to_have_count(0)
@@ -394,7 +394,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # With auth:org:manage it takes plain members, for app access: no role to choose or change, and platform staff stay.
             rosters["noovoleum"][1]["role"] = "platform_admin"
-            sign_in_as("raisal", platformRead=True, orgRead=True, orgManage=True)
+            sign_in_as("ratna", platformRead=True, orgRead=True, orgManage=True)
             writes.clear()
             page.goto(origin + "/orgs/noovoleum/members")
             page.get_by_role("button", name="Add member", exact=True).click()
@@ -414,7 +414,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("row").filter(has_text="Dewi Anggraini")).to_contain_text("No roles")
             expect(page.get_by_role("main").get_by_text(re.compile("platform_|Instance owner"))).to_have_count(0)
             writes.clear()
-            for who, name in (("m-sari", "Sari Wulandari"), ("m-raisal", "Raisal Wardana")):
+            for who, name in (("m-sari", "Sari Wulandari"), ("m-ratna", "Ratna Wibowo")):
                 edit_roles(name).click()
                 expect(page.get_by_role("heading", name=name, exact=True)).to_be_visible()
                 expect(page.get_by_role("option", name=re.compile("^(owner|admin|platform_)"))).to_have_count(0)
@@ -424,7 +424,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert writes.pop() == ("PATCH", f"noovoleum/members/{who}/roles", {"add": ["warden_user"], "remove": []})
                 page.get_by_role("link", name="All members", exact=True).click()
             expect(held_by("Sari Wulandari")).to_have_text(["Warden user"])
-            expect(held_by("Raisal Wardana")).to_have_text(["Warden user"])
+            expect(held_by("Ratna Wibowo")).to_have_text(["Warden user"])
             visit("/orgs/noovoleum/roles")
             page.get_by_role("button", name="People with Warden user", exact=True).click()
             people = page.get_by_role("dialog", name="People with Warden user")
@@ -458,7 +458,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             sign_in_as("devi")
             page.goto(origin + "/orgs/nusantara/members")
             expect(edit_roles("Budi Santoso")).to_be_visible()
-            for owner in ("Raisal Wardana", "Wulan Pertiwi"):
+            for owner in ("Ratna Wibowo", "Wulan Pertiwi"):
                 expect(edit_roles(owner)).to_have_count(0)
                 expect(page.get_by_role("button", name=f"Remove {owner}", exact=True)).to_have_count(0)
             expect(page.get_by_role("button", name="Remove Budi Santoso", exact=True)).to_be_visible()
@@ -467,7 +467,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # A suspended organization is read-only for its owner.
             rosters["nusantara"][:] = deepcopy(NUSANTARA)
-            sign_in_as("raisal")
+            sign_in_as("ratna")
             closed.add("nusantara")
             page.goto(origin + "/orgs/nusantara/members")
             expect(page.get_by_text("This organization is not active, so its members can’t be changed.", exact=True)).to_be_visible()
@@ -478,7 +478,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             closed.clear()
 
             # Browser Back to another organization drops the draft; both lists are cached, so nothing else would.
-            rosters["brantika"].append(member("raisal", "owner"))
+            rosters["brantika"].append(member("ratna", "owner"))
             writes.clear()
             page.goto(origin + "/orgs/brantika/members")
             expect(page.get_by_text("Somchai Prasert", exact=True)).to_be_visible()
@@ -540,7 +540,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("dialog")).to_have_count(0)
             expect(edit).to_have_count(1)
             # Nor does leaving the page before the new copy is in, and coming back.
-            rosters["brantika"].append(member("raisal", "owner"))
+            rosters["brantika"].append(member("ratna", "owner"))
             page.goto(origin + "/orgs/brantika/roles")
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             visit("/orgs/nusantara/roles")
@@ -566,8 +566,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_be_visible()
             expect(page.get_by_role("columnheader", name="Since")).to_have_count(0)
-            expect(edit_roles("Raisal Wardana")).to_have_count(0)
-            expect(page.get_by_role("button", name="Remove Raisal Wardana", exact=True)).to_have_count(0)
+            expect(edit_roles("Ratna Wibowo")).to_have_count(0)
+            expect(page.get_by_role("button", name="Remove Ratna Wibowo", exact=True)).to_have_count(0)
             shot("operator")
             before = len(reads)
             sari_role = edit_roles("Sari Wulandari")
@@ -739,7 +739,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             rosters["nusantara"][:] = deepcopy(NUSANTARA)
             custom_roles.clear()
             fixture("**/v1/apps", [])
-            sign_in_as("raisal")
+            sign_in_as("ratna")
             page.goto(origin + "/orgs/nusantara/roles")
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             new_role = page.get_by_role("button", name="New role", exact=True)
@@ -812,7 +812,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Nusantara Energi", exact=True).click()
                 expect(apps.get_by_role("listitem").first).to_have_text("NexusAll features")
             # The organization's own view names its apps and where more come from.
-            sign_in_as("raisal")
+            sign_in_as("ratna")
             page.goto(origin + "/orgs/nusantara/roles")
             expect(page.get_by_text("This organization has Nexus and Warden. To add more, contact Noovoleum.", exact=True)).to_be_visible()
             # A ceiling that could not be read is never offered for saving: that would replace it with nothing.

@@ -71,7 +71,7 @@ test("Members opens for every kind of viewer", async ({ browser }) => {
   for (const [person, org, someone, canAdd] of [
     [PEOPLE.sari, "Nusantara Energi", PEOPLE.devi, false],
     [PEOPLE.budi, "Nusantara Energi", PEOPLE.devi, false],
-    [PEOPLE.raisal, "Noovoleum", PEOPLE.dewi, true],
+    [PEOPLE.ratna, "Noovoleum", PEOPLE.dewi, true],
   ] as const) await test.step(`${person.name} in ${org}`, async () => {
     const context = await browser.newContext()
     const page = await context.newPage()
@@ -84,7 +84,7 @@ test("Members opens for every kind of viewer", async ({ browser }) => {
   })
 })
 
-for (const person of [PEOPLE.devi, PEOPLE.raisal]) {
+for (const person of [PEOPLE.devi, PEOPLE.ratna]) {
   test(`add, change and remove a member as ${person === PEOPLE.devi ? "the organization's owner" : "a platform operator"}`, async ({ page }) => {
     await signIn(page, person)
     if (person === PEOPLE.devi) await openOrg(page, "Nusantara Energi")
@@ -125,7 +125,7 @@ for (const person of [PEOPLE.devi, PEOPLE.raisal]) {
 }
 
 test("give staff access to an app in the Noovoleum organization", async ({ page, browser }) => {
-  await signIn(page, PEOPLE.raisal)
+  await signIn(page, PEOPLE.ratna)
   await openOrg(page, "Noovoleum")
   await page.getByRole("link", { name: "Members", exact: true }).click()
   await button(page, "Add member").click()
@@ -208,7 +208,7 @@ test("give staff access to an app in the Noovoleum organization", async ({ page,
 
 test("register an application", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"])
-  await signIn(page, PEOPLE.raisal)
+  await signIn(page, PEOPLE.ratna)
   await openPlatform(page, "Applications")
   await page.getByRole("link", { name: "Register application", exact: true }).click()
   await page.getByLabel("App ID", { exact: true }).fill("fieldops")
@@ -216,7 +216,7 @@ test("register an application", async ({ page, context }) => {
   await page.getByLabel("Redirect URIs (optional)", { exact: true }).fill("https://fieldops.example/callback")
   await button(page, "Register application").click()
   const registered = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/v1/engine/apps/fieldops") && r.ok())
-  await stepUp(page, "Register fieldops", PEOPLE.raisal)
+  await stepUp(page, "Register fieldops", PEOPLE.ratna)
   const { client_secret: secret } = await (await registered).json() as { client_secret: string }
   await expect(heading(page, "Application registered")).toBeVisible()
   await button(page, "Copy client secret").click()
@@ -231,7 +231,7 @@ test("register an application", async ({ page, context }) => {
 })
 
 test("make a user an instance admin, and approve a role asked for through the API", async ({ page, browser }) => {
-  await signIn(page, PEOPLE.raisal)
+  await signIn(page, PEOPLE.ratna)
   await openPlatform(page, "Instance admins")
   const staff = page.getByRole("list", { name: "Instance admins" }).getByRole("listitem")
   const sari = staff.filter({ hasText: PEOPLE.sari.email })
@@ -240,12 +240,12 @@ test("make a user an instance admin, and approve a role asked for through the AP
   await button(page, `Add ${PEOPLE.sari.name}`).click()
   await page.getByRole("checkbox", { name: "Support", exact: true }).click()
   await button(page, "Save roles").click()
-  await stepUp(page, `Change instance roles for ${PEOPLE.sari.name}`, PEOPLE.raisal)
+  await stepUp(page, `Change instance roles for ${PEOPLE.sari.name}`, PEOPLE.ratna)
   await expect(sari).toHaveText(`${PEOPLE.sari.name}${PEOPLE.sari.email}SupportChange roles`)
 
   // A request grants nothing by itself.
   const users = await (await page.request.get(`/v1/engine/users?q=${encodeURIComponent(PEOPLE.sari.email)}`)).json()
-  const code = await (await fetch(`${IDP}/totp?email=${encodeURIComponent(PEOPLE.raisal.email)}`)).text()
+  const code = await (await fetch(`${IDP}/totp?email=${encodeURIComponent(PEOPLE.ratna.email)}`)).text()
   const asked = await page.request.post("/v1/engine/elevation-requests", { headers: { origin: new URL(page.url()).origin },
     data: { user_id: users.items[0].id, roles: ["platform_auditor"], method: "totp", code } })
   expect(asked.ok(), await asked.text()).toBe(true)
@@ -262,7 +262,7 @@ test("make a user an instance admin, and approve a role asked for through the AP
   const cells = approver.getByRole("region", { name: "Recent access requests" }).getByRole("row", { name: new RegExp(PEOPLE.sari.name) }).getByRole("cell")
   await expect(cells.nth(0)).toHaveText("Approved")
   await expect(cells.nth(2)).toHaveText("Auditor")
-  await expect(cells.nth(3)).toHaveText(PEOPLE.raisal.name)
+  await expect(cells.nth(3)).toHaveText(PEOPLE.ratna.name)
   await expect(cells.nth(4)).toHaveText(PEOPLE.dewi.name)
   await context.close()
 
@@ -295,11 +295,11 @@ test("add a passkey, then add a third owner with it: no approval, no code", asyn
   await cdp.send("WebAuthn.enable")
   await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true,
     hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } })
-  await signIn(page, PEOPLE.raisal)
+  await signIn(page, PEOPLE.ratna)
   await page.goto("/account/security")
   await button(page, "Add passkey").click()
   const adding = page.getByRole("dialog", { name: "Add a passkey" })
-  const code = await (await fetch(`${IDP}/totp?email=${encodeURIComponent(PEOPLE.raisal.email)}`)).text()
+  const code = await (await fetch(`${IDP}/totp?email=${encodeURIComponent(PEOPLE.ratna.email)}`)).text()
   await adding.getByLabel("Authenticator code", { exact: true }).pressSequentially(code)
   await button(adding, "Create passkey").click()
   await expect(adding).toBeHidden()
