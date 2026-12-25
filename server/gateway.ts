@@ -1,9 +1,11 @@
 // The tools of an app client (contract/designs/mcp-gateway.md rules 7 to 9 and 16): find, read and call the tools of the apps a
 // person granted. Who that person is, what they may use and the token for an app all come from `GatewayCaller`.
+import { createHash } from "node:crypto"
 import { McpSchema } from "effect/ai"
 import { z } from "zod"
 import { callTool, listTools, type AppResult } from "./app-client.ts"
 import { ManifestError } from "./manifest-error.ts"
+import type { Runner } from "./proposals.ts"
 
 export type GatewayApp = { app: string; name: string }
 export type Kind = "list" | "call"
@@ -17,6 +19,10 @@ export type GatewayCaller = {
   /** Rule 11. Called once for every open() that succeeded or threw, and once for a request refused before any open(): "ok" or a
    *  fixed code. `app` is null when the input did not even name one. */
   done(app: string | null, kind: Kind, tool: string | null, outcome: string): Promise<void>
+  /** Rule 9. Keeps a destructive call for the person to decide, and answers what the agent is told. */
+  propose(call: { app: string; tool: string; title: string; definition: string; args: string }): Promise<Record<string, string>>
+  /** Rule P7. How a proposal of this connection ended. */
+  outcome(proposal: string): Promise<{ app: GatewayApp; status: string; result: string | null }>
 }
 
 const refuse = (status: number, code: string): never => { throw new ManifestError(status, code) }
@@ -72,6 +78,7 @@ function usable(raw: unknown[]): Listed[] {
 }
 /** Rule 9. A missing hint is not a promise, so a tool has to say that it reads only or that it destroys nothing. */
 const harmless = ({ hints }: Listed) => hints.destructiveHint !== true && (hints.readOnlyHint === true || hints.destructiveHint === false)
+const definitionOf = (t: Listed) => createHash("sha256").update(JSON.stringify([t.name, t.title, t.description, t.schema, t.hints.readOnlyHint, t.hints.destructiveHint])).digest("hex")
 
 const LIST_MS = 30_000, LISTS = 500, LIST_BYTES = 32 * 1024 * 1024
 const lists = new Map<string, { at: number; bytes: number; tools: Listed[] }>(), loading = new Map<string, Promise<Listed[]>>()
@@ -145,15 +152,40 @@ async function search(caller: GatewayCaller, query: string, only: string | undef
 
 async function describe(caller: GatewayCaller, name: string, toolName: string) {
   const from = appOf(caller, name), t = toolIn(await listed(caller, name), toolName)
-  return labelled([from], { app: name, tool: t.name, title: t.title, description: t.description, input_schema: JSON.parse(t.schema), hints: t.hints, allowed: harmless(t) })
+  return labelled([from], { app: name, tool: t.name, title: t.title, description: t.description, input_schema: JSON.parse(t.schema), hints: t.hints, needs_approval: !harmless(t) })
 }
 
 async function call(caller: GatewayCaller, name: string, toolName: string, args: Record<string, unknown>, signal?: AbortSignal) {
   const from = appOf(caller, name)
   if (Buffer.byteLength(JSON.stringify(args)) > 64 * 1024) return refuse(413, "arguments_too_large")
   // The list first, with its own gate: fetching it can take 30 seconds, and the call's check must be the last thing before it.
-  if (!harmless(toolIn(await listed(caller, name), toolName))) return refuse(403, "destructive_tool")
+  const t = toolIn(await listed(caller, name), toolName)
+  if (!harmless(t)) {
+    const answer = await caller.propose({ app: name, tool: toolName, title: t.title, definition: definitionOf(t), args: JSON.stringify(args) })
+    await caller.done(name, "call", toolName, "needs_approval")
+    return new McpSchema.CallToolResult({ content: [text(JSON.stringify(answer))] })
+  }
   return opened(caller, name, "call", toolName, async (to) => cleaned(from, await limited(caller.person, name, () => callTool(to, toolName, args, signal))))
+}
+
+async function outcome(caller: GatewayCaller, proposal: string) {
+  const { app: from, status, result } = await caller.outcome(proposal), r = result === null ? undefined : cleaned(from, JSON.parse(result))
+  // Our own words first; the app's come below its label.
+  return new McpSchema.CallToolResult({ ...r, isError: false, content: [text(JSON.stringify({ proposal, status })), ...r?.content ?? []] })
+}
+
+/** Rules P4 and P5: one approved call, checked before the list and again before it is sent. Throws when nobody can say whether it happened; until it is sent, it has not. */
+export async function runApproved(person: string, open: () => Promise<{ url: string; token: string }>, p: Parameters<Runner>[1]): ReturnType<Runner> {
+  let sent = false
+  try {
+    const list = await open(), now = usable(await limited(person, p.app, () => listTools(list))).find((t) => t.name === p.tool)
+    if (!now || definitionOf(now) !== p.definition) return { status: "tool_changed", result: null }
+    const to = await open(), r = await limited(person, p.app, () => { sent = true; return callTool(to, p.tool, JSON.parse(p.args)) })
+    return { status: r.isError ? "failed" : "done", result: JSON.stringify(r) }
+  } catch (e) {
+    if (!sent || ["app_refused", "app_error"].includes(refusal(e).code)) return { status: "failed", result: null }
+    throw e
+  }
 }
 
 type Tool = { description: string; readOnly: boolean; input: z.ZodType<Record<string, unknown>>
@@ -163,9 +195,11 @@ const TOOLS: Record<string, Tool> = {
     input: z.strictObject({ query: z.string().min(1).max(500), app: app.optional() }), run: (caller, a, signal) => search(caller, a.query, a.app, signal) },
   describe: { description: "Show one tool of an app: its description, input schema and hints. Read it before the first call.", readOnly: true,
     input: z.strictObject({ app, tool }), run: (caller, a) => describe(caller, a.app, a.tool) },
-  call: { description: "Call one tool of an app as the signed-in person. Tools that may delete or overwrite something are refused.", readOnly: false,
+  call: { description: "Call one tool of an app as the signed-in person. A tool that may delete or overwrite something does not run: you get a proposal and a link. Give the person the link, then read the outcome with proposal_get.", readOnly: false,
     input: z.strictObject({ app, tool, arguments: z.record(z.string(), z.unknown()).optional().describe("Fits the tool's input schema") }),
     run: (caller, a, signal) => call(caller, a.app, a.tool, a.arguments ?? {}, signal) },
+  proposal_get: { description: "Show whether the person approved a proposal, and what the app answered. The answer is kept for 15 minutes. Never repeat a call whose status is unknown: it may have happened.", readOnly: true,
+    input: z.strictObject({ proposal: z.uuid() }), run: (caller, a) => outcome(caller, a.proposal) },
 }
 export const gatewayTools: readonly McpSchema.Tool[] = Object.entries(TOOLS).map(([name, t]) => new McpSchema.Tool({ name, description: t.description,
   inputSchema: z.toJSONSchema(t.input) as McpSchema.ToolJson, annotations: { readOnlyHint: t.readOnly, destructiveHint: false, idempotentHint: t.readOnly, openWorldHint: true } }))

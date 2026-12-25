@@ -9,7 +9,7 @@ import { Effect } from "effect"
 import { McpProtocol, McpSchema, McpServer } from "effect/ai"
 import { HttpRouter } from "effect/http"
 import { callTool, listTools } from "../server/app-client.ts"
-import { callGateway, gatewayTools, type GatewayCaller } from "../server/gateway.ts"
+import { callGateway, gatewayTools, runApproved, type GatewayCaller } from "../server/gateway.ts"
 import { ManifestError } from "../server/manifest-error.ts"
 
 // ---- the clock: moved forward for the 30 seconds of a list, and run fast for the 30 seconds of a request -----------------
@@ -52,7 +52,8 @@ function person(names: string[], change: Partial<GatewayCaller> = {}) {
   const id = `person-${++people}`, log: string[] = []
   const caller: GatewayCaller = { person: id, cacheKey: id, apps: names.map((app) => ({ app, name: app.toUpperCase() })),
     open: async (app, kind, tool) => { log.push(`open ${app} ${kind} ${tool}`); return to(app) },
-    done: async (app, kind, tool, outcome) => { log.push(`done ${app} ${kind} ${tool} ${outcome}`) }, ...change }
+    done: async (app, kind, tool, outcome) => { log.push(`done ${app} ${kind} ${tool} ${outcome}`) },
+    propose: async () => ({ status: "waiting_for_approval" }), outcome: async () => { throw new ManifestError(404, "not_found") }, ...change }
   const use = async (name: string, input: unknown, signal?: AbortSignal) => {
     const r = await callGateway(caller, name, input, signal)
     assert.ok(r, `no tool ${name}`)
@@ -62,7 +63,8 @@ function person(names: string[], change: Partial<GatewayCaller> = {}) {
   return { log, use,
     call: async (app: string, tool = "show", args: Record<string, unknown> = {}, signal?: AbortSignal) => {
       const r = await use("call", { app, tool, arguments: args }, signal)
-      return r.isError && r.content.length === 1 ? JSON.parse(texts(r)[0]!).error as string : "ok"
+      const own = r.content.length === 1 && texts(r)[0]!.startsWith("{") ? JSON.parse(texts(r)[0]!) as { error?: string; status?: string } : {}
+      return own.error ?? own.status ?? "ok"
     },
     search: async (query: string, app?: string) => JSON.parse(texts(await use("search", { query, ...(app ? { app } : {}) }))[1]!) as { tools: { app: string; tool: string; description: string; read_only: boolean }[]; did_not_answer: { app: string; error: string }[] },
     describe: async (app: string, tool: string) => { const t = texts(await use("describe", { app, tool })); return JSON.parse(t.at(-1)!) },
@@ -178,9 +180,9 @@ check("an app that never finishes stops at the time limit, and a caller who left
 })
 
 // ---- the gateway's tools ------------------------------------------------------------------------------------------------
-check("there are three tools, and no other name is one", async () => {
-  assert.deepEqual(gatewayTools.map((t) => [t.name, t.annotations?.readOnlyHint, t.annotations?.destructiveHint]), [["search", true, false], ["describe", true, false], ["call", false, false]])
-  const caller = { person: "x", cacheKey: "x", apps: [], open: async () => to("x"), done: async () => {} }
+check("there are four tools, and no other name is one", async () => {
+  assert.deepEqual(gatewayTools.map((t) => [t.name, t.annotations?.readOnlyHint, t.annotations?.destructiveHint]), [["search", true, false], ["describe", true, false], ["call", false, false], ["proposal_get", true, false]])
+  const caller = { person: "x", cacheKey: "x", apps: [], open: async () => to("x"), done: async () => {}, propose: async () => ({}), outcome: async () => ({ app: { app: "x", name: "X" }, status: "open", result: null }) }
   for (const name of ["execute", "toString", "__proto__"]) assert.equal(await callGateway(caller, name, {}), undefined)
 })
 
@@ -225,13 +227,13 @@ check("rule 9: every combination of the two hints", async () => {
   const p = person(["hints"]), got: Record<string, string> = {}
   for (const t of [...tools.map((t) => t.name), "none", "text"]) got[t] = await p.call("hints", t)
   assert.deepEqual(got, {
-    "r_undefined.d_undefined": "destructive_tool", "r_undefined.d_true": "destructive_tool", "r_undefined.d_false": "ok",
-    "r_true.d_undefined": "ok", "r_true.d_true": "destructive_tool", "r_true.d_false": "ok",
-    "r_false.d_undefined": "destructive_tool", "r_false.d_true": "destructive_tool", "r_false.d_false": "ok",
-    none: "destructive_tool", text: "unknown_tool",
+    "r_undefined.d_undefined": "waiting_for_approval", "r_undefined.d_true": "waiting_for_approval", "r_undefined.d_false": "ok",
+    "r_true.d_undefined": "ok", "r_true.d_true": "waiting_for_approval", "r_true.d_false": "ok",
+    "r_false.d_undefined": "waiting_for_approval", "r_false.d_true": "waiting_for_approval", "r_false.d_false": "ok",
+    none: "waiting_for_approval", text: "unknown_tool",
   })
   assert.deepEqual(seen.hints!.filter((s) => s.message.method === "tools/call").map((s) => s.message.params.name), ["r_undefined.d_false", "r_true.d_undefined", "r_true.d_false", "r_false.d_false"])
-  assert.deepEqual([(await p.describe("hints", "r_true.d_true")).allowed, (await p.describe("hints", "r_true.d_false")).allowed], [false, true])
+  assert.deepEqual([(await p.describe("hints", "r_true.d_true")).needs_approval, (await p.describe("hints", "r_true.d_false")).needs_approval], [true, false])
 })
 
 check("rule 9: a hint that turns destructive counts within 30 seconds", async () => {
@@ -243,8 +245,27 @@ check("rule 9: a hint that turns destructive counts within 30 seconds", async ()
   skipped += 29_000
   assert.equal(await p.call("turning"), "ok")
   skipped += 1_000
-  assert.equal(await p.call("turning"), "destructive_tool")
+  assert.equal(await p.call("turning"), "waiting_for_approval")
   assert.deepEqual([asked("turning", "tools/list"), asked("turning", "tools/call")], [2, 2])
+})
+
+check("an approved call: sent once if the tool is still the one shown, and unknown only when it may have happened", async () => {
+  let description = "Deletes a ticket", reply: App = (m, res) => send(res, answer(m, ok))
+  apps.approved = plain(() => [{ name: "remove", description, inputSchema: schema }], (m, res, s) => reply(m, res, s))
+  let kept: { app: string; tool: string; title: string; definition: string; args: string } | undefined
+  const p = person(["approved"], { propose: async (c) => { kept = c; return { status: "waiting_for_approval" } } })
+  assert.equal(await p.call("approved", "remove", { id: 7 }), "waiting_for_approval")
+  assert.deepEqual([kept!.args, asked("approved", "tools/call"), p.log.at(-1)], ['{"id":7}', 0, "done approved call remove needs_approval"])
+  const run = (open = async () => to("approved")) => runApproved("someone", open, kept!).then((r) => r.status, () => "unknown"), sent = () => asked("approved", "tools/call")
+  const cases: [string, App][] = [["done", reply], ["failed", (m, res) => send(res, answer(m, { ...ok, isError: true }))], ["failed", (_, res) => send(res, "", 403)],
+    ["failed", (m, res) => send(res, { jsonrpc: "2.0", id: m.id, error: { code: 1, message: "no" } })], ["unknown", (_, res) => send(res, "no")], ["unknown", (_, res) => res.socket!.destroy()]]
+  for (const [want, app] of cases) { const before = sent(); reply = app; assert.deepEqual([await run(), sent() - before], [want, 1]) }
+  assert.deepEqual(seen.approved!.at(-1)!.message.params.arguments, { id: 7 })
+  const before = sent()
+  assert.equal(await run(async () => { throw new ManifestError(403, "app_not_granted") }), "failed")
+  description = "Deletes every ticket"
+  assert.equal(await run(), "tool_changed")
+  assert.equal(sent(), before)
 })
 
 check("tools for pages, with parameter headers, a bad name or a name used twice are left out everywhere", async () => {

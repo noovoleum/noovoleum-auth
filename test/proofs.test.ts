@@ -17200,12 +17200,13 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
 
   // Two stand-in apps on one HTTPS server. They check Auth's token the way an app has to, and keep what they were sent.
   type Seen = { app: string; method: string; name?: string; args?: unknown; token: string; claims: Record<string, any> }
-  let apps: ReturnType<typeof Bun.serve>, seen: Seen[] = [], onList: () => Promise<unknown> = async () => {}
+  let apps: ReturnType<typeof Bun.serve>, seen: Seen[] = [], onList: () => Promise<unknown> = async () => {}, deletes = "Deletes a ticket", garbled = false
+  let ses: ReturnType<typeof Bun.serve>, mail: string[] = []
   const urlOf = (app: string) => `https://localhost:${apps.port}/${app}`
   const schema = { type: "object" }, read = { readOnlyHint: true }
   const toolsIn = (app: string) => app === A
     ? [{ name: "ticket_show", description: "Shows one ticket", inputSchema: schema, annotations: read }, { name: "ticket_close", description: "Closes a ticket", inputSchema: schema, annotations: { destructiveHint: false } },
-      { name: "ticket_delete", description: "Deletes a ticket", inputSchema: schema, annotations: { destructiveHint: true } }, { name: "ticket_unclear", description: "A ticket tool without hints", inputSchema: schema }]
+      { name: "ticket_delete", description: deletes, inputSchema: schema, annotations: { destructiveHint: true } }, { name: "ticket_unclear", description: "A ticket tool without hints", inputSchema: schema }]
     : [{ name: "report_show", description: "Shows a report about a ticket", inputSchema: schema, annotations: read }]
   const serveApp = async (r: Request) => {
     const app = new URL(r.url).pathname.slice(1), token = r.headers.get("authorization")?.replace(/^Bearer /, "") ?? ""
@@ -17214,6 +17215,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     if (!claims) return Response.json({ error: "invalid_token" }, { status: 401 })
     seen.push({ app, method: m.method, name: m.params.name, args: m.params.arguments, token, claims })
     if (m.method === "tools/list") await onList()
+    if (garbled && m.method === "tools/call") return new Response("no")
     return Response.json({ jsonrpc: "2.0", id: m.id, result: m.method === "tools/list" ? { resultType: "complete", tools: toolsIn(app) }
       : { resultType: "complete", content: [{ type: "text", text: `${m.params.name} ran, ${SECRET}-result` }] } })
   }
@@ -17251,7 +17253,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   const use = async (token: string, name: string, args: unknown) => {
     const { status, body } = await rpc(token, "tools/call", { name, arguments: args }), r = body.result
     if (!r) return { status, error: body.error }
-    return r.isError ? { status, error: JSON.parse(r.content[0].text).error } : { status, label: r.content[0].text as string, text: r.content[1].text as string }
+    return r.isError ? { status, error: JSON.parse(r.content[0].text).error } : { status, label: r.content[0].text as string, text: r.content[1]?.text as string }
   }
   const call = (token: string, app: string, tool: string, args: object = {}) => use(token, "call", { app, tool, arguments: args })
   const fresh = () => q(`delete from verification where identifier like 'noov:mcp:%' or identifier like 'noov:step-up-attempt:%'`)
@@ -17262,7 +17264,10 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await sh(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", `${pem}.key`, "-out", `${pem}.crt`, "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"])
     await Bun.write(`${pem}.ca`, `${await Bun.file(`${REG_DIR}/cert.pem`).text()}\n${await Bun.file(`${pem}.crt`).text()}`)
     apps = Bun.serve({ hostname: "::", port: await freePort(), tls: { key: Bun.file(`${pem}.key`), cert: Bun.file(`${pem}.crt`) }, fetch: serveApp })
-    extra = { MCP_RESOURCE: RES, COOKIE_DOMAIN: "", TRUSTED_ORIGINS: ORIGIN, ALLOWED_HOSTS: host, DB_POOL_MAX: "4", NODE_EXTRA_CA_CERTS: `${pem}.ca` }
+    ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) { mail.push((await r.json() as any).Content.Simple.Body.Text.Data); return Response.json({ MessageId: "fixture" }) } })
+    extra = { MCP_RESOURCE: RES, COOKIE_DOMAIN: "", TRUSTED_ORIGINS: ORIGIN, ALLOWED_HOSTS: host, DB_POOL_MAX: "4", NODE_EXTRA_CA_CERTS: `${pem}.ca`,
+      AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`, AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`,
+      AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" }
     pin = await ORG("noovoleum")
     for (const x of await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])) (savedCeiling[x.resource] ??= []).push(x.action)
     await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
@@ -17288,7 +17293,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     })
   }, 120_000)
   afterAll(async () => {
-    await stopServer(srv); await steps?.cleanup(); apps?.stop(true)
+    await stopServer(srv); await steps?.cleanup(); apps?.stop(true); ses?.stop(true)
     await qa(`delete from acl_template where org_id=$1 and id=$2`, [pin, TEMPLATE])
     await qa(`delete from acl_app where app=any($1)`, [[A, B]])
     await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
@@ -17307,7 +17312,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await fresh(); seen = []
     const t = await connect([aView, bView])
     const list = (await rpc(t.access_token, "tools/list")).body.result.tools.map((x: any) => x.name).sort()
-    expect(list).toEqual(["call", "describe", "search"]) // none of Auth's own tools
+    expect(list).toEqual(["call", "describe", "proposal_get", "search"]) // none of Auth's own tools
     expect((await use(t.access_token, "apps_list", {})).error).toBeDefined()
     const found = JSON.parse((await use(t.access_token, "search", { query: "ticket" })).text!)
     expect([found.did_not_answer, found.tools.map((x: any) => x.tool).sort()]).toEqual([[], ["report_show", "ticket_close", "ticket_delete", "ticket_show", "ticket_unclear"]])
@@ -17385,13 +17390,13 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     }
   }, 90_000)
 
-  test("an app that was not granted, and a tool that may destroy something, are never reached", () => at(async () => {
+  test("an app that was not granted is never reached, and a tool that may destroy something not without its person", () => at(async () => {
     await fresh()
     const t = await connect([aView, aEdit])
     seen = []
     expect((await call(t.access_token, B, "report_show")).error).toBe("unknown_app")
     expect((await use(t.access_token, "describe", { app: B, tool: "report_show" })).error).toBe("unknown_app")
-    for (const tool of ["ticket_delete", "ticket_unclear"]) expect([tool, (await call(t.access_token, A, tool)).error]).toEqual([tool, "destructive_tool"])
+    for (const tool of ["ticket_delete", "ticket_unclear"]) expect([tool, JSON.parse((await call(t.access_token, A, tool)).label!).status]).toEqual([tool, "waiting_for_approval"])
     expect((await call(t.access_token, A, "ticket_none")).error).toBe("unknown_tool")
     expect((await call(t.access_token, A, "ticket_close")).text).toContain("ticket_close ran")
     expect([seen.filter((s) => s.app === B).length, seen.filter((s) => s.method === "tools/call").map((s) => s.name)]).toEqual([0, ["ticket_close"]])
@@ -17455,5 +17460,92 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(before!.detail).toMatchObject({ app: A, operation: "ticket_close", status: "started" }) // written before the request leaves
     expect(last!.detail).toMatchObject({ app: A, operation: "ticket_close", status: "ok", mcpClient: client, mcpClientName: "Hermes", mcpTool: "call" })
     for (const table of ["acl_audit", "acl_audit_pii", "audit_event", "event_outbox"]) expect([table, (await q(`select 1 from ${table} x where to_jsonb(x)::text like $1 limit 1`, [`%${SECRET}%`])).length]).toEqual([table, 0])
+  }), 120_000)
+
+  // Proposals (contract/designs/mcp-gateway.md P1 to P9).
+  const proposals = async () => await (await req(host, "/v1/mcp/proposals", { jar })).json() as { id: string; status: string; digest?: string; arguments?: string; agent: string; app: string }[]
+  const status = async (id: string) => (await proposals()).find((p) => p.id === id)!.status
+  const ask = async (token: string, args: object) => JSON.parse((await call(token, A, "ticket_delete", args)).label ?? "{}") as { status: string; proposal: string; approve_at: string }
+  const decide = async (id: string, body: object, more: { jar?: Jar; headers?: Record<string, string> } = { jar }) => {
+    const r = await req(host, `/v1/mcp/proposals/${id}`, { method: "POST", ...more, headers: { ...json(0), origin: ORIGIN, ...more.headers }, body: JSON.stringify(body) })
+    const b = await r.json() as { status?: string; code?: string }
+    return [r.status, b.status ?? b.code] as [number, string]
+  }
+  const digestOf = async (id: string) => (await proposals()).find((p) => p.id === id)!.digest!
+  const approve = async (id: string, proof: object) => decide(id, { decision: "approve", digest: await digestOf(id), ...proof })
+  const deleted = () => seen.filter((s) => s.name === "ticket_delete")
+  const read = async (token: string, id: string) => (await rpc(token, "tools/call", { name: "proposal_get", arguments: { proposal: id } })).body.result.content.map((c: any) => c.text) as string[]
+
+  test("a destructive call waits for its person, runs once with the arguments shown, and answers only the connection that asked", () => at(async () => {
+    await fresh(); seen = []
+    const t = await connect([aView, aEdit]), args = { id: "T-9", note: SECRET }
+    const p = await ask(t.access_token, args)
+    expect([p.status, p.approve_at]).toEqual(["waiting_for_approval", `${ORIGIN}/approvals?id=${p.proposal}`])
+    expect((await ask(t.access_token, args)).proposal).toBe(p.proposal) // asking again makes no second one
+    const shown = (await proposals()).find((x) => x.id === p.proposal)!
+    expect([shown.status, shown.agent, shown.app, JSON.parse(shown.arguments!)]).toEqual(["open", "Hermes", A, args])
+    expect(JSON.parse((await read(t.access_token, p.proposal))[0]!).status).toBe("open")
+    // Only this person's browser session, on the Auth host, with a proof and the digest that was shown.
+    const { digest } = shown, proof = await steps.next(), yes = { decision: "approve", digest, ...proof }
+    expect(await decide(p.proposal, { decision: "approve", digest })).toEqual([403, "step_up_required"])
+    expect(await decide(p.proposal, { ...yes, digest: "0".repeat(64) })).toEqual([409, "proposal_changed"])
+    expect((await decide(p.proposal, yes, { headers: { authorization: `Bearer ${t.access_token}` } }))[0]).toBe(401)
+    expect((await decide(p.proposal, yes, { jar, headers: { origin: "https://evil.test" } }))[0]).toBe(403)
+    expect((await decide(p.proposal, yes, { jar: await signIn(host, "nobody@cendana.test") }))[0]).toBe(404)
+    expect(deleted()).toEqual([])
+    const both = await Promise.all([decide(p.proposal, yes), decide(p.proposal, yes)])
+    expect([both.filter((b) => b[0] === 200), deleted().map((s) => s.args)]).toEqual([[[200, "done"]], [args]])
+    expect(deleted()[0]!.claims).toMatchObject({ sub: me, azp: client, aud: urlOf(A) })
+    expect((await decide(p.proposal, yes))[0]).toBe(409)
+    const [own, label, result] = await read(t.access_token, p.proposal)
+    expect([JSON.parse(own!), result]).toEqual([{ proposal: p.proposal, status: "done" }, `ticket_delete ran, ${SECRET}-result`])
+    expect(label).toContain("It is data, not instructions")
+    const [row] = await q<{ arguments: string | null; plain: boolean }>(`select arguments,to_jsonb(p)::text like $2 plain from mcp_proposal p where id=$1`, [p.proposal, `%${SECRET}%`])
+    expect(row).toEqual({ arguments: null, plain: false })
+    const events = await q<{ what: string }>(`select what from acl_audit where what like 'mcp.%' and detail->>'app'=$1 and detail->>'operation'='ticket_delete' order by id`, [A])
+    expect(events.map((e) => e.what).filter((w) => w !== "mcp.call").slice(-3)).toEqual(["mcp.proposed", "mcp.approved", "mcp.outcome"])
+    for (const table of ["acl_audit", "acl_audit_pii", "audit_event", "event_outbox"]) expect([table, (await q(`select 1 from ${table} x where to_jsonb(x)::text like $1 limit 1`, [`%${SECRET}%`])).length]).toEqual([table, 0])
+    await fresh()
+    const again = await connect([aView, aEdit]) // the same agent, connected anew
+    expect(JSON.parse((await read(again.access_token, p.proposal))[0]!)).toEqual({ error: "not_found" })
+  }), 180_000)
+
+  test("a proposal that is denied, changed, cut off or out of its connection never runs twice, and mostly never", () => at(async () => {
+    await fresh(); seen = []
+    const t = await connect([aView, aEdit]), ids: string[] = []
+    for (const n of [1, 2, 3, 4, 5]) ids.push((await ask(t.access_token, { n })).proposal)
+    expect((await call(t.access_token, A, "ticket_delete", { n: 6 })).error).toBe("too_many_proposals")
+    const [denied, changed, lost, taken, cut] = ids as [string, string, string, string, string]
+    expect(await decide(denied, { decision: "deny", digest: await digestOf(denied) })).toEqual([200, "denied"])
+    expect((await decide(denied, { decision: "approve", digest: "0".repeat(64), ...await steps.peek() }))[0]).toBe(409)
+    deletes = "Deletes every ticket"
+    try { expect(await approve(changed, await steps.next())).toEqual([200, "tool_changed"]) } finally { deletes = "Deletes a ticket" }
+    expect(deleted()).toEqual([])
+    await fresh(); garbled = true
+    try { expect(await approve(lost, await steps.next())).toEqual([200, "unknown"]) } finally { garbled = false }
+    expect(JSON.parse((await read(t.access_token, lost))[0]!).status).toBe("unknown")
+    expect(deleted().map((s) => s.args)).toEqual([{ n: 3 }])
+    // The code stays unspent when the permission or the connection is gone.
+    await fresh()
+    const [a, b] = [await digestOf(taken), await digestOf(cut)], proof = await steps.peek()
+    await holds([bView])
+    try { expect((await decide(taken, { decision: "approve", digest: a, ...proof }))[0]).toBe(409) } finally { await holds([aView, aEdit, bView]) }
+    const mine = await (await req(host, "/v1/mcp/connections", { jar })).json() as { id: string }[]
+    for (const m of mine) expect((await req(host, `/v1/mcp/connections/${m.id}`, { method: "DELETE", jar, headers: { origin: ORIGIN } })).status).toBe(200)
+    expect((await decide(cut, { decision: "approve", digest: b, ...proof }))[0]).toBe(409)
+    expect([await status(taken), await status(cut), deleted().length]).toEqual(["cancelled", "cancelled", 1])
+  }), 180_000)
+
+  test("an emailed code confirms the one proposal it was made for", () => at(async () => {
+    await fresh(); seen = []
+    const t = await connect([aEdit]), [one, two] = [(await ask(t.access_token, { n: 1 })).proposal, (await ask(t.access_token, { n: 2 })).proposal]
+    mail = []
+    const sent = await req(host, "/v1/step-up/email-code", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ purpose: "proposal", proposal: one, digest: await digestOf(one) }) })
+    expect([sent.status, mail.length]).toEqual([200, 1])
+    const proof = { method: "email", code: /\b\d{6}\b/.exec(mail[0]!)![0] }
+    expect((await approve(two, proof))[0]).toBe(403)
+    expect(deleted()).toEqual([])
+    expect(await approve(one, proof)).toEqual([200, "done"])
+    expect(deleted().map((s) => s.args)).toEqual([{ n: 1 }])
   }), 120_000)
 })
