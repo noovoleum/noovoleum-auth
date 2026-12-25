@@ -14137,6 +14137,7 @@ void (await import("node:dns/promises")).lookup("control.invalid", { all: true }
       expect(await snapshot()).toEqual(before)
       r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgD, `sso-${hex()}`, staffDomain))
       expect([r.status, r.body.code]).toEqual([409, "domain_unclaimable"])
+      await qa(`delete from verification where identifier=$1`, [`noov:step-up-attempt:${mgr.uid}`]) // five attempts in five minutes; the used code stays recorded
       r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgD, `sso-${hex()}`, "Noovoleum.Test")) // an instance admin domain (CONSOLE §0.4)
       expect([r.status, r.body.code]).toEqual([409, "domain_unclaimable"])
       expect(await snapshot()).toEqual(before)
