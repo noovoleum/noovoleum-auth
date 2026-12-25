@@ -276,10 +276,10 @@ check("tools for pages, with parameter headers, a bad name or a name used twice 
   const t = (name: string, more = {}) => ({ name, inputSchema: schema, annotations: read, ...more })
   apps.hidden = plain([t("good"), t("both", { _meta: { ui: { visibility: ["model", "app"] } } }), t("page_only", { _meta: { ui: { visibility: ["app"] } } }), t("nobody", { _meta: { ui: { visibility: [] } } }),
     t("header", { inputSchema: { type: "object", properties: { a: { type: "object", properties: { b: { type: "string", "x-mcp-header": "Region" } } } } } }),
-    t("bad name"), t("ends\n"), t("x".repeat(129)), t(""), t("twice"), t("twice", { annotations: { destructiveHint: true } }), t("no_schema", { inputSchema: undefined }), "text", null])
+    t("bad name"), t("ends\n"), t("x".repeat(129)), t(""), t("twice"), t("twice", { annotations: { destructiveHint: true } }), t("one_bad"), t("one_bad", { annotations: { destructiveHint: "yes" } }), t("no_schema", { inputSchema: undefined }), "text", null])
   const p = person(["hidden"])
   assert.deepEqual((await p.search("hidden")).tools.map((x) => x.tool), ["good", "both"])
-  for (const name of ["page_only", "nobody", "header", "twice", "no_schema"]) {
+  for (const name of ["page_only", "nobody", "header", "twice", "one_bad", "no_schema"]) {
     assert.equal(await p.call("hidden", name), "unknown_tool")
     assert.deepEqual(await p.describe("hidden", name), { error: "unknown_tool" })
   }

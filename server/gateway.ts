@@ -66,9 +66,10 @@ type Listed = { name: string; title: string; description: string; schema: string
 /** At most 2 KB, without half a character at the end. */
 const cut = (s: string) => new TextDecoder().decode(Buffer.from(s).subarray(0, 2048), { stream: true })
 
-/** The tools a model may see. Of two with one name neither: the hints of one would speak for the other. */
+/** The tools a model may see. Of two with one name neither, also when one of them is malformed: the hints of one would speak for
+ *  the other. */
 function usable(raw: unknown[]): Listed[] {
-  const tools = raw.flatMap((t) => AppTool.safeParse(t).data ?? []), names = tools.map((t) => t.name)
+  const tools = raw.flatMap((t) => AppTool.safeParse(t).data ?? []), names = raw.map((t) => (t as { name?: unknown } | null)?.name)
   return tools.flatMap(({ name, title = "", description = "", inputSchema, annotations = {}, _meta }) => {
     const schema = JSON.stringify(inputSchema, (k, v) => k === "description" && typeof v === "string" ? cut(v) : v)
     const hidden = _meta?.ui?.visibility && !_meta.ui.visibility.includes("model")
