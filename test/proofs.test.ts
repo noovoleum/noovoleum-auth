@@ -7595,6 +7595,28 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     // ...and that late replay revoked the family: the rotated token is dead too.
     expect((await refresh(c, rotated.body.refresh_token)).status).toBe(400)
 
+    // CONTRACT §7.2: a client without a secret is one program on many computers, so a spent token ends only the sign-in it
+    // came from, wherever it is shown. Another client that shows it ends nothing.
+    const other = agentClient((await createAgent("nexus", "Other Agent", ["http://127.0.0.1/cb"]))!.client_id, "http://127.0.0.1:50123/cb")
+    const revoke = (by: Client, token: string, more = {}) => req(host, "/api/auth/oauth2/revoke", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: by.id, token, ...more }) })
+    let beside = (await agentLogin(await signIn(A_HOST, "staff@cendana.test"), c)).refresh_token
+    const besideWorks = async () => { const r = await refresh(c, beside); beside = r.body.refresh_token; return r.status }
+    for (const show of [(t: string) => refresh(c, t), (t: string) => revoke(c, t), (t: string) => revoke(c, t, { token_type_hint: "refresh_token" }), (t: string) => revoke(c, `Bearer ${t}`)]) {
+      const spent = (await agentLogin(replayJar, c)).refresh_token, now = (await refresh(c, spent)).body.refresh_token as string
+      await qa(`update "oauthRefreshToken" set "rotatedAt"=now()-interval '11 seconds', "rotationReplayExpiresAt"=now()-interval '1 second' where token=$1`, [createHash("sha256").update(spent).digest("base64url")])
+      await refresh(other, spent); await revoke(other, spent)
+      const next = await refresh(c, now)
+      expect(next.status).toBe(200)
+      await show(spent)
+      expect([(await refresh(c, next.body.refresh_token)).status, await besideWorks()]).toEqual([400, 200])
+    }
+    // A client with a secret keeps the wide rule: there a spent token means that the one place holding them all leaked.
+    const [here, there] = [await login(replayJar, nexus), await login(await signIn(A_HOST, "staff@cendana.test"), nexus)]
+    const again = (refresh_token: string) => token(nexus, { grant_type: "refresh_token", refresh_token, resource: AUD })
+    expect((await again(here.refresh_token)).status).toBe(200)
+    await qa(`update "oauthRefreshToken" set "rotatedAt"=now()-interval '11 seconds', "rotationReplayExpiresAt"=now()-interval '1 second' where token=$1`, [createHash("sha256").update(here.refresh_token).digest("base64url")])
+    expect([(await again(here.refresh_token)).status, (await again(there.refresh_token)).status]).toEqual([400, 400])
+
     // Disable is terminal. A code issued before disable cannot be redeemed afterwards; refresh is dead; PATCH cannot re-enable.
     const disabledJar = await signIn(A_HOST, "staff@cendana.test")
     const live = await agentLogin(disabledJar, c)
@@ -17669,6 +17691,12 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await inServer(`await sweepProposals(); console.log(${read("Date.now() / 1000 + 60")}, ${read("1")})`)).toBe("open not_connected")
     expect([(await newest(stuck))!.status, (await newest(finished))!.result, await newest(ancient), (await newest(waits))!.status]).toEqual(["unknown", null, undefined, "cancelled"])
     expect(await status(stuck)).toBe("unknown")
+    // Nor while the agent renews its token: the old one is spent just before the new one is there.
+    const renewed = await qa(`update "oauthRefreshToken" set revoked=now(),"rotatedAt"=now() where "authorizationCodeId"=$1 and revoked is null returning id`, [open.code])
+    expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept")
+    expect([(await newest(mine[5]!))!.status, await approve(mine[5]!, await steps.next())]).toEqual(["open", [503, "busy"]])
+    expect((await newest(mine[5]!))!.status).toBe("open")
+    await qa(`update "oauthRefreshToken" set revoked=null,"rotatedAt"=null where id=any($1)`, [renewed.map((r) => r.id)])
     // Nor does a server that has MCP switched off end it, as during a rollout.
     expect(await inServer(`await sweepProposals(); console.log("swept")`, { MCP_RESOURCE: "" })).toBe("swept")
     expect((await newest(mine[5]!))!.status).toBe("open")

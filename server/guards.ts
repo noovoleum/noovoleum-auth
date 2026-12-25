@@ -557,6 +557,16 @@ async function authorizeGuard(ctx: Ctx) {
   return redirectError(ctx, redirect, q, "access_denied", "no_app_access")
 }
 
+/** CONTRACT §7.2: the provider answers a spent refresh token by deleting everything this person has with the client. A client
+ *  without a secret is one program on many computers, so there only the sign-in the token came from ends: all its tokens
+ *  carry the code it began with. `row` is the token the provider looked up in this request; whatever does not fit keeps the wide delete. */
+export async function oneSignIn(where: { field: string; value: unknown; operator?: string }[], row: Record<string, unknown> | undefined) {
+  const is = (field: string) => where.some((w) => w.field === field && (w.operator ?? "eq") === "eq" && w.value === row?.[field])
+  if (!row?.authorizationCodeId || !is("clientId") || !is("userId")) return where
+  if (!await one(`select 1 from "oauthClient" where "clientId"=$1 and "tokenEndpointAuthMethod"='none' and "clientSecret" is null`, [row.clientId])) return where
+  return [...where, { field: "authorizationCodeId", value: row.authorizationCodeId }]
+}
+
 /** /oauth2/token: every grant. Code exchange and refresh (including the rotation-replay path, which runs after this
  *  hook) re-check app access against the resource THIS request asks for (M1); client_credentials needs a resource (M5b).
  *  m1 (reviewed, kept): a lookup MISS falls through on purpose. A replayed code has no verification row and the provider
