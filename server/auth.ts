@@ -2,7 +2,8 @@ import { betterAuth } from "better-auth"
 import { APIError, createAuthEndpoint, getOAuthState } from "better-auth/api"
 import { google } from "@better-auth/core/social-providers"
 import { verifyProviderIdToken } from "@better-auth/core/oauth2"
-import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context"
+import type { AuthContext } from "@better-auth/core"
+import { getCurrentDBAdapterAsyncLocalStorage, tryGetCurrentAuthEndpointContext } from "@better-auth/core/context"
 import { z } from "zod"
 import { admin, emailOTP, genericOAuth, jwt, openAPI, organization } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
@@ -10,11 +11,11 @@ import { passkey } from "@better-auth/passkey"
 import { sso } from "@better-auth/sso"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { domainToASCII, domainToUnicode } from "node:url"
-import { activeUser, pool } from "./db.ts"
+import { activeUser, actorCtx, pool, txReader } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
 import { MCP_RESOURCE } from "./mcp-resource.ts"
-import { afterHook, beforeHook, codeIssuance, hashSecret, oneSignIn, organizationHooks, sessionAuthMethod, verifySecret } from "./guards.ts"
+import { afterHook, beforeHook, codeIssuance, endAgentsWithSessions, endSpent, hashSecret, MCP_CONNECTION, mcpCode, oneSignIn, organizationHooks, outlives, sessionAuthMethod, verifySecret } from "./guards.ts"
 import { authenticator } from "./enrollment.ts"
 import { signInLock } from "./signin-lock.ts"
 import { microsoftSignIn } from "./microsoft.ts"
@@ -49,9 +50,13 @@ if (ssoEnabled && (!ssoClientId || !ssoClientSecret)) throw new Error("Federated
 // §4.3 / §4.3a access-token claims. Machine tokens (no user) get only `nv`. Org entries are for the token's application
 // audience; the §4.5 size budget is enforced in the signer (keys.ts), which sees the final compact JWT.
 const claims = async ({ user, resources }: { user?: { id: string; email: string; name: string; emailVerified?: boolean } | null; resources?: string[] }) =>
-  // The MCP endpoint reads permissions from the database on each call: its token names nobody and grants nothing by itself.
-  user && MCP_RESOURCE && resources?.includes(MCP_RESOURCE) ? { nv: "1", orgs: [] }
+  // The MCP endpoint reads permissions from the database on each call: its token names its connection, and grants nothing by itself.
+  user && MCP_RESOURCE && resources?.includes(MCP_RESOURCE) ? { nv: "1", orgs: [], [MCP_CONNECTION]: connectionOf() }
   : user ? { nv: "1", email: user.email, email_verified: !!user.emailVerified, name: user.name, orgs: await orgAccess(user.id, resources ?? []) } : { nv: "1" }
+
+/** CONTRACT §7.2: which refresh token this request showed, for its renewal and for a delete that may follow in the same request. */
+const shown = new WeakMap<object, Record<string, unknown>>()
+const connectionOf = () => { const ctx = tryGetCurrentAuthEndpointContext(); return ctx && mcpCode(ctx.body as Record<string, unknown> | undefined, shown.get(ctx)) }
 
 /** M3: server-only endpoint (no HTTP route, better-call router.mjs:22) so session deletion runs inside an endpoint
  *  context and the oauth-provider's session.delete hooks fire (token revocation + back-channel logout, OP:7144-7170). */
@@ -390,10 +395,9 @@ if (adapter?.create) {
   const create = adapter.create.bind(adapter)
   adapter.create = async (input: { model: string; data: Record<string, unknown> }) => {
     if (input.model === "verification" && await codeIssuance(input.data, tryGetCurrentAuthEndpointContext())) return { ...input.data }
+    if (input.model === "oauthRefreshToken" && input.data.sessionId && await outlives(input.data)) return create({ ...input, data: { ...input.data, sessionId: null } })
     return create(input)
   }
-  // CONTRACT §7.2: which refresh token this request showed, for the delete that may follow in the same request.
-  const shown = new WeakMap<object, Record<string, unknown>>()
   const findOne = adapter.findOne.bind(adapter), deleteMany = adapter.deleteMany.bind(adapter)
   adapter.findOne = async (input: { model: string }) => {
     const row = await findOne(input), ctx = input.model === "oauthRefreshToken" ? tryGetCurrentAuthEndpointContext() : undefined
@@ -402,6 +406,28 @@ if (adapter?.create) {
   }
   adapter.deleteMany = async (input: { model: string; where: { field: string; value: unknown; operator?: string }[] }) => {
     const ctx = input.model === "oauthRefreshToken" || input.model === "oauthAccessToken" ? tryGetCurrentAuthEndpointContext() : undefined
+    if (ctx && input.model === "oauthRefreshToken") await endSpent(shown.get(ctx))
     return deleteMany(ctx ? { ...input, where: await oneSignIn(input.where, shown.get(ctx)) } : input)
+  }
+}
+// Rule 18: whoever ends every session of a person ends their app agents.
+const internal = (authContext as { internalAdapter?: AuthContext["internalAdapter"] } | undefined)?.internalAdapter
+if (internal) {
+  const deleteUserSessions = internal.deleteUserSessions.bind(internal), createSession = internal.createSession.bind(internal)
+  internal.deleteUserSessions = async (userId) => {
+    const tx = (await getCurrentDBAdapterAsyncLocalStorage()).getStore()
+    if (!tx?.isTransactionActive) { await endAgentsWithSessions(userId); return deleteUserSessions(userId) }
+    // In the provider's own transaction (a password change) a second connection would wait for this one for ever. So their tokens end
+    // here, on this one, and the after hook does the rest.
+    await deleteUserSessions(userId)
+    await tx.adapter.updateMany({ model: "oauthRefreshToken", where: [{ field: "userId", value: userId }, { field: "sessionId", value: null }], update: { revoked: new Date() } })
+    const store = actorCtx.getStore()
+    if (store) store.endAgents = { userId, session: null }
+  }
+  // Setting up an authenticator replaces the session by a new one: the same sign-in, so its agents stay with it.
+  internal.createSession = async (...args) => {
+    const session = await createSession(...args), before = args[2]?.id
+    if (session && before) await (txReader.getStore() ?? pool).query(`update mcp_connection set approved_in=$2 where approved_in=$1 and session_id is null`, [before, session.id])
+    return session
   }
 }

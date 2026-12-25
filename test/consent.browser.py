@@ -51,7 +51,7 @@ MCP_FACTS = {
 MCP_ME = {"user": {"id": "user-sari", **FACTS["user"], "platformAdmin": True}, "orgs": [], "mfaEnabled": True, "authenticator": True, "passkey": True}
 # An MCP client for the person's apps.
 APP_FACTS = {
-    **MCP_FACTS, "kind": "app",
+    **MCP_FACTS, "kind": "app", "until": "2027-03-24T05:00:00.000Z",
     "grants": [
         {"app": "warden", "name": "Warden", "resources": [
             resource("Tickets", ("warden:tickets:view", "View"), ("warden:tickets:create", "Create"), ("warden:tickets:assign", "Assign")),
@@ -582,6 +582,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # Where the person chose that an action runs without asking, the page says so by the app's name.
                 expect(page.get_by_text("Changes that can’t be undone always ask you first.")).to_be_visible()
+                expect(page.get_by_text("Stays connected after you sign out, until March 24 at the latest. Disconnect it any time in Account › Devices.")).to_be_visible()
+                expect(page.get_by_text("until you sign out here")).to_have_count(0)
                 expect(page.get_by_text("run without asking")).to_have_count(0)
                 page.unroute("**/v1/consent-context?*")
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json={**APP_FACTS, "unasked": ["warden", "gone"]}))

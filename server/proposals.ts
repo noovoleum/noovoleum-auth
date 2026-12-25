@@ -6,7 +6,7 @@ import { ManifestError } from "./acl.ts"
 import { writeAudit } from "./audit-write.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { boundedBody, stepUp, transaction } from "./engine.ts"
-import { mcpConnection, type McpToken } from "./guards.ts"
+import { mcpConnection, mcpSignedIn, type McpToken } from "./guards.ts"
 import { MCP_RESOURCE } from "./mcp-resource.ts"
 import { derivedKey, origin } from "./keys.ts"
 import { appsOf } from "./mcp-apps.ts"
@@ -20,7 +20,7 @@ const PER_CONNECTION = 5, PER_PERSON = 10
 
 type Status = "open" | "running" | "done" | "failed" | "unknown" | "not_sent" | "tool_changed" | "denied" | "expired" | "cancelled"
 type Row = {
-  id: string; user_id: string; connection_id: string; code_identifier: string; session_id: string; client_id: string; client_name: string | null
+  id: string; user_id: string; connection_id: string; code_identifier: string; client_id: string; client_name: string | null
   app: string; app_name: string; tool: string; title: string; definition: string; call_hash: string; digest: string; arguments: string | null; result: string | null
   locked: boolean; status: Status; created_at: Date; expires_at: Date; finished_at: Date | null
 }
@@ -56,11 +56,11 @@ async function allowedOrRenewing(c: Reader, p: Row): Promise<string[] | null> {
   const held = await stillAllowed(c, p)
   if (held.length) return held
   const { rows: [t] } = await c.query<{ renewing: boolean | null }>(`select bool_or("rotatedAt">clock_timestamp()-interval '10 seconds') and not bool_or("rotatedAt" is null) renewing from "oauthRefreshToken"
-    where "authorizationCodeId"=$1 and "userId"=$2 and "sessionId"=$3 and "clientId"=$4`, [p.code_identifier, p.user_id, p.session_id, p.client_id])
+    where "authorizationCodeId"=$1 and "userId"=$2 and "clientId"=$3`, [p.code_identifier, p.user_id, p.client_id])
   return t!.renewing ? null : stillAllowed(c, p) // once more: the new token can have come between the two reads
 }
 /** Good for a minute, and only inside Auth: it stands for the connection, and is never signed or sent. */
-const tokenOf = (p: Row): McpToken => ({ userId: p.user_id, clientId: p.client_id, sessionId: p.session_id, exp: Math.floor(Date.now() / 1000) + 60, code: p.code_identifier })
+const tokenOf = (p: Row): McpToken => ({ userId: p.user_id, clientId: p.client_id, exp: Math.floor(Date.now() / 1000) + 60, code: p.code_identifier })
 
 /** Rule P1, for the agent: the proposal for exactly this call that is open or on its way, or a new one. */
 export async function propose(token: McpToken, call: { app: string; tool: string; title: string; definition: string; args: string; locked: boolean }) {
@@ -69,7 +69,7 @@ export async function propose(token: McpToken, call: { app: string; tool: string
     const live = await mcpConnection(c, token)
     if (live?.kind !== "app") return refuse(401, "not_connected")
     const app = (await appsOf(c, live.permissions)).find((a) => a.app === call.app) ?? refuse(403, "app_not_granted")
-    const { rows: [m] } = await c.query<{ id: string; code_identifier: string }>(`select id,code_identifier from mcp_connection where user_id=$1 and session_id=$2 and client_id=$3`, [token.userId, token.sessionId, token.clientId])
+    const { rows: [m] } = await c.query<{ id: string; code_identifier: string }>(`select id,code_identifier from mcp_connection where user_id=$1 and code_identifier=$2 and client_id=$3`, [token.userId, token.code, token.clientId])
     const hash = callHash(m!.code_identifier, call.app, call.tool, call.args)
     const { rows: [open] } = await c.query<Row>(`select * from mcp_proposal where connection_id=$1 and call_hash=$2 and status in ('open','running')`, [m!.id, hash])
     const late = open !== undefined && open.expires_at.getTime() <= Date.now()
@@ -80,11 +80,11 @@ export async function propose(token: McpToken, call: { app: string; tool: string
     const { rows: [n] } = await c.query<{ mine: number; all: number }>(`select count(*) filter (where connection_id=$2)::int mine,count(*)::int "all" from mcp_proposal
       where user_id=$1 and status='open' and expires_at>clock_timestamp()`, [token.userId, m!.id])
     if (n!.mine >= PER_CONNECTION || n!.all >= PER_PERSON) return refuse(429, "too_many_proposals")
-    const p = { id: randomUUID(), user_id: token.userId, connection_id: m!.id, code_identifier: m!.code_identifier, session_id: token.sessionId, client_id: token.clientId, client_name: live.name,
+    const p = { id: randomUUID(), user_id: token.userId, connection_id: m!.id, code_identifier: m!.code_identifier, client_id: token.clientId, client_name: live.name,
       app: call.app, app_name: app.name, tool: call.tool, title: call.title || call.tool, definition: call.definition }
     const expires = new Date(Date.now() + 15 * 60_000)
-    const { rows: [made] } = await c.query<Row>(`insert into mcp_proposal(id,user_id,connection_id,code_identifier,session_id,client_id,client_name,app,app_name,tool,title,definition,call_hash,digest,arguments,expires_at,locked)
-      values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) returning *`, [...Object.values(p), hash, digestOf(p, call.args, expires), sealed, expires, call.locked])
+    const { rows: [made] } = await c.query<Row>(`insert into mcp_proposal(id,user_id,connection_id,code_identifier,client_id,client_name,app,app_name,tool,title,definition,call_hash,digest,arguments,expires_at,locked)
+      values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) returning *`, [...Object.values(p), hash, digestOf(p, call.args, expires), sealed, expires, call.locked])
     await record(c, p, "proposed")
     return made!
   })
@@ -97,7 +97,7 @@ export async function proposalOutcome(token: McpToken, id: string) {
   const { p, held } = await readSnapshot(async (c) => {
     const live = await mcpConnection(c, token) ?? refuse(401, "not_connected")
     const p = (await c.query<Row>(`select p.* from mcp_proposal p join mcp_connection m on m.id=p.connection_id and m.code_identifier=p.code_identifier
-      where p.id=$1 and m.user_id=$2 and m.session_id=$3 and m.client_id=$4`, [id, token.userId, token.sessionId, token.clientId])).rows[0] ?? refuse(404, "not_found")
+      where p.id=$1 and m.user_id=$2 and m.code_identifier=$3 and m.client_id=$4`, [id, token.userId, token.code, token.clientId])).rows[0] ?? refuse(404, "not_found")
     return { p, held: (await appsOf(c, live.permissions)).some((a) => a.app === p.app) }
   })
   const status = p.status === "open" && p.expires_at.getTime() <= Date.now() ? "expired" : p.status
@@ -205,4 +205,8 @@ export async function sweepProposals() {
   await pool.query(`update mcp_proposal set result=null where result is not null and finished_at<clock_timestamp()-interval '15 minutes'`)
   await pool.query(`delete from mcp_proposal where created_at<now()-interval '30 days' and status not in ('open','running')`)
   await pool.query(`delete from verification where starts_with(identifier,$1) and "expiresAt"<=clock_timestamp()`, [sentMark("")])
+  // Rule 18: no session takes an app agent's connection along, so one whose tokens ran out goes here. Not one that is being made or
+  // renewed: for a moment those have no working token either.
+  await pool.query(`delete from mcp_connection m where m.session_id is null and m.created_at<clock_timestamp()-interval '1 hour' and not ${mcpSignedIn}
+    and not exists (select 1 from "oauthRefreshToken" t where t."authorizationCodeId"=m.code_identifier and greatest(t."createdAt",t."rotatedAt")>clock_timestamp()-interval '10 minutes')`)
 }

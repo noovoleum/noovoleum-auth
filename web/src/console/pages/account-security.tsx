@@ -214,6 +214,7 @@ export function AccountDevices() {
       return { list: Array.isArray(list) ? list : [], current: current?.session?.id }
     },
   })
+  const agents = useQuery(agentsQuery)
   const { busy, done, error, run } = useAction()
   const list = sessions.data?.list ?? []
   return <><PageHeader title="Devices" description="Where you’re signed in. Sign out any you don’t recognize." /><section className="max-w-3xl space-y-3 rounded-lg border bg-card p-4">
@@ -227,34 +228,37 @@ export function AccountDevices() {
             <span className="min-w-0 flex-1">{label}{here && <span className="ml-2 rounded-full border px-2 py-0.5 text-xs">This device</span>}
               <span className="block text-xs text-muted-foreground">Signed in {when(s.createdAt)} · expires {when(s.expiresAt)}</span></span>
             {!here && <ConfirmButton size="sm" variant="outline" mode="double" label="Sign out" aria-label={`Sign out ${label}`} disabled={busy}
-              description="That device will have to sign in again."
-              onConfirm={() => run(async () => { await call("/revoke-session", { token: s.token }); await sessions.refetch(); return "Device signed out." })} />}
+              description="That device will have to sign in again. Agents approved in this sign-in disconnect."
+              onConfirm={() => run(async () => { await call("/revoke-session", { token: s.token }); await Promise.all([sessions.refetch(), agents.refetch()]); return "Device signed out." })} />}
           </li>
         })}
       </ul>}
-    {list.length > 1 && <ConfirmButton variant="outline" mode="double" label="Sign out other devices" disabled={busy}
-      description="Every session except this one ends."
-      onConfirm={() => run(async () => { await call("/revoke-other-sessions", {}); await sessions.refetch(); return "Other devices signed out." })} />}
+    {/* The list fails when this sign-in is older than a day; ending the others still works then, and also when the agents cannot be read. */}
+    {(list.length > 1 || sessions.isError || agents.isError || agents.data?.some((a) => a.kind === "app")) && <ConfirmButton variant="outline" mode="double" label="Sign out everywhere else" disabled={busy}
+      description="Also disconnects agents that use your apps."
+      onConfirm={() => run(async () => { await call("/revoke-other-sessions", {}); await Promise.all([sessions.refetch(), agents.refetch()]); return "Signed out everywhere else." })} />}
     <Notes done={done} error={error} />
   </section><ConnectedAgents /></>
 }
 
+const agentsQuery = {
+  queryKey: ["mcp-connections"], retry: false,
+  // 404: this installation has no MCP endpoint.
+  queryFn: () => json<{ id: string; name: string | null; kind: "admin" | "app"; created_at: string; used: string | null; browser: string | null; grants: Grant[] }[]>("/v1/mcp/connections").catch((e) => { if (e instanceof ApiError && e.status === 404) return []; throw e }),
+}
+
 /** Agents connected as you (MCP), what each was given, and a way to end it. Not shown while there are none. */
 function ConnectedAgents() {
-  const agents = useQuery({
-    queryKey: ["mcp-connections"], retry: false,
-    // 404: this installation has no MCP endpoint.
-    queryFn: () => json<{ id: string; name: string | null; created_at: string; grants: Grant[] }[]>("/v1/mcp/connections").catch((e) => { if (e instanceof ApiError && e.status === 404) return []; throw e }),
-  })
+  const agents = useQuery(agentsQuery)
   const { busy, done, error, run } = useAction()
   if (agents.isPending || (agents.isSuccess && !agents.data.length && !done)) return null
   return <section className="max-w-3xl space-y-3 rounded-lg border bg-card p-4">
-    <SectionHeader title="Connected agents" description="They act as you, with only the access you gave them. To change it, connect the agent again." />
+    <SectionHeader title="Connected agents" description="They act as you, with only the access you gave them. To change it, connect the agent again. One that isn’t used for 30 days disconnects." />
     {agents.isError ? <p role="alert" className="text-sm text-destructive">Could not load your connected agents.</p> : !!agents.data.length && <ul className="divide-y rounded-md border">
       {agents.data.map((a) => <li key={a.id} className="flex flex-wrap items-start gap-3 p-3 text-sm">
         <Bot aria-hidden className="mt-0.5 size-4" />
         <div className="min-w-0 flex-1">{a.name || "Agent"}
-          <span className="block text-xs text-muted-foreground">Connected {when(a.created_at)}</span>
+          <span className="block text-xs text-muted-foreground">Approved {when(a.created_at)}{a.browser && ` in ${device(a.browser).label}`}{a.used && <span className="block">Last used {when(a.used)}</span>}</span>
           {a.grants.map((g) => <dl key={g.app} className="mt-2 grid gap-1 text-xs">
             <dt className="font-medium">{g.name}</dt>
             {g.resources.map((r) => <dd key={r.name} className="text-muted-foreground">{r.name}: {r.actions.map((x) => x.label.toLowerCase()).join(", ")}</dd>)}

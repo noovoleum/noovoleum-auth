@@ -16,7 +16,7 @@ import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 10
+export const MIGRATION_VERSION = 12
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -135,6 +135,12 @@ export async function migrate(backfillAudit = false) {
       code_identifier text not null, permissions text[] not null, created_at timestamptz not null default clock_timestamp(), unique (session_id, client_id));
     -- Where an app client's permissions were held when they were granted: [{id, scope, permissions}] (mcp-gateway.md rule 5).
     alter table mcp_connection add column if not exists orgs jsonb not null default '[]';
+    -- An app client's connection has no session and outlives the sign-in (mcp-gateway.md rule 18); an admin client's ends with it.
+    -- approved_in is where the person approved it: no foreign key, because that session can be gone.
+    alter table mcp_connection alter column session_id drop not null;
+    alter table mcp_connection add column if not exists approved_in text;
+    alter table mcp_connection add column if not exists approved_on text; -- the User-Agent of the browser that approved it, for Devices
+    create unique index if not exists mcp_connection_code on mcp_connection (code_identifier);
     -- Destructive calls waiting for their person's yes (contract/designs/mcp-gateway.md, Proposals). No foreign key to the
     -- connection: a proposal outlives it, to say that it was cancelled.
     create table if not exists mcp_proposal (id text primary key, user_id text not null references "user"(id) on delete cascade,
@@ -146,6 +152,7 @@ export async function migrate(backfillAudit = false) {
     create unique index if not exists mcp_proposal_open_call on mcp_proposal (connection_id, call_hash) where status='open';
     create index if not exists mcp_proposal_person on mcp_proposal (user_id, created_at desc);
     alter table mcp_proposal add column if not exists locked boolean not null default true; -- its tool always asks
+    alter table mcp_proposal alter column session_id drop not null; -- not written any more
     -- What a person chose to be asked about, for all their agents (mcp-gateway.md P12). An empty tool is "every change".
     create table if not exists mcp_ask (user_id text not null references "user"(id) on delete cascade, app text not null references acl_app(app) on delete cascade,
       tool text not null, ask boolean not null, at timestamptz not null default clock_timestamp(), primary key (user_id, app, tool), check (tool<>'' or ask));

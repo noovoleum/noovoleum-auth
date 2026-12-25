@@ -5,6 +5,7 @@ are signed in and sign other devices out, and refuses to remove the last way to 
 Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark, of each state."""
 import json
 import os
+import re
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -84,10 +85,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                                                    "social": ["google", "microsoft"], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
                 page.route("**/v1/setup", lambda r: r.fulfill(status=404, json={"code": "not_found"}))
                 page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
-                state["agents"] = [{"id": "agent-1", "name": "Hermes", "created_at": "2026-12-24T07:00:00.000Z", "grants": [{"app": "auth", "name": "Noovoleum Auth", "resources": [
+                state["agents"] = [{"id": "agent-1", "name": "Hermes", "created_at": "2026-12-24T07:00:00.000Z", "kind": "app", "used": "2026-12-25T09:30:00.000Z", "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0 Safari/537.36 Edg/140.0", "grants": [{"app": "auth", "name": "Noovoleum Auth", "resources": [
                     {"name": "Apps", "actions": [{"permission": "auth:app:read", "label": "See", "view": True}, {"permission": "auth:app:manage", "label": "Register", "view": False}]},
                     {"name": "Members and app roles", "actions": [{"permission": "auth:org:read", "label": "See", "view": True}]}]}]}]
-                ended = []
+                agent, ended = state["agents"], []
 
                 def agents(r):
                     if r.request.method == "DELETE":
@@ -139,6 +140,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(json={"status": True})
                     if path == "/revoke-other-sessions":
                         state["sessions"] = [s for s in state["sessions"] if s["id"] == "s-here"]
+                        state["agents"] = []
                         return r.fulfill(json={"status": True})
                     if path == "/update-user":
                         state["name"] = body["name"]
@@ -196,7 +198,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(here.get_by_text("This device", exact=True)).to_be_visible()
                 expect(here.get_by_role("button")).to_have_count(0)  # no sign-out for the session you are using
                 assert IP not in page.inner_text("body"), "an IP address is on the page"
-                tall(page.get_by_role("button", name="Sign out Firefox on Windows"), page.get_by_role("button", name="Sign out other devices", exact=True))
+                tall(page.get_by_role("button", name="Sign out Firefox on Windows"), page.get_by_role("button", name="Sign out everywhere else", exact=True))
                 shot("account-devices")
                 load()
 
@@ -278,17 +280,24 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert last_post() == ("/revoke-session", {"token": "tok-win"}), posts
                 expect(page.get_by_text("Firefox on Windows")).to_have_count(0)
                 shot("account-device-signed-out")
-                twice(page.get_by_role("button", name="Sign out other devices", exact=True))
-                expect(page.get_by_role("status").filter(has_text="Other devices signed out.")).to_be_visible()
+                twice(page.get_by_role("button", name="Sign out everywhere else", exact=True))
+                expect(page.get_by_role("status").filter(has_text="Signed out everywhere else.")).to_be_visible()
                 assert last_post() == ("/revoke-other-sessions", {}), posts
                 expect(page.get_by_text("Safari on iOS")).to_have_count(0)
                 expect(page.get_by_text("Chrome on macOS")).to_be_visible()
-                expect(page.get_by_role("button", name="Sign out other devices", exact=True)).to_have_count(0)  # nothing else to sign out
+                expect(page.get_by_role("button", name="Sign out everywhere else", exact=True)).to_have_count(0)  # nothing else to sign out
+                expect(page.get_by_role("button", name="Disconnect Hermes")).to_have_count(0)
                 shot("account-others-signed-out")
+                # One browser and an agent: they can still be ended together. So they can when the list of devices cannot be read.
+                state["agents"] = agent
+                load("Devices")
+                expect(page.get_by_role("button", name="Sign out everywhere else", exact=True)).to_be_visible()
 
                 # Connected agents: what each may do, and ending one.
                 expect(page.get_by_role("heading", name="Connected agents", exact=True)).to_be_visible()
                 expect(page.get_by_text("Apps: see, register", exact=True)).to_be_visible()
+                expect(page.get_by_text(re.compile(r"^Approved .*2026.* in Edge on Windows"))).to_be_visible()
+                expect(page.get_by_text(re.compile(r"^Last used .*2026"))).to_be_visible()
                 shot("account-agents")
                 twice(page.get_by_role("button", name="Disconnect Hermes"))
                 expect(page.get_by_role("status").filter(has_text="Hermes disconnected.")).to_be_visible()
