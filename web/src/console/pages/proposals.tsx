@@ -103,7 +103,7 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
     </header>
     {note && <p className={cn("rounded-lg border px-3 py-2.5 text-sm", state.tone === "text-tone-warning" && "border-tone-warning/45 bg-tone-warning/10")}>{note}</p>}
     {p.arguments !== undefined && <Arguments value={p.arguments} />}
-    {unsaved && !open && <p role="status" className="text-sm text-muted-foreground">“Don’t ask again” was not saved, so this action still asks.</p>}
+    {unsaved && !open && <p role="status" className="text-sm text-muted-foreground">“Don’t ask again” was not saved.</p>}
     {open && p.locked && <p className="flex items-center gap-2 text-[13px] text-muted-foreground"><Lock aria-hidden className="size-4 shrink-0" />Always asks: this can’t be undone.</p>}
     {open && p.can_remember && <label className="flex w-fit cursor-pointer items-center gap-2.5 text-sm font-medium touch:min-h-11"><Checkbox checked={checked} disabled={busy} onCheckedChange={(on) => { setChecked(on === true); setError("") }} />Don’t ask again for this action</label>}
     {/* The key: a confirmation is for the box as it is ticked now, never as it was. */}

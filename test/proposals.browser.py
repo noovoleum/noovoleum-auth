@@ -115,7 +115,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/mcp/proposals/*", decide)
 
                 # What needs approval: the saved choices, and what the app answers about its actions.
-                asks, saves = {"apps": [{"app": "warden", "name": "Warden", "every": False, "settings": []}], "tools": {"connected": True, "error": None, "tools": TOOLS}, "refuse": None}, []
+                asks, saves = {"apps": [{"app": "warden", "name": "Warden", "every": False, "settings": []}], "tools": {"connected": True, "error": None, "tools": TOOLS}, "refuse": None, "down": False}, []
 
                 def choose(r):
                     app = next(a for a in asks["apps"] if a["app"] == urlsplit(r.request.url).path.split("/")[-1])
@@ -132,7 +132,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             app["every"] = c["to"]
                     r.fulfill(json={"ok": True})
 
-                page.route("**/v1/mcp/asks", lambda r: r.fulfill(json=asks["apps"]))
+                page.route("**/v1/mcp/asks", lambda r: r.fulfill(status=503, json={"code": "unavailable"}) if asks["down"] else r.fulfill(json=asks["apps"]))
                 page.route("**/v1/mcp/asks/*", choose)
 
                 def shot(name):
@@ -272,7 +272,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 card.get_by_text("Don’t ask again for this action").click()
                 card.get_by_role("button", name="Approve").click()
                 card.get_by_role("button", name="Use passkey", exact=True).click()
-                expect(card.get_by_text("“Don’t ask again” was not saved, so this action still asks.")).to_be_visible()
+                expect(card.get_by_text("“Don’t ask again” was not saved.")).to_be_visible()
                 state["items"] = rename()
                 page.reload()
                 card.get_by_text("Don’t ask again for this action").click()
@@ -333,7 +333,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert asked == [{"ask": {"app": "warden", "changes": two}}], asked
                 assert saves[-1] == {"changes": two, "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}}, saves[-1]
 
-                # Every change: on without a confirmation, and the single choices wait below it.
+                # Every change: on without a confirmation, and the single choices wait below it. One that was not saved is not saved with it.
+                switch("Change tag").click()
+                switch("Rename ticket").click()
+                switch("Rename ticket").click()
                 app.get_by_text("Ask before every change").click()
                 expect(switch("Rename ticket")).to_be_disabled()
                 expect(switch("Rename ticket")).to_be_checked()
@@ -343,11 +346,30 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("settings-every")
                 app.get_by_text("Ask only when it matters").click()
                 expect(switch("Rename ticket")).not_to_be_checked()
+                expect(switch("Change tag")).not_to_be_checked()
                 save.click()
                 asks["refuse"] = "setting_changed"
                 app.get_by_role("button", name="Use passkey", exact=True).click()
                 expect(app.get_by_role("alert")).to_have_text("This was changed somewhere else. Check it and save again.")
                 asks["refuse"] = None
+
+                # Saved, but the read after it fails: the page shows what was saved, and says that it could not check.
+                asks["down"] = True
+                app.get_by_role("button", name="Use passkey", exact=True).click()
+                expect(page.get_by_text("Could not check for newer settings.")).to_be_visible()
+                expect(app.get_by_role("radio", name="Ask only when it matters")).to_be_checked()
+                expect(save).to_have_count(0)
+                shot("settings-not-checked")
+                asks["down"] = False
+                page.get_by_role("button", name="Try again").click()
+                expect(page.get_by_text("Could not check for newer settings.")).to_have_count(0)
+
+                # Two actions with one title: both show their own name, and so do their switches.
+                asks["tools"] = {"connected": True, "error": None, "tools": [{"tool": f"close_{x}", "title": "Close", "kind": "runs"} for x in ("ticket", "task")]}
+                page.reload()
+                expect(app.get_by_text("close_ticket", exact=True)).to_be_visible()
+                expect(switch("Close (close_ticket)")).not_to_be_checked()
+                expect(switch("Close (close_task)")).not_to_be_checked()
 
                 # The app does not answer: what was chosen is still there and can be changed. Then no agent, and several apps.
                 asks["apps"][0]["every"], asks["tools"] = False, {"connected": True, "error": "app_timeout", "tools": []}

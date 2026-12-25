@@ -17251,13 +17251,13 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
 
   // Two stand-in apps on one HTTPS server. They check Auth's token the way an app has to, and keep what they were sent.
   type Seen = { app: string; method: string; name?: string; args?: unknown; token: string; claims: Record<string, any> }
-  let apps: ReturnType<typeof Bun.serve>, seen: Seen[] = [], onList: () => Promise<unknown> = async () => {}, deletes = "Deletes a ticket", renames = "Renames a ticket", undoable = true, garbled = false
+  let apps: ReturnType<typeof Bun.serve>, seen: Seen[] = [], onList: () => Promise<unknown> = async () => {}, deletes = "Deletes a ticket", renames = "Renames a ticket", undoable = true, destroys = true, garbled = false, onCall: (args: unknown) => Promise<Response | void> = async () => {}
   let ses: ReturnType<typeof Bun.serve>, mail: string[] = []
   const urlOf = (app: string) => `https://localhost:${apps.port}/${app}`
   const schema = { type: "object" }, read = { readOnlyHint: true }
   const toolsIn = (app: string) => app === A
     ? [{ name: "ticket_show", description: "Shows one ticket", inputSchema: schema, annotations: read }, { name: "ticket_close", description: "Closes a ticket", inputSchema: schema, annotations: { destructiveHint: false } },
-      { name: "ticket_rename", description: renames, inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": undoable } },
+      { name: "ticket_rename", description: renames, inputSchema: schema, annotations: { destructiveHint: destroys }, _meta: { "com.noovoleum/undoable": undoable } },
       { name: "ticket_delete", description: deletes, inputSchema: schema, annotations: { destructiveHint: true } }, { name: "ticket_unclear", description: "A ticket tool without hints", inputSchema: schema }]
     : [{ name: "report_show", description: "Shows a report about a ticket", inputSchema: schema, annotations: read }]
   const serveApp = async (r: Request) => {
@@ -17268,6 +17268,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     seen.push({ app, method: m.method, name: m.params.name, args: m.params.arguments, token, claims })
     if (m.method === "tools/list") await onList()
     if (garbled && m.method === "tools/call") return new Response("no")
+    const instead = m.method === "tools/call" && await onCall(m.params.arguments)
+    if (instead) return instead
     return Response.json({ jsonrpc: "2.0", id: m.id, result: m.method === "tools/list" ? { resultType: "complete", tools: toolsIn(app) }
       : { resultType: "complete", content: [{ type: "text", text: `${m.params.name} ran, ${SECRET}-result` }] } })
   }
@@ -17748,6 +17750,13 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     return r.text?.includes(`${tool} ran`) ? "ran" : r.error as string | undefined ?? JSON.parse(r.label!).proposal as string
   }
   const WAITS = /^[0-9a-f-]{36}$/
+  const mailCode = (body: object) => req(host, "/v1/step-up/email-code", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const mailedFor = async (id: string) => {
+    await q(`delete from verification where identifier like 'noov:step-up-send:%'`)
+    mail = []
+    expect((await mailCode({ purpose: "proposal", proposal: id, digest: await digestOf(id) })).status).toBe(200)
+    return { method: "email", code: /\b\d{6}\b/.exec(mail[0]!)![0] }
+  }
 
   test("a person chooses what asks them: only with their own yes to be asked less, never for what cannot be undone, and only for themselves", () => at(async () => {
     await fresh()
@@ -17761,7 +17770,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     // To be asked less takes a yes made for exactly that; a token, another site and a yes to something else are not one.
     expect(await change(less)).toEqual([403, "step_up_required"])
     expect((await change({ ...less, ...await answerTo(key, { ask: { app: A, changes: [{ tool: "ticket_close", from: null, to: false }] } }) }))[0]).toBe(403)
-    expect((await change({ ...less, method: "email", code: "123456" }))[0]).toBe(403)
+    expect((await change({ ...less, ...await mailedFor(waiting) }))[0]).toBe(403) // a real code, for the request that waits
+    expect((await mailCode({ ask: { app: A, changes: [less] } })).status).toBe(400)
     const yes = { ...less, ...await answerTo(key, { ask: { app: A, changes: [less] } }) }
     expect((await change(yes, { headers: { authorization: `Bearer ${t}` } }))[0]).toBe(401)
     expect((await change(yes, { jar, headers: { origin: "https://evil.test" } }))[0]).toBe(403)
@@ -17823,9 +17833,17 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await approve(locked, { remember, ...await steps.peek() })).toEqual([409, "always_asks"])
     expect((await approve(one, { remember, ...await withPasskey(key, one, digest) }))[0]).toBe(403) // a yes to this one call only
     expect((await approve(one, await answerTo(key, { proposal: one, digest, remember })))[0]).toBe(403) // and the other way round
+    expect((await approve(one, { remember, ...await mailedFor(one) }))[0]).toBe(403) // a real mailed code, which approves this one call only
+    expect((await mailCode({ purpose: "proposal", proposal: one, digest, remember })).status).toBe(400)
     expect((await chosen()).settings).toEqual([])
     await fresh()
-    expect(await approve(one, { remember, ...await answerTo(key, { proposal: one, digest, remember }) })).toEqual([200, "done"])
+    // While the agent renews its token nothing is spent or saved: the same yes counts right after. A minute ahead, so that a slow run still sees it.
+    const yes = { remember, ...await answerTo(key, { proposal: one, digest, remember }) }
+    const renewed = await qa(`update "oauthRefreshToken" set revoked=now(),"rotatedAt"=now()+interval '1 minute' where revoked is null and "authorizationCodeId"=(
+      select m.code_identifier from mcp_connection m join mcp_proposal p on p.connection_id=m.id where p.id=$1) returning id`, [one])
+    expect([renewed.length, await approve(one, yes), (await chosen()).settings]).toEqual([1, [503, "agent_renewing"], []])
+    await qa(`update "oauthRefreshToken" set revoked=null,"rotatedAt"=null where id=$1`, [renewed[0]!.id])
+    expect(await approve(one, yes)).toEqual([200, "done"])
     // The agent that asks once more instead of reading the outcome gets no second run, until the person's yes is a while ago.
     const sentFor = (n: number) => seen.filter((x) => x.name === "ticket_rename" && (x.args as { n: number }).n === n).length
     expect([(await chosen()).settings, await tried(t, "ticket_rename", { n: 41 }), sentFor(41), await tried(t, "ticket_rename", { n: 42 })]).toEqual([[{ tool: "ticket_rename", ask: false }], "already_ran", 1, "ran"])
@@ -17868,6 +17886,48 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await approve(lost, await withPasskey(key, lost, await digestOf(lost)))).toEqual([200, "done"])
     await qa(`update mcp_proposal set finished_at=finished_at-interval '16 minutes' where id=$1`, [lost])
     expect(await rename(2)).toBe("ran")
+
+    // A lost one that the app refused when it was approved: that says nothing about the first time, so it asks for as long as the mark is there.
+    const older = (id: string) => qa(`update mcp_proposal set finished_at=finished_at-interval '16 minutes' where id=$1`, [id])
+    const forget = (id: string) => qa(`delete from mcp_proposal where id=$1`, [id])
+    garbled = true
+    try { expect(await rename(7)).toBe("app_response_invalid") } finally { garbled = false }
+    const refused = await rename(7)
+    onCall = async () => new Response("", { status: 403 })
+    try { expect(await approve(refused, await withPasskey(key, refused, await digestOf(refused)))).toEqual([200, "failed"]) } finally { onCall = async () => {} }
+    await older(refused)
+    const still = await rename(7)
+    expect([still, still === refused]).toEqual([expect.stringMatching(WAITS), false])
+    await forget(still)
+    await q(`delete from verification where identifier like 'noov:mcp-sent:%'`)
+    // Without a mark only a failure of the last 15 minutes asks, and it does not hide an older one that may have happened.
+    await qa(`update mcp_proposal set finished_at=clock_timestamp() where id=$1`, [refused])
+    const recent = await rename(7)
+    expect(recent).toMatch(WAITS)
+    await forget(recent); await older(refused)
+    await qa(`insert into mcp_proposal select (jsonb_populate_record(p,jsonb_build_object('id',p.id||'-1','status','unknown','created_at',p.created_at-interval '1 minute'))).* from mcp_proposal p where p.id=$1`, [refused])
+    const hidden = await rename(7)
+    expect(hidden).toMatch(WAITS)
+    await forget(hidden); await forget(`${refused}-1`)
+    expect(await rename(7)).toBe("ran")
+
+    // The app says meanwhile that the action destroys nothing: the one that got lost still asks.
+    await fresh(); garbled = true
+    try { expect(await rename(8)).toBe("app_response_invalid") } finally { garbled = false }
+    destroys = false
+    try { expect([await rename(8), await rename(9)]).toEqual([expect.stringMatching(WAITS), "ran"]) } finally { destroys = true }
+
+    // Two of the same at one moment: while the first is on its way, the second asks.
+    let go = () => {}, there = () => {}
+    const gone = new Promise<void>((r) => { go = r }), arrived = new Promise<void>((r) => { there = r })
+    onCall = async () => { there(); await gone }
+    try {
+      const first = rename(10)
+      await Promise.race([arrived, first])
+      const twin = await rename(10)
+      go()
+      expect([await first, twin, seen.filter((x) => x.name === "ticket_rename" && (x.args as { n: number }).n === 10).length]).toEqual(["ran", expect.stringMatching(WAITS), 1])
+    } finally { go(); onCall = async () => {} }
 
     // The app says now that it cannot be undone. The list from a moment ago does not count, and a yes to the old version sends nothing.
     await fresh()

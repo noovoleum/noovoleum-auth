@@ -38,8 +38,8 @@ const record = (c: Reader, p: Pick<Row, "user_id" | "app" | "tool" | "client_id"
 async function end(c: Reader, p: Row, from: "open" | "running", status: Status, result: string | null = null) {
   const { rowCount } = await c.query(`update mcp_proposal set status=$3,arguments=case when $3='unknown' then arguments end,result=$4,finished_at=clock_timestamp() where id=$1 and status=$2`, [p.id, from, status, result])
   if (!rowCount) return false
-  // A clear answer to the same call, asked again with a yes, settles one that got lost before (rule P13).
-  if (status === "done" || status === "failed") await c.query(`delete from verification where identifier=$1`, [sentMark(p.call_hash)])
+  // The same call, asked again with a yes, ran: that settles one that got lost before (rule P13). A failure says nothing about it.
+  if (status === "done") await c.query(`delete from verification where identifier=$1`, [sentMark(p.call_hash)])
   await record(c, p, from === "running" ? "outcome" : status as "denied" | "expired" | "cancelled", from === "running" ? status : undefined)
   return true
 }

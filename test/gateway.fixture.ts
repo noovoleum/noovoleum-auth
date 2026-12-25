@@ -258,12 +258,26 @@ check("rule 9: what cannot be undone always asks, whatever the person chose; the
 check("rule P13: a destructive call by choice uses a fresh list, and is settled only by a clear answer or when nothing was sent", async () => {
   let undoable = true, reply: App = (m, res) => send(res, answer(m, ok))
   apps.settle = plain(() => [{ name: "rename", inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": undoable } }], (m, res, s) => reply(m, res, s))
-  const p = person(["settle"], { open: async () => to("settle") }), settled = () => p.log.filter((l) => l.startsWith("settled")).length
+  // `before`: what happens between the list and the call, and where the app is by then.
+  let before = async () => "settle"
+  const h = held(); apps.filling = h.app
+  const p = person(["settle", "filling"], { open: async (app, kind) => to(app === "settle" && kind === "call" ? await before() : app) }), settled = () => p.log.filter((l) => l.startsWith("settled")).length
   for (const [want, clear, app] of [["ok", 1, reply], ["ok", 1, (m, res) => send(res, answer(m, { ...ok, isError: true }))], ["app_refused", 1, (_, res) => send(res, "", 403)],
     ["app_response_invalid", 0, (_, res) => send(res, "no")]] as [string, number, App][]) {
-    const before = settled(); reply = app
-    assert.deepEqual([want, await p.call("settle", "rename"), settled() - before], [want, want, clear])
+    const had = settled(); reply = app
+    assert.deepEqual([want, await p.call("settle", "rename"), settled() - had], [want, want, clear])
   }
+  // Nothing was sent: the app moved, or this person has no place left.
+  const had = settled(), sent = asked("settle", "tools/call")
+  before = async () => "elsewhere"
+  assert.equal(await p.call("settle", "rename"), "app_address_changed")
+  await p.describe("filling", "show")
+  let two: Promise<string>[] = []
+  before = async () => { two = [p.call("filling"), p.call("filling")]; await until(() => h.waiting.length === 2); return "settle" }
+  assert.equal(await p.call("settle", "rename"), "busy")
+  h.release(); await Promise.all(two)
+  before = async () => "settle"
+  assert.deepEqual([settled() - had, asked("settle", "tools/call") - sent], [2, 0])
   const lists = asked("settle", "tools/list"), calls = asked("settle", "tools/call")
   undoable = false
   assert.deepEqual([await p.call("settle", "rename"), asked("settle", "tools/list") - lists, asked("settle", "tools/call") - calls], ["waiting_for_approval", 1, 0])

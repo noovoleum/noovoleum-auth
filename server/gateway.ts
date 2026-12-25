@@ -220,7 +220,10 @@ async function outcome(caller: GatewayCaller, proposal: string) {
 /** Rule P16, for the person's own page: the app's actions as `open` lets it be asked. */
 export const toolsOf = async (person: string, app: string, open: () => Promise<{ url: string; token: string }>) => {
   const to = await open()
-  return usable(await limited(person, app, () => listTools(to, open))).map((t) => ({ tool: t.name, title: [...t.title].slice(0, 80).join(""), kind: kindOf(t) }))
+  return usable(await limited(person, app, () => listTools(to, open))).map((t) => {
+    const title = [...t.title.replace(/\s+/g, " ").trim() || t.name]
+    return { tool: t.name, title: title.length > 80 ? `${title.slice(0, 79).join("")}…` : title.join(""), kind: kindOf(t) }
+  })
 }
 
 /** Rules P4 and P5: one approved call, checked before the list and again before it is sent. It has

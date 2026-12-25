@@ -39,12 +39,12 @@ export async function whyNot(c: Reader, t: McpToken, app: string, tool: string, 
   if (!m) return "needs_approval"
   const hash = callHash(m.code_identifier, app, tool, change.args)
   const { rows: [last] } = await c.query<{ status: string; recent: boolean }>(`select status,finished_at>clock_timestamp()-interval '15 minutes' recent from mcp_proposal where user_id=$1 and connection_id=$2 and call_hash=$3
-    and (status in ('running','unknown','done','failed') or (status='open' and expires_at>clock_timestamp())
-      or (status='denied' and finished_at>clock_timestamp()-interval '15 minutes')) order by created_at desc limit 1`, [t.userId, m.id, hash])
+    and (status in ('running','unknown','done') or (status='open' and expires_at>clock_timestamp())
+      or (status in ('denied','failed') and finished_at>clock_timestamp()-interval '15 minutes')) order by created_at desc limit 1`, [t.userId, m.id, hash])
   if (last?.status === "done" && last.recent) return "already_ran"
-  if (last && last.status !== "done" && (last.status !== "failed" || last.recent)) return "needs_approval"
-  if (!change.asks) return null
+  if (last && last.status !== "done") return "needs_approval"
   if ((await c.query(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [sentMark(hash)])).rowCount) return "needs_approval"
+  if (!change.asks) return null
   await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'',clock_timestamp()+interval '30 days',now(),now())`, [randomUUID(), sentMark(hash)])
   return null
 }
@@ -128,7 +128,9 @@ export async function askTools(s: Session, app: string) {
       try {
         for (const t of await toolsOf(userId, app, () => openApp(token, app, false, null))) {
           const known = tools.get(t.tool)
-          tools.set(t.tool, known ? { ...known, kind: stricter(known.kind, t.kind) } : t)
+          // Where one says "asks" and another "runs", some call runs: never show more asking than there is.
+          const kind = known && (known.kind === "runs" && t.kind === "asks" || known.kind === "asks" && t.kind === "runs" ? "runs" : stricter(known.kind, t.kind))
+          tools.set(t.tool, known && kind ? { ...known, kind } : t)
         }
       } catch (e) {
         const code = e instanceof ManifestError ? e.code : "unavailable"

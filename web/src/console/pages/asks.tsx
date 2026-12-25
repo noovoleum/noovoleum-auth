@@ -32,7 +32,7 @@ function Group({ title, children }: { title: string; children: React.ReactNode }
 function AppChoices({ choices }: { choices: Choices }) {
   const me = useMe(), cache = useQueryClient(), ids = useId(), actions = useQuery(actionsQuery(me.user.id, choices.app))
   const [draft, setDraft] = useState<ReadonlyMap<string, boolean>>(new Map()) // an empty name is "every change"
-  const [confirming, setConfirming] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0)
+  const [confirming, setConfirming] = useState(""), [busy, setBusy] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0)
   const name = plain(choices.name), tools = actions.data?.tools ?? [], saved = new Map(choices.settings.map((s) => [s.tool, s.ask]))
   const known = new Set(tools.map((t) => t.tool))
   // A saved choice shows also when the app did not name its action.
@@ -41,19 +41,29 @@ function AppChoices({ choices }: { choices: Choices }) {
   const now = (t: Action) => saved.get(t.tool) ?? t.kind === "asks"
   const every = draft.get("") ?? choices.every
   const changes: AskChange[] = [...every !== choices.every ? [{ tool: "", from: choices.every, to: every }] : [],
-    ...mine.flatMap((t) => { const to = draft.get(t.tool); return to === undefined || to === now(t) ? [] : [{ tool: t.tool, from: saved.get(t.tool) ?? null, to }] })]
-  const asking = confirming && changes.length > 0
+    // While every change asks, the single choices are locked, so none of them is saved with it.
+    ...(every ? [] : mine).flatMap((t) => { const to = draft.get(t.tool); return to === undefined || to === now(t) ? [] : [{ tool: t.tool, from: saved.get(t.tool) ?? null, to }] })]
+  // A confirmation is for exactly the list it was opened for, also when that list changes because the page read the settings again.
+  const list = JSON.stringify(changes), asking = changes.length > 0 && confirming === list
   // Two actions with one title are told apart by their own names.
-  const label = (t: Action) => <span className="min-w-0 [overflow-wrap:anywhere]">{plain(t.title)}{t.title !== t.tool && tools.filter((x) => x.title === t.title).length > 1 && <span className="block font-mono text-xs text-muted-foreground">{plain(t.tool)}</span>}</span>
+  const twin = (t: Action) => t.title !== t.tool && [...mine, ...always].filter((x) => x.title === t.title).length > 1
+  const label = (t: Action) => <span className="min-w-0 [overflow-wrap:anywhere]">{plain(t.title)}{twin(t) && <span className="block font-mono text-xs text-muted-foreground">{plain(t.tool)}</span>}</span>
   // Any change ends a confirmation that was made for the changes before it.
-  const set = (tool: string, ask: boolean) => { setConfirming(false); setError(""); setDraft(new Map(draft).set(tool, ask)) }
+  const set = (tool: string, ask: boolean, was: boolean) => {
+    const next = new Map(draft)
+    if (ask === was) next.delete(tool); else next.set(tool, ask)
+    setConfirming(""); setError(""); setDraft(next)
+  }
   const save = async (proof?: Proof) => {
     if (busy) return
     setBusy(true); setError("")
     try {
       await json(`/v1/mcp/asks/${encodeURIComponent(choices.app)}`, { method: "PUT", body: JSON.stringify({ changes, ...proof }) })
+      // What was saved shows at once, also when the read after it fails.
+      cache.setQueryData(choicesQuery(me.user.id).queryKey, (old) => old?.map((a) => a.app !== choices.app ? a : changes.reduce((b, x) =>
+        x.tool ? { ...b, settings: [...b.settings.filter((s) => s.tool !== x.tool), { tool: x.tool, ask: x.to }] } : { ...b, every: x.to }, a)))
+      setDraft(new Map()); setConfirming("")
       await cache.invalidateQueries({ queryKey: choicesQuery(me.user.id).queryKey, exact: true })
-      setDraft(new Map()); setConfirming(false)
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not save. Try again."); setAttempt((n) => n + 1)
       await cache.invalidateQueries({ queryKey: choicesQuery(me.user.id).queryKey, exact: true })
@@ -64,7 +74,7 @@ function AppChoices({ choices }: { choices: Choices }) {
     <div className="space-y-[18px] p-4 md:p-6">
       <header><h2 id={`${ids}name`} className="text-lg leading-tight font-semibold [overflow-wrap:anywhere]">{name}</h2>
         <p className="mt-1 text-[13px] text-muted-foreground">For all your agents{id && <span className="block font-mono text-xs">{id}</span>}</p></header>
-      <RadioGroup aria-label={`When agents ask you in ${name}`} value={every ? "every" : "matters"} onValueChange={(v) => set("", v === "every")} disabled={busy} className="gap-2.5 sm:grid-cols-2">
+      <RadioGroup aria-label={`When agents ask you in ${name}`} value={every ? "every" : "matters"} onValueChange={(v) => set("", v === "every", choices.every)} disabled={busy} className="gap-2.5 sm:grid-cols-2">
         {([["every", "Ask before every change"], ["matters", "Ask only when it matters"]] as const).map(([value, text]) =>
           <label key={value} className="flex min-h-11 cursor-pointer items-center gap-2.5 rounded-lg border px-3 text-sm font-medium has-[[data-checked]]:border-primary has-[[data-checked]]:bg-primary/6"><RadioGroupItem value={value} />{text}</label>)}
       </RadioGroup>
@@ -77,19 +87,19 @@ function AppChoices({ choices }: { choices: Choices }) {
           const asks = every || (draft.get(t.tool) ?? now(t)), changed = changes.some((x) => x.tool === t.tool)
           return <li key={t.tool}><label className={cn(ROW, !every && "cursor-pointer", changed && "bg-tone-warning/9")}>{label(t)}
             <span className="flex shrink-0 items-center gap-2.5"><span id={`${ids}${t.tool}`} className={cn("text-[13px]", !asks && "text-muted-foreground")}>{asks ? "Asks first" : "Runs"}{changed && <span className="sr-only">, not saved yet</span>}</span>
-              <Switch aria-label={`Ask before: ${plain(t.title)}`} aria-describedby={`${ids}${t.tool}`} checked={asks} disabled={busy || every} onCheckedChange={(on) => set(t.tool, on)} className="data-unchecked:bg-muted-foreground/40 dark:data-unchecked:bg-muted-foreground/40" /></span></label></li>
+              <Switch aria-label={`Ask before: ${plain(t.title)}${twin(t) ? ` (${plain(t.tool)})` : ""}`} aria-describedby={`${ids}${t.tool}`} checked={asks} disabled={busy || every} onCheckedChange={(on) => set(t.tool, on, now(t))} className="data-unchecked:bg-muted-foreground/40 dark:data-unchecked:bg-muted-foreground/40" /></span></label></li>
         })}</Group>}
         {always.length > 0 && <Group title="Always asks">{always.map((t) => <li key={t.tool} className={ROW}>{label(t)}<span className="flex shrink-0 items-center gap-2.5 text-[13px] text-muted-foreground">Can’t be undone<Lock aria-hidden className="size-4" /></span></li>)}</Group>}
         {reads > 0 && <Group title="Never asks"><li className={ROW}>{reads === 1 ? "1 action that only reads" : `${reads} actions that only read`}</li></Group>}
       </>}
       {asking && <div className="border-t pt-4"><ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Save" cancel="Back" purpose={{ ask: { app: choices.app, changes } }}
-        onProof={(proof) => void save(proof)} onCancel={() => { setConfirming(false); setError("") }} /></div>}
+        onProof={(proof) => void save(proof)} onCancel={() => { setConfirming(""); setError("") }} /></div>}
     </div>
     {/* Stays in view on a long list: nothing counts before it is saved. */}
     {!asking && (changes.length > 0 || error) && <div className="sticky bottom-0 flex flex-wrap items-center justify-end gap-3 rounded-b-lg border-t bg-card px-4 py-3 md:px-6">
       {error && <p role="alert" className="mr-auto min-w-0 text-sm text-destructive">{error}</p>}
       {changes.length > 0 && <><Button variant="outline" className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => { setDraft(new Map()); setError("") }}>Cancel</Button>
-        <Button className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => { setError(""); if (changes.every((x) => x.to)) void save(); else setConfirming(true) }}>Save</Button></>}
+        <Button className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => { setError(""); if (changes.every((x) => x.to)) void save(); else setConfirming(list) }}>Save</Button></>}
     </div>}
   </article>
 }
@@ -101,6 +111,8 @@ export function AsksPage({ app }: { app?: string }) {
   return <>
     <ApprovalsHeader />
     <QueryState pending={query.isPending} pendingLabel="Loading what needs approval" error={query.data ? null : query.error} errorTitle="Could not load what needs approval" onRetry={() => void query.refetch()} retrying={query.isRefetching}>
+      {query.data && query.error && <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm text-muted-foreground"><p role="status">Could not check for newer settings.</p>
+        <Button size="sm" variant="outline" className="touch:h-11" disabled={query.isRefetching} onClick={() => void query.refetch()}>Try again</Button></div>}
       {!shown ? <EmptyState icon={ShieldCheck} title="No apps yet" description="Here you choose what agents ask you before they change something in your apps." />
         : <div className="grid items-start gap-6 md:grid-cols-[20rem_minmax(0,1fr)]">
           <nav aria-label="Apps" className={cn((!several || chosen) && "max-md:hidden")}>

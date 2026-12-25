@@ -16,6 +16,7 @@ import { meAtom } from "./data"
 import { ApiError, json } from "./directory-data"
 import { MeContext } from "./shell"
 import { ConfirmIdentity, type Proof } from "./pages/access"
+import { plain } from "./pages/proposals"
 import { GrantPicker, type Grant } from "./components/grant-picker"
 
 type Context = {
@@ -155,7 +156,7 @@ export function Consent() {
     </div>
     <p className="mt-1 text-xs break-words text-muted-foreground">{breakable(facts.user.email)}</p>
   </div>
-  const unasked = facts?.grants?.filter((g) => facts.unasked?.includes(g.app)).map((g) => g.name) ?? []
+  const unasked = facts?.grants?.filter((g) => facts.unasked?.includes(g.app)).map((g) => plain(g.name)) ?? []
   const unchosen = !!facts?.grants && !granted.size
   const decision = <>
     {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
