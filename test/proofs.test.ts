@@ -16700,6 +16700,8 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     }
     const roleIs = (role: string) => qa(`update member set role=$3 where "organizationId"=$1 and "userId"=$2`, [pin, me, role])
     await cut("role", () => roleIs("platform_auditor"), () => roleIs("platform_admin"))
+    const verified = (is: boolean) => qa(`update "user" set "emailVerified"=$2 where id=$1`, [me, is])
+    await cut("instance admin address", () => verified(false), () => verified(true)) // CONSOLE §0.4
     await cut("suspended", () => qa(`update "user" set banned=true where id=$1`, [me]), () => qa(`update "user" set banned=false where id=$1`, [me]))
     await cut("client", () => qa(`update "oauthClient" set disabled=true where "clientId"=$1`, [client]), () => qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [client]))
     await cut("kind", () => qa(`update "oauthClient" set metadata='{"noovMcpClient":"app"}' where "clientId"=$1`, [client]), () => qa(`update "oauthClient" set metadata='{"noovMcpClient":"admin"}' where "clientId"=$1`, [client]))
