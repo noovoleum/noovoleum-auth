@@ -17283,7 +17283,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       expect(await orgsAsked(t.access_token)).toEqual([[pin, [aView]]])
       expect(await orgsAsked((await connect([aView])).access_token)).toEqual([[pin, [aView]], [later, [aView]]].sort())
     } finally {
-      await qa(`delete from member where "organizationId"=$1`, [later]); await qa(`delete from organization where id=$1`, [later])
+      await qa(`delete from organization where id=$1`, [later]) // takes its owner along: alone, a last owner cannot leave
     }
   }), 120_000)
 
