@@ -521,6 +521,9 @@ Clients act on the HTTP status plus `code`, never on the text.
 An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 6749
 `{error, error_description}`, and authorize adds `no_app_access` (§11).
 
+A 503 says nothing about the token, client or request that was sent: keep them and try again. The token,
+revocation and introspection endpoints answer it with `temporarily_unavailable` and `Retry-After`.
+
 ## 11. Accounts, registration, app access
 
 1. **An account is not access.** One identity per person: a verified email and a stable `sub`. Access to

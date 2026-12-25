@@ -9,7 +9,7 @@ import { activeUser, asActor, pool, readSnapshot, type Reader, transaction } fro
 export { transaction }
 import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX } from "../shared/grants.ts"
-import { assertOffer, cleanRedirect, endAgents, forMcp, mayUseMcp, mcpKind, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { assertOffer, cleanRedirect, endAgents, forMcp, mayUseMcp, mcpKind, nullIfRefused, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { changelog } from "./changelog.ts"
 import { instanceAdmin, storedInstanceAdminDomains } from "./instance-admin.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
@@ -336,7 +336,7 @@ async function appOffer(signed: unknown) {
   if (typeof signed !== "string" || !await verifyOAuthQueryParams(signed, (await auth.$context).secret)) return err(400,"invalid_signature")
   const p = new URLSearchParams(signed), resource = p.getAll("resource")
   if (resource.length !== 1 || !forMcp(resource)) return err(400,"invalid_request")
-  await assertOffer({ client_id: p.get("client_id"), redirect_uri: p.get("redirect_uri"), resource }).catch(() => err(400,"invalid_request"))
+  if (!await assertOffer({ client_id: p.get("client_id"), redirect_uri: p.get("redirect_uri"), resource }).catch(nullIfRefused)) return err(400,"invalid_request")
   return p.get("client_id")!
 }
 
