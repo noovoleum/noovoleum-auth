@@ -17369,6 +17369,22 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect([(await rpc(t.access_token, "tools/list")).status, (await post({ grant_type: "refresh_token", refresh_token: t.refresh_token })).status, seen.length]).toEqual([401, 400, 0])
   }), 180_000)
 
+  test("a grant too large for one token stops at Auth, and the other apps still work", () => at(async () => {
+    const many = Array.from({ length: 220 }, (_, i) => `${A}:ticket:b${String(i).padStart(3, "0")}`)
+    await qa(`insert into acl_permission(app,resource,action) select $1,$1||':ticket',x from unnest($2::text[]) x`, [A, many.map((p) => p.split(":")[2])])
+    try {
+      await holds([...many, aView, bView]); await fresh()
+      const t = await connect([...many, aView, bView])
+      seen = []
+      expect((await call(t.access_token, A, "ticket_show")).error).toBe("too_much_access")
+      expect(seen).toEqual([]) // not sent, and not sent with less in the token either
+      expect((await call(t.access_token, B, "report_show")).text).toContain("report_show ran")
+    } finally {
+      await holds([aView, aEdit, bView])
+      await qa(`delete from acl_permission where app=$1 and action ~ '^b[0-9]{3}$'`, [A])
+    }
+  }), 200_000)
+
   test("every request to an app counts, and each call is recorded without what was sent or answered", () => at(async () => {
     await fresh()
     const t = await connect([aEdit, bView]) // a set of its own, so no list is kept yet
