@@ -350,6 +350,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to manage Noovoleum Auth?")).to_be_focused()
 
+                # signed out in another tab: asking for the passkey leads to sign-in, with the same signed query
+                page.unroute("**/v1/me")
+                page.route("**/v1/me", lambda route: route.fulfill(json={**MCP_ME, "passkey": True}))
+                page.route("**/v1/step-up/passkey", lambda route: route.fulfill(status=401, json={"code": "unauthorized"}))
+                page.goto(url)
+                page.get_by_role("button", name="Allow", exact=True).click()
+                expect(page.get_by_role("button", name="Use passkey", exact=True)).to_be_visible()
+                page.unroute("**/v1/consent-context?*")
+                page.route("**/v1/consent-context?*", lambda route: route.fulfill(status=401, json={}))
+                page.get_by_role("button", name="Use passkey", exact=True).click()
+                expect(page).to_have_url(origin + "/sign-in?" + query)
+
                 # an MCP client for apps: each app is chosen on its own
                 page.unroute("**/v1/consent-context?*")
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json=APP_FACTS))

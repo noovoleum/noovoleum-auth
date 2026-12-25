@@ -52,6 +52,7 @@ const TITLE = "text-xl leading-none font-semibold outline-none"
 function ConfirmConnection({ client, binding, permissions, busy, onBack, onStale, onConfirmed }: { client: string; binding: string; permissions: string[]; busy: boolean; onBack: () => void; onStale: () => void; onConfirmed: () => void }) {
   const me = useAtomValue(meAtom), refreshMe = useAtomRefresh(meAtom)
   const [sending, setSending] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0)
+  const stale = () => { refreshMe(); onStale() }
   const send = async (proof: Proof) => {
     if (sending || busy) return
     setSending(true); setError("")
@@ -59,17 +60,17 @@ function ConfirmConnection({ client, binding, permissions, busy, onBack, onStale
       await json("/v1/mcp/connections", { method: "POST", headers: { "x-noov-consent-user": binding }, body: JSON.stringify({ oauth_query: signedQuery(), permissions, ...proof }) })
       onConfirmed()
     } catch (e) {
-      if (e instanceof ApiError && (e.status === 401 || e.code === "account_changed" || e.code === "invalid_signature")) { refreshMe(); return onStale() }
+      if (e instanceof ApiError && (e.status === 401 || e.code === "account_changed" || e.code === "invalid_signature")) return stale()
       setAttempt((n) => n + 1); setError(e instanceof Error ? e.message : "Could not confirm. Try again.")
     } finally { setSending(false) }
   }
   return <CardContent className="flex flex-col gap-5">
     <p className="text-center text-sm text-balance text-muted-foreground">{client} won’t ask again each time, so confirm this once.</p>
     {AsyncResult.isSuccess(me) ? <MeContext.Provider value={me.value}>
-      <ConfirmIdentity busy={sending || busy} error={error} setError={setError} attempt={attempt} onProof={(p) => void send(p)} onCancel={onBack} cancel="Back" />
+      <ConfirmIdentity busy={sending || busy} error={error} setError={setError} attempt={attempt} onProof={(p) => void send(p)} onCancel={onBack} onSignedOut={stale} cancel="Back" />
     </MeContext.Provider> : AsyncResult.isFailure(me) ? <>
       <p role="alert" className="text-center text-sm text-destructive">Could not load your account.</p>
-      <DialogFooter><Button variant="outline" onClick={onBack}>Back</Button><Button disabled={me.waiting} onClick={refreshMe}>Try again</Button></DialogFooter>
+      <DialogFooter><Button variant="outline" onClick={onStale}>Back</Button><Button disabled={me.waiting} onClick={refreshMe}>Try again</Button></DialogFooter>
     </> : <p aria-busy="true" className="text-center text-sm text-muted-foreground">Loading…</p>}
   </CardContent>
 }
