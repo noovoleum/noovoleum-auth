@@ -136,9 +136,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         raise AssertionError(f"unexpected elevation action {action}")
                     return r.fulfill(json={"ok": True})
 
-                page.route("**/v1/engine/staff", lambda r: r.fulfill(json={"items": [{"id": "ratna", "name": "Ratna Wibowo", "email": EMAIL, "roles": ["platform_owner"], "suspended": False}]
-                    + ([{"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": ["platform_support"], "suspended": False}] if find_row("elev-soon")["status"] == "approved" else []),
-                    "more": False, "owners": 1, "usable_owners": 1}))
+                page.route("**/v1/engine/staff", lambda r: r.fulfill(json={"items": [{"id": "ratna", "name": "Ratna Wibowo", "email": EMAIL, "roles": ["platform_owner"], "suspended": False, "eligible": True}]
+                    + ([{"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": ["platform_support"], "suspended": False, "eligible": True}] if find_row("elev-soon")["status"] == "approved" else []),
+                    "more": False, "owners": 1, "usable_owners": 1, "domains": ["noovoleum.example", "nusantara.example"]}))
                 page.route("**/v1/engine/elevation-requests/**", decide)
                 page.route("**/v1/engine/elevation-requests", lambda r: r.fulfill(json={"can_request": True, "items": state["elevations"]}))
 

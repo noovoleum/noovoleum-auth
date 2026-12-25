@@ -67,15 +67,31 @@ These roles are shown only in Instance settings, never on an organization's own 
    person while there are ≥ 2 owners. Nobody can grant a role to themselves. Removing one's own role (a
    strict subset of the roles held) is allowed, with step-up and the owner invariant, so a sole owner who
    also holds `platform_security` drops it before adding a second owner.
-4. **No flag in tokens.** Platform powers never appear as a token flag (contract §4.3.4, C03). Every
+4. **Only listed mail domains.** An instance role can be given to, and used by, only an account whose verified address is on a
+   domain in `INSTANCE_ADMIN_DOMAINS`: the part after its only `@`, in lower case, equal to a listed domain.
+   - Signing in is the same for everyone. Instance admins use their own account and any sign-in method; the only difference is
+     that they see Instance settings.
+   - The list is deployment configuration. `cli migrate` stores it, the runtime role can only read it, and the console cannot
+     change it. The server does not start without it, or when its own value differs from the stored one.
+   - `noov_instance_admin` in the database is the one check. Every use of a role asks it, so an address that changes, loses its
+     verification or is written by hand gives nothing. A trigger on `member` asks it for every role being added, however it is
+     added: `409 instance_admin_domain`. Taking roles away is always possible.
+   - An owner who fails it is not a usable owner (§1), so the last one who passes cannot be removed, suspended or moved to
+     another address. Every migration that would leave no usable owner
+     stops and rolls back: no active owner passes or, once an owner has enrolled a second factor, none who passes has one.
+     The way out is on the version that is still running. For a missing second factor: add a passkey or an authenticator.
+     For an unverified address: link staff SSO from a signed-in session, or add a passkey and then sign in with an email
+     code. The code alone is refused for a sole owner with a password and an authenticator, because it removes the password first.
+   - No SSO connection can claim a listed domain, and a list naming a domain that a connection already has stops the deploy.
+5. **No flag in tokens.** Platform powers never appear as a token flag (contract §4.3.4, C03). Every
    `/v1/admin/*` request recomputes the caller's current permissions from the database. A missing
    membership, catalog entry or ceiling, or a lookup error, means deny.
-5. **Better Auth's global `user.role = "admin"`** is not used for people. It is held by no account in
+6. **Better Auth's global `user.role = "admin"`** is not used for people. It is held by no account in
    normal operation (see §1, recovery).
 
 ## 1. Owners and recovery (C04)
 
-- **Owner count.** There must be 1–3 *usable* owners: active, not banned, with MFA satisfied, either
+- **Owner count.** There must be 1–3 *usable* owners: active, not banned, on a listed domain (§0.4), with MFA satisfied, either
   by a local second factor (Better Auth `twoFactor`/passkey plugins, which must be enabled) or by an
   IdP assertion whose `amr` includes `mfa` (N14). The installation-key protected browser setup creates the first owner, and the
   invariant is enforced from that owner's first MFA enrolment onward. Every
@@ -109,7 +125,7 @@ These roles are shown only in Instance settings, never on an organization's own 
 | 3 | **Org detail**: profile, owners, members, roles, ceiling ("Apps and features"), children, apps, that org's audit | `auth:org:read` | org-owner actions + ceiling (`auth:org.ceiling:manage`) | as 2 |
 | 4 | **Users**: search, memberships, last sign-in, MFA, status | `auth:user:read` | invite, send reset link (never set a password), ban/unban, soft-delete / restore (`auth:user:manage`) | platform only |
 | 5 | **User detail**: memberships, sessions, linked IdPs, that user's audit | `auth:user:read` | revoke sessions, remove from org, change role per org | platform only |
-| 6 | **Instance admins**: who holds which platform role, owners, and the elevation requests of page 12 | `auth:platform:read` | add/remove staff, picked from every user, and change role (`auth:platform.staff:manage`), directly; owner changes (`platform_owner` only) too (§1) | platform only |
+| 6 | **Instance admins**: who holds which platform role, owners, and the elevation requests of page 12 | `auth:platform:read` | add/remove staff, picked from the users on a listed domain (§0.4), and change role (`auth:platform.staff:manage`), directly; owner changes (`platform_owner` only) too (§1) | platform only |
 | 7 | **Apps & clients**: catalog + which roles use each permission, tombstones, OAuth clients (redirect URIs, API audience, registration policy, first-party, contract majors, last used) | `auth:app:read` | create/disable client, rotate secret (shown once), edit redirect URIs, edit API audience (breaks tokens and agent clients issued for the old audience; already-minted access tokens stay valid until they expire (default 5 min); re-provision agent clients after), set registration policy (`auth:app:manage`) | platform only |
 | 8 | **Sessions**: browser sessions + the OAuth grants (apps) hanging off each, residual token lifetime, back-channel delivery state (C14) | `auth:session:read` | Platform only: end session (ends all its app grants; the affected apps are shown before confirming), revoke one shared app grant (`auth:session:revoke`) | platform: all. Org admin: "revoke this org's app access" for a member, which writes a per-user/org/app revocation record that issuance, refresh, overflow and decisions all honour. It never touches the shared refresh token or session, and shows the remaining token lifetime (≤ 300 s). No IP/UA without `auth:audit.pii:read` (N15, R3-M4) |
 | 9 | **Audit log**: filters on time, type, class, actor, subject, action prefix and search text. `type` and `subject` are exact matches on the row's semantic outbox type and subject (`org:…`, `user:…`, `app:…`, `detection:…`). The evidence log holds audit-class rows only, so the page offers the `contract` and `approval` classes as not in this log | `auth:audit:read` | export (`auth:audit:export`, step-up; exports are audited and freeze the current filter scope) | platform: all. Org admin: only events whose `org_path` **as stored at write time** is within their current subtree; never user-level events, never detection alerts (`security.alert` is platform-only, whatever org it is about); a re-parent never reveals events from before the move (N15). IP/email masked unless `auth:audit.pii:read` |

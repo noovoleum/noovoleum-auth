@@ -107,6 +107,7 @@ org; no other org's ceiling may contain them.
      `platform_auditor` and `platform_support`. They are not Better Auth predefined roles. The
      `platform_` prefix is reserved: role creation, rename, member assignment and invitation
      create/accept reject it in every org except the platform org, at the shared write boundary.
+     Only an account with a verified address on a listed domain can hold or use one (CONSOLE §0.4).
      Role names outside the §2 grammar are rejected before Better Auth case-folds them.
    - Tenant roles `owner` / `admin` / `member` stay tenant-only and carry no reserved-app permission.
      A plain `member` of the platform org holds nothing until a template is linked (§3.5),

@@ -4,7 +4,7 @@ import { meAtom, myAppsAtom } from "./data"
 import type { Me as MeSchema, PersonalApp } from "../../../shared/api.ts"
 
 type App = typeof PersonalApp.Type
-export type Row = { id: string; name: string; email?: string; username?: string | null; slug?: string; kind?: string; status?: string; suspended?: boolean; parent_id?: string | null; deleted_at?: string | null }
+export type Row = { id: string; name: string; email?: string; username?: string | null; slug?: string; kind?: string; status?: string; suspended?: boolean; instance_admin_allowed?: boolean; parent_id?: string | null; deleted_at?: string | null }
 export type Detail = Row & { protected_user?: boolean; developer?: boolean; developer_editable?: boolean; pinned?: boolean; eligible?: boolean; memberships?: (Row & {role: string})[]; members?: (Row & {member_id: string; role: string})[];
   more_members?: boolean; more_memberships?: boolean; roles?: string[]; apps?: App[]; sessions?: {id: string; created_at: string; expires_at: string}[] | null }
 export class ApiError extends Error {
@@ -35,7 +35,7 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "step_up_send_limit") throw fail("Too many codes sent. Wait a few seconds, then send a new code.")
     if (code === "step_up_send_budget") throw fail("Too many codes were sent to this address in 15 minutes. Try again later.")
     if (code === "sessions_remain") throw fail("Retry suspension to end the remaining sessions before reactivating.")
-    if (code === "owner_invariant") throw fail("Keep at least one active owner with two-step verification and no more than three owners in total.")
+    if (code === "owner_invariant") throw fail("Keep at least one active owner with two-step verification and an allowed address, and no more than three owners in total.")
     if (code === "pinned_org") throw fail("Noovoleum’s own organization cannot be deleted or moved.")
     if (code === "org_has_children") throw fail("Move this organization’s children elsewhere first, including deleted ones.")
     if (code === "parent_deleted") throw fail("Restore the parent organization first.")
@@ -61,6 +61,7 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "no_change") throw fail("This person already holds the requested roles.")
     if (code === "no_approval_needed") throw fail("With only one owner, the owner can add another directly.")
     if (code === "separation_of_duties") throw fail("Owner and Security can’t be held by one person while there are two or more owners.")
+    if (code === "instance_admin_domain") throw fail("This person’s address isn’t verified or isn’t on an allowed domain, so they can’t be an instance admin.")
     if (code === "inactive_user") throw fail("This user is suspended or deleted. Reactivate them before granting a role.")
     if (code === "user_not_found") throw fail("No user account exists for that email address. Ask an administrator to create one first.")
     if (code === "member_exists") throw fail("That user is already a member of this organization.")

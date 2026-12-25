@@ -125,7 +125,7 @@ const ACCOUNT = "Account settings"
 const accountEntries: Entry[] = [
   { title: "General", icon: UserRound, at: "/account", exact: true, link: { to: "/account" }, show: true, keywords: ["profile", "name", "username", "avatar"] },
   { title: "Security", icon: Lock, at: "/account/security", link: { to: "/account/security" }, show: true, keywords: ["passkey", "authenticator", "sign-in"] },
-  { title: "Devices", icon: MonitorSmartphone, at: "/account/devices", link: { to: "/account/devices" }, show: true, keywords: ["sessions", "sign out"] },
+  { title: "Devices", icon: MonitorSmartphone, at: "/account/devices", link: { to: "/account/devices" }, show: true, keywords: ["sessions", "sign out", "agents", "mcp"] },
 ]
 const isAccount = (pathname: string) => /^\/account(\/|$)/.test(pathname)
 /** Developer is for people whose role includes it; its public pages stay reachable by address. */
