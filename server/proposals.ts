@@ -177,11 +177,11 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
   const ended = await asActor(actor, () => transaction((c) => end(c, p, "running", status, kept))), shown = ended ? status : "unknown"
   if (!remember) return Response.json({ status: shown }, { headers: noStore })
   // On its own, so that it can never undo the record above. Only when it was sent, so for the version of the tool the person saw, and not over what they
-  // chose on another page meanwhile, also when that is what it was before.
+  // chose on another page meanwhile, also when that is what it was before, or when every change asks since.
   const remembered = status !== "tool_changed" && status !== "not_sent" && await asActor(actor, () => transaction(async (c) => {
     const now = await setting(c, userId, p.app, p.tool)
     if (now?.ask === false) return true // already so, nothing to record
-    if (now?.at !== before?.at) return false
+    if (now?.at !== before?.at || !await canRemember(c, p)) return false
     await saveSettings(c, userId, p.app, [{ tool: p.tool, to: false }])
     return true
   })).catch((e) => { console.error("mcp choice not saved", e instanceof Error ? e.name : "unknown"); return false })

@@ -88,9 +88,9 @@ function usable(raw: unknown[]): Listed[] {
   })
 }
 /** Rule 9, the strictest first: always asks; the person decides, and it asks or runs unless they say otherwise; only reads. */
-const KINDS = ["always", "asks", "runs", "reads"] as const
-export type Asks = (typeof KINDS)[number]
-export const stricter = (a: Asks, b: Asks): Asks => KINDS[Math.min(KINDS.indexOf(a), KINDS.indexOf(b))]!
+export type Asks = "always" | "asks" | "runs" | "reads"
+/** Rule P16, for a tool that two connections see differently: never more asking than there is, and never without a choice. */
+export const joined = (a: Asks, b: Asks): Asks => a === b ? a : [a, b].some((k) => k === "runs" || k === "reads") ? "runs" : "asks"
 /** A missing hint is not a promise: a tool that does not say enough always asks. Never kept, but worked out from the list each time. */
 const kindOf = ({ hints: { readOnlyHint: reads, destructiveHint: destroys }, undoable }: Listed): Asks =>
   undoable === false || (reads && destroys) ? "always" : reads ? "reads" : destroys === false ? "runs" : undoable ? "asks" : "always"
@@ -99,26 +99,29 @@ const definitionOf = (url: string, t: Listed) => createHash("sha256").update(JSO
 
 const LIST_MS = 30_000, LISTS = 500, LIST_BYTES = 32 * 1024 * 1024
 /** With the address it came from: what one says about its tools does not count for another. */
-type List = { url: string; tools: Listed[]; at: number }
-const lists = new Map<string, List & { bytes: number }>(), loading = new Map<string, Promise<List>>()
+type List = { url: string; tools: Listed[]; turn: number }
+const lists = new Map<string, List & { at: number; bytes: number }>(), loading = new Map<string, Promise<List>>()
 let listBytes = 0
+/** What came first, a call or the fetch of a list. Not by the clock, which can be set back. */
+let turns = 0
 const keyOf = (caller: GatewayCaller, app: string) => `${app} ${caller.cacheKey}`
 const drop = (key: string) => { listBytes -= lists.get(key)?.bytes ?? 0; lists.delete(key) }
 
 /** One app's tools as this caller sees them, at most 30 seconds old. The app is asked only when there is no such list and nobody is
  *  fetching it; that is not stopped when its caller goes away, because others may be waiting for it. */
 async function listed(caller: GatewayCaller, app: string): Promise<List> {
-  const key = keyOf(caller, app), at = Date.now(), kept = lists.get(key), shared = loading.get(key)
+  const key = keyOf(caller, app), at = performance.now(), kept = lists.get(key), shared = loading.get(key)
   if (kept && at - kept.at < LIST_MS) return kept
   // A refusal of its own for everyone who waited: each request leaves its own record.
   if (shared) return shared.catch((e) => { const { status, code } = refusal(e); throw new ManifestError(status, code) })
+  const turn = ++turns
   const fetching = opened(caller, app, "list", null, async (to) => ({ url: to.url, raw: await limited(caller.person, app, () => listTools(to, () => caller.open(app, "list", null))) })).then(({ url, raw }) => {
     const tools = usable(raw), bytes = Buffer.byteLength(JSON.stringify(tools))
     drop(key)
-    lists.set(key, { at, bytes, url, tools })
+    lists.set(key, { at, bytes, url, tools, turn })
     listBytes += bytes
     for (const oldest of lists.keys()) if (lists.size > LISTS || listBytes > LIST_BYTES) drop(oldest); else break
-    return { url, tools, at }
+    return { url, tools, turn }
   }).finally(() => loading.delete(key))
   loading.set(key, fetching)
   return fetching
@@ -186,11 +189,11 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
   const from = appOf(caller, name)
   if (Buffer.byteLength(JSON.stringify(args)) > 64 * 1024) return refuse(413, "arguments_too_large")
   // The list first, with its own gate: fetching it can take 30 seconds, and the call's check must be the last thing before it.
-  const began = Date.now()
+  const began = ++turns
   let list: List = await listed(caller, name), t = toolIn(list.tools, toolName), kind = kindOf(t)
   // What may destroy something never runs by choice on what the app said before this call, as an approved call does not. That is a kept
   // list, and also one that somebody else was fetching already.
-  if (kind === "asks" && list.at < began) { drop(keyOf(caller, name)); list = await listed(caller, name); t = toolIn(list.tools, toolName); kind = kindOf(t) }
+  if (kind === "asks" && list.turn < began) { drop(keyOf(caller, name)); list = await listed(caller, name); t = toolIn(list.tools, toolName); kind = kindOf(t) }
   const sent = JSON.stringify(args)
   if (kind !== "always") try {
     return await opened(caller, name, "call", toolName, async (to) => {

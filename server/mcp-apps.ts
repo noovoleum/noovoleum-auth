@@ -53,10 +53,13 @@ export async function openApp(token: McpToken, app: string, counted: boolean, to
   if (typeof found === "string") throw new ManifestError(found === "rate_limited" ? 429 : found === "not_connected" ? 401 : 403, found)
   if ("no" in found) throw new ManifestError(409, found.no, found.no, { proposal: found.proposal })
   const iat = Math.floor(Date.now() / 1000)
-  const signed = await signForApp({ iss: issuer, sub: token.userId, aud: found.url, azp: token.clientId, nv: "1", orgs: found.orgs, jti: randomUUID(), iat, exp: iat + 60 })
-  if (!signed) {
-    if (found.mark) await settled(found.mark)
-    throw new ManifestError(403, "too_much_access")
+  let signed: string | null
+  try {
+    signed = await signForApp({ iss: issuer, sub: token.userId, aud: found.url, azp: token.clientId, nv: "1", orgs: found.orgs, jti: randomUUID(), iat, exp: iat + 60 })
+    if (!signed) throw new ManifestError(403, "too_much_access")
+  } catch (e) {
+    if (found.mark) await settled(found.mark) // nothing was sent
+    throw e
   }
   return { url: found.url, token: signed, mark: found.mark }
 }

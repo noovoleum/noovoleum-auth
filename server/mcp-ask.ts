@@ -7,7 +7,7 @@ import { ManifestError } from "./acl.ts"
 import { writeAudit } from "./audit-write.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { boundedBody, stepUp, transaction } from "./engine.ts"
-import { stricter, toolsOf, type Asks } from "./gateway.ts"
+import { joined, toolsOf, type Asks } from "./gateway.ts"
 import { mcpHeld, type McpToken } from "./guards.ts"
 import { derivedKey } from "./keys.ts"
 import { appsOf, openApp } from "./mcp-apps.ts"
@@ -112,7 +112,7 @@ export async function changeAsk(s: Session, r: Request, app: string) {
 }
 
 /** POST /v1/mcp/asks/:app: the app's actions with their kind, asked through the person's own connections (rule P16).
- *  ponytail: the five newest that reach the app. A stricter kind behind an older one shows late, but the gateway asks all the same. */
+ *  ponytail: the five newest that reach the app. What an older one says differently does not show. */
 export async function askTools(s: Session, app: string) {
   if (!App.safeParse(app).success) return refuse(404, "not_found")
   if (!(await readSnapshot((c) => appsFor(c, s.user.id))).some((p) => p.startsWith(`${app}:`))) return refuse(404, "not_found")
@@ -124,18 +124,17 @@ export async function askTools(s: Session, app: string) {
     for (const m of rows) {
       if (reached === 5) break
       const token = { userId, sessionId: m.session_id, clientId: m.client_id, exp: Math.floor(Date.now() / 1000) + 60 }
+      let opens = 0 // one before each page of the list, so from the second on the app has answered
       try {
-        for (const t of await toolsOf(userId, app, () => openApp(token, app, false, null))) {
+        for (const t of await toolsOf(userId, app, () => { opens++; return openApp(token, app, false, null) })) {
           const known = tools.get(t.tool)
-          // Where one says "asks" and another "runs", some call runs: never show more asking than there is.
-          const kind = known && (known.kind === "runs" && t.kind === "asks" || known.kind === "asks" && t.kind === "runs" ? "runs" : stricter(known.kind, t.kind))
-          tools.set(t.tool, known && kind ? { ...known, kind } : t)
+          tools.set(t.tool, known ? { ...known, kind: joined(known.kind, t.kind) } : t)
         }
       } catch (e) {
         const code = e instanceof ManifestError ? e.code : "unavailable"
-        if (code === "not_connected" || code === "app_not_granted") continue
+        if (opens === 1 && (code === "not_connected" || code === "app_not_granted")) continue
         error = code
-        if (code === "rate_limited") continue // no app was asked
+        if (opens === 1 && code === "rate_limited") continue // no app was asked
         if (code === "busy") break // nor here, and another connection has the same places
       }
       reached++

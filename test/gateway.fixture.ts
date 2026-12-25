@@ -9,13 +9,14 @@ import { Effect } from "effect"
 import { McpProtocol, McpSchema, McpServer } from "effect/ai"
 import { HttpRouter } from "effect/http"
 import { callTool, listTools } from "../server/app-client.ts"
-import { callGateway, gatewayTools, runApproved, type GatewayCaller } from "../server/gateway.ts"
+import { callGateway, gatewayTools, joined, runApproved, type GatewayCaller } from "../server/gateway.ts"
 import { ManifestError } from "../server/manifest-error.ts"
 
 // ---- the clock: moved forward for the 30 seconds of a list, and run fast for the 30 seconds of a request -----------------
-let skipped = 0, hurry = false
-const now = Date.now, timer = globalThis.setTimeout
-Date.now = () => now() + skipped
+let skipped = 0, setBack = 0, hurry = false
+const now = Date.now, steady = performance.now.bind(performance), timer = globalThis.setTimeout
+Date.now = () => now() + skipped - setBack
+performance.now = () => steady() + skipped // nobody can set this one back
 globalThis.setTimeout = ((f: () => void, ms?: number) => timer(f, hurry && ms! > 1000 ? 400 : ms)) as typeof setTimeout
 
 // ---- the apps -----------------------------------------------------------------------------------------------------------
@@ -297,6 +298,20 @@ check("rule P13: a list that was already on its way when the call came is not a 
   const late = p.call("joined", "rename")
   go!(); await early
   assert.deepEqual([await late, asked("joined", "tools/list"), asked("joined", "tools/call")], ["waiting_for_approval", 2, 0])
+})
+
+check("rule P13: a kept list is not a fresh one either when the server's clock is set back", async () => {
+  let undoable = true
+  apps.clock = plain(() => [{ name: "rename", inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": undoable } }])
+  const p = person(["clock"], { open: async () => to("clock") })
+  await p.describe("clock", "rename")
+  undoable = false; setBack = 300_000
+  try { assert.deepEqual([await p.call("clock", "rename"), asked("clock", "tools/list"), asked("clock", "tools/call")], ["waiting_for_approval", 2, 0]) } finally { setBack = 0 }
+})
+
+check("rule P16: where two connections differ, the page shows no more asking than there is", async () => {
+  const kinds = ["always", "asks", "runs", "reads"] as const
+  assert.deepEqual(kinds.map((a) => kinds.map((b) => joined(a, b))), [["always", "asks", "runs", "runs"], ["asks", "asks", "runs", "runs"], ["runs", "runs", "runs", "runs"], ["runs", "runs", "runs", "reads"]])
 })
 
 check("rule 9: a hint that turns destructive counts within 30 seconds", async () => {

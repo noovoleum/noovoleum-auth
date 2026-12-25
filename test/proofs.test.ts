@@ -17267,7 +17267,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
 
   // Two stand-in apps on one HTTPS server. They check Auth's token the way an app has to, and keep what they were sent.
   type Seen = { app: string; method: string; name?: string; args?: unknown; token: string; claims: Record<string, any> }
-  let apps: ReturnType<typeof Bun.serve>, seen: Seen[] = [], onList: () => Promise<unknown> = async () => {}, deletes = "Deletes a ticket", renames = "Renames a ticket", undoable = true, destroys = true, garbled = false, onCall: (args: unknown) => Promise<Response | void> = async () => {}
+  let apps: ReturnType<typeof Bun.serve>, seen: Seen[] = [], onList: () => Promise<unknown> = async () => {}, deletes = "Deletes a ticket", renames = "Renames a ticket", undoable = true, destroys = true, garbled = false, paged = false, onCall: (args: unknown) => Promise<Response | void> = async () => {}
   let ses: ReturnType<typeof Bun.serve>, mail: string[] = []
   const urlOf = (app: string) => `https://localhost:${apps.port}/${app}`
   const schema = { type: "object" }, read = { readOnlyHint: true }
@@ -17286,7 +17286,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     if (garbled && m.method === "tools/call") return new Response("no")
     const instead = m.method === "tools/call" && await onCall(m.params.arguments)
     if (instead) return instead
-    return Response.json({ jsonrpc: "2.0", id: m.id, result: m.method === "tools/list" ? { resultType: "complete", tools: toolsIn(app) }
+    return Response.json({ jsonrpc: "2.0", id: m.id, result: m.method === "tools/list" ? { resultType: "complete", tools: toolsIn(app), ...(paged && { nextCursor: "2" }) }
       : { resultType: "complete", content: [{ type: "text", text: `${m.params.name} ran, ${SECRET}-result` }] } })
   }
 
@@ -17881,6 +17881,13 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     try { expect(await approve(three, { remember, ...await answerTo(key, { proposal: three, digest: await digestOf(three), remember }) })).toEqual([200, "done"]) } finally { onCall = async () => {} }
     expect((await chosen()).settings).toEqual([{ tool: "ticket_rename", ask: true }])
 
+    // The same when every change asks since: going back must not find an action that runs.
+    const four = await tried(t, "ticket_rename", { n: 48 })
+    onCall = async () => { await qa(`insert into mcp_ask(user_id,app,tool,ask) values($1,$2,'',true)`, [me, A]) }
+    try { expect(await approve(four, { remember, ...await answerTo(key, { proposal: four, digest: await digestOf(four), remember }) })).toEqual([200, "done"]) } finally { onCall = async () => {} }
+    await qa(`delete from mcp_ask where user_id=$1 and app=$2 and tool=''`, [me, A])
+    expect((await chosen()).settings).toEqual([{ tool: "ticket_rename", ask: true }])
+
     // Two requests answered with it leave one record, and while every change asks it is not there.
     await fresh()
     const changes = async () => Number((await q(`select count(*)::int n from acl_audit where what='mcp.ask_changed' and detail->>'app'=$1`, [A]))[0].n), had = await changes()
@@ -17972,6 +17979,24 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     } finally { await gate.query("rollback").catch(() => {}); gate.release() }
     expect(both.sort((a, b) => a[0] - b[0])).toEqual([[200, "ok"], [409, "setting_changed"]])
 
+    // Auth cannot sign the token for the call: nothing was sent, so the same call runs when it can again.
+    await fresh()
+    onList = async () => { onList = async () => {}; await qa(`update signing_key set not_before=not_before+interval '1 day'`) }
+    try { expect(await rename(14)).toBe("unavailable") } finally { onList = async () => {}; await qa(`update signing_key set not_before=not_before-interval '1 day' where not_before>now()`) }
+    expect(await rename(14)).toBe("ran")
+
+    // The agent connects again while a call of its old connection is on its way: how that one ends says nothing about the new one's.
+    const touch = async () => ({ method: "passkey", code: key.answer((await (await req(host, "/v1/step-up/passkey", { method: "POST", jar, headers: { origin: ORIGIN } })).json() as { challenge: string }).challenge) })
+    let anew = "", lostThere: string | undefined
+    onCall = async () => {
+      onCall = async () => {}
+      anew = (await connect([aEdit], touch)).access_token
+      garbled = true
+      try { lostThere = await tried(anew, "ticket_rename", { n: 13 }) } finally { garbled = false }
+    }
+    try { expect([await rename(13), lostThere]).toEqual(["ran", "app_response_invalid"]) } finally { onCall = async () => {} }
+    expect(await tried(anew, "ticket_rename", { n: 13 })).toMatch(WAITS)
+
     // The app says meanwhile that the action destroys nothing: the one that got lost still asks. On a connection with a list of its own,
     // because the one from here counts for 30 seconds.
     await fresh()
@@ -17995,9 +18020,14 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       end()
       expect(await Promise.all(two)).toEqual(["ran", "ran"])
     } finally { end(); onCall = async () => {} }
+    // The rate ends between two pages of the list: the app was asked, so that is recorded.
+    await q(`delete from verification where identifier=$1`, [`noov:mcp:${me}:${client}`])
+    await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'59',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
+    paged = true
+    try { expect([await readActions(), await reads()]).toEqual([200, before + 1]) } finally { paged = false }
     await q(`delete from verification where identifier=$1`, [`noov:mcp:${me}:${client}`])
     await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'60',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
-    expect([await readActions(), await reads()]).toEqual([429, before])
+    expect([await readActions(), await reads()]).toEqual([429, before + 1])
     expect((await change({ tool: "10.0.0.1", from: null, to: true }))[0]).toBe(400)
   }), 180_000)
 })

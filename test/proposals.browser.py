@@ -360,9 +360,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(app.get_by_role("radio", name="Ask only when it matters")).to_be_checked()
                 expect(save).to_have_count(0)
                 shot("settings-not-checked")
+                # A confirmation is open when the newer settings arrive, and one of its two changes is there already: it was not for the one that is left.
+                switch("Rename ticket").click()
+                switch("Change status").click()
+                save.click()
+                expect(app.get_by_role("button", name="Use passkey", exact=True)).to_be_visible()
+                kept, asks["apps"][0]["settings"] = asks["apps"][0]["settings"], [{"tool": "change_status", "ask": True}, {"tool": "rename_ticket", "ask": True}]
                 asks["down"] = False
                 page.get_by_role("button", name="Try again").click()
                 expect(page.get_by_text("Could not check for newer settings.")).to_have_count(0)
+                expect(app.get_by_role("button", name="Use passkey", exact=True)).to_have_count(0)
+                expect(save).to_be_visible()
+                asks["apps"][0]["settings"] = kept
 
                 # Two actions with one title: both show their own name, and so do their switches.
                 asks["tools"] = {"connected": True, "error": None, "tools": [{"tool": f"close_{x}", "title": "Close", "kind": "runs"} for x in ("ticket", "task")]}
