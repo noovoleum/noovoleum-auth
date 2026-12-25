@@ -8,11 +8,13 @@ import { ownerAddedEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX } from "../shared/grants.ts"
-import { cleanRedirect, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { assertOffer, cleanRedirect, forMcp, mayUseMcp, mcpKind, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { changelog } from "./changelog.ts"
 import { instanceAdmin, storedInstanceAdminDomains } from "./instance-admin.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
-import { isMcpAudience, MCP_RESOURCE, MCP_SCOPES } from "./mcp-resource.ts"
+import { isMcpAudience, MCP_ADMIN_TOOLS, MCP_RESOURCE, MCP_SCOPES } from "./mcp-resource.ts"
+import { appMcpUrl } from "./outbound.ts"
+import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { insertKeyRotationRequest, listKeyRotationRequests } from "./key-rotation-requests.ts"
 import type { ElevationRequestRow } from "./elevation-requests.ts"
 import { recordId, SLUG, USERNAME, usernameOf } from "./identity.ts"
@@ -124,7 +126,7 @@ const pinnedRole = async (c: Reader, user: string) => {
 // gave this session, the enrolled authenticator, or the code that POST /v1/step-up/email-code mailed to this session.
 // Never a password, a backup code, a passkey sign-in, SSO freshness, a refreshable step-up token or a trusted-device cookie.
 const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage", "auth:org:manage", "sso:connection:manage", "auth:remote.elevation:request", "auth:remote.elevation:decide"]
-export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown, authorized?: (c: Reader) => Promise<boolean>) {
+export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown, authorized?: (c: Reader) => Promise<boolean>, mail: "email" | "connect" = "email") {
   const permissions = Array.isArray(required) ? required : [required]
   // The platform path (platformPermissions) or an org-scoped gate supplied by the route: a connection action's
   // sso:connection:manage lives in an organization role, so its step-up checks that org's entries instead (SSO §5).
@@ -140,7 +142,7 @@ export async function stepUp(actor: string, sid: string, required: string | stri
   const digits = (method === "totp" || method === "email") && typeof code === "string" && /^\d{6}$/.test(code) ? code : undefined
   if (!assertion && !digits) return err(403,"step_up_required")
   if (method === "email" && !emailFrom) return err(403,"step_up_email_unavailable")
-  const mailed = `noov:step-up-email:${actor}:${sid}`, challenged = `noov:step-up-passkey:${actor}:${sid}`
+  const mailed = `noov:step-up-${mail}:${actor}:${sid}`, challenged = `noov:step-up-passkey:${actor}:${sid}`
   // The row the code proves: the one enrolled authenticator, the live mailed issuance (row id + keyed hash), or this
   // session's live challenge together with the account's own passkey that answered it.
   // Exactly one factor row, or none (r1 #1): the provider's own verifier picks any row for the user and can fall back to
@@ -259,7 +261,9 @@ export async function confirmPasskeyEnrolment(userId: string, session: { id: str
 
 /** POST /v1/step-up/email-code: mail a code to the signed-in user: to confirm one critical action, or (`purpose:`
  *  "enroll"`) to enrol an authenticator on an account with no password (enrollment.ts verifies it on the provider routes),
- *  or (`"passkey"`) to add a passkey: the same code as "confirm", for every account and not only for operators.
+ *  or (`"passkey"`) to add a passkey: the same code as "confirm", for every account and not only for operators,
+ *  or (`"connect"`, with the approval page's signed `oauth_query`) to connect an MCP app client: a code of its own that
+ *  confirms nothing else, for anyone who may use that client.
  *  One live code per session and purpose, five minutes, three wrong tries; a new one replaces the old. At most five
  *  mails per user in the trailing 15 minutes, and one per session and purpose every 30 seconds: SES is shared with
  *  sign-in. Each send leaves its own record for both, so the cooldown outlives the code it mailed and the budget does
@@ -271,16 +275,18 @@ async function mailStepUpCode(r: Request) {
   const { active: s } = await auth.api.noovLiveSession({ headers: r.headers })
   if (!s || !await activeUser(s.user.id)) return err(401, "unauthorized")
   const text = (await boundedBody(r)).toString("utf8")
-  let purpose: unknown = "confirm"
+  let purpose: unknown = "confirm", offer: unknown
   if (text) {
     let b: unknown
     try { b = JSON.parse(text) } catch { return err(400,"invalid_request") }
-    if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).some((k) => k !== "purpose")) return err(400,"invalid_request")
-    purpose = (b as Record<string, unknown>).purpose ?? "confirm"
+    if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).some((k) => k !== "purpose" && k !== "oauth_query")) return err(400,"invalid_request")
+    purpose = (b as Record<string, unknown>).purpose ?? "confirm"; offer = (b as Record<string, unknown>).oauth_query
   }
-  if (purpose !== "confirm" && purpose !== "enroll" && purpose !== "passkey") return err(400,"invalid_request")
+  if (purpose !== "confirm" && purpose !== "enroll" && purpose !== "passkey" && purpose !== "connect") return err(400,"invalid_request")
+  if ((offer !== undefined) !== (purpose === "connect")) return err(400,"invalid_request")
+  const client = purpose === "connect" ? await appOffer(offer) : null
   const enroll = purpose === "enroll", userId = s.user.id, sid = s.session.id
-  const identifier = `noov:step-up-${enroll ? "enroll" : "email"}:${userId}:${sid}`
+  const identifier = `noov:step-up-${enroll ? "enroll" : client ? "connect" : "email"}:${userId}:${sid}`
   const sends = `noov:step-up-send:${userId}`
   const code = String(randomInt(1_000_000)).padStart(6,"0")
   const value = `${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}:0`
@@ -291,6 +297,7 @@ async function mailStepUpCode(r: Request) {
       // operator who can perform a critical action can have the platform send a confirmation code.
       const allowed = enroll
         ? !await hasPassword(userId,c) && !(await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true`,[userId])).rowCount
+        : client ? await mcpKind(client,c) === "app" && await mayUseMcp(userId,"app",c)
         : purpose === "passkey" || (await platformPermissions(userId,c)).some((p) => STEP_UP_ACTIONS.includes(p))
           || (await orgAccess(userId,null,c)).some((e) => e.permissions.includes("sso:connection:manage"))
       if (!allowed) return err(403,"forbidden")
@@ -310,6 +317,15 @@ async function mailStepUpCode(r: Request) {
     }
     return reply({ ok: true })
   })
+}
+
+/** The client of a live signed request to the MCP address, as the approval page holds it. */
+async function appOffer(signed: unknown) {
+  if (typeof signed !== "string" || !await verifyOAuthQueryParams(signed, (await auth.$context).secret)) return err(400,"invalid_signature")
+  const p = new URLSearchParams(signed), resource = p.getAll("resource")
+  if (resource.length !== 1 || !forMcp(resource)) return err(400,"invalid_request")
+  await assertOffer({ client_id: p.get("client_id"), redirect_uri: p.get("redirect_uri"), resource }).catch(() => err(400,"invalid_request"))
+  return p.get("client_id")!
 }
 
 async function endSessions(tokens: string[]) {
@@ -626,11 +642,22 @@ const insertPublicClient = async (c: Reader, user: string | null, name: string, 
   return { client_id: id, name, redirects: rs }
 }
 /** The CLI's `mcp-client create` (contract/designs/auth-mcp.md rule 4): linked to the MCP resource alone, always asks for approval. */
-export const provisionMcpClientFromCLI = (name: unknown, uris: unknown) => transaction(async (c) => {
-  if (!MCP_RESOURCE) return err(400, "mcp_off")
+export const provisionMcpClientFromCLI = (name: unknown, uris: unknown, kind: "admin" | "app") => transaction(async (c) => {
+  if (!MCP_RESOURCE || (kind === "admin" && !MCP_ADMIN_TOOLS)) return err(400, "mcp_off")
   const n = agentName(name), rs = agentRedirects(uris)
   if (!(await c.query(`select 1 from "oauthResource" where identifier=$1 and not coalesce(disabled,false)`, [MCP_RESOURCE])).rowCount) return err(409, "resource_disabled")
-  return insertPublicClient(c, null, n, rs, MCP_RESOURCE, MCP_SCOPES, false, { noovMcpClient: "admin" })
+  return insertPublicClient(c, null, n, rs, MCP_RESOURCE, MCP_SCOPES, false, { noovMcpClient: kind })
+})
+/** The CLI's `app mcp-url`: where the gateway reaches an app (contract/designs/mcp-gateway.md rule 1), or null to stop. Whoever
+ *  answers there gets people's tokens for the app, so no tool and nothing the app publishes can set it. */
+export const setAppMcpUrlFromCLI = (app: unknown, value: string | null) => transaction(async (c) => {
+  const url = value === null ? null : appMcpUrl(value)
+  if (url && reservedAudience(url)) return err(400, "invalid_mcp_url")
+  const { rows: [before] } = await c.query<{ mcp_url: string | null }>(`select mcp_url from acl_app where app=$1 and client_id is not null for update`, [app])
+  if (!before) return err(404, "not_found")
+  await c.query(`update acl_app set mcp_url=$2,updated_at=now() where app=$1`, [app, url])
+  await writeAudit(c, "system:cli", "app.mcp_url", { app, ...(before.mcp_url && { before: before.mcp_url }), ...(url && { after: url }) })
+  return { app, mcp_url: url }
 })
 export const disableMcpClientFromCLI = (id: unknown) => transaction(async (c) =>
   (await c.query(`update "oauthClient" set disabled=true,"updatedAt"=now() where "clientId"=$1 and metadata->>'noovMcpClient' is not null`, [id])).rowCount ? { ok: true } : err(404, "not_found"))

@@ -11307,7 +11307,7 @@ describe("f7 outbox follow-ups: validation, bootstrap seed shape and recovery co
           await c.query("commit")
         } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
       }
-      const keep = new Set(["acl_revision", "noov_schema_version", "acl_app", "acl_permission", "audit_event", "event_outbox"])
+      const keep = new Set(["acl_revision", "noov_schema_version", "acl_app", "acl_app_uri", "acl_permission", "audit_event", "event_outbox"])
       const tables = (await fresh.query<{ tablename: string }>(`select tablename from pg_tables where schemaname='public'`)).rows
         .map((r) => r.tablename).filter((name) => !keep.has(name))
       if (tables.length) await repair(`truncate table ${tables.map((name) => `public."${name.replaceAll('"', '""')}"`).join(", ")} cascade`)
@@ -16586,10 +16586,31 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
 })
 
 // ---- MCP: Auth's admin actions for a client that acts as the person (contract/designs/auth-mcp.md) ---------------------
+test("MCP app addresses never overlap with an audience, a resource or each other, also when written at once", async () => {
+  const hex = randomBytes(4).toString("hex"), [a, b] = [`mcpa${hex}`, `mcpb${hex}`], url = (s: string) => `https://${s}-${hex}.example/mcp`
+  const add = (app: string, audience: string) => qa(`insert into acl_app(app,audience) values($1,$2)`, [app, audience])
+  const set = (app: string, column: "audience" | "mcp_url", v: string | null) => qa(`update acl_app set ${column}=$2 where app=$1`, [app, v]).then(() => "ok", (e) => e.code)
+  await add(a, url("a-aud")); await add(b, url("b-aud"))
+  try {
+    expect(await set(a, "mcp_url", url("a-aud"))).toBe("23505") // its own audience
+    expect(await set(a, "mcp_url", url("b-aud"))).toBe("23505")
+    expect(await set(a, "mcp_url", url("a"))).toBe("ok")
+    expect(await set(b, "mcp_url", url("a"))).toBe("23505")
+    expect(await set(b, "audience", url("a"))).toBe("23505") // the other direction
+    expect(await set(a, "mcp_url", (await q(`select identifier from "oauthResource" limit 1`))[0].identifier)).toBe("23505")
+    expect((await Promise.all([set(a, "mcp_url", url("race")), set(b, "audience", url("race"))])).sort()).toEqual(["23505", "ok"])
+    await set(a, "mcp_url", url("a")) // and nothing can be registered as a resource on it, which would get tokens of its own
+    expect(await qa(`insert into "oauthResource"(id,identifier,name,disabled,"dpopBoundAccessTokensRequired","policyVersion","createdAt","updatedAt") values($1,$2,'x',false,false,1,now(),now())`, [randomUUID(), url("a")]).then(() => "ok", (e) => e.code)).toBe("23505")
+    await set(a, "mcp_url", null)
+    expect((await q(`select kind from acl_app_uri where app=$1`, [a])).map((r: any) => r.kind)).toEqual(["audience"]) // freed again
+  } finally { await qa(`delete from acl_app where app=any($1)`, [[a, b]]) }
+  expect((await q(`select 1 from acl_app_uri where app=any($1)`, [[a, b]])).length).toBe(0)
+})
+
 describe("MCP admin tools act as the person who confirmed the client, and stop with them", () => {
   const host = new URL(ORIGIN).host, MCP_HOST = "mcp.localhost", RES = `https://${MCP_HOST}/mcp`, REDIRECT = "http://127.0.0.1:43110/callback", REDIRECT_2 = "http://127.0.0.1:43110/other"
   const ALL = ["auth:app:read", "auth:app:manage", "auth:org:read", "auth:org:manage", "auth:org.ceiling:manage"]
-  const extra = { MCP_RESOURCE: RES, COOKIE_DOMAIN: "", TRUSTED_ORIGINS: ORIGIN, ALLOWED_HOSTS: host, DB_POOL_MAX: "4" }
+  const extra = { MCP_RESOURCE: RES, MCP_ADMIN_TOOLS: "1", COOKIE_DOMAIN: "", TRUSTED_ORIGINS: ORIGIN, ALLOWED_HOSTS: host, DB_POOL_MAX: "4" }
   const hex = randomBytes(4).toString("hex")
   let srv: Child, base = "", pin = "", me = "", jar: Jar, second: Jar, steps: Awaited<ReturnType<typeof enrollStepUp>>, client = "", ceilingBefore: { resource: string; action: string }[] = []
   const at = <T,>(f: () => Promise<T>) => { reqBase = base; return f().finally(() => { reqBase = BASE }) }
@@ -16672,7 +16693,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
   test("off without its address, and refuses to start with one that mixes with sign-in", async () => {
     expect((await req(MCP_HOST, "/mcp", { method: "POST", headers: json(0), body: "{}" })).status).toBe(404) // the main proofs server has no MCP_RESOURCE
     expect((await req(MCP_HOST, "/.well-known/oauth-protected-resource/mcp")).status).toBe(404)
-    for (const more of <Record<string, string>[]>[{ MCP_RESOURCE: `${ORIGIN}/mcp` }, { MCP_RESOURCE: "https://mcp.localhost/other" }, { MCP_RESOURCE: `${RES}#a` }, { MCP_RESOURCE: `${RES}?a` }, { COOKIE_DOMAIN: "localhost" }, { TRUSTED_ORIGINS: `${ORIGIN},https://MCP.localhost.` }, { ALLOWED_HOSTS: `${host},mcp.localhost:8443` }]) {
+    for (const more of <Record<string, string>[]>[{ MCP_RESOURCE: `${ORIGIN}/mcp` }, { MCP_RESOURCE: "https://mcp.localhost/other" }, { MCP_RESOURCE: `${RES}#a` }, { MCP_RESOURCE: `${RES}?a` }, { MCP_ADMIN_TOOLS: "yes" }, { MCP_RESOURCE: "" }, { COOKIE_DOMAIN: "localhost" }, { TRUSTED_ORIGINS: `${ORIGIN},https://MCP.localhost.` }, { ALLOWED_HOSTS: `${host},mcp.localhost:8443` }]) {
       const { child } = await bootServer(more)
       expect([JSON.stringify(more), await Promise.race([child.exited.then((c) => c !== 0), Bun.sleep(30_000).then(() => "still running")])]).toEqual([JSON.stringify(more), true])
       await stopServer(child)
@@ -16913,7 +16934,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     await cut("instance admin address", () => verified(false), () => verified(true)) // CONSOLE §0.4
     await cut("suspended", () => qa(`update "user" set banned=true where id=$1`, [me]), () => qa(`update "user" set banned=false where id=$1`, [me]))
     await cut("client", () => qa(`update "oauthClient" set disabled=true where "clientId"=$1`, [client]), () => qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [client]))
-    await cut("kind", () => qa(`update "oauthClient" set metadata='{"noovMcpClient":"app"}' where "clientId"=$1`, [client]), () => qa(`update "oauthClient" set metadata='{"noovMcpClient":"admin"}' where "clientId"=$1`, [client]))
+    for (const metadata of ['{"noovMcpClient":"app"}', "{}", null]) expect([metadata, await qa(`update "oauthClient" set metadata=$2 where "clientId"=$1`, [client, metadata]).then(() => "changed", (e) => e.code)]).toEqual([metadata, "23514"]) // its kind is fixed
     await cut("resource", () => qa(`update "oauthResource" set disabled=true where identifier=$1`, [RES]), () => qa(`update "oauthResource" set disabled=false where identifier=$1`, [RES]))
     await cut("link", () => qa(`update "oauthClientResource" set "resourceId"=$2 where "clientId"=$1`, [client, AUD]), () => qa(`update "oauthClientResource" set "resourceId"=$2 where "clientId"=$1`, [client, RES]))
     await cut("session expiry", () => qa(`update session set "expiresAt"=now()-interval '1 second' where "userId"=$1`, [me]), () => qa(`update session set "expiresAt"=now()+interval '1 day' where "userId"=$1`, [me]))

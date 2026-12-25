@@ -177,6 +177,8 @@ const auditEventRules: Record<string, EventRule> = {
   "mcp.connected": { required: ["user_id", "permissions"] },
   "mcp.disconnected": { required: ["user_id"] },
   "mcp.refused": { required: ["user_id", "error"] },
+  "mcp.call": { required: ["user_id", "app", "status"], values: { operation: text } },
+  "app.mcp_url": { required: ["app"], values: { before: url, after: url } },
   "app.audience": { required: ["app"], values: { before: url, after: url } },
   "app.custom_permissions_updated": { required: ["app"], values: { custom_permissions: customPermissionMap } },
   "registry.pulled": { required: ["app", "hash"] },

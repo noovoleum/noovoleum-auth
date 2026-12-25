@@ -20,7 +20,7 @@ import { eraseAuditPii, eraseAuditPiiByEmail, writeAudit } from "./audit-write.t
 import { addKey, migrateKeys, origin } from "./keys.ts"
 import { serveOldestKeyRotationRequest } from "./key-rotation-requests.ts"
 import { hashSecret } from "./guards.ts"
-import { disableMcpClientFromCLI, provisionAppFromCLI, provisionMcpClientFromCLI } from "./engine.ts"
+import { disableMcpClientFromCLI, provisionAppFromCLI, provisionMcpClientFromCLI, setAppMcpUrlFromCLI } from "./engine.ts"
 import { prepareInstallation, sendOwnerInvite, SetupError } from "./bootstrap-owner.ts"
 
 const [cmd, ...a] = process.argv.slice(2)
@@ -104,10 +104,12 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
     console.log(JSON.stringify({ client_id: c.client_id, client_secret: c.client_secret }))
   } else if (cmd === "mcp-client" && a[0] === "create") {
     // The kind is fixed at registration (contract/designs/auth-mcp.md rule 4).
-    if (!a.includes("--admin")) throw new Error("only --admin clients exist: they reach Auth's own tools")
-    console.log(JSON.stringify(await provisionMcpClientFromCLI(a[1], flag("--redirect"))))
+    console.log(JSON.stringify(await provisionMcpClientFromCLI(a[1], flag("--redirect"), a.includes("--admin") ? "admin" : "app")))
   } else if (cmd === "mcp-client" && a[0] === "disable") {
     console.log(JSON.stringify(await disableMcpClientFromCLI(a[1])))
+  } else if (cmd === "app" && a[0] === "mcp-url") {
+    if (a.length !== 3) throw new Error("usage: cli app mcp-url <app> <https url> | --off")
+    console.log(JSON.stringify(await setAppMcpUrlFromCLI(a[1], a[2] === "--off" ? null : a[2]!)))
   } else if (cmd === "app" && a[0] === "create") {
     const audience=flag("--audience")[0]
     if (!audience) throw new Error("--audience <url> is required")
@@ -239,6 +241,6 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
     if (pid !== id) throw new Error(`platform org already pinned: ${pid}`)
     console.log(pid) // idempotent for the same org
   } else {
-    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | mcp-client create <name> --redirect <uri> --admin | mcp-client disable <client-id> | key rotate | key rotate --requests | org | member | ceiling | audit erase --user <id> | audit erase --email <addr> | audit sink-reconciled")
+    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | app mcp-url <app> <https url> | app mcp-url <app> --off | mcp-client create <name> --redirect <uri> [--admin] | mcp-client disable <client-id> | key rotate | key rotate --requests | org | member | ceiling | audit erase --user <id> | audit erase --email <addr> | audit sink-reconciled")
   }
 }).finally(() => pool.end())

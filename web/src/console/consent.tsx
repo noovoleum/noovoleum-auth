@@ -49,7 +49,7 @@ const TITLE = "text-xl leading-none font-semibold outline-none"
 
 /** Step two for an MCP client. The proof is sent with the signed request, then `onConfirmed` allows it. `onStale`: the
  *  account or the request changed since the page was read, so no proof can succeed here. */
-function ConfirmConnection({ client, binding, permissions, busy, onBack, onStale, onConfirmed }: { client: string; binding: string; permissions: string[]; busy: boolean; onBack: () => void; onStale: () => void; onConfirmed: () => void }) {
+function ConfirmConnection({ client, kind, binding, permissions, busy, onBack, onStale, onConfirmed }: { client: string; kind: Context["kind"]; binding: string; permissions: string[]; busy: boolean; onBack: () => void; onStale: () => void; onConfirmed: () => void }) {
   const me = useAtomValue(meAtom), refreshMe = useAtomRefresh(meAtom)
   const [sending, setSending] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0)
   const stale = () => { refreshMe(); onStale() }
@@ -67,7 +67,8 @@ function ConfirmConnection({ client, binding, permissions, busy, onBack, onStale
   return <CardContent className="flex flex-col gap-5">
     <p className="text-center text-sm text-balance text-muted-foreground">{client} won’t ask again each time, so confirm this once.</p>
     {AsyncResult.isSuccess(me) ? <MeContext.Provider value={me.value}>
-      <ConfirmIdentity busy={sending || busy} error={error} setError={setError} attempt={attempt} onProof={(p) => void send(p)} onCancel={onBack} onSignedOut={stale} cancel="Back" />
+      <ConfirmIdentity busy={sending || busy} error={error} setError={setError} attempt={attempt} onProof={(p) => void send(p)} onCancel={onBack} onSignedOut={stale} cancel="Back"
+        purpose={kind === "app" ? { connect: signedQuery() } : "confirm"} />
     </MeContext.Provider> : AsyncResult.isFailure(me) ? <>
       <p role="alert" className="text-center text-sm text-destructive">Could not load your account.</p>
       <DialogFooter><Button variant="outline" onClick={onStale}>Back</Button><Button disabled={me.waiting} onClick={refreshMe}>Try again</Button></DialogFooter>
@@ -163,7 +164,7 @@ export function Consent() {
             <CardHeader className="text-center"><CardDescription aria-busy="true">Loading…</CardDescription></CardHeader>
           ) : confirming ? <>
             <CardHeader className="text-center"><h1 ref={title} tabIndex={-1} className={TITLE}>Allow {ctx.client}</h1></CardHeader>
-            <ConfirmConnection client={ctx.client} binding={ctx.binding} permissions={[...granted]} busy={!!busy} onBack={() => setConfirming(false)} onStale={startOver} onConfirmed={() => void decide(true)} />
+            <ConfirmConnection client={ctx.client} kind={ctx.kind} binding={ctx.binding} permissions={[...granted]} busy={!!busy} onBack={() => setConfirming(false)} onStale={startOver} onConfirmed={() => void decide(true)} />
             {error && <CardContent><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert></CardContent>}
           </> : <>
             <CardHeader className="text-center text-balance">

@@ -16,8 +16,8 @@ import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, r
 import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
-import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
-import { adminGrants, confirmMcpConnection, endMcpConnection, listMcpConnections, mcp, mcpMetadata } from "./mcp.ts"
+import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, mcpHeld, mcpKind, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { confirmMcpConnection, endMcpConnection, grantsFor, listMcpConnections, mcp, mcpMetadata } from "./mcp.ts"
 import { MCP_RESOURCE, mcpHostRefusal, onMcpHost, requireMcpConfig } from "./mcp-resource.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
@@ -572,17 +572,17 @@ const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async ()
   const eligible = await assertOffer({ client_id: offer.get("client_id"), redirect_uri: offer.get("redirect_uri"), resource: offer.getAll("resource") })
     .then(async ({ requested }) => {
       const live = await pool.query(`select 1 from "oauthResource" where identifier = any($1) and not coalesce(disabled, false)`, [requested])
-      return live.rowCount === requested.length && await hasAppAccess(s.user.id, requested) ? requested : null
+      return live.rowCount === requested.length && await hasAppAccess(s.user.id, requested, offer.get("client_id")) ? requested : null
     }, () => null)
   if (!eligible) return expired()
   const redirect = offer.get("redirect_uri")!
   const app = (await pool.query<{ name: string }>(
     `select coalesce(manifest->>'display_name', app) name from acl_app where audience = any($1) order by app limit 1`, [eligible])).rows[0]?.name
     ?? (URL.canParse(eligible[0]!) ? new URL(eligible[0]!).host : eligible[0])
-  // The MCP endpoint is Auth itself: the page offers what the person may grant, and asks for one confirmation after Allow.
+  // The MCP endpoint: the page offers what the person may grant to this kind of client, and asks for one confirmation after Allow.
   if (eligible[0] === MCP_RESOURCE) return HttpServerResponse.jsonUnsafe({ client: client.name || offer.get("client_id"), redirectHost: new URL(redirect).host,
     user: { name: s.user.name, email: s.user.email }, binding: s.user.id, permissions: MCP_WORDS,
-    kind: "admin", grants: adminGrants(await readSnapshot((c) => platformPermissions(s.user.id, c))) }, { headers: { "cache-control": "no-store" } })
+    ...await readSnapshot(async (c) => { const kind = await mcpKind(offer.get("client_id"), c); return { kind, grants: await grantsFor(kind, await mcpHeld(s.user.id, kind, c), c) } }) }, { headers: { "cache-control": "no-store" } })
   // r1 M4: signed claims.userinfo names (bounded by claims_supported, as the provider does) disclose the same rows.
   let claimed: string[] = []
   try {
