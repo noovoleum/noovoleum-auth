@@ -79,6 +79,13 @@ Sessionless only: older revisions keep sessions in memory without expiry. Hermes
 5. Pages of apps. No app has one today.
 6. Webhooks. The first step that adds a public route and requests to a client's address.
 
+Apps, in this order:
+
+| App | What it needs |
+|---|---|
+| Warden | Accept Auth's token. An administrator links each person's Warden account to their Auth ID |
+| Superset | The same. It finds people by username or email today, and the token carries neither, so it has to map `sub` to its own user. Not started |
+
 Hermes supports Events by webhook only. No Tasks or Apps support was found in its MCP client, so those two are proven with a test client.
 
 ## What an app must do
