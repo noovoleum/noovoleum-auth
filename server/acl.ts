@@ -16,7 +16,7 @@ import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 12
+export const MIGRATION_VERSION = 13
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -65,6 +65,8 @@ export async function platformOrgId(c: Reader = pool) {
   return platformId ?? null
 }
 export async function setPlatformOrg(orgId: string) {
+  // It stands on its own: nothing done to another organization may reach the instance admins.
+  if ((await pool.query(`select 1 from organization where id=$1 and "parentId" is not null`, [orgId])).rowCount) throw new Error("the platform organization must not have a parent")
   await pool.query(`insert into noov_platform (one, org_id) values (true, $1) on conflict (one) do nothing`, [orgId])
   return platformOrgId()
 }

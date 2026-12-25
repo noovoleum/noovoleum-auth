@@ -40,7 +40,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     email: 'devi@vendor.test', method: 'sso', name: 'Devi Pratama'
                 }));
                 PublicKeyCredential.parseRequestOptionsFromJSON = value => value;
-                navigator.credentials.get = async () => ({ toJSON: () => ({ id: 'fixture-passkey' }) });""")
+                // The page asks for a known passkey by itself (conditional mediation); this fixture has one for a click only.
+                window.credentialAsks = [];
+                navigator.credentials.get = async (options) => {
+                    window.credentialAsks.push(options?.mediation ?? null);
+                    return options?.mediation === 'conditional' ? null : ({ toJSON: () => ({ id: 'fixture-passkey' }) });
+                };""")
                 page.route("**/v1/meta", lambda route: route.fulfill(json={
                     "issuer": origin + "/api/auth", "sso": True, "ssoProvider": "authentik", "ssoDomains": [],
                     "social": ["google", "microsoft"], "emailCode": True,
@@ -69,6 +74,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_label("Password", exact=True)).to_have_count(0)
                 passkey = page.get_by_role("button", name="Sign in with a passkey", exact=True)
                 expect(passkey).to_be_visible()
+                # The page itself asked for the passkey without a click, and nothing was sent for it.
+                page.wait_for_function("window.credentialAsks.length > 0")
+                assert page.evaluate("window.credentialAsks") == ["conditional"]
+                assert page.evaluate("performance.getEntriesByType('resource').filter((e) => e.name.endsWith('/passkey/verify-authentication')).length") == 0
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if shots:
                     page.screenshot(path=f"{shots}/sign-in-again-fresh-{width}-{theme}.png", full_page=True)

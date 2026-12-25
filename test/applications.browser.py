@@ -377,7 +377,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             confirm = page.get_by_role("dialog", name="Suspend Nara Putri")
             expect(confirm.get_by_text("Blocks sign-in", exact=False)).to_be_visible()
             expect(confirm.get_by_label("Your password")).to_have_count(0)  # step-up is a code, never a password
-            expect(confirm.get_by_role("button", name="Verify and confirm", exact=True)).to_be_visible()
+            expect(confirm.get_by_role("button", name="Suspend", exact=True)).to_be_visible()
             shot("suspend-confirmation")
             # The sixth digit submits the action.
             confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
@@ -491,10 +491,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # This fixture account has no local password (/api/auth/list-accounts answers nothing): none is asked.
             expect(page.get_by_label("Your password", exact=True)).to_have_count(0)
             # It proves the enrolment with a code mailed to this session instead (x-auth-enroll-code on both steps).
-            expect(page.get_by_text("We’ll email a 6-digit code to ayu@cedar.example.", exact=False)).to_be_visible()
+            expect(page.get_by_text("We’ll email a code to ayu@cedar.example")).to_be_visible()
             shot("account-security")
             page.get_by_role("button", name="Send code", exact=True).click()
-            expect(page.get_by_text("We emailed a 6-digit code to ayu@cedar.example.", exact=False)).to_be_visible()
+            expect(page.get_by_text("Code sent to ayu@cedar.example")).to_be_visible()
             fixture_codes = ["DEMO RECOVERY CODE — NOT A CREDENTIAL"]
             binding = hashlib.sha256(json.dumps(fixture_codes, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
             enables = []
@@ -600,7 +600,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             hold(save_changes)
             step_up = page.get_by_role("dialog", name="Change API audience for Partner Portal")
             expect(step_up).to_be_visible()
-            expect(step_up.get_by_role("button", name="Verify and confirm", exact=True)).to_be_visible()
+            expect(step_up.get_by_role("button", name="Change", exact=True)).to_be_visible()
             page.wait_for_function("el => parseFloat(getComputedStyle(el).opacity) > 0.99 && !el.getAnimations({subtree: true}).some(a => a.playState === 'running' && a.effect?.getComputedTiming().iterations !== Infinity)", arg=step_up.element_handle())
             shot("app-audience-step-up", allow_animations=True)
             step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")

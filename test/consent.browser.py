@@ -366,7 +366,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 given = ["auth:app:read", "auth:app:manage", "auth:org:read"]
                 page.get_by_role("button", name="Allow", exact=True).click()
                 expect(page.get_by_role("heading", name="Confirm it’s you")).to_be_visible()
-                passkey = page.get_by_role("button", name="Use passkey", exact=True)
+                passkey = page.get_by_role("button", name="Confirm with passkey", exact=True)
                 expect(passkey).to_be_visible()  # the first choice for an account that has one
                 assert order == [], order  # nothing is allowed before the confirmation
                 if shots:
@@ -386,10 +386,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(url)
                 level("View").click()
                 page.get_by_role("button", name="Allow", exact=True).click()
-                page.get_by_role("button", name="Use authenticator OTP instead", exact=True).click()
+                page.get_by_role("button", name="Use your authenticator", exact=True).click()
                 page.get_by_label("Authenticator code").first.click()
                 page.keyboard.type("000000")
-                expect(page.get_by_role("alert").filter(has_text="That code isn’t right")).to_be_visible()
+                expect(page.get_by_role("alert").filter(has_text="Wrong code. Try again.")).to_be_visible()
                 assert [o[0] for o in order] == ["confirm"], order  # a refused confirmation never reaches consent
                 page.get_by_label("Authenticator code").first.click()
                 with page.expect_navigation(url="https://rp.test/cb?code=mcp"):
@@ -433,10 +433,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(url)
                 level("View").click()
                 page.get_by_role("button", name="Allow", exact=True).click()
-                expect(page.get_by_role("button", name="Use passkey", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
                 page.unroute("**/v1/consent-context?*")
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(status=401, json={}))
-                page.get_by_role("button", name="Use passkey", exact=True).click()
+                page.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(page).to_have_url(origin + "/sign-in?" + query)
 
                 # an MCP client for apps: each app is chosen on its own
@@ -629,16 +629,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-6-apps-unasked-{tag}.png", full_page=True)
                 field.get_by_role("radio", name="View").click()
-                # no code is ever mailed until the person asks for one, and then for this request only
+                # an emailed code connects no agent: it is not offered, and none is sent
                 allow.click()
-                page.get_by_role("button", name="Use email OTP instead", exact=True).click()
-                send = page.get_by_role("button", name="Send code", exact=True)
-                expect(send).to_be_visible()
-                page.wait_for_timeout(200)
+                expect(page.get_by_role("button", name="Use your authenticator", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name="Use an emailed code", exact=True)).to_have_count(0)
                 assert mails == [], mails
-                send.click()
-                expect(page.get_by_text("We emailed a 6-digit code to")).to_be_visible()
-                assert mails == [{"purpose": "connect", "oauth_query": query}], mails
 
                 # no session: back to sign-in with the same signed query
                 page.unroute("**/v1/consent-context?*")

@@ -4,6 +4,7 @@
 //   ADMIN_EMAIL=... PASSWORD=... cli app create <app> --audience <url> [--redirect <uri>]...  -> {"app","client_id","client_secret"}
 //   ADMIN_EMAIL=... PASSWORD=... cli app rotate-secret <app>   -> {"client_secret"}; old secret stays valid until `app revoke-old <app>`
 //   cli org <slug> <name> <owner-email> [--platform | --parent <slug>] [--kind <kind>] | cli member <org-slug> <email> <role>
+//   cli pin reset <email> [--passkeys]   (a locked PIN, or a lost device, where no code can be mailed)
 //   cli ceiling <org-slug> <json> | cli role-scope <org-slug> <role> org|subtree
 //   cli audit erase --user <id> | --email <addr>   (owner DB role; legal holds block erasure)
 //   cli audit sink-reconciled <sink> <epoch> <first-seq> <last-seq>
@@ -13,7 +14,8 @@ import { randomUUID } from "node:crypto"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { getMigrations } from "better-auth/db/migration"
 import { generateRandomString } from "better-auth/crypto"
-import { auth, seedResources } from "./auth.ts"
+import { auth, emailFrom, seedResources, sendMail } from "./auth.ts"
+import { factorEmail } from "./code-email.ts"
 import { asActor, pool } from "./db.ts"
 import { migrate, loadCatalog, setCeiling, setPlatformOrg, requireRestrictedRole, ORG_KINDS, assertPlatformOwners, platformOrgId, roleTokens } from "./acl.ts"
 import { eraseAuditPii, eraseAuditPiiByEmail, writeAudit } from "./audit-write.ts"
@@ -152,6 +154,7 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
     // §3.1/§3.4: kind + parent are platform-path writes (input: false). Default kind: platform org = platform, else partner.
     const platform = a.includes("--platform"), parentSlug = flag("--parent")[0], kind = flag("--kind")[0] ?? (platform ? "platform" : "partner")
     if (!ORG_KINDS.includes(kind) || (kind === "platform") !== platform) throw new Error(`bad kind ${kind}`)
+    if (platform && parentSlug) throw new Error("the platform organization must not have a parent")
     const parentId = parentSlug ? await orgId(parentSlug) : null
     if (parentId) {
       const { rows: [d] } = await pool.query<{ n: number }>(`with recursive up as (select id, "parentId" p, 0 d from organization where id = $1
@@ -193,6 +196,21 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
         console.log(id)
       } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
     }
+  } else if (cmd === "pin") {
+    const passkeys = a[2] === "--passkeys"
+    if (a[0] !== "reset" || !a[1] || a.length !== (passkeys ? 3 : 2)) throw new Error("usage: cli pin reset <email> [--passkeys]")
+    const user = await userId(a[1]), c = await pool.connect()
+    try {
+      await c.query("begin")
+      await c.query(`select revision from acl_revision where one for update`)
+      await c.query(`delete from user_pin where user_id=$1`, [user])
+      // The database refuses this for the last usable owner, at commit; the PIN then stays as well.
+      if (passkeys) await c.query(`delete from passkey where "userId"=$1`, [user])
+      await writeAudit(c, "system:cli", "pin.reset", { userId: user, passkeys })
+      await c.query("commit")
+    } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
+    if (emailFrom) await sendMail(a[1], () => factorEmail(passkeys ? "passkeys-reset" : "pin-reset"))
+    console.log("ok")
   } else if (cmd === "ceiling") {
     await setCeiling(await orgId(a[0]!), JSON.parse(a[1]!), "cli")
     console.log("ok")

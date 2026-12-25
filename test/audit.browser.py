@@ -5,6 +5,7 @@ Synthetic HTTP fixtures against the built SPA; no live accounts or secrets. Scre
 """
 import json
 import os
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -33,7 +34,7 @@ ISSUER = "https://auth.noovoleum.example/api/auth"
 ORG = {"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": []}
 ME = {"user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example", "platformAdmin": True},
       "orgs": [ORG], "platformOwner": True, "auditRead": True, "auditExport": True, "auditPiiRead": False,
-      "appRead": True, "orgRead": True, "userRead": True, "sessionRead": True, "mfaEnabled": False, "authenticator": False}
+      "appRead": True, "orgRead": True, "userRead": True, "sessionRead": True, "mfaEnabled": True, "authenticator": True}
 # Synthetic rows in the server's shape: `type` and `subject` are the semantic outbox type and subject of the same write.
 ROWS = [
     {"at": "2026-11-24T09:12:00Z", "actor": "user:devi", "what": "member.role", "type": "org.member.role_changed", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "email": "b***@nusantara.example", "role": "dispatcher", "note": "changed from 198.51.100.x"}},
@@ -116,6 +117,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def event_row(what):
                 return page.locator(f'[data-audit-row="{what}"]:visible').first
 
+            def apply(sends=True):
+                """Apply, then wait for the request it causes: under load it can come a moment after the click.
+                `sends=False`: these are the filters the page already has, so it fetches nothing and the last request stays."""
+                before, until = len(requests), time.monotonic() + 5
+                page.get_by_role("button", name="Apply", exact=True).click()
+                if not sends:
+                    return
+                while len(requests) == before:
+                    assert time.monotonic() < until, "Apply sent no request"
+                    page.wait_for_timeout(20)
+
             def shot(name):
                 page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
@@ -161,7 +173,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # Filters are applied as query parameters and can be cleared.
             page.get_by_label("Action prefix", exact=True).fill("member.")
             page.get_by_label("Actor", exact=True).fill("user:devi")
-            page.get_by_role("button", name="Apply", exact=True).click()
+            apply()
             expect(event_row("invitation.create")).to_have_count(0)
             expect(event_row("member.role")).to_be_visible()
             latest = urlsplit(requests[-1]).query
@@ -181,7 +193,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("option", name="Approval (not in this log)", exact=True)).to_be_disabled()
             shot("class-open")
             page.get_by_role("option", name="Audit", exact=True).click()
-            page.get_by_role("button", name="Apply", exact=True).click()
+            apply()
             exact = {k: v[0] for k, v in parse_qs(urlsplit(requests[-1]).query).items()}
             assert exact.get("type") == "org.member.role_changed" and exact.get("class") == "audit" and exact.get("subject") == "org:nusantara", exact
             assert "action=" not in exact and "actor=" not in exact, exact
@@ -194,7 +206,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # A detection alert is listed like any other audit-class row, by its own type and keyed subject.
             page.get_by_label("Type", exact=True).fill("security.alert")
             page.get_by_label("Subject", exact=True).fill("detection:sink_lag:stdout")
-            page.get_by_role("button", name="Apply", exact=True).click()
+            apply()
             expect(event_row("security.alert")).to_be_visible()
             expect(event_row("member.role")).to_have_count(0)
             shot("alert")
@@ -204,18 +216,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_label("Subject", exact=True).fill("")
             page.get_by_label("Action prefix", exact=True).fill("member.")
             page.get_by_label("Actor", exact=True).fill("user:devi")
-            page.get_by_role("button", name="Apply", exact=True).click()
+            apply(sends=False)  # the filters of two Applies ago, which the page still has
             expect(event_row("invitation.create")).to_have_count(0)
             expect(event_row("member.role")).to_be_visible()
             page.get_by_label("From", exact=True).fill("2026-11-23")
             page.get_by_label("To", exact=True).fill("2026-11-24")
-            page.get_by_role("button", name="Apply", exact=True).click()
+            apply()
             converted = {k: v[0] for k, v in parse_qs(urlsplit(requests[-1]).query).items()}
             assert "T" in converted["from"] and converted["from"].endswith("Z"), converted
             assert "T" in converted["to"] and converted["to"].endswith(".999999Z"), converted
             expect(event_row("member.boundary")).to_be_visible()
             page.get_by_label("Search", exact=True).fill("nothing-matches-this")
-            page.get_by_role("button", name="Apply", exact=True).click()
+            apply()
             expect(page.get_by_role("heading", name="No matching audit events", exact=True)).to_be_visible()
             clear_filters = page.get_by_role("button", name="Clear filters", exact=True)
             expect(clear_filters).to_be_visible()
@@ -239,7 +251,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # Error state is explicit and retryable.
             state["fail"] = True
             page.get_by_label("Action prefix", exact=True).fill("member.")
-            page.get_by_role("button", name="Apply", exact=True).click()
+            apply()
             expect(page.get_by_role("alert").filter(has_text="Couldn’t load audit activity")).to_be_visible()
             state["fail"] = False
             page.get_by_role("button", name="Retry", exact=True).click()
@@ -249,24 +261,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_label("Action prefix", exact=True).fill("member.")
             page.get_by_label("Type", exact=True).fill("org.member.role_changed")
             page.get_by_label("Subject", exact=True).fill("org:nusantara")
-            page.get_by_role("button", name="Apply", exact=True).click()
+            apply()
             expect(event_row("member.role")).to_be_visible()
             page.get_by_role("button", name="Export CSV", exact=True).click()
             expect(page.get_by_role("heading", name="Confirm export", exact=True)).to_be_visible()
             expect(page.get_by_text("The CSV keeps the filters on this page.", exact=False)).to_be_visible()
-            page.get_by_role("button", name="Send code", exact=True).click()
-            # The code field is read-only while the send is in flight; type once it has landed.
-            expect(page.get_by_text("We emailed a 6-digit code to", exact=False)).to_be_visible()
-            assert mailed == ["POST"]
             with page.expect_download() as download_info:
-                page.get_by_label("Email code", exact=True).press_sequentially(CODE)
+                page.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
             download = download_info.value
             assert download.suggested_filename == "system-audit.csv"
             with open(download.path(), "rb") as f:
                 assert f.readline().decode().strip() == "id,at,actor,what,detail"
             expect(page.get_by_role("heading", name="Confirm export", exact=True)).to_have_count(0)
             assert exports, "export was not requested"
-            assert exports[-1]["method"] == "POST" and exports[-1]["body"] == {"method": "email", "code": CODE}, exports
+            assert exports[-1]["method"] == "POST" and exports[-1]["body"] == {"method": "totp", "code": CODE} and mailed == [], (exports, mailed)
             frozen = {k: v[0] for k, v in parse_qs(urlsplit(exports[-1]["url"]).query).items()}
             assert frozen.get("action") == "member." and frozen.get("type") == "org.member.role_changed" and frozen.get("subject") == "org:nusantara", frozen
             assert "before=" not in frozen and "class=" not in exports[-1]["url"], exports[-1]["url"]

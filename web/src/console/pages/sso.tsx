@@ -218,7 +218,7 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
         </form>
       </DialogContent>
     </Dialog>
-    {step && <ConfirmUserAction action={step} close={() => setStep(undefined)} refresh={refresh} />}
+    {step && <ConfirmUserAction action={{ ...step, strong: true }} close={() => setStep(undefined)} refresh={refresh} />}
   </>
 }
 
@@ -329,6 +329,6 @@ export function SsoPage({ orgId }: { orgId: string }) {
         })}
       </ul>}
     {dialog && <ConnectionDialog key={dialog === "create" ? "create" : dialog.providerId} orgId={orgId} existing={dialog === "create" ? undefined : dialog} close={() => setDialog(undefined)} refresh={refresh} />}
-    {step && <ConfirmUserAction action={step} close={() => setStep(undefined)} refresh={refresh} />}
+    {step && <ConfirmUserAction action={{ ...step, strong: true }} close={() => setStep(undefined)} refresh={refresh} />}
   </>
 }

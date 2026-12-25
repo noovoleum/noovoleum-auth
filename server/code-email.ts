@@ -52,6 +52,32 @@ export function ownerAddedEmail(name: string, email: string, by: string) {
     `${instruction}\n\n${expiry}\n\n${unexpected}`)
 }
 
+const FACTOR = {
+  "pin-set": ["A PIN was set", "A PIN was set on your account. It confirms actions while you are signed in."],
+  "pin-changed": ["Your PIN was changed", "The PIN of your account was changed."],
+  "pin-reset": ["Your PIN was removed", "An administrator removed the PIN of your account. You choose a new one at your next sign-in or the next time you confirm something."],
+  "passkeys-reset": ["Your PIN and passkeys were removed", "An administrator removed the PIN and passkeys of your account. You set up a new one at your next sign-in or the next time you confirm something."],
+  "passkey-added": ["A passkey was added", "A passkey was added to your account. It signs you in and confirms actions."],
+  "passkey-removed": ["A passkey was removed", "A passkey was removed from your account. It no longer signs you in."],
+  "authenticator-added": ["An authenticator was set up", "An authenticator app was set up on your account. It confirms actions."],
+} as const
+/** What confirms this person's actions changed. No links, like every other Auth email. */
+export function factorEmail(what: keyof typeof FACTOR) {
+  const [title, text] = FACTOR[what], unexpected = "If this wasn't you, tell an administrator now."
+  return authEmail(title, "Security notice", title, text, `<div style="font-size:16px;font-weight:700;line-height:24px">${title}</div>`,
+    "Nothing to do if this was you.", unexpected, "", `${text}\n\n${unexpected}`)
+}
+/** An account with an instance role got a passkey or an authenticator: to the other instance owners. */
+export function ownerFactorEmail(name: string, email: string, kind: "passkey" | "authenticator") {
+  const html = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
+  const what = kind === "passkey" ? "a passkey" : "an authenticator", subject = `An instance admin added ${what}`
+  const instruction = `${name} (${email}) added ${what}. It can confirm changes to Noovoleum Auth.`
+  const expiry = "If you didn't expect this, ask them another way than email.", unexpected = "If it wasn't them, remove their instance roles first, then suspend the account."
+  return authEmail(subject, "Security alert", subject, html(instruction),
+    `<div style="font-size:18px;font-weight:700;line-height:26px">${html(name)}<br><span style="font-size:14px;font-weight:400">${html(email)}</span></div>`,
+    expiry, "This alert is sent to the other instance owners.", unexpected, `${instruction}\n\n${expiry}\n\n${unexpected}`)
+}
+
 function authEmail(subject: string, label: string, title: string, instruction: string, action: string, expiry: string, warning: string, unexpected: string, text: string) {
   const html = `<!doctype html>
 <html lang="en">

@@ -15,7 +15,7 @@ import { QueryState } from "../components/query-state"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ConfirmIdentity, type Proof } from "./access"
 import { PageHeader, useMe } from "../shell"
-import { json } from "../directory-data"
+import { answered, json } from "../directory-data"
 import { cn } from "@/lib/utils"
 type AuditRow = { at: string; actor: string; what: string; type?: string; class?: string; subject?: string; detail: unknown }
 type AuditPageData = { items: AuditRow[]; next: string | null }
@@ -72,18 +72,7 @@ function ExportDialog({ path, close }: { path: string; close: () => void }) {
     if (busy) return
     setBusy(true); setError("")
     try {
-      const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(proof) })
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}))
-        throw new Error(body.code === "step_up_failed" || body.code === "step_up_invalid" ? "That confirmation code was not accepted. Try again."
-          : body.code === "step_up_passkey_failed" ? "That passkey didn’t confirm this. Try again, or use another way."
-          : body.code === "step_up_required" ? "Confirm this action first."
-          : body.code === "forbidden" ? "You are not allowed to export this audit log."
-          : body.code === "step_up_rate_limit" ? "Too many attempts. Try again in five minutes."
-          : body.code === "step_up_locked" ? "Too many wrong tries. Send a new code."
-          : body.code === "step_up_replayed" ? "That authenticator code was already used. Wait for the next one."
-          : "The export could not be prepared.")
-      }
+      const res = await answered(path, { method: "POST", body: JSON.stringify(proof) })
       const blob = await res.blob()
       const href = URL.createObjectURL(blob)
       const a = document.createElement("a")
@@ -100,7 +89,7 @@ function ExportDialog({ path, close }: { path: string; close: () => void }) {
       <DialogTitle>Confirm export</DialogTitle>
       <DialogDescription>The CSV keeps the filters on this page. Its download is recorded in the audit log.</DialogDescription>
     </DialogHeader>
-    <ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Verify and export" onProof={(proof) => void download(proof)} onCancel={close} />
+    <ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Export" onProof={(proof) => void download(proof)} onCancel={close} />
   </DialogContent></Dialog>
 }
 

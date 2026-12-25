@@ -57,7 +57,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "ratna", "name": "Ratna Wibowo", "email": OPERATOR, "platformAdmin": False},
                                                                  "orgs": [], "userRead": True, "userManage": state["manage"],
-                                                                 "mfaEnabled": False, "authenticator": False}))
+                                                                 "mfaEnabled": True, "authenticator": True}))
                 fixture("**/v1/meta", {"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "ssoProvider": "authentik", "emailCode": True,
                                        "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
                 fixture("**/v1/setup", {"code": "not_found"}, 404)
@@ -95,7 +95,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         box = dialog.bounding_box()
                         assert box["x"] >= 0 and box["x"] + box["width"] <= width and box["height"] <= 900, (name, box)
                         if phone:
-                            for label in ("Cancel", "Continue", "Verify and confirm", "Send code", "Resend code"):
+                            for label in ("Cancel", "Continue", "Add"):
                                 control = dialog.get_by_role("button", name=label, exact=True)
                                 if control.count():
                                     assert control.bounding_box()["height"] >= 44, (name, label, control.bounding_box())
@@ -137,14 +137,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(confirm.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
                 expect(confirm.get_by_text(f"Create a passwordless account for {NEW_EMAIL}.", exact=False)).to_be_visible()
                 expect(confirm.get_by_label("Your password")).to_have_count(0)
-                confirm.get_by_role("button", name="Send code", exact=True).click()
-                expect(confirm.get_by_text(f"We emailed a 6-digit code to {OPERATOR}.", exact=False)).to_be_visible()
-                expect(confirm.get_by_label("Email code", exact=True)).to_be_visible()
                 shot("users-add-step-up")
-                confirm.get_by_label("Email code", exact=True).press_sequentially(CODE)
+                confirm.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
                 expect(confirm).to_have_count(0)
-                assert posts == [{"email": NEW_EMAIL, "name": NEW_NAME, "method": "email", "code": CODE}], posts
-                assert sends == [("POST", None)], sends
+                assert posts == [{"email": NEW_EMAIL, "name": NEW_NAME, "method": "totp", "code": CODE}], posts
+                assert sends == [], sends  # nothing is mailed to confirm an action
 
                 expect(page).to_have_url(f"{origin}/system/users/user-new")
                 expect(page.get_by_role("heading", name=NEW_NAME, exact=True)).to_be_visible()
@@ -160,10 +157,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 form.get_by_label("Name", exact=True).fill(NEW_NAME)
                 form.get_by_role("button", name="Continue", exact=True).click()
                 confirm = page.get_by_role("dialog", name="Add user")
-                confirm.get_by_role("button", name="Send code", exact=True).click()
-                # The code field is read-only while the send is in flight; type once it has landed.
-                expect(confirm.get_by_text(f"We emailed a 6-digit code to {OPERATOR}.", exact=False)).to_be_visible()
-                confirm.get_by_label("Email code", exact=True).press_sequentially(CODE)
+                confirm.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
                 form = page.get_by_role("dialog", name="Add user")
                 expect(form.get_by_role("alert")).to_have_text("A user with this email already exists.")
                 expect(form.get_by_label("Email", exact=True)).to_have_value(NEW_EMAIL)

@@ -22,7 +22,7 @@ import { appsUnasked } from "./mcp-ask.ts"
 import { MCP_RESOURCE, mcpHostRefusal, onMcpHost, requireMcpConfig } from "./mcp-resource.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
-import { confirmPasskeyEnrolment, engine, stepUp, stepUpEmailCode, stepUpPasskey } from "./engine.ts"
+import { confirmPasskeyEnrolment, confirmPasskeyRemoval, engine, stepUp, stepUpEmailCode, stepUpPasskey, stepUpPin } from "./engine.ts"
 import { auditActorError, auditCsv, auditFilters, auditReceipt, presentAudits, selectAuditExport, selectAuditPage } from "./audit-log.ts"
 import { writeAudit } from "./audit-write.ts"
 import { appOverview } from "./my-apps.ts"
@@ -131,7 +131,8 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           const mfaEnabled = !!(await c.query(`select 1 from "user" where id=$1 and "twoFactorEnabled" is true`,[user.id])).rowCount
           const authenticator = (await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true limit 2`,[user.id])).rows.length === 1
           const passkey = !!(await c.query(`select 1 from passkey where "userId"=$1 limit 1`,[user.id])).rowCount
-          return { user: { ...user, username: mine.username ?? undefined, image: image("me", mine.at) }, orgs, mfaEnabled, authenticator, passkey, platformOwner: instanceRoles.includes("platform_owner"),
+          const hasPin = !!(await c.query(`select 1 from user_pin where user_id=$1`,[user.id])).rowCount
+          return { user: { ...user, username: mine.username ?? undefined, image: image("me", mine.at) }, orgs, mfaEnabled, authenticator, passkey, pin: hasPin, platformOwner: instanceRoles.includes("platform_owner"),
             platformDeveloper: instanceRoles.includes("platform_developer"),
             appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
             settingsRead: permissions.has("auth:settings:read"), settingsManage: permissions.has("auth:settings:manage"), auditRead: permissions.has("auth:audit:read"),
@@ -360,7 +361,7 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
       }
       const enrollment = web.method === "POST" && ENROLMENT_ROUTES.has(url.pathname.replace(/^\/api\/auth/, ""))
       let enrollmentSession: Awaited<ReturnType<typeof auth.api.noovLiveSession>>["active"] | undefined
-      let uid: string | undefined, confirmPasskey: Actor["confirmPasskey"]
+      let uid: string | undefined, confirmPasskey: Actor["confirmPasskey"], removePasskey: Actor["removePasskey"]
       if (enrollment) {
         // Origin before the single read-only session decision. An expired cookie is not a pre-session MFA challenge.
         const context = await auth.$context
@@ -374,7 +375,10 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
       } else {
         const live = await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } })
         uid = live?.user.id
-        if (live) confirmPasskey = (proof) => confirmPasskeyEnrolment(live.user.id, live.session, proof)
+        if (live) {
+          confirmPasskey = (proof) => confirmPasskeyEnrolment(live.user.id, live.session.id, proof)
+          removePasskey = (proof) => confirmPasskeyRemoval(live.user.id, live.session.id, proof)
+        }
       }
       if (uid && !enrollment && url.pathname !== "/api/auth/sign-out" && !await activeUser(uid)) {
         const headers = { "cache-control": "no-store" }
@@ -384,7 +388,7 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
       }
       // OIDC-PARITY §6 event map: an accepted consent's oauthConsent row carries the event name, not the raw route.
       const op = web.method === "POST" && url.pathname === "/api/auth/oauth2/consent" ? "oauth.consent" : `${web.method} ${url.pathname}`
-      const actor: Actor = { actor: uid ? `user:${uid}` : "", op, userId: uid, enrollmentSession, confirmPasskey }
+      const actor: Actor = { actor: uid ? `user:${uid}` : "", op, userId: uid, enrollmentSession, confirmPasskey, removePasskey }
       try {
         return await asActor(actor, async () => {
           const response = CONNECTION_SIGN_IN.test(url.pathname) ? await connectionSignIn(url, () => auth.handler(web)) : await auth.handler(web)
@@ -736,6 +740,8 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
     HttpServerResponse.fromWeb(await stepUpEmailCode(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
   yield* router.add("POST", "/v1/step-up/passkey", (req) => db(async () =>
     HttpServerResponse.fromWeb(await stepUpPasskey(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
+  yield* router.add("POST", "/v1/step-up/pin", (req) => db(async () =>
+    HttpServerResponse.fromWeb(await stepUpPin(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
   yield* router.add("POST", "/v1/mcp/connections", (req) => db(async () =>
     HttpServerResponse.fromWeb(await confirmMcpConnection(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
   yield* router.add("GET", "/v1/mcp/connections", (req) => db(async () =>

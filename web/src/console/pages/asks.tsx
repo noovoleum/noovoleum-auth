@@ -92,7 +92,7 @@ function AppChoices({ choices }: { choices: Choices }) {
         {always.length > 0 && <Group title="Always asks">{always.map((t) => <li key={t.tool} className={ROW}>{label(t)}<span className="flex shrink-0 items-center gap-2.5 text-[13px] text-muted-foreground">Can’t be undone<Lock aria-hidden className="size-4" /></span></li>)}</Group>}
         {reads > 0 && <Group title="Never asks"><li className={ROW}>{reads === 1 ? "1 action that only reads" : `${reads} actions that only read`}</li></Group>}
       </>}
-      {asking && <div className="border-t pt-4"><ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Save" cancel="Back" purpose={{ ask: { app: choices.app, changes } }}
+      {asking && <div className="border-t pt-4"><ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Save" cancel="Back" only={{ ask: { app: choices.app, changes } }}
         onProof={(proof) => void save(proof)} onCancel={() => { setConfirming(""); setError("") }} /></div>}
     </div>
     {/* Stays in view on a long list: nothing counts before it is saved. */}

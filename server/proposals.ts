@@ -147,8 +147,9 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
   }
   const bound = await proposalBinding(s, id, digest, remember)
   // An app does not say which permission a tool needs, so the confirmation is told all that the call would carry.
-  const carried = await readSnapshot(async (c) => stillAllowed(c, await mine(c, s, id)))
-  const verify = await asActor(actor, () => stepUp(userId, s.session.id, carried, b!.method, b!.code, async () => true, { only: bound }))
+  const carried = await readSnapshot(async (c) => allowedOrRenewing(c, await mine(c, s, id))) ?? refuse(503, "agent_renewing")
+  // With nothing left to carry there is nothing to confirm: the transaction below ends the proposal.
+  const verify = !carried.length ? undefined : await asActor(actor, () => stepUp(userId, s.session.id, carried, b!.method, b!.code, async () => true, { only: bound }))
   const approved = await asActor(actor, () => transaction(async (c) => {
     const p = await mine(c, s, id, true)
     isOpen(p, digest)
@@ -160,7 +161,7 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
       return null // returned, so the end is kept
     }
     if (remember && !await canRemember(c, p)) return refuse(409, "always_asks")
-    await verify(c)
+    await (verify ?? refuse(503, "agent_renewing"))(c) // its access came back just now
     await c.query(`update mcp_proposal set status='running',decided_at=clock_timestamp() where id=$1`, [id])
     await record(c, p, "approved")
     return { p, args, before: await setting(c, userId, p.app, p.tool) }

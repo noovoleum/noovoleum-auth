@@ -10,10 +10,15 @@ import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error"
 import { createAuthEndpoint, unlinkAccount } from "better-auth/api"
 import { getAdapter } from "better-auth/db/adapter"
 import { PASSKEY_ERROR_CODES } from "@better-auth/passkey"
+import { decodeAttestationObject, isoBase64URL } from "@simplewebauthn/server/helpers"
 import { hasRequestState, runWithRequestState, runWithTransaction } from "@better-auth/core/context"
 import { Kysely, PostgresDialect } from "kysely"
 import type { PoolClient } from "pg"
-import { pool, readerOf, txReader, type Reader } from "./db.ts"
+import { factorEmail } from "./code-email.ts"
+import { actorCtx, pool, readerOf, txReader, type Reader } from "./db.ts"
+import { factorAdded } from "./factor-notice.ts"
+import { hasFactor } from "./pin.ts"
+import { asProviderError } from "./guards.ts"
 
 const one = async <T extends Record<string, any> = Record<string, any>>(c: Reader, sql: string, args: unknown[]) => (await c.query<T>(sql, args)).rows[0]
 const unauthorized = () => new APIError("UNAUTHORIZED", { message: "Unauthorized", code: "UNAUTHORIZED" })
@@ -87,23 +92,64 @@ async function transact<A>(context: AuthContext, key: string, f: (tx: Reader, ad
   return await hasRequestState() ? run() : runWithRequestState(new WeakMap(), run)
 }
 
-/** The two provider endpoints, overridden in place: same path, method, body schema, session requirements and response. */
+/** The provider asks this just before it saves a passkey, inside the transaction below: a registration that started because
+ *  the account had no factor must not finish once it has one, nor once the session that asked is past its first ten
+ *  minutes. `context` is what guards.ts put into this challenge. */
+export const passkeyMayBeSaved = async ({ user, context, ctx }: { user: { id: string }; context?: string | null; ctx?: { context: { session: { session: { id: string } } | null } } }) => {
+  const tx = txReader.getStore()
+  if (!tx) throw new APIError("FORBIDDEN", { message: "step_up_required", code: "step_up_required" })
+  if (context === "proved") return
+  const sid = ctx?.context.session?.session.id
+  if (await hasFactor(tx, user.id) || !sid
+    || !(await tx.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp() and "createdAt">clock_timestamp()-interval '10 minutes'`, [sid, user.id])).rowCount)
+    throw new APIError("FORBIDDEN", { message: "step_up_required", code: "step_up_required" })
+}
+
+/** We ask browsers for no attestation, so a registration has none, or only the new key's own signature: never a certificate. */
+const withoutCertificate = (response: any) => {
+  try {
+    const attestation = decodeAttestationObject(isoBase64URL.toBuffer(response.response.attestationObject)), format = attestation.get("fmt")
+    return format === "none" || (format === "packed" && !attestation.get("attStmt").get("x5c"))
+  } catch { return false }
+}
+
+/** The provider endpoints, overridden in place: same path, method, body schema, session requirements and response. */
 export function signInLock<T extends { endpoints: Record<string, any> }>(passkeys: T): T {
-  const stockDelete = passkeys.endpoints.deletePasskey
+  const stockDelete = passkeys.endpoints.deletePasskey, stockSave = passkeys.endpoints.verifyPasskeyRegistration
   return {
     ...passkeys,
     endpoints: {
       ...passkeys.endpoints,
-      deletePasskey: createAuthEndpoint(stockDelete.path, stockDelete.options, async (ctx) => {
+      verifyPasskeyRegistration: createAuthEndpoint(stockSave.path, stockSave.options, async (ctx) => {
         const uid = ctx.context.session?.user.id
         if (!uid) throw unauthorized()
+        // Only signing in makes a session.
+        if (ctx.body.createSession || !withoutCertificate(ctx.body.response)) throw new APIError("BAD_REQUEST", { message: "invalid_request", code: "invalid_request" })
+        const { saved, notify } = await transact(ctx.context, `signin:${uid}`, async (tx, adapter) => ({
+          // The provider's own version first waits its turn in this process, where the limits of `transact` don't count.
+          saved: await stockSave({ ...ctx, context: { ...ctx.context, adapter, internalAdapter: { ...ctx.context.internalAdapter,
+            consumeVerificationValue: async (challenge: string) => await one(tx, `delete from verification where identifier=$1 and "expiresAt">clock_timestamp() returning value`, [challenge]) ?? null } }, asResponse: false, returnHeaders: false, returnStatus: false }),
+          notify: await factorAdded(tx, uid, "passkey"),
+        }))
+        notify()
+        return ctx.json(saved)
+      }),
+      deletePasskey: createAuthEndpoint(stockDelete.path, stockDelete.options, async (ctx) => {
+        const uid = ctx.context.session?.user.id, confirm = actorCtx.getStore()?.removePasskey
+        if (!uid || !confirm) throw unauthorized()
         const { id } = ctx.body
+        const verify = await confirm(ctx.headers?.get("x-auth-confirm") ?? null).catch((e: unknown) => { throw asProviderError(e) })
         await transact(ctx.context, `signin:${uid}`, async (tx) => {
+          await verify(tx).catch((e: unknown) => { throw asProviderError(e) })
           await keepSignIn(tx, false, ctx.context, uid, id)
           // The ownership check above ran before the transaction; this predicate keeps the delete bound to the owner.
           if (!(await tx.query(`delete from passkey where id=$1 and "userId"=$2`, [id, uid])).rowCount)
             throw APIError.from("NOT_FOUND", PASSKEY_ERROR_CODES.PASSKEY_NOT_FOUND)
+          // Thrown inside the transaction, so the passkey stays and the proof is not spent.
+          if (!await hasFactor(tx, uid)) throw new APIError("CONFLICT", { message: "Add another one first.", code: "last_factor" })
         })
+        const { emailFrom, sendMail } = await import("./auth.ts")
+        if (emailFrom) void sendMail(ctx.context.session!.user.email, () => factorEmail("passkey-removed"))
         return ctx.json({ status: true })
       }),
       unlinkAccount: createAuthEndpoint(unlinkAccount.path!, unlinkAccount.options, async (ctx) => {

@@ -143,9 +143,10 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
   ceilings on partner orgs, setting or clearing `pending_review`, registration-policy changes,
   security settings, signing-key rotation requests, sink changes, audit export, client creation (agent clients included) and secret rotation, redirect-URI
   and API-audience edits, impersonation start, recovery.
-- **What step-up means:** a passkey, an authenticator code or an emailed code, given in the action itself and bound to
-  the session. No password, and no step-up token that outlives the request. The console offers a passkey first where the
-  account has one, then the authenticator, then the emailed code.
+- **What step-up means:** a passkey, an authenticator code or, for most actions, the person's six-digit PIN, given in the
+  action itself and bound to the session. No password, no emailed code, and no step-up token that outlives the request. The
+  console offers a passkey first where the account has one, then the authenticator, then the PIN. Whoever has none, or lost
+  it, sets one up in the same dialog.
   - Refreshing the session does not reset the clock, and neither does impersonation or a "remember this
     device" cookie.
   - Permission and target revision are rechecked when the action executes.
@@ -154,20 +155,32 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     session, the code and the capability before committing, shares attempt limits across replicas and rejects reuse
     of the same code for another action. An authenticator code is checked against the account's one enrolled
     authenticator: an account with none, or with more than one, cannot step up with an authenticator code. An emailed
-    code is requested per session (`POST /v1/step-up/email-code`), at most five per user in 15 minutes; it lives five
-    minutes, accepts three wrong tries and is spent by the one action that commits with it. Codes are stored hashed and
-    are never sign-in codes. These checks never renew or end the session they look at. SSO freshness and backup codes do
+    code confirms no action. It is requested per session (`POST /v1/step-up/email-code`) for one `purpose`: `pin` to set or
+    reset the PIN, `passkey` to add or remove a passkey, or `enroll` to add an authenticator without a password. At most five
+    per user in 15 minutes; it lives five minutes, accepts three wrong tries and is spent by the one change that commits with
+    it. Codes are stored hashed and are never sign-in codes. These checks never renew or end the session they look at. SSO freshness and backup codes do
     not authorize these writes. Staff/owner suspension and session termination remain protected.
   - A passkey confirms with `method: "passkey"` and the browser's assertion as `code`. `POST /v1/step-up/passkey` gives the
     session its WebAuthn request options: one live challenge per session, two minutes, replaced by the next request and
     spent by the one action that commits with it; at most ten requests per user in a minute. The server checks the challenge, the Auth origin and RP ID, user
     verification, that the key is the account's own, and that a key which counts its uses has moved forward. A passkey
     sign-in, or its challenge, is never a step-up. Tries share the same per-user limit as codes.
-  - Adding a passkey (Account settings, Security) takes a step-up of its own, because a passkey can then confirm critical actions: a
-    session alone cannot add one. A passkey added before this rule existed confirms actions too, so check those with their
-    owners when upgrading. `/api/auth/passkey/generate-register-options` takes the confirmation in an
-    `x-auth-confirm` header (`{method, code}` as JSON). Any account can ask for its code with `purpose: "passkey"`. An
-    account with no passkey, no authenticator and no emailed codes sets up an authenticator first.
+  - The PIN (`method: "pin"`) works only inside a signed-in session and never signs anyone in. These take a passkey or an
+    authenticator instead (`403 step_up_strong_required`, at no try): instance admins, access requests, security settings, SSO
+    connections, apps and agent clients, system actions, adding or removing a passkey, and connecting an agent or approving a
+    call that carries one of those permissions (`shared/step-up.ts`). Five wrong tries in a row lock the PIN, and so do twenty
+    in total since it was set; only a reset unlocks it. It has its own counter, apart from the limit the other ways share.
+    `POST /v1/step-up/pin` (`{pin, method?, code?}`) sets, changes or resets it: with an emailed code, a passkey, the
+    authenticator or the current PIN. Without a mail sender an operator runs `cli pin reset <email>`; `--passkeys` also
+    removes the passkeys. `GET /v1/me` carries an optional `pin` boolean.
+  - Within ten minutes of signing in, an account with no passkey, PIN or authenticator may set its first passkey or PIN with
+    nothing more. Removing the last of the three is refused (`409 last_factor`).
+  - A new passkey or authenticator is mailed to the person and, for an account with an instance role, to the other instance
+    owners.
+  - Adding or removing a passkey (Account settings, Security) otherwise takes a step-up of its own, because a passkey can confirm
+    critical actions: a session alone is not enough, and neither is the PIN. A passkey added before this rule existed confirms actions too, so check those with their
+    owners when upgrading. `/api/auth/passkey/generate-register-options` and
+    `/api/auth/passkey/delete-passkey` take the confirmation in an `x-auth-confirm` header (`{method, code}` as JSON).
     `GET /v1/me` carries an optional `passkey` boolean: true when the account has one.
   - Adding an authenticator (Account settings, Security): accounts with a password send `{password}` to `/api/auth/two-factor/enable`.
     Accounts without one send `{}` and an `x-auth-enroll-code` header with a code mailed to that session (`purpose: "enroll"`).

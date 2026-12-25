@@ -137,7 +137,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         scope = page.get_by_role("dialog") if page.get_by_role("dialog").count() else page
                         for button in scope.get_by_role("button").all():
                             text = button.inner_text().strip() if button.is_visible() else ""
-                            if text in ("Change roles", "Remove my roles", "Save roles", "Cancel", "Verify and confirm", "Add", "Load more") or text.startswith("Add "):
+                            if text in ("Change roles", "Remove my roles", "Save roles", "Cancel", "Change", "Add", "Load more") or text.startswith("Add "):
                                 assert button.bounding_box()["height"] >= 44, (name, text, button.bounding_box())
                         if scope != page:
                             box = scope.get_by_role("button", name="Close", exact=True).bounding_box()
@@ -229,7 +229,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 confirm = page.get_by_role("dialog", name="Change instance roles for Devi Lestari")
                 state["late"] = problem("step_up_failed", 403)
                 confirm.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
-                expect(confirm.get_by_role("alert").filter(has_text="That code isn’t right.")).to_be_visible()
+                expect(confirm.get_by_role("alert").filter(has_text="Wrong code. Try again.")).to_be_visible()
                 state["late"] = problem("owner_invariant", 409)
                 confirm.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
                 expect(confirm).to_have_count(0)
@@ -255,7 +255,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     page.wait_for_timeout(10)
                 assert len(held) == 1, held
                 count = len(patches)
-                expect(confirm.get_by_role("button", name="Verify and confirm")).to_be_disabled()
+                expect(confirm.get_by_role("button", name="Change", exact=True)).to_be_disabled()
                 expect(confirm.get_by_label("Authenticator code", exact=True)).not_to_be_editable()
                 expect(confirm.get_by_role("button", name="Cancel")).to_be_enabled()
                 expect(form.get_by_role("button", name="Save roles")).to_be_disabled()
@@ -265,7 +265,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert len(patches) == count, patches
                 state["hold"] = False
                 held.pop().fulfill(json={"items": state["staff"], "more": False, "owners": 2, "usable_owners": 2, "domains": ["noovoleum.example", "nusantara.example", "cendana.example"]})
-                expect(confirm.get_by_role("button", name="Verify and confirm")).to_be_enabled()
+                expect(confirm.get_by_role("button", name="Change", exact=True)).to_be_enabled()
                 confirm.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
                 expect(confirm).to_have_count(0)
                 expect(row("Devi Lestari").get_by_text("Support", exact=True)).to_be_visible()

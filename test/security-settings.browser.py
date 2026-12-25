@@ -89,7 +89,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
             me = {"user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example", "platformAdmin": False},
                   "orgs": [{"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": []}],
-                  "platformOwner": False, "settingsRead": True, "auditRead": True,
+                  "platformOwner": False, "settingsRead": True, "auditRead": True, "mfaEnabled": True, "authenticator": True, "pin": True,
                   **({"settingsManage": True} if manage else {})}
             state = {"domains": list(DOMAINS), "source": "environment"}
             sends, patches = [], []
@@ -124,7 +124,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                      body=json.dumps({"code": "setting_changed", "current": state["domains"]}))
                 if "code" not in body:  # the editor's proofless preflight: every check passed, a proof is required
                     return r.fulfill(status=403, content_type="application/problem+json", body=json.dumps({"code": "step_up_required"}))
-                if body.get("method") != "email" or body.get("code") != "424242":
+                if body.get("method") != "totp" or body.get("code") != "424242":
                     return r.fulfill(status=403, content_type="application/problem+json", body=json.dumps({"code": "step_up_failed"}))
                 state["domains"], state["source"] = sorted(body["value"]), "database"
                 return r.fulfill(json={"ok": True})
@@ -225,13 +225,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             box.fill("xn--bcher-kva.example, noovoleum.example")
             dialog.get_by_role("button", name="Continue").click()
             expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
-            expect(dialog.get_by_text("We’ll email a 6-digit code to", exact=False)).to_be_visible()
+            expect(dialog.get_by_role("button", name="Use your PIN", exact=True)).to_have_count(0)  # settings take a stronger way
             shot("confirm")
-            dialog.get_by_role("button", name="Send code").click()
-            expect(dialog.get_by_text("We emailed a 6-digit code to", exact=False)).to_be_visible()
-            assert sends == ["POST"]
-            dialog.get_by_label("Email code", exact=True).press_sequentially("000000")
-            expect(dialog.get_by_role("alert").filter(has_text="That code isn’t right. Check it and try again.")).to_be_visible()
+            dialog.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(dialog.get_by_role("alert").filter(has_text="Wrong code. Try again.")).to_be_visible()
             expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
 
             # 5b. A 400 that is not a draft verdict — even with a null JSON body — closes generically instead of
@@ -255,12 +252,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             box.fill("nusantara.example, noovoleum.example")
             dialog.get_by_role("button", name="Continue").click()
             expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
-            dialog.get_by_label("Email code", exact=True).press_sequentially("424242")
+            dialog.get_by_label("Authenticator code", exact=True).press_sequentially("424242")
             expect(dialog).to_have_count(0)
             expect(page.get_by_text("SSO email domains updated. Applies live.").first).to_be_visible()
             expect(layout.get_by_text("noovoleum.example, nusantara.example", exact=True).first).to_be_visible()  # the server normalizes the set to sorted order
             expect(layout.get_by_text("database" if phone else "Source: database", exact=True).first).to_be_visible()
-            assert patches[-1] == {"key": "signin.sso_email_domains", "value": ["nusantara.example", "noovoleum.example"], "expected": ["noovoleum.example", "staff.example"], "method": "email", "code": "424242"}, patches
+            assert patches[-1] == {"key": "signin.sso_email_domains", "value": ["nusantara.example", "noovoleum.example"], "expected": ["noovoleum.example", "staff.example"], "method": "totp", "code": "424242"}, patches
             shot("written")
 
             # 7. Optimistic concurrency: another operator writes behind this editor's back; the conflict names the
@@ -274,13 +271,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             dialog.get_by_role("button", name="Continue").click()
             expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
             state["domains"] = ["other.example"]  # a second operator's write lands first
-            dialog.get_by_label("Email code", exact=True).press_sequentially("424242")
+            dialog.get_by_label("Authenticator code", exact=True).press_sequentially("424242")
             expect(dialog.get_by_role("alert")).to_contain_text("Someone else changed this setting. It is now: other.example")
             expect(box).to_have_value("gamma.example")  # back in the edit phase, draft intact
             shot("conflict")
             dialog.get_by_role("button", name="Continue").click()
             expect(dialog.get_by_role("heading", name="Confirm it’s you", exact=True)).to_be_visible()
-            dialog.get_by_label("Email code", exact=True).press_sequentially("424242")
+            dialog.get_by_label("Authenticator code", exact=True).press_sequentially("424242")
             expect(dialog).to_have_count(0)
             expect(page.get_by_text("SSO email domains updated. Applies live.").first).to_be_visible()
             assert patches[-1]["expected"] == ["other.example"], patches  # reseeded onto the fresh value

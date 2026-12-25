@@ -12,12 +12,13 @@ import { sso } from "@better-auth/sso"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { domainToASCII, domainToUnicode } from "node:url"
 import { activeUser, actorCtx, database, pool, txReader } from "./db.ts"
+import { writeAudit } from "./audit-write.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
 import { MCP_RESOURCE } from "./mcp-resource.ts"
 import { afterHook, beforeHook, codeIssuance, endAgentsWithSessions, endSpent, hashSecret, MCP_CONNECTION, mcpCode, oneSignIn, organizationHooks, outlives, sessionAuthMethod, verifySecret } from "./guards.ts"
 import { authenticator } from "./enrollment.ts"
-import { signInLock } from "./signin-lock.ts"
+import { passkeyMayBeSaved, signInLock } from "./signin-lock.ts"
 import { microsoftSignIn } from "./microsoft.ts"
 import { codeEmail, magicLinkEmail } from "./code-email.ts"
 import { emailMagicLinks } from "./magic-link.ts"
@@ -155,17 +156,25 @@ export async function sendMail(email: string, render: () => ReturnType<typeof co
     return false
   }
 }
+/** So the audit log can answer how many codes are mailed, and for what; never the code or the address. */
+const signInCodeSent = async (email: string, sending: Promise<boolean>) => {
+  const sent = await sending
+  if (sent) await pool.query<{ id: string }>(`select id from "user" where lower(email)=lower($1)`, [email])
+    .then(({ rows: [u] }) => u && writeAudit(pool, `user:${u.id}`, "code.sent", { userId: u.id, purpose: "sign-in" }))
+    .catch((e) => console.error(`Sign-in code audit failed (${e instanceof Error ? e.name : "unknown"})`))
+  return sent
+}
 /** The link email also carries a stock sign-in code, so a different device or browser can still finish. */
 const sendSignInLink = async (email: string, link: string): Promise<boolean> => {
   const otp = await auth.api.createVerificationOTP({ body: { email, type: "sign-in" } }).catch(() => undefined)
-  return otp ? sendMail(email, () => magicLinkEmail(link, otp)) : false
+  return otp ? signInCodeSent(email, sendMail(email, () => magicLinkEmail(link, otp))) : false
 }
 const emailCodes = emailFrom
   ? [emailOTP({
       disableSignUp: true, storeOTP: "hashed", expiresIn: 300, allowedAttempts: 3,
       // Not awaited: a known address must not answer slower than an unknown one.
       // ponytail: fire-and-forget, a pod stopping mid-send drops that email; the user presses Resend.
-      sendVerificationOTP: async ({ email, otp }) => { void sendCode(email, otp) },
+      sendVerificationOTP: async ({ email, otp }) => { void signInCodeSent(email, sendCode(email, otp)) },
     })]
   : []
 
@@ -196,6 +205,7 @@ export const passkeyRp = { id: canonical.hostname, origin: canonical.origin }
 const passkeys = signInLock(passkey({
   rpID: passkeyRp.id, rpName: "Noovoleum", origin: passkeyRp.origin,
   authenticatorSelection: { residentKey: "required", userVerification: "required" },
+  registration: { afterVerification: passkeyMayBeSaved },
 }))
 
 const m2mTtl = Number(env.M2M_TOKEN_TTL ?? 300)

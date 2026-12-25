@@ -36,13 +36,10 @@ const problemMessage = (status: number, code?: string) => {
   if (code === "invalid_setting_value") return "Enter up to 100 valid domain names, separated by commas — ASCII only; use the punycode (xn--) form for internationalized names. Leave the list empty to show SSO for every address."
   if (code === "invalid_setting") return "That setting cannot be edited here."
   if (code === "step_up_required") return "That confirmation is no longer valid. Confirm it’s you again."
-  if (code === "step_up_failed") return "That code isn’t right. Check it and try again."
-  if (code === "step_up_locked") return "Too many wrong tries. Send a new code."
+  if (code === "step_up_failed") return "Wrong code. Try again."
+  if (code === "step_up_strong_required") return "This needs a passkey or an authenticator."
   if (code === "step_up_replayed") return "That authenticator code was already used. Wait for the next one."
   if (code === "step_up_passkey_failed") return "That passkey didn’t confirm this. Try again, or use another way."
-  if (code === "step_up_email_unavailable") return "Email codes aren’t available here. Use your authenticator app."
-  if (code === "step_up_send_limit") return "Too many codes sent. Wait a few seconds, then send a new code."
-  if (code === "step_up_send_budget") return "Too many codes were sent to this address in 15 minutes. Try again later."
   if (status === 429) return "Too many attempts. Try again in five minutes."
   if (status === 401 || status === 403) return "You don’t have access to this action."
   if (status === 409) return "This change conflicts with current state."
@@ -279,7 +276,7 @@ function EditSsoDomains({ setting, close }: { setting: SecuritySetting; close: (
         <Button type="button" variant="outline" onClick={close}>Cancel</Button>
         <Button>Continue</Button>
       </DialogFooter>
-    </fieldset></form> : <ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Verify and save" onProof={(proof) => void confirm(proof)} onCancel={close}
+    </fieldset></form> : <ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} strong submit="Save" onProof={(proof) => void confirm(proof)} onCancel={close}
       back={<Button type="button" variant="outline" onClick={() => { setError(""); setPhase("edit") }}>Back</Button>} />}
   </DialogContent></Dialog>
 }

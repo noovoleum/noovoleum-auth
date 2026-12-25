@@ -97,7 +97,7 @@ export const listAsks = (s: Session) => readSnapshot(async (c) => {
 })
 
 /** PUT /v1/mcp/asks/:app, {changes: [{tool, from, to}]}, and with one that asks less {method, code}. Saved as a whole or not at all.
- *  A mailed code never fits: none is made for this. */
+ *  The confirmation is told all that a call to this app could carry, like the one for a proposal, so a PIN counts here as it does there. */
 export async function changeAsk(s: Session, r: Request, app: string) {
   let b: Record<string, unknown> | null = null
   try { b = JSON.parse((await boundedBody(r, 64 * 1024)).toString("utf8")) } catch (e) { if (e instanceof ManifestError) throw e }
@@ -105,7 +105,10 @@ export async function changeAsk(s: Session, r: Request, app: string) {
   const x = Save.safeParse({ ...rest, app }).data ?? refuse(400, "invalid_request")
   const userId = s.user.id, bound = await askBinding(s, x)
   return asActor({ actor: `user:${userId}`, userId, op: "mcp.ask.change" }, async () => {
-    const verify = x.changes.every((n) => n.to) ? null : await stepUp(userId, s.session.id, [], method, code, async () => true, { only: bound })
+    // Told all that a call to this app could carry, like a proposal. Who keeps settings for an app but holds nothing there any more
+    // names the app itself: an empty list counts as strong, and the page offers the PIN for this change (P14).
+    const carried = await readSnapshot(async (c) => { const held = (await mcpHeld(userId, "app", c)).filter((p) => p.startsWith(`${x.app}:`)); return held.length ? held : [`${x.app}:*`] })
+    const verify = x.changes.every((n) => n.to) ? null : await stepUp(userId, s.session.id, carried, method, code, async () => true, { only: bound })
     await transaction(async (c) => { await current(c, s, x); await verify?.(c); await saveSettings(c, userId, x.app, x.changes) })
     return Response.json({ ok: true }, { headers: noStore })
   })

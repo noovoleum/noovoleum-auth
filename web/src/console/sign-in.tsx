@@ -1,7 +1,7 @@
 // Sign-in v2 (contract/mockups/signin-v2, approved 2026-11-27): a one-time code by email is the primary sign-in and
 // counts as both factors. "Continue with SSO" appears for email domains with SSO set up.
 // Also the OAuth login page: it posts the signed authorize query back so the flow resumes at the app that asked.
-import { useEffect, useState, type ReactNode } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { ArrowRight, Building2, Fingerprint, KeyRound, Mail, TriangleAlert, X } from "lucide-react"
@@ -48,10 +48,10 @@ type JsonCredentialApi = typeof PublicKeyCredential & {
   parseCreationOptionsFromJSON?: (o: unknown) => PublicKeyCredentialCreationOptions
 }
 export const passkeySupported = () => typeof PublicKeyCredential !== "undefined" && !!(PublicKeyCredential as JsonCredentialApi).parseRequestOptionsFromJSON
-export async function passkeyCredential(kind: "get" | "create", options: unknown, signal?: AbortSignal) {
+export async function passkeyCredential(kind: "get" | "create", options: unknown, signal?: AbortSignal, mediation?: CredentialMediationRequirement) {
   const api = PublicKeyCredential as JsonCredentialApi
   const cred = kind === "get"
-    ? await navigator.credentials.get({ publicKey: api.parseRequestOptionsFromJSON!(options), signal })
+    ? await navigator.credentials.get({ publicKey: api.parseRequestOptionsFromJSON!(options), signal, ...(mediation && { mediation }) })
     : await navigator.credentials.create({ publicKey: api.parseCreationOptionsFromJSON!(options), signal })
   if (!cred) throw new Error("No passkey was used.")
   return (cred as PublicKeyCredential).toJSON()
@@ -109,21 +109,29 @@ const profileMethod = (method: Method) => SOCIAL[method] ?? (method === "sso"
 export const Or = () => <div className="flex items-center gap-3.5 text-[13px] text-muted-foreground before:flex-1 before:border-t before:border-muted-foreground/35 after:flex-1 after:border-t after:border-muted-foreground/35">or</div>
 const big = "h-[42px] text-sm [&_svg:not([class*='size-'])]:size-[18px]"
 
-export function Code({ label, onCommit, busy }: { label: string; onCommit: (code: string) => void; busy: boolean }) {
+/** `pin`: dots instead of digits, and nothing that makes a browser or password manager offer to keep or fill it: unlike a
+ *  code, a PIN works again, for whoever holds the unlocked device. The attributes are the ones 1Password, LastPass, Bitwarden
+ *  and Dashlane read. */
+export function Code({ label, onCommit, busy, name = "code", pin = false, invalid = false, autoFocus = true }: { label: string; onCommit: (code: string) => void; busy: boolean; name?: string; pin?: boolean; invalid?: boolean; autoFocus?: boolean }) {
   const slot = "relative grid h-14 w-[52px] place-items-center border border-muted-foreground/55 bg-background font-mono text-[22px] font-semibold -ml-px first:ml-0 first:rounded-l-md last:rounded-r-md data-active:z-10 data-active:border-ring data-active:ring-[3px] data-active:ring-ring/25 max-[420px]:h-[50px] max-[420px]:w-[42px]"
   const slots = (from: number) => [from, from + 1, from + 2].map((i) => (
-    <OTPInputSlot key={i} index={i} className={slot}>
-      {(s) => (s.hasFakeCaret ? <span className="h-6 w-[1.5px] animate-pulse bg-foreground motion-reduce:animate-none" /> : s.char)}
+    <OTPInputSlot key={i} index={i} className={cn(slot, invalid && "border-destructive")}>
+      {(s) => (s.hasFakeCaret ? <span className="h-6 w-[1.5px] animate-pulse bg-foreground motion-reduce:animate-none" /> : pin && s.char ? <span className="size-[9px] rounded-full bg-foreground" /> : s.char)}
     </OTPInputSlot>
   ))
-  return (
-    <OTPInput name="code" maxLength={6} autoFocus required aria-label={label} readOnly={busy}
+  const unmanaged = (box: HTMLDivElement | null) => {
+    const input = pin ? box?.querySelector("input") : null
+    for (const [key, value] of [["data-1p-ignore", ""], ["data-lpignore", "true"], ["data-bwignore", ""], ["data-form-type", "other"]] as const) input?.setAttribute(key, value)
+  }
+  const boxes = (
+    <OTPInput name={name} maxLength={6} autoFocus={autoFocus} required aria-label={label} aria-invalid={invalid || undefined} readOnly={busy} autoComplete={pin ? "off" : undefined}
       onValueCommit={(value) => onCommit(value)} className="flex items-center justify-center gap-2.5">
       <OTPInputGroup className="flex">{slots(0)}</OTPInputGroup>
       <OTPInputSeparator className="h-0.5 w-2.5 rounded-full bg-muted-foreground" />
       <OTPInputGroup className="flex">{slots(3)}</OTPInputGroup>
     </OTPInput>
   )
+  return pin ? <div ref={unmanaged}>{boxes}</div> : boxes
 }
 
 export function Title({ children, sub }: { children: ReactNode; sub?: ReactNode }) {
@@ -203,7 +211,11 @@ export function SignIn() {
   const [step, setStep] = useState<Step>(() => (profile && !forced ? { kind: "saved" } : { kind: "start" }))
   const [email, setEmail] = useState(profile?.email ?? "")
   const [save, setSave] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusyState] = useState(false)
+  // The same fact as `busy`, read when a request starts: the passkey the browser offers by itself calls `run` from an
+  // effect that may be older than the last render, and must not start while another sign-in is in flight.
+  const inFlight = useRef(false)
+  const setBusy = (value: boolean) => { inFlight.current = value; setBusyState(value) }
   const [error, setError] = useState<string>()
   const [backup, setBackup] = useState(false)
   const [wait, setWait] = useState(0)
@@ -237,7 +249,8 @@ export function SignIn() {
   const useAnotherProfile = () => { setEmail(""); setSave(false); go({ kind: "start" }) }
 
   const run = async (f: () => Promise<void>) => {
-    if (busy) return
+    if (inFlight.current) return
+    inFlight.current = true
     setBusy(true)
     setError(undefined)
     try { await f() } catch (e) { setError(e instanceof Error ? e.message : "Sign-in failed"); setBusy(false); setAttempt((n) => n + 1) }
@@ -277,7 +290,9 @@ export function SignIn() {
     pendingMethod.set(provider)
     finish(await post("/sign-in/social", { provider, callbackURL, errorCallbackURL }, true, remember))
   })
+  const suggestion = useRef<AbortController | undefined>(undefined)
   const startPasskey = () => run(async () => {
+    suggestion.current?.abort() // the browser answers one passkey request at a time
     const r = await fetch("/api/auth/passkey/generate-authenticate-options", { cache: "no-store" })
     if (!r.ok) throw new Error("Passkey sign-in is unavailable. Use your email instead.")
     let response: unknown
@@ -287,6 +302,21 @@ export function SignIn() {
   })
   // WebAuthn is bound to the Auth host; on a service alias the passkey button is hidden.
   const passkeyHere = !!m && passkeySupported() && location.host === new URL(m.issuer).host
+  // A browser that knows a passkey for this site offers it under the email field, without a click. Nothing is said when it
+  // has none, or cannot. ponytail: the offer lasts as long as its challenge (5 minutes); after that the button still works.
+  const suggest = passkeyHere && step.kind === "start" && !magic
+  useEffect(() => {
+    if (!suggest) return
+    const mine = suggestion.current = new AbortController()
+    void (async () => {
+      if (!await PublicKeyCredential.isConditionalMediationAvailable?.()) return
+      const r = await fetch("/api/auth/passkey/generate-authenticate-options", { cache: "no-store", signal: mine.signal })
+      if (!r.ok) return
+      const response = await passkeyCredential("get", { ...await r.json(), userVerification: "required" }, mine.signal, "conditional")
+      void run(async () => finish(await post("/passkey/verify-authentication", { response })))
+    })().catch(() => {})
+    return () => mine.abort()
+  }, [suggest]) // eslint-disable-line react-hooks/exhaustive-deps
   const resume = (p: Profile) => {
     setEmail(p.email)
     if (!passwordMode && p.method === "sso" && canSso(p.email)) startSso(p.email)
@@ -442,7 +472,7 @@ export function SignIn() {
       {showEmail && (!!social?.length || passkeyHere) && <Or />}
       {showEmail && <>
         <label htmlFor="email" className="sr-only">Email</label>
-        <Input id="email" name="email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username"
+        <Input id="email" name="email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete={passkeyHere ? "username webauthn" : "username"}
           placeholder="you@company.com" required={passwordMode || emailCode} autoFocus className={cn(big, "px-3")} />
       </>}
       {passwordMode && <>

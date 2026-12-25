@@ -148,7 +148,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if phone:
                         for button in page.get_by_role("button").all():
                             text = button.inner_text().strip() if button.is_visible() else ""
-                            if text in ("Approve", "Deny", "Cancel request", "Cancel", "Verify and confirm", "Request elevation"):
+                            if text in ("Approve", "Deny", "Cancel request", "Cancel", "Request elevation"):
                                 assert button.bounding_box()["height"] >= 44, (name, text, button.bounding_box())
                     if screenshots:
                         page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled")

@@ -11,11 +11,11 @@ import { CopyValue, SettingRow, SettingsCard } from "../components/setting-row"
 import { Picture } from "../components/picture"
 import { PageHeader, SectionHeader, useMe } from "../shell"
 import { meAtom, metaAtom } from "../data"
-import { Code, SOCIAL, passkeyCredential, passkeySupported, ssoDomain } from "../sign-in"
-import { ConfirmIdentity, MailedCodePrompt, useMailedCode, type Proof } from "./access"
+import { Code, SOCIAL, passkeySupported, ssoDomain } from "../sign-in"
+import { AddPasskey, ConfirmIdentity, MailedCodePrompt, PinForm, useMailedCode, type Proof } from "./access"
 import { ApiError, json } from "../directory-data"
 import type { Grant } from "../components/grant-picker"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 
 const call = async <A,>(path: string, body?: unknown): Promise<A> => {
   const r = await fetch(`/api/auth${path}`, { method: body === undefined ? "GET" : "POST", cache: "no-store", headers: { "content-type": "application/json" }, ...(body !== undefined && { body: JSON.stringify(body) }) })
@@ -82,32 +82,38 @@ export function AccountGeneral() {
   </>
 }
 
-const REGISTER = "/api/auth/passkey/generate-register-options"
-/** Adding a passkey, which signs in and confirms critical actions: confirm it's you, then the browser creates it, on a
- *  click of its own because Safari may refuse the prompt without one. */
-function AddPasskey({ close, added }: { close: () => void; added: () => void }) {
-  const [options, setOptions] = useState<unknown>(), [attempt, setAttempt] = useState(0)
-  const [busy, setBusy] = useState(false), [error, setError] = useState("")
-  const run = async (f: () => Promise<void>) => {
+/** Removing a passkey takes the same confirmation as adding one, in the request that removes it. */
+function RemovePasskey({ id, name, close, removed }: { id: string; name: string; close: () => void; removed: () => void }) {
+  const [busy, setBusy] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0)
+  const remove = async (proof: Proof) => {
     if (busy) return
     setBusy(true); setError("")
-    try { await f() } catch (e) { setError(e instanceof Error ? e.message : "Could not add the passkey."); setAttempt((n) => n + 1) } finally { setBusy(false) }
+    try {
+      await json("/api/auth/passkey/delete-passkey", { method: "POST", headers: { "x-auth-confirm": JSON.stringify(proof) }, body: JSON.stringify({ id }) })
+      removed()
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not remove the passkey."); setAttempt((n) => n + 1) } finally { setBusy(false) }
   }
-  const confirm = (proof: Proof) => run(async () => setOptions(await json(REGISTER, { headers: { "x-auth-confirm": JSON.stringify(proof) } })))
-  const create = () => run(async () => {
-    const response = await passkeyCredential("create", options).catch(() => { throw new Error("No passkey was created. Try again. If this device already has one for your account, use another device.") })
-    // The server takes each registration once: whatever refused it, the next try starts from the confirmation.
-    await call("/passkey/verify-registration", { response }).catch((e) => { setOptions(undefined); throw e })
-    added()
-  })
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
-    <DialogHeader><DialogTitle>Add a passkey</DialogTitle><DialogDescription>A passkey signs you in and confirms sensitive changes with your fingerprint, face, screen lock or security key.</DialogDescription></DialogHeader>
-    {!options ? <ConfirmIdentity purpose="passkey" busy={busy} error={error} setError={setError} attempt={attempt} submit="Verify" onProof={(proof) => void confirm(proof)} onCancel={close} /> : <>
-      <p role="status" className="text-sm">Confirmed. Your browser will ask where to save the passkey.</p>
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <DialogFooter><Button type="button" variant="outline" disabled={busy} onClick={close}>Cancel</Button><Button type="button" autoFocus disabled={busy} onClick={() => void create()}><Fingerprint aria-hidden />Create passkey</Button></DialogFooter>
-    </>}
+    <DialogHeader><DialogTitle>Remove {name}</DialogTitle><DialogDescription>It will no longer sign you in or confirm anything.</DialogDescription></DialogHeader>
+    <ConfirmIdentity purpose="passkey" submit="Remove" busy={busy} error={error} setError={setError} attempt={attempt} onProof={(proof) => void remove(proof)} onCancel={close} />
   </DialogContent></Dialog>
+}
+
+/** The PIN confirms actions; it never signs in, so it has its own card. There is no way to remove it, only to change it. */
+function Pin() {
+  const me = useMe()
+  const refreshMe = useAtomRefresh(meAtom)
+  const [open, setOpen] = useState(false), [done, setDone] = useState("")
+  const label = me.pin ? "Change PIN" : "Set a PIN"
+  return <section className="max-w-3xl space-y-3 rounded-lg border bg-card p-4">
+    <div className="flex items-center gap-3"><div className="flex-1"><SectionHeader title="PIN" description={me.pin ? "Set. Confirms actions while you’re signed in." : "Confirms actions while you’re signed in."} /></div>
+      <Button size="sm" variant="outline" onClick={() => { setDone(""); setOpen(true) }}>{label}</Button></div>
+    {done && <p role="status" className="text-sm">{done}</p>}
+    {open && <Dialog open onOpenChange={setOpen}><DialogContent>
+      <DialogHeader><DialogTitle>{label}</DialogTitle><DialogDescription className="sr-only">Six digits, entered twice.</DialogDescription></DialogHeader>
+      <PinForm onCancel={() => setOpen(false)} saved={() => { setOpen(false); setDone("PIN saved."); refreshMe() }} />
+    </DialogContent></Dialog>}
+  </section>
 }
 
 /** Sign-in methods: link or unlink SSO, Google or Microsoft (same email, signed in), add or remove passkeys. Linked methods
@@ -117,8 +123,8 @@ function AddPasskey({ close, added }: { close: () => void; added: () => void }) 
  *  be removed (the server refuses it too: signin-lock.ts keepSignIn). */
 function SignInMethods({ email }: { email: string }) {
   const meta = useAtomValue(metaAtom)
-  const refreshMe = useAtomRefresh(meAtom) // it says whether a passkey can confirm an action
-  const [adding, setAdding] = useState(false)
+  const me = useMe(), refreshMe = useAtomRefresh(meAtom) // it says whether a passkey can confirm an action
+  const [adding, setAdding] = useState(false), [removing, setRemoving] = useState<{ id: string; name: string }>()
   const social = AsyncResult.isSuccess(meta) ? meta.value.social ?? [] : []
   const accounts = useQuery(linkedAccounts)
   const passkeys = useQuery({ queryKey: ["passkeys"], queryFn: () => call<{ id: string; name?: string | null; createdAt?: string }[]>("/passkey/list-user-passkeys").then((a) => (Array.isArray(a) ? a : [])) })
@@ -148,6 +154,8 @@ function SignInMethods({ email }: { email: string }) {
   const ways = live.length + (passkeys.data?.length ?? 0) + (emailCode ? 1 : 0)
   const loading = accounts.isPending || passkeys.isPending
   const last = loading || ways <= 1
+  // The last way to confirm stays too (server: signin-lock.ts last_factor).
+  const lastFactor = passkeys.data?.length === 1 && !me.pin && !(me.mfaEnabled && me.authenticator !== false)
   // Name the one way left, so "only way to sign in" always points at something on the page or in the account.
   // With only the email code left there is nothing here to remove, so nothing to explain (R-pr69-r2 n1).
   const only = live[0] ? (live[0].providerId === "credential" ? "Your password" : SOCIAL[live[0].providerId]?.label ?? "Noovoleum SSO")
@@ -172,23 +180,20 @@ function SignInMethods({ email }: { email: string }) {
       })}
       <li className="flex items-center gap-3 p-3 text-sm">
         <Fingerprint className="size-4" /><span className="flex-1">Passkeys{passkeys.data?.length ? ` · ${passkeys.data.length} added` : ""}</span>
-        {passkeySupported() && <Button size="sm" variant="outline" disabled={busy} onClick={() => run(async () => {
-          // Asked without a proof first: a sign-in the server calls too old is refused here, before a code is asked for.
-          try { await json(REGISTER) } catch (e) {
-            if (!(e instanceof ApiError && e.code === "step_up_required")) throw e
-            setAdding(true)
-          }
-        })}>Add passkey</Button>}
+        {passkeySupported() && <Button size="sm" variant="outline" disabled={busy} onClick={() => setAdding(true)}>Add passkey</Button>}
       </li>
       {passkeys.data?.map((p) => <li key={p.id} className="flex flex-wrap items-center gap-3 p-3 pl-10 text-sm">
         <span className="min-w-0 flex-1">{p.name || "Passkey"}{p.createdAt && <span className="block text-xs text-muted-foreground">Added {new Date(p.createdAt).toLocaleDateString()}</span>}</span>
-        <ConfirmButton size="sm" variant="outline" mode="double" label="Remove" aria-label={`Remove ${p.name || "Passkey"}`} disabled={busy || last}
-          description="This passkey will no longer sign in to this account."
-          onConfirm={() => run(async () => { await call("/passkey/delete-passkey", { id: p.id }); await passkeys.refetch(); refreshMe(); return "Passkey removed." })} />
+        <Button size="sm" variant="outline" aria-label={`Remove ${p.name || "Passkey"}`} disabled={busy || last || lastFactor} onClick={() => setRemoving({ id: p.id, name: p.name || "Passkey" })}>Remove</Button>
       </li>)}
     </ul>
     {!loading && ways <= 1 && only && <p role="status" className="text-sm text-muted-foreground">{only} is your only way to sign in, so it can't be removed. Add another method first.</p>}
-    {adding && <AddPasskey close={() => setAdding(false)} added={() => { setAdding(false); void run(async () => { await passkeys.refetch(); refreshMe(); return "Passkey added." }) }} />}
+    {!last && lastFactor && <p role="status" className="text-sm text-muted-foreground">Add another passkey or a PIN before you remove this one.</p>}
+    {adding && <Dialog open onOpenChange={setAdding}><DialogContent>
+      <DialogHeader><DialogTitle>Add a passkey</DialogTitle><DialogDescription>It signs you in and confirms actions.</DialogDescription></DialogHeader>
+      <AddPasskey onCancel={() => setAdding(false)} added={() => { setAdding(false); void run(async () => { await passkeys.refetch(); refreshMe(); return "Passkey added." }) }} />
+    </DialogContent></Dialog>}
+    {removing && <RemovePasskey {...removing} close={() => setRemoving(undefined)} removed={() => { setRemoving(undefined); void run(async () => { await passkeys.refetch(); refreshMe(); return "Passkey removed." }) }} />}
     <Notes done={done} error={error} />
   </section>
 }
@@ -380,6 +385,7 @@ export function AccountSecurity() {
   }
   return <><PageHeader title="Security" description="How you sign in, and how you confirm sensitive changes." />
     <SignInMethods email={me.user.email} />
+    <Pin />
     <section className="max-w-3xl space-y-3 rounded-lg border bg-card p-4">
     <SectionHeader title="Authenticator app" description="Critical actions ask for a code from this app instead of your password." />
     {confirmed ? <>
