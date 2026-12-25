@@ -319,11 +319,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.unroute("**/v1/me", partly)
             page.goto(origin + "/")
 
-            # 1a. The phone's drawer has its own close button.
+            # 1a. A phone's bar shows the selectors without arrows. Its drawer has them in full above the pages, and a close button.
             if phone:
                 toggle = page.get_by_role("button", name="Toggle sidebar", exact=True)
                 expect(toggle).to_have_attribute("aria-expanded", "false")
-                open_sidebar().get_by_role("button", name="Close sidebar", exact=True).click()
+                expect(page.get_by_role("banner").locator("svg.lucide-chevron-down").filter(visible=True)).to_have_count(0)
+                drawer = open_sidebar()
+                expect(drawer.get_by_role("button")).to_have_text(["Auth", "", re.compile("Nusantara Energi")])
+                expect(drawer.locator("svg.lucide-chevron-down").filter(visible=True)).to_have_count(2)
+                shot("drawer")
+                drawer.get_by_role("button", name=re.compile("^Switch organization")).click()
+                expect(page.get_by_role("combobox", name="Find organization")).to_be_visible()
+                page.keyboard.press("Escape")  # closes the list, not the drawer
+                expect(page.get_by_role("combobox", name="Find organization")).to_have_count(0)
+                drawer.get_by_role("button", name="Close sidebar", exact=True).click()
                 expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
 
             # 1b. App selector: this app first and marked, the others as links, and My apps at the foot.
