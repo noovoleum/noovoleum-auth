@@ -17096,13 +17096,13 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     await fresh()
     beside = await connect(ALL, second)
     expect([await both(beside.access_token), await listed()]).toEqual([[200, 200], 2])
-    // A spent refresh token, used again after the ten seconds: the provider ends this client for the person in every session.
+    // A spent refresh token, used again after the ten seconds, ends the connection it came from and not the other session's (CONTRACT §7.2).
     const spent = t.refresh_token
     t = (await post({ grant_type: "refresh_token", refresh_token: spent })).body as typeof t
     expect([await both(beside.access_token), await listed()]).toEqual([[200, 200], 2])
     await qa(`update "oauthRefreshToken" set "rotationReplayExpiresAt"=now()-interval '1 second' where "clientId"=$1 and "rotatedAt" is not null`, [client])
     expect((await post({ grant_type: "refresh_token", refresh_token: spent })).status).toBe(400)
-    expect([await both(beside.access_token), await listed()]).toEqual([[401, 401], 0])
+    expect([await both(beside.access_token), await listed()]).toEqual([[401, 200], 1])
     await fresh()
     t = await connect()
     beside = await connect(ALL, second)
@@ -17693,8 +17693,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await inServer(`await sweepProposals(); console.log(${read("Date.now() / 1000 + 60")}, ${read("1")})`)).toBe("open not_connected")
     expect([(await newest(stuck))!.status, (await newest(finished))!.result, await newest(ancient), (await newest(waits))!.status]).toEqual(["unknown", null, undefined, "cancelled"])
     expect(await status(stuck)).toBe("unknown")
-    // Nor while the agent renews its token: the old one is spent just before the new one is there.
-    const renewed = await qa(`update "oauthRefreshToken" set revoked=now(),"rotatedAt"=now() where "authorizationCodeId"=$1 and revoked is null returning id`, [open.code])
+    // Nor while the agent renews its token: the old one is spent just before the new one is there. A minute ahead, so that a slow run still sees it.
+    const renewed = await qa(`update "oauthRefreshToken" set revoked=now(),"rotatedAt"=now()+interval '1 minute' where "authorizationCodeId"=$1 and revoked is null returning id`, [open.code])
     expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept")
     const key = await softPasskey(me), again = async () => approve(mine[7]!, await withPasskey(key, mine[7]!, await digestOf(mine[7]!)))
     expect([(await newest(mine[5]!))!.status, await again(), (await newest(mine[7]!))!.status, deleted()]).toEqual(["open", [503, "agent_renewing"], "open", []])
