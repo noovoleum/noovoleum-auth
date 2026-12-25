@@ -3,7 +3,7 @@
 //   App bar  app / scope (organization) / breadcrumb ... search, theme, account
 //   Sidebar  the pages of the area you are in; collapse at the foot. On a phone, a drawer with the app and scope in full on top
 // The host passes data and its router's link elements; it never styles the frame.
-import { Children, cloneElement, createContext, Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
+import { Children, cloneElement, createContext, Fragment, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
 import type { CSSProperties, FocusEvent, ReactElement, ReactNode } from "react"
 import { Check, ChevronDown, LogOut, Moon, PanelLeft, PanelLeftClose, PanelLeftOpen, Search, Sun, X } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
@@ -154,8 +154,8 @@ export function ScopeSelector({ label, items, current, onSelect, actions = [] }:
         className={useTrigger("max-w-72")}>
         {tile(current ?? { id: "", name: "?" }, "size-5 text-[9px]")}
         {/* A phone stacks the two, so the name keeps the width. */}
-        <span className={cn("flex min-w-0 items-center gap-2 max-md:flex-col max-md:items-start max-md:gap-0 max-md:leading-tight", packed && "max-sm:contents")}>
-          <span className={cn("max-w-full truncate", packed && "max-sm:sr-only")}>{current?.name ?? `Choose ${label}`}</span>
+        <span className={cn("flex min-w-0 items-center gap-2 max-md:flex-col max-md:items-start max-md:gap-0 max-md:leading-tight", packed && "max-sm:sr-only")}>
+          <span className="max-w-full truncate">{current?.name ?? `Choose ${label}`}</span>
           {current?.detail && !items.some((s) => s.id === current.id) && <span className="shrink-0 text-[11px] font-normal whitespace-nowrap text-muted-foreground md:rounded md:border md:px-1">{current.detail}</span>}
         </span>
         <Arrow />
@@ -319,7 +319,7 @@ export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSe
         {hasSide && <button ref={toggler} type="button" className={cn(iconButton, "md:hidden")} aria-label="Toggle sidebar" aria-expanded={open} onClick={toggle}><PanelLeft aria-hidden="true" /></button>}
         <Place value={scopes.length > 1 ? "packed" : "bar"}>
           {selector}
-          {scopes.map((s, i) => <Fragment key={i}><span aria-hidden="true" className="shrink-0 text-muted-foreground/50 select-none">/</span>{s}</Fragment>)}
+          {scopes.map((s, i) => <Fragment key={isValidElement(s) ? s.key : i}><span aria-hidden="true" className="shrink-0 text-muted-foreground/50 select-none">/</span>{s}</Fragment>)}
         </Place>
         <Crumbs crumbs={crumbs} className={cn(scopes.length > 0 && "max-md:hidden")} />
         <div className="ml-auto flex shrink-0 items-center gap-1">
