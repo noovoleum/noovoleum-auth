@@ -93,9 +93,11 @@ const sh = async (cmd: string[], extra: Record<string, string | undefined> = {})
 }
 // The deployed runtime is node 24 (Dockerfile); NODE_BIN pins it where the PATH node differs.
 const NODE = process.env.NODE_BIN ?? "node"
+let cliMigrated = false // the first command migrates; later ones skip it, because proofs leave owner states that a migration refuses
 /** Fixture people on an INSTANCE_ADMIN_DOMAINS address count as verified, as if they had signed in with an email code (CONSOLE §0.4). */
 const cli = async (...args: string[]) => {
-  const out = await sh([NODE, "dist/server/server/cli.js", ...args])
+  const out = await sh([NODE, "dist/server/server/cli.js", ...args], cliMigrated && args[0] !== "migrate" ? { RUN_MIGRATIONS: "0" } : {})
+  cliMigrated = true
   if (args[0] === "user") await qa(`update "user" set "emailVerified"=true where id=$1 and split_part(email,'@',2)=any($2)`, [out, env.INSTANCE_ADMIN_DOMAINS!.split(",")])
   return out
 }
@@ -1444,7 +1446,7 @@ describe("P2 pre-code app-access guard (§11.2)", () => {
     expect(await codeRows()).toBe(before)
   })
   test("consent path: access lost between consent page and consent POST; the re-entry is gated, no code row", async () => {
-    const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", "consenting", "https://consenting.test/cb"], { RESOURCE: AUD, SKIP_CONSENT: "0" }))
+    const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", "consenting", "https://consenting.test/cb"], { RESOURCE: AUD, SKIP_CONSENT: "0", RUN_MIGRATIONS: "0" }))
     const client: Client = { id: c.client_id, secret: c.client_secret, redirect: "https://consenting.test/cb", aud: AUD }
     const jar = await signIn(A_HOST, "staff@cendana.test") // has nexus access now
     const consentUrl = await authorize(A_HOST, jar, client, pkce().challenge)
@@ -5541,7 +5543,7 @@ describe("P23 OIDC P1-A consent: consent-context facts, deny audit, stored conse
     return { email: e, uid: (await q(`select id from "user" where email=$1`, [e]))[0].id as string, jar: await signIn(A_HOST, e) }
   }
   const mkClient = async (name: string, redirect: string) => {
-    const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", name, redirect], { RESOURCE: AUD, SKIP_CONSENT: "0" }))
+    const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", name, redirect], { RESOURCE: AUD, SKIP_CONSENT: "0", RUN_MIGRATIONS: "0" }))
     return { id: c.client_id, secret: c.client_secret, redirect, aud: AUD } as Client
   }
 
@@ -5855,7 +5857,7 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
   let consenting: Client
   let migrated: unknown
   beforeAll(async () => {
-    const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", "p24-consent", "https://p24-consent.test/cb"], { RESOURCE: AUD, SKIP_CONSENT: "0" }))
+    const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", "p24-consent", "https://p24-consent.test/cb"], { RESOURCE: AUD, SKIP_CONSENT: "0", RUN_MIGRATIONS: "0" }))
     consenting = { id: c.client_id, secret: c.client_secret, redirect: "https://p24-consent.test/cb", aud: AUD }
     migrated = (await q(`select is_nullable, data_type from information_schema.columns where table_name='session' and column_name='authMethod'`))[0]
     // review r1 M4: a pre-release server has no authMethod column. Provide the nullable column (a no-op once migrated) so
@@ -9813,11 +9815,11 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
       await expect(migrate(domains)).rejects.toThrow(message)
       expect(await stored()).toEqual(before)
     }
-    for (const bad of [undefined, "", "Noov.test", "noov.test,", "@noov.test", "*.noov.test", "noov"]) await refused(bad, "INSTANCE_ADMIN_DOMAINS must list")
     // The same list, but no owner is verified: a first owner from an older version, enrolled or not, or a time on that version.
     const [{ owner_enrolled }] = await q(`select owner_enrolled from noov_platform`)
     const state = (verified: boolean, enrolled: boolean) => Promise.all([qaRepair(`update "user" set "emailVerified"=$2 where id=any($1)`, [both, verified]), qaRepair(`update noov_platform set owner_enrolled=$1`, [enrolled])])
     try {
+      for (const bad of [undefined, "", "Noov.test", "noov.test,", "@noov.test", "*.noov.test", "noov"]) await refused(bad, "INSTANCE_ADMIN_DOMAINS must list")
       await refused("elsewhere.test", "No instance owner would keep access")
       for (const enrolled of [true, false]) {
         await state(false, enrolled)

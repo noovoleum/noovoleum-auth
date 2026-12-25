@@ -65,7 +65,7 @@ export async function requireListedOwner(c: Reader) {
     throw new Error("No instance owner would keep access: an active owner needs a verified address on a domain in INSTANCE_ADMIN_DOMAINS. If the domain is listed, that owner signs in on the version that is running now and either links staff SSO in the account settings, or adds a passkey and then signs in with an email code, which removes the account's password and linked providers")
   // An owner who has not set up a second factor yet, right after setup, still can: owner_enrolled is false until then.
   if ((await c.query(`select 1 from noov_platform p where p.owner_enrolled and (select usable from noov_count_platform_owners(p.org_id)) < 1`)).rowCount)
-    throw new Error("No instance owner on INSTANCE_ADMIN_DOMAINS has a second factor: one of them adds a passkey or an authenticator on the version that is running now")
+    throw new Error("No instance owner on INSTANCE_ADMIN_DOMAINS has a second factor: one of them adds a passkey or an authenticator on the version that is running now. If there is no owner at all, make someone who has a second factor one, with `cli member` and RUN_MIGRATIONS=0")
 }
 /** Boot: the runtime's own list must be the stored one, so a changed list is never half in force. */
 export async function requireInstanceAdminDomains() {
